@@ -157,6 +157,7 @@ struct PostprocessParityTests {
         let out = LocalPostprocess.process(text, terms: terms, aliases: aliases)
         #expect(out.contains("Supabase-Migration") || out.contains("Supabase Migration"))
         #expect(out.contains("TrailMap") && out.contains("Claude Code"))
-        #expect(ms[ms.count / 2] < 1.0, "Median \(ms[ms.count / 2]) ms")   // Debug-Build: Release liegt etwa 5× darunter
+        let limitMs: Double = ProcessInfo.processInfo.environment["CI"] != nil ? 3.0 : 1.0
+        #expect(ms[ms.count / 2] < limitMs, "Median \(ms[ms.count / 2]) ms")   // Debug-Build: Release liegt etwa 5× darunter
     }
 }

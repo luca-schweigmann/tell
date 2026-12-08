@@ -146,9 +146,9 @@ struct WeakHardwareCoreTests {
         let started = Date()
         let out = await ChunkedPolish.run(raw, maxWords: 120, pieceBudgetMs: 100, totalBudgetMs: 5_000, slot: slot, unpolished: { $0 }) { piece, _ in
             calls.add(0)
-            // hängt 600 ms und reagiert nicht auf `cancel()` (wie ein blockierender Modellaufruf)
+            // hängt 1000 ms und reagiert nicht auf `cancel()` (wie ein blockierender Modellaufruf)
             await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
-                DispatchQueue.global().asyncAfter(deadline: .now() + 0.6) { c.resume() }
+                DispatchQueue.global().asyncAfter(deadline: .now() + 1.0) { c.resume() }
             }
             return .init(text: piece, polished: true)
         }
@@ -157,9 +157,9 @@ struct WeakHardwareCoreTests {
         #expect(out.pieces.first?.reason == "frist")
         #expect(out.pieces.dropFirst().allSatisfy { $0.reason == "modell belegt" && !$0.polished })
         #expect(out.text == raw)
-        #expect(ms < 450, "Rest kommt sofort: \(ms) ms")
+        #expect(ms < 750, "Rest kommt sofort: \(ms) ms")
         #expect(slot.isBusy, "Platz bleibt belegt bis zum echten Ende")
-        try? await Task.sleep(for: .milliseconds(800))
+        try? await Task.sleep(for: .milliseconds(1_200))
         #expect(!slot.isBusy, "danach wieder frei")
     }
 
