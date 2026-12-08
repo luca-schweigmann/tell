@@ -34,7 +34,9 @@ struct Pixels {
 
 @Suite("Studio-Finish beim Export (ClipStudioRenderer)", .serialized)
 struct ClipStudioTests {
-    static let gray = CIImage(color: CIColor(red: 0.5, green: 0.5, blue: 0.5)).cropped(to: CGRect(x: 0, y: 0, width: 1280, height: 720))
+    static var gray: CIImage {
+        CIImage(color: CIColor(red: 0.5, green: 0.5, blue: 0.5)).cropped(to: CGRect(x: 0, y: 0, width: 1280, height: 720))
+    }
 
     static func near(_ a: (r: Int, g: Int, b: Int), _ hex: Int, tolerance: Int = 10) -> Bool {
         abs(a.r - (hex >> 16 & 0xFF)) <= tolerance && abs(a.g - (hex >> 8 & 0xFF)) <= tolerance && abs(a.b - (hex & 0xFF)) <= tolerance
