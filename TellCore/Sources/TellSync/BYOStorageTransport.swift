@@ -34,7 +34,7 @@ public struct WebDAVConfig: Sendable, Equatable {
     public var password: String
     public init(folder: URL, username: String, password: String) throws {
         guard Self.isSecure(folder) else { throw ConfigError.insecureURL }
-        self.folder = folder.absoluteString.hasSuffix("/") ? folder : folder.appendingPathComponent("", isDirectory: true)
+        self.folder = folder.absoluteString.hasSuffix("/") ? folder : (URL(string: folder.absoluteString + "/") ?? folder)
         self.username = username; self.password = password
     }
 

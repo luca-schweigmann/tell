@@ -59,7 +59,7 @@ jobs:
         run: swift --version
       - name: swift test (TellCore)
         working-directory: TellCore
-        run: swift test
+        run: swift test --no-parallel
 
   workers:
     name: Workers
