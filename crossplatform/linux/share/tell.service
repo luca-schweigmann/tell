@@ -1,0 +1,26 @@
+[Unit]
+Description=Tell Diktat
+# erst dann kennt der Dienst die Anzeige, in die er einfügt
+PartOf=graphical-session.target
+After=graphical-session.target pipewire.service
+
+[Service]
+Environment=TELL_HOME=%h/.local/share/tell
+ExecStart=%h/.local/share/tell/current/bin/tell daemon
+Restart=on-failure
+RestartSec=1
+# 74: die Erkennung hing an einer Aufnahme, die sich nicht zurückstellen ließ (Speicher voll); ein Neustart hinge wieder
+RestartPreventExitStatus=74
+
+# Der Dienst darf nur seine Aufnahmen und Einstellungen schreiben, nicht die eigenen Programmdateien
+NoNewPrivileges=yes
+ProtectSystem=strict
+# `-`: fehlt der Ordner (noch nicht installiert), startet der Dienst trotzdem (sonst 226/NAMESPACE)
+ReadWritePaths=-%h/.local/share/tell/data
+RuntimeDirectory=tell
+RuntimeDirectoryMode=0700
+# wl-copy legt den Text zum Einfügen kurz in /tmp ab
+PrivateTmp=yes
+
+[Install]
+WantedBy=graphical-session.target

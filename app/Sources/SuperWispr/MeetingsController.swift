@@ -1,0 +1,1645 @@
+import AVFoundation
+import AppKit
+import Foundation
+import TellCore
+import TellMeetings
+
+/// Aufnahme-Schicht hinter der Meetings-Ansicht. Echt: `DualTrackCapture` (Mikrofon + Process Tap); im Selftest und
+/// beim Rendern eine Attrappe. Gestartet wird nur aus `MeetingsController.start`, also nach einem Klick.
+protocol MeetingCapture: AnyObject {
+    func start(session: MeetingSessionState) throws
+    func stop()
+    var markers: [TimelineMarker] { get }
+    /// Gerätewechsel je Spur (P0 #2), beliebiger Thread
+    var onRouteEvent: (@Sendable (CaptureRouteEvent) -> Void)? { get set }
+}
+
+@available(macOS 14.2, *)
+extension DualTrackCapture: MeetingCapture {}
+
+enum MeetingsError: LocalizedError {
+    case needsNewerMac
+    var errorDescription: String? { "Meetings braucht macOS 14.2 oder neuer." }
+}
+
+/// Wohin „Exportieren“ schreibt: in den Vault (`02_reference/sources/tell-meetings/`, gleiches Bundle wie Granola),
+/// sonst `~/Documents/Tell Meetings`. Wird erst beim ersten Export gesucht und dann gemerkt.
+enum MeetingExportLocation {
+    static let defaultsKey = "meetingsExportFolder"
+
+    static func detect(home: URL = FileManager.default.homeDirectoryForCurrentUser) -> URL {
+        let docs = home.appendingPathComponent("Documents", isDirectory: true)
+        let fm = FileManager.default
+        let entries = ((try? fm.contentsOfDirectory(at: docs, includingPropertiesForKeys: nil)) ?? [])
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+        if let vault = entries.first(where: { fm.fileExists(atPath: $0.appendingPathComponent("02_reference/sources").path) }) {
+            return vault.appendingPathComponent("02_reference/sources/tell-meetings", isDirectory: true)
+        }
+        return docs.appendingPathComponent("Tell Meetings", isDirectory: true)
+    }
+
+    static func folder(defaults: UserDefaults = .standard) -> URL {
+        if let p = defaults.string(forKey: defaultsKey), !p.isEmpty { return URL(fileURLWithPath: p, isDirectory: true) }
+        let u = detect()
+        defaults.set(u.path, forKey: defaultsKey)
+        return u
+    }
+}
+
+/// Zustand der Meetings-Ansicht: Übersicht, ein offenes Meeting (bereit, läuft, fertig), Call-Hinweis, Export.
+/// Harte Regel: Nur `start` (Klick auf „Starten“ oder „Notizen starten“) öffnet Mikrofon und Systemaudio.
+@MainActor
+final class MeetingsController: ObservableObject {
+    enum Screen: Equatable { case list, document }
+    enum Tab: String, CaseIterable, Identifiable { case notes, enhanced; var id: String { rawValue } }
+    /// rechte Schublade (300 pt): Transkript auf Abruf oder der Follow-up-Entwurf; standardmäßig zu
+    enum Drawer: Equatable { case transcript, followUp }
+    enum ExportState: Equatable { case idle, done(URL), failed(String) }
+
+    typealias Transcribe = @Sendable ([Int16]) async throws -> String
+    typealias MakeCapture = @MainActor (_ mic: any TrackSink, _ system: any TrackSink) throws -> any MeetingCapture
+
+    // MARK: Zustand für die Ansicht
+    @Published var screen: Screen = .list
+    @Published private(set) var meeting: Meeting?
+    @Published private(set) var session = MeetingSessionState()
+    @Published var mode: RecordingMode = .memoryOnlyTranscript {
+        // „Mit Audio“ gewählt: Platz sofort prüfen, damit die Warnung vor dem Start steht (P0 #8)
+        didSet { if mode == .consentAudio && !isRecording { disk = DiskSpace.evaluate(diskFree()) } }
+    }
+    @Published private(set) var summary: MeetingSummary?
+    @Published private(set) var summarizing = false
+    @Published var tab: Tab = .notes
+    @Published var drawer: Drawer?
+    /// Transkript-Schublade offen (alter Name, gleiche Bedeutung)
+    var transcriptVisible: Bool {
+        get { drawer == .transcript }
+        set { drawer = newValue ? .transcript : (drawer == .transcript ? nil : drawer) }
+    }
+    @Published private(set) var finishing = false
+    /// während `stop()` angefordertes Löschen (läuft, sobald der Stopp durch ist)
+    private var deleteAfterStop: Set<String> = []
+    @Published private(set) var exportState: ExportState = .idle
+    @Published private(set) var problem: String?
+    @Published private(set) var archive: [Meeting] = []
+    /// erkannter Call: nur ein Vorschlag, startet nie etwas
+    @Published private(set) var suggestion: MeetingSuggestion?
+    /// Zeitanker je Notizzeile (Editor-Reihenfolge in `noteIDs`)
+    @Published private(set) var noteStamps: [String: NoteParagraphs.Stamp] = [:]
+    private(set) var noteIDs: [String] = []
+    /// zählt hoch, wenn der Editor seinen Inhalt neu aus `meeting.notes` aufbauen soll (anderes Meeting geöffnet)
+    @Published private(set) var editorRevision = 0
+    /// Beleg angeklickt: dieses Segment im Transkript zeigen und markieren
+    @Published var focusedSegment: String?
+    /// Transkript ohne vermutetes Echo, nach Zeit sortiert
+    @Published private(set) var visibleSegments: [TranscriptSegment] = []
+    /// Watchdog je Spur (P0 #1), nur während der Aufnahme
+    /// erster echter (hörbarer) PCM-Block angekommen: erst dann wird das Tell-Signet lebendig
+    @Published private(set) var liveSignal = false
+    @Published private(set) var micHealth: TrackHealth = .ok
+    @Published private(set) var systemHealth: TrackHealth = .ok
+    /// Journal (P0 #3): Meeting-Sekunde des letzten dauerhaften Schreibens, nil = noch nichts gesichert
+    @Published private(set) var savedThrough: Double?
+    @Published private(set) var saveFailed = false
+    /// Sekunden Audio, die noch auf die Erkennung warten (größere Spur)
+    @Published private(set) var backlog: Double = 0
+    /// Hot-Swap (P0 #2): Spuren, deren Gerät gerade neu verbunden wird
+    @Published private(set) var reconnecting: Set<CaptureRouteEvent.Track> = []
+    /// Speicherplatz-Wächter (P0 #8) am Ziel von Journal und Audio
+    @Published private(set) var disk: DiskSpace.State = .unknown
+    /// „Mit Audio“ wegen Platzmangel angehalten (Text läuft weiter)
+    @Published private(set) var audioHalted = false
+    /// Suche „Alle Meetings durchsuchen“ in der Übersicht
+    @Published var searchQuery = ""
+    /// kurz nach dem Klick auf „Wichtiger Moment“: Zeit des Markers (für die Bestätigung im Knopf)
+    @Published private(set) var lastMoment: Double?
+    /// Call-Spur bleibt still (unter −80 dBFS oder keine Frames), obwohl ein Call Ton liefern sollte (T4)
+    @Published private(set) var callSilent = false
+    /// Freigabe für den eigenen Agenten (D-006)
+    @Published private(set) var agentShare: AgentShareState = .never
+    /// Strengeres Profil gewählt, aber noch nicht überall durchgesetzt (Freigabe, `tell.db`-Kopie, Audio-Ordner).
+    /// Solange gesetzt, zeigt die Metazeile keinen bestätigten Schutz, sondern diesen Satz.
+    @Published private(set) var protectionPending: String?
+    /// Mail-Entwurf nach dem Call (T8), steht in der Schublade
+    @Published private(set) var followUp: FollowUpDraft?
+    /// Meeting-Sekunde, ab der gerade abgespielt wird (nur „Mit Audio“)
+    @Published private(set) var playingFrom: Double?
+    /// Beleg-Karte im Dokument (Klick auf Zeile oder Zahl), nil = zu
+    @Published private(set) var evidenceFocus: EvidenceFocus?
+    /// Pegel je Spur für die Mini-Pegel im Kopf (vom Audio-Thread geschrieben, von der Ansicht gelesen)
+    let micLevel = MeetingLevel()
+    let systemLevel = MeetingLevel()
+
+    // MARK: Abhängigkeiten (im Selftest und Render ersetzt)
+    var transcribe: Transcribe = { _ in "" }
+    var makeCapture: MakeCapture = MeetingsController.liveCapture
+    var now: () -> Date = Date.init
+    var archiveStore = MeetingArchive()
+    /// schreibt das Journal während der Aufnahme im Hintergrund (koalesziert, D-022); Stopp, Schützen und Löschen
+    /// laufen über `saveNow`/`fence`/`exclusive` in derselben Reihenfolge
+    let journalWriter = MeetingJournalWriter()
+    /// Fertige Meetings je Profil: Standard in `tell.db` (Geräte-Sync), Lokal (POINT/Kunde) nur in `tell-protected.db`
+    var meetingDatabase = MeetingDatabase()
+    /// `tell.db` hat sich geändert: Geräte-Sync anstoßen (Lokal-Meetings lösen das nie aus)
+    var onSyncableChange: () -> Void = {}
+    /// „Enhance“: Apples On-Device-Modell, ohne Modell der deterministische Rückfall (Selftest: `ExtractiveEnricher`)
+    var enricher: any NoteEnricher = FoundationModelsEnricher()
+    var exportFolder: () -> URL = { MeetingExportLocation.folder() }
+    var ownerName = NSFullUserName().isEmpty ? "Ich" : NSFullUserName()
+    /// monotone Uhr für den Watchdog (Selftest: virtuelle Uhr)
+    var monotonic: @Sendable () -> Double = { ProcessInfo.processInfo.systemUptime }
+    /// Freier Platz am Zielvolume (Selftest: steuerbar)
+    var diskFree: () -> Int64? = { DiskSpace.free(at: TellHome.url) }
+    /// Lokale Spracherkennung bereit? Ohne Modell bleibt Start gesperrt (kein Online-Ersatz, P0 #9).
+    var recognitionReady: () -> Bool = { true }
+    var defaults: UserDefaults
+    /// wird aufgerufen, wenn ein Start aus dem Call-Hinweis das Fenster braucht
+    var onOpenWindow: () -> Void = {}
+    /// Liefert die Call-Spur gerade Ton? nil = aus der Call-Erkennung (Call-App mit offenem Mikrofon läuft)
+    var callAudioExpected: (() -> Bool)?
+    /// Freigaben für den eigenen Agenten (Selftest: Temp-Datei)
+    var agentShares = AgentShareStore()
+    /// Öffnet `mailto:` in der Mail-App. Tell sendet nie selbst.
+    var openURL: (URL) -> Bool = { NSWorkspace.shared.open($0) }
+    /// Audio-Datei einer Spur (nur „Mit Audio“), nil = kein Audio vorhanden
+    var audioFile: @MainActor (Meeting, AudioSource) -> URL? = MeetingsController.consentAudioFile
+    /// Abspielen ab Meeting-Sekunde (Selftest: nur zählen, nie Ton)
+    var playAudio: @MainActor (URL, Double) -> Bool = MeetingsController.playFromDisk
+    /// Datei und Sekunde in der Datei zur Meeting-Sekunde einer Spur (Zeitachse neben der WAV)
+    var audioLocation: @MainActor (Meeting, AudioSource, Double) -> (url: URL, offset: Double)? = MeetingsController.consentAudioLocation
+    /// ⌘Q wartet höchstens so lange auf die laufende Erkennung und den RAM-Puffer, der Rest bleibt als Lücke sichtbar
+    var terminationLimit: Double = 8
+
+    // MARK: Laufende Aufnahme
+    private var capture: (any MeetingCapture)?
+    private var micBuffer: MemoryOnlyAudioBuffer?
+    private var systemBuffer: MemoryOnlyAudioBuffer?
+    private var spools: [ConsentAudioSink] = []
+    private var pump: Task<Void, Never>?
+    private var journal: Task<Void, Never>?
+    private var watchdog: Task<Void, Never>?
+    private var micMeter: TrackMeter?
+    private var systemMeter: TrackMeter?
+    /// ungesicherte Änderung seit (monotone Sekunde)
+    private var dirtySince: Double?
+    /// Hintergrund-Write unterwegs: ältester darin enthaltener ungesicherter Stand und letzte Ticket-Nummer
+    private var inFlightSince: Double?
+    private var journalTicket = 0
+    private var segmentCounter = 0
+    private var noteCounter = 0
+    private var dismissedCall: String?
+    /// Call-Erkennung und Kalender liefern getrennt, `suggestion` ist ihre Vereinigung
+    private var callSuggestion: MeetingSuggestion?
+    private var upcomingEvent: CalendarEventCandidate?
+    /// weggeklickte oder schon mitgeschriebene Termine (je Termin-ID nie zweimal)
+    private var dismissedEvents: Set<String> = []
+    private var detectionTimer: Timer?
+    private var detecting = false
+    private var swaps = HotSwapTracker()
+    private var watchdogTicks = 0
+    /// Call-App mit offenem Mikrofon erkannt, während die Aufnahme läuft
+    private(set) var callAppActive = false
+    /// so lange darf die Call-Spur still sein, bevor `Call` orange wird
+    static let callSilenceAfter = 20.0
+    let cutter: PauseCutter = { var c = PauseCutter(); c.minChunk = 2.5; c.maxChunk = 6; return c }()
+    /// so oft schreibt das Journal höchstens (Änderungen sind spätestens nach 5 s dauerhaft)
+    static let journalInterval: Duration = .seconds(1)
+    /// ab so viel wartendem Audio zeigt die Ansicht „Text hängt … zurück“
+    static let backlogWarning = 7.0
+    /// so viele Erkennungsaufrufe liefen (Selftest)
+    private(set) var transcribeCalls = 0
+
+    static let profiles: [MeetingPrivacyProfile] = MeetingPrivacyProfile.publicCases
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+    }
+
+    var profile: MeetingPrivacyProfile {
+        meeting?.profile ?? (MeetingPrivacyProfile(rawValue: defaults.string(forKey: "meetingsProfile") ?? "") ?? .point).publicNormalized
+    }
+    var isRecording: Bool { session.isRecording }
+    var isFinished: Bool { session.phase == .finished }
+    var startedAt: Date? { isRecording || isFinished ? meeting?.startedAt : nil }
+
+    /// Meeting-Sekunde jetzt (vor dem Start 0, nach dem Ende die Dauer)
+    var elapsed: Double {
+        guard let m = meeting, let s = startedAt else { return 0 }
+        return max(0, (m.endedAt ?? now()).timeIntervalSince(s))
+    }
+
+    /// Löschen und nachträgliches Schützen über alle Ablagen, mit dauerhafter Nacharbeit (`MeetingCleanup`)
+    var cleanup: MeetingCleanup {
+        MeetingCleanup(archive: archiveStore, database: meetingDatabase, shares: agentShares, audioRoot: Self.audioRoot)
+    }
+
+    /// Übersicht ohne Meetings, deren Löschen noch nachgeholt wird (sie gelten als gelöscht)
+    func reloadArchive() {
+        let gone = cleanup.pendingDeletes()
+        archive = archiveStore.load().filter { !gone.contains($0.id) }
+    }
+
+    /// Beim Start der App: Klartext-Journale aus Phase 2 verschlüsseln, abgebrochene Meetings wiederherstellen
+    /// (Profil bleibt gebunden), Audio-Fristen anwenden.
+    @discardableResult
+    func recoverAfterLaunch() -> [Meeting] {
+        let migrated = archiveStore.migrateLegacy()
+        if migrated > 0 { NSLog("Tell Meetings: %d Journale verschlüsselt", migrated) }
+        // offene Löschungen und Schutz-Umzüge zuerst: ein halb gelöschtes Meeting darf nicht zurück in `tell.db`
+        let retried = cleanup.retryPending(except: isRecording ? meeting?.id : nil)
+        if retried.values.contains(where: \.standardChanged) { onSyncableChange() }
+        if let left = retried.first(where: { !$0.value.ok }) {
+            NSLog("Tell Meetings: Nacharbeit für %@ noch offen (%@)", left.key, left.value.failed.map(\.rawValue).joined(separator: ", "))
+        }
+        let r = archiveStore.recover(except: isRecording ? meeting?.id : nil)
+        reloadArchive()
+        // fertige Meetings in die Datenbank ihres Profils (idempotent, schreibt nur Änderungen). Offene Nacharbeit
+        // (Schützen, Sync-Löschen) bleibt draußen: ein altes Privat-Journal käme sonst zurück nach `tell.db`.
+        // Aufgabenliste unlesbar: Spiegeln ganz aussetzen (nie als „nichts offen“ werten).
+        guard let held = try? cleanup.heldFromMirroring() else {
+            NSLog("Tell Meetings: Nacharbeitsliste unlesbar, Spiegeln in die Datenbank ausgesetzt")
+            return r
+        }
+        for m in archive where m.endedAt != nil && !held.contains(m.id) { mirror(m) }
+        return r
+    }
+
+    /// Fertiges Meeting in `tell.db` bzw. `tell-protected.db` spiegeln. Das Journal bleibt die Quelle; scheitert die
+    /// Datenbank, geht nichts verloren (nächster Start holt es nach).
+    private func mirror(_ m: Meeting) {
+        guard m.endedAt != nil else { return }
+        do {
+            if try meetingDatabase.save(m) { onSyncableChange() }
+        } catch {
+            NSLog("Tell Meetings: Datenbank nicht geschrieben (%@)", String(describing: error))
+        }
+    }
+
+    /// Sync-Löschen dauerhaft merken (DeviceSync ruft das in der Transaktion vor dem Commit auf)
+    func recordSyncDeletes(_ ids: [String]) throws {
+        try cleanup.recordSyncDeletes(ids, exportFolder: exportFolder())
+    }
+
+    /// Geräte-Sync hat Standard-Meetings in `tell.db` geändert: ins Journal übernehmen. Das laufende (oder gerade
+    /// stoppende) Meeting und ein offenes Dokument mit ungesicherter Änderung bleiben unberührt (sie gehen mit der
+    /// nächsten Runde zurück). Gelöscht heißt hier dasselbe wie beim Löschen von Hand (Freigabe, Audio, Export,
+    /// Journal), aber erst nach der Schutzprüfung: lokal POINT/Kunde (Journal, `tell-protected.db`, offenes Schützen)
+    /// bleibt, nicht prüfbar (Journal unlesbar) wird aufgeschoben. Auch liegengebliebene Sync-Löschungen laufen hier.
+    func applySynced(upserted: [String], deleted: [String]) {
+        let busy = isRecording || finishing || dirtySince != nil || inFlightSince != nil || retranscribing ? meeting?.id : nil
+        let c = cleanup
+        let queued = c.pending().filter { $0.kind == .syncDelete }.map(\.meetingID)
+        for id in Set(deleted + queued).sorted() where id != busy && MeetingID.isSafe(id) {
+            // Schutzprüfung und Löschen ohne Hintergrund-Write dazwischen; gelöscht heißt danach gesperrt
+            let (verdict, o) = journalWriter.exclusive {
+                c.applySyncDelete(id, exportFolder: exportFolder()) { if meeting?.id == id { close() } }
+            }
+            if verdict == .proceed { journalWriter.fence(id) }
+            if o.standardChanged { onSyncableChange() }
+            if verdict == .unverifiable { NSLog("Tell Meetings: Sync-Löschen von %@ aufgeschoben (Schutz nicht prüfbar)", id) }
+            if !o.ok { NSLog("Tell Meetings: Sync-Löschen von %@ unvollständig, wird nachgeholt", id) }
+        }
+        // Aufgabenliste unlesbar: nichts aus `tell.db` ins Journal übernehmen (kommt mit der nächsten Runde wieder)
+        let held = (try? c.heldFromMirroring()) ?? Set(upserted)
+        for id in upserted where id != busy && MeetingID.isSafe(id) && !held.contains(id) {
+            guard let m = try? meetingDatabase.meeting(id), journalWriter.saveNow(m, archive: archiveStore) else { continue }
+            if meeting?.id == id, screen == .document { open(m) }
+        }
+        reloadArchive()
+    }
+
+    // MARK: Meeting anlegen, öffnen, schließen
+
+    func newMeeting() {
+        guard !isRecording else { screen = .document; return }
+        cancelRetranscribe()
+        let p = profile
+        let owner = Attendee(name: ownerName)
+        meeting = Meeting(id: Self.makeID(), title: "", startedAt: now(), profile: p, consent: .memoryOnly,
+                          owner: owner, attendees: [owner])
+        session = MeetingSessionState()
+        summary = nil
+        focusedSegment = nil
+        followUp = nil
+        drawer = nil
+        evidenceFocus = nil
+        tab = .notes
+        exportState = .idle
+        problem = nil
+        protectionPending = nil
+        noticeCopiedAt = nil
+        noteIDs = []; noteStamps = [:]; noteCounter = 0; segmentCounter = 0
+        visibleSegments = []
+        editorRevision += 1
+        refreshShare()
+        screen = .document
+    }
+
+    func open(_ m: Meeting) {
+        guard !isRecording else { return }
+        if retranscribingMeetingID != m.id { cancelRetranscribe() }
+        meeting = m
+        focusedSegment = nil
+        followUp = nil
+        drawer = nil
+        evidenceFocus = nil
+        stopPlayback()
+        var s = MeetingSessionState()
+        try? s.userStarted(consent: .memoryOnly)   // nur Zustand „fertig“ herstellen, es läuft nichts
+        s.userStopped()
+        session = s
+        mode = m.consent.mode
+        noteIDs = m.notes.map(\.id)
+        noteStamps = Dictionary(uniqueKeysWithValues: m.notes.map { ($0.id, NoteParagraphs.Stamp(typedAt: $0.typedAtOffset, editedAt: $0.editedAtOffset, text: $0.text)) })
+        noteCounter = m.notes.count + 1
+        exportState = .idle
+        problem = nil
+        protectionPending = cleanup.pending().contains { $0.meetingID == m.id && $0.kind == .protect }
+            ? Self.protectionNotice(failed: []) : nil
+        refreshSegments()
+        refreshAudioState()
+        editorRevision += 1
+        tab = .enhanced
+        refreshShare()
+        screen = .document
+        Task { await refreshSummary() }
+    }
+
+    /// Zur Übersicht. Ungesicherter Stand (gescheitertes Sichern oder ungesicherte Änderung): nur nach erfolgreichem
+    /// `commit`, sonst bleibt das Meeting offen und „Erneut sichern“ sichtbar.
+    func showList() {
+        guard !isRecording else { return }
+        if let m = meeting, isFinished {
+            if saveFailed || dirtySince != nil || inFlightSince != nil {
+                guard commit() else { holdUnsaved(Self.leaveUnsavedNotice); return }
+            } else if journalWriter.saveNow(m, archive: archiveStore) { mirror(m) }
+        }
+        reloadArchive()
+        screen = .list
+    }
+
+    /// Meeting bleibt offen, die Schublade mit „Erneut sichern“ ist sichtbar
+    private func holdUnsaved(_ notice: String) {
+        screen = .document
+        drawer = .transcript
+        problem = notice
+    }
+
+    static let leaveUnsavedNotice = "Das Meeting ist noch nicht gesichert. Tippe auf Erneut sichern."
+    static let quitUnsavedNotice = "Tell bleibt offen, weil das Meeting noch nicht gesichert ist. Tippe auf Erneut sichern."
+
+    /// Löschen heißt überall weg: Agenten-Freigabe (zuerst, damit kein Abruf mehr durchkommt), beide Datenbanken
+    /// (Text genullt), Journal, Audio unter jedem Profil und das exportierte Bundle. Ein offenes Meeting wird vorher
+    /// geschlossen (sonst sicherte „Zur Übersicht“ es neu). Gescheiterte Schritte bleiben als Aufgabe und laufen beim
+    /// nächsten Start erneut; „gelöscht“ gilt erst, wenn alles bestätigt ist.
+    @discardableResult
+    func delete(_ m: Meeting) -> Bool {
+        guard !(isRecording && meeting?.id == m.id) else {
+            problem = "Ein laufendes Meeting lässt sich erst nach dem Stoppen löschen."
+            return false
+        }
+        // Stopp läuft noch (`drain`): merken, `stop()` löscht direkt danach und schreibt das Meeting nie zurück
+        if finishing, meeting?.id == m.id {
+            deleteAfterStop.insert(m.id)
+            problem = "Wird gelöscht, sobald das Meeting fertig gestoppt ist."
+            return false
+        }
+        if retranscribingMeetingID == m.id { cancelRetranscribe() }
+        if meeting?.id == m.id { close() }
+        // ein laufender Hintergrund-Write ist danach fertig, jeder spätere für diese ID verworfen (nie wiederbelebt)
+        journalWriter.fence(m.id)
+        let o = journalWriter.exclusive { cleanup.delete(m.id, exportFolder: exportFolder()) }
+        if o.standardChanged { onSyncableChange() }
+        reloadArchive()
+        guard o.ok else {
+            problem = "Meeting nicht vollständig gelöscht (\(Self.stepNames(o.failed))). Tell versucht es beim nächsten Start erneut."
+            return false
+        }
+        return true
+    }
+
+    /// Offenes (fertiges) Meeting schließen, ohne es noch einmal zu sichern
+    private func close() {
+        stopPlayback()
+        cancelRetranscribe()
+        meeting = nil
+        audioAvailable = false; audioSummary = .none
+        session = MeetingSessionState()
+        summary = nil
+        focusedSegment = nil
+        followUp = nil
+        drawer = nil
+        evidenceFocus = nil
+        exportState = .idle
+        protectionPending = nil
+        dirtySince = nil
+        inFlightSince = nil
+        noteIDs = []; noteStamps = [:]
+        visibleSegments = []
+        editorRevision += 1
+        refreshShare()
+        screen = .list
+    }
+
+    static func stepNames(_ steps: [MeetingCleanup.Step]) -> String {
+        steps.map { step -> String in
+            switch step {
+            case .share: "Agenten-Freigabe"
+            case .database: "Datenbank"
+            case .journal: "Journal"
+            case .audio: "Audio"
+            case .export: "Export"
+            }
+        }.joined(separator: ", ")
+    }
+
+    /// Teilnehmer aus dem Kalender (Empfänger des Follow-ups)
+    func setAttendees(_ a: [Attendee], calendarTitle: String? = nil) {
+        guard var m = meeting else { return }
+        m.attendees = [m.owner] + a.filter { $0.name != m.owner.name }
+        if let calendarTitle { m.calendarEventTitle = calendarTitle }
+        meeting = m
+        if isRecording || isFinished { markDirty() }
+    }
+
+    func setTitle(_ t: String) {
+        guard meeting?.title != t else { return }
+        meeting?.title = t
+        if isRecording || isFinished { markDirty() }
+        if isFinished { commit() }
+    }
+
+    /// Vor dem Start frei wählbar, während der Aufnahme und danach nur strenger (nie POINT → Privat).
+    /// Strenger während oder nach der Aufnahme (Privat → POINT/Kunde) wirkt sofort und überall gleich: Freigabe
+    /// widerrufen, Journal mit dem Profil sichern, `tell.db`-Kopie raus (fertig: Fassung in `tell-protected.db`, der
+    /// Sync verteilt das Löschen), Audio in den Ordner des Profils (läuft die Aufnahme noch: nach dem Stopp).
+    /// Scheitert ein Schritt, bleibt er als Aufgabe und die Metazeile sagt, dass der Schutz noch nicht steht.
+    func setProfile(_ p: MeetingPrivacyProfile) {
+        guard var m = meeting else { return }
+        let from = m.profile
+        if isRecording || isFinished {
+            guard m.changeProfile(to: p) else { return }
+        } else {
+            m.profile = p
+        }
+        meeting = m
+        defaults.set(p.rawValue, forKey: "meetingsProfile")
+        guard isRecording || isFinished, from != m.profile else { return }
+        if isRecording { m.notes = notes }
+        markDirty()
+        let saved = commit()   // synchron nach allen älteren Hintergrund-Writes (`saveNow`)
+        let o = journalWriter.exclusive { cleanup.protect(m, audioReady: !isRecording, now: now()) }
+        refreshShare()
+        refreshAudioState()
+        if o.standardChanged { onSyncableChange() }
+        let failed = o.failed + (saved ? [] : [.journal])
+        if failed.isEmpty, !o.pendingNotSaved {
+            protectionPending = o.deferred.isEmpty ? nil : Self.protectionNotice(failed: [], deferredAudio: true)
+        } else {
+            protectionPending = Self.protectionNotice(failed: failed)
+            problem = protectionPending
+        }
+    }
+
+    static func protectionNotice(failed: [MeetingCleanup.Step], deferredAudio: Bool = false) -> String {
+        if deferredAudio { return "Geschützt, Audio zieht nach dem Stopp um" }
+        if failed.isEmpty { return "Schutz wird noch angewendet" }
+        return "Schutz noch nicht vollständig (\(stepNames(failed))), Tell versucht es erneut"
+    }
+
+    func canChoose(_ p: MeetingPrivacyProfile) -> Bool {
+        guard let m = meeting, isRecording || isFinished else { return true }
+        return m.profile.canChange(to: p)
+    }
+
+    var canReleaseToStandard: Bool {
+        guard let m = meeting, isFinished else { return false }
+        return m.profile.isLocalOnly
+    }
+
+    /// Bewusste Nutzer-Freigabe eines fertigen lokalen Meetings für den verschlüsselten Geräte-Sync.
+    func releaseToStandard() {
+        guard var m = meeting, isFinished, m.releaseToStandard() else { return }
+        meeting = m
+        let o = journalWriter.exclusive { cleanup.releaseToStandard(m, now: now()) }
+        if !o.ok {
+            problem = "Freigabe für den Abgleich war nicht vollständig (\(Self.stepNames(o.failed)))."
+        } else {
+            problem = nil
+        }
+        protectionPending = nil
+        refreshShare()
+        refreshAudioState()
+        reloadArchive()
+        if o.standardChanged { onSyncableChange() }
+    }
+
+    /// zuletzt kopierter § 201-StGB-Hinweis vor dem Start (für Einwilligungsprotokoll)
+    private var noticeCopiedAt: Date?
+
+    var noticeText: String { ConsentNotice.chatText(mode: mode, profile: profile) }
+
+    func copyNotice(to pb: NSPasteboard = .general) {
+        pb.clearContents()
+        pb.setString(noticeText, forType: .string)
+        noticeCopiedAt = now()
+    }
+
+    // MARK: Start und Stopp (nur auf Klick)
+
+    /// `channel` braucht nur „Mit Audio“: wie die anderen zugestimmt haben.
+    @discardableResult
+    func start(consentChannel channel: ConsentRecord.Channel? = nil) -> Bool {
+        cancelRetranscribe()
+        if meeting == nil || isFinished { newMeeting() }
+        guard var m = meeting, !isRecording else { return false }
+        let consent: ConsentRecord
+        switch mode {
+        case .memoryOnlyTranscript:
+            let given = channel != nil ? now() : noticeCopiedAt
+            let by: ConsentRecord.Channel = channel ?? (noticeCopiedAt != nil ? .chat : .none)
+            consent = ConsentRecord(mode: .memoryOnlyTranscript, givenAt: given, by: by, noticeText: noticeText)
+        case .consentAudio:
+            consent = ConsentRecord(mode: .consentAudio, givenAt: channel == nil ? nil : now(), by: channel ?? .none, noticeText: noticeText)
+        }
+        var s = session
+        do { try s.userStarted(consent: consent) } catch {
+            problem = "Mit Audio geht nur, wenn alle zugestimmt haben."
+            return false
+        }
+        guard recognitionReady() else {
+            problem = "Die Spracherkennung lädt noch. Gleich kannst du starten."
+            return false
+        }
+        // P0 #8: vor dem Start Platz für Journal (und Audio) prüfen
+        disk = DiskSpace.evaluate(diskFree())
+        if case .critical(let b) = disk {
+            problem = consent.mode == .consentAudio
+                ? "Zu wenig Speicher für Audio (\(DiskSpace.label(b))). Wähle Nur Text oder mach Platz frei."
+                : "Speicher fast voll (\(DiskSpace.label(b))). Mach Platz frei, damit Notizen gesichert werden."
+            return false
+        }
+        let mic = MemoryOnlyAudioBuffer(blockSeconds: 12), system = MemoryOnlyAudioBuffer(blockSeconds: 12)
+        let t0 = monotonic()
+        let mMeter = TrackMeter(startedAt: t0), sMeter = TrackMeter(startedAt: t0)
+        var micSink: any TrackSink = mic, systemSink: any TrackSink = system
+        spools = []
+        if consent.mode == .consentAudio {
+            do {
+                let dir = Self.audioDirectory(profile: m.profile, meetingID: m.id)
+                let a = try ConsentAudioSink(directory: dir.appendingPathComponent("mic", isDirectory: true), consent: consent)
+                let b = try ConsentAudioSink(directory: dir.appendingPathComponent("system", isDirectory: true), consent: consent)
+                spools = [a, b]
+                micSink = TeeSink(mic, a); systemSink = TeeSink(system, b)
+            } catch {
+                problem = "Audio-Ordner ließ sich nicht anlegen."
+                return false
+            }
+        }
+        micLevel.reset(); systemLevel.reset()
+        micSink = MeteredSink(MeetingLevelTap(micSink, level: micLevel, clock: monotonic), meter: mMeter, clock: monotonic)
+        systemSink = MeteredSink(MeetingLevelTap(systemSink, level: systemLevel, clock: monotonic), meter: sMeter, clock: monotonic)
+        let cap: any MeetingCapture
+        do {
+            cap = try makeCapture(micSink, systemSink)
+            cap.onRouteEvent = { [weak self] e in Task { @MainActor in self?.handleRoute(e) } }
+            try cap.start(session: s)
+        } catch {
+            spools.forEach { $0.discard() }
+            spools = []
+            problem = Self.describe(error)
+            return false
+        }
+        m.consent = consent
+        m.startedAt = now()
+        m.endedAt = nil
+        meeting = m
+        session = s
+        capture = cap
+        micBuffer = mic; systemBuffer = system
+        micMeter = mMeter; systemMeter = sMeter
+        micHealth = .ok; systemHealth = .ok
+        liveSignal = false
+        callSilent = false
+        problem = nil
+        // der Termin, zu dem gerade mitgeschrieben wird, meldet sich nach dem Stopp nicht noch einmal
+        if let e = upcomingEvent { dismissedEvents.insert(e.id) }
+        upcomingEvent = nil
+        callSuggestion = nil
+        suggestion = nil
+        drawer = nil
+        followUp = nil
+        evidenceFocus = nil
+        reconnecting = []
+        swaps = HotSwapTracker()
+        audioHalted = false
+        lastMoment = nil
+        watchdogTicks = 0
+        tab = .notes
+        // Profil, Modus und Start sind ab der ersten Sekunde dauerhaft gebunden (Recovery behält sie)
+        savedThrough = nil; saveFailed = false
+        commit()
+        pump = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(500))
+                guard let self, self.isRecording else { return }
+                await self.drain(force: false)
+            }
+        }
+        journal = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: Self.journalInterval)
+                guard let self, self.isRecording else { return }
+                if self.dirtySince != nil { self.commitInBackground() }
+            }
+        }
+        // eigener Takt, unabhängig von der Erkennung (die kann hängen)
+        watchdog = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(250))
+                guard let self, self.isRecording else { return }
+                self.checkTracks()
+            }
+        }
+        return true
+    }
+
+    /// Hinweis „Notizen starten“ (Klick): immer „Nur Text“, das aktuelle Profil, Fenster auf. Ein Kalendertermin gibt
+    /// Titel und Teilnehmer vor.
+    func startFromSuggestion() {
+        guard !isRecording else { onOpenWindow(); return }
+        let event = suggestion?.event
+        newMeeting()
+        if let event {
+            meeting?.title = event.title
+            setAttendees(event.attendees.map { Attendee(name: $0) }, calendarTitle: event.title)
+        }
+        mode = .memoryOnlyTranscript
+        start()
+        onOpenWindow()
+    }
+
+    /// `drainLimit`: höchstens so lange auf Erkennung und RAM-Puffer warten (⌘Q), nil = bis alles erkannt ist
+    func stop(summarize: Bool = true, drainLimit: Double? = nil) async {
+        guard isRecording, var m = meeting else { return }
+        finishing = true
+        session.userStopped()
+        let running = pump
+        pump?.cancel(); pump = nil
+        journal?.cancel(); journal = nil
+        watchdog?.cancel(); watchdog = nil
+        capture?.stop()
+        await finishRecognition(after: running, limit: drainLimit)
+        micBuffer?.purge(); systemBuffer?.purge()
+        micBuffer = nil; systemBuffer = nil
+        for s in spools { s.finalize() }   // WAV abschließen, Zeitachse daneben sichern
+        spools = []
+        // während der Aufnahme strenger geworden: Audio jetzt (Dateien sind geschlossen) in den Ordner des Profils
+        if let r = journalWriter.exclusive({ cleanup.retryPending(only: m.id, kinds: [.protect]) }).first?.value {
+            if r.standardChanged { onSyncableChange() }
+            protectionPending = r.ok ? nil : Self.protectionNotice(failed: r.failed)
+        }
+        if deleteAfterStop.contains(m.id) { return finishStop(deleting: m) }
+        m = meeting ?? m
+        m.endedAt = now()
+        m.markers += capture?.markers ?? []
+        capture = nil
+        m.notes = NoteParagraphs.notes(ids: noteIDs, stamps: noteStamps)
+        m.title = MeetingTitle.make(current: m.title, calendarTitle: m.calendarEventTitle, attendees: m.attendees,
+                                    owner: m.owner, segments: m.segments)
+        meeting = m
+        micMeter = nil; systemMeter = nil
+        micHealth = .ok; systemHealth = .ok
+        liveSignal = false
+        callSilent = false
+        callAppActive = false
+        backlog = 0
+        reconnecting = []
+        commit()   // Stopp wartet auf den letzten Commit
+        if summarize { await refreshSummary() }
+        if deleteAfterStop.contains(m.id) { return finishStop(deleting: m) }
+        finishing = false
+        tab = .enhanced
+        refreshShare()
+        refreshAudioState()
+        reloadArchive()
+    }
+
+    /// Während des Stopps gelöscht: Aufnahme-Reste abräumen, nichts mehr sichern, dann wie von Hand löschen
+    private func finishStop(deleting m: Meeting) {
+        deleteAfterStop.remove(m.id)
+        capture = nil
+        micMeter = nil; systemMeter = nil
+        micHealth = .ok; systemHealth = .ok
+        liveSignal = false
+        callSilent = false
+        callAppActive = false
+        backlog = 0
+        reconnecting = []
+        finishing = false
+        problem = nil
+        delete(m)
+    }
+
+    /// Laufende Erkennung der Pumpe abwarten, dann den RAM-Puffer ganz erkennen. Mit `limit` höchstens so lange: was
+    /// dann noch nicht erkannt ist (laufendes Stück, Rest im Puffer), bleibt als Lücke sichtbar, nie still verloren.
+    private func finishRecognition(after running: Task<Void, Never>?, limit: Double?) async {
+        let work = Task { @MainActor [weak self] in
+            await running?.value
+            await self?.drain(force: true)
+        }
+        guard let limit else { return await work.value }
+        if await ChunkedPolish.withDeadline(ms: max(1, limit * 1000), { await work.value }) != nil { return }
+        markUnfinishedRecognitionAsGaps()
+    }
+
+    /// Laufende Erkennungsstücke und ungesicherte RAM-Pufferreste bei Fristablauf als Lücken vermerken.
+    private func markUnfinishedRecognitionAsGaps() {
+        for c in recognizing.values.sorted(by: { $0.t0 < $1.t0 }) {
+            recordGap(t0: c.t0, t1: c.t1, source: c.source, cause: Self.quitGapCause)
+        }
+        recognizing = [:]
+        let tracks: [(MemoryOnlyAudioBuffer?, AudioSource)] = [(micBuffer, .microphone), (systemBuffer, .system(process: nil))]
+        for (buffer, source) in tracks {
+            guard let buffer else { continue }
+            for e in buffer.takeEvictions() { recordGap(t0: e.t0, t1: e.t1, source: source) }
+            while let chunk = buffer.takeBlock(force: true) {
+                if cutter.isSilent(chunk.samples) { continue }
+                recordGap(t0: chunk.t, t1: chunk.t + Double(chunk.samples.count) / 16_000, source: source, cause: Self.quitGapCause)
+            }
+        }
+    }
+
+    static let quitGapCause = "beim Beenden nicht mehr erkannt"
+
+    /// Stücke, deren Erkennung gerade läuft (⌘Q mit Frist: als Lücke vermerken, späte Antwort verwerfen)
+    private var recognizing: [Int: (t0: Double, t1: Double, source: AudioSource)] = [:]
+    private var recognizeKey = 0
+
+    /// RAM-Puffer an Pausen abholen, erkennen, als Segment anhängen. Audio ist danach überschrieben.
+    func drain(force: Bool) async {
+        let tracks: [(MemoryOnlyAudioBuffer?, AudioSource)] = [(micBuffer, .microphone), (systemBuffer, .system(process: nil))]
+        for (buffer, source) in tracks {
+            guard let buffer else { continue }
+            for e in buffer.takeEvictions() { recordGap(t0: e.t0, t1: e.t1, source: source) }
+            while let chunk = force ? buffer.takeBlock(force: true) : buffer.takeChunk(cut: cutter.cut) {
+                if cutter.isSilent(chunk.samples) { continue }
+                transcribeCalls += 1
+                recognizeKey += 1
+                let key = recognizeKey
+                recognizing[key] = (chunk.t, chunk.t + Double(chunk.samples.count) / 16_000, source)
+                let text: String
+                do { text = try await transcribe(chunk.samples) } catch {
+                    guard recognizing.removeValue(forKey: key) != nil else { continue }
+                    // Text fehlt hier: als Lücke markieren (nie still verlieren). „Audio lokal gesichert“ nur, wenn die
+                    // Spur diese Stelle nachweislich in der Datei hat.
+                    let t1 = chunk.t + Double(chunk.samples.count) / 16_000
+                    recordGap(t0: chunk.t, t1: t1, source: source,
+                              cause: audioConfirmed(source, through: t1) ? "Erkennung fehlgeschlagen, Audio lokal gesichert" : "Erkennung fehlgeschlagen")
+                    continue
+                }
+                // beim Beenden schon als Lücke vermerkt: späte Antwort verwerfen
+                guard recognizing.removeValue(forKey: key) != nil else { continue }
+                let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !clean.isEmpty else { continue }
+                append(source: source, t0: chunk.t, t1: chunk.t + Double(chunk.samples.count) / 16_000, text: clean)
+            }
+        }
+    }
+
+    func append(source: AudioSource, t0: Double, t1: Double, text: String) {
+        guard var m = meeting else { return }
+        segmentCounter += 1
+        let attribution: SpeakerAttribution
+        switch source {
+        case .microphone: attribution = SpeakerAttribution(speakerId: "owner", label: m.owner.name, status: .ownerAssumed, evidence: "Mikrofonspur")
+        case .system: attribution = SpeakerAttribution(speakerId: "system-A", label: "Gegenüber", status: .unknown, evidence: "Systemaudio")
+        case .room: attribution = SpeakerAttribution(speakerId: "room", label: "Raum", status: .unknown, evidence: "Raum-Aufnahme")
+        }
+        let seg = TranscriptSegment(id: String(format: "s%03d", segmentCounter), source: source, attribution: attribution,
+                                    t0: t0, t1: t1, text: text)
+        let i = m.segments.firstIndex { $0.t0 > t0 } ?? m.segments.endIndex
+        m.segments.insert(seg, at: i)
+        meeting = m
+        refreshSegments()
+        markDirty()
+    }
+
+    /// Steht das Audio dieser Spur bis `t1` wirklich in der Datei? (Spool jetzt schreiben, dann zählen)
+    private func audioConfirmed(_ source: AudioSource, through t1: Double) -> Bool {
+        let i = source == .microphone || source == .room ? 0 : 1
+        guard spools.indices.contains(i), !spools[i].isHalted else { return false }
+        let spool = spools[i].spool
+        spool.flushNow()
+        return !spool.writeFailed && Double(spool.writtenSamples) / 16_000 >= t1 - 0.05
+    }
+
+    /// RAM-Grenze erreicht (Audio verdrängt) oder Erkennung gescheitert: Zeitraum bleibt als Lücke sichtbar. Die Spur
+    /// steht in der Marke, damit die Nachtranskription genau diese Spur prüft.
+    private func recordGap(t0: Double, t1: Double, source: AudioSource, cause: String? = nil) {
+        guard var m = meeting else { return }
+        let track: CaptureRouteEvent.Track = source == .microphone || source == .room ? .microphone : .system
+        let span = "Text fehlt von \(MeetingTime.label(t0)) bis \(MeetingTime.label(t1))" + MeetingAudioRecovery.gapLabel(track)
+        m.markers.append(TimelineMarker(kind: .gap, t: t0, detail: cause.map { "\(span) (\($0))" } ?? span))
+        meeting = m
+        problem = "Text fehlt von \(MeetingTime.label(t0)) bis \(MeetingTime.label(t1))."
+        markDirty()
+    }
+
+    // MARK: Journal (P0 #3) und Watchdog (P0 #1)
+
+    private func markDirty() { if dirtySince == nil { dirtySince = monotonic() } }
+
+    /// Aktuellen Stand (Text, Notizen, Zeitanker, Profil, Modus) jetzt dauerhaft sichern: synchron, nach allen älteren
+    /// Hintergrund-Writes, ein wartender älterer Stand wird verworfen (Stopp, Schützen, Titel, fertige Meetings).
+    @discardableResult
+    func commit() -> Bool {
+        guard var m = meeting else { return false }
+        if isRecording { m.notes = notes }
+        let through = elapsed
+        journalTicket += 1
+        let ok = journalWriter.saveNow(m, archive: archiveStore)
+        if ok {
+            savedThrough = max(savedThrough ?? 0, through)
+            dirtySince = nil
+            inFlightSince = nil
+            saveFailed = false
+            if !isRecording { mirror(m) }
+        } else {
+            saveFailed = true
+            markDirty()   // nicht verloren: der nächste Takt (oder „Erneut sichern“) schreibt den Stand erneut
+        }
+        return ok
+    }
+
+    /// Journal-Takt während der Aufnahme: Schnappschuss nehmen (billig, Copy-on-Write) und im Hintergrund schreiben.
+    /// JSON, AES-GCM und fsync laufen nie auf dem Main-Thread; kommt der nächste Takt vor dem Write, zählt nur er.
+    func commitInBackground() {
+        guard var m = meeting else { return }
+        if isRecording { m.notes = notes }
+        let through = elapsed
+        let since = dirtySince ?? monotonic()
+        inFlightSince = min(inFlightSince ?? since, since)
+        dirtySince = nil
+        journalTicket += 1
+        let ticket = journalTicket
+        let id = m.id
+        journalWriter.enqueue(m, archive: archiveStore) { [weak self] result in
+            Task { @MainActor in self?.journalWritten(result, meetingID: id, ticket: ticket, through: through, since: since) }
+        }
+    }
+
+    /// Rückmeldung eines Hintergrund-Writes. Zuerst aussortieren, was nicht mehr zählt: anderes (oder kein) Meeting
+    /// offen, oder ein neuerer Write (Takt oder `commit`) wurde seitdem ausgelöst. Sonst setzte ein verspätetes
+    /// „geschrieben“ `saveFailed` zurück, obwohl der neuere Stand gescheitert ist.
+    private func journalWritten(_ result: MeetingJournalWriter.Result, meetingID: String, ticket: Int, through: Double, since: Double) {
+        guard meeting?.id == meetingID, ticket == journalTicket else { return }
+        switch result {
+        case .written:
+            savedThrough = max(savedThrough ?? 0, through)
+            saveFailed = false
+            inFlightSince = nil
+        case .failed:
+            saveFailed = true
+            // zur Wiederholung vormerken: der nächste Takt schreibt den Stand erneut
+            dirtySince = min(dirtySince ?? since, since)
+            inFlightSince = nil
+        case .superseded, .fenced:
+            break
+        }
+    }
+
+    /// Muss ⌘Q warten (`applicationShouldTerminate` → `.terminateLater`)?
+    var hasTerminationWork: Bool {
+        isRecording || finishing || retranscribeTask != nil || dirtySince != nil || inFlightSince != nil || saveFailed
+    }
+
+    /// ⌘Q (`applicationShouldTerminate`, `.terminateLater`): nichts Ungesichertes verlieren, auch in „Nur Text“, wo das
+    /// Audio nur im RAM liegt. Laufendes Nachtragen abbrechen und sein Teilergebnis übernehmen. Laufendes Meeting regulär
+    /// stoppen: laufende Erkennung abwarten, RAM-Puffer ganz erkennen (zusammen höchstens `terminationLimit`, der Rest
+    /// wird Lücke), Audio und Zeitachse abschließen. Dann `commit` + `flush`. false = nicht gesichert: Tell bleibt offen,
+    /// das Meeting bleibt offen, „Erneut sichern“ sichtbar.
+    func prepareForTermination() async -> Bool {
+        let deadline = Date().addingTimeInterval(terminationLimit)
+        func left() -> Double { max(0.05, deadline.timeIntervalSinceNow) }
+        if let run = retranscribeTask {
+            run.cancel()
+            _ = await ChunkedPolish.withDeadline(ms: left() * 1000) { _ = await run.value }
+        }
+        while finishing, Date() < deadline { try? await Task.sleep(for: .milliseconds(20)) }
+        if finishing {
+            // laufender Stopp-Drain hängt über die Frist hinaus: offene Stücke und Pufferrest als Lücken sichern
+            markUnfinishedRecognitionAsGaps()
+            capture?.stop()
+            for s in spools { s.finalize() }
+            spools = []
+            if let id = meeting?.id,
+               let r = journalWriter.exclusive({ cleanup.retryPending(only: id, kinds: [.protect]) }).first?.value {
+                if r.standardChanged { onSyncableChange() }
+                protectionPending = r.ok ? nil : Self.protectionNotice(failed: r.failed)
+            }
+            if let m = meeting, deleteAfterStop.contains(m.id) {
+                finishStop(deleting: m)
+                journalWriter.flush()
+                return true
+            }
+            if var m = meeting {
+                m.endedAt = m.endedAt ?? now()
+                m.markers += capture?.markers ?? []
+                capture = nil
+                m.notes = NoteParagraphs.notes(ids: noteIDs, stamps: noteStamps)
+                meeting = m
+                markDirty()
+            }
+        } else if isRecording {
+            await stop(summarize: false, drainLimit: left())
+        }
+        let ok = saveBeforeExit()
+        if !ok { holdUnsaved(Self.quitUnsavedNotice) }
+        return ok
+    }
+
+    /// Letzte Sicherung, synchron (auch `applicationWillTerminate`). Läuft die Aufnahme noch (Beenden ohne Rückfrage),
+    /// Audio und Zeitachse abschließen; der nächste Start stellt das Meeting als „wiederhergestellt“ her. Ungesicherten
+    /// Stand ins Journal, dann jeden noch wartenden Hintergrund-Schnappschuss schreiben.
+    /// Rückgabe: der letzte Stand ist gesichert (oder es gab nichts zu sichern).
+    @discardableResult
+    func saveBeforeExit() -> Bool {
+        var ok = true
+        if isRecording {
+            capture?.stop()
+            for s in spools { s.finalize() }
+        }
+        if meeting != nil, isRecording || finishing || dirtySince != nil || inFlightSince != nil || saveFailed { ok = commit() }
+        journalWriter.flush()
+        return ok
+    }
+
+    /// „Erneut sichern“ nach einem gescheiterten Schreiben (fertiges Meeting)
+    @discardableResult
+    func retrySave() -> Bool {
+        let ok = commit()
+        if ok, [Self.unsavedNotice, Self.leaveUnsavedNotice, Self.quitUnsavedNotice].contains(problem) { problem = nil }
+        return ok
+    }
+
+    static let unsavedNotice = "Der nachgetragene Text ist noch nicht gesichert. Tippe auf Erneut sichern."
+
+    /// Ältester ungesicherter Stand in Sekunden (Selftest: muss ≤ 5 s bleiben). Ein Write unterwegs zählt als ungesichert.
+    var unsavedAge: Double {
+        let oldest = [dirtySince, inFlightSince].compactMap { $0 }.min()
+        return oldest.map { monotonic() - $0 } ?? 0
+    }
+
+    func checkTracks() {
+        let now = monotonic()
+        // Speicher alle 5 s (jeder 20. Takt), nicht im Audio-Pfad
+        if watchdogTicks % 20 == 0 { checkDisk() }
+        watchdogTicks += 1
+        if let m = micMeter { let h = m.evaluate(now: now); if h != micHealth { micHealth = h; announce(trackWarning(.me, h)) } }
+        if let s = systemMeter { let h = s.evaluate(now: now); if h != systemHealth { systemHealth = h; announce(trackWarning(.them, h)) } }
+        backlog = max(micBuffer?.bufferedSeconds ?? 0, systemBuffer?.bufferedSeconds ?? 0)
+        let heard = (micMeter?.heardSignal ?? false) || (systemMeter?.heardSignal ?? false)
+        if heard != liveSignal { liveSignal = heard }
+        // Call-Spur still, obwohl ein Call läuft: nach 20 s wird `Call` orange (Pause im Gespräch ist kürzer)
+        let silentSince: Double? = switch systemHealth {
+        case .silent(let since, _): since
+        case .noFrames(let since): since
+        case .ok: nil
+        }
+        let expected = callAudioExpected?() ?? callAppActive
+        let mute = systemMeter != nil && expected && silentSince.map { now - $0 >= Self.callSilenceAfter } == true
+        if mute != callSilent {
+            callSilent = mute
+            if mute { announce("Call-Ton kommt nicht an") }
+        }
+    }
+
+    /// P0 #8: freien Platz bewerten. Unter der Reserve hält „Mit Audio“ das Schreiben an, Text läuft weiter.
+    func checkDisk() {
+        let d = DiskSpace.evaluate(diskFree())
+        if d != disk { disk = d }
+        if case .critical = d, !spools.isEmpty, !audioHalted {
+            for s in spools { s.haltWriting() }
+            audioHalted = true
+            guard var m = meeting else { return }
+            m.markers.append(TimelineMarker(kind: .gap, t: elapsed, detail: "Audio angehalten ab \(MeetingTime.label(elapsed)) (Speicher fast voll), Text läuft weiter"))
+            meeting = m
+            markDirty()
+            announce(DiskSpace.notice(d, recordingAudio: true))
+        }
+    }
+
+    // MARK: Hot-Swap (P0 #2)
+
+    /// Gerät einer Spur weg oder gewechselt: die andere Spur läuft weiter, die Lücke steht exakt im Transkript.
+    func handleRoute(_ e: CaptureRouteEvent) {
+        guard isRecording else { return }
+        switch e.phase {
+        case .lost:
+            reconnecting.insert(e.track)
+            announce("\(HotSwapTracker.name(e.track)) getrennt, Tell verbindet neu")
+        case .restored:
+            reconnecting.remove(e.track)
+            announce("\(HotSwapTracker.name(e.track)) wieder verbunden")
+        case .retrying: break
+        }
+        let new = swaps.handle(e)
+        guard !new.isEmpty, var m = meeting else { return }
+        m.markers.append(contentsOf: new)
+        meeting = m
+        markDirty()
+    }
+
+    /// Speicher-Zeile für die Kopfleiste: vor dem Start nur bei „Mit Audio“, während der Aufnahme immer
+    var diskNotice: (text: String, urgent: Bool)? {
+        let audio: Bool
+        if isRecording { audio = !spools.isEmpty && !audioHalted } else if !isFinished && mode == .consentAudio { audio = true } else { return nil }
+        guard let t = DiskSpace.notice(disk, recordingAudio: audio || audioHalted) else { return nil }
+        if case .critical = disk { return (t, true) }
+        return (t, false)
+    }
+
+    /// Lücken und Gerätewechsel für die Transkript-Spalte
+    var timelineMarkers: [TimelineMarker] {
+        (meeting?.markers ?? []).filter { $0.kind == .gap || $0.kind == .highlight }.sorted { $0.t < $1.t }
+    }
+
+    // MARK: Wichtiger Moment
+
+    /// 1 Klick im laufenden Meeting: Marker auf der Meeting-Zeit, sofort ins Journal
+    @discardableResult
+    func markMoment() -> TimelineMarker? {
+        guard isRecording, var m = meeting else { return nil }
+        let t = elapsed
+        // Doppelklick innerhalb von 2 s zählt einmal
+        if let last = m.markers.last(where: { $0.kind == .highlight }), t - last.t < 2 { return nil }
+        let marker = TimelineMarker(kind: .highlight, t: t, detail: "")
+        m.markers.append(marker)
+        meeting = m
+        lastMoment = t
+        markDirty()
+        commit()
+        announce("Wichtiger Moment bei \(MeetingTime.label(t)) markiert")
+        return marker
+    }
+
+    // MARK: Suche
+
+    /// Treffer über alle Meetings (lokal: auch POINT und Kunde, die App ist der Besitzer)
+    var searchResult: MeetingSearch.Result {
+        MeetingSearch.search(searchQuery, in: archive, includeProtected: true, limit: 40)
+    }
+
+    /// Treffer anklicken: Meeting öffnen und die Stelle im Transkript zeigen
+    func open(_ hit: MeetingSearch.Hit) {
+        guard let m = archive.first(where: { $0.id == hit.meetingId }) ?? archiveStore.meeting(hit.meetingId) else { return }
+        open(m)
+        if hit.field == .transcript, let id = hit.refId {
+            transcriptVisible = true
+            focusedSegment = id
+        } else if hit.field == .note || hit.field == .highlight {
+            tab = .notes
+        }
+    }
+
+    /// Ruhiger Satz je Spurzustand (nil = alles gut)
+    func trackWarning(_ role: SpeakerRole, _ h: TrackHealth) -> String? {
+        switch (role, h) {
+        case (_, .ok): return nil
+        case (.me, .noFrames), (.room, .noFrames): return "Mikrofon liefert keine Daten"
+        case (.me, .silent), (.room, .silent): return "Mikrofon liefert nur Stille"
+        case (.them, .noFrames): return "Systemton liefert keine Daten"
+        case (.them, .silent): return "Systemton gerade still"
+        }
+    }
+
+    /// Die eine Zeile, die die Kopfleiste zeigt (Mikrofon zuerst, es ist die eigene Stimme)
+    var trackNotice: (text: String, urgent: Bool, role: SpeakerRole)? {
+        guard isRecording else { return nil }
+        if reconnecting.contains(.microphone) { return ("Mikrofon getrennt, Tell verbindet das neue Gerät", true, .me) }
+        if reconnecting.contains(.system) { return ("Tonausgabe gewechselt, Tell verbindet neu", true, .them) }
+        if let t = trackWarning(.me, micHealth) { return (t, true, .me) }
+        return nil
+    }
+
+    private func announce(_ text: String?) {
+        guard let text, let app = NSApp else { return }
+        NSAccessibility.post(element: app, notification: .announcementRequested,
+                             userInfo: [.announcement: text, .priority: NSAccessibilityPriorityLevel.high.rawValue])
+    }
+
+    private func refreshSegments() {
+        visibleSegments = TurnMerger.effective(TurnMerger.merge(meeting?.segments ?? []))
+    }
+
+    // MARK: Notizen
+
+    /// Editor meldet seine Absätze; Rückgabe: ID je Absatz (der Editor setzt sie als Attribut).
+    func editorChanged(_ paragraphs: [NoteParagraphs.Paragraph]) -> [String] {
+        let t = isRecording || isFinished ? elapsed : 0
+        let r = NoteParagraphs.reconcile(paragraphs, stamps: noteStamps, now: t) { [self] in
+            noteCounter += 1
+            return "n\(noteCounter)"
+        }
+        noteIDs = r.ids
+        if r.stamps != noteStamps { noteStamps = r.stamps; markDirty() }
+        if isFinished, var m = meeting {
+            m.notes = NoteParagraphs.notes(ids: r.ids, stamps: r.stamps)
+            meeting = m
+            if dirtySince != nil { commit() }
+        }
+        return r.ids
+    }
+
+    var notes: [MeetingNote] { NoteParagraphs.notes(ids: noteIDs, stamps: noteStamps) }
+
+    func refreshSummary() async {
+        guard var m = meeting, isFinished else { return }
+        summarizing = true
+        defer { summarizing = false }
+        if MeetingTitle.isPlaceholder(m.title) {
+            let better = MeetingTitle.make(current: m.title, calendarTitle: m.calendarEventTitle,
+                                           attendees: m.attendees, owner: m.owner, segments: m.segments)
+            if better != m.title {
+                m.title = better
+                meeting = m
+                markDirty()
+                commit()
+            }
+        }
+        summary = try? await HybridSynthesizer(enricher: enricher).synthesize(m)
+    }
+
+    func reveal(_ segmentId: String) {
+        drawer = .transcript
+        focusedSegment = segmentId
+    }
+
+    struct EvidenceFocus: Equatable {
+        /// Zeile im Dokument, unter der die Karte steht
+        var anchor: String
+        var evidence: Evidence
+        /// angeklickte Zahl (wird im Originalsatz hervorgehoben)
+        var number: String?
+    }
+
+    /// Beleg-Karte öffnen (gleiche Zeile und Zahl noch einmal: schließen). Ist das Transkript offen, scrollt es mit.
+    func showEvidence(_ e: Evidence, anchor: String, number: String? = nil) {
+        let f = EvidenceFocus(anchor: anchor, evidence: e, number: number)
+        if evidenceFocus == f { evidenceFocus = nil; return }
+        evidenceFocus = f
+        focusedSegment = e.segmentId
+    }
+
+    func closeEvidence() { evidenceFocus = nil }
+
+    /// Transkript-Schublade auf und zu (Knopf `Transkript`)
+    func toggleTranscript() { drawer = drawer == .transcript ? nil : .transcript }
+
+    /// Zuletzt gehörter Satz für die Zeile ganz unten
+    var lastHeard: TranscriptSegment? { visibleSegments.last }
+
+    func selectTab(_ t: Tab) {
+        tab = t
+        if t == .enhanced { Task { await refreshSummary() } }
+    }
+
+    // MARK: Export
+
+    func export() {
+        guard let m = meeting, let s = summary, isFinished else { return }
+        do {
+            let r = try GranolaBundleExporter.export(m, summary: s, to: exportFolder())
+            exportState = .done(r.url)
+            if journalWriter.saveNow(m, archive: archiveStore) { mirror(m) }
+        } catch {
+            exportState = .failed("Export ging nicht: \(error.localizedDescription)")
+        }
+    }
+
+    func revealExport() {
+        if case .done(let u) = exportState { NSWorkspace.shared.activateFileViewerSelecting([u]) }
+    }
+
+    // MARK: Kopf und Metazeile (T4): eine Zeile Wörter statt Steuer-Chips
+
+    struct MetaLine: Equatable {
+        /// nach dem Call: „37 min“
+        var duration: String?
+        /// Profil-Wort mit Menü dahinter: „POINT, nur lokal“
+        var profile: String
+        /// nur bei echtem Zustand: „Call-Ton kommt nicht an“, „Gesichert bis 01:20“
+        var status: String?
+        var warns = false
+        var text: String { [duration, profile, status].compactMap { $0 }.joined(separator: ", ") }
+    }
+
+    /// Profil in Worten (einheitliche Datenschutz-Sprache: Standard vs. Lokal)
+    var profileWords: String {
+        var w = profile.unifiedTitle
+        if mode == .consentAudio { w += ", Audio wird behalten" }
+        return w
+    }
+
+    var meta: MetaLine {
+        var m = MetaLine(duration: isFinished ? MeetingFormat.duration(elapsed) : nil, profile: profileWords)
+        if let p = protectionPending { m.status = p; m.warns = true; return m }
+        if isRecording {
+            if callSilent { m.status = "Call-Ton kommt nicht an"; m.warns = true }
+            else if saveFailed { m.status = "Speichern angehalten"; m.warns = true }
+            else if backlog >= Self.backlogWarning { m.status = "Text hängt \(Int(backlog.rounded())) s zurück" }
+            else if unsavedAge > Self.saveLagNotice, let t = savedThrough { m.status = "Gesichert bis \(MeetingTime.label(t))" }
+        } else if saveFailed {
+            m.status = "Nicht gesichert"; m.warns = true
+        }
+        if m.status == nil, isSharedWithAgent { m.status = "für deinen Agenten freigegeben" }
+        return m
+    }
+
+    /// „Gesichert bis“ erscheint erst, wenn die Sicherung so weit hinterherhängt
+    static let saveLagNotice = 5.0
+
+    /// Genau ein Primär-Knopf je Zustand
+    var primaryTitle: String {
+        if isRecording { return finishing ? "Wird fertig" : "Stoppen" }
+        return isFinished ? "Follow-up" : "Starten"
+    }
+
+    /// Text im Freigabe-Menü
+    var shareMenuTitle: String {
+        guard canShareWithAgent else { return "\(profile.shortTitle): nur auf diesem Mac" }
+        return isSharedWithAgent ? "Zugriff widerrufen" : "Für meinen Agenten freigeben"
+    }
+
+    // MARK: Follow-up (T8): nur Entwurf, Tell sendet nie
+
+    /// Entwurf bauen und in der Schublade zeigen
+    func showFollowUp() async {
+        guard let m = meeting, isFinished else { return }
+        if summary == nil { await refreshSummary() }
+        guard let s = summary else { return }
+        followUp = FollowUpDraft.make(meeting: m, summary: s)
+        drawer = .followUp
+    }
+
+    /// `In Mail öffnen`: übergibt nur einen `mailto:`-Entwurf an die Mail-App
+    @discardableResult
+    func openFollowUpInMail() -> Bool {
+        guard let u = followUp?.mailto else { return false }
+        return openURL(u)
+    }
+
+    /// `Kopieren`: nur per Klick
+    func copyFollowUp(to pb: NSPasteboard = .general) {
+        guard let d = followUp else { return }
+        pb.clearContents()
+        pb.setString("\(d.subject)\n\n\(d.body)", forType: .string)
+    }
+
+    // MARK: Agent-Freigabe (D-006)
+
+    /// POINT und Kunde bleiben lokal, nie freigebbar
+    var canShareWithAgent: Bool { meeting.map(AgentShareStore.canShare) ?? false }
+    var isSharedWithAgent: Bool { if case .shared = agentShare { true } else { false } }
+
+    func refreshShare() { agentShare = meeting.map { agentShares.state($0.id) } ?? .never }
+
+    /// Freigeben: erst sichern (der Agent liest das Journal), dann eintragen. Vor dem Start gibt es nichts zu lesen.
+    @discardableResult
+    func shareWithAgent() -> Bool {
+        guard let m = meeting, isRecording || isFinished, AgentShareStore.canShare(m) else { return false }
+        commit()
+        let ok: Bool
+        if case .success = agentShares.share(m, at: now()) { ok = true } else { ok = false }
+        refreshShare()
+        if ok { announce("Für deinen Agenten freigegeben") }
+        return ok
+    }
+
+    /// Widerruf wirkt sofort: jeder weitere Abruf des Agenten bekommt `access_revoked`
+    @discardableResult
+    func revokeAgentShare() -> Bool {
+        guard let m = meeting else { return false }
+        let ok = agentShares.revoke(m.id, at: now())
+        refreshShare()
+        if ok { announce("Zugriff widerrufen") }
+        return ok
+    }
+
+    // MARK: Belege abspielen (nur „Mit Audio“)
+
+    /// Liegt Audio zum offenen Meeting? Gecacht (`refreshAudioState`), nie je Render im Dateisystem nachsehen.
+    func hasAudio() -> Bool { audioAvailable }
+
+    @Published private(set) var audioAvailable = false
+    /// Audio-Köpfe des offenen Meetings (Ende über beide Spuren), für das Angebot „aus Audio nachtragen“
+    private(set) var audioSummary: MeetingAudioRecovery.AudioSummary = .none
+
+    /// Audio-Stand neu lesen: beim Öffnen, nach dem Stopp, nach dem Schützen (Ordner zieht um), nach dem Nachtragen.
+    /// Liest nur Verzeichnis und WAV-Köpfe, einmal je Anlass.
+    func refreshAudioState() {
+        guard let m = meeting, m.consent.mode == .consentAudio, !isRecording else {
+            audioAvailable = false; audioSummary = .none; return
+        }
+        audioAvailable = audioFile(m, .microphone) != nil || audioFile(m, .system(process: nil)) != nil
+        audioSummary = audioAvailable ? MeetingAudioRecovery.summary(m, audioRoot: Self.audioRoot) : .none
+    }
+
+    // MARK: Nachtranskription aus dem Audio (D-022)
+
+    /// Meeting, dessen Audio gerade nachgetragen wird (nil = keins)
+    @Published private(set) var retranscribingMeetingID: String?
+    /// Fortschritt 0…1 des laufenden Nachtragens
+    @Published private(set) var retranscribeProgress: Double = 0
+    private var retranscribeTask: Task<Int?, Never>?
+
+    /// läuft das Nachtragen für das offene Meeting
+    var retranscribing: Bool { retranscribingMeetingID != nil && retranscribingMeetingID == meeting?.id }
+
+    /// Fertiges „Mit Audio“-Meeting, dem Text fehlt (offene Lücke, kein Transkript, oder abgestürzt mit längerem Audio)
+    var canRetranscribe: Bool {
+        guard let m = meeting, isFinished, !finishing, !retranscribing else { return false }
+        return MeetingAudioRecovery.canRecover(m, audio: audioSummary)
+    }
+
+    /// Fehlende Stellen aus `audio/<profil>/<id>/{mic,system}` neu erkennen, mit Tells Erkennung auf diesem Mac (auch
+    /// POINT/Kunde, nie Cloud). Nur neue Segmente kommen dazu, in den Stand von jetzt: Notizen, Titel, Profil, Zeitanker
+    /// und was inzwischen per Sync gelöscht wurde, bleiben. Abbrechbar (`cancelRetranscribe`, Öffnen, Start, Löschen).
+    /// Rückgabe: neue Segmente, nil = nichts gemacht.
+    @discardableResult
+    func retranscribeFromAudio() async -> Int? {
+        guard let m = meeting, isFinished, !finishing, m.consent.mode == .consentAudio else { return nil }
+        // ein abgebrochener Lauf übernimmt noch sein Teilergebnis: nie zwei Läufe auf demselben Stand
+        guard retranscribeTask == nil else {
+            if retranscribingMeetingID != m.id { problem = "Das vorige Nachtragen endet gerade. Gleich kannst du es erneut versuchen." }
+            return nil
+        }
+        guard recognitionReady() else {
+            problem = "Die Spracherkennung lädt noch. Gleich kannst du es erneut versuchen."
+            return nil
+        }
+        problem = nil
+        retranscribingMeetingID = m.id
+        retranscribeProgress = 0
+        let task = Task { [weak self] () -> Int? in await self?.runRetranscribe(m) }
+        retranscribeTask = task
+        let n = await task.value
+        if retranscribeTask == task { retranscribingMeetingID = nil; retranscribeTask = nil }
+        if n != nil { refreshAudioState() }
+        return n
+    }
+
+    /// Laufendes Nachtragen beenden; Erkanntes wird eingetragen, der Rest bleibt offen. Der Lauf bleibt registriert, bis
+    /// er wirklich endet und sein Teilergebnis auf dem MainActor übernommen hat (`retranscribeFromAudio` gibt ihn frei).
+    func cancelRetranscribe() {
+        retranscribeTask?.cancel()
+    }
+
+    private func runRetranscribe(_ m: Meeting) async -> Int? {
+        let id = m.id
+        let progress: MeetingAudioRecovery.Progress = { [weak self] p in
+            Task { @MainActor in if self?.retranscribingMeetingID == id { self?.retranscribeProgress = p } }
+        }
+        let r: MeetingAudioRecovery.Outcome
+        do {
+            r = try await MeetingAudioRecovery.retranscribe(m, audioRoot: Self.audioRoot, onDevice: true, progress: progress,
+                                                            transcribe: transcribe)
+        } catch MeetingAudioRecovery.Failure.notOnDevice(let p) {
+            problem = "\(p.shortTitle): Nachtragen nur mit der Erkennung auf diesem Mac."
+            return nil
+        } catch {
+            problem = (error as? LocalizedError)?.errorDescription ?? "Nachtragen ging nicht."
+            return nil
+        }
+        // inzwischen geschlossen, ein anderes Meeting offen oder gelöscht: nichts zurückschreiben
+        guard var cur = meeting, cur.id == id, !journalWriter.isFenced(id) else { return nil }
+        if !r.added.isEmpty || !r.resolved.isEmpty || !r.opened.isEmpty {
+            cur = MeetingAudioRecovery.apply(r, to: cur)
+            meeting = cur
+            refreshSegments()
+            markDirty()
+            guard commit() else {
+                // ungesicherter Stand bleibt sichtbar und vorgemerkt, „Erneut sichern“ schreibt ihn
+                problem = Self.unsavedNotice
+                return r.added.count
+            }
+        }
+        problem = Self.retranscribeNotice(r)
+        if !r.added.isEmpty { await refreshSummary() }
+        return r.added.count
+    }
+
+    /// Ehrliche Rückmeldung nach dem Nachtragen, nil = alles nachgetragen
+    static func retranscribeNotice(_ r: MeetingAudioRecovery.Outcome) -> String? {
+        var parts: [String] = []
+        if r.cancelled {
+            parts.append(r.added.isEmpty ? "Nachtragen abgebrochen, die Lücken bleiben offen." : "Nachtragen abgebrochen. Erkanntes ist eingetragen, der Rest bleibt offen.")
+        } else if r.failedChunks > 0 {
+            let places = r.failedChunks == 1 ? "an einer Stelle" : "an \(r.failedChunks) Stellen"
+            parts.append(r.added.isEmpty ? "Die Erkennung im Audio ging \(places) nicht." : "Die Erkennung im Audio ging \(places) nicht, der Rest ist nachgetragen.")
+        } else if r.added.isEmpty {
+            parts.append("In den Lücken war keine Sprache zu erkennen.")
+        }
+        if let t = r.uncertainAfter {
+            parts.append("Nach dem Gerätewechsel bei \(MeetingTime.label(t)) ist unklar, wo das Audio liegt. Dort trägt Tell nichts ein.")
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " ")
+    }
+
+    /// Ab dem Beginn des Belegs abspielen (Spur des Sprechers). false = kein Audio, dann bleibt es beim Textbeleg.
+    @discardableResult
+    func play(_ e: Evidence) -> Bool {
+        guard let m = meeting else { return false }
+        let source = m.segment(e.segmentId)?.source ?? (e.speakerId == "owner" ? .microphone : .system(process: nil))
+        guard let hit = audioLocation(m, source, e.t0) ?? audioLocation(m, .microphone, e.t0) else { return false }
+        let ok = playAudio(hit.url, hit.offset)
+        playingFrom = ok ? e.t0 : nil
+        return ok
+    }
+
+    func stopPlayback() {
+        Self.player?.stop()
+        Self.player = nil
+        playingFrom = nil
+    }
+
+    private static var player: AVAudioPlayer?
+
+    static func playFromDisk(_ url: URL, _ t: Double) -> Bool {
+        guard let p = try? AVAudioPlayer(contentsOf: url) else { return false }
+        p.currentTime = max(0, min(t, p.duration - 0.1))
+        player?.stop()
+        player = p
+        return p.play()
+    }
+
+    /// Meeting-Sekunde → Datei und Dateiposition (Abschnitt aus `timeline.json`, Altdaten ab 0 aneinander)
+    static func consentAudioLocation(_ m: Meeting, _ source: AudioSource, _ t: Double) -> (url: URL, offset: Double)? {
+        MeetingAudioRecovery.locate(m, track: source == .microphone || source == .room ? "mic" : "system", at: t, audioRoot: audioRoot)
+    }
+
+    /// erste fertige WAV-Datei der Spur unter `data/meetings/audio/<profil>/<id>/<spur>`
+    static func consentAudioFile(_ m: Meeting, _ source: AudioSource) -> URL? {
+        let track = source == .microphone || source == .room ? "mic" : "system"
+        let dir = audioDirectory(profile: m.profile, meetingID: m.id).appendingPathComponent(track, isDirectory: true)
+        let files = ((try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? [])
+            .filter { $0.pathExtension == "wav" }.sorted { $0.lastPathComponent < $1.lastPathComponent }
+        return files.first
+    }
+
+    // MARK: Deep-Link (`tell://meeting/<id>/<seg>?rev=<n>`)
+
+    /// Öffnet das Meeting, klappt die Transkript-Schublade auf und hebt das Segment hervor. Mit Audio spielt es ab
+    /// dieser Stelle, ohne Audio zeigt es nur die Stelle. Während einer Aufnahme nur das laufende Meeting.
+    @discardableResult
+    func open(link: AgentShareStore.Link) -> Bool {
+        if isRecording, meeting?.id != link.meeting {
+            problem = "Während der Aufnahme bleibt dieses Meeting offen."
+            return false
+        }
+        if meeting?.id != link.meeting || !(isRecording || isFinished) {
+            reloadArchive()
+            guard let m = archive.first(where: { $0.id == link.meeting }) ?? archiveStore.meeting(link.meeting) else {
+                problem = "Dieses Meeting gibt es auf diesem Mac nicht."
+                return false
+            }
+            open(m)
+        }
+        screen = .document
+        drawer = .transcript
+        onOpenWindow()
+        guard let id = link.segment, let m = meeting, let seg = m.segment(id) else { return true }
+        // vermutetes Echo zeigt auf das Original, das im Transkript steht
+        var target = seg
+        for f in seg.flags { if case .suspectedEcho(let of) = f, let o = m.segment(of) { target = o } }
+        focusedSegment = target.id
+        if hasAudio() { play(Evidence(segment: target, quote: target.text)) }
+        return true
+    }
+
+    // MARK: Call-Erkennung (nur Vorschlag)
+
+    /// Prozessliste auswerten. Darf `suggestion` setzen, nie eine Aufnahme starten.
+    func observe(processes: [(bundleID: String, runningInput: Bool)], selfBundleID: String? = Bundle.main.bundleIdentifier) {
+        if let d = dismissedCall, !processes.contains(where: { $0.bundleID == d && $0.runningInput }) { dismissedCall = nil }
+        let s = CallDetectionPolicy.suggestion(processes: processes.filter { $0.bundleID != dismissedCall }, selfBundleID: selfBundleID)
+        // Call läuft während der Aufnahme: nach dem Stoppen nicht noch einmal fragen
+        guard !isRecording else {
+            callAppActive = CallDetectionPolicy.suggestion(processes: processes, selfBundleID: selfBundleID) != nil
+            if let s { dismissedCall = s.bundleID }
+            callSuggestion = nil
+            if suggestion != nil { suggestion = nil }
+            return
+        }
+        callSuggestion = s
+        updateSuggestion()
+    }
+
+    /// Kalendertermine auswerten (lokal gelesen, `LocalCalendarMonitor`). Darf `suggestion` setzen, nie eine Aufnahme
+    /// starten (§ 201 StGB): Mikrofon und Systemaudio öffnen sich erst mit dem Klick auf „Notizen starten“.
+    func observe(events: [CalendarEventCandidate]) {
+        upcomingEvent = isRecording ? nil : CalendarDetectionPolicy.evaluateUpcoming(events: events, now: now(), dismissed: dismissedEvents)
+        updateSuggestion()
+    }
+
+    /// Call und Termin zu einem Hinweis: Call-App mit Termin-Titel, sonst der Termin allein
+    private func updateSuggestion() {
+        guard !isRecording else { return }
+        var s = callSuggestion ?? upcomingEvent.map(MeetingSuggestion.init(event:))
+        s?.event = upcomingEvent
+        if s != suggestion { suggestion = s }
+    }
+
+    func dismissSuggestion() {
+        if let id = suggestion?.bundleID, !id.isEmpty { dismissedCall = id }
+        if let e = suggestion?.event { dismissedEvents.insert(e.id) }
+        callSuggestion = nil
+        upcomingEvent = nil
+        suggestion = nil
+    }
+
+    /// Alle 3 s die Prozessliste lesen (öffnet kein Gerät). Nur in der laufenden App, nie im Selftest oder Render.
+    func startCallDetection() {
+        detectionTimer?.invalidate()
+        detectionTimer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.pollProcesses() }
+        }
+    }
+
+    private func pollProcesses() {
+        guard !detecting else { return }
+        detecting = true
+        Task.detached(priority: .utility) {
+            #if os(macOS)
+            let usage = CoreAudioProcesses.inputUsage()
+            #else
+            let usage: [(bundleID: String, runningInput: Bool)] = []
+            #endif
+            let list = usage.map { ($0.bundleID, $0.runningInput) }
+            await MainActor.run { [weak self] in
+                self?.detecting = false
+                self?.observe(processes: list.map { (bundleID: $0.0, runningInput: $0.1) })
+            }
+        }
+    }
+
+    // MARK: Hilfen
+
+    static func makeID() -> String { String(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(12)).lowercased() }
+
+    static var audioRoot: URL { TellHome.url.appendingPathComponent("data/meetings/audio", isDirectory: true) }
+
+    /// Audio-Ordner `audio/<profil>/<id>`. Eine ID, die einen Pfad bilden könnte, landet in einem leeren Platzhalter
+    /// statt außerhalb (Start lehnt sie ohnehin ab, `MeetingID.isSafe`).
+    static func audioDirectory(profile: MeetingPrivacyProfile, meetingID: String) -> URL {
+        audioRoot.appendingPathComponent(profile.rawValue, isDirectory: true)
+            .appendingPathComponent(MeetingID.isSafe(meetingID) ? meetingID : "_invalid", isDirectory: true)
+    }
+
+    /// Nach einem Absturz liegengebliebene `.wav.part` unter `audio/<profil>/<id>/{mic,system}` abschließen. Läuft beim
+    /// Start vor der Frist-Löschung und vor der Meeting-Wiederherstellung. Rückgabe: geheilte Dateien.
+    @discardableResult
+    static func recoverAudioOrphans() -> [URL] {
+        let root = TellHome.url.appendingPathComponent("data/meetings/audio", isDirectory: true)
+        let fm = FileManager.default
+        var healed: [URL] = []
+        for p in MeetingPrivacyProfile.allCases {
+            for meeting in (try? fm.contentsOfDirectory(at: root.appendingPathComponent(p.rawValue, isDirectory: true), includingPropertiesForKeys: nil)) ?? [] {
+                for track in ["mic", "system"] {
+                    healed += RecordingStore.recoverOrphans(in: meeting.appendingPathComponent(track, isDirectory: true))
+                }
+            }
+        }
+        if !healed.isEmpty { NSLog("Tell Meetings: %d abgebrochene Audiodateien abgeschlossen", healed.count) }
+        return healed
+    }
+
+    /// Einwilligungs-Audio nach Profilfrist löschen (beim Start der App und nach jedem Meeting).
+    static func sweepAudio(now: Date = Date()) {
+        let root = TellHome.url.appendingPathComponent("data/meetings/audio", isDirectory: true)
+        for p in MeetingPrivacyProfile.allCases {
+            let dir = root.appendingPathComponent(p.rawValue, isDirectory: true)
+            for meeting in (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? [] {
+                for track in ["mic", "system"] {
+                    let d = AudioRetention.sweep(directory: meeting.appendingPathComponent(track), profile: p,
+                                                 meetingTitle: meeting.lastPathComponent, now: now)
+                    if d.files > 0 { NSLog("Tell Meetings: %@", d.logLine) }
+                }
+            }
+        }
+    }
+
+    static func liveCapture(mic: any TrackSink, system: any TrackSink) throws -> any MeetingCapture {
+        guard #available(macOS 14.2, *) else { throw MeetingsError.needsNewerMac }
+        // globaler Tap (alles außer Tell): Browser-Calls spielen Ton oft aus Hilfsprozessen ab
+        return DualTrackCapture(micSink: mic, systemSink: system, target: .global)
+    }
+
+    static func describe(_ error: Error) -> String {
+        let text = "\(error)"
+        if text.contains("Process Tap") { return "Systemaudio fehlt. Erlaube Tell die Systemaudioaufnahme in den Datenschutz-Einstellungen." }
+        if text.contains("561017449") || text.lowercased().contains("microphone") { return "Mikrofon ist nicht freigegeben." }
+        return "Aufnahme ging nicht: \(error.localizedDescription)"
+    }
+}

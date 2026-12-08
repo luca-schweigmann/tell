@@ -1,0 +1,131 @@
+#!/usr/bin/env python3
+"""Aufnahme-Pille von Tell für Wayland (Layer-Shell). Folgt dem Zustand des Dienstes und nimmt nie den Fokus."""
+import ctypes
+import json
+import math
+import os
+import socket
+import sys
+import threading
+import time
+from collections import deque
+
+# muss vor GTK (libwayland-client) geladen sein, sonst gibt es keine Layer-Shell
+try:
+    ctypes.CDLL("libgtk4-layer-shell.so.0")
+    import cairo
+    import gi
+
+    gi.require_version("Gdk", "4.0")
+    gi.require_version("Gtk", "4.0")
+    gi.require_version("Gtk4LayerShell", "1.0")
+    from gi.repository import Gdk, GLib, Gtk, Gtk4LayerShell as Shell
+except (OSError, ImportError, ValueError):
+    print("Die Aufnahme-Anzeige braucht die Pakete gtk4-layer-shell und python-gobject. Diktieren geht auch ohne.", file=sys.stderr)
+    sys.exit(0)
+
+SOCKET = os.path.join(os.environ.get("XDG_RUNTIME_DIR", ""), "tell", "tell.sock")
+ICON = os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "share", "tell.png")
+BARS, BAR, GAP, TALL = 18, 2.5, 2, 20
+
+# Werte aus DESIGN.md, „Floating Pill“
+CSS = """
+window { background: none; }
+.pill {
+  min-height: 38px; padding: 0 14px; margin: 8px 20px 24px; border-radius: 19px;
+  background: linear-gradient(to bottom, rgba(27,29,36,.94), rgba(11,12,16,.94));
+  box-shadow: inset 0 1px rgba(255,255,255,.18), 0 0 0 .5px rgba(0,0,0,.5), 0 5px 14px rgba(0,0,0,.3);
+  color: rgba(255,255,255,.92); font-size: 12px; font-weight: 500; font-feature-settings: "tnum";
+}
+.icon { border-radius: 5px; }
+"""
+
+
+def loudness(rms):
+    """Pegel so, wie man ihn hört: Raumrauschen 0, normal gesprochen etwa die Hälfte"""
+    return min(1, max(0, (20 * math.log10(max(rms, 1e-6)) + 46) / 36)) ** 0.82
+
+
+class Pill(Gtk.Application):
+    def do_activate(self):
+        css = Gtk.CssProvider()
+        css.load_from_string(CSS)
+        Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+        self.state, self.since = "idle", 0
+        self.levels = deque([0.0] * BARS, BARS)
+        icon = Gtk.Box(css_classes=["icon"], overflow=Gtk.Overflow.HIDDEN, valign=Gtk.Align.CENTER)
+        icon.append(Gtk.Image(file=ICON, pixel_size=20))
+        self.wave = Gtk.DrawingArea(content_width=int(BARS * (BAR + GAP)), content_height=TALL, valign=Gtk.Align.CENTER)
+        self.wave.set_draw_func(self.draw)
+        self.label = Gtk.Label(visible=False)
+        box = Gtk.Box(spacing=10, css_classes=["pill"])
+        for child in (icon, self.wave, self.label):
+            box.append(child)
+
+        self.window = Gtk.ApplicationWindow(application=self, child=box)
+        Shell.init_for_window(self.window)
+        Shell.set_namespace(self.window, "tell")
+        Shell.set_layer(self.window, Shell.Layer.OVERLAY)
+        Shell.set_anchor(self.window, Shell.Edge.TOP, True)
+        Shell.set_keyboard_mode(self.window, Shell.KeyboardMode.NONE)
+        # Klicks gehen durch die Pille hindurch
+        self.window.connect("map", lambda w: w.get_surface().set_input_region(cairo.Region()))
+        threading.Thread(target=self.follow, daemon=True).start()
+
+    def follow(self):
+        while True:
+            try:
+                with socket.socket(socket.AF_UNIX) as s:
+                    s.connect(SOCKET)
+                    s.sendall(b'{"cmd":"watch"}\n')
+                    for line in s.makefile():
+                        GLib.idle_add(self.show, json.loads(line))
+            except OSError:
+                pass
+            GLib.idle_add(self.show, {"state": "idle"})
+            time.sleep(1)
+
+    def show(self, now):
+        state = now["state"]
+        if state != self.state:
+            self.state, self.since = state, time.monotonic()
+            self.levels.extend([0.0] * BARS)
+            GLib.timeout_add(100, self.tick, self.since)
+        if state == "recording":
+            self.levels.append(loudness(now["level"]))
+        self.tick(None)
+
+    def tick(self, since):
+        held = time.monotonic() - self.since
+        # die meisten Diktate sind nach einer Sekunde eingefügt, dann flackert kein zweiter Zustand auf
+        waiting = self.state == "transcribing" and held >= 1
+        self.window.set_visible(self.state != "idle")
+        self.wave.set_visible(not waiting)
+        text = ""
+        if self.state == "recording" and held >= 5:
+            text = f"{int(held) // 60}:{int(held) % 60:02d}"
+        elif waiting:
+            text = "Wandle um …"
+        self.label.set_text(text)
+        self.label.set_visible(bool(text))
+        self.window.set_default_size(1, 1)  # wieder so schmal wie der Inhalt
+        self.wave.queue_draw()
+        return since == self.since and self.state != "idle"
+
+    def draw(self, _area, cr, _width, height):
+        for i, level in enumerate(self.levels):
+            tall = max(BAR, level * TALL)
+            # laute Spitzen in Signal-Vermilion, sonst Platin
+            cr.set_source_rgba(*((1, 0.45, 0.28) if level > 0.55 else (0.91, 0.92, 0.95)), 0.55 + 0.42 * level)
+            x, r = i * (BAR + GAP), BAR / 2
+            cr.new_sub_path()
+            cr.arc(x + r, (height - tall) / 2 + r, r, math.pi, 0)
+            cr.arc(x + r, (height + tall) / 2 - r, r, 0, math.pi)
+            cr.close_path()
+            cr.fill()
+
+
+# ohne Anzeige oder unter GNOME (keine Layer-Shell) würde ein normales Fenster den Fokus stehlen
+if Gtk.init_check() and Shell.is_supported():
+    Pill(application_id="app.usetell.pill").run()

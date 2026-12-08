@@ -1,0 +1,83 @@
+# Public CI for Tell: leak and secret scan, Rust core, Swift core and the self-hostable Workers.
+# Runs on every push and pull request. Release builds live in windows-release.yml.
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  leak-and-secret-scan:
+    name: Leak & secret scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GITLEAKS_VERSION: 8.30.1
+    steps:
+      - uses: actions/checkout@v4
+      - name: OSS leak check
+        run: ./scripts/oss-leak-check.sh
+      - name: Install gitleaks
+        run: |
+          curl -sSfL -o gitleaks.tgz \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          tar -xzf gitleaks.tgz gitleaks
+          sudo mv gitleaks /usr/local/bin/gitleaks
+          rm gitleaks.tgz
+      - name: gitleaks (working tree)
+        run: gitleaks detect --source . --no-git --no-banner --redact --config .gitleaks.toml
+
+  rust-core:
+    name: Rust core (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crossplatform/tell-core-rs
+      - name: cargo test (tell-core-rs)
+        run: cargo test --locked --manifest-path crossplatform/tell-core-rs/Cargo.toml
+
+  swift-core:
+    name: Swift core (macOS)
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: swift --version
+      - name: swift test (TellCore)
+        working-directory: TellCore
+        run: swift test
+
+  workers:
+    name: Workers
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: tell-relay-worker/package-lock.json
+      - name: tell-relay-worker (typecheck + vitest)
+        working-directory: tell-relay-worker
+        run: |
+          npm ci
+          npm run typecheck
+          npm test
+      - name: clip-worker (node --test)
+        working-directory: clip-worker
+        run: npm test

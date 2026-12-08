@@ -1,0 +1,3 @@
+# Contract vectors and BIP39 wordlist must stay byte-identical (LF) on Windows checkouts.
+*.txt text eol=lf
+*.json text eol=lf

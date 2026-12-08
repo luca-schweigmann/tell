@@ -1,0 +1,366 @@
+import Foundation
+import QuartzCore
+import SwiftUI
+import TellClips
+import TellCore
+
+@MainActor
+final class AppState: ObservableObject {
+    /// 0…1, solange das Sprachmodell einmalig heruntergeladen wird (sonst nil)
+    @Published var modelDownloadProgress: Double? = nil
+    /// Erster Start auf diesem Mac (oder nach macOS-Update): CoreML übersetzt das Modell einmalig (M1 Pro ca. 38 s)
+    @Published var sttFirstPrepare = false
+    static let firstPrepareText = "Sprachmodell wird einmalig für deinen Mac vorbereitet (ca. 30 bis 40 s) …"
+    /// Kurzform für enge Fußzeilen (Onboarding neben zwei Knöpfen)
+    static let firstPrepareShort = "Einmalige Vorbereitung, ca. 30 bis 40 s …"
+    /// Sprachmodell wird gerade geladen (von der Platte oder aus dem Netz)
+    @Published var sttLoading = false { didSet { if sttLoading && !oldValue { sttLoadingSince = Date() } } }
+    /// Beginn des laufenden Ladens (Onboarding schätzt damit die Vorbereitung für die Neural Engine)
+    var sttLoadingSince: Date?
+    /// Eine Aufnahme läuft gerade (Onboarding lässt dann die gewählte Taste aufleuchten)
+    @Published var dictating = false
+    @Published var hotkeyActive = false
+    /// true = Auslöser werden verschluckt (Bedienungshilfen da), false = nur Mitlesen
+    @Published var tapActive = false
+    @Published var accessibility = false
+    @Published var statusNote: String?
+
+    /// Modellordner liegt intern (nil = noch nicht geladen)
+    @Published var modelsInternal: Bool?
+    /// Eingabegeräte, die CoreAudio gerade sieht, und das wirklich benutzte
+    @Published var inputDevices: [AudioDevices.Device] = []
+    @Published var inputInUse: String?
+    /// gewähltes Mikrofon fehlt, Systemstandard springt ein
+    @Published var inputFellBack = false
+    /// AirPods-Schutz greift: dieses Bluetooth-Mikrofon wäre Systemstandard gewesen (nil = greift nicht)
+    @Published var inputAvoidedBluetooth: String?
+
+    var micText: String {
+        let name = inputInUse ?? "–"
+        if inputFellBack { return "\(name) (Rückfall)" }
+        if let bt = inputAvoidedBluetooth { return "\(name) statt \(bt)" }
+        return name
+    }
+
+    var recognitionText: String {
+        if sttReady { return "bereit" }
+        if let p = modelDownloadProgress { return "lädt … \(Self.percent(p))" }
+        if sttLoading, sttFirstPrepare { return "wird einmalig vorbereitet (ca. 30 bis 40 s) …" }
+        return sttLoading ? "lädt …" : "nicht geladen"
+    }
+    var modelPlaceText: String {
+        switch modelsInternal { case true?: return "intern"; case false?: return "extern"; case nil: return "–" }
+    }
+
+    /// Kopfzeile: drei kurze Fakten, Warnung nur wenn etwas fehlt
+    var statusLine: String {
+        "Erkennung: \(recognitionText) · Modelle: \(modelPlaceText) · Mikrofon: \(micText)"
+    }
+    var statusIsHealthy: Bool { sttReady && modelsInternal != false }
+
+    static func percent(_ p: Double) -> String { "\(Int((max(0, min(1, p)) * 100).rounded(.down))) %" }
+
+    let settings = Settings.shared
+    /// vom AppController gesetzt; in Selftest und Renderern nil
+    var updater: AppUpdater?
+    var onShowPermissions: () -> Void = {}
+    var onQuit: () -> Void = {}
+    /// Tell beenden und neu öffnen (z. B. nachdem die Bildschirmaufnahme erlaubt wurde)
+    var onRelaunch: () -> Void = {}
+    var onRepaste: () -> Void = {}
+    var onRetranscribe: (URL?) -> Void = { _ in }
+    /// Einstellungen: nächstes Ereignis als Auslöser aufnehmen (nil = abbrechen)
+    var onRecordTrigger: (((Trigger) -> Void)?) -> Void = { _ in }
+    /// Zählt nach jedem verarbeiteten Diktat hoch; der lokale Verlauf (Standalone) lädt dann neu
+    @Published var historyRevision = 0
+    /// Tell Clips: neuer oder geänderter Clip im Verlauf
+    @Published var clipsRevision = 0
+    /// neueste gesicherte Aufnahmen (für „erneut umwandeln“)
+    @Published var recordings: [RecordingStore.Recording] = []
+    @Published var sttReady = false
+
+    /// Mikrofon-Freigabe (nil = noch nicht gefragt)
+    @Published var micAuthorized: Bool?
+    /// Hauptfenster: gewählter Sidebar-Bereich (genau drei: Verlauf, Meetings, Wörter)
+    @Published var section: MainSection = .history
+    /// Deep-Link-Ziel (auch alte Namen wie `.general`, `.dictionary`): Bereiche wechseln die Sidebar,
+    /// Einstellungs-Ziele öffnen das ⌘,-Fenster. Lesen liefert immer den aktuellen Sidebar-Bereich.
+    var mainSection: MainRoute {
+        get { .section(section) }
+        set { open(newValue) }
+    }
+    /// Einstellungsfenster: gewählter Reiter (gemerkt in `settings.settingsTab`, anfangs „Allgemein“)
+    @Published var settingsTab: SettingsTab = SettingsTab(rawValue: Settings.shared.settingsTab) ?? .general {
+        didSet { if persistsSettingsTab, settings.settingsTab != settingsTab.rawValue { settings.settingsTab = settingsTab.rawValue } }
+    }
+    /// Render und Selftest: Reiterwahl nie in die echten Einstellungen schreiben
+    var persistsSettingsTab = true
+    /// Einstellungsfenster: Feedback-Sheet „Problem oder Idee melden“ offen (Toolbar, Allgemein, Datenschutz)
+    @Published var feedbackPresented = false
+    /// vom AppController gesetzt: Einstellungsfenster zeigen (Reiter steht schon in `settingsTab`)
+    var onOpenSettings: () -> Void = {}
+    /// Einstellungen › Datenschutz & Geräte: Sync-Sheet offen (Zeile „Geräte-Sync“ oder „Sync einrichten“ im Onboarding)
+    @Published var deviceSyncPresented = false
+
+    /// Onboarding „Sync einrichten“: Einstellungen auf Datenschutz & Geräte, Sync-Sheet gleich offen
+    func openDeviceSync() {
+        deviceSyncPresented = true
+        open(.settingsTab(.privacy))
+    }
+
+    /// Bereich wechseln oder Einstellungen öffnen (Sidebar, ⌘,, Suche, später `tell://`)
+    func open(_ route: MainRoute) {
+        switch route {
+        case .section(let s): section = s
+        case .settingsTab(let tab):
+            if let tab { settingsTab = tab }
+            onOpenSettings()
+        }
+    }
+
+    /// `⌘K`: reine Trefferliste über Verlauf, Meetings und Wörter
+    let search = CommandSearchModel()
+    /// Verlauf: Eintrag, zu dem die Suche gesprungen ist (kurz hervorgehoben)
+    @Published var historyHighlight: Int?
+    /// Verlauf: ruhiger Filter (Alle, Diktate, Clips), sichtbar ab Clip #1
+    @Published var historyFilter: HistoryFilter = .all
+    /// Wörter: gewähltes Segment und Eintrag, zu dem die Suche gesprungen ist (`WordEntry.id` bzw. Snippet-ID)
+    @Published var wordsSegment: WordsSegment = .dictionary
+    @Published var wordsHighlight: String?
+
+    /// Agent & API (Datenschutz): Zustand als Text und Verbinden-Hook, verdrahtet später der AppController
+    @Published var agentAPIStatus = "Nicht verbunden"
+    /// D-011: Name des zuletzt aktiven Coding-Agents (nil = noch keiner seit dem Start)
+    @Published var lastCodingAgent: String?
+    var onConnectAgent: (String) -> Void = { _ in }
+
+    init() {
+        search.state = self
+    }
+    /// Live-Pegel für den Mikrofon-Test (eigenes Objekt: schnelle Updates zeichnen nicht das ganze Fenster neu)
+    let micMeter = MicMeter()
+    var onMicTest: () -> Void = {}
+    /// Onboarding: Pegel live zeigen (an, solange Schritt 1 sichtbar ist; aus beim Weitergehen)
+    var onMicLive: (Bool) -> Void = { _ in }
+    /// Onboarding: Sprachmodell jetzt vorbereiten (still im Hintergrund, mehrfach aufrufbar)
+    var onWarmModel: () -> Void = {}
+    /// Onboarding: Bedienungshilfen wurden gerade erkannt (Event-Tap sofort aktivieren, statt auf den 1-s-Takt zu warten)
+    var onPermissionsChanged: () -> Void = {}
+    var onPreviewHUD: () -> Void = {}
+    var onOpenMain: () -> Void = {}
+    /// Offscreen-Renders: feste Beispieldaten statt echter Daten
+    var previewHistory: [HistoryItem]?
+    /// Offscreen-Render (D-013): verdiente Einladung mit dieser Minutenzahl zeigen, ohne Einstellungen zu lesen oder zu schreiben
+    var previewEarnedInviteMinutes: Int?
+    /// Offscreen-Renders: feste Clip-Pakete statt `ClipStore.standard`
+    var previewClips: [ClipPackage]?
+    /// Offscreen-Renders: dieser Clip ist im Verlauf aufgeklappt
+    var previewExpandedClip: UUID?
+    /// Offscreen-Render: Oberfläche wie auf einem Mac mit/ohne T3 Code (nil = echte Prüfung)
+    var previewT3Installed: Bool?
+    /// Offscreen-Render: Bildschirmaufnahme fest erlaubt/fehlt statt `CGPreflightScreenCaptureAccess` (nil = echte Prüfung)
+    var previewScreenCaptureGranted: Bool?
+    /// Offscreen-Render: Zustand der tell-CLI-Zeile fest statt aus `~/.local/bin`
+    var previewCLIState: CLIInstaller.State?
+    /// T3-spezifische Oberfläche nur, wenn T3 Code wirklich installiert ist
+    var t3Installed: Bool { previewT3Installed ?? T3Bridge.isT3Installed }
+
+    /// Irgendeine Berechtigung fehlt so, dass Diktieren nicht sauber geht
+    var needsPermission: Bool { !hotkeyActive || !accessibility || micAuthorized == false }
+
+    /// Menüleiste: eine ruhige Zeile, Warnung nur bei echtem Handlungsbedarf
+    var menuStatusLine: String {
+        if micAuthorized == false { return "Mikrofon nicht erlaubt" }
+        if !hotkeyActive { return "Taste aus – Berechtigung fehlt" }
+        if !accessibility { return "Einfügen braucht Bedienungshilfen" }
+        let mic = inputInUse ?? "kein Mikrofon"
+        if inputFellBack { return "Bereit · \(mic) (Ersatz)" }
+        if !sttReady, let p = modelDownloadProgress { return "Sprachmodell lädt … \(Self.percent(p))" }
+        if sttFirstPrepare, !sttReady { return Self.firstPrepareText }
+        if !sttReady { return "Startet … · \(mic)" }
+        return "Bereit · \(mic)"
+    }
+    var menuStatusIsWarning: Bool { needsPermission || inputFellBack }
+
+    // MARK: Tell 4.0 (Glossar, Politur, Vokabel-Modell, Privatsphäre)
+
+    /// Glossar aus `LocalGlossaryStore` (`<home>/data/glossary.json`), die App besitzt die Datei
+    @Published var localGlossary = LocalGlossaryData()
+    /// CTC-Modell fürs Vokabel-Boosting liegt auf der Platte / ist geladen
+    @Published var ctcModelAvailable = LocalSTT.ctcModelAvailable()
+    @Published var ctcLoaded = false
+    /// 0…1 während des einmaligen Vokabel-Modell-Downloads (sonst nil)
+    @Published var ctcDownloadProgress: Double? = nil
+    @Published var ctcDownloadError: String?
+    /// Apple Intelligence (Stufe 1 des LocalPolisher) auf diesem Mac nutzbar + Statuszeile
+    @Published var appleIntelligenceAvailable = AppleIntelligence.isAvailable
+    @Published var appleIntelligenceStatus = AppleIntelligence.statusText
+    /// letztes Diktat: Politur-Stufe und ggf. Grund für den Rückfall auf Stufe 0 (Diagnose in den Einstellungen)
+    @Published var lastPolishTier: LocalPolisher.Tier?
+    @Published var lastGuardFallbackReason: String?
+
+    /// Dauer des letzten eingefügten Diktats (Taste los → Text da) und wann es ankam; nil = noch keins seit dem Start
+    @Published var lastLatencyMs: Int?
+    @Published var lastDictationAt: Date?
+
+    /// Offscreen-Render: festes Glossar statt Datei (nie laden, nie schreiben)
+    var previewLocalGlossary = false
+    /// Voice-Snippets (D-007) für das Wörterbuch; `previewSnippets` = fester Beispielzustand (Render, nie Datei)
+    @Published var snippets: [Snippet] = []
+    var previewSnippets = false
+    /// Offscreen-Render: Trefferflächen eingefärbt zeigen (Beleg für die volle Zeilenbreite)
+    var previewHitboxes = false
+    /// Render/Selftest: Meetings-Ansicht mit Beispielzustand (Start ohne geladenes Modell erlaubt)
+    var previewMeetings = false
+    /// Meetings (Granola-Ersatz): Übersicht, laufendes Meeting, Call-Hinweis
+    let meetings = MeetingsController()
+    /// Termin-Hinweis aus dem lokalen Kalender (nur nach Freigabe, startet nie eine Aufnahme)
+    lazy var calendar = LocalCalendarMonitor(meetings: meetings)
+    /// Geräte-Sync für Wörterbuch, Snippets und Standard-Meetings (opt-in, Standard aus, E2EE über TellSync)
+    let deviceSync = DeviceSync()
+
+    /// vom AppController gesetzt: Vokabel-Modell laden (1-Klick-Button), Glossar hat sich geändert (Cache + Boosting neu)
+    var onDownloadCtcModel: () -> Void = {}
+    var onGlossaryChanged: () -> Void = {}
+
+    /// Bequeme Bindungen für die Oberfläche (Quelle bleibt `settings`, dort auch `$settings.…` binden)
+    var incognitoMode: Bool {
+        get { settings.incognitoMode }
+        set { settings.incognitoMode = newValue; objectWillChange.send() }
+    }
+    var polishEngine: PolishEngine {
+        get { settings.polishEngine }
+        set { settings.polishEngine = newValue; objectWillChange.send() }
+    }
+    var directAXInsert: Bool {
+        get { settings.directAXInsert }
+        set { settings.directAXInsert = newValue; objectWillChange.send() }
+    }
+    var excludedApps: [String] {
+        get { settings.excludedApps }
+        set { settings.excludedApps = newValue; objectWillChange.send() }
+    }
+
+    func refreshAppleIntelligence() {
+        appleIntelligenceAvailable = AppleIntelligence.isAvailable
+        appleIntelligenceStatus = AppleIntelligence.statusText
+    }
+
+    /// Glossar neu aus der Datei lesen
+    func reloadLocalGlossary() async {
+        guard !previewLocalGlossary else { return }
+        localGlossary = LocalGlossaryStore.shared.load()
+    }
+
+    /// Onboarding („Mauritz-Moment“): Begriff ins echte Glossar, danach wie jede Änderung neu laden und synchronisieren
+    func rememberOnboardingWord(_ term: String, heard: String) async -> OnboardingWord.Outcome {
+        let result = OnboardingWord.save(term: term, heard: heard, in: .shared)
+        if case .saved = result { await glossaryDidChange() }
+        return result
+    }
+
+    /// Begriff hinzufügen/entfernen, Alias setzen/entfernen (direkt in der Datei). true = geändert.
+    @discardableResult
+    func addGlossaryTerm(_ term: String) async -> Bool {
+        let t = term.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty, LocalGlossaryStore.shared.addTerm(t) else { return false }
+        await glossaryDidChange()
+        return true
+    }
+
+    @discardableResult
+    func removeGlossaryTerm(_ term: String) async -> Bool {
+        guard LocalGlossaryStore.shared.removeTerm(term) else { return false }
+        await glossaryDidChange()
+        return true
+    }
+
+    @discardableResult
+    func setGlossaryAlias(heard: String, fixed: String) async -> Bool {
+        guard LocalGlossaryStore.shared.setAlias(heard: heard, fixed: fixed) else { return false }
+        await glossaryDidChange()
+        return true
+    }
+
+    @discardableResult
+    func removeGlossaryAlias(heard: String) async -> Bool {
+        guard LocalGlossaryStore.shared.removeAlias(heard: heard) else { return false }
+        await glossaryDidChange()
+        return true
+    }
+
+    /// Gelernte Korrektur vergessen (Alias weg, Begriff bleibt)
+    @discardableResult
+    func forgetGlossaryAlias(heard: String, fixed: String) async -> Bool {
+        await removeGlossaryAlias(heard: heard)
+    }
+
+    /// Glossar (Begriffe + Korrekturen) als `glossary.json` sichern – zum Mitnehmen auf einen anderen Mac, ohne Cloud.
+    func exportGlossary(to url: URL) -> Bool {
+        guard let data = LocalGlossaryStore.exportData(localGlossary) else { return false }
+        return (try? data.write(to: url, options: .atomic)) != nil
+    }
+
+    /// `glossary.json` einlesen und dazumischen (Bestehendes bleibt). nil = Datei ist kein Glossar.
+    func importGlossary(from url: URL) async -> LocalGlossaryStore.MergeResult? {
+        guard let data = try? Data(contentsOf: url), let incoming = LocalGlossaryStore.parse(data) else { return nil }
+        let result = LocalGlossaryStore.shared.merge(incoming)
+        await glossaryDidChange()
+        return result
+    }
+
+    // MARK: Voice-Snippets
+
+    func reloadSnippets() {
+        guard !previewSnippets else { return }
+        snippets = SnippetStore.shared.active
+    }
+
+    @discardableResult
+    func addSnippet(trigger: String, text: String) -> SnippetStore.AddResult {
+        let r = SnippetStore.shared.upsert(trigger: trigger, text: text)
+        reloadSnippets()
+        deviceSync.scheduleSync()
+        return r
+    }
+
+    func removeSnippet(_ s: Snippet) -> Bool {
+        let ok = SnippetStore.shared.remove(id: s.id)
+        reloadSnippets()
+        deviceSync.scheduleSync()
+        return ok
+    }
+
+    /// `snippets.json` sichern (mit Löschmarkern, damit ein Abgleich auf dem anderen Gerät Löschungen übernimmt)
+    func exportSnippets(to url: URL) -> Bool {
+        guard let data = SnippetStore.exportData(SnippetStore.shared.load()) else { return false }
+        return (try? data.write(to: url, options: .atomic)) != nil
+    }
+
+    func importSnippets(_ file: SnippetFile) -> SnippetStore.MergeResult {
+        let r = SnippetStore.shared.merge(file)
+        reloadSnippets()
+        deviceSync.scheduleSync()
+        return r
+    }
+
+    private func glossaryDidChange() async {
+        await reloadLocalGlossary()
+        onGlossaryChanged()
+    }
+}
+
+/// Pegel 0…1 und ob der Mikrofon-Test läuft
+@MainActor
+final class MicMeter: ObservableObject {
+    @Published var level: Float = 0
+    @Published var testing = false
+    private var lastFrame: CFTimeInterval = 0
+
+    func push(_ l: Float) {
+        let now = CACurrentMediaTime()
+        guard now - lastFrame >= 1.0 / 30 else { return }
+        lastFrame = now
+        level = level * 0.4 + max(0, min(1, l)) * 0.6
+    }
+}

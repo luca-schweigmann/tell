@@ -1,0 +1,442 @@
+import FluidAudio
+import Foundation
+import TellCore
+
+/// Spracherkennung direkt in der App: Parakeet TDT v3 (25 Sprachen) auf der Neural Engine via FluidAudio.
+/// Modelle liegen auf der internen SSD unter `<home>/models/<name>` und werden mit `AsrModels.loadLocal`
+/// genau aus diesem Ordner geladen: kein FluidAudio-Cache, keine externe Platte. Nur wenn dort noch gar kein
+/// Modell liegt (erster Start auf einem fremden Mac), lädt `loadOrDownload` Parakeet v3 einmalig dorthin.
+actor LocalSTT {
+    static let shared = LocalSTT()
+
+    enum STTError: Error, LocalizedError {
+        case notReady
+        case modelsMissing(String)
+        /// Erkennung hing länger als ihre Frist (die Aufnahme bleibt gesichert)
+        case timedOut
+        /// Modell lud nicht innerhalb von `loadTimeout` (nächster Versuch startet frisch)
+        case loadTimedOut
+        var errorDescription: String? {
+            switch self {
+            case .notReady: return "Spracherkennung lädt noch"
+            case .timedOut: return "Erkennung hängt – Aufnahme ist gesichert"
+            case .loadTimedOut: return "Sprachmodell lädt nicht (Zeitüberschreitung)"
+            case .modelsMissing(let p): return "Erkennungsmodell fehlt in \(p)"
+            }
+        }
+    }
+
+    struct Output: Sendable {
+        var text: String
+        /// Erkennung inklusive Vokabel-Boosting
+        var ms: Double
+        /// davon Boosting (nil = aus)
+        var boostMs: Double?
+        var replacements: [String] = []
+        /// Boosting übersprungen (zu lang, Zeitbudget, Fehler) -> ungeboosteter Text
+        var boostSkipped: String?
+        /// verworfene Ersetzungen (kleingeschriebenes Original)
+        var boostRejected = 0
+        /// Parakeet: Gesamt-Konfidenz und je Token (Start, Ende, Konfidenz) – für das Sprach-Gate
+        var confidence: Float = 0
+        var tokens: [(start: Double, end: Double, conf: Float)] = []
+        /// Token-Text je Token (Wortanfang = führendes Leerzeichen), parallel zu `tokens`; ohne Boosting-Ersetzungen
+        var pieces: [String] = []
+        /// Sprach-Gate hat zugemacht: Grund + verworfener Text (nur Diagnose)
+        var gated: String?
+        var gatedText: String?
+    }
+
+    private var asr: AsrManager?
+    /// Geladenes Modell aus dem Ladetor (abseits des Actors geladen)
+    struct Loaded: @unchecked Sendable {
+        let asr: AsrManager
+        let dir: URL
+        let started: Date
+    }
+    /// Ein CoreML-Laden zur Zeit, mit Frist und Generation (nie zwei parallel, nie ein veralteter Lauf über einem neueren)
+    let loadGate = ModelLoadGate<Loaded>()
+    private(set) var lastError: String?
+    private(set) var modelDir: URL?
+    private(set) var loadMs: Double = 0
+
+    var isReady: Bool { asr != nil }
+
+    /// Pflichtdateien eines Parakeet-v3-Ordners (Ultra hat denselben Vertrag).
+    static let requiredFiles = ["Preprocessor.mlmodelc", "Encoder.mlmodelc", "Decoder.mlmodelc",
+                                "JointDecisionv3.mlmodelc", "parakeet_vocab.json"]
+
+    static func missingFiles(in dir: URL) -> [String] {
+        requiredFiles.filter { !FileManager.default.fileExists(atPath: dir.appendingPathComponent($0).path) }
+    }
+
+    /// Erster vollständiger Kandidat, der wirklich lädt; scheitert Ultra (kaputte Datei, CoreML-Fehler), kommt v3
+    /// dran. Lädt keiner, bleibt jede Aufnahme gesichert und wird später erneut umgewandelt.
+    func loadPreferred(_ candidates: [URL] = SuperWisprHome.asrModelCandidates) async throws {
+        if asr != nil { return }
+        var last: Error = STTError.modelsMissing(SuperWisprHome.asrModelDir.path)
+        for dir in candidates {
+            do { try await load(modelDir: dir); return } catch {
+                last = error
+                NSLog("SuperWispr: Modell %@ lädt nicht (%@), nächster Kandidat", dir.lastPathComponent, error.localizedDescription)
+            }
+        }
+        throw last
+    }
+
+    // MARK: Erster Start: CoreML übersetzt das Modell einmalig für diesen Mac
+
+    /// Merkt, für welches macOS das Modell schon einmal geladen wurde. Fehlt der Stempel oder kam ein macOS-Update,
+    /// übersetzt CoreML das Modell neu für die Neural Engine (M1 Pro gemessen ca. 38 s, danach 0,27 s).
+    static let preparedStampKey = "asrPreparedStamp"
+    static var currentPrepareStamp: String { "parakeet|\(ProcessInfo.processInfo.operatingSystemVersionString)" }
+    /// Rein, testbar: true = erster Ladevorgang auf diesem Mac/macOS, also lange Vorbereitung ankündigen
+    static func needsFirstPrepare(stored: String?, current: String) -> Bool { stored != current }
+
+    // MARK: Erster Start: Modell einmalig laden
+
+    static let downloadModelName = "parakeet-tdt-0.6b-v3"
+    static var downloadTarget: URL { SuperWisprHome.models.appendingPathComponent(downloadModelName, isDirectory: true) }
+    /// Liegt neben dem Zielordner, solange ein Download läuft. Ein abgebrochener Download hinterlässt halbe
+    /// `.mlmodelc`-Ordner, die wie ein vollständiges Modell aussehen: mit Marker wird weitergeladen statt geladen.
+    static func downloadMarker(for target: URL) -> URL {
+        target.deletingLastPathComponent().appendingPathComponent(".\(target.lastPathComponent).downloading")
+    }
+
+    /// Kandidaten ohne den halb geladenen Zielordner.
+    static func usableCandidates(_ candidates: [URL], target: URL) -> [URL] {
+        guard FileManager.default.fileExists(atPath: downloadMarker(for: target).path) else { return candidates }
+        return candidates.filter { $0.standardizedFileURL.path != target.standardizedFileURL.path }
+    }
+
+    private var provisioning: Task<Void, Error>?
+
+    /// Vorhandenes Modell sofort laden (ohne jeden Netzzugriff). Nur wenn keins da ist und `allowDownload`:
+    /// Parakeet TDT v3 nach `<home>/models` laden (Fortschritt 0…1, steigt nur), dann laden.
+    /// Gleichzeitige Aufrufe teilen sich denselben Lauf.
+    func loadOrDownload(candidates: [URL] = SuperWisprHome.asrModelCandidates, allowDownload: Bool = true,
+                        onProgress: (@Sendable (Double) -> Void)? = nil) async throws {
+        if asr != nil { return }
+        if let provisioning { return try await provisioning.value }
+        let target = Self.downloadTarget
+        let usable = Self.usableCandidates(candidates, target: target)
+        // Modelle da, aber keines lädt: Fehler melden, nie still neu herunterladen
+        if !usable.isEmpty { return try await loadPreferred(usable) }
+        guard allowDownload else { throw STTError.modelsMissing(SuperWisprHome.asrModelDir.path) }
+        let t = Task {
+            try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let marker = Self.downloadMarker(for: target)
+            try Data().write(to: marker)
+            let meter = ProgressMeter(onProgress)
+            meter.report(0)
+            NSLog("Tell: Sprachmodell wird einmalig geladen nach %@", target.path)
+            _ = try await AsrModels.download(to: target, version: .v3, progressHandler: { p in
+                // FluidAudio: 0…0,5 Dateien laden, 0,5…1 CoreML kompilieren (je Teilmodell neu)
+                if case .compiling = p.phase { meter.report(0.95 + 0.04 * max(0, p.fractionCompleted - 0.5) * 2) }
+                else { meter.report(min(0.95, p.fractionCompleted * 2 * 0.95)) }
+            })
+            try FileManager.default.removeItem(at: marker)
+            try await self.load(modelDir: target)
+            meter.report(1)
+        }
+        provisioning = t
+        defer { provisioning = nil }
+        try await t.value
+    }
+
+    /// Höchstens so lange auf das Laden warten (erstes Übersetzen für die Neural Engine gemessen ca. 38 s). Hängt CoreML,
+    /// kommt ein Fehler zurück, statt Diktate bis zum Neustart zu sperren; der nächste Versuch lädt frisch.
+    static let loadTimeout: TimeInterval = 180
+
+    func load(modelDir dir: URL = SuperWisprHome.asrModelDir) async throws {
+        if asr != nil { return }
+        do {
+            // `AsrModels.loadLocal` blockiert synchron (CoreML übersetzt): läuft im Ladetor abseits dieses Actors,
+            // damit die Frist auch dann greift und Diktate nicht bis zum Neustart gesperrt bleiben
+            let loaded = try await loadGate.load(timeout: Self.loadTimeout) {
+                let missing = Self.missingFiles(in: dir)
+                guard missing.isEmpty else { throw STTError.modelsMissing("\(dir.path) (\(missing.joined(separator: ", ")))") }
+                let t0 = Date()
+                let version: AsrModelVersion = dir.lastPathComponent.lowercased().contains("ultra") ? .ultra : .v3
+                let models = try AsrModels.loadLocal(from: dir, version: version)
+                let m = AsrManager(config: .default)
+                try await m.loadModels(models)
+                return Loaded(asr: m, dir: dir, started: t0)
+            }
+            if asr == nil {
+                asr = loaded.asr
+                modelDir = loaded.dir
+                _ = try? await transcribe(samples: [Float](repeating: 0, count: 16_000), gate: .off)  // ANE-Pipeline anwärmen
+                loadMs = Date().timeIntervalSince(loaded.started) * 1000
+            }
+            lastError = nil
+        } catch ModelLoadGate<Loaded>.Failure.timedOut {
+            lastError = STTError.loadTimedOut.localizedDescription
+            throw STTError.loadTimedOut
+        } catch {
+            lastError = error.localizedDescription
+            throw error
+        }
+    }
+
+    /// 16 kHz mono Float-Samples -> Text + ms. Mit `boostTerms` korrigiert FluidAudios CTC-Wortspotter
+    /// (parakeet-ctc-110m, zweiter Encoder) Eigennamen, die Parakeet akustisch belegt falsch geschrieben hat.
+    /// `gate`: Sprach-Gate (Standard an). `.postOnly`, wenn der Aufrufer die Pegelprüfung schon gemacht hat.
+    enum Gate: Sendable { case off, full, postOnly }
+
+    func transcribe(samples: [Float], boostTerms: [String] = [], gate: Gate = SpeechGate.enabled ? .full : .off) async throws -> Output {
+        guard let asr else { throw STTError.notReady }
+        if gate == .full, let reason = SpeechGate.pre(samples) {
+            var o = Output(text: "", ms: 0); o.gated = reason; return o
+        }
+        var state = TdtDecoderState.make(decoderLayers: await asr.decoderLayerCount)
+        let t = Date()
+        let r = try await asr.transcribe(samples, decoderState: &state, language: .german)
+        var out = Output(text: r.text, ms: 0)
+        out.confidence = r.confidence
+        out.tokens = (r.tokenTimings ?? []).map { (start: $0.startTime, end: $0.endTime, conf: $0.confidence) }
+        out.pieces = (r.tokenTimings ?? []).map(\.token)
+        let audioSeconds = Double(samples.count) / 16_000
+        if !boostTerms.isEmpty, audioSeconds <= Self.boostMaxAudioSeconds {
+            let tb = Date()
+            do {
+                if let session = try await boostSession(for: boostTerms) {
+                    let timings = r.tokenTimings ?? []
+                    let res = await Self.withBudget(ms: Self.boostBudgetMs(audioSeconds: audioSeconds)) {
+                        await session.rescore(text: r.text, tokenTimings: timings, audioSamples: samples)
+                    }
+                    switch res {
+                    case .done(let o?) where o.wasModified:
+                        let all = o.replacements.filter(\.shouldReplace)
+                        let pairs = all.map { (from: $0.originalWord, to: $0.replacementWord ?? "") }
+                        let kept = pairs.filter { Self.plausibleReplacement(original: $0.from) }
+                        if kept.count == pairs.count {
+                            out.text = o.text
+                        } else if let t = Self.applyReplacements(kept, to: r.text) {
+                            out.text = t
+                        }   // sonst: ungeboosteter Text
+                        out.replacements = kept.map { "\($0.from) → \($0.to)" }
+                        out.boostRejected = pairs.count - kept.count
+                    case .timedOut: out.boostSkipped = "Zeitbudget"
+                    default: break
+                    }
+                }
+            } catch {
+                boostError = error.localizedDescription
+                out.boostSkipped = "Fehler"
+            }
+            out.boostMs = Date().timeIntervalSince(tb) * 1000
+        } else if !boostTerms.isEmpty {
+            out.boostSkipped = "zu lang"
+        }
+        out.text = out.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if gate != .off, let reason = SpeechGate.post(text: out.text, confidence: r.confidence) {
+            out.gatedText = out.text; out.text = ""; out.gated = reason
+        }
+        out.ms = Date().timeIntervalSince(t) * 1000
+        return out
+    }
+
+    // MARK: Vokabel-Boosting
+
+    /// Deutsch: Eigennamen, die Parakeet verhört, kommen groß oder als Kompositum an („Magic Line-Zahlen“,
+    /// „Superbase-Migration“). Kleingeschriebene Wörter sind Verben/Funktionswörter („oder → Codex“,
+    /// „glaube → Claude“ auf 10 min Fremdtext) -> nie ersetzen.
+    static func plausibleReplacement(original: String) -> Bool {
+        guard let c = original.first(where: \.isLetter) else { return false }
+        return c.isUppercase
+    }
+
+    /// Nur die erlaubten Ersetzungen in Zeitreihenfolge anwenden; Satzzeichen am Ende bleiben stehen.
+    /// nil = eine Stelle nicht gefunden (dann lieber ungeboosteter Text).
+    static func applyReplacements(_ pairs: [(from: String, to: String)], to text: String) -> String? {
+        var result = ""
+        var rest = text[...]
+        for p in pairs {
+            guard !p.from.isEmpty, let r = rest.range(of: p.from) else { return nil }
+            let trailing = String(p.from.reversed().prefix(while: { ".,;:!?".contains($0) }).reversed())
+            let to = p.to.hasSuffix(trailing) ? p.to : p.to + trailing
+            result += rest[..<r.lowerBound] + to
+            rest = rest[r.upperBound...]
+        }
+        return result + rest
+    }
+
+    private var ctc: CtcModels?
+    private var ctcLoading: Task<CtcModels, Error>?
+    private var cachedSession: (key: String, session: VocabularyBoostingSession)?
+    private(set) var boostError: String?
+
+    static let ctcRequired = ["MelSpectrogram.mlmodelc", "AudioEncoder.mlmodelc", "vocab.json", "tokenizer.json"]
+
+    private func ctcModels() async throws -> CtcModels {
+        if let ctc { return ctc }
+        if let ctcLoading { return try await ctcLoading.value }
+        let dir = SuperWisprHome.ctcModelDir
+        let t = Task { () throws -> CtcModels in
+            let missing = Self.ctcRequired.filter { !FileManager.default.fileExists(atPath: dir.appendingPathComponent($0).path) }
+            guard missing.isEmpty else { throw STTError.modelsMissing("\(dir.path) (\(missing.joined(separator: ", ")))") }
+            return try await CtcModels.loadDirect(from: dir, variant: .ctc110m)
+        }
+        ctcLoading = t
+        do { let m = try await t.value; ctc = m; boostError = nil; return m } catch { ctcLoading = nil; throw error }
+    }
+
+    /// Diktat-Profil: die akustische „Rettung“ (ersetzt Wörter ohne Schreibähnlichkeit, z. B. „kannst“ → „Edge Functions“)
+    /// ist aus. Zum Messen per Umgebung umstellbar: SUPERWISPR_BOOST_RESCUE=1, SUPERWISPR_BOOST_CBW, SUPERWISPR_BOOST_MINSIM.
+    static var boostConfig: VocabularyRescorer.Config {
+        VocabularyRescorer.Config(spotterRescueEnabled: ProcessInfo.processInfo.environment["SUPERWISPR_BOOST_RESCUE"] == "1")
+    }
+    static var boostThresholds: VocabularyBoostingSession.Thresholds {
+        let env = ProcessInfo.processInfo.environment
+        return .init(cbw: env["SUPERWISPR_BOOST_CBW"].flatMap(Float.init),
+                     minSimilarity: env["SUPERWISPR_BOOST_MINSIM"].flatMap(Float.init))
+    }
+    static var boostProfile: String {
+        let t = boostThresholds
+        return "rescue \(boostConfig.spotterRescueEnabled ? "an" : "aus"), cbw \(t.cbw.map { "\($0)" } ?? "std"), minSim \(t.minSimilarity.map { "\($0)" } ?? "std")"
+    }
+
+    /// Boosting darf nie ein Diktat kosten: über `boostMaxAudioSeconds` aus, sonst Frist; danach ungeboosteter Text.
+    /// Messung (M4 Max, s. README): Rescoring wächst linear mit der Länge.
+    static var boostMaxAudioSeconds: Double {
+        ProcessInfo.processInfo.environment["SUPERWISPR_BOOST_MAX_S"].flatMap(Double.init) ?? 120
+    }
+    static func boostBudgetMs(audioSeconds: Double) -> Double {
+        if let v = ProcessInfo.processInfo.environment["SUPERWISPR_BOOST_BUDGET_MS"].flatMap(Double.init) { return v }
+        return 400 + 15 * audioSeconds
+    }
+
+    enum Budget<T: Sendable>: Sendable { case done(T), timedOut }
+
+    /// Führt `work` aus, gibt aber spätestens nach `ms` zurück (die Arbeit läuft dann im Hintergrund zu Ende).
+    static func withBudget<T: Sendable>(ms: Double, _ work: @escaping @Sendable () async -> T) async -> Budget<T> {
+        if ms <= 0 { return .done(await work()) }
+        let once = OnceFlag()
+        return await withCheckedContinuation { (c: CheckedContinuation<Budget<T>, Never>) in
+            Task.detached(priority: .userInitiated) {
+                let v = await work()
+                if once.claim() { c.resume(returning: .done(v)) }
+            }
+            Task.detached {
+                try? await Task.sleep(for: .milliseconds(Int(ms)))
+                if once.claim() { c.resume(returning: .timedOut) }
+            }
+        }
+    }
+
+    /// Begriffe bereinigen: doppelte raus, mindestens 3 Zeichen (FluidAudio ignoriert kürzere ohnehin).
+    static func normalizedTerms(_ terms: [String]) -> [String] {
+        var seen = Set<String>()
+        return terms.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { $0.count >= 3 && seen.insert($0.lowercased()).inserted }
+            .sorted()
+    }
+
+    /// Sitzung je Begriffsliste; beim Tastendruck vorbereitet, damit das Loslassen nur noch rescort.
+    private func boostSession(for terms: [String]) async throws -> VocabularyBoostingSession? {
+        let clean = Self.normalizedTerms(terms)
+        guard !clean.isEmpty else { return nil }
+        let key = clean.joined(separator: "\u{1F}")
+        if let c = cachedSession, c.key == key { return c.session }
+        let models = try await ctcModels()
+        let vocab = CustomVocabularyContext(terms: clean.map { CustomVocabularyTerm(text: $0) })
+        let s = try await VocabularyBoostingSession(vocabulary: vocab, ctcModels: models,
+                                                    config: Self.boostConfig, thresholds: Self.boostThresholds)
+        cachedSession = (key, s)
+        return s
+    }
+
+    /// Beim Tastendruck: CTC-Modell und Sitzung schon bauen, während gesprochen wird.
+    func prepareBoost(terms: [String]) async {
+        do { _ = try await boostSession(for: terms) } catch { boostError = error.localizedDescription }
+    }
+
+    var boostReady: Bool { ctc != nil }
+    /// CTC-Modell (Vokabel-Boosting) ist geladen
+    var ctcLoaded: Bool { ctc != nil }
+
+    /// Alle CTC-Pflichtdateien liegen in `<home>/models/parakeet-ctc-110m-coreml` (ohne zu laden, ohne Netz)
+    nonisolated static func ctcModelAvailable(at dir: URL = SuperWisprHome.ctcModelDir) -> Bool {
+        ctcRequired.allSatisfy { FileManager.default.fileExists(atPath: dir.appendingPathComponent($0).path) }
+    }
+    nonisolated var ctcModelAvailable: Bool { Self.ctcModelAvailable() }
+
+    private var ctcProvisioning: Task<Bool, Never>?
+    /// letzter Download-Fehler des CTC-Modells (nil = keiner)
+    private(set) var ctcDownloadError: String?
+
+    /// Vokabel-Boosting: CTC-Modell (parakeet-ctc-110m, ~100 MB) einmalig nach `<home>/models` laden.
+    /// true = Modell liegt bereit (schon da oder geladen). Offline oder Fehler: false, sauber geloggt, die Erkennung
+    /// läuft ohne Boosting weiter (TDT allein). Gleichzeitige Aufrufe teilen sich einen Lauf.
+    @discardableResult
+    func ensureCtcModel(onProgress: (@Sendable (Double) -> Void)? = nil) async throws -> Bool {
+        if Self.ctcModelAvailable() { return true }
+        if let ctcProvisioning { return await ctcProvisioning.value }
+        let target = SuperWisprHome.ctcModelDir
+        let t = Task { () -> Bool in
+            let meter = ProgressMeter(onProgress)
+            meter.report(0)
+            do {
+                try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+                NSLog("Tell: CTC-Modell wird einmalig geladen nach %@", target.path)
+                _ = try await CtcModels.download(to: target, variant: .ctc110m, progressHandler: { p in meter.report(p.fractionCompleted) })
+                guard Self.ctcModelAvailable(at: target) else {
+                    throw STTError.modelsMissing("\(target.path) (unvollständig nach dem Download)")
+                }
+                meter.report(1)
+                return true
+            } catch {
+                NSLog("Tell: CTC-Modell nicht geladen (%@), Erkennung läuft ohne Boosting", error.localizedDescription)
+                self.setCtcDownloadError(error.localizedDescription)
+                return false
+            }
+        }
+        ctcProvisioning = t
+        defer { ctcProvisioning = nil }
+        let ok = await t.value
+        if ok { ctcDownloadError = nil; ctcLoading = nil }
+        return ok
+    }
+
+    private func setCtcDownloadError(_ e: String) { ctcDownloadError = e }
+
+    /// Hält die Neural-Engine-Pipeline warm (alle paar Minuten 0,5 s Stille).
+    func keepWarm() async {
+        guard asr != nil else { return }
+        _ = try? await transcribe(samples: [Float](repeating: 0, count: 8_000), gate: .off)
+    }
+
+    static func floats(_ pcm: [Int16]) -> [Float] { pcm.map { Float($0) / 32768 } }
+
+    /// Eine Zeile für Logs und Beweise: woher das Modell kam.
+    func describe() -> String {
+        guard let d = modelDir else { return "nicht geladen" }
+        return "\(d.resolvingSymlinksInPath().path) (intern: \(SuperWisprHome.isInternal(d) ? "ja" : "nein"), geladen in \(Int(loadMs)) ms)"
+    }
+}
+
+/// Fortschritt nur vorwärts, in 0…1 und in Schritten ab 0,5 % (FluidAudio meldet tausendfach), egal in welcher
+/// Reihenfolge die Meldungen kommen. 100 % kommt immer an.
+final class ProgressMeter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var best = -1.0
+    private let sink: (@Sendable (Double) -> Void)?
+    init(_ sink: (@Sendable (Double) -> Void)?) { self.sink = sink }
+    func report(_ value: Double) {
+        let next: Double? = lock.withLock {
+            let v = max(0, min(1, value))
+            guard v > best, v - best >= 0.005 || v == 1 else { return nil }
+            best = v
+            return v
+        }
+        if let next { sink?(next) }
+    }
+}
+
+/// Genau einer gewinnt (für Fristen ohne kooperatives Abbrechen).
+final class OnceFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var fired = false
+    func claim() -> Bool { lock.withLock { if fired { return false }; fired = true; return true } }
+}

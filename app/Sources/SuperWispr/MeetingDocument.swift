@@ -1,0 +1,470 @@
+import AppKit
+import SwiftUI
+import TellCore
+import TellMeetings
+
+// Meeting-Dokument (T4): eine zentrierte Spalte (höchstens 600 pt), oben genau eine Kopfzeile und eine Metazeile,
+// unten der zuletzt gehörte Satz. Das Transkript liegt auf Abruf in der rechten Schublade (300 pt). Derselbe Kopf
+// vor, während und nach dem Call: der Titel steht immer an derselben Stelle (Zurück-Pfeil außerhalb der Spalte).
+
+/// Maße des Meeting-Dokuments. Eigene Tokens, bis sie nach `DesignTokens` wandern.
+enum MeetingLayout {
+    /// Fenster-Inhalt, mit dem das Dokument rechnet
+    static let window = CGSize(width: 980, height: 640)
+    static let columnMax: CGFloat = 600
+    static let drawerWidth: CGFloat = 300
+    /// Zeitspalte links in der Spalte
+    static let gutter: CGFloat = 56
+    static let margin: CGFloat = 40
+    /// Kopf unter der transparenten Titelleiste (Ampel-Knöpfe)
+    static let headerTop: CGFloat = 34
+    static let titleRow: CGFloat = 32
+    static let metaRow: CGFloat = 20
+    static let footerHeight: CGFloat = 28
+    /// Zurück-Pfeil: feste Breite links außerhalb der Spalte
+    static let backSlot: CGFloat = 28
+
+    static func columnWidth(available: CGFloat) -> CGFloat { max(300, min(columnMax, available - 2 * margin)) }
+
+    /// Zahl und Einheit bleiben zusammen („15 €“ bricht nie um). Gleiche Länge, Link-Bereiche bleiben gültig.
+    static func keepUnits(_ s: String) -> String {
+        s.replacingOccurrences(of: #"(\d) (€|%|Uhr|Euro|Prozent|Minuten|Stunden|Wochen|Tage)"#, with: "$1\u{00A0}$2", options: .regularExpression)
+    }
+}
+
+extension DS {
+    /// Schrift und Rhythmus im Meeting-Dokument
+    enum MeetingText {
+        static let title = Font.system(size: 22, weight: .semibold)
+        static let meta = Font.system(size: 12)
+        static var noteNS: NSFont { NSFont.systemFont(ofSize: 15, weight: .medium) }
+        static var claimNS: NSFont { NSFont.systemFont(ofSize: 14) }
+        static var stampNS: NSFont { NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular) }
+        static let noteLineHeight: CGFloat = 22
+        static let claimLineHeight: CGFloat = 21
+        /// Ergänzung: Primärfarbe bei 72 % (Lesetext, nicht abgedimmt)
+        static let claimOpacity = 0.72
+        static let inBlock: CGFloat = 6
+        static let betweenBlocks: CGFloat = 20
+
+        /// SwiftUI-Zeilenabstand für eine feste Zeilenhöhe
+        static func lineSpacing(_ font: NSFont, lineHeight: CGFloat) -> CGFloat {
+            max(0, lineHeight - NSLayoutManager().defaultLineHeight(for: font))
+        }
+    }
+}
+
+struct MeetingDocumentView: View {
+    @ObservedObject var state: AppState
+    @ObservedObject var meetings: MeetingsController
+    @State private var askConsent = false
+
+    var body: some View {
+        GeometryReader { geo in
+            let drawerOpen = meetings.drawer != nil
+            let available = geo.size.width - (drawerOpen ? MeetingLayout.drawerWidth + 1 : 0)
+            let column = MeetingLayout.columnWidth(available: available)
+            HStack(spacing: 0) {
+                document(column: column).frame(width: max(0, available))
+                if let kind = meetings.drawer {
+                    Rectangle().fill(DS.hairline).frame(width: 1).ignoresSafeArea()
+                    MeetingDrawerView(meetings: meetings, kind: kind)
+                        .frame(width: MeetingLayout.drawerWidth)
+                        .transition(.move(edge: .trailing).combined(with: .opacity))
+                }
+            }
+        }
+        .background(DS.card)
+        .background(DS.canvas)
+        .animation(DS.Motion.respecting(DS.Motion.gentle), value: meetings.drawer)
+        .confirmationDialog("Haben alle zugestimmt?", isPresented: $askConsent, titleVisibility: .visible) {
+            Button("Ja, im Chat") { meetings.start(consentChannel: .chat) }
+            Button("Ja, mündlich") { meetings.start(consentChannel: .verbal) }
+            Button("Abbrechen", role: .cancel) {}
+        } message: {
+            Text("Mit Audio liegt der Ton bis zur Löschfrist des Profils auf diesem Mac.")
+        }
+    }
+
+    private func document(column: CGFloat) -> some View {
+        VStack(spacing: 0) {
+            MeetingHeaderView(state: state, meetings: meetings, askConsent: $askConsent)
+                .frame(width: column)
+            MeetingNoticeArea(state: state, meetings: meetings)
+                .frame(width: column)
+            content
+                .frame(width: column)
+                .frame(maxHeight: .infinity)
+            MeetingFooter(meetings: meetings)
+                .frame(width: column)
+        }
+        .frame(maxWidth: .infinity)
+    }
+
+    @ViewBuilder private var content: some View {
+        if meetings.isFinished && meetings.tab == .enhanced {
+            MeetingEnhancedView(meetings: meetings)
+        } else {
+            MeetingNotesEditor(meetings: meetings, showStamps: meetings.isRecording || meetings.isFinished,
+                               stampsOnHover: meetings.isRecording)
+        }
+    }
+}
+
+// MARK: - Kopf
+
+/// Genau eine Kopfzeile (Titel, zwei Mini-Pegel, Signet, Uhr, ein Primär-Knopf) und eine Metazeile.
+struct MeetingHeaderView: View {
+    @ObservedObject var state: AppState
+    @ObservedObject var meetings: MeetingsController
+    @Binding var askConsent: Bool
+
+    static let rowGap: CGFloat = 2
+    static let bottom: CGFloat = 16
+    /// Höhe des ganzen Kopfs: Kopfzeile, Metazeile, sonst nichts
+    static let height = MeetingLayout.headerTop + MeetingLayout.titleRow + rowGap + MeetingLayout.metaRow + bottom
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Self.rowGap) {
+            titleRow.frame(height: MeetingLayout.titleRow)
+            MeetingMetaRow(meetings: meetings).frame(height: MeetingLayout.metaRow)
+        }
+        .padding(.top, MeetingLayout.headerTop)
+        .padding(.bottom, Self.bottom)
+    }
+
+    private var titleRow: some View {
+        HStack(spacing: 14) {
+            TextField("", text: Binding(get: { meetings.meeting?.title ?? "" }, set: meetings.setTitle),
+                      prompt: Text("Ohne Titel").foregroundStyle(.tertiary))
+                .textFieldStyle(.plain)
+                .font(DS.MeetingText.title)
+                .tracking(-0.3)
+                .lineLimit(1)
+                .accessibilityLabel("Meeting-Titel")
+            Spacer(minLength: 8)
+            if meetings.isRecording { live }
+            primary
+        }
+        // außerhalb der Spalte und ohne eigene Breite: der Titel springt nie
+        .overlay(alignment: .leading) {
+            if !meetings.isRecording {
+                IconButton(systemImage: "chevron.left", label: "Alle Meetings", help: "Alle Meetings") { meetings.showList() }
+                    .frame(width: MeetingLayout.backSlot)
+                    .offset(x: -(MeetingLayout.backSlot + 10))
+            }
+        }
+    }
+
+    /// Zwei Spuren, Signet und Uhr: nur während der Aufnahme
+    private var live: some View {
+        HStack(spacing: 14) {
+            HStack(spacing: 12) {
+                MeetingLevelMeter(label: "Du", level: meetings.micLevel, warn: meetings.micHealth.isProblem, now: meetings.monotonic)
+                MeetingLevelMeter(label: "Call", level: meetings.systemLevel, warn: meetings.callSilent, now: meetings.monotonic)
+            }
+            HStack(spacing: 6) {
+                let live = meetings.liveSignal && !meetings.finishing
+                TimelineView(.animation(minimumInterval: 1 / MeetingLevelMeter.fps, paused: !live)) { _ in
+                    let t = meetings.monotonic()
+                    MeetingHeaderMark(isLive: live, level: max(meetings.micLevel.perceptual(now: t), meetings.systemLevel.perceptual(now: t)))
+                }
+                TimelineView(.periodic(from: .now, by: 1)) { _ in
+                    Text(MeetingTime.label(meetings.elapsed))
+                        .font(.system(size: 12.5, weight: .medium))
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                        .contentTransition(.numericText())
+                        .accessibilityLabel("Aufnahme läuft, \(MeetingTime.label(meetings.elapsed))")
+                }
+            }
+        }
+        .transition(.opacity)
+    }
+
+    @ViewBuilder private var primary: some View {
+        // offene Follow-up-Schublade: dort ist `In Mail öffnen` der einzige Primär-Knopf
+        if meetings.drawer == .followUp {
+            primaryButton.buttonStyle(TellSecondaryButtonStyle(height: 30))
+        } else {
+            primaryButton.buttonStyle(TellPrimaryButtonStyle())
+        }
+    }
+
+    private var primaryButton: some View {
+        Button(meetings.primaryTitle) {
+            if meetings.isRecording {
+                Task { await meetings.stop() }
+            } else if meetings.isFinished {
+                if meetings.drawer == .followUp { meetings.drawer = nil } else { Task { await meetings.showFollowUp() } }
+            } else if meetings.mode == .consentAudio {
+                askConsent = true
+            } else {
+                meetings.start()
+            }
+        }
+        .frame(minWidth: 96)
+        .disabled(meetings.finishing || (!meetings.isRecording && !meetings.isFinished && !state.sttReady && !state.previewMeetings)
+                  || (meetings.isFinished && meetings.summary == nil))
+        .help(help)
+    }
+
+    private var help: String {
+        if meetings.isRecording { return "Aufnahme beenden, Tell ergänzt danach deine Notizen" }
+        if meetings.isFinished { return "Mail-Entwurf mit Beschlüssen und Zusagen, Tell sendet nichts" }
+        return state.sttReady || state.previewMeetings ? "Mitschreiben starten" : "Die Spracherkennung lädt noch."
+    }
+}
+
+/// Metazeile: eine Zeile Wörter (Dauer, Profil mit Menü, Zustand nur wenn es einen gibt), rechts eine ruhige Aktion.
+struct MeetingMetaRow: View {
+    @ObservedObject var meetings: MeetingsController
+    @State private var copied = false
+    @State private var marked = false
+    @State private var askReleaseToStandard = false
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 1)) { _ in
+            let meta = meetings.meta
+            HStack(spacing: 0) {
+                if let d = meta.duration { Text("\(d), ").monospacedDigit() }
+                profileMenu(meta.profile)
+                if let s = meta.status {
+                    Text(", ")
+                    Text(s).foregroundStyle(meta.warns ? DS.warning : Color.secondary)
+                }
+                Spacer(minLength: 16)
+                trailing
+            }
+            .font(DS.MeetingText.meta)
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+        }
+        .confirmationDialog("Auf Standard (Sync) umstellen?", isPresented: $askReleaseToStandard, titleVisibility: .visible) {
+            Button("In Sync übernehmen") { meetings.releaseToStandard() }
+            Button("Abbrechen", role: .cancel) {}
+        } message: {
+            Text("Dieses Meeting verlässt den lokalen Schutzbereich und wird künftig verschlüsselt mit deinen gekoppelten Geräten abgeglichen.")
+        }
+    }
+
+    /// Hinter dem Profil-Wort: Profil nur strenger (oder nach dem Stopp bewusst freigeben), Audio behalten, Hinweis kopieren, Agent-Freigabe
+    private func profileMenu(_ words: String) -> some View {
+        Menu {
+            Section("Datenschutz") {
+                ForEach(MeetingPrivacyProfile.publicCases(including: meetings.profile), id: \.self) { p in
+                    Toggle(p.menuTitle, isOn: Binding(get: { meetings.profile.publicNormalized == p }, set: { if $0 { meetings.setProfile(p) } }))
+                        .disabled(!meetings.canChoose(p))
+                }
+                if meetings.canReleaseToStandard {
+                    Button("Auf Standard (Sync) umstellen…") { askReleaseToStandard = true }
+                }
+            }
+            Toggle("Audio behalten", isOn: Binding(get: { meetings.mode == .consentAudio },
+                                                    set: { meetings.mode = $0 ? .consentAudio : .memoryOnlyTranscript }))
+                .disabled(meetings.isRecording || meetings.isFinished)
+            Button(copied ? "Hinweis kopiert" : "Hinweis kopieren") {
+                meetings.copyNotice()
+                copied = true
+                Task { try? await Task.sleep(for: .seconds(1.5)); copied = false }
+            }
+            Divider()
+            if meetings.canShareWithAgent {
+                Button(meetings.shareMenuTitle) {
+                    if meetings.isSharedWithAgent { meetings.revokeAgentShare() } else { meetings.shareWithAgent() }
+                }
+                .disabled(!meetings.isRecording && !meetings.isFinished)
+            } else {
+                Text(meetings.shareMenuTitle)
+            }
+        } label: {
+            HStack(spacing: DS.Clip.tight) {
+                if meetings.profile.isLocalOnly {
+                    Image(systemName: "lock.fill").font(DS.Clip.smallGlyph)
+                }
+                Text(words)
+                Image(systemName: "chevron.down").font(DS.Clip.smallGlyph)
+            }
+            .foregroundStyle(.secondary)
+            .contentShape(Rectangle())
+        }
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help(meetings.isRecording ? "Datenschutz während der Aufnahme nur strenger" : "Datenschutz, Audio und Freigabe")
+        .accessibilityLabel("Datenschutz: \(words)")
+    }
+
+    @ViewBuilder private var trailing: some View {
+        if meetings.isRecording {
+            Button {
+                if meetings.markMoment() != nil {
+                    marked = true
+                    Task { try? await Task.sleep(for: .seconds(1.6)); marked = false }
+                }
+            } label: {
+                Label(marked ? "Markiert \(MeetingTime.label(meetings.lastMoment ?? 0))" : "Wichtiger Moment",
+                      systemImage: marked ? "star.fill" : "star")
+                    .monospacedDigit()
+                    .contentTransition(.symbolEffect(.replace))
+            }
+            .buttonStyle(MeetingQuietButtonStyle())
+            .help("Markiert diese Stelle im Transkript, für dich und für deinen Agenten")
+            .accessibilityLabel("Wichtigen Moment markieren")
+        } else if meetings.isFinished {
+            HStack(spacing: 14) {
+                Button(meetings.tab == .enhanced ? "Meine Notizen" : "Ergänzt") {
+                    meetings.selectTab(meetings.tab == .enhanced ? .notes : .enhanced)
+                }
+                .buttonStyle(MeetingQuietButtonStyle())
+                Button {
+                    if case .done = meetings.exportState { meetings.revealExport() } else { meetings.export() }
+                } label: {
+                    if case .done = meetings.exportState { Text("Im Finder zeigen") } else { Text("Exportieren") }
+                }
+                .buttonStyle(MeetingQuietButtonStyle())
+                .disabled(meetings.summary == nil)
+                .help("Legt das Meeting im Vault ab (02_reference/sources/tell-meetings)")
+            }
+        } else {
+            Button {
+                meetings.copyNotice()
+                copied = true
+                Task { try? await Task.sleep(for: .seconds(1.5)); copied = false }
+            } label: {
+                Label(copied ? "Hinweis kopiert" : "Hinweis kopieren",
+                      systemImage: copied ? "checkmark" : "doc.on.doc")
+                    .contentTransition(.symbolEffect(.replace))
+            }
+            .buttonStyle(MeetingQuietButtonStyle())
+            .help("§ 201 StGB Hinweis zum Kopieren oder Vorlesen:\n\(meetings.noticeText)")
+            .accessibilityLabel("Aufnahme-Hinweis kopieren")
+        }
+    }
+}
+
+/// Ruhige Text-Aktion: sekundär, beim Überfahren primär mit leiser Fläche. Kein Rahmen.
+struct MeetingQuietButtonStyle: ButtonStyle {
+    var size: CGFloat = 12
+    func makeBody(configuration: Configuration) -> some View { QuietBody(configuration: configuration, size: size) }
+
+    private struct QuietBody: View {
+        let configuration: Configuration
+        let size: CGFloat
+        @State private var hover = false
+        @Environment(\.isEnabled) private var enabled
+
+        var body: some View {
+            configuration.label
+                .font(.system(size: size, weight: .medium))
+                .foregroundStyle(hover || configuration.isPressed ? Color.primary : Color.secondary)
+                .padding(.horizontal, 6)
+                .frame(height: 22)
+                .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(hover ? DS.rowHover : .clear))
+                .padding(.horizontal, -6)
+                .contentShape(Rectangle())
+                .opacity(enabled ? 1 : 0.45)
+                .onHover { h in withAnimation(DS.Motion.respecting(.easeOut(duration: 0.12))) { hover = h } }
+        }
+    }
+}
+
+// MARK: - Hinweise im Dokument
+
+/// Echte Zustände als ruhige Zeile im Dokument (kein Kasten): Mikrofon stumm, Gerätewechsel, Speicher, Probleme.
+struct MeetingNoticeArea: View {
+    @ObservedObject var state: AppState
+    @ObservedObject var meetings: MeetingsController
+
+    var body: some View {
+        if let n = meetings.trackNotice {
+            MeetingNoticeLine(icon: n.role == .me ? "mic.slash" : "speaker.slash", text: n.text, urgent: n.urgent,
+                              action: n.role == .me ? "Mikrofon wählen" : "Tonausgabe prüfen") {
+                if n.role == .me { state.mainSection = .general } else { Self.openSoundSettings() }
+            }
+        } else if let p = meetings.problem {
+            MeetingNoticeLine(icon: "exclamationmark.circle", text: p, urgent: true)
+        } else if let d = meetings.diskNotice {
+            MeetingNoticeLine(icon: "internaldrive", text: d.text, urgent: d.urgent)
+        } else if case .failed(let e) = meetings.exportState {
+            MeetingNoticeLine(icon: "exclamationmark.circle", text: e, urgent: true)
+        }
+    }
+
+    static func openSoundSettings() {
+        if let u = URL(string: "x-apple.systempreferences:com.apple.Sound-Settings.extension") { NSWorkspace.shared.open(u) }
+    }
+}
+
+struct MeetingNoticeLine: View {
+    let icon: String
+    let text: String
+    var urgent = false
+    var action: String?
+    var perform: () -> Void = {}
+
+    var body: some View {
+        HStack(spacing: 7) {
+            Image(systemName: icon).font(.system(size: 11.5, weight: .medium))
+            Text(text).font(.system(size: 12.5))
+            if let action {
+                Button(action, action: perform).buttonStyle(MeetingQuietButtonStyle(size: 12.5)).padding(.leading, 6)
+            }
+            Spacer(minLength: 0)
+        }
+        .foregroundStyle(urgent ? DS.warning : Color.secondary)
+        .padding(.leading, MeetingLayout.gutter)
+        .frame(height: 26)
+        .padding(.bottom, 4)
+        .accessibilityElement(children: .combine)
+    }
+}
+
+// MARK: - Letzte Zeile
+
+/// Ganz unten, einzeilig: der zuletzt gehörte Satz mit Sprecherwort, rechts `Transkript`. Beweist, dass Tell hört.
+struct MeetingFooter: View {
+    @ObservedObject var meetings: MeetingsController
+
+    var body: some View {
+        HStack(spacing: 8) {
+            if meetings.isRecording {
+                if let s = meetings.lastHeard {
+                    Text(MeetingFormat.role(of: s.attribution.speakerId))
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                    Text("„\(s.text)“")
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.head)
+                        .contentTransition(.opacity)
+                } else {
+                    Text("Tell hört zu").font(.system(size: 12.5)).foregroundStyle(.tertiary)
+                }
+            } else if meetings.isFinished, let n = meetings.summary?.unsure.count, n > 0 {
+                Text(n == 1 ? "1 Aussage ohne sicheren Beleg weggelassen" : "\(n) Aussagen ohne sicheren Beleg weggelassen")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.tertiary)
+            } else if !meetings.isRecording && !meetings.isFinished {
+                Text(meetings.mode == .memoryOnlyTranscript ? "Standard: Nur Text, kein Audio auf Platte" : "Mit Audio, nur nach Zustimmung aller")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.tertiary)
+            }
+            Spacer(minLength: 12)
+            if meetings.isRecording || meetings.isFinished {
+                Button { meetings.toggleTranscript() } label: {
+                    Label("Transkript", systemImage: "sidebar.right")
+                        .foregroundStyle(meetings.drawer == .transcript ? Color.primary : Color.secondary)
+                }
+                .buttonStyle(MeetingQuietButtonStyle(size: 12))
+                .help(meetings.drawer == .transcript ? "Transkript schließen" : "Transkript rechts öffnen")
+            }
+        }
+        .padding(.leading, MeetingLayout.gutter)
+        .frame(height: MeetingLayout.footerHeight)
+        .padding(.bottom, 12)
+        .animation(DS.Motion.respecting(.easeOut(duration: 0.18)), value: meetings.lastHeard?.id)
+    }
+}

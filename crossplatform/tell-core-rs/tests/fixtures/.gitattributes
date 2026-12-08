@@ -1,0 +1,3 @@
+# Swift Foundation JSONSerialization/JSONEncoder always emits LF.
+# Keep fixtures byte-identical on Windows checkouts (core.autocrlf=true).
+*.json text eol=lf

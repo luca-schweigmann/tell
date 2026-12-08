@@ -1,0 +1,80 @@
+# ENTWURF, liegt absichtlich nicht unter .github/workflows/: aktiv wird er erst, wenn Luca das Go gibt und die Datei
+# dorthin kopiert wird. Nur von Hand startbar (workflow_dispatch), ohne Secrets, ohne Veröffentlichung.
+#
+# Baut Tell für Windows x64 mit Spracherkennung, packt Setup.exe und portable.zip und fährt die Zero-Admin-E2E:
+# Installation, Selbsttest, echte Erkennung, Update und Deinstallation unter einem frisch angelegten Standardbenutzer.
+name: Tell Windows (Build + Zero-Admin-E2E)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-x64:
+    # Windows Server 2025 teilt den Kern mit Windows 11 24H2; ein Client-Image mit Windows 11 x64 bietet GitHub nicht an.
+    runs-on: windows-2025
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: crossplatform/windows
+    env:
+      # sherpa-onnx liefert statische MT-Bibliotheken; die C-Laufzeit wird deshalb statisch gelinkt (keine VC++-Runtime nötig).
+      RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Tests (Kern und Windows)
+        run: |
+          cargo test --manifest-path ../tell-core-rs/Cargo.toml
+          cargo test
+
+      - name: Release-Build mit Spracherkennung
+        run: cargo build --release --target x86_64-pc-windows-msvc --features sherpa
+
+      # Die Release-Fassung lehnt `win-update --feed` ab; die E2E-Pakete kommen aus einem eigenen Prüfbau
+      - name: Prüfbau für die E2E (nimmt eine Update-Quelle je Aufruf an)
+        run: cargo build --release --target x86_64-pc-windows-msvc --features sherpa,test-update-feed --target-dir target-e2e
+
+      - name: Modell laden
+        run: ./packaging/fetch-model.ps1 -Destination "$env:RUNNER_TEMP\models"
+
+      - name: Packen (Release, dazu Prüfbau-Pakete der aktuellen und einer höheren Version für die E2E)
+        run: |
+          dotnet tool install -g vpk
+          $exe = 'target/x86_64-pc-windows-msvc/release/tell.exe'
+          $testExe = 'target-e2e/x86_64-pc-windows-msvc/release/tell.exe'
+          $model = "$env:RUNNER_TEMP\models\parakeet-tdt-0.6b-v3-int8"
+          $version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          $parts = $version.Split('.')
+          $next = "$($parts[0]).$($parts[1]).$([int]$parts[2] + 1)"
+          ./packaging/package.ps1 -Exe $exe -ModelDir $model -OutDir dist
+          ./packaging/package.ps1 -Exe $testExe -ModelDir $model -OutDir dist-e2e
+          ./packaging/package.ps1 -Exe $testExe -ModelDir $model -OutDir dist-e2e-next -Version $next
+          "TELL_NEXT=$next" >> $env:GITHUB_ENV
+
+      - name: Zero-Admin-E2E
+        run: >
+          ./e2e/zero-admin-e2e.ps1
+          -SetupExe dist-e2e/Tell-win-x64-Setup.exe
+          -PortableZip dist-e2e/Tell-win-x64-portable.zip
+          -ModelDir "$env:RUNNER_TEMP\models\parakeet-tdt-0.6b-v3-int8"
+          -UpdateFeed dist-e2e-next/updates
+          -UpdateVersion $env:TELL_NEXT
+          -ResultPath "$env:RUNNER_TEMP\e2e-result.json"
+
+      - name: Ergebnis und Pakete sichern
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tell-win-x64
+          if-no-files-found: warn
+          path: |
+            crossplatform/windows/dist/Tell-win-x64-Setup.exe
+            crossplatform/windows/dist/Tell-win-x64-portable.zip
+            crossplatform/windows/dist/SHA256SUMS.txt
+            crossplatform/windows/dist/updates/
+            crossplatform/windows/dist/winget/
+            ${{ runner.temp }}/e2e-result.json

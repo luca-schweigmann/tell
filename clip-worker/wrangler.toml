@@ -1,0 +1,27 @@
+# Tell Clip Worker: BYO Cloudflare R2 template (D-013).
+name = "tell-clips"
+main = "src/worker.ts"
+compatibility_date = "2026-11-01"
+workers_dev = true
+
+# Route: pick one and remove the leading "#".
+# Tell's own instance on the usetell.app zone:
+# routes = [{ pattern = "usetell.app/c/*", zone_name = "usetell.app" }]
+# Your own domain (whole host goes to the worker, links look like https://clips.example.com/c/<id>):
+# routes = [{ pattern = "clips.example.com", custom_domain = true }]
+
+[[r2_buckets]]
+binding = "CLIPS_BUCKET"
+bucket_name = "tell-clips"
+
+[vars]
+# "false" (or "aus") removes both Tell branding lines (white-label viewer, D-010). "true"/"an" = default.
+SHOW_TELL_BRANDING = "true"
+# Empty until launch: the Mac CTA goes to the waitlist (usetell.app/?ref=clip&c=<id>#zugang).
+# Set to the DMG/download URL at launch; the CTA then says "Tell laden" and keeps ?ref=clip&c=<id>.
+DOWNLOAD_URL = ""
+TELL_SITE_URL = "https://usetell.app"
+GENAI_URL = "https://generation-ai.org/join?from=tell-clip"
+
+# Uploads from the Tell app (PUT/DELETE /upload/:id). Unset = uploads disabled (401).
+#   npx wrangler secret put UPLOAD_TOKEN

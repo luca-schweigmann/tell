@@ -1,0 +1,166 @@
+{
+  "format": "tell-tsb1-vectors",
+  "version": 1,
+  "spec": "contract/tsb1.md",
+  "hkdf": {
+    "hash": "SHA-256",
+    "salt_utf8": "tell-sync/v2",
+    "ikm": "root (16 bytes)"
+  },
+  "padding": "4-byte big-endian length || payload || zeros; length bucket: <=64 KiB next power of two (min 512), above multiples of 64 KiB",
+  "bip39_wordlist_sha256": "2f5eed53a4727b4bf8880d8f3f199efc90e58503646d9ff8eff3a2ed3b24dbda",
+  "keys": [
+    {
+      "root": "00000000000000000000000000000000",
+      "words": [
+        "abandon",
+        "abandon",
+        "abandon",
+        "abandon",
+        "abandon",
+        "abandon",
+        "abandon",
+        "abandon",
+        "abandon",
+        "abandon",
+        "abandon",
+        "about"
+      ],
+      "pairing_uri": "tell-sync://v1/abandon-abandon-abandon-abandon-abandon-abandon-abandon-abandon-abandon-abandon-abandon-about",
+      "vault_id": "02bf146bf4f2055c7314c5c80e7129a2",
+      "relay_token": "3ef3b15ba141d416c297da3e6d4b01c079a0218a28cad7c36e9cda8a269101dc",
+      "relay_token_sha256": "1f4887ece5350ae2b230bd9dbc86cd59617acf53b6b5a826e3b21143875dc1a6",
+      "bundle_key": "05b1650b28cdeea697da088d424414bdfdfcf0816457cf12adf764378bdd676e",
+      "peer_auth": "9a546b05ad74016312e1d8780f845d603be4cd89f3dd1705e757d132057d3bb4",
+      "replica_key": "a2946951671868b01aed2024509742e75142587a745467cbfc30ea1bc0fab337"
+    },
+    {
+      "root": "7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f",
+      "words": [
+        "legal",
+        "winner",
+        "thank",
+        "year",
+        "wave",
+        "sausage",
+        "worth",
+        "useful",
+        "legal",
+        "winner",
+        "thank",
+        "yellow"
+      ],
+      "pairing_uri": "tell-sync://v1/legal-winner-thank-year-wave-sausage-worth-useful-legal-winner-thank-yellow",
+      "vault_id": "76a262ba7177ae191e5fe86e7daa2e64",
+      "relay_token": "eab2d26bc6f50db16d66ed8f24dfd8ff72b339acdcb0d7688c7489d9ab82f688",
+      "relay_token_sha256": "ddc735e0913f923335b3290094789f5d0f1e67f96381b9b0a1028c0973009f27",
+      "bundle_key": "0cb901cc7d1369ff82a02a16bc68f7dd93c6991c8e7307c4efc61c09233c4325",
+      "peer_auth": "00abbc9af770ebf49eeea8da19c7eba67e6edf062c47f82dc1eec2cce40bfb9c",
+      "replica_key": "3458c3c6f104ee22f300e5d5cbbaec503be12bf20a101c957aa9be1478b25d80"
+    },
+    {
+      "root": "80808080808080808080808080808080",
+      "words": [
+        "letter",
+        "advice",
+        "cage",
+        "absurd",
+        "amount",
+        "doctor",
+        "acoustic",
+        "avoid",
+        "letter",
+        "advice",
+        "cage",
+        "above"
+      ],
+      "pairing_uri": "tell-sync://v1/letter-advice-cage-absurd-amount-doctor-acoustic-avoid-letter-advice-cage-above",
+      "vault_id": "8047c43de546f0ebf46d92a8f155db65",
+      "relay_token": "7afbe28aa69c8b7c4e607202b1c5b78a3643b52e9d037dd1be29e9df24b0c9cf",
+      "relay_token_sha256": "2ca9ed438b616ebd80017723ef6cfe98d097cca9a17cbd471a7694fca7b7aab7",
+      "bundle_key": "f662f43d4f6e82283e2af53285bd28a90cac8e3126479a43728df3b70bd95a73",
+      "peer_auth": "f6f6f6c035c5ace83224dd9a0f3e8a1bb11a8db584081e5dabcfab16f950db4a",
+      "replica_key": "c3a6d115576601b07c95807a3c801a1fe97fb434e897b872e6e55b45436df1f9"
+    },
+    {
+      "root": "ffffffffffffffffffffffffffffffff",
+      "words": [
+        "zoo",
+        "zoo",
+        "zoo",
+        "zoo",
+        "zoo",
+        "zoo",
+        "zoo",
+        "zoo",
+        "zoo",
+        "zoo",
+        "zoo",
+        "wrong"
+      ],
+      "pairing_uri": "tell-sync://v1/zoo-zoo-zoo-zoo-zoo-zoo-zoo-zoo-zoo-zoo-zoo-wrong",
+      "vault_id": "e7f8c9f09597cb5fb236bec5976774d8",
+      "relay_token": "3326909ea175e1a9251f633c1c72be419504b268f9f4acf5dbfc8a6ad3f32fc5",
+      "relay_token_sha256": "6668fb83e08ecc90b6d80be09224b2b1aeaf876953bcfd0565e0288d12fb5db0",
+      "bundle_key": "db1f23e2643042db7fb87b2eb158995f9639f33f7d4f6dd4ccd8e199f79dd4d5",
+      "peer_auth": "1965eb59db2e55a74d7e38480386ebd65326e3a28a3e742c799f6c77e9b750f9",
+      "replica_key": "7402aa7009c82dea581713fac65fb448858177540efc1bbf6eefe8da45202c7f"
+    },
+    {
+      "root": "0c1e24e5917779d297e14d45f14e1a1a",
+      "words": [
+        "army",
+        "van",
+        "defense",
+        "carry",
+        "jealous",
+        "true",
+        "garbage",
+        "claim",
+        "echo",
+        "media",
+        "make",
+        "crunch"
+      ],
+      "pairing_uri": "tell-sync://v1/army-van-defense-carry-jealous-true-garbage-claim-echo-media-make-crunch",
+      "vault_id": "006ba6870e753035657665fb67cfe1b0",
+      "relay_token": "c6cb6abaa9582fcd61c5674713e82cd7085b8818a833bc30dce6d1d745b52e01",
+      "relay_token_sha256": "fe5023f0b539e1eb0660c5a21ab66d36e3451159145c4a2ab552ffeeb101e38b",
+      "bundle_key": "551a11867f64b69d4a5f1bf40ffe7bd2bd7068edc8de934460b18ac5800930f5",
+      "peer_auth": "1d5cb30c3d2b0760ed5e0dffdceb1d3c73a4aecad285fb35d75154366ddca7a2",
+      "replica_key": "658d45c2e43aae95a4b6551e2226cec3c63a1c17d026784873bc0b14edaf5b7a"
+    }
+  ],
+  "blobs": [
+    {
+      "root": "0c1e24e5917779d297e14d45f14e1a1a",
+      "blob_id": "000102030405060708090a0b0c0d0e0f",
+      "nonce": "101112131415161718191a1b",
+      "payload": "",
+      "payload_utf8_bytes": 0,
+      "padded_plaintext_length": 512,
+      "aad": "54534231000102030405060708090a0b0c0d0e0f3030366261363837306537353330333536353736363566623637636665316230",
+      "blob": "54534231000102030405060708090a0b0c0d0e0f101112131415161718191a1b256aaa4a253ba2cf67422c56ef474657b6acb911462d9962286d8105dd6685154d00fef5086cebbd1027b6ff1d58ddfc8bf2c4531a9f8a4920f2e884ed44ee2fc0b8c23cc728e053fc613eccf56b81734f97a3d76e6e2aecddc59bedcca2caa2abaa39a0dc555eef2ff88b9953945bb96eea2465146c0ee965eabf4b12902792a95d38ec809d99f9c444719e186cd5f9329d0808fb37f67271da669dd9130d86fabdb95a363f4cff3e28c1c812ef9ba23cdadb9d5e8460085b7a146a6b892a46ee269df2271f354fc66fc38bae4d832b5598badecb5fa1300522bd159121ca76c3f5f6d70dddd4e4bdb87030d80ab754e355d3be68463bda25922fe9373cd7c8f77457c17666cb6e51e6e632b8ce3380680a466e87c19c7fe9027c8c51b11d6962ab2c0c4f738ad1e11196d34d6d1ce1ef9671dbf6e0e4260804522615318490f96b0739ebed8f2fe39a1378bb21c4f3f14bb0c32ddffeb2e95e0ff1ec81e84241e8c2f715e59eb6fdcc0485b4cdba65046eda9042aa9dd86c31ea217ffcda9a968ce76d5f638e364bafa8b5c72d0b34d62e24bd81663edb979e6c4e9fb6ccfd02f1584b8445f65615d16c17f16177f9c792128029850ff39e5316cdd8ba4317f3774e603179b0b8c0436db970dfa31f82cf9fe2bcf29812836048dd83e7e35415b86022ec1bb5a602446fe352726f12ae49a6316f9de9aa8089fb75e5218a9a4b9a5bc25549c7d07b2b55843efff8eb"
+    },
+    {
+      "root": "0c1e24e5917779d297e14d45f14e1a1a",
+      "blob_id": "a0a1a2a3a4a5a6a7a8a9aaabacadaeaf",
+      "nonce": "b0b1b2b3b4b5b6b7b8b9babb",
+      "payload": "{\"device\":\"Mac#0001\",\"id\":\"bundle-1\",\"records\":[]}",
+      "payload_utf8_bytes": 50,
+      "padded_plaintext_length": 512,
+      "aad": "54534231a0a1a2a3a4a5a6a7a8a9aaabacadaeaf3030366261363837306537353330333536353736363566623637636665316230",
+      "blob": "54534231a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbb956b92ec8cd22275c181cb55bf15ac69b3ffa3fbbff4f4fd893dac3e1b56565d405ab570cda5ce789a0a72e114acfb7332da3581e2bee7b2dfd209138053f1438658c683c9b4f635c8077ccb37718caf1f10387a0ffa6b0827a692cba8b6a840036a6fcb9fa28c4704e19ae03944255995c8f45bc257c6c12a2194e6c7d14b9c67c2019b6322042ada5bc8d9b81aa207aafc9ceeb1d29a0055a7721591afe8fd17625ad5b16d0b684eb4896cf3edca7be49cb8ceccc89bfe03d390f89bca69578ae8a6455f35b8c01012653fba89a6c356d44ee4522a4fdb40e70681a47e06ccb57a69a20a7346addc05c6182795557e296cd573c963665b8102274e7609bd79a115314e05a1eadaad789bb2aec81cfa02d1521faae0263894bc4374fc1235b293b43f4cfb4854bec9f8e677cd73566a076164b79ea1d4a3590ba1c99acad8d69c2bca71e7552e4370e379b8e857898c94b853da7f08156e545d341b9d131a3d467d7b2c3c9176a8301230a256b9061440214e02e48e3a885799e27f1fce7771d0b42f3f7e4439dedfab5d9b64d7005fe6243220dc4bc8b4119c3bc1c922c01d2e121441a0d5948b0b43afc86f16709b87e4a0a7b9870f27d37b95a0c89de2d4d36185f5b9f739de786ccafb4660188786d79fee79e6a455da9b58833037079b3e5387aa29fbc2d87e00cb2329e7a581bce0552de628bf4a01eb8a527fd31c1ae51d50ee32eaed0562c47b593fc5786"
+    },
+    {
+      "root": "7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f",
+      "blob_id": "ffeeddccbbaa99887766554433221100",
+      "nonce": "000000000000000000000001",
+      "payload": "Grüße aus Tell · xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+      "payload_utf8_bytes": 620,
+      "padded_plaintext_length": 1024,
+      "aad": "54534231ffeeddccbbaa998877665544332211003736613236326261373137376165313931653566653836653764616132653634",
+      "blob": "54534231ffeeddccbbaa998877665544332211000000000000000000000000016eecb2eb684bac4bb19bb691ff3d89df9c43c0d232ee88599776b16de105e8d25d0f026b8fd0ffb7012abd17d794264334191f91e8c769b1f806f9134e68f51b273f91876ab09992f046b324c0a912cfff9485d13adb6ded6d52abe389a3fc960fa9936f871568bb239e9a0d4818f7f440b97b6bad599e6296170298aedf519e17acddabda6ee673e05b5059adf11dac9f683aa825055ecc997fed09d0b37fdb5c4a77b50b7dfbe144f38ad00e62baf1084e0661f9aaaa1499176af3d20c527f2e77e0046a7a39d8aac24483e9b7c865b80fcdebdbe066eb39495fd730f92a41e70b1fd310ce5eaba0a6ef828d128d8ac739cbc618c257e0b5b843cf3512817e7df0e99802b5c569e1c56d3023efecdec4ff817851a8e5e4a93e9e95ffcdbd40b19094e8be30e9be840a1bc2494238e6630aea6f138ecca9769c7111441bbc19217e87e8fb3dc95bd9dd34f1296776e0e7e79b8a73af33b43099eae5ea99e3cebe31baf9bb4f26f40eda8588e547d7a09734732542cd067710e02ab60b7b9f647b9593128611d8ffa4f9e240960e5998f9f710bb512dad53abada35ac02fda2a33fa62cae4aac137ec51ac66824d8c40ade233f0b8e1c5055d9c1384f6fb5fd64323be5d76d70e73d174851ffb684def4a598199e0ca931c26576bdeed50bcf6a7a94025df8af94345c5ec02406a34632a3bf69a9fd2a71b21bab4bc411ddcddf0f94572f27dcab764f567d42e4398d68da73182edfda97cc60bfab39bc9e5750120ef38ce3a9e290885399f039acd6b8e4dc87c803b9afd7212e8132ae30fa363394c9f8bb9da80f68f0d63161b697195c5b253880c02c35a8cfd335ec67e20bd4b74eceba621299ed3c7c1d52c03c6da20473ce8767f1e8915380896c97ea2bd32924d3355aab6b3049e1e307f0bd2ec3ff30558950d2cfe0b6071dceb736c86b8cda69e7d8af774ed1a91e902b662812e33be02e337a3624237d8522ed449e76854fccf48c290a1e81eb016aaf71fd2406efc73c018d9d9efe8582df3c74a6e1361dfc74b95c7bc09938ed5622ca9e6f13a4732cf5f3ced123dff3860394a5ad3925b18c49be58ab6e6e7a9258aa98926d1f0ee0f730a428b8a89f4bb533a66832d63288f6392f4a805db5cfc27d1e566a1ad6b8bd3eaed15d56f6ac8cd1d38e6c2c13fda234f46e30fea2a308e2a45b46998050565a76e220d23aa2ab2c7a8fcf7e226c1aa4259402f7963b70165dd777b2e6040f355af53df116882419f99c9f22b0ec3bffd1a32922dbb01b2658e45026e5b193b7cd7f89837ff5fba179ca8baebf13dd834033040cb2197bb001ee309d10d3d6536361ead304f04eac227962fa13a3679ce0436383fc988b7f03981df3a98a121228100a2177b019bb68a781ed83a112cba1583b6874928faa32276024bd639f94812d8301c25caa75fe63ad0646c27d3e4acd8b8e6b68f78f7"
+    }
+  ]
+}

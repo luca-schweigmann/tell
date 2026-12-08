@@ -1,0 +1,33 @@
+{
+  "format" : "tell-snippets",
+  "snippets" : [
+    {
+      "deleted" : false,
+      "device" : "9d3c2a64-1111-4222-8333-444455556666",
+      "id" : "6f1c1d2e-5a53-4b8e-9a43-0f6f6e1b7a10",
+      "rev" : 2,
+      "text" : "https://cal.example/luca\nZeile 2 mit Umlaut ä und \"Quotes\"",
+      "trigger" : "Kalender-Link",
+      "updated" : 1764460800
+    },
+    {
+      "deleted" : false,
+      "device" : "9d3c2a64-1111-4222-8333-444455556666",
+      "id" : "b2a9a8b0-0000-4000-8000-000000000001",
+      "rev" : 1,
+      "text" : "Viele Grüße\nLuca 😀",
+      "trigger" : "meine Signatur",
+      "updated" : 1764460800.123456
+    },
+    {
+      "deleted" : true,
+      "device" : "dev-b",
+      "id" : "c3b0b9c1-0000-4000-8000-000000000002",
+      "rev" : 3,
+      "text" : "x",
+      "trigger" : "alter Eintrag",
+      "updated" : 1764000000.5
+    }
+  ],
+  "version" : 1
+}

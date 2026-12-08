@@ -1,0 +1,181 @@
+import ActivityKit
+import AppIntents
+import Foundation
+import os
+
+/// Live Activity & Dynamic Island state for Tell iPhone meetings:
+/// - `.warmReady`: legacy case kept for Codable compatibility; Build 20 never starts a meeting
+///   activity for the warm session (Warm-Ready lives in `HexDictationLiveActivity`).
+/// - `.recording`: active meeting capture with live duration timer, optional `"+60s"` pre-roll badge,
+///   marker count, and interactive **Marker** / **Stopp** controls.
+/// - `.interrupted`: paused cleanly by phone call / Siri with flushed spool chunks.
+/// - `.saving` / `.saved`: brief completion feedback before dismissing. `.saved` only after the
+///   meeting is durably committed (Build 21 P0 #4).
+/// - `.unsaved`: the meeting entry could not be written; its audio stays on the iPhone and Tell
+///   rescues it on the next launch.
+nonisolated struct TellMeetingActivityAttributes: ActivityAttributes {
+    nonisolated enum Stage: String, Codable, Hashable, Sendable {
+        case warmReady
+        case recording
+        case interrupted
+        case saving
+        case saved
+        case unsaved
+    }
+
+    nonisolated struct ContentState: Codable, Hashable, Sendable {
+        var stage: Stage
+        var startedAt: Date
+        var warmExpiresAt: Date?
+        var includedPreRollSeconds: Int
+        var markerCount: Int
+        var isLocalOnly: Bool
+        var localLabel: String?
+        var statusText: String
+    }
+
+    var meetingID: String
+
+    /// The stage the Live Activity shows. Staleness never turns a running or interrupted meeting into
+    /// "Meeting gesichert": only a `.saved` state says that (Build 21).
+    static func displayStage(of state: ContentState, isStale: Bool) -> Stage {
+        state.stage
+    }
+}
+
+nonisolated enum TellMeetingSystemCommand: String, Codable, Sendable {
+    case startOrToggleMeeting
+    case addMarker
+    case stopMeeting
+}
+
+/// Why a command did not do what it was asked (Build 21 P1 #8), e.g. the microphone did not start.
+/// Its message is plain German for the Shortcuts / Action Button error sheet.
+nonisolated struct TellMeetingCommandFailure: Error, LocalizedError, Equatable, Sendable {
+    let message: String
+
+    var errorDescription: String? { message }
+}
+
+/// Bridges Lock-Screen ControlWidget, Action Button, and Live Activity intents back into
+/// `TellMeetingRecorder` inside the main `TellIOS` process.
+///
+/// Uses a synchronous lock so `HEXMobileApp.init()` registers the handler before any
+/// background `AudioRecordingIntent` / `LiveActivityIntent` executes `perform()`.
+/// Build 21 (P1 #4): a command runs only while its intent waits for the result. When the app does
+/// not register within the timeout, the command is dropped (never queued to fire later) and the
+/// intent throws, so a start can neither report success it did not have nor toggle a meeting later.
+nonisolated final class TellMeetingCommandBus: @unchecked Sendable {
+    static let shared = TellMeetingCommandBus()
+    static let darwinNotificationName = "app.usetell.Tell.meeting.command"
+    static let handlerTimeout: Duration = .seconds(2)
+
+    private let handler = OSAllocatedUnfairLock<(@MainActor @Sendable (TellMeetingSystemCommand) async -> TellMeetingCommandFailure?)?>(
+        initialState: nil
+    )
+
+    func register(_ handler: @escaping @MainActor @Sendable (TellMeetingSystemCommand) async -> TellMeetingCommandFailure?) {
+        self.handler.withLock { $0 = handler }
+    }
+
+    /// The plain German error an intent shows when Tell did not answer in time.
+    static func unreachable(_ command: TellMeetingSystemCommand) -> TellMeetingCommandFailure {
+        switch command {
+        case .startOrToggleMeeting:
+            TellMeetingCommandFailure(message: "Meeting konnte nicht gestartet werden. Bitte Tell öffnen und erneut versuchen.")
+        case .addMarker:
+            TellMeetingCommandFailure(message: "Marker konnte nicht gesetzt werden. Bitte Tell öffnen und erneut versuchen.")
+        case .stopMeeting:
+            TellMeetingCommandFailure(message: "Meeting konnte nicht beendet werden. Bitte Tell öffnen und erneut versuchen.")
+        }
+    }
+
+    /// Runs `command` in the app and returns its result: throws when it failed, so an intent never
+    /// reports a recording that did not start, and throws `unreachable` when the app's handler did
+    /// not register within `timeout`. Nothing is left behind to run later.
+    func dispatch(_ command: TellMeetingSystemCommand, timeout: Duration = TellMeetingCommandBus.handlerTimeout) async throws {
+        if let handler = handler.withLock({ $0 }) {
+            if let failure = await handler(command) { throw failure }
+            return
+        }
+
+        // Wake a launching app via the Darwin notification center and wait while
+        // `HEXMobileApp.init()` registers the handler.
+        CFNotificationCenterPostNotification(
+            CFNotificationCenterGetDarwinNotifyCenter(),
+            CFNotificationName(Self.darwinNotificationName as CFString),
+            nil,
+            nil,
+            true
+        )
+
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: timeout)
+        while clock.now < deadline {
+            if let handler = handler.withLock({ $0 }) {
+                if let failure = await handler(command) { throw failure }
+                return
+            }
+            try? await Task.sleep(for: .milliseconds(25))
+        }
+        throw Self.unreachable(command)
+    }
+}
+
+/// Primary Lock-Screen ControlWidget & Action Button entry point for Tell Meetings:
+/// - **Move 37 (Primary):** When a Warm Session is active, sets `persist = true` for a 0 ms start
+///   including the last 60 s from RAM without cold background audio activation.
+/// - **Direct Move (Fallback):** Conforms to `AudioRecordingIntent` + `LiveActivityIntent` with
+///   `supportedModes = .background` (iOS 26+) so iOS permits starting a cold background meeting
+///   recording straight from the Lock Screen or Action Button when no Warm Session is armed.
+@available(iOS 18.0, *)
+nonisolated struct StartMeetingIntent: AudioRecordingIntent, LiveActivityIntent {
+    static let title: LocalizedStringResource = "Meeting aufnehmen"
+    static let description = IntentDescription(
+        "Startet eine Tell-Meeting-Aufnahme direkt im Hintergrund."
+    )
+    @available(iOS 26.0, *)
+    static let supportedModes: IntentModes = .background
+    static let isDiscoverable = true
+
+    init() {}
+
+    func perform() async throws -> some IntentResult {
+        try await Self.start()
+        return .result()
+    }
+
+    /// Throws `TellMeetingCommandFailure` when the recording did not start (Build 21 P1 #8).
+    static func start(using bus: TellMeetingCommandBus = .shared) async throws {
+        try await bus.dispatch(.startOrToggleMeeting)
+    }
+}
+
+/// Drops a timestamped `"Marker"` into the active Tell meeting from the Lock Screen or Dynamic Island.
+nonisolated struct AddMeetingMarkerIntent: LiveActivityIntent {
+    static let title: LocalizedStringResource = "Meeting-Marker setzen"
+    static let description = IntentDescription("Setzt eine Zeitmarke im laufenden Tell-Meeting.")
+    static let isDiscoverable = false
+
+    init() {}
+
+    func perform() async throws -> some IntentResult {
+        try await TellMeetingCommandBus.shared.dispatch(.addMarker)
+        return .result()
+    }
+}
+
+/// Stops the active Tell meeting cleanly, flushes the final 30 s audio spool chunk, saves the
+/// meeting locally, and ends the Meeting Live Activity.
+nonisolated struct StopMeetingIntent: LiveActivityIntent {
+    static let title: LocalizedStringResource = "Meeting beenden"
+    static let description = IntentDescription("Beendet die Meeting-Aufnahme und sichert alle Audio-Blöcke lokal.")
+    static let isDiscoverable = false
+
+    init() {}
+
+    func perform() async throws -> some IntentResult {
+        try await TellMeetingCommandBus.shared.dispatch(.stopMeeting)
+        return .result()
+    }
+}

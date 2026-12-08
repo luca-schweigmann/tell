@@ -1,0 +1,22 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.9.0.schema.json
+# Vorlage: package.ps1 setzt Version, Adresse und SHA-256 ein. Installation ohne Administratorrechte:
+#   winget install LucaSchweigmann.Tell --scope user
+PackageIdentifier: LucaSchweigmann.Tell
+PackageVersion: {{VERSION}}
+MinimumOSVersion: 10.0.17763.0
+InstallerType: exe
+Scope: user
+InstallModes:
+  - interactive
+  - silent
+InstallerSwitches:
+  Silent: --silent
+  SilentWithProgress: --silent
+UpgradeBehavior: install
+ElevationRequirement: elevationProhibited
+Installers:
+  - Architecture: x64
+    InstallerUrl: {{SETUP_URL}}
+    InstallerSha256: {{SETUP_SHA256}}
+ManifestType: installer
+ManifestVersion: 1.9.0

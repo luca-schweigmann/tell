@@ -1,0 +1,121 @@
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+fn main() {
+    println!("cargo:rerun-if-changed=ui");
+    println!("cargo:rerun-if-changed=Cargo.toml");
+    let html = fs::read("ui/index.html").unwrap_or_else(|e| {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            panic!("Tell UI: {e}");
+        }
+        b"<!doctype html><html lang=\"de\"><head><meta charset=\"utf-8\"><title>Tell</title></head><body><h1>Tell</h1><p>Tell l\xc3\xa4uft im Infobereich.</p></body></html>".to_vec()
+    });
+    let out_dir = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    fs::write(out_dir.join("tell-ui.html"), html).unwrap();
+
+    // SignPath Foundation erzwingt PE-Metadaten (ProductName + ProductVersion) via File Metadata Restrictions.
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
+        && env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")
+    {
+        embed_windows_version_info(&out_dir);
+    }
+}
+
+fn embed_windows_version_info(out_dir: &Path) {
+    let ver = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.0.0".into());
+    let nums: Vec<u16> = ver
+        .split('.')
+        .take(3)
+        .map(|p| p.split('-').next().unwrap_or("0").parse().unwrap_or(0))
+        .collect();
+    let (maj, min, pat) = (
+        nums.first().copied().unwrap_or(0),
+        nums.get(1).copied().unwrap_or(0),
+        nums.get(2).copied().unwrap_or(0),
+    );
+    let rc_path = out_dir.join("tell-version.rc");
+    let res_path = out_dir.join("tell-version.res");
+    let rc = format!(
+        r#"1 VERSIONINFO
+FILEVERSION {maj},{min},{pat},0
+PRODUCTVERSION {maj},{min},{pat},0
+FILEFLAGSMASK 0x3fL
+FILEFLAGS 0x0L
+FILEOS 0x40004L
+FILETYPE 0x1L
+FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "CompanyName", "Luca Schweigmann\0"
+            VALUE "FileDescription", "Tell\0"
+            VALUE "FileVersion", "{maj}.{min}.{pat}.0\0"
+            VALUE "InternalName", "tell\0"
+            VALUE "OriginalFilename", "tell.exe\0"
+            VALUE "ProductName", "Tell\0"
+            VALUE "ProductVersion", "{ver}\0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END
+"#
+    );
+    fs::write(&rc_path, rc).expect("tell-version.rc schreiben");
+
+    let rc_exe = find_rc_exe().expect("Windows SDK rc.exe nicht gefunden (nötig für PE-Metadaten / SignPath)");
+    let status = Command::new(&rc_exe)
+        .arg("/nologo")
+        .arg("/fo")
+        .arg(&res_path)
+        .arg(&rc_path)
+        .status()
+        .unwrap_or_else(|e| panic!("rc.exe ({}) starten fehlgeschlagen: {e}", rc_exe.display()));
+    assert!(status.success(), "rc.exe fehlgeschlagen mit Status {status}");
+    println!("cargo:rustc-link-arg-bin=tell={}", res_path.display());
+}
+
+fn find_rc_exe() -> Option<PathBuf> {
+    if Command::new("rc.exe").arg("/?").output().is_ok() {
+        return Some(PathBuf::from("rc.exe"));
+    }
+    let arch = match env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
+        Ok("aarch64") => "arm64",
+        Ok("x86") => "x86",
+        _ => "x64",
+    };
+    let mut roots = Vec::new();
+    if let Some(pf86) = env::var_os("ProgramFiles(x86)") {
+        roots.push(PathBuf::from(pf86).join("Windows Kits").join("10").join("bin"));
+    }
+    if let Some(pf) = env::var_os("ProgramFiles") {
+        roots.push(PathBuf::from(pf).join("Windows Kits").join("10").join("bin"));
+    }
+    for root in roots {
+        let Ok(entries) = fs::read_dir(&root) else { continue };
+        let mut versions: Vec<PathBuf> = entries
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.is_dir())
+            .collect();
+        versions.sort();
+        versions.reverse();
+        for v in versions {
+            let candidate = v.join(arch).join("rc.exe");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+        let direct = root.join(arch).join("rc.exe");
+        if direct.is_file() {
+            return Some(direct);
+        }
+    }
+    None
+}

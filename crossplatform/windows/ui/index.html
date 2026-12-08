@@ -1,0 +1,1513 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="tell-token" content="__TELL_TOKEN__">
+<meta name="color-scheme" content="dark">
+<title>Tell</title>
+<link rel="icon" href="data:,">
+<style>
+:root{
+  --bg:#0B0C10; --surface:#181A21; --surface-2:#1E2028; --surface-3:#2A2D37;
+  --ink:#F4EFE6; --ink-2:#A9A7B0; --ink-3:#8A8893;
+  --vermilion:#FF5232; --vermilion-hi:#FF7448; --accent:#D63A24;
+  --warn:#FF9F0A; --danger:#FF7A66;
+  --platin-hi:#FAFAFA; --platin-lo:#D6D9E0; --platin-hover-lo:#E2E4EA; --white:#FFFFFF; --qr-paper:#FFFFFF;
+  --surface-3-hover:#323542; --key-hi:#2E313C; --key-edge:#0E0F13; --glass-hi:#1B1D24;
+  --hairline:rgba(244,239,230,.075); --hairline-2:rgba(244,239,230,.13);
+  --specular:inset 0 1px 0 rgba(255,255,255,.045);
+  --hover:rgba(244,239,230,.045); --press:rgba(244,239,230,.07);
+  --scrim:rgba(5,6,9,.62);
+  --r-lg:14px; --r:10px; --r-sm:7px;
+  --ease:cubic-bezier(.2,.9,.25,1);
+  --font:"Segoe UI Variable Text","Segoe UI Variable","Segoe UI",Geist,system-ui,-apple-system,sans-serif;
+  --font-display:"Segoe UI Variable Display","Segoe UI Variable","Segoe UI",Geist,system-ui,-apple-system,sans-serif;
+  --mono:"Cascadia Mono","Geist Mono",ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+}
+*{box-sizing:border-box}
+html,body{height:100%;margin:0}
+body{background:var(--bg);color:var(--ink);font:13.5px/1.45 var(--font);-webkit-font-smoothing:antialiased;overflow:hidden;font-feature-settings:"ss01"}
+button,input,select,textarea{font:inherit;color:inherit}
+button{cursor:pointer;-webkit-tap-highlight-color:transparent}
+::selection{background:rgba(214,58,36,.45)}
+.num{font-variant-numeric:tabular-nums}
+.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
+svg.i{width:16px;height:16px;flex:none;fill:none;stroke:currentColor;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+
+/* Shell */
+.app{display:grid;grid-template-columns:216px minmax(0,1fr);height:100vh}
+.side{display:flex;flex-direction:column;padding:14px 10px 12px;min-width:0}
+.brand{display:flex;align-items:center;gap:9px;padding:4px 8px 18px}
+.tell-icon{display:block;flex:none;width:26px;height:26px;border-radius:7px;background:var(--tell-icon) center/cover no-repeat;box-shadow:0 0 0 1px rgba(255,255,255,.06),0 1px 2px rgba(0,0,0,.4)}
+.wordmark{font:600 17px/1 var(--font-display);letter-spacing:-.3px}
+.wordmark b{color:var(--vermilion);font-weight:700}
+.nav{position:relative;display:flex;flex-direction:column;gap:2px}
+.nav-ind{position:absolute;left:0;right:0;top:0;height:34px;border-radius:8px;background:var(--surface-2);box-shadow:var(--specular),0 0 0 1px var(--hairline);transition:transform .24s var(--ease),opacity .15s;pointer-events:none}
+.nav a{position:relative;display:flex;align-items:center;gap:10px;height:34px;padding:0 10px;border-radius:8px;color:var(--ink-2);text-decoration:none;font-weight:500;transition:color .15s,background .15s}
+.nav a:hover{color:var(--ink);background:var(--hover)}
+.nav a[aria-current=page]{color:var(--ink);background:transparent}
+.nav a:active{transform:scale(.97)}
+.nav a span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.nav a .kbd{position:absolute;right:10px;font-size:11px;color:var(--ink-3);opacity:0;transition:opacity .15s}
+.nav a:hover .kbd{opacity:1}
+.side-foot{margin-top:auto;display:flex;flex-direction:column;gap:2px}
+.side-state{padding:10px 10px 8px;font-size:12px;color:var(--ink-3);line-height:1.35}
+.side-state strong{display:block;color:var(--ink-2);font-weight:500}
+.side-state.rec strong{color:var(--vermilion-hi)}
+.main{margin:8px 8px 8px 0;background:var(--surface);border-radius:var(--r-lg);box-shadow:0 0 0 1px var(--hairline),var(--specular);overflow:hidden;display:flex;min-width:0}
+.scroll{flex:1;overflow-y:auto;overflow-x:hidden;scrollbar-gutter:stable;min-width:0}
+.scroll::-webkit-scrollbar{width:10px}
+.scroll::-webkit-scrollbar-thumb{background:var(--surface-3);border-radius:10px;border:3px solid var(--surface)}
+.page{max-width:780px;margin:0 auto;padding:26px 32px 48px;animation:pageIn .22s var(--ease)}
+@keyframes pageIn{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
+
+/* Header */
+.head{display:flex;align-items:center;gap:14px;min-height:36px;margin-bottom:18px}
+.head h1{margin:0;font:600 21px/1.2 var(--font-display);letter-spacing:-.25px}
+.head .sub{margin:3px 0 0;color:var(--ink-2);font-size:12.5px}
+.head .grow{flex:1;min-width:0}
+.back{display:inline-flex;align-items:center;justify-content:center;width:30px;height:30px;margin-left:-6px;border-radius:8px;border:0;background:transparent;color:var(--ink-2)}
+.back:hover{background:var(--hover);color:var(--ink)}
+.back:active{transform:scale(.94)}
+
+/* Buttons */
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:7px;height:32px;padding:0 13px;border-radius:8px;border:0;background:var(--surface-3);color:var(--ink);font-weight:500;white-space:nowrap;box-shadow:var(--specular),0 0 0 1px var(--hairline);transition:transform .12s var(--ease),background .15s,opacity .15s}
+.btn:hover{background:var(--surface-3-hover)}
+.btn:active{transform:scale(.97)}
+.btn:disabled{opacity:.5;cursor:default;transform:none}
+.btn.primary{background:linear-gradient(180deg,var(--platin-hi),var(--platin-lo));color:var(--bg);box-shadow:inset 0 1px 0 rgba(255,255,255,.9),0 1px 2px rgba(0,0,0,.35)}
+.btn.primary:hover{background:linear-gradient(180deg,var(--white),var(--platin-hover-lo))}
+.btn.rec{background:linear-gradient(180deg,var(--vermilion-hi),var(--vermilion));color:var(--white);box-shadow:inset 0 1px 0 rgba(255,255,255,.3),0 1px 2px rgba(0,0,0,.35)}
+.btn.ghost{background:transparent;box-shadow:none;color:var(--ink-2)}
+.btn.ghost:hover{background:var(--hover);color:var(--ink)}
+.btn.danger{color:var(--danger)}
+.btn.lg{height:38px;padding:0 18px;font-size:14px;border-radius:10px}
+.btn.sm{height:28px;padding:0 10px;font-size:12.5px}
+.icon-btn{display:inline-flex;align-items:center;justify-content:center;width:30px;height:30px;border-radius:7px;border:0;background:transparent;color:var(--ink-2);transition:background .12s,color .12s,transform .12s var(--ease)}
+.icon-btn:hover{background:var(--press);color:var(--ink)}
+.icon-btn:active{transform:scale(.92)}
+.icon-btn.danger:hover{color:var(--danger)}
+.link{border:0;background:none;padding:0;color:var(--ink-2);text-decoration:underline;text-decoration-color:var(--hairline-2);text-underline-offset:3px}
+.link:hover{color:var(--ink)}
+
+/* Cards, rows */
+.card{background:var(--surface-2);border-radius:var(--r);box-shadow:0 0 0 1px var(--hairline),var(--specular)}
+.sect{margin:20px 0 8px;font-size:12px;font-weight:600;color:var(--ink-2)}
+.sect:first-child{margin-top:0}
+.row{display:flex;align-items:center;gap:14px;min-height:52px;padding:10px 14px}
+.row+.row{border-top:1px solid var(--hairline)}
+.row .t{font-weight:500}
+.row .s{color:var(--ink-2);font-size:12px;margin-top:1px}
+.row .lab{flex:1;min-width:0}
+.row .ctl{display:flex;align-items:center;gap:8px;flex:none}
+
+/* Inputs */
+.field{width:100%;height:34px;padding:0 11px;border-radius:8px;border:0;background:var(--bg);box-shadow:inset 0 0 0 1px var(--hairline-2);outline:none;transition:box-shadow .15s}
+.field::placeholder{color:var(--ink-3)}
+.field:focus{box-shadow:inset 0 0 0 1px var(--accent),0 0 0 3px rgba(214,58,36,.2)}
+textarea.field{height:auto;min-height:78px;padding:9px 11px;resize:vertical;line-height:1.45}
+select.field{appearance:none;padding-right:30px;background-image:linear-gradient(45deg,transparent 50%,var(--ink-2) 50%),linear-gradient(135deg,var(--ink-2) 50%,transparent 50%);background-position:calc(100% - 15px) 15px,calc(100% - 10px) 15px;background-size:5px 5px;background-repeat:no-repeat}
+select.field option{background:var(--surface-2);color:var(--ink)}
+.search{position:relative;width:260px;max-width:100%}
+.search svg{position:absolute;left:10px;top:9px;color:var(--ink-3)}
+.search .field{padding-left:32px}
+label.lbl{display:block;font-size:12px;font-weight:600;color:var(--ink-2);margin:0 0 6px}
+
+/* Switch */
+.switch{position:relative;width:38px;height:22px;flex:none;border-radius:11px;border:0;padding:0;background:var(--surface-3);box-shadow:inset 0 0 0 1px var(--hairline-2);transition:background .2s}
+.switch::after{content:"";position:absolute;top:2px;left:2px;width:18px;height:18px;border-radius:50%;background:var(--ink);box-shadow:0 1px 3px rgba(0,0,0,.45);transition:transform .22s var(--ease)}
+.switch[aria-checked=true]{background:var(--accent)}
+.switch[aria-checked=true]::after{transform:translateX(16px)}
+.switch:active::after{width:21px}
+.switch[aria-checked=true]:active::after{transform:translateX(13px)}
+
+/* Segmented control with sliding pill */
+.seg{position:relative;display:inline-grid;grid-auto-flow:column;grid-auto-columns:1fr;padding:3px;border-radius:9px;background:var(--bg);box-shadow:inset 0 0 0 1px var(--hairline)}
+.seg button{position:relative;z-index:1;height:28px;padding:0 14px;border:0;background:none;border-radius:7px;color:var(--ink-2);font-weight:500;white-space:nowrap;transition:color .18s}
+.seg button[aria-pressed=true]{color:var(--ink)}
+.seg button:active{transform:scale(.97)}
+.seg .pill{position:absolute;z-index:0;top:3px;bottom:3px;left:3px;border-radius:7px;background:var(--surface-3);box-shadow:var(--specular),0 1px 2px rgba(0,0,0,.35);transition:transform .24s var(--ease),width .24s var(--ease)}
+
+/* Accordion */
+.acc{display:grid;grid-template-rows:0fr;transition:grid-template-rows .26s var(--ease)}
+.acc>div{overflow:hidden;min-height:0}
+.acc.open{grid-template-rows:1fr}
+.disclose{display:flex;align-items:center;gap:8px;width:100%;min-height:44px;padding:0 14px;border:0;background:none;color:var(--ink);font-weight:500;text-align:left;border-radius:var(--r)}
+.disclose:hover{background:var(--hover)}
+.disclose .i{transition:transform .22s var(--ease);color:var(--ink-3)}
+.disclose[aria-expanded=true] .i{transform:rotate(180deg)}
+.disclose .hint{margin-left:auto;color:var(--ink-3);font-weight:400;font-size:12px}
+
+/* Banner */
+.banner{display:flex;align-items:center;gap:12px;padding:11px 12px 11px 14px;margin-bottom:16px;border-radius:var(--r);background:rgba(255,159,10,.09);box-shadow:inset 0 0 0 1px rgba(255,159,10,.22)}
+.banner svg{color:var(--warn)}
+.banner .lab{flex:1;min-width:0}
+.banner .t{font-weight:500}
+.banner .s{color:var(--ink-2);font-size:12px}
+
+/* History */
+.day{margin:22px 0 6px;font-size:12px;font-weight:600;color:var(--ink-2)}
+.day:first-child{margin-top:0}
+.hist{padding:2px 0}
+.h-item{position:relative;border-radius:8px}
+.h-item+.h-item::before{content:"";position:absolute;left:14px;right:14px;top:0;border-top:1px solid var(--hairline)}
+.h-row{display:flex;align-items:flex-start;gap:14px;width:100%;min-height:44px;padding:11px 14px;border:0;background:none;text-align:left;border-radius:8px}
+.h-row:hover{background:var(--hover)}
+.h-text{flex:1;min-width:0;font-size:13.5px;line-height:1.5;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;overflow-wrap:anywhere}
+.h-item.open .h-text{display:block;-webkit-line-clamp:unset;user-select:text}
+.h-text mark{background:rgba(214,58,36,.32);color:var(--ink);border-radius:3px;padding:0 1px}
+.h-meta{flex:none;display:flex;flex-direction:column;align-items:flex-end;gap:2px;padding-top:1px;font-size:12px;color:var(--ink-2)}
+.h-meta .d{color:var(--ink-3);font-size:11.5px}
+.h-pending{color:var(--warn);font-size:11.5px}
+.h-text.wait{color:var(--ink-2)}
+.h-acts{position:absolute;right:8px;top:7px;display:flex;gap:2px;padding:2px;border-radius:8px;background:var(--surface-3);box-shadow:0 0 0 1px var(--hairline-2),0 4px 14px rgba(0,0,0,.35);opacity:0;transform:translateY(-2px);pointer-events:none;transition:opacity .14s,transform .14s var(--ease)}
+.h-item:hover .h-acts,.h-item:focus-within .h-acts,.h-item.copied .h-acts{opacity:1;transform:none;pointer-events:auto}
+.h-acts .btn{height:28px;padding:0 9px;font-size:12.5px;background:transparent;box-shadow:none}
+.h-acts .btn:hover{background:var(--press)}
+.h-item.copied .copy{color:var(--ink)}
+.h-raw{padding:0 14px 12px;color:var(--ink-2);font-size:12.5px}
+.h-raw span{color:var(--ink-3)}
+
+.empty{display:flex;flex-direction:column;align-items:center;gap:6px;padding:56px 20px;text-align:center;color:var(--ink-2)}
+.empty svg{width:22px;height:22px;color:var(--ink-3);margin-bottom:4px}
+.empty .t{color:var(--ink);font-weight:500}
+.empty .s{font-size:12.5px}
+
+/* Meetings */
+.rec-card{padding:18px}
+.rec-top{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.rec-top .field{flex:1;min-width:180px;height:38px;font-size:14px}
+.rec-note{margin:12px 0 0;color:var(--ink-2);font-size:12.5px;min-height:18px}
+.rec-live{display:grid;grid-template-columns:auto 1fr auto;align-items:center;gap:16px}
+.rec-clock{font:600 26px/1 var(--font-display);letter-spacing:-.4px}
+.rec-title{font-weight:600;font-size:15px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.rec-title .s{display:block;color:var(--ink-2);font-size:12px;font-weight:400;margin-top:2px}
+.meters{display:grid;gap:9px;margin-top:16px}
+.meter{display:grid;grid-template-columns:84px 1fr;align-items:center;gap:12px;font-size:12.5px;color:var(--ink-2)}
+.meter .track{position:relative;height:6px;border-radius:3px;background:var(--bg);overflow:hidden;box-shadow:inset 0 0 0 1px var(--hairline)}
+.meter .fill{position:absolute;inset:0;border-radius:3px;background:linear-gradient(90deg,var(--platin-lo) 0%,var(--platin-hi) 55%,var(--vermilion) 85%);clip-path:inset(0 calc((1 - var(--lv,0)) * 100%) 0 0 round 3px);transition:clip-path .12s linear}
+.marker-row{display:flex;gap:8px;margin-top:16px}
+.marker-row .field{flex:1}
+.live-lines{margin-top:14px;padding-top:12px;border-top:1px solid var(--hairline);display:grid;gap:5px;font-size:12.5px;color:var(--ink-2)}
+.live-lines b{color:var(--ink);font-weight:600;margin-right:6px}
+.m-row{display:flex;align-items:center;gap:14px;width:100%;min-height:54px;padding:10px 14px;border:0;background:none;text-align:left;border-radius:8px;position:relative}
+.m-row:hover{background:var(--hover)}
+.m-row:active{transform:scale(.995)}
+.m-row+.m-row::before{content:"";position:absolute;left:14px;right:14px;top:0;border-top:1px solid var(--hairline)}
+.m-row .lab{flex:1;min-width:0}
+.m-row .t{font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.m-row .s{color:var(--ink-2);font-size:12px;margin-top:1px;display:flex;align-items:center;gap:6px}
+.m-row .s svg{width:12px;height:12px}
+.m-row .dur{color:var(--ink-2);font-size:12.5px}
+.tag{display:inline-flex;align-items:center;gap:4px;height:20px;padding:0 7px;border-radius:6px;background:var(--surface-3);color:var(--ink-2);font-size:11.5px;font-weight:500}
+.tag svg{width:12px;height:12px}
+.det-meta{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:-8px 0 18px;color:var(--ink-2);font-size:12.5px}
+.det-acts{display:flex;gap:8px;flex-wrap:wrap}
+.summary{padding:14px 16px;font-size:13.5px;line-height:1.55;white-space:pre-wrap}
+.tx{display:grid;gap:2px;padding:6px 0}
+.tx-seg{display:grid;grid-template-columns:52px 1fr;gap:12px;padding:8px 14px}
+.tx-seg .ts{color:var(--ink-3);font-size:11.5px;padding-top:2px}
+.tx-seg .who{display:block;font-size:12px;font-weight:600;color:var(--ink-2);margin-bottom:1px}
+.tx-seg.you .who{color:var(--ink)}
+.tx-seg .txt{font-size:13.5px;line-height:1.5;user-select:text}
+.tx-mark{display:grid;grid-template-columns:52px 1fr;gap:12px;padding:6px 14px;color:var(--ink);font-size:12.5px;font-weight:500}
+.tx-mark .ts{color:var(--ink-3);font-weight:400;font-size:11.5px}
+.tx-mark .m{display:flex;align-items:center;gap:7px}
+.tx-mark svg{width:13px;height:13px;color:var(--vermilion-hi)}
+
+/* Clips */
+.cap{padding:16px}
+.cap-acts{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}
+.cap .hint{color:var(--ink-3);font-size:12px;margin-top:7px}
+.clips{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:12px}
+.clip{position:relative;overflow:hidden;display:flex;flex-direction:column}
+.clip .shot{aspect-ratio:16/10;background:var(--bg);border-bottom:1px solid var(--hairline);display:block;width:100%;object-fit:cover}
+.clip .body{padding:10px 12px 12px;display:flex;flex-direction:column;gap:8px;flex:1}
+.clip .note{font-size:13px;line-height:1.45;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;min-height:19px}
+.clip .note.none{color:var(--ink-3)}
+.clip .foot{display:flex;flex-direction:column;align-items:stretch;gap:8px;margin-top:auto}
+.clip .when{color:var(--ink-3);font-size:11.5px;white-space:nowrap}
+.clip .foot .btn{width:100%}
+.clip .del{position:absolute;top:8px;right:8px;background:rgba(11,12,16,.72);opacity:0;transition:opacity .14s}
+.clip:hover .del,.clip:focus-within .del{opacity:1}
+
+/* Words */
+.add{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.4fr) auto;gap:8px;padding:12px}
+.add.snip{grid-template-columns:minmax(0,.7fr) minmax(0,1.6fr) auto}
+.w-item{position:relative}
+.w-item+.w-item::before{content:"";position:absolute;left:14px;right:14px;top:0;border-top:1px solid var(--hairline)}
+.w-row{display:flex;align-items:center;gap:12px;width:100%;min-height:50px;padding:8px 8px 8px 14px;border:0;background:none;text-align:left;border-radius:8px}
+.w-row:hover{background:var(--hover)}
+.w-row .lab{flex:1;min-width:0}
+.w-row .t{font-weight:500;overflow-wrap:anywhere}
+.w-row .s{color:var(--ink-2);font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.w-row .icon-btn{opacity:0}
+.w-item:hover .icon-btn,.w-item:focus-within .icon-btn{opacity:1}
+.w-edit{display:flex;gap:8px;padding:2px 14px 14px;align-items:flex-start}
+.w-edit .field{flex:1}
+.count{color:var(--ink-3);font-size:12px;margin:14px 2px 0}
+
+/* Sync */
+.sync-off{padding:28px 24px;text-align:center;display:flex;flex-direction:column;align-items:center}
+.sync-off svg.big{width:30px;height:30px;color:var(--ink-2);stroke-width:1.4;margin-bottom:12px}
+.sync-off h2{margin:0;font:600 16px/1.3 var(--font-display)}
+.sync-off p{margin:6px 0 18px;color:var(--ink-2);max-width:380px}
+.pair{padding:16px}
+.pair .row-in{display:flex;gap:8px;margin-top:10px}
+.pair .row-in .field{flex:1}
+.err{color:var(--danger);font-size:12.5px;margin-top:8px;min-height:0}
+.status-card{display:flex;align-items:center;gap:14px;padding:16px}
+.status-card .lab{flex:1;min-width:0}
+.status-card .t{font-weight:600;font-size:14.5px}
+.status-card .s{color:var(--ink-2);font-size:12.5px;margin-top:2px}
+.qr-card{display:grid;grid-template-columns:auto 1fr;gap:20px;align-items:center;padding:18px}
+.qr{width:168px;height:168px;padding:10px;border-radius:12px;background:var(--qr-paper);box-shadow:0 0 0 1px rgba(255,255,255,.25),0 6px 20px rgba(0,0,0,.35)}
+.qr svg{display:block;width:100%;height:100%;shape-rendering:crispEdges}
+.qr-card .t{font-weight:600;font-size:14.5px}
+.qr-card p{margin:6px 0 14px;color:var(--ink-2);font-size:12.5px;max-width:330px}
+.words{display:grid;grid-template-columns:repeat(4,1fr);gap:6px;margin-top:4px;transition:filter .2s}
+.words.hidden{filter:blur(6px);user-select:none}
+.words div{display:flex;gap:7px;align-items:baseline;padding:7px 9px;border-radius:7px;background:var(--bg);box-shadow:inset 0 0 0 1px var(--hairline);font-family:var(--mono);font-size:12.5px}
+.words span{color:var(--ink-3);font-size:11px;min-width:14px;text-align:right}
+.adv{padding:2px 14px 14px}
+.adv .blk{padding:12px 0;border-top:1px solid var(--hairline)}
+.adv .blk:first-child{border-top:0;padding-top:4px}
+.adv .top{display:flex;align-items:center;gap:10px;margin-bottom:6px}
+.adv .top .t{font-weight:500;flex:1}
+.adv .s{color:var(--ink-2);font-size:12px}
+.mono{font-family:var(--mono);font-size:12.5px;overflow-wrap:anywhere}
+
+/* Settings */
+.meter-inline{display:flex;align-items:center;gap:2px;height:20px}
+.meter-inline i{display:block;width:3px;height:100%;border-radius:2px;background:var(--surface-3);transition:background .08s}
+.meter-inline i.on{background:var(--platin-lo)}
+.meter-inline i.hot{background:var(--vermilion)}
+.row select.field{width:auto;min-width:190px;max-width:260px}
+.lvl-line{display:flex;align-items:center;gap:10px;margin-top:5px!important}
+.lvl-line .meter-inline{height:14px}
+
+/* Dialog */
+dialog{padding:0;border:0;border-radius:16px;background:var(--surface-2);color:var(--ink);box-shadow:0 0 0 1px var(--hairline-2),0 24px 70px rgba(0,0,0,.55),var(--specular);width:min(480px,calc(100vw - 40px));max-height:calc(100vh - 40px);overflow:auto}
+dialog::backdrop{background:var(--scrim)}
+dialog[open]{animation:dlgIn .2s var(--ease)}
+@keyframes dlgIn{from{opacity:0;transform:translateY(8px) scale(.98)}to{opacity:1;transform:none}}
+.dlg-h{display:flex;align-items:flex-start;gap:12px;padding:18px 20px 4px}
+.dlg-h h2{margin:0;font:600 15.5px/1.3 var(--font-display);flex:1}
+.dlg-h p{margin:4px 0 0;color:var(--ink-2);font-size:12.5px;font-weight:400}
+.dlg-b{padding:12px 20px 4px;display:grid;gap:14px}
+.dlg-f{display:flex;justify-content:flex-end;align-items:center;gap:8px;padding:16px 20px 18px}
+.dlg-f .left{margin-right:auto;color:var(--ink-2);font-size:12.5px}
+.dlg-done{display:flex;flex-direction:column;align-items:center;gap:6px;padding:34px 20px 8px;text-align:center}
+.dlg-done svg{width:26px;height:26px;color:var(--ink)}
+.dlg-done .t{font-weight:600;font-size:15px}
+.dlg-done .s{color:var(--ink-2);font-size:12.5px}
+.toggle-row{display:flex;align-items:center;gap:12px}
+.toggle-row .lab{flex:1}
+.toggle-row .s{color:var(--ink-2);font-size:12px}
+
+/* Onboarding */
+.ob{position:fixed;inset:0;z-index:50;display:grid;place-items:center;background:var(--scrim);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);animation:fade .2s}
+@keyframes fade{from{opacity:0}}
+.ob-panel{position:relative;width:min(560px,calc(100vw - 40px));max-height:calc(100vh - 40px);overflow:auto;border-radius:18px;background:var(--surface);box-shadow:0 0 0 1px var(--hairline-2),0 30px 90px rgba(0,0,0,.6),var(--specular);display:flex;flex-direction:column}
+.ob-steps{display:flex;justify-content:center;gap:6px;padding:18px 0 0}
+.ob-steps i{display:block;width:34px;height:3px;border-radius:2px;background:var(--surface-3);transition:background .25s}
+.ob-steps i.on{background:var(--ink)}
+.ob-skip{position:absolute;top:10px;right:12px}
+.ob-body{padding:26px 36px 8px;display:flex;flex-direction:column;align-items:center;text-align:center;animation:obIn .26s var(--ease)}
+@keyframes obIn{from{opacity:0;transform:translateX(22px)}to{opacity:1;transform:none}}
+.ob-body.back{animation-name:obBack}
+@keyframes obBack{from{opacity:0;transform:translateX(-22px)}to{opacity:1;transform:none}}
+.ob-body .tell-icon{width:64px;height:64px;border-radius:15px;margin-bottom:16px}
+.ob-body h2{margin:0;font:600 24px/1.2 var(--font-display);letter-spacing:-.35px}
+.ob-body .lead{margin:6px 0 22px;color:var(--ink-2);font-size:14px}
+.ob-card{width:100%;padding:16px;text-align:left}
+.wave{display:flex;align-items:center;justify-content:space-between;height:46px;margin:14px 0 8px}
+.wave i{display:block;width:3px;height:100%;border-radius:2px;background:linear-gradient(180deg,var(--platin-hi),var(--platin-lo));transform:scaleY(.06);transition:transform .09s linear}
+.wave i.hot{background:linear-gradient(180deg,var(--vermilion-hi),var(--vermilion))}
+.ob-card .hint{color:var(--ink-2);font-size:12.5px;text-align:center}
+.keycap{display:inline-flex;align-items:center;justify-content:center;min-width:112px;height:64px;padding:0 22px;border-radius:14px;background:linear-gradient(180deg,var(--key-hi),var(--surface-2));box-shadow:inset 0 1px 0 rgba(255,255,255,.12),0 0 0 1px var(--hairline-2),0 4px 0 var(--key-edge),0 8px 20px rgba(0,0,0,.4);font:600 20px/1 var(--font-display);transition:transform .12s var(--ease),box-shadow .12s,background .2s,color .2s}
+.keycap.down{transform:translateY(3px);box-shadow:inset 0 1px 0 rgba(255,255,255,.2),0 0 0 1px rgba(255,82,50,.6),0 1px 0 var(--key-edge),0 0 26px rgba(255,82,50,.35);background:linear-gradient(180deg,var(--vermilion-hi),var(--vermilion));color:var(--white)}
+.ob-try{width:100%;margin-top:26px;text-align:left}
+.ob-ok{display:flex;align-items:center;justify-content:center;gap:7px;margin-top:10px;min-height:20px;color:var(--ink-2);font-size:12.5px}
+.ob-ok.yes{color:var(--ink)}
+.ob-foot{position:sticky;bottom:0;z-index:2;display:flex;align-items:center;gap:8px;padding:16px 24px 18px 36px;margin-top:4px;background:linear-gradient(180deg,rgba(24,26,33,0),var(--surface) 14px)}
+.ob-foot .left{margin-right:auto;color:var(--ink-3);font-size:12px;display:flex;align-items:center;gap:6px}
+.ob-prefs{width:100%;margin-top:12px;text-align:left}
+.ob-pref{display:flex;align-items:center;flex-wrap:wrap;gap:8px 14px;padding:11px 14px}
+.ob-pref+.ob-pref{border-top:1px solid var(--hairline)}
+.ob-pref .t{flex:1;min-width:110px;font-weight:500}
+.ob-pref select.field{width:auto;min-width:170px;max-width:100%}
+.ob-pref .seg{flex:1 1 300px;max-width:100%}
+.ob-body .keycap.sm{min-width:92px;height:52px;font-size:18px;border-radius:12px}
+.ob-word{width:100%;margin-top:22px;padding:14px;text-align:left}
+.ob-word .t{font-weight:600;font-size:13.5px}
+.ob-word .t span{color:var(--ink-3);font-weight:400}
+.ob-word .q{margin:2px 0 10px;color:var(--ink-2);font-size:12.5px}
+.ob-word form{display:flex;flex-wrap:wrap;gap:8px}
+.ob-word .field{flex:1 1 130px;min-width:0;width:auto}
+.ob-word .btn{flex:none;height:34px}
+.ob-chip{display:none;align-items:center;gap:6px;margin-top:10px;padding:6px 10px;border-radius:8px;background:var(--bg);box-shadow:inset 0 0 0 1px var(--hairline-2);color:var(--ink);font-size:12.5px;line-height:1.35}
+.ob-chip.show{display:flex;animation:fade .2s}
+.ob-chip svg{flex:none;color:var(--vermilion)}
+.ob-chip.err{color:var(--danger)}
+.ob-chip.err svg{color:var(--danger)}
+.ob-word+.ob-try{margin-top:12px}
+.ob-caps{width:100%;display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:8px;text-align:left}
+.ob-cap{display:flex;gap:11px;align-items:flex-start;padding:13px 14px}
+.ob-cap>svg{flex:none;width:18px;height:18px;margin-top:1px;color:var(--vermilion)}
+.ob-cap .t{font-weight:600;font-size:13.5px}
+.ob-cap .s{margin-top:2px;color:var(--ink-2);font-size:12.5px;line-height:1.4}
+.ob-cap .btn{margin-top:9px}
+.ob-note{margin:16px 0 0;color:var(--ink-3);font-size:12px}
+.ob-note code,.agent-card code{font-family:var(--mono);font-size:11.5px;color:var(--ink-2);padding:1px 5px;border-radius:5px;background:var(--bg);box-shadow:inset 0 0 0 1px var(--hairline)}
+
+/* Agent & CLI */
+.agent-card .intro{padding:14px 14px 4px;color:var(--ink-2);font-size:12.5px;line-height:1.5}
+.agent-card .intro b{color:var(--ink);font-weight:500}
+.agent-card .acts{display:flex;flex-wrap:wrap;gap:8px;padding:10px 14px 14px}
+.agent-card .disclose{border-top:1px solid var(--hairline);border-radius:0 0 var(--r) var(--r)}
+.agent-card .det{padding:2px 14px 14px}
+.agent-card .det .t{margin:10px 0 6px;color:var(--ink-2);font-size:12px;font-weight:600}
+.agent-card pre{margin:0;padding:10px 12px;border-radius:8px;background:var(--bg);box-shadow:inset 0 0 0 1px var(--hairline);font:12px/1.55 var(--mono);color:var(--ink);white-space:pre-wrap;overflow-wrap:anywhere;user-select:text}
+
+/* Toast */
+.toast{position:fixed;left:50%;bottom:22px;z-index:80;display:flex;align-items:center;gap:8px;height:36px;padding:0 15px;border-radius:18px;background:linear-gradient(180deg,var(--glass-hi),var(--bg));color:var(--ink);box-shadow:inset 0 1px 0 rgba(255,255,255,.14),0 0 0 .5px rgba(0,0,0,.5),0 8px 24px rgba(0,0,0,.45);font-size:12.5px;font-weight:500;transform:translate(-50%,10px) scale(.96);opacity:0;pointer-events:none;transition:transform .22s var(--ease),opacity .16s}
+.toast.show{transform:translate(-50%,0);opacity:1}
+.toast.err svg{color:var(--danger)}
+
+.offline{position:fixed;inset:auto 0 0 0;z-index:90;padding:8px;text-align:center;font-size:12.5px;background:rgba(255,159,10,.14);color:var(--ink);box-shadow:inset 0 1px 0 rgba(255,159,10,.3)}
+
+.skel{height:44px;border-radius:8px;margin:6px 8px;background:linear-gradient(90deg,var(--surface-2),var(--surface-3),var(--surface-2));background-size:200% 100%;animation:sk 1.2s linear infinite}
+@keyframes sk{to{background-position:-200% 0}}
+
+@media (max-width:980px){
+  .app{grid-template-columns:188px minmax(0,1fr)}
+  .page{padding:22px 24px 40px}
+}
+@media (max-width:860px){
+  .qr{width:148px;height:148px;padding:9px}
+  .nav a .kbd{display:none}
+  .words{grid-template-columns:repeat(3,1fr)}
+  .search{width:200px}
+  .row select.field{min-width:160px}
+}
+@media (max-width:700px){
+  .qr-card{grid-template-columns:1fr;justify-items:start}
+  .add,.add.snip{grid-template-columns:1fr 1fr}
+  .add .btn,.add.snip .btn{grid-column:1/-1}
+}
+@media (max-width:759px){
+  .app{grid-template-columns:60px minmax(0,1fr)}
+  .side{padding:14px 8px}
+  .brand{justify-content:center;padding:4px 0 18px}
+  .wordmark,.nav a span,.nav a .kbd,.side-state{display:none}
+  .nav a{justify-content:center;padding:0}
+  .head{flex-wrap:wrap}
+}
+@media (prefers-reduced-motion:reduce){
+  *,*::before,*::after{animation-duration:.01ms!important;transition-duration:.01ms!important}
+}
+:root{--tell-icon:url("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAIAAAACACAIAAABMXPacAAAABGdBTUEAALGPC/xhBQAAACBjSFJNAAB6JgAAgIQAAPoAAACA6AAAdTAAAOpgAAA6mAAAF3CculE8AAAARGVYSWZNTQAqAAAACAABh2kABAAAAAEAAAAaAAAAAAADoAEAAwAAAAEAAQAAoAIABAAAAAEAAACAoAMABAAAAAEAAACAAAAAAEiOBHcAAAHLaVRYdFhNTDpjb20uYWRvYmUueG1wAAAAAAA8eDp4bXBtZXRhIHhtbG5zOng9ImFkb2JlOm5zOm1ldGEvIiB4OnhtcHRrPSJYTVAgQ29yZSA2LjAuMCI+CiAgIDxyZGY6UkRGIHhtbG5zOnJkZj0iaHR0cDovL3d3dy53My5vcmcvMTk5OS8wMi8yMi1yZGYtc3ludGF4LW5zIyI+CiAgICAgIDxyZGY6RGVzY3JpcHRpb24gcmRmOmFib3V0PSIiCiAgICAgICAgICAgIHhtbG5zOmV4aWY9Imh0dHA6Ly9ucy5hZG9iZS5jb20vZXhpZi8xLjAvIj4KICAgICAgICAgPGV4aWY6Q29sb3JTcGFjZT4xPC9leGlmOkNvbG9yU3BhY2U+CiAgICAgICAgIDxleGlmOlBpeGVsWERpbWVuc2lvbj4yNTY8L2V4aWY6UGl4ZWxYRGltZW5zaW9uPgogICAgICAgICA8ZXhpZjpQaXhlbFlEaW1lbnNpb24+MjU2PC9leGlmOlBpeGVsWURpbWVuc2lvbj4KICAgICAgPC9yZGY6RGVzY3JpcHRpb24+CiAgIDwvcmRmOlJERj4KPC94OnhtcG1ldGE+CuYattQAAEAASURBVHgBXb0H0G/pXd93zr+97617792qvrsqKxCoIWFCFEpshuogFIpMbAwm40AwmOCxZ4LHKTPx4NjExBli42TsITbYHheMgDgzCGSKQQZ1abUr7a60fe/uLXv7fcu/nHw+399z/vfC857/Oc/zK99fecop//L2yz/7hr7ruum023RD11MfNkM/7ala4dhR2XT9pBvgd4h1680wDD0bNP42bgij2m3QUGwQCBGgh36zGdZyNcTBeicU8IqLRsO/KFDRFmRqeNWooMmORxGJXTH1mr1sfRbLtnxMRwwZ6TECwgazcQ+/kY48h8io24yWQbgGr0cTIaluAE824CVrIkvpMS9tTc5om5tQJmBu1uTRsBRIwtazfqZ4P1GvCn4pK9akXLQ9Me9KqsohIadjYEKQUSXRwIcofehId9XTo6NYcQEz/rZFXIGmS0pjTRyppp66PsiyXg3riYq2xKJbV8VdqMhExQij4p64GorEyEmxHmk96O1LpajbSTmED7BI9GcSoIW4GapmfCnRxmegyzxJZygPk44jkGRnMnGYs9EdrcsjL0iKkqmzo1L7jkGBFt2F6oQN8Vg0BGtpgqkCKoQTiwFK/IbTLIyYNh24ehVbtJPEsh/pdII+KCsupXKmm4FnWJUAAxijo/+6l0icxAoHL0ByBCmHyvXs3ZUewoWqamluj9VUOXZl14C2J7Z5NLRwtGbKOlMfLDtLfAMIJTVR3DK7K+LyMdKx3mxGe4ttqzxpHvYONwf9Ldch4I5/NQkr5gZHztPGdbzBT+ESmsjBTlqkUeJOoFoThwcyD52eLIaISQptiootFtu3XjgJQ6+kZqKWqahFsYyO6qUspnIoaqcg6YOqieUaVgsaoCxHMztACwEW02ET7DIgg+BjHSmR3TUNj25ly56NdnVxxadPMRwtq5URcZqiCNjMaoB/zXEjiFmOQiCgvN0nVJmODFDqK6WESqVYgVMfWaVVMreIFf2kDGvIBYPRkgwEKS671AiERIzjgy6bj9gO+FjP2VCuxkorJ57qWUKRuu6GGdNcO7RyTASBy+BXvNznWAaQFFDMbcxUa4gpHYYyCtKqzoty27UwEFRcmQRES79wp7qi2QklYk5C4ZEXXV0PBdd0YDaZSDS9LTGyYgQpAPamWGP+43TBWpU5QnEMOH3jmkILbo3vyEQ23qPp0hzFttfnOI1tZdwrw45S2Qcgc1w9/NnG1Oj6S6K9qolSFKOcthhs1GOodYlnqIoiB/o1XowAnDxuX1bUV04ZRYJkMAzKDB5tpod0xvjHzkiqbKOjB2ORQgmpQqogVNSXWgAUKdtajr8Bbw2IlQxhmnlVYr1yF51xSOr6KObAF4aCBS5trLWSE9PYaFIlmUjKExKUkhGCA7WExz1lEwWS1V2hRJwZPRrWZ4wXcpgNktRvsy9CclzOkho1vHxTnRY6QTC/W6wGhFRdqJmg6uIxf1DsjkA4crWPVoZBre2SeNUZqurVtRF1rLtKxDw4KqZVONIlaKY89QgJUcyOY9iWxPS6VyxRQnfmmi0rqEoJqDFsOojQkJ3wpVhrYJ7iys4tfwtIiSRAoMC13ihLhY5Zm8LHRLUEqKBKKiJbQWj6Ek05aJYh6NqsRi0n4SuinKUqJThSk/Ut9zaXTIMKJmAc/iHYHGfS6AskqcZRCeQQQmip02fJQcJVNsWuqE6y0mhjsl060lMA0JUFCc0OYBXiLiDuxVN2SonRLHigKO94iZKt6Lh3vFNaOzIKx40wEooodn6tlM1AszzaKs8iGQcy6tQJuEbZ6kovXimfVGNUMYvXgSIUJgIRClJwmP5Nt8m0+MoImoVUYY5nheBlx51E8DEXp8qUrLoRK0kGNMMWo231hhpKHZO9BlD6dY6Jbd11idIBXEuAqrW/4MPzPvlW0Z79qtWKJ/BipMD4I8JFz8yKMzGkiGYsJY+AVsJoXMwKdksWk01F2TiQY2DSYYp7HaJ/KJaH0WFnu0qYwaU2GhVKkMLYNlq4ESsQ7pdn9RAivsEh/+n10SKUAMcetfKyrAsvX0/IY7tLKNPSqLW4U9GdENs+kSFTZKXhazwxh2r3wFfPnstJSPl2VqLmJl4KDQzGqI4WDVUxaIALvDVe0WrHkLA1jo663i05JdGuE2kb5tEVPbDcaWSpH3u47IftLp7AQ9YtSnHDxBHKLNMwfISVcLRYrWGJUpah+B9qrKIVNBc2pKNioLFYlQIpFRmVmfRndpCSX1XkYbGgucqCEPhmJFA6qmIeCyjJq3V6fE2kiTfnJmEp4AY7jbIS97KLPZVLJk3q7ahVXStnCNHTsW2km6a6WTNKVhg5LYWyZCSUDK2oB4RmRT9L19hSUezKv3U7A1P2hNnJoUZhTrooZAlhH0U9EwVh9PTFusTkERmJf7TUCYj1Wc36i2r1a9Molt7ERW5t9SfiGMllLi5oCoEwbjMSizoYV3SmVW0LogBKlhyaXFpbGSpIynfLLVp0SYsysQxS4+uVdclxrFqNWxhpsJtl1pfrTSMu6WZc0yxwgle2kAp8QNsQhVLCicGOr/6KLFZEEz1sqqq14S9deE5T3F60BhosM5saFnU9hqpiAaJWgpX94Ae6GLQr4jhd1uNyOZF4ol9hAal/qogfDnWxJHosC812aIzMCiouIaKtAskhKABGWQCxSyWGgHUS2AHtVJrzTS5MlNYqkHGj3Ny6TWordzWeU082t4aBja5AFEAqsIYJavwKPdYTJDL6mJm57XStStVp/gqhHQPutZ1FVkowFBaLaxu1oq5IqK1Ju/VT0VUIyrjTzVusYup4POI5plVywKuM4b9zVLKelG5a7GC0HQxOGjyEgEryuAqKkeiknni3xqUnBZUdmi2MVCr8RJKJWb7IqlIRRTRARY9FPWKUg6YnTbwyklOAjOYb+lGJXBMupZCVEs1kOKhqNRKRcaG4qAkImCrQkhHNV07jMq2Y8lBIgKabtCAW6h6tudOoZJvZ2Rt6YCvSkQxXRaXgOUJl4MTAElTLeo3nwsnlggAFwt4S1LKeurFohE03eMUfJHUAl1UYlSKoGOa8tqvbkqRahfaikqoHK5me5c02g22YkRcZkSoAxA2CkKz4NkTDyqRKqwav3slqR6pukipFsEq1es5Gc8eqEVXAFRvNKujXzVS48Qw8s2DcggSlpmxLD09DGzwzqTnCyhsHTKiaGVOayISs8SBYzggIC4gqPe8T41Tjo1UqAIRW9bggqWjuhXUny314rRKTuQYMXV7E031CI5cOEc/pzHtW3YvDgkuLe/vVYdevMy5wi8muM6MFgUYfgjM2EnFc0Fic8mhXRARKAh79wQEZw2a9nM7mGLE5Ft+EoKlyUtKiCgIdg08D74jpVTNBB1rVtziSCwy7tfWp2IIolBHYzAth//mqUjIKpuC1V+9jzHBBiXOyC8U+KO9rL2gRdD5ReEgk8iQ1FOrc0cz6p46e+MD69H842N0cHrxvcvX9/aWc2eJarueSB4QFbFZsxS/fgdVAOksqAvzJix2NhOwhLzPDIre/P909snjHVx4+/li3dz2X7UjoZ3CVEShapi0smb7j2CYNrVgKzzqqjqzkSP2km6sU6jZzsm4JLK/E12O3OrA8jJKxvWU39wNbziUyjSa9uo5q7DigIhPMFlPVAc27eopuJsdmH7nrnp/q7v/9O9545k1ffnVx7O/tHf+F1UmmQktW5jVTodz02BgNueTMdWLVbst+eWczYSsR1c2wt4evJ77uG+/5+/9k/u3v29y4btbKQBvFNu3/rRuOg2ZcE87a28o4CEltk7JilTnmxU8xtHFLCxuR4OkQtjDghIddZ1jqNnADjKBm3KLRmgYGGxawFunktPiNWfa0VE/CiakNZuUXd+7+3sm7/tm1ew7vesXuMJw7e/bw8HBnOvlXw+n3bG7e369WGUmGot2kqBzA4STVvOmAUfIqP6DUxwdGt3Jkhw/Lg8mxYye++ZtOvv8Hdv/Ee869+NSVn/3bU9a8nd1EWhAV0HiZZB6yxJgJA6LtGzJ4VOYTcQ285oCHSjaySQstp0URzZOTqPyNNRNnh0dADsNJTSiJMD2sgqQUKhFGq87IxUmW8FFRlEXxcMvZOpEDPT+z87lX3vNvzp65MDu5vHL5pRdfPH/uxc16ferE8YOd3Ye7+eunh0tsoBuzwaClhbiRcRMfoeqt5Oy1Ri3+GVNuVQ4OJidOHP+W997xvX/hyFe8iwF37qnPXf/YH/aPfLabzaNqsAlHLPRJXjpkHKlGStcmmnEGYDQu6mWzp3s04o4k1EeXBYaRnX5FatuL0bOr9V0XSg+j4cQnodP2GEoZ0pribLodGS2ZD51oaqP6ZrrTX33wzL94fPHFYefqlQvnXjx788b11XLJRdC1ywdffXr+tp0lp2KdYJ+d1Wy57QuncM1IDZAm0nzRLHNhPRyuFnfeeex933vie75v58vfyuPVzf7++WefuHlwffXbv9Xv3eyP7KpZnibbjpuMHReefLSCnkgwmqxoXCQNnhK3rBZFRoS8sIXqCGik0i6t0pTSeoiLFlchKDURA+yjBSghg1Z/gQ27PVKSHVQO1m5ZMH/64K6mhX00TB4488vPTD6xt3tx7+UL58/dvHljs1pN++H4vP9TJ4YfP77/yr5bMfHLCAe7kagqIq3FXtzNUAUfEhYqdDXWq+FgOb/3vuPf/N5T3/Pn5g99qeqrJf1H9m9cvdRfvTr8wYcnc4b/mMjmtweRHDp67Vyg0GzwCrRzQHVVInbKqYFq3ElVv4JWcOK1hBdHeHEz+RRMPUdYtc4q6RrO4AhDM7cqqaJXg1Bvk4USaT7bsCi7GRZndh/pd/6/FxfnNzcvXXz55o0bXgt2w107k79wqvveo5uj3g3k2jhjR6cKs0UIGCEaZ9wHN7NEn9Ivq9VmuV684tUn3/s9x7/ze+cPPOg8ONiv7J179onrL780O3Zi9eHf6y+81O/sRAcb0WeXlIzuJqyicPWDqJ640QFjTgXguj7eiaMbDTTSCQDNwBTXfbzN3l4sJhj0dgYaHBGdhAJQCWzkwrjVFKw6XUnk2PNSTyXqpSWHJ3LLu3d+6bHl0wfzK9evOfbXS25q7tvpf/zM5n3HwJlwistSrxlxOLQ9lKw4RcezcUpAUGy17Fab2WsfPPne95943/vnr3ndsFpyuam+gXTnn/vC9YsvTbjwv3lz9Vsf4mpszJD+W7Css/HbZNCCNbrgsUnkJGzP2+Y6x2KSlKCW4iBy+tgeQagoLN98UHNsO5clMKKaOPR8KCp6AYiFaNZzzDIRCH0MqjLN90y02Am26L7mJxYf3Zv8/qX++sGNPdb9wyXvCZ/emfyVM913HO1Y94U1joJJM94nU7c56ONtvInDqFBdLuf3v/HUd3/fsW/7L2f3vXJYHWz2bza+j23N/tXzL0ymU0b9+iMf6b74RO/6o0mcrRdwzPSEmtxwS5icKEZocUyzzACfrFnT0XCSStMdzExOV1GaQpSwR/saiiZNG9I15OXFTPBDVkD4vGTX6aJ41d0QlY+OPRoQcRw345WcTnotzBxeHp1+8LnhJcfl/nK55MOYu7Puz54cvv3IwEVnBhRglffgJUB9FkJHEoE+xahh8OHN/siRO/+7nzz+vv9qfu+r1gd7m/29zGXjqZguPP/ktQsvTqezyWzKG7rLf/8b/WbddfO20o/hiqqRtLUZw2NUYskhrnoWZDN+SNZdw9ZmxExeci1IdYNHW+rlnCUhwmVTciA9Cqhw/Ck+TVX5K4SwFbAYSzFUajC4JL6KfTed9E/u9x+93B2suOQ5xANuOt59dPIDJzkvk3wExyIYgSS6Qgti2BqRFx9yguw3B8sbH/nQ6syw89A7F/e+cXbsDtcZ5wiv7uLZp6+eP8vYn1AWu5tnnhk++fHJYlFowCHjdXhc2EZagWMKiFgxCm84TA7ngNQMjlLOOYCqKWYjyrLOTofhl47P1syKKg6tBtP4NgvB1MpDNiCjKMkOq0ARGcUqMaXCPr5j2zNmv+g/vd89u98dcp5cryGdnPU/eHJzx6Q/iFvxqNKgqn8xArYW+NNsatlLtcVoXt/4jd+++bGP73zzV++++6u6k/dN73lwcfreo6fvI/tXzr8wnc8Y+JR+vlh+6Df6a9e6IzsqUzBhH7iyCpV82HcFnkqqWQ5GDd8P6JlD6uelr9WMs64t1VlWRqyS5ql2Fp/WE2Wq9ElypPECl6rfJbRbwWJqQHHZLb8FrCsFGk8irekMWA6Hk/4TV7q9oWMCrNcrRL/mSPdVi+4AGUrmrxhx1yNE6m52jUcJ1QkqKGjGZG/mi/7qzb1/8cHh6urUD//Vw2F64+Vzn//UJ06cOc3Kow9Mt9l8feH85j/8Ts9zP01qQ8zafFN1tCZyMyTXZhNTNs+CoKXArISWg6YAVfZBZecTXjF474rBvk2Za6oTNDgFFrHgV7/XHt0MCIWBEcE28WvCmvT4l93oleJmVVdwqO+uDf3Te90huV/5xsai7/70seFI+wikMrzEi1+YiBXACyLGcx645XKijD21uVie3XH6jm/6/pNvfPfdb3rn5Wv7H/2d39y7dm3KAz/LxNPvf/xw99IL/Zwusf/MuB/CJJZ0cJbthk8wxpOVgmPFmXQymcc3ZCqycoF9Qs6hsNmbrcSWCGNTqYjaB1XhkNO/ZlKauSQ90km0kwpRx76O4ZVxR9ldtL08sIxAqiA6nXSXDzcvL3XHp4PD5nU7/dt3upVnCWWaZVpItEZUTVWb/iYDZvDBzIDNPIC2Xk5OnLr3p/+vY1//p4a9my889cTjn/yP9PWFs8+fuuser0e4Fto/WH/og36NJRBGIFpZSSzxG8q4uNzq4XSVoqXCmhAvql1iOp0+cxB5+eIIGsW0IzkkI0wkrZUDO2mKlZGKrKWyaLKa3UpkNfudyfT4dHZiNj0xnR2dTudeYfthSvOsJ+oM3fX1sJf54JTqunfsDnfPueON97QZAnyUnc99706mRyaz3Z5rFpaNZMu4vJa0uAh5cJcUQlkuJ8fvuO+n/+Gxr/uT3eHyhS8+9uQjHzty7fL8+ecuvvgCl1s9V5+LndWnPzU8/ijDP7qlb9/r5oiYYxF1XG5MaZMGm5N64gwKX2eSscjaaFDxu+SVgJ1hFmnD13lLZYcjhABF+HZMDaGBeKvZ6Ptjs8ndu9PTO5tZv1xvru2vr++tWVrWqw2Xm3O2w/XR1Wax3vSHrn5ccyxXwz5f93EQcAHYv3m3ny16p8Z8Oj067Xanq/lkSTLXw82Dbn+5OVx1myXvmQxHuuHYcn3kcDPl3BE3DLL8wS2zf/Ke//XvH/uGb+z2988+9cQLT39+cvnSfb/6q2euXnrqNa++cuGle177IFlb/+avT3jGOsvptyU3kZoH8fCM4ExJNke9MdcUrYxG0KehJksnlC5xjomNo+NGsqrUWgeXRmnJHTf41p0eqCqfjQOVMO1mUR3O3eTVJ+dvPDW9o19eO7hy/vDKxdWFK6sLN9c31/3VVXd52V1Zb/Y2/XzaH51NjvTD6Wn/mt3JXfPuczcOby5B4LnDMB02d56aPnd8cn0zme9OeEazvrbqlsNO3y12pzh+eDi8dNC/eDi5vJnuuYJ0d0w3D81XDy4Pdw+5wdUhnOvXy/7oiXt+6mePf+O3dnv7Lz375LNPPDy9cuWOX/yF6fPPLSaT+//g967c/+Bd979+eObp4eN/2C18itNiTFhJoFBUqg4ZeHui8rCt+1w1KalnQa2qH8k3CMkg9ORrO6IFH7HLUCgurcGwo8t0KqG5E2ek0+DC8b7ji6961ezO+frspetfvP7yhdWl/cmNjsuY6ZHdyR2Tzodom81T14ePXxkevTZco+GXSbo5X4HqutN8xpsB7Vlpwy3QB1/afPilzal5d+eiW3TD/Uf7d7zh+N2vO7lYra6d2//Ci6uLy+75ZX9hRY9213iSNkw/PJ/fv9h5x+Lgrav9HU7l69X0yLG7/pe/d/Sbvq07PDz33FPPPPGZyZWruz//j2ZPfrFbLEjl8eee73/9/93/iv9k9ru/M1y50u96+Y8zOfdmvLvIZOxn9eAESz4q+whVZ5g/VCqtqU7/h7ecYSmCwjmv0QVOFXGfW6vlyqEyjWIhFPvuIuJktppsKxe1phEqJjb9bDL/z16/+KYHp5Pl+qmLe8/dvHJ5dWPVXxuml9eT6+vJ/qZb9/10Mty5073pRPeVd81O7/Zn97np7cjj+cPNNa77B1N5OExYlDfr1eX1cH41XF/3lw43Dx7vvuFtx1/1JWeuX9t8+pFrv/nM+kOXpp/Znz5zOD23ml5YdzeGCdevV1ab5w66Z7gNOrk4NqxOTOd3/88/c+zbv5P5cu6ZLz792Kf7a1eP/D//eP7451jxyY4J4pbspRdX51/qPvWJ7vqVfjJNtATsxVWS4EAkUkrybi6gmxB2SYhDNDlKFpOs5Xc+MF61NtVkToxKoWCMcfaOQmSwlvcmrdSfkmGlt+h5GhAKAeueAft+tZ6cOT7/7ndOXj0fvvB89+zl5csH1y9tLlwfLiynlzazc6v+yqo72Awr3Wet38y79SsWm3t3u51F98Wb6986v/r4y6sLy/6ufri0HC4N08P9vd1uwxXQ6Z3+zSem7zzV/+nX7OweXXzs+c0jl4anV7OXu9nNzYQ3ZDhFr/w0jhmKcy6+x6bTexfDV53qv+OHf+L+7/pzTM0LLzz31Oc/NVy9cvTn/9Hi84/2iwWpr5w6Svlb81AnI5acZODCNTcO4OTdeq7nXWXbzMAoyUCgXcknu0WZCWO35FUpo2H6QjQX8brgFbMdiRypS4l+qmCkgZehZwQQ2/T+u2Z//j39idXw2JP9i5dXlw9uXt1c2ptcWk3Or2YXu/nFfnp12u/13M0OByzlnGVXq0/vr1i8T8w2d8+mbzs+fc/p+f569dLN9Qs3uqcP+uXx3dlmODndPHii252Q5cnPPzk7e9hfXC/2eFBDuiZTt3jNR6laivCLbu495x8c9Ac3d167t37V3o1LF8598bMf765fP/GL/2Tx2CPdYqdOZESQwZbDlKdnxEw6JCYT1G4rdJh5aFkIIzMjiaSJYnhNvV9+x2szhXKLXx2AhPhqDPlOtm9m5ipQq2KkQ4WpHGsOFfyJX6XpVVTmGGNjPXvdPfMf/tp+tjc8/lT39MXVS/s3Lnfnrk9fPJy9tJ5f7maXutmVbnajn93YMAk2Sx4Js1jzvgfrMyu0f8udYXO0W5/sNzv9MOdanDepNt3NzbC/mRys2W9W/WR/sBu8FckNEwv0pp8YVl55JGnD2cx6yC0tzxSmkzOnT7//u/6LB+47eXS9PP1v/uXOw58e2hMek5/i8HcjJsGI0WUpl4pGTR+HqC0q2RCUTmHg+0k6/jILnUPJsSlafvtrWPGBD6oiyAHg4iVYPoIHhj0CMb3O0Xi8NG9jJHUXKuj6lRJZ1v3pPSd3/tJ/3i9uDp9/cnjy5cMLy6uX+wt70+cO5y8OOxe6nSv9bH+2c53+6adLRu6GqxhC4BEuxfvdlPXA9OdaZbOeZkQw57kZTq4nq8S2hGJieLpCIkbniIZo1QVT16izi/dGzlPN2XR6bHfx7re/+e2XXvjaz32ST/gYVzIBXkVNNGYpmUg3mCpegrvqJul2j0uQmbuVS7Ov7WjgsclDhrOdl6F+N8Yit7pGUZFQUtCm88o6B9c+Ze0hgzRiz/5YoVVGIgDNs+7ObP5n3s3q0n3y8c2z1/ZePLx4rT+3Nz+/nr3Y7Zztdi5PFzcnrBjzw+l84Mw2mYKmJ1zzMH55tLVaTnjeyVRYLnM1ZC9zHW9v65bOqMFV0Xrtg3l9IJZaQ4mC8V69Yr3iMB1JMRVoqzV469/98Cefnx7cdez42w72W4BBEz3FBKSebNpIriv7dgOU+MPOYTgmw8aYLLUs8Zm9H0+PXkilJNuM2wqIiaVSexSIIrGXQHxVHBzylY6JNNrrYfEtXz65ezV85NHNs9evn1ueuzp5/mDxwmp6vp9dnMwvT+fXh9mqny272dqRy5PebDmn+dSRlT1TYMZivws6Vz3OCQ3xxwSln83qesJUY5JsONfqFxPF0wiDgrFhh+o+y1J1gL4mODuRe2N61HHZPdPv/OvN4uiie+hgv55tBMsMVQZymWELsOp69E2Gw82Oj3GxpZt2FRkLOmGjirrWmHweUmd3m3eS9Tcrk/S0OTr+HfdBSDxZzSRrNS+EtLZaT9/8ivm779584uHlY5evXVqfvdK/sNefHabnuhmn3Muzyd4k1504yIXnmlMNT6fIuU+1eOrO5RN/LDhOU75OOJl4PpjybqEzweWJt1CYeqwpnGp5ODpZ82QXll74mM7VV1eyeqQrxMqWCOIzNQcyWv1wY9U9fLP/xSPHf2i+eYX34zANJXtTkDBbpa0XJk7KmEaNkZPq+aQ+9lXFWUoAMyOwP/0bD93R8gtThyh5AyxR2OQVTCsQaywpBVxMJYx4g0DrCefQYn7kfW/uX3ph9ej5K+dWz17un/N6fPHCMD/fzV/uFyz6N7vpspuw7nOqNNWu3ez4FKNjBHSrk8mMRTlvB7q+S3SaIMMQ0bsU6PETJZef6oaqZ86aRUuiNLgQ1KJIdrSG311c94fz2TuGQ5ZQybhU7+0rKr6psKJ4LQ/CJjfs8VuiAsl4adS+zMtVGeEZ87fB0Sp4fXeCR0rbNQo065+GFZQPhJmyLlpE6sjnCd71yvnO3uHHXrj8/P5zl7pnyP56dm6YXuym17oJl5tcwxxiho+R8CCHoUv27XzPTVNPTuaXF1NBYHKhx37b0KIpCBFx6iZUP38KqTKArMUJioNpqG8zRbKQZsYgK5XDobFtPrycv3W2+5+uuUdM5mIOwRzNgOlJ5NoLlX1KIG3ovxxcaCwP+pKExXXirKKjppYSLso4G4rwOi6PWyr9Tp8UqjqVksJVW4+OzOZvObV59Plrz9989uX+Ga55VtPnh8mlbnKl63iTm9QvObEyjTak2/dxAZ5aeIxJdc0w1xzrOMu7+eccwQWLd0IuORklessS5NtiudBAzYVfXlw26yVu29Cy2QsRMSScrUg41p2al1KXl5t/NzvypdODO5BUzMJFrQYVtMFwqe7bClRikKyZaprGfg1AMMZajvV7QQLYV66FgWbvMIpvGgvZPVL0alxSUFdkp2K9giEN8/tPz5Y3rj9x9dmLw9N7k+eW0+fW0wub/krf3ei93V1O1vxqyMZ3tll/ug3vPE2n5JGTLenJGuMiw0qTbjeVCGKrrn+SwMo0twr2AMbJNResUJN2k6wY3uoZpclDoQBVk8OKxQzwYsdyykO9x5bzj82PfMPmOjd0yJMOjxGtMRZZ5CWZEgemwzoj3kyUNERGMsRYdbqDHxk/AzTOAMEs5twCUuaOOG3TTkBlh8ox0RHQKAMAIH2/88Cx9dMvX7y4es7sT55bTc6R/aG72TP8N4eOY36mS0gWHLOU0yBLO+rwvPox/8TMhRHvQ+GVafO0W0Ga3CSY3NeoD4XU59aNi9TKdxNSRAjzwOYoal4br8kdi5Ep2e8t1787XXx11/OArzJ+Swh9c5FOS36S5aIBoAIg1sij3cbLIR1SKukBos7jaI6i6ZbmaVZ7RGmGlAm2uJGsXaQ1F5vE3Z/enR3trjy+99KN/kUeBS8nL2+6a11/s+u5wD5k/ekHr1fANQv9lN9I41wwm07WnFy5nzX9tcMjZgaeiY2s8rm9jLka0mScvMs26XRA5Z6qSxWkaDa2TlYQoSYUHDEyChWHAPeAJGzTfW41fWIyfytvzcBPLzW5ki6cUgsliTTLjkuHcKxpUHUSm3mQfsw6gqnxJByZLboDYBwUEuO0KMRo9zRKhRBL7Ow9+Zthfvfu5tKNCxdXz+51L67Ifn9l01/rhn22YeBRz5IckmAuNJHG0dWSJM7WrP88GuCPxd/x3zy3N6ZMBFwCXQPJF07GAWeMS5DG7YAkXKnk32aWGmTVbbEEehsvxBrSmBDHyc/6sLm66j+1s/NW/HUl1Gq2Gg1VRzgJdZ2JW5WeW8IQ7Qm8EHOs11M5KPWGjDPKyaKTqNqDt8HpUlmzIl8KiNbpVRPVFj6dYf05M9s7v3f+xvrs4eTlFR9f6G9u+r0uT9m85fEn7URQlkTX26Jet2PW9EsnFWIxF7BDM/3lRapJTDysVSrUnyuTxXzbA1mYMv5NhYFl8hig6vH91rGiStuqywNxcV+42Xyum/I1jKzUGZNJN0JsyYDuRRFKrS3JUQSUMeO4KFfD6rnnwAuiHSC/xvsoa1MR1GMgK7uU2weQQand0GQp0C2mk0V3+ZmDcwf9y6v+0rq/3HXX+SaPY59n/e3BCFbTWdxeoUOGaXF/y0nZVJJu/YSIAt0gv/fzJ+NahK1KvRn1JMD1FPFzgmPx0CsolPIRz0OzNWaBAAmfAAyr7TVJiZL5ZW0czq6nL0+n9/GM3Esgs4meQtnqkPxKpITuG9kOTeIdJ0izQ//p3y0gOsCYRtgtCDJI4aCO6CntspMzuF4YTHzBKqbsRftydtRvXl6+sbm47K9uusub/vLQ7fGEmbGPFI8I6mkloIRI9pNiciwAb/w69KswAp2U1dAT54sHiBpzRXG0Y5Z08zwuHaSfRdcbQfU9GtuDniYH6QGhQ2GfZCTsFvGVTXduNn3VUI/7guWuxqXxa6DBmJPMkAIQVdz0ety8lTHCFMRvSRZEk1QejpkVSwkFk/ySzBwwLo3ANEjHBbl1x7X8Tn+4t7y83728HJgBPC4+GDb7vHvV+bjYVQNFu9YYsnKRdEe6dwLG4vMgD/7CCw4kgswJpWJW73Eyq005bh1/hXbA6LbOUc+IpyF2I4qopK/bU6VyGKlEavCK+XzHKYgeMGdR4mC9WgDHhj4F15jCUgKX4NIOM4kiKJOVwuLG4DF+kRNWRImb1YcQ41/qBWm6NRz5Qg00tFCxNFn0fKr1Uob/NZZ+Pm7s42WWfi959AbrLioqmmI7mpZLJOb0Gbvypcas5loqaWcemOUMfuEq+84miFI56mF81TOjD2E8aEdrFoxoGmOUEpBdCn6q+RwLihQTJ5XKWKts0NSGOEbRPPB+IguQk6I0IgffyV9QfDoaQEeHQoK3Irl1id6FBQh1ocyMBksnEdCUStpmfKhgc3UzXN/0rDk+o3c11KSn65pVcdeki6ZWrCUHUul4zwGxFF7EoCRNniWS0ehSEwUMnItLoaRahMQHhz+9hJgSbdNPa8RvLMNTiztFPk55hY9MREtJgywlglHNHHMZYYz5zVRTkNEiT3Ag9Cw5U9MsQnbkYYKHvM5clBK9HHiZREh6V0epUYVqgxodlhAbsSW0W9/tHW54l4rvM+w59r1sx4onclxUnhoErzX1A9s0ILNj8dED+A4KKjA9WLeUl4oXTfsWHWlVAxMrMuxGemQSdzRU8mUyKqOVAJnxR00NdsNNVs64gSsBV4ZiIBmaAaHpVmpVx3uHHTqKeY2QztgOAfOQX0uB6yTTiAeL/dx8r64zhbpUcnG5hQbR9Sp5hMuZdX/Nh9e6m3yfh0lgsu1HDpyBiUi/sQBxu8qXSWzyvEEvcURJ7JGfQEeiPIpZeoKjQwjZ8tB8UdrBmpm0UIvvSfZtQcbraMUhdjB5BQJt/aTue8tcLgguKJvhVDOxUE9mi8l4DbA4MUalQh4pwcj49z4g3jcvtR/zmRbUFK0TgQGTjHjXHNRMFLVTRZc3m30+ubYZbrbh74pBorzOTxoQwWiAtAXVFZ8KdDMOavyOHLQao1z/GI8cj5lC1ouQTtCFnA+s6Jtwpa0dqYaTikgiNmrxxOOF8hgRInVvUYEmj8rooWDBjQuCsW3jcOD88WKfGoFzIpao+46YgC418FURCLdrXoUw2kNIiTbuVGgloYhqUCvelGL1T97NiKMDSbd42ay4UmZZok1NXDsYkcJRAWtyNJphoJQhtKxGVJpi6QorBZZQArzFDpJGAqi96EVfS6Ui/TYRiAvHByiOrmwqUnKwKxhh7NnQbJy2eEfslm71jzHGB4X5eClUdA3hlmHbdpRle3azoVQOMVWOFRG6CeUjbXY0bwxC8NMAItWczRyipSSwVIyKvxygWIMTA4lHhhFKDCdcc8ylkEOk0St2kSMZatCipiFIbfkTWMJonJYEX5qzqkkLRM3zbUsGKJGVQe/cUb/dL+02ndRyMxkTtwZf4YlpxpUnOXlDhlQ0w4SUeCOF1XjkLlg6lJB9MFKzyETIVwBgfILDF7b40Gauf/LEQ8+2fjQ3EqzypYwpzcFsBZ0yFZFmQSB9t+mwc9yUjjMiJmgqFYfitgIVgQyttKYq1VYFSNkJkJuQoEoSrD/qqbLjWg4Jmupla7bytRPzYS5gBSuHJEncW4oKbCVlcSesRpPhSBxavUVII3rxsfFiXAB0Gz1DAh+WPL/ETb/PUaUScMtI8NVSmX0ACI81aRx8Y/Z9u4a4kHTd8+bAKrDbIVMa5Z9QeWWvWv62pHbHGAAkt2B51FYQ0sKRX6ThBI9upcpopDgRH5RjeQQTB7cl8rEbFtzoo54yShLarfcDHB1ev6IRL6KkpKq8zAVMMGooBCSG5EIvf/rN4Wa28HKTeeIfNTiRLutSktSwVa25bfoxpY5Go8EuwwoViXWwmkaQW6uYyqscgbZ3ROkn1IaqO9WXisTFEbysh6zPfiGwuyt5gVanF1IUP7SSCs04fhsViibjlHK2YBsZxOypm8jqgFJFJBI4gafVoQEJVDrHWSbS+FcepCmqfnDP7idEJn3u8cqHsikqQlHXJ6XVYtKpWy6PIlK0RLv1SdkyCh2EZY+VDMKR5DjqN1uNUGMGplgsY6IqbLGasVWNBCEZh7j03O37MzzYVlUVbCKbhJc/Xr4gBou9ZnxRkFaqtmgkOZEcTUCxAwotcGhJbMEk/EqC3tqJrJwtK0ql7sRQckzoZrnZWU8W/ruF/GZE4bEXlnx5UFN9c9kO4SqlnL62eqR1SmL0wgBgNBjhiOuGmv61iscquk9tyw01wBF3OOhfxZE63k26Y313yttCOC1Ga80C2S5MfLEnWHZtS6QZx2ym+PVm5XNeNHRTwEkYJgfHREGlkroe2bLB+mPITcq02dFjMwIlKK3bXflzGXxyH8W6tQVGH+HFO6KMYNMB3tFWzCRCrlceiFuab60PJFS+wmpCyIx/qsS77EFHJAkUcMRXpIjuy7Xi2ShnWUdZf5gBaZcbkdVSwnPEewUR645+Q7Iz5NrcbtRKWBEMlBjviMnwhQbXQAInLUFUSneQyF69mICiBRmVTGMRGMIw7Cw3d+/OdyYb3t/KuWlkuPQ7xGyHFhhpY0TxWmgrEquUmsaqrTfhyoBUpiPeGJGLehkjGZp1VVHegDxYqKE/jo+RJxnpB/o1v0LDo4iS3aqqWKTYpsrmKMqwgZb4KkjTCtflKwSQs5TZ4C1Jrg3GLLfsJzQNIBD/HO6jOZPoX83KsqMBZNnST9PDzb3Hu+OzfsG3ulRtnRTAciawgQ+fXSGlFX8aXDhVx6q35SYmnjV1DduW7n2fwq0dtDSUCUulCG9FWmpHyDjsjmzuTidv9jl6G8ulKvq4IpWS+4wN0kpHhuhYDb1y2oh4X/TmBlPMaOKSznrXKpQU1cOhS11/jGOkF0NKSkJ3BFWLZ+fd3Zv1mTmfrnXL5VBzMR1UcoJosqzHFKRgtkMaiUxsOVlFmx/RkxYcWw6mDO30UqwkDEQKVuujdqtFqnaFw16QdMFd0+4NftevOF4myxwzJurYramCzRYBd0KkP1AcnYyl3JzKRdZHEc1c4NWJuezsxCA2y7fhNH3lxcFaXZ5Bd6idXG3unfOtU3/GgruC9olZXKcgGxsOB93VZAywo7OCWNRWH/PpghiGNkssirZ4FVPsNBpVybFsY4GwlVa48h0x6GwOzEn/xsnmHt4w8fRp9guZ6IRmH0OpSil6RjA0+zqlDloLgFo0zEPYOfWlRVuiT6/+WIcpWuJJtEjipRTKiBYzcWu2v3ntdH1y2s/9gEMNKBUpNTVHbUhtDQi3TMVixKPhrhyIVmPodWWlcNtekYp+VAmGxNHrLWgzWZmR7WRN4Z6PL268rVvmWY0LSGU2Z1cEpTTcVDx9Bn40LR8BN8XZHG3O960b1vMYWqExhU4Z6Vz2aIOSs0owIldmg12CmqWGB2x2TUYT/fi6bnjFDt8c4hsQBEY36AMjKw5HV3hK4XoEq0A5lolyLLjyIcqQSlwqNKAtXtQaKnIB8mDdlqw/WipzIJnDNNjxaYx7Zt1b+EpyElJq4zhSP+YbYoaBXiVNMdV2MXi7zdZPJk0QzgGJpzXSS9SJM74aZgURSy7ANFuBlOsUhyFiOScngvQBkmdWw5t2N8enHV90sw9qXmevPUqM6LeVyujorNkSVpkwaSnpBUOjyagCh/xFYdR3nJU344i7PTmqtRxQSVIUT+HAWOFjGe+cbe7hc6cj9faMayrvepH6ZF/djB+lwYsz+j3SCbG5xqFtIeVjN1BGjcoFeHpFw7zC5eyMQfGwV6tdsp66rnu52TCa3Y7vxn3pbLh7MeFMwIcQAcwkUJbOuN0NIGsVjpM6wyuDG45wo3/UrEe3Lcrhlkk5EVCpSjzTdCvBo74lVO2PZ5+br2n/NcM+n9dLQjS5lWkugFJoJN4zhiWOxsHYYLy45kSsesD3Fs0ggr7YVFUmWq7/iUC2uUbLIZe6LFOPfITs+XQJLWGRt4/sBwXzrPWVq/UDOxtWIU7FeetHY2WyUsC+KuA2lzBWLlvRmIcUJNtssaL7KUikpZp/2o4SO2sxUEFQT6vJFyqUEGkRa1bLyeRLpps38Enf5BZG0ieomLnPMjPUy1TcAtQkBEXRqiugmyG4o6aDbPHJTyarXuTKXtJHZ1QgcOQKFKS850SupeJK6AFWCiHvK8IEgfuAd83X93A55LUQn7qq7BsnZQzbis6XmkZob43LkxZMDVhPiUdFEa45WV4oENIoHoNbi7aqKJZi3ziUeYR1dDb9k9NDfCbAYgeUuKo0w3FRyFsyQbIfkmVtU/HTNO19kRJ2UMQVVwVQWqzIihROIGxj1D4VcSxtQofXdBBIgiqawkPc5x5vXG8e2hl2+DbopPfbjTkPu8gK2tTRHsGlxW2sOEICHHYMCBpavKTFsaqBSlwBCMZWeYSXqsaoPSpDLLKzc9K/bTG8bfD3diWWybIawCTEtaH5jK6fiMkglhp6LLpLF5LCjG1nj6OvVA2RLvfhUHnfVpvCxVdDrp4oa6XQ9NvQEKqcK1iSDyGQdm3X7ayGr5xt7px3TgK/CUOAAMWNCjtzkf5IBDEe/3QKT3WtXtkLjdstAqVd9PRh60YgZEALYyR4vAVYKXTljueMCXzjIe6R6eQbu4OdMSkFHKjRKOe7qqKYNGxlUtEX7WhKOV4ZbXEwTLADKMXvNAeHfchyEqVHXgqBVR0x0sSlkEBFS7zNpFgu1QTLZyof2qzeecRftOLJnwtRrbMt+/oX22VNc1v78aSZKpPNcLkvJ70RQ07V7dxrqEpUgpuiRm4py7Z4cezGvPTiZ3grP1MsQVEHb8xkH+ms/q6YSYvX32MGIs84rodxW5vmpBqx7Rs4BY4eK145xNE+o5EX1LE/MsKIqPi59KTf689DjXQh9UxtCweM5n2xnU33ddPVZ+bTfSxzZpdnrgixDSWFo6k2nVpDJzjZxZXWxPmI0xQnBcyxkemlcykVtsM0Ux9a/E7nl4y2lGLHDLhzMXnvdG/hx1i9cSH0dhkY7+zfLMlUfDxnERB4u0f5ZhhKBQHFjClgckYBesiZSzOPo8stR030CjIp8WRbNCwkM1rTqAZSNXY5yatcNmls8im8S//a9eY9OxN+Z4MzM4GJNfFDc1TKgqSxD0Y/gEl1xBMrwNt9CLGjqdut4pzaGpBVvtqsgmhBs2ccsOd5CXdfXz9bv5lfSEifmFOntVmmTga9SqzrjmDaOW2JF0x5LSBul2IcSjlXAyp30ZLih9mh5jeyeNLhELKdvSxS2gKjIRBcfUktgUEw6+6Vpwa/IIoe0YrT1H7ddP3wzuyRnK3IjRhTf2IAVi6cClo7Zd0IYi9GCoz9dvBqa6sTLbmVbiGKVBCihgaVLSY4VOpxhfcd+XryA4v+W3t+edFYkG6Xcwk/oQebXASB7GodH+Kn8tGCIoFdoSRQuKMjgGT4my637Z2wDOGMSoQ0sBBNtTVXRbgyVgqh3mLfIuqpbjnXhtPD5hvn65PcDni/sD55/ChnY7/uq6eFGPNpirZFvN12gY/mVaQoGZhKf1oStggKxQpHn9qkzcFTMHfpbruzyXfOD++tCdkSYKeRo1hr6raIJweqWUmElqaoJtMThkzTNEoNozxVJLCpeKqh4Af7ILdjwakNAch0eJqiCZkAoTg3y0iEY6pklLOEy0PFt3erd02WfM7ph3/kv/4ff/JHv+zNr18y3S12egsxBm+rx1RExh0SOkWJ01ZCqRZQo7acKnG8SatbEgRP/3N3woL/1bPVe3jyQyzMItZUM9eWgeoDEyrNbq3aWHGpaalOTpKtkmGPVJmr8aCSKQkDST+WQskUi6RIt0QDjDcRh6NyaSCcpV/tLdFKNdnr622aLKDTzeZbpt3X/PW//nXf+2cuPv/U1z/6+c898dQVfljPlMUP0SzVLrDcHsGmVdNyvKRIsxSRx4uotgryErelNTLScIsgQ3ECTvoHF8P7p3xz0M9FlSUSwgpvZrNRobTosDtCw61xjznNx0uuLEhEeUMWGLoBKULcSlo0kfs+7EqovDcpDERoqwk/9XJIKXvKlkW7mY8ey7RMQWO9hPwmwkM//pN3ff/339jbf/qJxw/5HgGfN2CtZTESoHKCTuDId4MXY2syWLUrS7cRblUdRrZGkYKGABVztfpn+PfHpv33zZav5PM0ysdWO+vW+qNrBJsZEEilUuytNhq0Exu6mhTQMYm+yXJwszX6pnaudgtNFl5T1AxTBMPIgNG3SCiumaA5RtIVHKWz5epYJ1KUhsi6vx7u+qv/010/9KP83jk/hfr000/+2oc+cu3qDd4yc6ZkH4AadtvswwTAUaUrVTQT+41k2y2iEYnbo3ikmihZYs3hhot1n2vwndn0/Tvrd01WfH+NAgCJq3esNIsShrNCQMezthl+xoxCFnMWF6g3S/EpTDnbSur+xniw67OhVseLWLIGFNPGUYmdjMIKTVWT2iykWtCuYPqkQFnCUWSxwmAj+wzzu//K3zj1A//Nan//sc987MoTjz7/gV87++zzR+ezlfdBeCBuuS5aodR+bOnQ7TawZbuUtDcqFUWHkhWbVrL8uOakQvb5nuzXz1bfOjkk44LlZJb+L0sqasFciTU2dVTbxgffyRE2eyvlE4YYdSZTvwKFUgCF1JwbYlIhpGJdRuE2m+PYC7zcQMaSxrCi01WsgCBFN/Wcr4VtzvzYf3/mh35svb//+U/8wctPPn7q137lm575/HtPL3b4FjYXIbki9GmErliobOtFYd/MxkFaoevOuEmIVsWixu0wYsYj7sbJPlf9X7UY/jy/E2VcMo2oVdC0DyyJZWus2ai2BiImtTIYA5VKL1vMo1bh5rKItLD5bM6FRu/ya9SeJnQamVymoxnL7Kt/EnpslSkFmJKU2tvWCn9uFKOR4leo7/6xn7zrR35itXfz8c985PwXHj3zgV868uijs53FD/K7EUP3W3v+4ptFD1QfB4UgouVQsLaEr9JokRrJZTf8DHRquoYeey97gs/179sXww/ND05wn9gwG4JZi1kqt9YiTMn3hZPQE7h5cailUM95sMmMZNCEYy1IkNTRakRE/ZpqBCTzKl5zoDyXKIc9hTyVbeptrSiEYsOLuHuAN+u7fuSv3fnDf3lYHj7+6Y+++Nhnz3zg3x57+FP8ICE9zT9d+9FjfvTs1/j5iPYtrFIenR5TAyhgbFVq9MRJ48mos1UuINNCSqW4pN+H4ewR6ydvnW3+8uzwtB/4oUeSRICMCG65Hk8khoEQbD+fpm8O5JGsLWUtLEmwWtqKNALEJXfN26iTwBkKkFM4ZhBWS0xfKgWfXbZcqjUSB2gBYOdvWy/yi+7q4Ozdf/G/PfNjf21YHT7+yT988fHPnvrALx/55CeGHe4EBGccHem6Hzwy8PnLD9zsrnM2yCMBJqTDikYGI7Kkr8xYbwFCUaJKXT6Kan62DqGYCx6fflcH+I37P7HY/MXZ8k6+SiJZpQwp4UiPdQerDNgmtBCxV6mlmfAjIhsyBE92MY8L/um0gUR2nCiR1JBGfVxfH0vRWKjRTd1dSPhCjarN+BsypEYD07/DgyNf+tY7fuInh90d/+dQuCff8ZXIffGzn3jhsYdPfuADRz/5cX8GWCTDZkcf8AvAP3BkuGfS/9Nr3XljNwXOcXH1UkFP5UZvUrKyiB+Bijb+19hq4K44Tb5ln9wfnfbfslh/12zF5PP3H3BbkDFqrhW8EWv+1TgoV7HmdK8LPPiO9HimiUyKpEdf02e4aZiB0mlkt2YUiDp69bmg0dVST9iOwNIqRera227UYl8TSi4Pdt70ljv/1v8xfd1r14f7rPz0/ZGTd/LbS09+9uNPP/KpU7/6K8c/8VH+7Uety+huK4mr+7ad4cFJ9wt7/UcP+CUt1hiunPSS3CBJNtlcLOIDIdGN/KwqqdsbfKDkSE52amXYZh+gqE9mk+5N8+G7F8t3+OSrfRHFq7MCNI2JzjFrTMwBBoFJC73EKgmsQnFEXyoh1Y6MkclllxRVThUrIdGqFhl2z3/ZSZzMmiAem10dCxyJx2ZGJUzcKYqjo0nxIwQH89e/6d7/7eem99/Pf3yqr03vHjm+c+zE059/+HN/+Nunf/2DJz/y4W7OL82XHT3wRdp0qIC4Kh9uDP1vH/QfPOi+sByu8+1ced6E4A+y9B6/6/3AbHjLdHig35zieerQnev6J1aTz6y65zc9P/rqb+Dks5bAq9X3J6b9A7Pua2err56uT/SoxDrdwjzzLWzEkpH2mBNnnBDZCJd6OilJkKqYMihiIQNVS9vpErqmGUV2sD2KvK/UReOzvvmRJCd6/+xbTnIdlh8lEcZuRNylkD/NVKJ1VG9HIJ2g5cqzuP/1d//0P5i94Q380ye7hZ99Pnps9+iJpx791Oc//dGds2fv+b9/zt/eIPsiOzrV1EjGRWCgF5ELxKvr7vF198iqe4bf4yZNQ3ek7+6bdA/ys/PT4RW8u6n15qfHwaupJ4fJo+v+6XXP73Ld4Cdz+u7OSf/AdPNl080Dk+EIz/+cUrFC/jw1OMtyqS7x1hY/2CWVle5KC/3RMp4OiBNNUZ2oYKIqAXQagZC8mXdxKsPVGXSA3w8gEy5v0VQvITnczVAGoETlSDr6FKXBOjycvfr+e/7Oz83e+Mb13g2E4S+OHl8cOfbsY4989g9+Z+fEiTvvvpffYs0Ztyy5sCT3LhqaqxEOLs3er2LxaeS3T4d3TB0pPB6Aw8fTgMAi10q4zhfw4xEEkqKTnMzf0m++bN6vZh33tMwMAtvtN1zzED04rPiOmKZW49cQciLQ8Uo3fN2LmNGkpglLuW03NAnzpkRyYkpoSSGiYiV7jq3GCEx2YDlp/LEO428ZkWWSy0aqUFSOkpFSM09gbg4O56949T1/+/+cPfTQZu9GrfuLI8d3j5187vFHPv37v7mze+SVr3vwyEvn+WdoGMikF9OVW0BwNV6gZSB27OO62oPozCHvbsqWK1Ykt5YRJAvAokvSfcDJrzL7mdRRUuHoJSxtpzgnLEIlj41eB/eN4NFtnATRzmCS7hzikIrBlaTrVeoxgkcxFOEMbigyQIeaAAAN80lEQVQsvOVV8HSjvQofbdgFqwWeGbiiQeNHgl/1uvv+7j/c+Yp3La9f40f2+TIAP3i1s3P0+S987jMf/tCRY8df8br7T9559+blKwyuPGwAoTm6RY+jMRJei6SNKS2W1xzG0pKopy1l+pfuoCKRgoceSQAk69q1UtywSjSDbeyDJKgMwE3fNLSsXVlKcChuCSicFlL3YKWSHt+gVAfoYTNe2lqCxdYuQ2/LzFYUPMafU7PWbU0lLp3i/+J887e88NIX1//qYcc+153r1bEHH9p99f0Pf/jfHz16jOyfOHXnzolTezu7mAEoqvpaxXkQ4nZvv4ZdMtiKdFOBadED091GLpQwgpWs37ZGIulwQSWpB3ZMGTXiUonRhHsUz5mKJlXSy5ewzKOrCbQtiOlDWOsjHS2IiJLeqhdOPAwlAwV2uDrAF2BHn8DHzYalWT0w+1rNKIolGzHQ7/2zn1//PL+wObIPN6u/9COPXTp/7MTJ+17zumMnTy2OHV8fHF781/+8Xx0O/ENAkbTtq+CtGJhtdmkSExYwHKlKktxx/MbN4JCCeAbTRFf6ETU1JlUAZVIVNCkz6kDbDAIVKKlHNNzCCUcXzb6JEK0UEcWwdiAAGVa53eqFX3Gxr+Sng9Fyy6qd7wnrfQ2EBgRqhph9LFMLMWUnkR4o/LdYfiVsfJBFuz9c7O684v43cGO12D3CyYCJcfbv/M31v/s1HvvgpJ2pWPrAKPICvyp2hEHaZJ94wop1iWY45lU0Xx5vDcOoOZAD0iYCziMmhMDuYbjnlfQ1r8Txwj+Do0ZEkJshFbwxDEolHV/UTXduQYxm2xNG5kxLtsY4q6eVKjQvvile8Iwhx5c4K4L0ROnO26NRE7p8uRUxn8E6dvzoPa/o9vcm8wU///Yi2f+VX57u8I/uatCLpnj6AC119TBTL+EVml2sN0hXojKvk0tFoYYeV0AIaGVaheaRWa9RBVDV4Y0j3QGXa0SxdCN7uRXwllA93Uyi3nxPkmLJgVsIgVHe9cqesVPTW0pwDcoBIs9B6/6jbPCpCK7E1I1OlBTLhJGslhFIchOnDTLTOtqW7W9sL/jH0v5Ezdmf+ZubX/m3Zl+XVY0DTbcMaEx3YSf9DcyRhYCWoxthfW+2ihXT0TUZCqtByYiiSbtQoYUPReQIsc8Ut9m2GB0t6zBpITmZMMg0TUFQGbtJbhBNtHdemlVAf0cfbpng/ouxFYUQUfJ/wUFxjDgRZEuBI+QIHxV3ONXYHjxHQzTOnBZ52jLfOTxcnf3ff2r9S/9y5v8famM/aumwESrw9iR/1H10kjUhfCQr4a3bSjgOqaBf41xgiqNZGdGN6JsLKsaCXPNBWxD11qN2M/Uh5ZY7KdCGycDzSgXV0gObGsbYso4FK5DUgPOZeptzTQVbmmGHUV0TONZLwykyY9FMGvSLreJC3OESf41Pt8qetRaSauWddoTkn1/0k7M/+3cP//kvztvYV54idlkIkJQiytQnLthjBbrrT/VcQFUt+RxVM0Mc4q84xhZ3UVTWpswmxUENm7J55URtjFDtwNiInUBDNvgyHH9Yx4OAsF2LCjgiZoQhGpBxHARQkWa0qlmsHCPoUQfeqldBqZVQerhSFTlMNOcaH6cV9+DnSvVEGTZcmc3P/oOfOfin/3i24LFPwlPLilu8TrPFptMFay70TI+E51yDJ2AI71iWxcFRaZ0dWcj6UL2BjByds5iRlrJQEjZoEakYW51Dm0NqV2QFQbPBiRlcrWiHPyJPp+qudenM4EAooA8aKt2wykEpbjgT3f7xNx3jP9a4tLDhi2rOiRgzB9vfoAIUROlCpcIhOQv2ZvYlX7L/2GN+rar+60WZZ5+xhpYm8NWyVU+Ok/3KsWNMQwmpQsGIUpaowg5XgkMgmBlSEpQtovIGe9sB2KSJztNMelohHYtoLCU+3ZFovMVtUQe8ULOvoeYk8BenBa0JUQbSDaioJQ4CnCN5G84U+5M7T7zxGI9ZfE6JZ+M5BVE7M+JFa8BZW2W5XgevgQrMvyLt/KFt77paCQLS1Z1xT7XRm0i15GZYN0hjB9A0oRy8OECr2dOcpPgJgg7bNv/JnAK2m9hourmtIq+AlKS92MSbDkhosdVaLFrlMcjRKpE2GhhfdACw6DmKknrEKlgyUGMECm+C5sGc/7KOH+3jQUEGgxYYChaqTgI0fIKZkBIfRNnpc9chTp3AI5YU9N5tJewxGETjPemMCcIROoEJFOGQzGsYIjj90h+RKSXoKUZLpTWTIDWKWmkdRaG1Liy0OLvVRaq0Ir5NYnnnnCuu6XNFUMpUSNZ66m3PQZkkQV+SnxJrV5/I2yMZLgmjuAyXGT8Ka+QYDEyF0gwUIvuYNJvA4xE4doqQelnOim/WIgyZuprkUoqE1G2WkXhsKwaoOKtiovg1b5QStqDhNNO6NOaiariTIEMuzOYZbnvBg5hOVtEQNV9NSnqQ1C1eNTVjGeXGoU27SvWQXRWxEndkVrbwPbGX9VFMN/GB/00Ur0cjepk6CfMWDjBjzvvZlUvE7QOHfkLlkOTUQl9OxLOoJr1a5s/12kIlF3lpAId7RgesHTyaV6X6WFuFGEmRtI6HKptc0e3h4lcCoiEjktn7VDWgipYzhFYjRaBRUtVtluNQMxxPIoa6CrksN3z9yaXE6JtohiVSuj+YWimnpavFD7eSv8IHCIEUwa2ac1yJj1bLa5NVDge1RoKmRFBf0ZZI82JDY1mOnG1WIgjLd3vVKYGo+uxOYmAqG81yPVWFF5WSoTtp+SrQjCjHHlKxbgUviMU0OXNToGrHPyiyRFCU+CqSZigpi5pjCJGShOINhHqlaC552Y4NhcuDHNWCjhvcNHiCw0jvnbAPdExiVNm1IxUjijFc0GnrqYWoq0ZO0V6lIGJEENVSb4pFCr8o3DcygnjQ71l2a5TqbXU5moZk5pwitFKqst0TVVyrnUGGIN8kmH10rcRbyOkTBZvn5EthPYdnjV0RqSRBaqcPIDQTVGJIkXAjaPcH4xZXqOaVy6GjkKY/Na8dtJNk6uUoIm2TOaYYGdxXocXSXG3G9MR4KEqOntXwh2fIDC4dRVSLHn08UjUaCVhNsbK5S9N2o+jkaJqaFsOV2KqRzCiL1la3EilQTLkCVV5GK3AirBqlgD3q9q0mOACYZI9WI4ljddKCLrPyED1kAKaqvBT7wM8FUfyeRkh6o5JETepelNqunEt/wNbo9rRZEm0OaglPUjCmyeAUWECFKpnqBojVDwIHrCpElDGhEowgx8GMoyyGcEL3mBpAYpWi87TWFHyogLQ0ylJTIE5Sb2ZCgYiywyO4ZZ39NpZINUhkvOaBTanZRWIhIt8WK+GTjUJy3eGt0wwf3UUvOwFsNCmrRTAqZYBx4BgYrlCB4pCM93IjTveWO8jY4epaCs9KJHOkrrUoqmUrS3vJwy3ZCDQEpDUBL0nCrXauHpE1pJfVvzoQ8eZCQSkAQcHAmmxNNUPwHGUZaRBLVGmx65ia7aKpjZgNU0Ra4pVScJKu0osdliA+Osv7wvgYfSyJSxEoe5coiWA1G2YzYUPBGnUrVqUjrSXpmtx6VsMmXEdEQ0VLTSwoSULVByBxqx+BhKRUCJIUVnHEz1EnlJFbxfrYoJJm9CIWmcoq9m0hQnfqRkCMIUabbhTwHIjaQ6h6VRQz+5GrdGeUIAOtVAoZE84MroK0Sc3RXK5IHoX0PlSjQr/+UKMkV9U1jk9XCRXjc3FbGPacDHcilIzNBiF4AXrfNKYCuYjEtHoORBEKrtQR13MjgU3PUYmVsF1kRaYgBctHBY5xKe5Gr3QOcuiZVa0JwQ9TRJc6Au51HLTKiUFHTzATEQH2SRftJDp9Fl3d0JOsVzyK4GEcQnkkKqJJVNNhbSp9wO3HxvWusCsksXB65MIzmWjDyACWEhdLy72e6SzAWkq7FEtFQnThAWUOkhVqwI4uwPADTxYzbzYVFxwRgC0FoJkqSlVDdaoqpNTRUJWxFI8ZTHAgMlmhu2moVRCDS9ag4Av7KiUA1SnOFs/oocgozMZ5guzz9JfsU+c+AEk5FUp0YmpMQvQScpGRjbsmkgToV3unzFOQ3ObMdjmDcGtrXEkZ0YCAp5LwEoU1480KNLcG6oHEaKXw5fIShj9CMW1Q7KO0oyBzBHGUREUsjaWlWlKWmOArohu0RaKZRdj6uDW3I9pkHAWY1gQUH7NrQBvpKuhwqw+cBO0NmVGijsZXmM0y8aCVTAWo8GJAOedM7MXVphr5Vtd3FlZHroFUWvQrVynQ8C47K9t6BDSFber5Pi2VuCFPqzhYJ96WR7CTUonJDrrmj4IJK2MDQkCKpVgkoFUoelWyUihaQIW9SdxOi3AdwrBuCy311g0oJwSTWEmvOaEJOgDdbFoThEP7JHL6QaJPfjSPE9qwk9NW1pecYMg0vUCTnCQIUkaqimHXIqOWAnElcBkakoM22qLb0ONvuxlGipZdBOJBo8WWsBKj1kTtNv+gE92YkVBbs5zYgqW3ChVaziU5bRZu8M1GekIf/LNA8xEO/uM5pNrw2ewHgUehCIBQRP5/oN8QgnSbN4AQWRkwYLFzfnMl8pO8BZ19UsD/tTYAk213sbrhEB4IATLd44hsAyE+Yc0o4oQ42/h1RFv6gDZOi6DZRFXvnoSCUwlV78aisJhokWrUKODEH/RBRhUtRmJYNPWjILJXOM7IJ6CMtoSTrIWovJj+72Nt6V9KITEs8D+bksm1hjGapT9ETgCh/P9rduj2PSAvQwAAAABJRU5ErkJggg==")}
+</style>
+</head>
+<body>
+<div class="app">
+  <nav class="side" aria-label="Hauptnavigation">
+    <div class="brand"><span class="tell-icon" role="img" aria-label="Tell"></span><span class="wordmark">tell<b>.</b></span></div>
+    <div class="nav" id="nav">
+      <div class="nav-ind" id="navInd"></div>
+    </div>
+    <div class="side-foot">
+      <div class="side-state" id="sideState" aria-live="polite"><strong>Verbinde …</strong></div>
+      <div class="nav" id="navFoot"><div class="nav-ind" id="navIndFoot" style="opacity:0"></div></div>
+    </div>
+  </nav>
+  <div class="main"><div class="scroll" id="scroll"><div id="view"></div></div></div>
+</div>
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+<script>
+"use strict";
+/* ---------- Basics ---------- */
+const TOKEN = document.querySelector('meta[name="tell-token"]')?.content || "";
+const $ = (s, r = document) => r.querySelector(s);
+const $$ = (s, r = document) => [...r.querySelectorAll(s)];
+const REDUCED = matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+const ICONS = {
+  clock: '<circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/>',
+  people: '<circle cx="9" cy="8" r="3.2"/><path d="M3.5 19.5c.6-3.3 2.8-5.2 5.5-5.2s4.9 1.9 5.5 5.2"/><path d="M15.6 5.1a3.1 3.1 0 0 1 0 5.8M17.6 14.6c1.6.7 2.6 2.3 2.9 4.9"/>',
+  clip: '<path d="M4 8.5V6.5a2.5 2.5 0 0 1 2.5-2.5h2M15.5 4h2A2.5 2.5 0 0 1 20 6.5v2M20 15.5v2a2.5 2.5 0 0 1-2.5 2.5h-2M8.5 20h-2A2.5 2.5 0 0 1 4 17.5v-2"/><circle cx="12" cy="12" r="3"/>',
+  book: '<path d="M5 18.5V5.5A2.5 2.5 0 0 1 7.5 3H19v14H7.5A2.5 2.5 0 0 0 5 19.5 1.5 1.5 0 0 0 6.5 21H19"/><path d="M9 7.5h6"/>',
+  devices: '<rect x="2.5" y="5" width="13" height="9.5" rx="1.6"/><path d="M1.5 17.5h11"/><rect x="17" y="8.5" width="5" height="11" rx="1.3"/>',
+  sliders: '<path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/>',
+  copy: '<rect x="8.5" y="8.5" width="11.5" height="11.5" rx="2"/><path d="M15.5 8.5V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v7.5a2 2 0 0 0 2 2h2.5"/>',
+  check: '<path d="M5 12.5l4.5 4.5L19 7.5"/>',
+  trash: '<path d="M4.5 7h15M10 11v5.5M14 11v5.5M6.5 7l.9 11.2A2 2 0 0 0 9.4 20h5.2a2 2 0 0 0 2-1.8L17.5 7M9.5 7V4.5h5V7"/>',
+  search: '<circle cx="11" cy="11" r="6.5"/><path d="M20 20l-4.2-4.2"/>',
+  back: '<path d="M14.5 5.5L8 12l6.5 6.5"/>',
+  down: '<path d="M6.5 9.5l5.5 5.5 5.5-5.5"/>',
+  flag: '<path d="M5.5 21V4M5.5 4.5h11l-2.2 4 2.2 4h-11"/>',
+  monitor: '<rect x="3" y="4" width="18" height="12" rx="1.8"/><path d="M8.5 20h7M12 16v4"/>',
+  window: '<rect x="3" y="4.5" width="18" height="15" rx="2"/><path d="M3 9h18M6.5 6.8h.01M9 6.8h.01"/>',
+  lock: '<rect x="5" y="10.5" width="14" height="10" rx="2"/><path d="M8.5 10.5V8a3.5 3.5 0 0 1 7 0v2.5"/>',
+  x: '<path d="M6.5 6.5l11 11M17.5 6.5l-11 11"/>',
+  tray: '<path d="M12 3.5v10M8 10l4 4 4-4"/><path d="M4 14.5v3a2.5 2.5 0 0 0 2.5 2.5h11a2.5 2.5 0 0 0 2.5-2.5v-3"/>',
+  sync: '<path d="M19.5 12a7.5 7.5 0 0 1-13 5.1M4.5 12a7.5 7.5 0 0 1 13-5.1"/><path d="M17.5 3.5v3.5H14M6.5 20.5V17H10"/>',
+  link: '<path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 1 0-5.7-5.7l-1 1"/><path d="M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 1 0 5.7 5.7l1-1"/>',
+  mic: '<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21"/>',
+  message: '<path d="M4.5 5h15v10.5H10L5.5 19.5V15.5h-1z"/>',
+  warn: '<path d="M12 4.5l8.5 15h-17z"/><path d="M12 10v4M12 17h.01"/>',
+};
+const ic = (n, cls = "") => `<svg class="i ${cls}" viewBox="0 0 24 24" aria-hidden="true">${ICONS[n] || ""}</svg>`;
+
+function el(tag, attrs, ...kids) {
+  const n = document.createElement(tag);
+  if (attrs) for (const [k, v] of Object.entries(attrs)) {
+    if (v == null || v === false) continue;
+    if (k === "class") n.className = v;
+    else if (k === "html") n.innerHTML = v;
+    else if (k === "text") n.textContent = v;
+    else if (k.startsWith("on")) n.addEventListener(k.slice(2), v);
+    else n.setAttribute(k, v === true ? "" : v);
+  }
+  for (const c of kids.flat()) if (c != null && c !== false) n.append(c.nodeType ? c : document.createTextNode(String(c)));
+  return n;
+}
+const iconNode = (n, cls) => { const t = document.createElement("template"); t.innerHTML = ic(n, cls); return t.content.firstChild; };
+
+/* ---------- API ---------- */
+let offline = false;
+async function api(method, path, body) {
+  const opts = { method, headers: { "X-Tell-Token": TOKEN } };
+  if (body !== undefined) { opts.headers["Content-Type"] = "application/json"; opts.body = JSON.stringify(body); }
+  let res;
+  try { res = await fetch(path, opts); }
+  catch (e) { setOffline(true); throw new Error("Tell antwortet gerade nicht."); }
+  setOffline(false);
+  let data = null;
+  try { data = await res.json(); } catch {}
+  if (!res.ok || (data && data.ok === false)) throw new Error((data && (data.error || data.message)) || "Das hat nicht geklappt.");
+  return data || { ok: true };
+}
+const GET = p => api("GET", p), POST = (p, b) => api("POST", p, b ?? {}), DEL = (p, b) => api("DELETE", p, b);
+function setOffline(v) {
+  if (v === offline) return; offline = v;
+  let b = $("#offline");
+  if (v && !b) document.body.append(el("div", { id: "offline", class: "offline", role: "alert", text: "Tell antwortet gerade nicht. Versuche es gleich wieder." }));
+  if (!v && b) b.remove();
+}
+
+/* ---------- Helpers ---------- */
+let toastT;
+function toast(msg, kind = "ok") {
+  const t = $("#toast");
+  t.className = "toast" + (kind === "err" ? " err" : "");
+  t.innerHTML = ic(kind === "err" ? "warn" : "check");
+  t.append(msg);
+  requestAnimationFrame(() => t.classList.add("show"));
+  clearTimeout(toastT); toastT = setTimeout(() => t.classList.remove("show"), 2000);
+}
+const fail = e => toast(e?.message || "Das hat nicht geklappt.", "err");
+
+function toDate(ts) {
+  if (ts == null) return null;
+  if (typeof ts === "number") return new Date(ts < 1e12 ? ts * 1000 : ts);
+  const d = new Date(ts); return isNaN(d) ? null : d;
+}
+const pad = n => String(n).padStart(2, "0");
+const fmtTime = d => d ? `${pad(d.getHours())}:${pad(d.getMinutes())}` : "";
+function dayLabel(d) {
+  if (!d) return "Früher";
+  const a = new Date(d); a.setHours(0, 0, 0, 0);
+  const t = new Date(); t.setHours(0, 0, 0, 0);
+  const diff = Math.round((t - a) / 864e5);
+  if (diff === 0) return "Heute";
+  if (diff === 1) return "Gestern";
+  return d.toLocaleDateString("de-DE", { weekday: "long", day: "numeric", month: "long" });
+}
+const fmtDate = d => d ? d.toLocaleDateString("de-DE", { day: "numeric", month: "short" }) + ", " + fmtTime(d) : "";
+function fmtClock(sec) {
+  sec = Math.max(0, Math.floor(sec || 0));
+  const h = Math.floor(sec / 3600), m = Math.floor(sec % 3600 / 60), s = sec % 60;
+  return h ? `${h}:${pad(m)}:${pad(s)}` : `${pad(m)}:${pad(s)}`;
+}
+function fmtDur(sec) {
+  sec = Math.round(sec || 0);
+  if (sec < 60) return `${sec} s`;
+  const m = Math.round(sec / 60);
+  return m < 60 ? `${m} min` : `${Math.floor(m / 60)} h ${pad(m % 60)} min`;
+}
+function relTime(d) {
+  if (!d) return "noch nie";
+  const s = (Date.now() - d) / 1000;
+  if (s < 50) return "gerade eben";
+  if (s < 3600) return `vor ${Math.round(s / 60)} Min.`;
+  if (s < 86400) return `vor ${Math.round(s / 3600)} Std.`;
+  return fmtDate(d);
+}
+const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
+
+/* Umlaut-tolerant fold: "Müller" matches "muller" and "mueller" */
+const strip = s => s.toLowerCase().replace(/ß/g, "ss").normalize("NFD").replace(/[̀-ͯ]/g, "");
+const expand = s => s.toLowerCase().replace(/ä/g, "ae").replace(/ö/g, "oe").replace(/ü/g, "ue").replace(/ß/g, "ss").normalize("NFD").replace(/[̀-ͯ]/g, "");
+function matches(text, q) {
+  if (!q) return true;
+  const t1 = strip(text), t2 = expand(text), q1 = strip(q), q2 = expand(q);
+  return t1.includes(q1) || t2.includes(q2) || t2.includes(q1);
+}
+/* Highlight: fold char by char, remember the source index of every folded char */
+function foldMap(text, fn) { const map = []; let out = ""; for (let i = 0; i < text.length; i++) for (const c of fn(text[i])) { out += c; map.push(i); } return [out, map]; }
+function highlight(text, q) {
+  const frag = document.createDocumentFragment();
+  if (!q) { frag.append(text); return frag; }
+  let hit = null;
+  for (const [tf, qf] of [[strip, strip], [expand, expand], [expand, strip]]) {
+    const [folded, map] = foldMap(text, tf), needle = qf(q);
+    if (needle && folded.includes(needle)) { hit = { folded, map, needle }; break; }
+  }
+  if (!hit) { frag.append(text); return frag; }
+  const { folded, map, needle } = hit;
+  let idx = folded.indexOf(needle), last = 0;
+  while (idx >= 0) {
+    const s = map[idx], e = map[idx + needle.length - 1] + 1;
+    if (s >= last) { if (s > last) frag.append(text.slice(last, s)); frag.append(el("mark", null, text.slice(s, e))); last = e; }
+    idx = folded.indexOf(needle, idx + needle.length);
+  }
+  frag.append(text.slice(last));
+  return frag;
+}
+
+async function copyText(s) {
+  try { await navigator.clipboard.writeText(s); return true; }
+  catch {
+    const ta = el("textarea", { style: "position:fixed;opacity:0" }); ta.value = s; document.body.append(ta); ta.select();
+    let ok = false; try { ok = document.execCommand("copy"); } catch {} ta.remove(); return ok;
+  }
+}
+function flashCopied(btn, label = "Kopiert") {
+  const prev = btn.innerHTML;
+  btn.innerHTML = ic("check") + label;
+  btn.closest(".h-item")?.classList.add("copied");
+  clearTimeout(btn._t);
+  btn._t = setTimeout(() => { btn.innerHTML = prev; btn.closest(".h-item")?.classList.remove("copied"); }, 2000);
+}
+
+function seg(options, value, onChange, label) {
+  const wrap = el("div", { class: "seg", role: "group", "aria-label": label });
+  const pill = el("span", { class: "pill", "aria-hidden": "true" });
+  wrap.append(pill);
+  const btns = options.map(([v, text]) => el("button", { type: "button", "aria-pressed": String(v === value), onclick: () => set(v, true) }, text));
+  wrap.append(...btns);
+  function place() {
+    const b = btns.find(b => b.getAttribute("aria-pressed") === "true"); if (!b) return;
+    pill.style.width = b.offsetWidth + "px"; pill.style.transform = `translateX(${b.offsetLeft - 3}px)`;
+  }
+  function set(v, user) {
+    btns.forEach((b, i) => b.setAttribute("aria-pressed", String(options[i][0] === v)));
+    place(); if (user) onChange(v);
+  }
+  requestAnimationFrame(() => { pill.style.transition = "none"; place(); requestAnimationFrame(() => pill.style.transition = ""); });
+  new ResizeObserver(place).observe(wrap);
+  wrap.set = set;
+  return wrap;
+}
+function switchEl(on, onChange, label) {
+  const b = el("button", { type: "button", class: "switch", role: "switch", "aria-checked": String(!!on), "aria-label": label });
+  b.addEventListener("click", () => { const v = b.getAttribute("aria-checked") !== "true"; b.setAttribute("aria-checked", String(v)); onChange(v); });
+  return b;
+}
+function accordion(title, body, hint, open = false) {
+  const id = "acc" + Math.random().toString(36).slice(2, 8);
+  const btn = el("button", { type: "button", class: "disclose", "aria-expanded": String(open), "aria-controls": id }, title, hint ? el("span", { class: "hint" }, hint) : null);
+  btn.append(iconNode("down"));
+  const panel = el("div", { class: "acc" + (open ? " open" : ""), id }, el("div", null, body));
+  btn.addEventListener("click", () => { const o = btn.getAttribute("aria-expanded") !== "true"; btn.setAttribute("aria-expanded", String(o)); panel.classList.toggle("open", o); });
+  return [btn, panel];
+}
+function confirmDialog({ title, body, confirm, danger }) {
+  return new Promise(res => {
+    const d = el("dialog", { "aria-labelledby": "cdT" });
+    const ok = el("button", { class: "btn " + (danger ? "danger" : "primary"), type: "button" }, confirm);
+    d.append(
+      el("div", { class: "dlg-h" }, el("div", null, el("h2", { id: "cdT" }, title), body ? el("p", null, body) : null)),
+      el("div", { class: "dlg-f" }, el("button", { class: "btn ghost", type: "button", onclick: () => d.close("no") }, "Abbrechen"), ok));
+    ok.onclick = () => d.close("yes");
+    d.addEventListener("close", () => { res(d.returnValue === "yes"); d.remove(); });
+    document.body.append(d); d.showModal(); ok.focus();
+  });
+}
+
+/* ---------- State ---------- */
+const S = { status: null, config: null, page: "verlauf", sub: null };
+const PAGES = [
+  ["verlauf", "Verlauf", "clock"],
+  ["meetings", "Meetings", "people"],
+  ["clips", "Clips", "clip"],
+  ["woerter", "Wörter", "book"],
+  ["sync", "Geräte-Sync", "devices"],
+];
+const HOTKEYS = [["rightalt", "AltGr"], ["rightctrl", "Rechte Strg"], ["rightshift", "Rechte Umschalt"], ["capslock", "Feststelltaste"], ["f13", "F13"], ["f14", "F14"], ["f15", "F15"], ["pause", "Pause"]];
+const hotkeyName = k => (HOTKEYS.find(h => h[0] === k) || [0, k || "AltGr"])[1];
+const STYLES = [["auto", "Automatisch"], ["light", "Nur Satzzeichen"], ["raw", "Wörtlich"]];
+
+/* ---------- Navigation ---------- */
+function buildNav() {
+  const nav = $("#nav"), foot = $("#navFoot");
+  PAGES.forEach(([id, label, icon], i) => nav.append(navLink(id, label, icon, `Strg ${i + 1}`)));
+  foot.append(navLink("einstellungen", "Einstellungen", "sliders", "Strg ,"));
+}
+function navLink(id, label, icon, kbd) {
+  const a = el("a", { href: "#/" + id, "data-id": id, title: label });
+  a.innerHTML = ic(icon);
+  a.append(el("span", null, label), el("span", { class: "kbd" }, kbd));
+  return a;
+}
+function placeIndicator() {
+  for (const [wrap, ind] of [[$("#nav"), $("#navInd")], [$("#navFoot"), $("#navIndFoot")]]) {
+    const a = $(`a[data-id="${S.page}"]`, wrap);
+    $$("a", wrap).forEach(x => x === a ? x.setAttribute("aria-current", "page") : x.removeAttribute("aria-current"));
+    if (a) { ind.style.opacity = "1"; ind.style.transform = `translateY(${a.offsetTop}px)`; }
+    else ind.style.opacity = "0";
+  }
+}
+function route() {
+  const [page = "verlauf", sub = null] = location.hash.replace(/^#\/?/, "").split("/");
+  const valid = [...PAGES.map(p => p[0]), "einstellungen"];
+  S.page = valid.includes(page) ? page : "verlauf"; S.sub = sub ? decodeURIComponent(sub) : null;
+  placeIndicator();
+  stopPagePolls();
+  $$("dialog[open]").forEach(d => d.close());
+  const view = $("#view"); view.replaceChildren();
+  const page_ = el("div", { class: "page" }); view.append(page_);
+  $("#scroll").scrollTop = 0;
+  ({ verlauf: pageVerlauf, meetings: pageMeetings, clips: pageClips, woerter: pageWoerter, sync: pageSync, einstellungen: pageSettings })[S.page](page_);
+  if (S.page === "einstellungen" && S.sub === "feedback") openFeedback();
+}
+addEventListener("hashchange", route);
+addEventListener("keydown", e => {
+  if (!(e.ctrlKey || e.metaKey) || e.altKey || $("dialog[open]") || $(".ob")) return;
+  if (e.key >= "1" && e.key <= String(PAGES.length)) { location.hash = "#/" + PAGES[+e.key - 1][0]; e.preventDefault(); }
+  if (e.key === ",") { location.hash = "#/einstellungen"; e.preventDefault(); }
+});
+
+const polls = [];
+function poll(fn, ms) { let alive = true; const id = { stop: () => alive = false }; (async function loop() { while (alive) { await new Promise(r => setTimeout(r, ms)); if (!alive) break; if (document.hidden) continue; try { await fn(); } catch {} } })(); polls.push(id); return id; }
+function stopPagePolls() { while (polls.length) polls.pop().stop(); }
+
+/* ---------- Status ---------- */
+async function refreshStatus() {
+  try { S.status = await GET("/api/status"); } catch { return; }
+  const st = S.status, box = $("#sideState");
+  let t, s;
+  if (st.recording) { t = "Hört zu"; s = "Loslassen, um einzufügen"; }
+  else if (st.busy) { t = "Erkenne …"; s = "Gleich steht der Text da"; }
+  else if (st.meetingActive) { t = "Meeting läuft"; s = "Transkript wird mitgeschrieben"; }
+  else if (!st.engineReady) { t = "Sprachmodell lädt"; s = "Deine Aufnahmen sind sicher"; }
+  else { t = "Bereit"; s = `${hotkeyName(st.hotkey)} halten und sprechen`; }
+  box.className = "side-state" + (st.recording || st.meetingActive ? " rec" : "");
+  box.replaceChildren(el("strong", null, t), s);
+  document.dispatchEvent(new CustomEvent("tell:status"));
+}
+
+/* ======================================================================
+   VERLAUF
+   ====================================================================== */
+function pageVerlauf(root) {
+  let items = null, q = "", sig = "";
+  const input = el("input", { class: "field", type: "search", placeholder: "Verlauf durchsuchen", "aria-label": "Verlauf durchsuchen", autocomplete: "off", spellcheck: "false" });
+  const searchBox = el("div", { class: "search" }); searchBox.innerHTML = ic("search"); searchBox.append(input);
+  const banner = el("div");
+  const list = el("div", null, el("div", { class: "skel" }), el("div", { class: "skel" }), el("div", { class: "skel" }));
+  root.append(el("div", { class: "head" }, el("div", { class: "grow" }, el("h1", null, "Verlauf")), searchBox), banner, list);
+  input.addEventListener("input", () => { q = input.value.trim(); render(); });
+  input.addEventListener("keydown", e => { if (e.key === "Escape") { input.value = ""; q = ""; render(); } });
+
+  function renderBanner() {
+    const n = S.status?.pending || 0;
+    if (!n) { banner.replaceChildren(); return; }
+    if (banner.dataset.n === String(n) && banner.firstChild) return;
+    banner.dataset.n = n;
+    const btn = el("button", { class: "btn", type: "button" }, "Offene Aufnahmen nachholen");
+    btn.onclick = async () => {
+      btn.disabled = true; btn.textContent = "Holt nach …";
+      try { const r = await POST("/api/history/recover"); toast(r.recovered != null ? `${plural(r.recovered, "Aufnahme", "Aufnahmen")} nachgeholt` : "Aufnahmen nachgeholt"); await refreshStatus(); await load(); }
+      catch (e) { fail(e); btn.disabled = false; btn.textContent = "Offene Aufnahmen nachholen"; }
+    };
+    const b = el("div", { class: "banner", role: "status" });
+    b.innerHTML = ic("tray");
+    b.append(el("div", { class: "lab" }, el("div", { class: "t" }, n === 1 ? "1 Aufnahme wartet noch auf Text." : `${n} Aufnahmen warten noch auf Text.`), el("div", { class: "s" }, "Sie sind gesichert. Tell wandelt sie jetzt um.")), btn);
+    banner.replaceChildren(b);
+  }
+
+  function render() {
+    if (!items) return;
+    const shown = items.filter(it => matches(it.text || "", q) || matches(it.rawText || "", q));
+    if (!items.length) { list.replaceChildren(emptyState("clock", "Noch keine Diktate", `${hotkeyName(S.status?.hotkey)} halten, sprechen, loslassen. Der Text landet hier.`)); return; }
+    if (!shown.length) { list.replaceChildren(emptyState("search", "Nichts gefunden", `Kein Diktat enthält „${q}“.`)); return; }
+    const groups = new Map();
+    for (const it of shown) { const d = toDate(it.timestamp); const k = dayLabel(d); if (!groups.has(k)) groups.set(k, []); groups.get(k).push(it); }
+    const frag = document.createDocumentFragment();
+    for (const [day, arr] of groups) {
+      frag.append(el("div", { class: "day" }, day));
+      const card = el("div", { class: "card hist" });
+      arr.forEach(it => card.append(histItem(it)));
+      frag.append(card);
+    }
+    if (q) frag.append(el("div", { class: "count" }, plural(shown.length, "Treffer", "Treffer")));
+    list.replaceChildren(frag);
+  }
+
+  function histItem(it) {
+    const d = toDate(it.timestamp);
+    const wrap = el("div", { class: "h-item" });
+    const text = el("div", { class: "h-text" + (it.text ? "" : " wait") }); text.append(highlight(it.text || (it.status === "pending" ? "Wird noch umgewandelt" : ""), q));
+    const meta = el("div", { class: "h-meta num", title: it.durationSec ? `${fmtDur(it.durationSec)} gesprochen` : null }, fmtTime(d));
+    if (it.status && it.status !== "done" && it.status !== "delivered") meta.append(el("span", { class: "h-pending" }, it.status === "pending" ? "Offen" : "Gesichert"));
+    const row = el("button", { type: "button", class: "h-row", "aria-expanded": "false" }, text, meta);
+    const rawWrap = el("div", { class: "acc" }, el("div", null, it.rawText && it.rawText !== it.text ? el("div", { class: "h-raw" }, el("span", null, "Gesprochen: "), it.rawText) : null));
+    row.onclick = () => {
+      if (getSelection().toString()) return;
+      const o = !wrap.classList.contains("open"); wrap.classList.toggle("open", o); rawWrap.classList.toggle("open", o); row.setAttribute("aria-expanded", String(o));
+    };
+    const copy = el("button", { type: "button", class: "btn copy", "aria-label": "Kopieren" }); copy.innerHTML = ic("copy") + "Kopieren";
+    copy.onclick = async e => { e.stopPropagation(); try { await POST(`/api/history/${encodeURIComponent(it.id)}/copy`); flashCopied(copy); } catch (err) { if (await copyText(it.text || "")) flashCopied(copy); else fail(err); } };
+    const del = el("button", { type: "button", class: "btn", "aria-label": "Löschen" }); del.innerHTML = ic("trash");
+    del.onclick = async e => {
+      e.stopPropagation();
+      try { await DEL(`/api/history/${encodeURIComponent(it.id)}`); items = items.filter(x => x.id !== it.id); sig = ""; render(); toast("Diktat gelöscht"); } catch (err) { fail(err); }
+    };
+    wrap.append(row, rawWrap, el("div", { class: "h-acts" }, copy, del));
+    return wrap;
+  }
+
+  async function load() {
+    try {
+      const r = await GET("/api/history");
+      const next = r.items || [];
+      const nsig = JSON.stringify(next.map(i => [i.id, i.status, i.text]));
+      if (nsig === sig) return; sig = nsig; items = next; render();
+    } catch (e) { if (!items) list.replaceChildren(emptyState("warn", "Verlauf lädt nicht", e.message)); }
+  }
+  renderBanner(); load();
+  const onSt = () => renderBanner();
+  document.addEventListener("tell:status", onSt);
+  polls.push({ stop: () => document.removeEventListener("tell:status", onSt) });
+  poll(() => { if (!$(".h-item:hover") && !$(".h-item.copied")) return load(); }, 3000);
+  const onKey = e => { if ((e.key === "f" && (e.ctrlKey || e.metaKey)) || (e.key === "/" && !/INPUT|TEXTAREA|SELECT/.test(document.activeElement?.tagName))) { e.preventDefault(); input.focus(); input.select(); } };
+  addEventListener("keydown", onKey);
+  polls.push({ stop: () => removeEventListener("keydown", onKey) });
+}
+function emptyState(icon, t, s) {
+  const n = el("div", { class: "empty" }); n.innerHTML = ic(icon); n.append(el("div", { class: "t" }, t), s ? el("div", { class: "s" }, s) : ""); return n;
+}
+
+/* ======================================================================
+   MEETINGS
+   ====================================================================== */
+const PRIV = { standard: "Standard", local: "Lokal" };
+const PRIV_HINT = {
+  standard: "Bleibt auf diesem PC. Mit Geräte-Sync auch auf deinen anderen Geräten.",
+  local: "Bleibt streng auf diesem PC. Kein Sync, kein Teilen.",
+};
+function pageMeetings(root) {
+  if (S.sub) return meetingDetail(root, S.sub);
+  let privacy = "standard", data = null, liveId = null;
+  const head = el("div", { class: "head" }, el("div", { class: "grow" }, el("h1", null, "Meetings"), el("p", { class: "sub" }, "Tell schreibt mit. Du und dein Gegenüber, getrennt erkannt.")));
+  const recCard = el("div", { class: "card rec-card" });
+  const listWrap = el("div");
+  root.append(head, recCard, listWrap);
+
+  function idleCard() {
+    liveId = null;
+    const title = el("input", { class: "field", placeholder: "Ohne Titel", "aria-label": "Titel des Meetings", maxlength: "120" });
+    const note = el("p", { class: "rec-note" }, PRIV_HINT[privacy]);
+    const sw = seg([["standard", "Standard"], ["local", "Lokal"]], privacy, v => { privacy = v; note.textContent = PRIV_HINT[v]; }, "Speicherort");
+    const start = el("button", { class: "btn primary lg", type: "button" }, "Meeting starten");
+    start.onclick = async () => {
+      start.disabled = true; start.textContent = "Startet …";
+      try { await POST("/api/meetings/start", { privacy, title: title.value.trim() || undefined }); await load(); refreshStatus(); }
+      catch (e) { fail(e); start.disabled = false; start.textContent = "Meeting starten"; }
+    };
+    title.addEventListener("keydown", e => { if (e.key === "Enter") start.click(); });
+    recCard.replaceChildren(el("div", { class: "rec-top" }, title, sw, start), note);
+  }
+
+  let clockT = null;
+  function liveCard(a) {
+    if (liveId === a.id) return updateLive(a);
+    liveId = a.id;
+    const started = toDate(a.startedAt) || new Date();
+    const clock = el("div", { class: "rec-clock num", "aria-label": "Laufzeit" }, fmtClock((Date.now() - started) / 1000));
+    clearInterval(clockT); clockT = setInterval(() => { if (!clock.isConnected) return clearInterval(clockT); clock.textContent = fmtClock((Date.now() - started) / 1000); }, 500);
+    const stop = el("button", { class: "btn rec lg", type: "button" }, "Beenden");
+    stop.onclick = async () => {
+      stop.disabled = true; stop.textContent = "Beendet …";
+      try { const r = await POST("/api/meetings/stop"); refreshStatus(); const id = r.meeting?.id || r.id || a.id; location.hash = `#/meetings/${encodeURIComponent(id)}`; }
+      catch (e) { fail(e); stop.disabled = false; stop.textContent = "Beenden"; }
+    };
+    const mk = (label, cls) => el("div", { class: "meter" }, el("span", null, label), el("div", { class: "track", role: "meter", "aria-label": `Pegel ${label}`, "aria-valuemin": "0", "aria-valuemax": "100" }, el("div", { class: "fill " + cls })));
+    const markIn = el("input", { class: "field", placeholder: "Marker, zum Beispiel Beschluss oder To-do", "aria-label": "Text für den Marker", maxlength: "140" });
+    const markBtn = el("button", { class: "btn", type: "button" }); markBtn.innerHTML = ic("flag") + "Marker setzen";
+    const setMark = async () => {
+      markBtn.disabled = true;
+      try { await POST(`/api/meetings/${encodeURIComponent(a.id)}/marker`, { text: markIn.value.trim() || "Marker" }); toast(`Marker bei ${clock.textContent}`); markIn.value = ""; }
+      catch (e) { fail(e); } finally { markBtn.disabled = false; }
+    };
+    markBtn.onclick = setMark; markIn.addEventListener("keydown", e => { if (e.key === "Enter") setMark(); });
+    const tag = el("span", { class: "tag" }); if (a.privacy === "local") tag.innerHTML = ic("lock"); tag.append(PRIV[a.privacy] || "Standard");
+    recCard.replaceChildren(
+      el("div", { class: "rec-live" }, clock, el("div", { class: "rec-title" }, a.title || "Ohne Titel", el("span", { class: "s" }, tag)), stop),
+      el("div", { class: "meters" }, mk("Du", "mic"), mk("Gegenüber", "sys")),
+      el("div", { class: "marker-row" }, markIn, markBtn),
+      el("div", { class: "live-lines", id: "liveLines", "aria-live": "polite" }));
+    updateLive(a);
+  }
+  function updateLive(a) {
+    const set = (cls, v) => { const f = $(".fill." + cls, recCard); if (!f) return; const x = Math.max(0, Math.min(1, v || 0)); f.style.setProperty("--lv", x.toFixed(3)); f.parentNode.setAttribute("aria-valuenow", Math.round(x * 100)); };
+    set("mic", a.micLevel); set("sys", a.sysLevel);
+    const lines = $("#liveLines", recCard); if (!lines) return;
+    const segs = Array.isArray(a.segments) ? a.segments.slice(-3) : [];
+    if (!segs.length) { if (!lines.dataset.empty) { lines.dataset.empty = "1"; lines.replaceChildren(el("div", null, "Sobald jemand spricht, erscheint hier der Text.")); } return; }
+    const key = JSON.stringify(segs.map(s => s.ts + s.text));
+    if (lines.dataset.key === key) return;
+    lines.dataset.key = key; delete lines.dataset.empty;
+    lines.replaceChildren(...segs.map(s => el("div", null, el("b", null, speakerName(s.speaker)), s.text)));
+  }
+
+  function renderList() {
+    const items = data?.items || [];
+    if (!items.length) { listWrap.replaceChildren(el("div", { class: "sect", style: "margin-top:26px" }, "Letzte Meetings"), el("div", { class: "card" }, emptyState("people", "Noch keine Meetings", "Starte oben dein erstes."))); return; }
+    const card = el("div", { class: "card", style: "padding:2px 0" });
+    for (const m of items) {
+      const d = toDate(m.startedAt);
+      const s = el("div", { class: "s" });
+      if (m.privacy === "local") s.innerHTML = ic("lock");
+      s.append(`${fmtDate(d)} · ${PRIV[m.privacy] || "Standard"}${m.segmentCount ? ` · ${plural(m.segmentCount, "Abschnitt", "Abschnitte")}` : ""}`);
+      card.append(el("button", { type: "button", class: "m-row", onclick: () => location.hash = `#/meetings/${encodeURIComponent(m.id)}` },
+        el("div", { class: "lab" }, el("div", { class: "t" }, m.title || "Ohne Titel"), s),
+        el("span", { class: "dur num" }, fmtDur(m.durationSec))));
+    }
+    listWrap.replaceChildren(el("div", { class: "sect", style: "margin-top:26px" }, "Letzte Meetings"), card);
+  }
+
+  let listSig = "";
+  async function load() {
+    try { data = await GET("/api/meetings"); } catch (e) { if (!data) listWrap.replaceChildren(emptyState("warn", "Meetings laden nicht", e.message)); return; }
+    if (data.active) liveCard(data.active); else if (liveId !== null || !recCard.firstChild) idleCard();
+    const ns = JSON.stringify((data.items || []).map(m => [m.id, m.title, m.privacy, m.durationSec]));
+    if (ns !== listSig) { listSig = ns; renderList(); }
+  }
+  load();
+  poll(() => data?.active || S.status?.meetingActive ? load() : null, 300);
+  poll(load, 4000);
+}
+const speakerName = s => ({ you: "Du", me: "Du", mic: "Du", du: "Du", them: "Gegenüber", other: "Gegenüber", sys: "Gegenüber", system: "Gegenüber", room: "Raum" })[String(s || "").toLowerCase()] || s || "Gegenüber";
+const isYou = s => speakerName(s) === "Du";
+function tsLabel(ts, started) {
+  if (typeof ts === "number" && ts < 1e9) return fmtClock(ts);
+  const d = toDate(ts); return d && started ? fmtClock((d - started) / 1000) : fmtTime(d);
+}
+
+async function meetingDetail(root, id) {
+  root.append(el("div", { class: "skel", style: "height:36px;width:40%" }), el("div", { class: "skel", style: "height:120px" }));
+  let m;
+  try { m = (await GET(`/api/meetings/${encodeURIComponent(id)}`)).meeting; }
+  catch (e) { root.replaceChildren(backHead("Meeting"), emptyState("warn", "Meeting nicht gefunden", e.message)); return; }
+  const started = toDate(m.startedAt);
+  const priv = el("span", { class: "tag" }); if (m.privacy === "local") priv.innerHTML = ic("lock"); priv.append(PRIV[m.privacy] || "Standard");
+  const copyMd = el("button", { class: "btn", type: "button" }); copyMd.innerHTML = ic("copy") + "Markdown kopieren";
+  copyMd.onclick = async () => (await copyText(meetingMarkdown(m))) ? flashCopied(copyMd) : toast("Kopieren ging nicht", "err");
+  const acts = el("div", { class: "det-acts" });
+  if (m.privacy === "local") {
+    const share = el("button", { class: "btn", type: "button" }); share.innerHTML = ic("sync") + "Für Sync freigeben";
+    share.onclick = async () => {
+      const syncOn = S.status?.syncEnabled;
+      const ok = await confirmDialog({ title: "Für Sync freigeben?", body: syncOn ? "Das Meeting geht Ende-zu-Ende verschlüsselt an deine gekoppelten Geräte." : "Geräte-Sync ist noch aus. Das Meeting geht mit, sobald du ihn einrichtest.", confirm: "Freigeben" });
+      if (!ok) return;
+      try { await POST(`/api/meetings/${encodeURIComponent(m.id)}/privacy`, { privacy: "standard" }); toast("Für Sync freigegeben"); route(); } catch (e) { fail(e); }
+    };
+    acts.append(share);
+  }
+  const del = el("button", { class: "icon-btn danger", type: "button", "aria-label": "Meeting löschen", title: "Löschen" }); del.innerHTML = ic("trash");
+  del.onclick = async () => {
+    if (!await confirmDialog({ title: "Meeting löschen?", body: "Transkript und Marker sind danach weg, auch auf gekoppelten Geräten.", confirm: "Löschen", danger: true })) return;
+    try { await DEL(`/api/meetings/${encodeURIComponent(m.id)}`); toast("Meeting gelöscht"); location.hash = "#/meetings"; } catch (e) { fail(e); }
+  };
+  acts.append(copyMd, del);
+
+  const head = backHead(m.title || "Ohne Titel");
+  const meta = el("div", { class: "det-meta num" }, `${fmtDate(started)} · ${fmtDur(m.durationSec)}`, priv);
+  const tx = el("div", { class: "card tx" });
+  const entries = [...(m.segments || []).map(s => ({ k: "s", ...s })), ...(m.markers || []).map(x => ({ k: "m", ...x }))];
+  const tnum = x => typeof x.ts === "number" && x.ts < 1e9 ? x.ts : ((toDate(x.ts) - started) / 1000 || 0);
+  entries.sort((a, b) => tnum(a) - tnum(b));
+  if (!entries.length) tx.append(emptyState("people", "Kein Transkript", "In diesem Meeting wurde nichts erkannt."));
+  for (const e of entries) {
+    if (e.k === "m") { const mm = el("div", { class: "m" }); mm.innerHTML = ic("flag"); mm.append(e.text || "Marker"); tx.append(el("div", { class: "tx-mark" }, el("span", { class: "ts num" }, tsLabel(e.ts, started)), mm)); }
+    else tx.append(el("div", { class: "tx-seg" + (isYou(e.speaker) ? " you" : "") }, el("span", { class: "ts num" }, tsLabel(e.ts, started)), el("div", null, el("span", { class: "who" }, speakerName(e.speaker)), el("div", { class: "txt" }, e.text))));
+  }
+  head.append(acts);
+  root.replaceChildren(...[head, meta,
+    m.summary ? el("div", { class: "sect" }, "Zusammenfassung") : null, m.summary ? el("div", { class: "card summary" }, m.summary) : null,
+    el("div", { class: "sect", style: m.summary ? "" : "margin-top:0" }, "Transkript"), tx].filter(Boolean));
+}
+function backHead(title) {
+  const b = el("button", { class: "back", type: "button", "aria-label": "Zurück zu Meetings", onclick: () => location.hash = "#/meetings" }); b.innerHTML = ic("back");
+  return el("div", { class: "head" }, b, el("div", { class: "grow" }, el("h1", null, title)));
+}
+function meetingMarkdown(m) {
+  const started = toDate(m.startedAt);
+  const L = [`# ${m.title || "Meeting"}`, "", `${fmtDate(started)} · ${fmtDur(m.durationSec)}`, ""];
+  if (m.summary) L.push("## Zusammenfassung", "", m.summary, "");
+  if (m.markers?.length) { L.push("## Marker", ""); m.markers.forEach(x => L.push(`- ${tsLabel(x.ts, started)} ${x.text || "Marker"}`)); L.push(""); }
+  L.push("## Transkript", "");
+  (m.segments || []).forEach(s => L.push(`**${speakerName(s.speaker)}** (${tsLabel(s.ts, started)}): ${s.text}`, ""));
+  return L.join("\n").trim() + "\n";
+}
+
+/* ======================================================================
+   CLIPS
+   ====================================================================== */
+function pageClips(root) {
+  let items = null;
+  const note = el("textarea", { class: "field", rows: "2", placeholder: "Notiz zum Clip (optional)", "aria-label": "Notiz zum Clip", style: "min-height:62px" });
+  const bScreen = el("button", { class: "btn primary", type: "button" }); bScreen.innerHTML = ic("monitor") + "Bildschirm aufnehmen";
+  const bWin = el("button", { class: "btn", type: "button" }); bWin.innerHTML = ic("window") + "Fenster aufnehmen";
+  const cap = async (mode, btn) => {
+    const prev = btn.innerHTML; bScreen.disabled = bWin.disabled = true; btn.textContent = "Nimmt auf …";
+    try { await POST("/api/clips/capture", { mode, note: note.value.trim() || undefined }); note.value = ""; toast("Clip gespeichert"); await load(); }
+    catch (e) { fail(e); } finally { bScreen.disabled = bWin.disabled = false; btn.innerHTML = prev; }
+  };
+  bScreen.onclick = () => cap("screen", bScreen); bWin.onclick = () => cap("window", bWin);
+  const grid = el("div", null, el("div", { class: "skel", style: "height:180px" }));
+  root.append(
+    el("div", { class: "head" }, el("div", { class: "grow" }, el("h1", null, "Clips"), el("p", { class: "sub" }, "Bildschirmfoto plus Notiz, fertig als Markdown zum Einfügen."))),
+    el("div", { class: "card cap" }, el("label", { class: "lbl", for: "clipNote" }, "Notiz"), Object.assign(note, { id: "clipNote" }), el("div", { class: "hint" }, `Tipp: Im Feld ${hotkeyName(S.status?.hotkey)} halten und die Notiz einsprechen.`), el("div", { class: "cap-acts" }, bScreen, bWin)),
+    el("div", { class: "sect", style: "margin-top:26px" }, "Letzte Clips"), grid);
+
+  function render() {
+    if (!items.length) { grid.replaceChildren(el("div", { class: "card" }, emptyState("clip", "Noch keine Clips", "Nimm oben deinen ersten auf."))); return; }
+    const g = el("div", { class: "clips" });
+    for (const c of items) {
+      const rawUrl = c.imageUrl || "";
+      const imgUrl = rawUrl.startsWith("/api/") && TOKEN ? `${rawUrl}${rawUrl.includes("?") ? "&" : "?"}token=${encodeURIComponent(TOKEN)}` : rawUrl;
+      const img = el("img", { class: "shot", alt: c.note ? `Clip: ${c.note}` : "Clip", loading: "lazy", src: imgUrl });
+      const copy = el("button", { class: "btn sm", type: "button" }); copy.innerHTML = ic("copy") + "Bild + Markdown kopieren";
+      copy.onclick = async () => { try { await POST(`/api/clips/${encodeURIComponent(c.id)}/copy`); flashCopied(copy); } catch (e) { fail(e); } };
+      const del = el("button", { class: "icon-btn del", type: "button", "aria-label": "Clip löschen" }); del.innerHTML = ic("trash");
+      del.onclick = async () => { try { await DEL(`/api/clips/${encodeURIComponent(c.id)}`); items = items.filter(x => x.id !== c.id); render(); toast("Clip gelöscht"); } catch (e) { fail(e); } };
+      g.append(el("div", { class: "card clip" }, img, del,
+        el("div", { class: "body" }, el("div", null, el("div", { class: "note" + (c.note ? "" : " none") }, c.note || "Ohne Notiz"), el("div", { class: "when num" }, fmtDate(toDate(c.timestamp)))),
+          el("div", { class: "foot" }, copy))));
+    }
+    grid.replaceChildren(g);
+  }
+  async function load() { try { items = (await GET("/api/clips")).items || []; render(); } catch (e) { if (!items) grid.replaceChildren(emptyState("warn", "Clips laden nicht", e.message)); } }
+  load();
+}
+
+/* ======================================================================
+   WÖRTER & SNIPPETS
+   ====================================================================== */
+let wordsTab = "glossary";
+function pageWoerter(root) {
+  const body = el("div");
+  const tabs = seg([["glossary", "Wörterbuch"], ["snippets", "Snippets"]], wordsTab, v => { wordsTab = v; show(); }, "Ansicht");
+  root.append(el("div", { class: "head" }, el("div", { class: "grow" }, el("h1", null, "Wörter")), tabs), body);
+  function show() { body.replaceChildren(); (wordsTab === "glossary" ? glossaryView : snippetsView)(body); }
+  show();
+}
+const splitAliases = s => [...new Set(s.split(/[,;\n]/).map(x => x.trim()).filter(Boolean))];
+
+function glossaryView(root) {
+  let terms = null, openTerm = null;
+  const term = el("input", { class: "field", placeholder: "Begriff, z. B. GraphQL", "aria-label": "Begriff", autocomplete: "off" });
+  const al = el("input", { class: "field", placeholder: "Gehört als (optional, mit Komma)", "aria-label": "Gehört als, mit Komma getrennt", autocomplete: "off" });
+  const add = el("button", { class: "btn primary", type: "button" }, "Hinzufügen");
+  const submit = async () => {
+    const t = term.value.trim(); if (!t) { term.focus(); return; }
+    add.disabled = true;
+    try { await POST("/api/glossary", { term: t, aliases: splitAliases(al.value) }); term.value = ""; al.value = ""; await load(); term.focus(); }
+    catch (e) { fail(e); } finally { add.disabled = false; }
+  };
+  add.onclick = submit; [term, al].forEach(i => i.addEventListener("keydown", e => { if (e.key === "Enter") submit(); }));
+  const list = el("div", { class: "card", style: "padding:2px 0;margin-top:12px" }, el("div", { class: "skel" }));
+  const count = el("div", { class: "count num" });
+  root.append(el("div", { class: "card add" }, term, al, add), list, count);
+
+  function render() {
+    count.textContent = terms.length ? plural(terms.length, "Begriff", "Begriffe") : "";
+    if (!terms.length) { list.replaceChildren(emptyState("book", "Noch keine eigenen Wörter", "Namen und Fachbegriffe, die Tell immer richtig schreiben soll.")); return; }
+    list.replaceChildren(...[...terms].sort((a, b) => a.term.localeCompare(b.term, "de")).map(item));
+  }
+  function item(t) {
+    const w = el("div", { class: "w-item" });
+    const uniq = [...new Map((t.aliases || []).filter(a => a.toLowerCase() !== t.term.toLowerCase()).map(a => [a.toLowerCase(), a])).values()];
+    const row = el("button", { type: "button", class: "w-row", "aria-expanded": String(openTerm === t.term), title: "Aliase bearbeiten" },
+      el("div", { class: "lab" }, el("div", { class: "t" }, t.term), uniq.length ? el("div", { class: "s" }, "gehört als: " + uniq.join(", ")) : null));
+    const del = el("button", { class: "icon-btn danger", type: "button", "aria-label": `${t.term} entfernen` }); del.innerHTML = ic("x");
+    del.onclick = async e => { e.stopPropagation(); try { await DEL("/api/glossary", { term: t.term }); terms = terms.filter(x => x.term !== t.term); render(); toast(`${t.term} entfernt`); } catch (err) { fail(err); } };
+    row.append(del);
+    const edit = el("input", { class: "field", value: uniq.join(", "), placeholder: "Gehört als, mit Komma getrennt", "aria-label": `Gehört als für ${t.term}` });
+    const save = el("button", { class: "btn", type: "button" }, "Sichern");
+    const doSave = async () => { try { await POST("/api/glossary", { term: t.term, aliases: splitAliases(edit.value) }); openTerm = null; await load(); toast("Gesichert"); } catch (e) { fail(e); } };
+    save.onclick = doSave; edit.addEventListener("keydown", e => { if (e.key === "Enter") doSave(); if (e.key === "Escape") row.click(); });
+    const acc = el("div", { class: "acc" + (openTerm === t.term ? " open" : "") }, el("div", null, el("div", { class: "w-edit" }, edit, save)));
+    row.onclick = () => { const o = !acc.classList.contains("open"); $$(".acc.open", w.parentNode).forEach(a => a.classList.remove("open")); acc.classList.toggle("open", o); row.setAttribute("aria-expanded", String(o)); openTerm = o ? t.term : null; if (o) setTimeout(() => edit.focus(), 60); };
+    w.append(row, acc); return w;
+  }
+  async function load() { try { terms = (await GET("/api/glossary")).terms || []; render(); } catch (e) { list.replaceChildren(emptyState("warn", "Wörterbuch lädt nicht", e.message)); } }
+  load();
+}
+
+function snippetsView(root) {
+  let items = null, openT = null;
+  const trig = el("input", { class: "field", placeholder: "Auslöser, z. B. meine Adresse", "aria-label": "Auslöser", autocomplete: "off" });
+  const txt = el("input", { class: "field", placeholder: "Text, der eingefügt wird", "aria-label": "Text", autocomplete: "off" });
+  const add = el("button", { class: "btn primary", type: "button" }, "Hinzufügen");
+  const submit = async () => {
+    const t = trig.value.trim(), x = txt.value.trim(); if (!t) return trig.focus(); if (!x) return txt.focus();
+    add.disabled = true;
+    try { await POST("/api/snippets", { trigger: t, text: x }); trig.value = ""; txt.value = ""; await load(); trig.focus(); }
+    catch (e) { fail(e); } finally { add.disabled = false; }
+  };
+  add.onclick = submit; [trig, txt].forEach(i => i.addEventListener("keydown", e => { if (e.key === "Enter") submit(); }));
+  const list = el("div", { class: "card", style: "padding:2px 0;margin-top:12px" }, el("div", { class: "skel" }));
+  const count = el("div", { class: "count" }, "Sag den Auslöser beim Diktieren, Tell setzt den Text ein. Platzhalter: {datum}, {uhrzeit}, {wochentag}.");
+  root.append(el("div", { class: "card add snip" }, trig, txt, add), list, count);
+
+  function render() {
+    if (!items.length) { list.replaceChildren(emptyState("message", "Noch keine Snippets", "Kurzer Auslöser, langer Text: Adresse, Signatur, Kalender-Link.")); return; }
+    list.replaceChildren(...[...items].sort((a, b) => a.trigger.localeCompare(b.trigger, "de")).map(s => {
+      const w = el("div", { class: "w-item" });
+      const row = el("button", { type: "button", class: "w-row", "aria-expanded": String(openT === s.trigger), title: "Text bearbeiten" }, el("div", { class: "lab" }, el("div", { class: "t" }, s.trigger), el("div", { class: "s" }, s.text)));
+      const del = el("button", { class: "icon-btn danger", type: "button", "aria-label": `${s.trigger} entfernen` }); del.innerHTML = ic("x");
+      del.onclick = async e => { e.stopPropagation(); try { await DEL("/api/snippets", { trigger: s.trigger }); items = items.filter(x => x.trigger !== s.trigger); render(); toast("Snippet entfernt"); } catch (err) { fail(err); } };
+      row.append(del);
+      const ed = el("textarea", { class: "field", rows: "3", "aria-label": `Text für ${s.trigger}` }); ed.value = s.text;
+      const save = el("button", { class: "btn", type: "button" }, "Sichern");
+      save.onclick = async () => { try { await POST("/api/snippets", { trigger: s.trigger, text: ed.value }); openT = null; await load(); toast("Gesichert"); } catch (e) { fail(e); } };
+      const acc = el("div", { class: "acc" + (openT === s.trigger ? " open" : "") }, el("div", null, el("div", { class: "w-edit" }, ed, save)));
+      row.onclick = () => { const o = !acc.classList.contains("open"); $$(".acc.open", w.parentNode).forEach(a => a.classList.remove("open")); acc.classList.toggle("open", o); row.setAttribute("aria-expanded", String(o)); openT = o ? s.trigger : null; if (o) setTimeout(() => ed.focus(), 60); };
+      w.append(row, acc); return w;
+    }));
+  }
+  async function load() { try { items = (await GET("/api/snippets")).items || []; render(); } catch (e) { list.replaceChildren(emptyState("warn", "Snippets laden nicht", e.message)); } }
+  load();
+}
+
+/* ======================================================================
+   GERÄTE-SYNC
+   ====================================================================== */
+function pageSync(root) {
+  let sy = null, phaseSig = "";
+  const body = el("div", null, el("div", { class: "skel", style: "height:90px" }));
+  root.append(el("div", { class: "head" }, el("div", { class: "grow" }, el("h1", null, "Geräte-Sync"), el("p", { class: "sub" }, "Wörterbuch, Snippets und Meetings auf all deinen Geräten."))), body);
+
+  async function load(force) {
+    try { sy = await GET("/api/sync"); } catch (e) { if (!body.dataset.ok) body.replaceChildren(emptyState("warn", "Sync-Status lädt nicht", e.message)); return; }
+    body.dataset.ok = "1";
+    const s = JSON.stringify([sy.enabled, sy.phase, sy.lastSync, sy.lastSummary, sy.pairingUri]);
+    if (s === phaseSig && !force) return; phaseSig = s;
+    if (sy.enabled) renderOn(); else if (force || !$(".sync-off", body)) renderOff();
+  }
+
+  function renderOff() {
+    const off = el("div", { class: "card sync-off" });
+    off.innerHTML = ic("devices", "big");
+    const start = el("button", { class: "btn primary lg", type: "button" }, "Neuen Sync starten");
+    start.onclick = async () => { start.disabled = true; start.textContent = "Wird eingerichtet …"; try { await POST("/api/sync/create"); toast("Geräte-Sync aktiv"); await load(true); refreshStatus(); } catch (e) { fail(e); start.disabled = false; start.textContent = "Neuen Sync starten"; } };
+    off.append(el("h2", null, "Geräte-Sync ist aus"), el("p", null, "Ende-zu-Ende verschlüsselt, ohne Konto. Nur deine Geräte haben den Schlüssel."), start);
+
+    const input = el("input", { class: "field", placeholder: "tell-sync://… oder 12 Wörter", "aria-label": "Kopplungs-Link oder 12 Wörter", autocomplete: "off", spellcheck: "false" });
+    const err = el("div", { class: "err", role: "alert" });
+    const pair = el("button", { class: "btn", type: "button" }, "Koppeln");
+    const doPair = async () => {
+      const v = input.value.trim(); err.textContent = "";
+      if (!v) return input.focus();
+      if (!/^tell-sync:\/\//i.test(v)) { const n = v.split(/\s+/).filter(Boolean).length; if (n !== 12) { err.textContent = `Es braucht genau 12 Wörter, hier sind es ${n}.`; return; } }
+      pair.disabled = true; pair.textContent = "Koppelt …";
+      try { await POST("/api/sync/pair", { input: v }); toast("Gekoppelt"); await load(true); refreshStatus(); }
+      catch (e) { err.textContent = e.message; pair.disabled = false; pair.textContent = "Koppeln"; }
+    };
+    pair.onclick = doPair; input.addEventListener("keydown", e => { if (e.key === "Enter") doPair(); });
+    const pairCard = el("div", { class: "card pair" },
+      el("div", { style: "font-weight:600" }, "Mit Mac oder iPhone koppeln"),
+      el("div", { style: "color:var(--ink-2);font-size:12.5px;margin-top:2px" }, "Kopplungs-Link oder die 12 Wiederherstellungs-Wörter von deinem anderen Gerät."),
+      el("div", { class: "row-in" }, input, pair), err);
+    body.replaceChildren(off, el("div", { style: "height:12px" }), pairCard);
+  }
+
+  function renderOn() {
+    const syncing = /sync|run|busy/i.test(sy.phase || "");
+    const now = el("button", { class: "btn primary", type: "button", disabled: syncing || null }, syncing ? "Gleicht ab …" : "Jetzt abgleichen");
+    now.onclick = async () => { now.disabled = true; now.textContent = "Gleicht ab …"; try { await POST("/api/sync/now"); await load(true); toast("Abgeglichen"); } catch (e) { fail(e); now.disabled = false; now.textContent = "Jetzt abgleichen"; } };
+    const last = toDate(sy.lastSync);
+    const status = el("div", { class: "card status-card" }, iconNode("check"),
+      el("div", { class: "lab" }, el("div", { class: "t" }, "Geräte-Sync aktiv"), el("div", { class: "s num" }, `Zuletzt abgeglichen ${relTime(last)}${sy.lastSummary ? ` · ${sy.lastSummary}` : ""}`)), now);
+
+    const qr = el("div", { class: "qr", role: "img", "aria-label": "QR-Code zum Koppeln" });
+    if (typeof sy.qrSvg === "string" && /^\s*<svg[\s>]/i.test(sy.qrSvg) && !/<script|on\w+=/i.test(sy.qrSvg)) qr.innerHTML = sy.qrSvg;
+    const copyLink = el("button", { class: "btn", type: "button", disabled: !sy.pairingUri || null }); copyLink.innerHTML = ic("link") + "Kopplungs-Link kopieren";
+    copyLink.onclick = async () => (await copyText(sy.pairingUri)) ? flashCopied(copyLink) : toast("Kopieren ging nicht", "err");
+    const qrCard = el("div", { class: "card qr-card" }, qr, el("div", null, el("div", { class: "t" }, "Weiteres Gerät koppeln"),
+      el("p", null, "Öffne Tell auf dem Mac oder iPhone, tippe auf „Mit anderem Gerät koppeln“ und scanne diesen Code. Oder füge dort den Link ein."), copyLink));
+
+    // Erweitert
+    const words = Array.isArray(sy.words) && sy.words.length ? sy.words : null;
+    const advBody = el("div", { class: "adv" });
+    if (words) {
+      const grid = el("div", { class: "words hidden", "aria-hidden": "true" }, ...words.map((w, i) => el("div", null, el("span", { class: "num" }, i + 1), w)));
+      const show = el("button", { class: "btn sm", type: "button" }, "Anzeigen");
+      show.onclick = () => { const h = grid.classList.toggle("hidden"); grid.setAttribute("aria-hidden", String(h)); show.textContent = h ? "Anzeigen" : "Verbergen"; };
+      advBody.append(el("div", { class: "blk" }, el("div", { class: "top" }, el("div", { class: "t" }, "Wiederherstellungs-Wörter"), show), el("div", { class: "s", style: "margin:-4px 0 10px" }, "Wer sie kennt, kann mitlesen."), grid));
+    }
+    advBody.append(el("div", { class: "blk" }, el("div", { class: "top" }, el("div", { class: "t" }, "Relay-Adresse")), el("div", { class: "mono", style: "color:var(--ink-2)" }, sy.relayUrl || "Standard")));
+    const disc = el("button", { class: "btn danger", type: "button" }, "Sync auf diesem PC trennen …");
+    disc.onclick = async () => {
+      if (!await confirmDialog({ title: "Sync auf diesem PC trennen?", body: "Löscht nur den Sync-Schlüssel auf diesem PC. Wörterbuch, Snippets und Meetings bleiben.", confirm: "Trennen", danger: true })) return;
+      try { await POST("/api/sync/disable"); toast("Sync getrennt"); await load(true); refreshStatus(); } catch (e) { fail(e); }
+    };
+    advBody.append(el("div", { class: "blk" }, el("div", { class: "top" }, el("div", { class: "t" }, "Trennen")), el("div", { class: "s", style: "margin-bottom:10px" }, "Andere Geräte gleichen danach ohne diesen PC weiter ab."), disc));
+    const [advBtn, advPanel] = accordion("Erweitert", advBody, "Wiederherstellungs-Wörter, Relay, Trennen");
+    const advCard = el("div", { class: "card", style: "margin-top:12px" }, advBtn, advPanel);
+    body.replaceChildren(status, el("div", { style: "height:12px" }), qrCard, advCard);
+  }
+  load(true);
+  poll(() => load(), 4000);
+}
+
+/* ======================================================================
+   EINSTELLUNGEN
+   ====================================================================== */
+async function saveConfig(patch) {
+  const next = { ...(S.config || {}), ...patch };
+  try { const r = await POST("/api/config", next); S.config = r.config || next; toast("Gesichert"); refreshStatus(); }
+  catch (e) { fail(e); }
+}
+function micLevelBars(n) {
+  const wrap = el("div", { class: "meter-inline", role: "meter", "aria-label": "Mikrofonpegel", "aria-valuemin": "0", "aria-valuemax": "100" });
+  const bars = Array.from({ length: n }, () => el("i")); wrap.append(...bars);
+  wrap.set = lv => { const k = Math.round(lv * n); bars.forEach((b, i) => { b.className = i < k ? (i >= n * .78 ? "hot" : "on") : ""; }); wrap.setAttribute("aria-valuenow", Math.round(lv * 100)); };
+  return wrap;
+}
+function startLevelPoll(cb) {
+  let sm = 0;
+  return poll(async () => { const r = await GET("/api/mic-level"); const raw = Math.max(0, Math.min(1, +r.level || 0)); sm = raw > sm ? sm + (raw - sm) * .55 : sm + (raw - sm) * .18; cb(sm); }, 90);
+}
+
+async function pageSettings(root) {
+  root.append(el("div", { class: "head" }, el("div", { class: "grow" }, el("h1", null, "Einstellungen"))));
+  const body = el("div", null, el("div", { class: "skel", style: "height:160px" })); root.append(body);
+  let mics = [];
+  try {
+    const [cfg, m] = await Promise.all([GET("/api/config"), GET("/api/mics").catch(() => ({ mics: [] }))]);
+    S.config = cfg.config || cfg; mics = m.mics || [];
+  } catch (e) { body.replaceChildren(emptyState("warn", "Einstellungen laden nicht", e.message)); return; }
+  const c = S.config, st = S.status || {};
+  const row = (t, s, ...ctl) => el("div", { class: "row" }, el("div", { class: "lab" }, el("div", { class: "t" }, t), s ? el("div", { class: "s" }, s) : null), el("div", { class: "ctl" }, ...ctl));
+  const select = (opts, val, label, on) => { const s = el("select", { class: "field", "aria-label": label }); opts.forEach(([v, t]) => s.append(el("option", { value: v, selected: v === val || null }, t))); s.onchange = () => on(s.value); return s; };
+
+  const hk = c.hotkey || st.hotkey || "rightalt";
+  const hkOpts = HOTKEYS.some(h => h[0] === hk) ? HOTKEYS : [...HOTKEYS, [hk, hk]];
+  const dictate = el("div", { class: "card" },
+    row("Diktier-Taste", "Halten zum Sprechen, loslassen zum Einfügen.", select(hkOpts, hk, "Diktier-Taste", v => saveConfig({ hotkey: v }))),
+    row("Nachbearbeitung", "Wie stark Tell deinen Text glättet.", select(STYLES.some(x => x[0] === c.style) ? STYLES : [...STYLES, [c.style, c.style]], c.style || "auto", "Nachbearbeitung", v => saveConfig({ style: v }))));
+
+  const micOpts = [["", "Systemstandard"], ...mics.map(m => [m.id, m.name + (m.bluetooth ? " (Bluetooth)" : "")])];
+  const lvl = micLevelBars(22);
+  const micCard = el("div", { class: "card" },
+    el("div", { class: "row" }, el("div", { class: "lab" }, el("div", { class: "t" }, "Eingang"), el("div", { class: "s lvl-line" }, lvl, "Sag kurz Hallo.")), el("div", { class: "ctl" }, select(micOpts, c.mic || "", "Mikrofon", v => saveConfig({ mic: v || null })))),
+    row("Bluetooth-Mikrofone meiden", "Internes oder USB-Mikrofon statt Headset. Der Ton bleibt klar.", switchEl(c.avoidBluetooth !== false, v => saveConfig({ avoidBluetooth: v }), "Bluetooth-Mikrofone meiden")));
+  startLevelPoll(lvl.set);
+
+
+  const upd = st.update || {};
+  const updText = el("div", { class: "s num" }, updateLabel(upd));
+  const check = el("button", { class: "btn", type: "button" }, "Nach Updates suchen");
+  check.onclick = async () => {
+    check.disabled = true; check.textContent = "Sucht …"; updText.textContent = "Sucht nach Updates …";
+    try { const r = await POST("/api/update/check"); updText.textContent = updateLabel(r); if (S.status) S.status.update = { state: r.state, version: r.version }; }
+    catch (e) { updText.textContent = "Gerade nicht erreichbar."; }
+    finally { check.disabled = false; check.textContent = "Nach Updates suchen"; }
+  };
+  const modeTxt = st.mode === "portable" ? " · Portabel" : "";
+  const sysCard = el("div", { class: "card" },
+    row("Mit Windows starten", "Tell liegt nach der Anmeldung bereit im Infobereich.", switchEl(!!(c.autostart ?? st.autostart), v => saveConfig({ autostart: v }), "Mit Windows starten")),
+    el("div", { class: "row" }, el("div", { class: "lab" }, el("div", { class: "t num" }, `Tell ${st.version || ""}${modeTxt}`), updText), el("div", { class: "ctl" }, check)));
+
+  const fb = el("button", { class: "btn", type: "button" }); fb.innerHTML = ic("message") + "Melden …";
+  fb.onclick = openFeedback;
+  const helpCard = el("div", { class: "card" }, row("Problem oder Idee melden", "Ohne Konto und ohne Tracking, direkt an mich.", fb));
+
+  body.replaceChildren(
+    el("div", { class: "sect" }, "Diktieren"), dictate,
+    el("div", { class: "sect" }, "Mikrofon"), micCard,
+    el("div", { class: "sect" }, "Start & Updates"), sysCard,
+    el("div", { class: "sect" }, "Agent & CLI (tell-mcp)"), agentCard(),
+    el("div", { class: "sect" }, "Hilfe & Feedback"), helpCard);
+}
+
+/* ---------- Agent & CLI ---------- */
+// Gleicher Server-Name wie Mac/Linux (`tell`); unter Windows liefert `tell.exe mcp` den stdio-MCP-Endpunkt.
+const MCP_CONFIG = '{\n  "mcpServers": {\n    "tell": { "command": "tell", "args": ["mcp"] }\n  }\n}';
+const CLI_HELP = [
+  "tell --help                    # alle Befehle",
+  "tell status --json             # Zustand als JSON",
+  "tell dictionary list --json    # Wörterbuch",
+  "tell mcp-config --json         # MCP-Konfiguration",
+  "tell setup                     # Einrichtung und Wörterbuch",
+].join("\n");
+function agentCard() {
+  const btn = (label, text) => {
+    const b = el("button", { class: "btn", type: "button" }); b.innerHTML = ic("copy") + label;
+    b.onclick = async () => (await copyText(text)) ? flashCopied(b) : toast("Kopieren ging nicht", "err");
+    return b;
+  };
+  const det = el("div", { class: "det" },
+    el("div", { class: "t" }, "MCP-Konfiguration (Claude Code, Codex, Cursor …)"), el("pre", { class: "mcp-json" }, MCP_CONFIG),
+    el("div", { class: "t" }, "CLI im Terminal"), el("pre", { class: "cli-help" }, CLI_HELP));
+  const [accBtn, accPanel] = accordion("Details anzeigen", det, "JSON und Befehle");
+  const intro = el("p", { class: "intro" });
+  intro.innerHTML = "<b>Claude Code, Codex, Cursor &amp; Co.</b> verbinden sich über <code>tell mcp</code> mit Status, Wörterbuch und Snippets auf diesem PC. Private Diktate, Aufnahmen und Meetings auf „Lokal“ bleiben gesperrt.";
+  return el("div", { class: "card agent-card" }, intro,
+    el("div", { class: "acts" }, btn("MCP-Konfiguration kopieren", MCP_CONFIG), btn("CLI-Hilfe kopieren", CLI_HELP)),
+    accBtn, accPanel);
+}
+function updateLabel(u) {
+  const v = u?.version ? `Version ${u.version}` : "Ein Update";
+  switch (String(u?.state || "").toLowerCase()) {
+    case "checking": return "Sucht nach Updates …";
+    case "available": case "downloading": return `${v} wird geladen.`;
+    case "ready": case "downloaded": return `${v} ist bereit und kommt beim nächsten Start.`;
+    case "error": case "failed": return "Gerade nicht erreichbar.";
+    case "disabled": case "manual": return "Portabel: Updates nur über diesen Knopf.";
+    default: return "Du hast die neueste Version.";
+  }
+}
+
+/* ---------- Feedback ---------- */
+function openFeedback() {
+  if ($("dialog.fb")) return;
+  let kind = "bug";
+  const d = el("dialog", { class: "fb", "aria-labelledby": "fbT" });
+  const title = el("input", { class: "field", id: "fbTitle", placeholder: "Kurzer Titel", maxlength: "120", autocomplete: "off" });
+  const body = el("textarea", { class: "field", id: "fbBody", rows: "5", placeholder: "Was ist passiert?", style: "min-height:112px" });
+  const mail = el("input", { class: "field", id: "fbMail", type: "email", placeholder: "du@beispiel.de", autocomplete: "email" });
+  let diag = true;
+  const err = el("div", { class: "err", role: "alert" });
+  const send = el("button", { class: "btn primary", type: "submit" }, "Meldung absenden");
+  const tabs = seg([["bug", "Problem"], ["idea", "Idee"]], kind, v => { kind = v; body.placeholder = v === "bug" ? "Was ist passiert?" : "Was wünschst du dir?"; }, "Art der Meldung");
+  const close = el("button", { class: "icon-btn", type: "button", "aria-label": "Schließen", onclick: () => d.close() }); close.innerHTML = ic("x");
+  const form = el("form", { method: "dialog" },
+    el("div", { class: "dlg-h" }, el("div", { style: "flex:1" }, el("h2", { id: "fbT" }, "Problem oder Idee melden"), el("p", null, "Ohne Konto und ohne Tracking, direkt an mich.")), close),
+    el("div", { class: "dlg-b" },
+      tabs,
+      el("div", null, el("label", { class: "lbl", for: "fbTitle" }, "Titel"), title),
+      el("div", null, el("label", { class: "lbl", for: "fbBody" }, "Beschreibung"), body),
+      el("div", null, el("label", { class: "lbl", for: "fbMail" }, "E-Mail für Rückfragen (optional, bleibt privat)"), mail),
+      el("div", { class: "toggle-row" }, el("div", { class: "lab" }, el("div", null, "Technische Diagnose anhängen"), el("div", { class: "s" }, "Version, Windows und Mikrofon. Nie Diktate oder Audio.")), switchEl(diag, v => diag = v, "Technische Diagnose anhängen")),
+      err),
+    el("div", { class: "dlg-f" }, el("button", { class: "btn ghost", type: "button", onclick: () => d.close() }, "Abbrechen"), send));
+  form.addEventListener("submit", async e => {
+    e.preventDefault(); err.textContent = "";
+    const t = title.value.trim(), b = body.value.trim(), m = mail.value.trim();
+    if (t.length < 3 || b.length < 10) { err.textContent = "Titel oder Beschreibung sind noch zu kurz."; return; }
+    if (m && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(m)) { err.textContent = "Die E-Mail-Adresse sieht unvollständig aus."; return; }
+    send.disabled = true; send.textContent = "Wird gesendet …";
+    try {
+      await POST("/api/feedback", { kind, title: t, body: b, email: m || undefined, includeDiagnostics: diag });
+      const ok = el("div", { class: "dlg-done" }); ok.innerHTML = ic("check");
+      ok.append(el("div", { class: "t" }, "Danke, ist angekommen."), el("div", { class: "s" }, m ? "Ich melde mich, falls ich Rückfragen habe." : "Ich schaue es mir an."));
+      d.replaceChildren(ok, el("div", { class: "dlg-f", style: "justify-content:center" }, el("button", { class: "btn primary", type: "button", onclick: () => d.close() }, "Fertig")));
+    } catch (x) { err.textContent = x.message || "Senden ging nicht. Versuch es gleich noch mal."; send.disabled = false; send.textContent = "Meldung absenden"; }
+  });
+  d.append(form);
+  d.addEventListener("close", () => { d.remove(); if (location.hash.endsWith("/feedback")) history.replaceState(null, "", "#/einstellungen"); });
+  document.body.append(d); d.showModal(); setTimeout(() => title.focus(), 30);
+}
+
+/* ======================================================================
+   ONBOARDING
+   ====================================================================== */
+function onboarding() {
+  if ($(".ob")) return;
+  // 3 Schritte: Mikrofon & Start-Einstellungen · Probediktat mit erstem Wort · Was Tell alles kann
+  let step = 0, mics = [], micsLoaded = false, levelPoll = null, statusT = null, modelNode = null, tryOkNode = null, tryTa = null;
+  const word = { term: "", heard: "", saved: "" };
+  const ov = el("div", { class: "ob", role: "dialog", "aria-modal": "true", "aria-labelledby": "obT" });
+  const panel = el("div", { class: "ob-panel" });
+  const steps = el("div", { class: "ob-steps", "aria-hidden": "true" }, el("i"), el("i"), el("i"));
+  const skip = el("button", { class: "btn ghost sm ob-skip", type: "button" }, "Überspringen");
+  const content = el("div"), foot = el("div", { class: "ob-foot" });
+  panel.append(steps, skip, content, foot); ov.append(panel); document.body.append(ov);
+  skip.onclick = () => finish(false);
+
+  async function finish(done, hash) {
+    levelPoll?.stop(); clearInterval(statusT);
+    ov.remove();
+    if (hash) location.hash = hash;
+    try { await POST("/api/config", { ...(S.config || {}), onboardingDone: true }); if (S.config) S.config.onboardingDone = true; } catch (e) { fail(e); }
+    if (done) toast("Tell ist bereit");
+  }
+  async function savePref(patch) {
+    const next = { ...(S.config || {}), ...patch };
+    try { await POST("/api/config", next); S.config = next; if (S.status && "hotkey" in patch) S.status.hotkey = patch.hotkey; } catch (e) { fail(e); }
+  }
+  const curHotkey = () => S.config?.hotkey || S.status?.hotkey || "rightalt";
+  function paintModelLine(n) {
+    if (!n) return;
+    const ready = !!S.status?.engineReady;
+    n.replaceChildren();
+    if (ready) n.innerHTML = ic("check");
+    n.append(ready ? "Sprachmodell bereit" : "Sprachmodell wird vorbereitet");
+  }
+  function modelLine() {
+    modelNode = el("div", { class: "left" });
+    paintModelLine(modelNode);
+    return modelNode;
+  }
+  function reloadMics() {
+    GET("/api/mics").then(r => { mics = r.mics || []; micsLoaded = true; if (step === 0) render(0); }).catch(() => { micsLoaded = true; if (step === 0) render(0); });
+  }
+  function nav(to) { step = to.step; render(to.dir); }
+  const btn = (cls, label, onclick) => el("button", { class: "btn " + cls, type: "button", onclick }, label);
+
+  function stepMic(b) {
+    const wave = el("div", { class: "wave", "aria-hidden": "true" }); const N = 52; const bars = Array.from({ length: N }, () => el("i")); wave.append(...bars);
+    const hist = new Array(N).fill(0);
+    const sel = el("select", { class: "field", "aria-label": "Mikrofon" });
+    sel.replaceChildren(el("option", { value: "" }, "Systemstandard"), ...mics.map(m => el("option", { value: m.id, selected: (S.config?.mic ? S.config.mic === m.id : false) || null }, m.name + (m.bluetooth ? " (Bluetooth)" : ""))));
+    sel.onchange = () => savePref({ mic: sel.value || null });
+    const bt = el("div", { class: "hint", style: "margin-top:8px" });
+    const btDefault = mics.find(m => m.isDefault && m.bluetooth);
+    if (btDefault) bt.textContent = `${btDefault.name} ist ein Bluetooth-Headset. Für klaren Ton nimmt Tell lieber das eingebaute Mikrofon.`;
+    const noMic = micsLoaded && mics.length === 0
+      ? el("div", { class: "hint", style: "margin-top:8px;display:flex;align-items:center;justify-content:space-between;gap:8px" },
+          el("span", null, "Kein Mikrofon erkannt. Prüfe Windows-Einstellungen › Datenschutz › Mikrofon."),
+          btn("ghost sm", "Erneut prüfen", reloadMics))
+      : null;
+
+    const hk = curHotkey();
+    const hkOpts = HOTKEYS.some(h => h[0] === hk) ? HOTKEYS : [...HOTKEYS, [hk, hk]];
+    const hkSel = el("select", { class: "field", "aria-label": "Diktier-Taste" });
+    hkOpts.forEach(([v, t]) => hkSel.append(el("option", { value: v, selected: v === hk || null }, t)));
+    hkSel.onchange = () => savePref({ hotkey: hkSel.value });
+    const style = STYLES.some(x => x[0] === S.config?.style) ? S.config.style : "auto";
+    const styleSeg = seg(STYLES, style, v => savePref({ style: v }), "Nachbearbeitung");
+    const prefs = el("div", { class: "card ob-prefs" },
+      el("div", { class: "ob-pref" }, el("div", { class: "t" }, "Diktier-Taste"), hkSel),
+      el("div", { class: "ob-pref" }, el("div", { class: "t" }, "Nachbearbeitung"), styleSeg));
+
+    b.append(el("span", { class: "tell-icon", role: "img", "aria-label": "Tell" }), el("h2", { id: "obT" }, "Sprich einfach."), el("p", { class: "lead" }, "Tell tippt lokal auf deinem PC."),
+      el("div", { class: "card ob-card" }, el("label", { class: "lbl" }, "Mikrofon"), sel, wave, el("div", { class: "hint" }, "Sag kurz Hallo."), noMic, btDefault ? bt : null),
+      prefs);
+    levelPoll = startLevelPoll(lv => { hist.shift(); hist.push(lv); bars.forEach((x, i) => { const v = hist[i]; x.style.transform = `scaleY(${Math.max(.06, v).toFixed(3)})`; x.classList.toggle("hot", v > .7); }); });
+    foot.replaceChildren(modelLine(), btn("primary lg", "Weiter", () => nav({ step: 1, dir: 1 })));
+  }
+
+  function stepTry(b) {
+    const hk = hotkeyName(curHotkey());
+    const cap = el("div", { class: "keycap sm", "aria-hidden": "true" }, hk);
+    const placeholder = () => word.saved ? `Klick hier, halt ${hk} und sag: Hallo, ich bin ${word.saved}.` : `Klick hier, halt ${hk} und sag einen Satz.`;
+
+    // „Der Mauritz-Moment“: das erste eigene Wort landet direkt im Wörterbuch
+    const term = el("input", { class: "field", id: "obTerm", placeholder: "z. B. Mauritz", "aria-label": "Begriff", autocomplete: "off", maxlength: "80", value: word.term });
+    const heard = el("input", { class: "field", id: "obHeard", placeholder: "Gehört als, z. B. Moritz", "aria-label": "Gehört als (optional)", autocomplete: "off", maxlength: "120", value: word.heard });
+    const save = el("button", { class: "btn", type: "submit" }, "Merken");
+    const chip = el("div", { class: "ob-chip", role: "status", "aria-live": "polite" });
+    const showChip = (msg, err) => { chip.className = "ob-chip show" + (err ? " err" : ""); chip.innerHTML = ic(err ? "warn" : "check"); chip.append(msg); };
+    const markSaved = () => { save.innerHTML = ic("check") + "Gemerkt"; };
+    if (word.saved && word.saved === word.term) { markSaved(); showChip("Gemerkt. Alle Begriffe findest du jederzeit unter Wörter."); }
+    const dirty = () => { word.term = term.value; word.heard = heard.value; if (save.textContent !== "Merken") { save.textContent = "Merken"; chip.className = "ob-chip"; } };
+    term.addEventListener("input", dirty); heard.addEventListener("input", dirty);
+    const form = el("form", { novalidate: true }, term, heard, save);
+    form.addEventListener("submit", async e => {
+      e.preventDefault();
+      const t = term.value.trim();
+      if (!t) { showChip("Schreib zuerst den Begriff, so wie er richtig aussieht.", true); term.focus(); return; }
+      save.disabled = true;
+      try {
+        await POST("/api/glossary", { term: t, aliases: splitAliases(heard.value) });
+        word.saved = word.term = t; markSaved();
+        showChip("Gemerkt. Alle Begriffe findest du jederzeit unter Wörter.");
+        ta.placeholder = placeholder();
+      } catch (err) { showChip(err.message || "Merken ging gerade nicht. Versuch es gleich noch mal.", true); }
+      finally { save.disabled = false; }
+    });
+    const wordCard = el("div", { class: "card ob-word" },
+      el("div", { class: "t" }, "Dein erstes Wort ", el("span", null, "(z. B. dein Name)")),
+      el("div", { class: "q" }, "Welchen Namen oder Begriff schreibt jede App falsch?"),
+      form, chip);
+
+    const ta = el("textarea", { class: "field", rows: "3", placeholder: placeholder(), "aria-label": "Probefeld", style: "min-height:84px" });
+    const idleTryText = () => S.status?.engineReady ? "Noch nichts angekommen." : "Sprachmodell wird noch vorbereitet, gleich kannst du sprechen.";
+    const ok = el("div", { class: "ob-ok", "aria-live": "polite" }, idleTryText());
+    tryTa = ta; tryOkNode = ok;
+    ta.addEventListener("input", () => {
+      const has = ta.value.trim().length > 0, hit = has && word.saved && matches(ta.value, word.saved);
+      ok.classList.toggle("yes", has); ok.innerHTML = has ? ic("check") : "";
+      ok.append(!has ? idleTryText() : hit ? `Sitzt. Und „${word.saved}“ stimmt auf Anhieb.` : "Sitzt. So einfach geht das.");
+    });
+    b.append(el("h2", { id: "obT" }, `${hk} halten und sprechen.`), el("p", { class: "lead" }, "Loslassen, und der Text steht da, wo dein Cursor ist."), cap, wordCard, el("div", { class: "ob-try" }, ta, ok));
+    statusT = setInterval(() => cap.classList.toggle("down", !!S.status?.recording), 120);
+    foot.replaceChildren(modelLine(), btn("ghost", "Zurück", () => nav({ step: 0, dir: -1 })), btn("primary lg", "Weiter", () => nav({ step: 2, dir: 1 })));
+    setTimeout(() => (word.saved ? ta : term).focus(), 120);
+  }
+
+  function stepReady(b) {
+    const hk = hotkeyName(curHotkey());
+    const cap = (icon, t, s, extra) => { const n = el("div", { class: "card ob-cap" }); n.innerHTML = ic(icon); n.append(el("div", null, el("div", { class: "t" }, t), el("div", { class: "s" }, s), extra || null)); return n; };
+    const syncBtn = el("button", { class: "btn sm", type: "button" }, "Sync einrichten");
+    syncBtn.onclick = () => finish(true, "#/sync");
+    const note = el("p", { class: "ob-note" });
+    note.innerHTML = "Für Entwickler &amp; Agents: <code>tell</code> CLI &amp; <code>tell-mcp</code> findest du in den Einstellungen.";
+    b.append(el("span", { class: "tell-icon", role: "img", "aria-label": "Tell" }), el("h2", { id: "obT" }, "Bereit."), el("p", { class: "lead" }, "Das kann Tell für dich."),
+      el("div", { class: "ob-caps" },
+        cap("mic", "Überall diktieren", `${hk} halten, lokal auf diesem PC.`),
+        cap("book", "Wörter & Snippets", "Namen, Fachbegriffe und Textbausteine."),
+        cap("people", "Meetings & Clips", "Du und Gegenüber per WASAPI, Bildschirmfotos mit Notiz."),
+        cap("devices", "Geräte-Sync", "Ende-zu-Ende mit Mac, iPhone und Linux per QR-Code.", syncBtn)),
+      note);
+    const go = btn("primary lg", "Los geht’s", () => finish(true));
+    foot.replaceChildren(modelLine(), btn("ghost", "Zurück", () => nav({ step: 1, dir: -1 })), go);
+    setTimeout(() => go.focus(), 120);
+  }
+
+  function render(dir) {
+    $$("i", steps).forEach((x, i) => x.classList.toggle("on", i <= step));
+    levelPoll?.stop(); levelPoll = null; clearInterval(statusT); tryOkNode = null; tryTa = null;
+    const b = el("div", { class: "ob-body" + (dir < 0 ? " back" : "") });
+    [stepMic, stepTry, stepReady][step](b);
+    content.replaceChildren(b);
+  }
+  reloadMics();
+  render(0);
+  const fastStatus = setInterval(async () => {
+    if (!ov.isConnected) return clearInterval(fastStatus);
+    await refreshStatus();
+    paintModelLine(modelNode);
+    if (tryOkNode && tryTa && !tryTa.value.trim()) {
+      tryOkNode.textContent = S.status?.engineReady ? "Noch nichts angekommen." : "Sprachmodell wird noch vorbereitet, gleich kannst du sprechen.";
+    }
+  }, 400);
+}
+
+/* ---------- Boot ---------- */
+(async function boot() {
+  buildNav();
+  await refreshStatus();
+  try { const c = await GET("/api/config"); S.config = c.config || c; } catch {}
+  route();
+  requestAnimationFrame(placeIndicator);
+  addEventListener("resize", placeIndicator);
+  const needOb = S.status?.onboardingDone === false || (S.status?.onboardingDone == null && S.config && S.config.onboardingDone === false);
+  if (needOb) onboarding();
+  (async function loop() { for (;;) { await new Promise(r => setTimeout(r, S.status?.recording || S.status?.busy ? 600 : 1500)); if (!document.hidden) await refreshStatus(); } })();
+})();
+</script>
+</body>
+</html>

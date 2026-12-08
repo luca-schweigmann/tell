@@ -1,0 +1,435 @@
+import Foundation
+import TellCore
+import TellSync
+
+/// Geräte-Sync für Wörterbuch, Snippets und Standard-Meetings (opt-in, Standard aus). Ende-zu-Ende verschlüsselt über
+/// `TellSync` (D-017). Meetings kommen aus `<home>/data/tell.db` (nur Standard); `tell-protected.db` daneben (POINT,
+/// Kunde) öffnet der Sync nie, er arbeitet nur im Sync-Kontext (`SyncDatabaseBridge.openStandard`).
+/// Der Schlüssel sind 12 Wörter (BIP39, 128 Bit), er liegt nur in `<home>/sync/sync.key` (0600). Transporte, alle mit
+/// denselben versiegelten TSB1-Blobs: Tell Relay (wenn eine Relay-Adresse eingetragen ist), ein eigener Ordner
+/// (`SUPERWISPR_SYNC_FOLDER` bzw. Einstellung; Syncthing, NAS, USB) und auf Wunsch direkt im WLAN (Bonjour).
+/// Kein iCloud Drive mehr. Ohne Einschalten: kein Ordner, kein Listener, keine Verbindung. POINT/Kunde nimmt der Sync nie mit.
+@MainActor
+final class DeviceSync: ObservableObject {
+    enum Phase: Equatable { case off, idle, syncing, failed(String) }
+
+    @Published private(set) var phase: Phase = .off
+    @Published private(set) var lastSync: Date?
+    @Published private(set) var lastSummary = ""
+    /// Tell Relay (nur https). Kommt aus dem Kopplungs-Link oder der Einstellung, `TELL_RELAY_URL` überschreibt.
+    @Published private(set) var relayURL: URL?
+    /// Zusätzlich im WLAN mit anderen Tell-Geräten abgleichen (Bonjour). Braucht die Freigabe „Lokales Netzwerk“.
+    @Published var lanEnabled: Bool {
+        didSet {
+            defaults.set(lanEnabled, forKey: Self.lanKey)
+            updateListener()
+            if !lanEnabled, inFlight != nil {
+                cancelSync()
+                phase = .idle
+                scheduleSync(after: 0)
+            }
+        }
+    }
+
+    static let lanKey = "deviceSyncLAN"
+    nonisolated static let relayKey = "deviceSyncRelayURL"
+    nonisolated static let folderKey = "deviceSyncFolder"
+    nonisolated static let folderOverrideKey = "SUPERWISPR_SYNC_FOLDER"
+    nonisolated static let relayOverrideKey = "TELL_RELAY_URL"
+
+    let store: TellSyncStore
+    /// eigener Sync-Ordner (BYO). nil = keiner. Selftests setzen einen Temp-Ordner.
+    let folderURL: URL?
+    private let defaults: UserDefaults
+    private let relayClient: any SyncHTTPClient
+    /// lokale Dateien (Selftest: Temp-Dateien statt `.shared`)
+    let glossary: LocalGlossaryStore
+    let snippets: SnippetStore
+    /// Ordner mit `tell.db` (Selftest: Temp-Ordner je Gerät)
+    let databaseDir: URL
+    private var server: BonjourSyncServer?
+    private var pending: Task<Void, Never>?
+    private var followUp = false
+    private var generation = 0
+    private var inFlight: Work<Outcome>?
+
+    private struct Work<Value: Sendable> {
+        let task: Task<Value, Error>
+        let gate: SyncTransferGate
+
+        func cancel() {
+            task.cancel()
+            gate.cancel()
+        }
+    }
+    /// nach einem Abgleich: Glossar/Snippets neu laden (AppState/AppController)
+    var onApplied: () -> Void = {}
+    /// nach einem Abgleich: in `tell.db` geänderte und gelöschte Standard-Meetings (MeetingsController übernimmt sie)
+    var onMeetingsApplied: (SyncDatabaseBridge.MeetingChanges) -> Void = { _ in }
+    /// in der Sync-Transaktion, vor dem Commit: gelöschte Meetings dauerhaft als Nacharbeit merken (`MeetingCleanup`).
+    /// Wirft es, rollt die Transaktion zurück; so kann kein Absturz zwischen Commit und `onMeetingsApplied` das Löschen verlieren.
+    var recordMeetingDeletes: ([String]) throws -> Void = { _ in }
+
+    init(home: URL = SuperWisprHome.url, folder: URL?? = nil, relay: URL?? = nil,
+         relayClient: any SyncHTTPClient = URLSessionHTTPClient(), device: String = SnippetStore.localDevice,
+         defaults: UserDefaults = .standard, glossary: LocalGlossaryStore = .shared, snippets: SnippetStore = .shared) {
+        store = TellSyncStore(dir: home.appendingPathComponent("sync", isDirectory: true), device: device)
+        databaseDir = home.appendingPathComponent("data", isDirectory: true)
+        self.defaults = defaults
+        folderURL = folder ?? Self.defaultFolder(defaults: defaults)
+        relayURL = relay ?? Self.defaultRelay(defaults: defaults)
+        self.relayClient = relayClient
+        self.glossary = glossary
+        self.snippets = snippets
+        lanEnabled = defaults.bool(forKey: Self.lanKey)
+        phase = store.isEnabled ? .idle : .off
+    }
+
+    /// eigener Ordner: `SUPERWISPR_SYNC_FOLDER` (Tests) oder Einstellung. Nie automatisch iCloud Drive.
+    nonisolated static func defaultFolder(defaults: UserDefaults = .standard) -> URL? {
+        if let o = ProcessInfo.processInfo.environment[folderOverrideKey], !o.isEmpty { return URL(fileURLWithPath: o, isDirectory: true) }
+        guard let p = defaults.string(forKey: folderKey), !p.isEmpty else { return nil }
+        return URL(fileURLWithPath: p, isDirectory: true)
+    }
+
+    nonisolated static let builtInRelayURL = URL(string: "https://sync.usetell.app")!
+
+    nonisolated static func defaultRelay(defaults: UserDefaults = .standard) -> URL? {
+        if let env = ProcessInfo.processInfo.environment[relayOverrideKey], !env.isEmpty {
+            return validRelay(env)
+        }
+        if let stored = defaults.string(forKey: relayKey) {
+            return stored.isEmpty ? nil : validRelay(stored)
+        }
+        return builtInRelayURL
+    }
+
+    nonisolated static func validRelay(_ s: String) -> URL? {
+        guard let u = URL(string: s.trimmingCharacters(in: .whitespacesAndNewlines)), u.scheme == "https", u.host != nil else { return nil }
+        return u
+    }
+
+    var isEnabled: Bool { store.isEnabled }
+    var isListening: Bool { server != nil }
+    /// Die 12 Wörter dieses Tresors (zum Koppeln weiterer Geräte)
+    var phrase: String? { store.key()?.phrase }
+    /// Kopplungs-Link `tell-sync://v1/…` (für QR), enthält die Relay-Adresse, falls gesetzt
+    var pairingURI: String? { store.key().map { SyncPairing(key: $0, relay: relayURL).uri } }
+    /// Vor D-017 eingeschaltet (Passphrase + iCloud): alter Schlüssel ist ungültig, neu koppeln
+    var needsRepairing: Bool {
+        guard !isEnabled, let d = try? Data(contentsOf: store.dir.appendingPathComponent("sync.key")) else { return false }
+        return d.count == 32
+    }
+
+    // MARK: Ein / Aus
+
+    enum EnableError: Error, Equatable {
+        case wrongWordCount(Int), unknownWord(String), checksum, invalidLink, failed(String)
+    }
+
+    /// Erstes Gerät: neuen Schlüssel erzeugen. Rückgabe: die 12 Wörter (einmal anzeigen, auf anderen Geräten eingeben).
+    @discardableResult
+    func createKey() async -> String? {
+        let key = SyncKey.random()
+        guard await enable(key: key, relay: nil) == nil else { return nil }
+        return key.phrase
+    }
+
+    /// Weiteres Gerät: 12 Wörter (auch 4-Buchstaben-Kürzel) oder Kopplungs-Link `tell-sync://v1/…`
+    func enable(words input: String) async -> EnableError? {
+        let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        do {
+            if trimmed.lowercased().hasPrefix(SyncPairing.scheme + ":") {
+                let p = try SyncPairing(uri: trimmed)
+                return await enable(key: p.key, relay: p.relay)
+            }
+            return await enable(key: try SyncKey(phrase: trimmed), relay: nil)
+        } catch SyncKey.Failure.wrongWordCount(let n) {
+            return .wrongWordCount(n)
+        } catch SyncKey.Failure.unknownWord(let w) {
+            return .unknownWord(w)
+        } catch SyncKey.Failure.checksum {
+            return .checksum
+        } catch SyncKey.Failure.invalidURI {
+            return .invalidLink
+        } catch {
+            return .failed(error.localizedDescription)
+        }
+    }
+
+    private func enable(key: SyncKey, relay: URL?) async -> EnableError? {
+        guard !isEnabled else { return nil }
+        do { try store.enable(key: key) } catch { return .failed(error.localizedDescription) }
+        if let relay { setRelay(relay) }
+        phase = .idle
+        updateListener()
+        await syncNow()
+        return nil
+    }
+
+    /// Relay-Adresse setzen oder entfernen (nil). Nur https.
+    func setRelay(_ url: URL?) {
+        relayURL = url
+        defaults.set(url?.absoluteString ?? "", forKey: Self.relayKey)
+        scheduleSync(after: 0)
+    }
+
+    /// „Sync-Key wechseln“ (Gerät entfernen): neuer Tresor mit allen Einträgen, alter Tresor wird auf allen Transporten
+    /// geleert. Andere Geräte koppeln danach mit den neuen Wörtern. Rückgabe: die neuen 12 Wörter.
+    func rotateKey() async -> String? {
+        guard isEnabled else { return nil }
+        cancelSync()
+        stopListener()
+        let old: SyncKey
+        do { old = try store.rotateKey() } catch { phase = .failed(error.localizedDescription); return nil }
+        for r in remotes(for: old) { _ = try? await SyncReplicator.wipe(r.transport) }
+        phase = .idle
+        updateListener()
+        await syncNow()
+        return phrase
+    }
+
+    private func cancelSync() {
+        generation += 1
+        pending?.cancel()
+        pending = nil
+        inFlight?.cancel()
+        inFlight = nil
+        followUp = false
+    }
+
+    func disable() {
+        cancelSync()
+        stopListener()
+        store.disable()
+        phase = .off
+        lastSync = nil
+        lastSummary = ""
+    }
+
+    /// App-Start: nur wenn eingeschaltet (sonst passiert nichts, auch kein Listener)
+    func start() {
+        guard isEnabled else { return }
+        updateListener()
+        scheduleSync(after: 2)
+    }
+
+    /// Mac aufgewacht: einmal holen, was die anderen Geräte in der Zwischenzeit geändert haben (WLAN braucht ein paar
+    /// Sekunden nach dem Aufwachen)
+    func syncAfterWake() {
+        guard isEnabled else { return }
+        scheduleSync(after: 5)
+    }
+
+    // MARK: Transporte
+
+    /// Ordner je Tresor getrennt (`tell-<vault>`), damit ein Schlüsselwechsel oder ein zweiter Tresor nichts vermischt
+    nonisolated static func folderTransportURL(_ folder: URL, key: SyncKey) -> URL {
+        folder.appendingPathComponent("tell-" + key.vaultID.prefix(12), isDirectory: true)
+    }
+
+    func remotes(for key: SyncKey) -> [(id: String, transport: any SyncTransport)] {
+        var out: [(id: String, transport: any SyncTransport)] = []
+        if let relayURL { out.append(("relay", TellRelayTransport(baseURL: relayURL, key: key, client: relayClient))) }
+        if let folderURL { out.append(("folder", BYOStorageTransport(.folder(Self.folderTransportURL(folderURL, key: key))))) }
+        return out
+    }
+
+    // MARK: Abgleich
+
+    /// nach lokalen Änderungen gebündelt abgleichen
+    func scheduleSync(after seconds: Double = 3) {
+        guard isEnabled else { return }
+        pending?.cancel()
+        pending = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+            guard !Task.isCancelled, let self else { return }
+            self.pending = nil
+            if self.inFlight != nil {
+                self.followUp = true
+            } else {
+                await self.syncNow()
+            }
+        }
+    }
+
+    struct Outcome: Equatable {
+        var pulled = 0, pushed = 0, changed = 0, peers = 0
+        var recovered = false
+        /// Transporte, die in dieser Runde nicht erreichbar waren (der Rest lief trotzdem; nächste Runde holt nach)
+        var unreachable: [String] = []
+        /// eigene Einträge über der Blob-Grenze: bleiben lokal, die Outbox wird dafür nicht quittiert
+        var oversized = 0
+        /// empfangene Blobs, die diese Version noch nicht lesen kann (Quarantäne bis zum Update)
+        var quarantined = 0
+        /// empfangene Blobs über der Blob-Grenze (übersprungen)
+        var tooLarge = 0
+    }
+
+    /// Ein voller Durchgang: lokalen Stand buchen, Relay/Ordner und (falls an) WLAN-Peers, Ergebnis lokal anwenden.
+    @discardableResult
+    func syncNow(beforeTransfer: (@Sendable () async -> Void)? = nil) async -> Outcome? {
+        guard let key = store.key(), inFlight == nil else { return nil }
+        phase = .syncing
+        let local: SyncSnapshot
+        let staged: TellSyncStore.Round
+        let db: TellDatabase
+        let outbox: Int64?
+        do {
+            db = try SyncDatabaseBridge.openStandard(in: databaseDir)
+            outbox = try db.pendingChanges(limit: Int(Int32.max)).last?.seq
+            let meetings = try SyncDatabaseBridge.meetings(of: db)
+            local = try SyncSnapshot(glossary: glossary.loadForSync(), snippets: snippets.syncExport(), notes: meetings.notes,
+                                     meetings: meetings.meetings)
+            staged = try store.stage(local: local, includesMeetings: true)
+        } catch {
+            phase = .failed(error.localizedDescription)
+            return nil
+        }
+
+        let started = generation
+        let remotes = remotes(for: key), lan = lanEnabled
+        let store = self.store, mirror = store.blobs, own = server?.serviceName
+        let gate = SyncTransferGate()
+        let task = Task.detached(priority: .utility) {
+            var out = Outcome()
+            await beforeTransfer?()
+            try Task.checkCancellation()
+            for r in remotes {
+                do {
+                    let copied = try await store.replicate(with: r.transport, id: r.id, gate: gate)
+                    out.pulled += copied.pulled
+                    out.pushed += copied.pushed
+                    out.quarantined += copied.quarantined
+                    out.tooLarge += copied.tooLarge
+                    // einzelne Downloads gescheitert: Cursor wartet davor, der Transport gilt diese Runde als gestört
+                    if !copied.failed.isEmpty { out.unreachable.append(r.id) }
+                } catch {
+                    try Task.checkCancellation()
+                    out.unreachable.append(r.id)
+                }
+            }
+            try Task.checkCancellation()
+            if lan {
+                let transport = BonjourSyncTransport(key: key, mirror: mirror, ownServiceName: own, gate: gate)
+                for case .success(let exchange) in await transport.syncWithPeers() {
+                    out.pulled += exchange.pulled
+                    out.pushed += exchange.pushed
+                    out.peers += 1
+                }
+            }
+            try Task.checkCancellation()
+            return out
+        }
+        inFlight = Work(task: task, gate: gate)
+        let result = await task.result
+        guard generation == started else { return nil }
+        inFlight = nil
+        defer {
+            if followUp {
+                followUp = false
+                scheduleSync(after: 0)
+            }
+        }
+        do {
+            var out = try result.get()
+            var meetings = SyncDatabaseBridge.MeetingChanges()
+            let round = try store.receive(after: staged) { snapshot in
+                try glossary.replaceForSync {
+                    GlossarySync.applyingPeerChanges(from: local.glossary, to: snapshot.glossary, onto: $0)
+                }
+                try snippets.applySynced(snapshot.snippets, comparedTo: local.snippets)
+                // lokal seit Rundenbeginn geänderte Meetings bleiben (Baseline) und gehen in der nächsten Runde mit
+                let recordDeletes = recordMeetingDeletes
+                meetings = try TellDatabase.$syncEngineContext.withValue(true) {
+                    try db.applyingRemote {
+                        let changes = try SyncDatabaseBridge.applyMeetings(snapshot, to: db, baseline: local)
+                        try recordDeletes(changes.deleted)
+                        return changes
+                    }
+                }
+            }
+            out.oversized = round.report.oversized.count
+            // übergroße Einträge sind nicht synchronisiert: Outbox nur ohne sie quittieren
+            if let outbox, out.oversized == 0 { try db.acknowledgeChanges(through: outbox) }
+            out.changed = round.report.changed
+            out.recovered = round.recovered
+            // verdichtet: Snapshot gleich hinterherschicken und abgedeckte Blobs auf den Transporten löschen
+            if round.compacted > 0 || round.report.pruned > 0 { followUp = true }
+            lastSync = Date()
+            lastSummary = Self.summary(out)
+            phase = .idle
+            onApplied()
+            if !meetings.isEmpty { onMeetingsApplied(meetings) }
+            return out
+        } catch {
+            phase = .failed(error.localizedDescription)
+            return nil
+        }
+    }
+
+    nonisolated static func summary(_ o: Outcome) -> String {
+        var parts: [String] = []
+        if o.pulled > 0 { parts.append("\(o.pulled) empfangen") }
+        if o.pushed > 0 { parts.append("\(o.pushed) gesendet") }
+        if o.peers > 0 { parts.append(o.peers == 1 ? "1 Gerät im WLAN" : "\(o.peers) Geräte im WLAN") }
+        if o.recovered { parts.append("Sync-Stand neu aufgebaut") }
+        for id in o.unreachable { parts.append("\(transportName(id)) nicht erreichbar") }
+        if o.oversized > 0 { parts.append(o.oversized == 1 ? "1 Eintrag zu groß, bleibt nur hier" : "\(o.oversized) Einträge zu groß, bleiben nur hier") }
+        if o.tooLarge > 0 { parts.append(o.tooLarge == 1 ? "1 empfangener Eintrag zu groß" : "\(o.tooLarge) empfangene Einträge zu groß") }
+        if o.quarantined > 0 { parts.append(o.quarantined == 1 ? "1 Eintrag braucht ein Tell-Update" : "\(o.quarantined) Einträge brauchen ein Tell-Update") }
+        return parts.isEmpty ? "aktuell" : parts.joined(separator: ", ")
+    }
+
+    nonisolated static func transportName(_ id: String) -> String {
+        switch id {
+        case "relay": return "Tell Relay"
+        case "folder": return "Sync-Ordner"
+        default: return id
+        }
+    }
+
+    // MARK: Statuszeile
+
+    var transportLine: String {
+        var parts: [String] = []
+        if relayURL != nil { parts.append("Tell Relay") }
+        if folderURL != nil { parts.append("eigenen Ordner") }
+        if lanEnabled { parts.append("WLAN") }
+        switch parts.count {
+        case 0: return "keinen Weg (WLAN einschalten oder Relay eintragen)"
+        case 1: return parts[0]
+        default: return parts.dropLast().joined(separator: ", ") + " und " + parts.last!
+        }
+    }
+
+    var statusLine: String {
+        switch phase {
+        case .off:
+            if needsRepairing { return "Neu koppeln: Tell Sync nutzt jetzt 12 Wörter statt Passphrase und iCloud." }
+            return "Aus. Mit denselben 12 Wörtern auf jedem Gerät, Ende-zu-Ende verschlüsselt."
+        case .syncing: return "Gleicht ab über \(transportLine) …"
+        case .failed(let m): return "Abgleich fehlgeschlagen: \(m)"
+        case .idle:
+            guard let lastSync else { return "An, Ende-zu-Ende verschlüsselt (\(transportLine))." }
+            return "An (\(transportLine)). Zuletzt \(lastSync.formatted(date: .omitted, time: .shortened)): \(lastSummary)."
+        }
+    }
+
+    // MARK: WLAN-Listener (nur wenn eingeschaltet und gewünscht)
+
+    private func updateListener() {
+        guard isEnabled, lanEnabled, let key = store.key() else { stopListener(); return }
+        guard server == nil else { return }
+        let s = BonjourSyncServer(key: key, mirror: store.blobs)
+        server = s
+        Task { [weak self] in
+            do { _ = try await s.start() } catch { await MainActor.run { if self?.server === s { self?.server = nil } } }
+        }
+    }
+
+    private func stopListener() {
+        server?.stop()
+        server = nil
+    }
+}

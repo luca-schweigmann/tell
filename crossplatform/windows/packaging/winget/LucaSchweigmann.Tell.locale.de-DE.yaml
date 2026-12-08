@@ -1,0 +1,16 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.9.0.schema.json
+PackageIdentifier: LucaSchweigmann.Tell
+PackageVersion: {{VERSION}}
+PackageLocale: de-DE
+Publisher: Luca Schweigmann
+PublisherUrl: https://usetell.app
+PackageName: Tell
+PackageUrl: https://usetell.app
+License: Proprietary
+ShortDescription: Diktieren in jedes Fenster. Taste halten, sprechen, loslassen. Die Erkennung läuft lokal auf dem PC.
+Tags:
+  - diktat
+  - spracherkennung
+  - speech-to-text
+ManifestType: defaultLocale
+ManifestVersion: 1.9.0

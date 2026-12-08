@@ -1,0 +1,524 @@
+@preconcurrency import AVFoundation
+import CoreAudio
+import Foundation
+import TellCore
+
+/// Ein langlebiges Mikrofon-Objekt für alle Diktate (ersetzt den Recorder pro Diktat).
+/// - liefert 16 kHz mono Int16, egal welches Eingabeformat; wechselt das Format mitten in der Aufnahme
+///   (Gerätewechsel, Rate/Format des Geräts), wird der alte Konverter geleert und ein neuer gebaut,
+///   es geht nichts verloren
+/// - Ringpuffer der letzten 1 s: läuft die Engine schon (Vorpuffer), beginnt das Diktat 300 ms vor dem Tastendruck
+/// - schreibt jede Aufnahme parallel in einen Spool auf der SSD (siehe RecordingSpool), keine Höchstdauer
+final class AudioCapture: NSObject, @unchecked Sendable {
+    enum PreRoll: String, CaseIterable, Identifiable, Sendable {
+        case off, warm, always
+        var id: String { rawValue }
+        var title: String {
+            switch self {
+            case .off: return "Aus"
+            case .warm: return "10 min nach Diktat"
+            case .always: return "Immer"
+            }
+        }
+    }
+
+    static let targetFormat = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16_000, channels: 1, interleaved: true)!
+    static let preRollMs = 300
+    /// Nachlauf nach dem Loslassen (35 ms reichen für Endkonsonanten, jede ms zählt bis zum Einfügen)
+    static let tailMs = 35
+
+    private let lock = NSLock()
+    /// laufender AUHAL-Eingang (nil = keiner)
+    private var unit: Active?
+    private let controlQueue = DispatchQueue(label: "superwispr.capture")
+    private var converter: AVAudioConverter?
+    private var ring = Ring(capacity: 16_000)
+    private var recording = false
+    private var samples: [Int16] = []
+    private var spool: RecordingSpool?
+    private var coldStartAt: UInt64?
+    /// jede Aufnahme hat eine Generation; startet eine neue während des Nachlaufs der alten, wird die alte geparkt
+    private var generation = 0
+    private var parked: [Int: [Int16]] = [:]
+    /// nur Selftest: so tun, als liefe die Engine schon (Vorpuffer ohne Mikrofon prüfen)
+    var simulateRunning = false
+    /// nur Selftest: statt einer echten Engine (zählt Neuaufbauten)
+    var buildOverride: (() throws -> Void)?
+    /// Gerät, auf dem die laufende Engine aufnimmt (nil = keine Engine)
+    private var _activeDevice: AudioDevices.Device?
+    var activeDevice: AudioDevices.Device? { lock.withLock { _activeDevice } }
+    /// Gewähltes Gerät kam während einer Aufnahme zurück: nach der Aufnahme umschalten, nicht mittendrin
+    private var switchAfterRecording = false
+    /// Gerät gewechselt (für die Statuszeile)
+    var onDeviceChange: (@Sendable () -> Void)?
+
+    override init() {
+        super.init()
+        AudioDevices.observe(queue: controlQueue) { [weak self] in self?.devicesChanged() }
+    }
+
+    deinit { teardown() }
+
+    /// Pegel 0…1 je Puffer (nur während einer Aufnahme)
+    var onLevel: (@Sendable (Float) -> Void)?
+    /// Spitzenwert (Int16-Betrag) je Puffer während einer Aufnahme: Futter für `AudioWatchdog` (Audio-Wahrheit)
+    var onPeak: (@Sendable (Int16) -> Void)?
+    /// Eingang weg (kein Gerät mehr): Aufnahme stoppen und verarbeiten, was da ist
+    var onInputLost: (@Sendable () -> Void)?
+    /// Kaltstart: ms vom Tastendruck bis zum ersten Puffer
+    var onColdStart: (@Sendable (Double) -> Void)?
+    /// Nach Geräte-/Formatwechsel ohne laufende Aufnahme: weiter warm halten? (nein bei Bluetooth / Vorpuffer aus)
+    var stayWarm: (@Sendable () -> Bool)?
+
+    var isRunning: Bool { lock.withLock { unit != nil } }
+    var isRecording: Bool { lock.withLock { recording } }
+    /// Wie viel Vorpuffer gerade bereitliegt (ms)
+    var availablePreRollMs: Int { lock.withLock { ring.count * 1000 / 16_000 } }
+
+    enum CaptureError: Error, LocalizedError {
+        case noInput
+        var errorDescription: String? { "Kein Mikrofon-Eingang" }
+    }
+
+    // MARK: Aufnahme
+
+    /// Startet ein Diktat. Läuft die Engine schon und ist `usePreRoll` an, werden die letzten 300 ms vorangestellt;
+    /// sonst Kaltstart (Latenz Tastendruck -> erster Puffer geht an `onColdStart`).
+    @discardableResult
+    func begin(spool: RecordingSpool?, keyDown: UInt64 = mach_absolute_time(), usePreRoll: Bool,
+               startEngine: Bool = true) throws -> Int {
+        lock.lock()
+        if recording { parked[generation] = samples }   // Vorgänger steckt noch im Nachlauf
+        generation += 1
+        samples = []
+        self.spool = spool
+        recording = true
+        var pre = 0
+        let running = simulateRunning || (unit != nil)
+        if running && usePreRoll {
+            let p = ring.last(Self.preRollMs * 16)
+            samples.append(contentsOf: p)
+            spool?.append(p)
+            pre = p.count
+        } else if !running {
+            ring.clear()
+            coldStartAt = keyDown
+        }
+        lock.unlock()
+        if startEngine {
+            // auch wenn die Engine eben noch lief: ein Gerätewechsel im Leerlauf kann sie gerade abgebaut haben
+            do { try ensureEngine() } catch {
+                lock.withLock { recording = false; self.spool = nil; coldStartAt = nil }
+                throw error
+            }
+        }
+        return pre
+    }
+
+    /// Beendet das Diktat nach ~35 ms Nachlauf und gibt alle Samples zurück (Spool ist dann vollständig gefüttert).
+    /// `generation`: die beim Start gemerkte Aufnahme (`recordingGeneration`). Ohne sie gilt die gerade laufende; eine
+    /// verspätete Stopp-Aufgabe würde dann das Audio der nächsten Aufnahme nehmen.
+    func end(tailMs: Int = AudioCapture.tailMs, generation explicitGen: Int? = nil) async -> [Int16] {
+        let gen = explicitGen ?? lock.withLock { generation }
+        if tailMs > 0, isRunning { try? await Task.sleep(for: .milliseconds(tailMs)) }
+        return take(gen)
+    }
+
+    /// Wie `end`, aber ohne Nachlauf, wenn hinter dem Sprechende schon 250 ms Stille liegen (Hebel 3, `needsTail`):
+    /// Dann erkennt der reguläre Durchgang am festen Schnitt, der Nachlauf läge dahinter. Gibt Samples und Nachlauf.
+    /// `streaming`: langes Diktat mit laufendem Streaming-Turbo; der Rest endet dann bei Stille am festen Schnitt
+    /// (Sprechende + 250 ms), der Nachlauf läge dahinter (`StreamTurbo.needsTail`).
+    func endAdaptive(tailMs: Int = AudioCapture.tailMs, streaming: Bool = false,
+                     generation explicitGen: Int? = nil) async -> (samples: [Int16], tailMs: Int) {
+        let gen = explicitGen ?? lock.withLock { generation }
+        var tail = tailMs
+        if tail > 0, SpeechActivity.adaptiveTailEnabled {
+            // Alltagsdiktate bis 25 s ganz, lange (Streaming) nur die letzten ~30 s, rahmengenau ab Aufnahmebeginn:
+            // eine Kopie unter dem Lock, gerechnet wird außerhalb
+            let (recent, total) = lock.withLock { () -> ([Int16], Int) in
+                guard gen == generation, recording else { return ([], 0) }
+                if samples.count <= SpeculationPolicy.maxSamples { return (samples, samples.count) }
+                guard streaming else { return ([], samples.count) }
+                return (Array(samples[StreamTurbo.alignedSuffixStart(count: samples.count)...]), samples.count)
+            }
+            if !recent.isEmpty {
+                let needs = total <= SpeculationPolicy.maxSamples ? SpeechActivity.needsTail(recent[...])
+                    : SpeechActivity(recent).cut() == nil
+                if !needs { tail = 0 }
+            }
+        }
+        // enge Toleranz: der Standard-Timer schlägt 5–10 ms zu spät an (gemessen 41–45 ms statt 35 ms)
+        if tail > 0, isRunning { try? await Task.sleep(for: .milliseconds(tail), tolerance: StreamTurbo.tailTolerance) } else { tail = 0 }
+        return (take(gen), tail)
+    }
+
+    /// Generation der laufenden Aufnahme (nil = keine). Für Leser, die während der Aufnahme mitlesen.
+    var recordingGeneration: Int? { lock.withLock { recording ? generation : nil } }
+
+    /// Nur lesen: Samples der laufenden Aufnahme ab `offset` (gleiche Indizes wie das Ergebnis von `end()`, nur
+    /// angehängt, nie umsortiert). `generation` gesetzt und inzwischen eine andere Aufnahme -> leer.
+    func snapshotSamples(from offset: Int = 0, generation gen: Int? = nil) -> [Int16] {
+        lock.lock(); defer { lock.unlock() }
+        guard recording, gen == nil || gen == generation, offset < samples.count else { return [] }
+        return Array(samples[max(0, offset)...])
+    }
+
+    /// Sofort beenden (Esc, Abbruch).
+    func cancel() -> [Int16] { take(lock.withLock { generation }) }
+
+    private func take(_ gen: Int) -> [Int16] {
+        lock.lock(); defer { lock.unlock() }
+        if gen != generation { return parked.removeValue(forKey: gen) ?? [] }   // inzwischen läuft schon die nächste
+        recording = false
+        spool = nil
+        coldStartAt = nil
+        let out = samples
+        samples = []
+        if switchAfterRecording {
+            switchAfterRecording = false
+            controlQueue.async { [weak self] in self?.devicesChanged() }
+        }
+        return out
+    }
+
+    /// Pegel für die Waveform, wahrgenommen statt linear: −46 dB (Raumrauschen) → 0, −10 dB (nah und laut) → 1,
+    /// leicht angehoben (^0,82). Zurückgelehnt am RØDE PodMic (−34 … −24 dB) gibt das lebendige 35–75 %-Balken.
+    static func perceptualLevel(rms: Float) -> Float {
+        let db = 20 * log10(max(rms, 1e-5))
+        let norm = max(0, min(1, (db + 46) / 36))
+        return pow(norm, 0.82)
+    }
+
+    // MARK: Puffer verarbeiten (Audio-Thread, im Test direkt aufrufbar)
+
+    func ingest(_ buffer: AVAudioPCMBuffer) {
+        lock.lock()
+        let converted = convert(buffer)
+        ring.append(converted)
+        var level: Float = -1
+        var peak: Int16 = -1
+        var cold: Double?
+        if recording {
+            samples.append(contentsOf: converted)
+            spool?.append(converted)
+            if !converted.isEmpty {
+                var sum: Float = 0
+                var m: Int32 = 0
+                for s in converted {
+                    let f = Float(s) / 32768; sum += f * f
+                    let a = abs(Int32(s)); if a > m { m = a }
+                }
+                level = Self.perceptualLevel(rms: (sum / Float(converted.count)).squareRoot())
+                peak = Int16(min(m, Int32(Int16.max)))
+            }
+            if let t0 = coldStartAt { cold = Self.ms(from: t0, to: mach_absolute_time()); coldStartAt = nil }
+        }
+        lock.unlock()
+        if level >= 0 { onLevel?(level) }
+        if peak >= 0 { onPeak?(peak) }
+        if let cold { onColdStart?(cold) }
+    }
+
+    /// Formatwechsel: alten Konverter leeren (sein Filter hält noch Samples), neuen bauen.
+    private func convert(_ buffer: AVAudioPCMBuffer) -> [Int16] {
+        var out: [Int16] = []
+        if let c = converter, c.inputFormat != buffer.format {
+            out += Self.drain(c)
+            converter = nil
+        }
+        if converter == nil { converter = AVAudioConverter(from: buffer.format, to: Self.targetFormat) }
+        guard let converter else { return out }
+        let ratio = Self.targetFormat.sampleRate / buffer.format.sampleRate
+        let capacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 64
+        guard let dst = AVAudioPCMBuffer(pcmFormat: Self.targetFormat, frameCapacity: capacity) else { return out }
+        nonisolated(unsafe) var consumed = false
+        nonisolated(unsafe) let src = buffer
+        var error: NSError?
+        converter.convert(to: dst, error: &error) { _, status in
+            if consumed { status.pointee = .noDataNow; return nil }
+            consumed = true
+            status.pointee = .haveData
+            return src
+        }
+        if error == nil { out += Self.samples(of: dst) }
+        return out
+    }
+
+    private static func drain(_ c: AVAudioConverter) -> [Int16] {
+        var out: [Int16] = []
+        for _ in 0..<8 {
+            guard let dst = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: 4096) else { break }
+            var error: NSError?
+            let st = c.convert(to: dst, error: &error) { _, status in status.pointee = .endOfStream; return nil }
+            out += samples(of: dst)
+            if error != nil || dst.frameLength == 0 || st == .endOfStream { break }
+        }
+        return out
+    }
+
+    private static func samples(of b: AVAudioPCMBuffer) -> [Int16] {
+        guard b.frameLength > 0, let p = b.int16ChannelData?[0] else { return [] }
+        return Array(UnsafeBufferPointer(start: p, count: Int(b.frameLength)))
+    }
+
+    // MARK: Engine
+
+    func startEngine() throws {
+        try controlQueue.sync { try build() }
+    }
+
+    /// Nach `begin()`: läuft keine Engine, neu bauen (seriell mit Konfigurationswechseln).
+    private func ensureEngine() throws {
+        try controlQueue.sync {
+            if !(lock.withLock { unit != nil }) { try build() }
+        }
+    }
+
+    private func build() throws {
+        if let buildOverride { try buildOverride(); return }
+        try buildEngine()
+    }
+
+    func stopEngine() {
+        controlQueue.sync { teardown() }
+    }
+
+    /// Reiner CoreAudio-Eingang (AUHAL, nur Input): fasst ausschließlich das gewählte Mikrofon an.
+    /// AVAudioEngine öffnete beim ersten `inputNode`-Zugriff den Systemstandard-Eingang (z. B. AirPods)
+    /// und schaltete sie so ins Telefonprofil, auch wenn danach auf das USB-Mikrofon umgestellt wurde.
+    private func buildEngine() throws {
+        teardown()
+        let choice = AudioDevices.current()
+        guard let device = choice.device else { throw CaptureError.noInput }
+        var desc = AudioComponentDescription(componentType: kAudioUnitType_Output, componentSubType: kAudioUnitSubType_HALOutput,
+                                             componentManufacturer: kAudioUnitManufacturer_Apple, componentFlags: 0, componentFlagsMask: 0)
+        guard let comp = AudioComponentFindNext(nil, &desc) else { throw CaptureError.noInput }
+        var maybeUnit: AudioUnit?
+        guard AudioComponentInstanceNew(comp, &maybeUnit) == noErr, let au = maybeUnit else { throw CaptureError.noInput }
+        var ctx: Unmanaged<InputContext>?
+        func fail(_ what: String, _ st: OSStatus) -> Error {
+            AudioUnitUninitialize(au)
+            AudioComponentInstanceDispose(au)
+            ctx?.release()
+            NSLog("SuperWispr: Mikrofon %@: %@ fehlgeschlagen (%d)", device.name, what, st)
+            return CaptureError.noInput
+        }
+        let u32 = UInt32(MemoryLayout<UInt32>.size)
+        // Eingang an (Element 1), Ausgang aus (Element 0): Ausgabegeräte wie AirPods bleiben unberührt
+        var on: UInt32 = 1, off: UInt32 = 0
+        var st = AudioUnitSetProperty(au, kAudioOutputUnitProperty_EnableIO, kAudioUnitScope_Input, 1, &on, u32)
+        if st != noErr { throw fail("EnableIO in", st) }
+        st = AudioUnitSetProperty(au, kAudioOutputUnitProperty_EnableIO, kAudioUnitScope_Output, 0, &off, u32)
+        if st != noErr { throw fail("EnableIO out", st) }
+        // Gerät setzen, bevor irgendetwas initialisiert wird
+        var devID = device.id
+        st = AudioUnitSetProperty(au, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0,
+                                  &devID, UInt32(MemoryLayout<AudioDeviceID>.size))
+        if st != noErr { throw fail("CurrentDevice", st) }
+        // Hardware-Format des Eingangs lesen, gleiche Rate/Kanäle als Float32 non-interleaved abnehmen
+        var hw = AudioStreamBasicDescription()
+        var size = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
+        st = AudioUnitGetProperty(au, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 1, &hw, &size)
+        if st != noErr { throw fail("StreamFormat lesen", st) }
+        guard hw.mSampleRate > 0, hw.mChannelsPerFrame > 0,
+              let fmt = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: hw.mSampleRate,
+                                      channels: hw.mChannelsPerFrame, interleaved: false) else { throw fail("Format", -1) }
+        var client = fmt.streamDescription.pointee
+        st = AudioUnitSetProperty(au, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Output, 1, &client, size)
+        if st != noErr { throw fail("StreamFormat setzen", st) }
+        let c = Unmanaged.passRetained(InputContext(unit: au, format: fmt, owner: self))
+        ctx = c
+        var cb = AURenderCallbackStruct(inputProc: Self.inputProc, inputProcRefCon: c.toOpaque())
+        st = AudioUnitSetProperty(au, kAudioOutputUnitProperty_SetInputCallback, kAudioUnitScope_Global, 0,
+                                  &cb, UInt32(MemoryLayout<AURenderCallbackStruct>.size))
+        if st != noErr { throw fail("InputCallback", st) }
+        st = AudioUnitInitialize(au)
+        if st != noErr { throw fail("Initialize", st) }
+        st = AudioOutputUnitStart(au)
+        if st != noErr { throw fail("Start", st) }
+        lock.withLock { unit = Active(unit: au, context: c, device: device.id, sampleRate: hw.mSampleRate,
+                                      channels: hw.mChannelsPerFrame); _activeDevice = device }
+        addDeviceListeners(device.id)
+        onDeviceChange?()
+    }
+
+    /// Kontext für den Audio-Thread (unabhängig vom Lock, lebt bis nach dem Dispose)
+    private final class InputContext {
+        let unit: AudioUnit
+        let format: AVAudioFormat
+        weak var owner: AudioCapture?
+        init(unit: AudioUnit, format: AVAudioFormat, owner: AudioCapture) { self.unit = unit; self.format = format; self.owner = owner }
+    }
+
+    private struct Active {
+        let unit: AudioUnit
+        let context: Unmanaged<InputContext>
+        let device: AudioDeviceID
+        let sampleRate: Float64
+        let channels: UInt32
+    }
+
+    /// Eingangs-Callback (Audio-Thread): Frames abholen und wie bisher in `ingest` geben.
+    private static let inputProc: AURenderCallback = { refCon, flags, timeStamp, bus, frames, _ in
+        let ctx = Unmanaged<InputContext>.fromOpaque(refCon).takeUnretainedValue()
+        guard frames > 0, let buf = AVAudioPCMBuffer(pcmFormat: ctx.format, frameCapacity: frames) else { return noErr }
+        buf.frameLength = frames
+        let abl = UnsafeMutableAudioBufferListPointer(buf.mutableAudioBufferList)
+        for i in 0..<abl.count { abl[i].mDataByteSize = frames * UInt32(MemoryLayout<Float32>.size) }
+        let st = AudioUnitRender(ctx.unit, flags, timeStamp, bus, frames, buf.mutableAudioBufferList)
+        guard st == noErr else { return st }
+        ctx.owner?.ingest(buf)
+        return noErr
+    }
+
+    // MARK: Geräte-Listener (Rate/Format geändert, Gerät abgezogen)
+
+    private var deviceListeners: [(AudioDeviceID, AudioObjectPropertyAddress, AudioObjectPropertyListenerBlock)] = []
+
+    private func addDeviceListeners(_ dev: AudioDeviceID) {
+        let watch: [(AudioObjectPropertySelector, AudioObjectPropertyScope)] = [
+            (kAudioDevicePropertyNominalSampleRate, kAudioObjectPropertyScopeGlobal),
+            (kAudioDevicePropertyStreamFormat, kAudioDevicePropertyScopeInput),
+            (kAudioDevicePropertyStreamConfiguration, kAudioDevicePropertyScopeInput),
+            (kAudioDevicePropertyDeviceIsAlive, kAudioObjectPropertyScopeGlobal),
+        ]
+        for (sel, scope) in watch {
+            var addr = AudioObjectPropertyAddress(mSelector: sel, mScope: scope, mElement: kAudioObjectPropertyElementMain)
+            let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in self?.deviceFormatMaybeChanged(dev) }
+            if AudioObjectAddPropertyListenerBlock(dev, &addr, controlQueue, block) == noErr { deviceListeners.append((dev, addr, block)) }
+        }
+    }
+
+    private func removeDeviceListeners() {
+        for (dev, a, block) in deviceListeners {
+            var addr = a
+            AudioObjectRemovePropertyListenerBlock(dev, &addr, controlQueue, block)
+        }
+        deviceListeners = []
+    }
+
+    /// Läuft auf der controlQueue. Nur bei echter Änderung neu bauen (keine Schleife durch eigene Umbauten).
+    private func deviceFormatMaybeChanged(_ dev: AudioDeviceID) {
+        guard let a = lock.withLock({ unit }), a.device == dev else { return }
+        var alive: UInt32 = 1
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        var addr = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyDeviceIsAlive,
+                                              mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+        let aliveOK = AudioObjectGetPropertyData(dev, &addr, 0, nil, &size, &alive) == noErr
+        var hw = AudioStreamBasicDescription()
+        size = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
+        let fmtOK = AudioUnitGetProperty(a.unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 1, &hw, &size) == noErr
+        if !aliveOK || alive == 0 || !fmtOK || hw.mSampleRate != a.sampleRate || hw.mChannelsPerFrame != a.channels {
+            configurationChanged()
+        }
+    }
+
+    private func teardown() {
+        removeDeviceListeners()
+        let a = lock.withLock { () -> Active? in let a = unit; unit = nil; _activeDevice = nil; return a }
+        guard let a else { return }
+        AudioOutputUnitStop(a.unit)          // wartet, bis der laufende Callback fertig ist
+        AudioUnitUninitialize(a.unit)
+        AudioComponentInstanceDispose(a.unit)
+        a.context.release()
+        onDeviceChange?()
+    }
+
+    /// Gerät oder Format geändert (auch mitten im Diktat): neue Engine, Samples bleiben; ohne Eingang stoppen.
+    private func configurationChanged() {
+        controlQueue.async { [weak self] in
+            guard let self else { return }
+            let wasRecording = self.isRecording
+            if !wasRecording, !(self.stayWarm?() ?? false) {
+                self.teardown()
+                if self.isRecording { try? self.buildEngine() }   // begin() kam dazwischen
+                return
+            }
+            do { try self.buildEngine() } catch {
+                self.teardown()
+                if wasRecording { self.onInputLost?() }
+            }
+        }
+    }
+
+    /// Mikrofon-Wahl in den Einstellungen geändert
+    func preferenceChanged() { controlQueue.async { [weak self] in self?.devicesChanged() } }
+
+    /// Geräte angesteckt/abgezogen, Systemstandard geändert (läuft auf der controlQueue).
+    /// Läuft eine Engine auf dem falschen Gerät: ohne Aufnahme sofort umbauen, sonst nach der Aufnahme.
+    private func devicesChanged() {
+        onDeviceChange?()
+        let (running, active, rec) = lock.withLock { (unit != nil, _activeDevice, recording) }
+        switch Self.switchAction(running: running, recording: rec, activeUID: active?.uid,
+                                 wantUID: AudioDevices.current().device?.uid, stayWarm: stayWarm?() ?? false) {
+        case .none: break
+        case .afterRecording: lock.withLock { switchAfterRecording = true }   // laufende Aufnahme nie unterbrechen
+        case .rebuild: try? buildEngine()
+        case .stop: teardown()
+        }
+    }
+
+    enum SwitchAction: Equatable { case none, afterRecording, rebuild, stop }
+
+    /// Rein, testbar: was tun, wenn sich Geräte oder die Wahl ändern.
+    static func switchAction(running: Bool, recording: Bool, activeUID: String?, wantUID: String?, stayWarm: Bool) -> SwitchAction {
+        guard running, wantUID != activeUID else { return .none }
+        if recording { return .afterRecording }
+        return stayWarm ? .rebuild : .stop
+    }
+
+    /// Vor dem Ruhezustand stoppen, danach (falls gewünscht) neu bauen.
+    func rebuildAfterWake() {
+        controlQueue.async { [weak self] in try? self?.buildEngine() }
+    }
+
+    // MARK: Hilfen
+
+    static func ms(from a: UInt64, to b: UInt64) -> Double {
+        var tb = mach_timebase_info_data_t(); mach_timebase_info(&tb)
+        return Double(b &- a) * Double(tb.numer) / Double(tb.denom) / 1_000_000
+    }
+
+    /// Bluetooth-Eingänge nie warm halten (sonst schaltet das Headset auf das schlechte Telefonprofil).
+    /// Zählt das Gerät, das wirklich benutzt wird (gewähltes oder Rückfall auf den Systemstandard).
+    static func activeInputIsBluetooth() -> Bool { AudioDevices.current().device?.bluetooth ?? false }
+
+    static func defaultInputIsBluetooth() -> Bool {
+        var dev = AudioDeviceID(0)
+        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        var addr = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultInputDevice,
+                                              mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &dev) == noErr,
+              dev != 0 else { return false }
+        var transport: UInt32 = 0
+        size = UInt32(MemoryLayout<UInt32>.size)
+        addr.mSelector = kAudioDevicePropertyTransportType
+        guard AudioObjectGetPropertyData(dev, &addr, 0, nil, &size, &transport) == noErr else { return false }
+        return transport == kAudioDeviceTransportTypeBluetooth || transport == kAudioDeviceTransportTypeBluetoothLE
+    }
+}
+
+/// Fester Ringpuffer für Int16.
+struct Ring {
+    private var buf: [Int16]
+    private var head = 0
+    private(set) var count = 0
+    init(capacity: Int) { buf = [Int16](repeating: 0, count: capacity) }
+    var capacity: Int { buf.count }
+
+    mutating func append(_ s: [Int16]) {
+        let cap = buf.count
+        let src = s.count > cap ? Array(s.suffix(cap)) : s
+        for v in src { buf[head] = v; head = (head + 1) % cap }
+        count = min(cap, count + src.count)
+    }
+    mutating func clear() { head = 0; count = 0 }
+    func last(_ n: Int) -> [Int16] {
+        let k = min(n, count)
+        guard k > 0 else { return [] }
+        let cap = buf.count
+        let start = (head - k + cap) % cap
+        if start + k <= cap { return Array(buf[start..<start + k]) }
+        return Array(buf[start..<cap] + buf[0..<(k - (cap - start))])
+    }
+}

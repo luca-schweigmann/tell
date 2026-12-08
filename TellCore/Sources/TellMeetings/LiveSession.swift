@@ -1,0 +1,277 @@
+import Foundation
+import TellCore
+
+// Bausteine für die laufende Meeting-Ansicht (Mac und später iOS): Zeitanker je Notizzeile, Schnitt des RAM-Audios
+// an Pausen fürs Live-Transkript, Sprecherrolle aus der Spur. Alles rein, ohne UI und ohne Dateizugriff.
+
+/// Wer im Live-Transkript spricht, abgeleitet aus der Spur (nicht bewiesen, siehe `SpeakerAttribution`).
+public enum SpeakerRole: String, Sendable, CaseIterable {
+    /// Mikrofonspur des Geräts
+    case me
+    /// Systemaudio der Call-App
+    case them
+    /// Raum-Aufnahme
+    case room
+}
+
+extension TranscriptSegment {
+    public var role: SpeakerRole {
+        switch source {
+        case .microphone: .me
+        case .system: .them
+        case .room: .room
+        }
+    }
+}
+
+/// Meeting-Zeit als Zeitmarke: `04:12`, ab einer Stunde `1:04:12`.
+public enum MeetingTime {
+    public static func label(_ seconds: Double) -> String {
+        let s = max(0, Int(seconds.rounded(.down)))
+        let h = s / 3600, m = (s % 3600) / 60, r = s % 60
+        return h > 0 ? String(format: "%d:%02d:%02d", h, m, r) : String(format: "%02d:%02d", m, r)
+    }
+}
+
+/// Notiz-Editor: ein Absatz ist eine Notiz. Der Editor merkt sich je Absatz eine ID (als Textattribut); nach jeder
+/// Änderung vergibt `reconcile` IDs und Zeitanker neu. Regeln:
+/// - Neue Zeile: Zeitanker beim ersten Zeichen (nicht schon beim Zeilenumbruch).
+/// - Spätere Bearbeitung verschiebt den Anker nie, sie setzt nur `editedAt`.
+/// - Wird eine Zeile geteilt, behält der Teil mit dem alten Wortlaut die ID, der andere wird neu.
+/// - Eine geleerte Zeile verliert ihren Anker (neu getippt ist ein neuer Gedanke).
+public enum NoteParagraphs {
+    public struct Paragraph: Sendable, Equatable {
+        public var id: String?
+        public var text: String
+        public init(id: String?, text: String) { self.id = id; self.text = text }
+    }
+
+    public struct Stamp: Codable, Sendable, Equatable {
+        public var typedAt: Double?
+        public var editedAt: Double?
+        public var text: String
+        public init(typedAt: Double?, editedAt: Double? = nil, text: String) {
+            self.typedAt = typedAt; self.editedAt = editedAt; self.text = text
+        }
+    }
+
+    public struct Result: Sendable, Equatable {
+        /// ID je Absatz, gleiche Reihenfolge wie die Eingabe
+        public var ids: [String]
+        /// nur für die übergebenen Absätze
+        public var stamps: [String: Stamp]
+    }
+
+    public static func reconcile(_ paragraphs: [Paragraph], stamps old: [String: Stamp], now: Double,
+                                 newID: () -> String) -> Result {
+        // Doppelte IDs (Zeile geteilt): Behalten darf der Absatz mit dem alten Wortlaut, sonst der erste.
+        var keeper: [String: Int] = [:]
+        for (i, p) in paragraphs.enumerated() {
+            guard let id = p.id else { continue }
+            if let k = keeper[id] {
+                if paragraphs[k].text != old[id]?.text, p.text == old[id]?.text { keeper[id] = i }
+            } else {
+                keeper[id] = i
+            }
+        }
+        var ids: [String] = []
+        var stamps: [String: Stamp] = [:]
+        for (i, p) in paragraphs.enumerated() {
+            let id: String
+            var stamp: Stamp
+            if let pid = p.id, keeper[pid] == i {
+                id = pid
+                stamp = old[pid] ?? Stamp(typedAt: nil, text: "")
+            } else {
+                id = newID()
+                stamp = Stamp(typedAt: nil, text: "")
+            }
+            let text = p.text.trimmingCharacters(in: .whitespaces)
+            if text.isEmpty {
+                stamp = Stamp(typedAt: nil, text: "")
+            } else if stamp.typedAt == nil {
+                stamp = Stamp(typedAt: now, text: p.text)
+            } else if stamp.text != p.text {
+                stamp.editedAt = now
+                stamp.text = p.text
+            }
+            ids.append(id)
+            stamps[id] = stamp
+        }
+        return Result(ids: ids, stamps: stamps)
+    }
+
+    /// Nicht-leere Absätze als Meeting-Notizen, in Editor-Reihenfolge und wörtlich.
+    public static func notes(ids: [String], stamps: [String: Stamp]) -> [MeetingNote] {
+        ids.compactMap { id in
+            guard let s = stamps[id], let t = s.typedAt, !s.text.trimmingCharacters(in: .whitespaces).isEmpty else { return nil }
+            return MeetingNote(id: id, text: s.text, typedAtOffset: t, editedAtOffset: s.editedAt)
+        }
+    }
+}
+
+/// Schneidet das RAM-Audio einer Spur fürs Live-Transkript an einer Pause: früh genug, dass der Text nach wenigen
+/// Sekunden steht, nie mitten im Wort. Ohne Pause wird spätestens bei `maxChunk` am leisesten Moment geschnitten.
+public struct PauseCutter: Sendable {
+    public var rate = 16_000
+    /// vorher wird nicht geschnitten (kurze Stücke erkennt das Modell schlechter)
+    public var minChunk: Double = 3
+    /// spätestens hier wird geschnitten
+    public var maxChunk: Double = 9
+    /// so lange muss es leise sein
+    public var pause: Double = 0.3
+    /// RMS-Schwelle für „leise“ (wie `StreamCut.pauseRMS`)
+    public var quietRMS: Float = 0.006
+    public init() {}
+
+    static let frame = 160   // 10 ms
+
+    func frameRMS(_ s: [Int16]) -> [Float] {
+        let frames = s.count / Self.frame
+        var out = [Float](repeating: 0, count: frames)
+        s.withUnsafeBufferPointer { p in
+            for f in 0..<frames {
+                var acc: Float = 0
+                for i in (f * Self.frame)..<((f + 1) * Self.frame) { let v = Float(p[i]) / 32_768; acc += v * v }
+                out[f] = (acc / Float(Self.frame)).squareRoot()
+            }
+        }
+        return out
+    }
+
+    /// Schnittindex (Samples ab Anfang) oder nil = weiter sammeln.
+    public func cut(_ s: [Int16]) -> Int? {
+        let fps = rate / Self.frame
+        let minF = Int(minChunk * Double(fps)), maxF = Int(maxChunk * Double(fps)), pauseF = max(1, Int(pause * Double(fps)))
+        let rms = frameRMS(s)
+        guard rms.count >= minF + pauseF else { return nil }
+        // erste Pause nach minChunk: Schnitt in ihrer Mitte
+        var run = 0
+        for f in minF..<min(rms.count, maxF) {
+            run = rms[f] < quietRMS ? run + 1 : 0
+            if run >= pauseF { return (f - pauseF / 2) * Self.frame }
+        }
+        guard rms.count >= maxF else { return nil }
+        // keine Pause: leisester 120-ms-Moment in den letzten 3 s vor maxChunk
+        let win = 12
+        var best = maxF - win, bestE = Float.greatestFiniteMagnitude
+        for f in max(minF, maxF - 3 * fps)...(maxF - win) {
+            let e = rms[f..<(f + win)].reduce(0, +)
+            if e < bestE { bestE = e; best = f }
+        }
+        return (best + win / 2) * Self.frame
+    }
+
+    /// Nur Stille (Raumrauschen): gar nicht erst erkennen lassen.
+    public func isSilent(_ s: [Int16]) -> Bool {
+        let rms = frameRMS(s)
+        let loud = rms.filter { $0 >= quietRMS * 2 }.count
+        return Double(loud) / Double(max(1, rms.count)) < 0.03
+    }
+}
+
+// MARK: - Spur-Watchdog (Reliability-Spec P0 #1)
+
+/// Zustand einer erwarteten Spur, wie ihn die Oberfläche zeigt.
+public enum TrackHealth: Sendable, Equatable {
+    /// frische Frames mit hörbarem Signal
+    case ok
+    /// seit `since` (monotone Sekunde) kommen keine Frames mehr (oder kamen nie)
+    case noFrames(since: Double)
+    /// Frames kommen, aber nur digitale Nullen oder unter −80 dBFS; `digitalZeros` = exakt 0
+    case silent(since: Double, digitalZeros: Bool)
+
+    public var isProblem: Bool { self != .ok }
+}
+
+/// Misst eine Spur vor `TrackSink.append`: Callback-Alter, gültige Frames, RMS und Spitze je 100-ms-Fenster.
+/// Bewertet wird außerhalb des Audio-Callbacks (`evaluate`, z. B. alle 250 ms). Zahlen zählen nicht als Signal:
+/// eine Spur aus lauter Nullen ist „still“, nie „ok“.
+public final class TrackMeter: @unchecked Sendable {
+    /// Ausfall- bzw. Stille-Grenze (s)
+    public static let failAfter = 2.0
+    /// so lange muss wieder Signal da sein, bevor die Warnung verschwindet
+    public static let recoverAfter = 0.5
+    /// −80 dBFS
+    public static let audibleRMS: Float = 1e-4
+
+    private let lock = NSLock()
+    private let started: Double
+    private var lastFrame: Double?
+    private var lastAudible: Double?
+    private var runStart: Double?
+    private var lastWindowZeros = true
+    private var reported: TrackHealth = .ok
+    public private(set) var frames = 0
+    public private(set) var audibleFrames = 0
+    public private(set) var peak: Float = 0
+
+    public init(startedAt: Double) { started = startedAt }
+
+    /// Vom Audio-Thread: `now` = monotone Sekunde beim Eintreffen.
+    public func record(_ s: [Int16], now: Double) {
+        guard !s.isEmpty else { return }
+        let win = 1_600   // 100 ms @ 16 kHz
+        var audible = false, zeros = true, pk: Float = 0, audibleCount = 0
+        var i = 0
+        while i < s.count {
+            let e = min(s.count, i + win)
+            var acc: Float = 0
+            for j in i..<e {
+                let v = Float(s[j]) / 32_768
+                if s[j] != 0 { zeros = false }
+                acc += v * v
+                pk = max(pk, abs(v))
+            }
+            if (acc / Float(e - i)).squareRoot() >= Self.audibleRMS { audible = true; audibleCount += e - i }
+            i = e
+        }
+        lock.lock(); defer { lock.unlock() }
+        frames += s.count
+        audibleFrames += audibleCount
+        peak = max(peak, pk)
+        lastFrame = now
+        lastWindowZeros = zeros
+        if audible {
+            if let la = lastAudible, now - la <= 0.3, runStart != nil {} else { runStart = now }
+            lastAudible = now
+        }
+    }
+
+    /// Zustand jetzt; merkt sich den gemeldeten Zustand (Erholung erst nach `recoverAfter` Signal).
+    public func evaluate(now: Double) -> TrackHealth {
+        lock.lock(); defer { lock.unlock() }
+        let frameRef = lastFrame ?? started
+        var next = reported
+        if now - frameRef >= Self.failAfter {
+            if case .noFrames = reported {} else { next = .noFrames(since: frameRef) }
+        } else if let la = lastAudible, now - la < Self.failAfter {
+            if reported == .ok || la - (runStart ?? la) >= Self.recoverAfter { next = .ok }
+        } else if lastFrame != nil {
+            let since = lastAudible ?? started
+            if now - since >= Self.failAfter {
+                if case .silent(let s0, _) = reported { next = .silent(since: s0, digitalZeros: lastWindowZeros) }
+                else { next = .silent(since: since, digitalZeros: lastWindowZeros) }
+            }
+        }
+        reported = next
+        return next
+    }
+
+    /// Hörbares Signal angekommen (nicht nur Samples). Für `capture-probe` und Tests.
+    public var heardSignal: Bool { lock.withLock { audibleFrames > 0 } }
+}
+
+/// Senke mit Watchdog: misst, dann weiter an die eigentliche Senke.
+public final class MeteredSink: TrackSink, @unchecked Sendable {
+    public let meter: TrackMeter
+    public let inner: any TrackSink
+    private let clock: @Sendable () -> Double
+    public init(_ inner: any TrackSink, meter: TrackMeter, clock: @escaping @Sendable () -> Double) {
+        self.inner = inner; self.meter = meter; self.clock = clock
+    }
+    public func append(_ samples: [Int16], t: Double) {
+        meter.record(samples, now: clock())
+        inner.append(samples, t: t)
+    }
+}

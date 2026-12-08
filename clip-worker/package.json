@@ -1,0 +1,16 @@
+{
+  "name": "tell-clip-worker",
+  "version": "1.0.0",
+  "private": true,
+  "description": "BYO Cloudflare R2 clip viewer for Tell (usetell.app/c/...)",
+  "type": "module",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "test": "node --test test/worker.test.mjs",
+    "preview": "node scripts/preview.mjs",
+    "dev": "npx wrangler dev",
+    "deploy": "npx wrangler deploy"
+  }
+}

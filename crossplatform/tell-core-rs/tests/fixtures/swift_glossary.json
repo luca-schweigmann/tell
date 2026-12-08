@@ -1,0 +1,28 @@
+{
+  "aliases" : {
+    "gemma vier" : "Gemma 4",
+    "super base" : "Supabase"
+  },
+  "futureKey" : {
+    "f" : 1.5,
+    "n" : null,
+    "nested" : [
+      1,
+      2,
+      {
+        "k" : true
+      }
+    ]
+  },
+  "pending" : {
+    "fussel\tVercel" : 1,
+    "x\ty" : 2
+  },
+  "terms" : [
+    "Supabase",
+    "Gemma 4",
+    "Ünïcode-Wort",
+    "Emoji 😀 Test",
+    "a/b Pfad"
+  ]
+}

@@ -1,0 +1,60 @@
+name: Bug report
+description: Something does not work as expected.
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time. Please **do not attach audio recordings, transcripts or screenshots with private
+        content**. Security issues belong in a private advisory, not here.
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform
+      options: [macOS, iOS, Windows, Linux, tell-relay-worker, clip-worker]
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Tell version
+      description: "macOS, Windows, Linux: `tell version`. iOS: the version shown in the App Store."
+      placeholder: "5.5.5 (42)"
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: OS version and hardware
+      placeholder: "macOS 26.1, M2 Air 16 GB"
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What you did, what you expected, what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Hold right Option in TextEdit
+        2. Say "…"
+        3. Release
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: "`tell doctor --json` output"
+      description: Contains no dictated text. Optional, but it speeds things up a lot.
+      render: json
+  - type: checkboxes
+    id: lost
+    attributes:
+      label: Data safety
+      options:
+        - label: A dictation or meeting was lost (we treat this as highest priority)

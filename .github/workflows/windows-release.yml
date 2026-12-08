@@ -1,0 +1,167 @@
+# Tell Windows x64 Build + Zero-Admin E2E (manual workflow_dispatch, read-only, no public release).
+# dorthin kopiert wird. Nur von Hand startbar (workflow_dispatch), ohne Secrets, ohne Veröffentlichung.
+#
+# Baut Tell für Windows x64 mit Spracherkennung, packt Setup.exe und portable.zip und fährt die Zero-Admin-E2E:
+# Installation, Selbsttest, echte Erkennung, Update und Deinstallation unter einem frisch angelegten Standardbenutzer.
+name: Tell Windows (Build + Zero-Admin-E2E)
+
+on:
+  workflow_dispatch:
+    inputs:
+      msix_identity_name:
+        description: 'Optional Partner Center Package/Identity/Name (defaults to repo var MSIX_IDENTITY_NAME or Tell)'
+        required: false
+        type: string
+      msix_publisher:
+        description: 'Optional Partner Center Publisher CN=... (defaults to repo var MSIX_PUBLISHER)'
+        required: false
+        type: string
+      msix_publisher_display_name:
+        description: 'Optional Partner Center PublisherDisplayName (defaults to repo var MSIX_PUBLISHER_DISPLAY_NAME)'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  windows-x64:
+    # Windows Server 2025 teilt den Kern mit Windows 11 24H2; ein Client-Image mit Windows 11 x64 bietet GitHub nicht an.
+    runs-on: windows-2025
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: crossplatform/windows
+    env:
+      # sherpa-onnx liefert statische MT-Bibliotheken; die C-Laufzeit wird deshalb statisch gelinkt (keine VC++-Runtime nötig).
+      RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Tests (Kern und Windows)
+        run: |
+          cargo test --manifest-path ../tell-core-rs/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Release-Build mit Spracherkennung
+        run: cargo build --release --target x86_64-pc-windows-msvc --features sherpa
+
+      # Die Release-Fassung lehnt `win-update --feed` ab; die E2E-Pakete kommen aus einem eigenen Prüfbau
+      - name: Prüfbau für die E2E (nimmt eine Update-Quelle je Aufruf an)
+        run: cargo build --release --target x86_64-pc-windows-msvc --features sherpa,test-update-feed --target-dir target-e2e
+
+      - name: Modell laden
+        run: ./packaging/fetch-model.ps1 -Destination "$env:RUNNER_TEMP\models"
+
+      - name: Packen (Release, dazu Prüfbau-Pakete der aktuellen und einer höheren Version für die E2E)
+        run: |
+          dotnet tool install -g vpk
+          $exe = 'target/x86_64-pc-windows-msvc/release/tell.exe'
+          $testExe = 'target-e2e/x86_64-pc-windows-msvc/release/tell.exe'
+          $model = "$env:RUNNER_TEMP\models\parakeet-tdt-0.6b-v3-int8"
+          $version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          $parts = $version.Split('.')
+          $next = "$($parts[0]).$($parts[1]).$([int]$parts[2] + 1)"
+          ./packaging/package.ps1 -Exe $exe -ModelDir $model -OutDir dist
+          $msixArgs = @('-Exe', $exe, '-ModelDir', $model, '-OutDir', 'dist')
+          if ($env:MSIX_IDENTITY_NAME) { $msixArgs += @('-IdentityName', $env:MSIX_IDENTITY_NAME) }
+          if ($env:MSIX_PUBLISHER) { $msixArgs += @('-Publisher', $env:MSIX_PUBLISHER) }
+          if ($env:MSIX_PUBLISHER_DISPLAY_NAME) { $msixArgs += @('-PublisherDisplayName', $env:MSIX_PUBLISHER_DISPLAY_NAME) }
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File ./packaging/package-msix.ps1 @msixArgs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./packaging/package.ps1 -Exe $testExe -ModelDir $model -OutDir dist-e2e
+          ./packaging/package.ps1 -Exe $testExe -ModelDir $model -OutDir dist-e2e-next -Version $next
+          "TELL_NEXT=$next" >> $env:GITHUB_ENV
+        env:
+          MSIX_IDENTITY_NAME: ${{ inputs.msix_identity_name || vars.MSIX_IDENTITY_NAME }}
+          MSIX_PUBLISHER: ${{ inputs.msix_publisher || vars.MSIX_PUBLISHER }}
+          MSIX_PUBLISHER_DISPLAY_NAME: ${{ inputs.msix_publisher_display_name || vars.MSIX_PUBLISHER_DISPLAY_NAME }}
+
+      - name: Zero-Admin-E2E
+        run: >
+          ./e2e/zero-admin-e2e.ps1
+          -SetupExe dist-e2e/Tell-win-x64-Setup.exe
+          -PortableZip dist-e2e/Tell-win-x64-portable.zip
+          -ModelDir "$env:RUNNER_TEMP\models\parakeet-tdt-0.6b-v3-int8"
+          -UpdateFeed dist-e2e-next/updates
+          -UpdateVersion $env:TELL_NEXT
+          -ResultPath "$env:RUNNER_TEMP\e2e-result.json"
+
+      - name: Ergebnis und Pakete sichern
+        id: upload-unsigned
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tell-win-x64
+          if-no-files-found: warn
+          path: |
+            crossplatform/windows/dist/Tell-win-x64-Setup.exe
+            crossplatform/windows/dist/Tell-win-x64-portable.zip
+            crossplatform/windows/dist/Tell-win-x64.msix
+            crossplatform/windows/dist/SHA256SUMS.txt
+            crossplatform/windows/dist/updates/
+            crossplatform/windows/dist/winget/
+            ${{ runner.temp }}/e2e-result.json
+
+      - name: SignPath-Eingabe sichern (nur zu signierende Binaries)
+        id: upload-signpath-input
+        if: ${{ success() && vars.SIGNPATH_ORGANIZATION_ID != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: tell-win-x64-signpath-input
+          path: |
+            crossplatform/windows/dist/Tell-win-x64-Setup.exe
+            crossplatform/windows/dist/Tell-win-x64-portable.zip
+
+      - name: SignPath Authenticode-Signierung (aktiv sobald OSS-SignPath-Secrets gesetzt sind)
+        if: ${{ success() && vars.SIGNPATH_ORGANIZATION_ID != '' }}
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'tell' }}
+          signing-policy-slug: ${{ vars.SIGNPATH_POLICY_SLUG || 'release-signing' }}
+          artifact-configuration-slug: ${{ vars.SIGNPATH_ARTIFACT_CONFIG_SLUG || 'tell-windows' }}
+          github-artifact-id: ${{ steps.upload-signpath-input.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: crossplatform/windows/dist-signed
+
+      - name: Signierte Prüfsummen und WinGet-Manifeste nachziehen
+        if: ${{ success() && vars.SIGNPATH_ORGANIZATION_ID != '' }}
+        run: |
+          $signed = Resolve-Path 'dist-signed'
+          $setup = Join-Path $signed 'Tell-win-x64-Setup.exe'
+          $portable = Join-Path $signed 'Tell-win-x64-portable.zip'
+          if (-not (Test-Path $setup) -or -not (Test-Path $portable)) {
+            throw "SignPath-Ausgabe unvollständig in $signed"
+          }
+          foreach ($bin in @($setup)) {
+            $sig = Get-AuthenticodeSignature -FilePath $bin
+            if ($sig.Status -ne 'Valid') {
+              throw "Authenticode-Signatur ungültig für $bin ($($sig.Status): $($sig.StatusMessage))"
+            }
+          }
+          $version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          $sums = foreach ($file in @($setup, $portable)) {
+            $hash = (Get-FileHash $file -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $(Split-Path $file -Leaf)"
+          }
+          Set-Content -Path (Join-Path $signed 'SHA256SUMS.txt') -Value $sums -Encoding utf8
+          $setupHash = (Get-FileHash $setup -Algorithm SHA256).Hash
+          $winget = Join-Path $signed 'winget'
+          New-Item -ItemType Directory -Force -Path $winget | Out-Null
+          foreach ($template in Get-ChildItem 'packaging/winget' -Filter '*.yaml') {
+            $text = (Get-Content $template.FullName -Raw).Replace('{{VERSION}}', $version).Replace('{{SETUP_SHA256}}', $setupHash).Replace('{{SETUP_URL}}', 'https://usetell.app/download/Tell-win-x64-Setup.exe')
+            Set-Content -Path (Join-Path $winget $template.Name) -Value $text -Encoding utf8 -NoNewline
+          }
+
+      - name: Signierte Pakete sichern (SignPath)
+        if: ${{ success() && vars.SIGNPATH_ORGANIZATION_ID != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: tell-win-x64-signed
+          path: crossplatform/windows/dist-signed/

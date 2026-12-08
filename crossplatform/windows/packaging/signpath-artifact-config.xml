@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  SignPath.io Artifact Configuration for Tell (Windows x64)
+  Matches the `tell-win-x64-signpath-input` GitHub Actions artifact (.zip wrapper).
+  Signs Tell-win-x64-Setup.exe and current/tell.exe inside Tell-win-x64-portable.zip
+  in a single approval step.
+-->
+<artifact-configuration xmlns="http://signpath.io/artifact-configuration/v1">
+  <zip-file>
+    <pe-file path="Tell-win-x64-Setup.exe">
+      <authenticode-sign />
+    </pe-file>
+    <zip-file path="Tell-win-x64-portable.zip">
+      <pe-file path="current/tell.exe">
+        <authenticode-sign />
+      </pe-file>
+    </zip-file>
+  </zip-file>
+</artifact-configuration>

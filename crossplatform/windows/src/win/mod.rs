@@ -1,0 +1,846 @@
+//! Tell als Windows-Programm. Ohne Argumente startet die Tray-App; mit Argumenten antwortet dieselbe `tell.exe` als CLI
+//! (`win-selftest`, `win-update` oder ein Befehl des Kerns wie `status`, `config`, `transcribe`, immer gegen den Windows-Datenordner).
+//!
+//! Threads: der UI-Thread (Tray, Pille), ein Thread für Taste und Aufnahme, einer für Erkennung und Einfügen (Diktate werden
+//! der Reihe nach zugestellt, eine neue Aufnahme kann währenddessen schon laufen) und der Mikrofon-Thread aus `audio`.
+//! Vorab-Erkennung und Zustellung teilen sich ein `DecodeGate`: nie zwei Erkennungen gleichzeitig, die Zustellung zuerst.
+//!
+//! Hängt eine Erkennung, bleibt ihr Thread mit dem ganzen Modell (gut 1 GB) im Speicher. Ein zweites Modell daneben zu laden
+//! hieße, nach jedem Hänger mehr Speicher zu belegen; deshalb startet Tell dann kontrolliert neu, sobald keine Aufnahme läuft
+//! (alle Aufnahmen liegen da schon auf der Platte). Endet der hängende Thread doch noch rechtzeitig, reicht Neuladen.
+
+pub mod audio;
+pub mod app_window;
+pub mod autostart;
+pub mod os;
+pub mod selftest;
+pub mod ui;
+pub mod update;
+
+use crate::hud::chord_label;
+use crate::insert::{InsertOs, SafeInjector, Target};
+use crate::paths::{self, Layout, Mode};
+use crate::session::{self, latest_text, Released, Session};
+use std::io::Write;
+use std::path::Path;
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::Duration;
+use tell_core::asr::{stuck_decoders, AsrEngine, AsrError, DecodeGate, Early, Gated, SharedEngine, Watchdog};
+use tell_core::config::Config;
+use tell_core::home::Paths;
+use tell_core::platform::windows::{vk_for, WindowsHotkey};
+use tell_core::platform::{Chord, GlobalHotkey, TriggerId};
+use tell_core::recorder::{Recording, RecordingStore};
+use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, LocalFree, ERROR_ALREADY_EXISTS, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+use windows_sys::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
+use windows_sys::Win32::Storage::FileSystem::{CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING};
+use windows_sys::Win32::System::Console::{AttachConsole, GetStdHandle, SetStdHandle, ATTACH_PARENT_PROCESS, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE};
+use windows_sys::Win32::System::Threading::{CreateMutexW, GetCurrentProcess, OpenProcess, OpenProcessToken, TerminateProcess, WaitForSingleObject};
+use windows_sys::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
+use windows_sys::Win32::UI::Shell::ShellExecuteW;
+use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK, SW_SHOWNORMAL};
+
+/// Nullterminiertes UTF-16 für Win32
+pub fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn layout() -> Layout {
+    let exe = std::env::current_exe().unwrap_or_default();
+    paths::resolve(&exe, &|p| p.exists(), &|k| std::env::var(k).ok())
+}
+
+/// Kurzes Protokoll im Datenordner (`logs\tell.log`); bei 1 MB beginnt es neu. Enthält nie diktierten Text.
+fn log(home: &Path, line: &str) {
+    let dir = home.join("logs");
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("tell.log");
+    if std::fs::metadata(&path).map(|m| m.len() > 1_000_000).unwrap_or(false) {
+        let _ = std::fs::remove_file(&path);
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let _ = writeln!(f, "{secs} {line}");
+    }
+}
+
+/// Eine GUI-Anwendung hat keine Konsole. Sind stdout/stderr nicht umgeleitet, hängt sich Tell für CLI-Befehle an die
+/// Konsole des Aufrufers.
+fn attach_console() {
+    let valid = |h: HANDLE| !h.is_null() && h != INVALID_HANDLE_VALUE;
+    // SAFETY: Handles werden nur geprüft und gesetzt; `CONOUT$` bleibt bis zum Prozessende offen.
+    unsafe {
+        if valid(GetStdHandle(STD_OUTPUT_HANDLE)) || AttachConsole(ATTACH_PARENT_PROCESS) == 0 {
+            return;
+        }
+        let out = CreateFileW(wide("CONOUT$").as_ptr(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, std::ptr::null(), OPEN_EXISTING, 0, std::ptr::null_mut());
+        if valid(out) {
+            SetStdHandle(STD_OUTPUT_HANDLE, out);
+            SetStdHandle(STD_ERROR_HANDLE, out);
+        }
+    }
+}
+
+fn cli(args: &[String], layout: &Layout) -> i32 {
+    attach_console();
+    let (code, stdout, stderr) = if args[1] == "win-selftest" {
+        let (code, text) = selftest::run(layout, args.iter().any(|a| a == "--json"));
+        (code, text, String::new())
+    } else if args[1] == "win-update" {
+        // Headless-Gegenstück zum Menüpunkt „Nach Updates suchen“ (für die E2E-Prüfung und Skripte)
+        match crate::feed::explicit(args, crate::feed::OVERRIDES) {
+            Err(e) => (2, serde_json::json!({"ok": false, "error": {"code": "feed_locked", "message": e}}).to_string() + "\n", String::new()),
+            Ok(source) => match update::check_and_download(source.as_deref()) {
+                Ok(c) => {
+                    let (state, version) = match c {
+                        update::Checked::NotPackaged => ("not_packaged", String::new()),
+                        update::Checked::UpToDate(v) => ("up_to_date", v),
+                        update::Checked::Downloaded(v) => ("downloaded", v),
+                    };
+                    let feed = source.clone().unwrap_or_else(update::feed);
+                    (0, serde_json::json!({"ok": true, "state": state, "version": version, "feed": feed}).to_string() + "\n", String::new())
+                }
+                Err(e) => (1, serde_json::json!({"ok": false, "error": {"code": "update_failed", "message": e}}).to_string() + "\n", String::new()),
+            },
+        }
+    } else {
+        let mut ctx = tell_core::cli::Ctx::system();
+        let home = layout.home.display().to_string();
+        ctx.env = Box::new(move |k| if k == "TELL_HOME" { Some(home.clone()) } else { std::env::var(k).ok() });
+        // ein mitgeliefertes Modell neben tell.exe (`current/models/…`) zählt wie in der App
+        ctx.bundle_dir = Some(layout.exe_dir.clone());
+        let out = tell_core::cli::run(args, &ctx);
+        (out.code, out.stdout, out.stderr)
+    };
+    let _ = std::io::stdout().write_all(stdout.as_bytes());
+    let _ = std::io::stderr().write_all(stderr.as_bytes());
+    code
+}
+
+fn fatal(text: &str) -> i32 {
+    // SAFETY: nullterminierte Zeichenketten, kein Besitzerfenster.
+    unsafe {
+        MessageBoxW(std::ptr::null_mut(), wide(text).as_ptr(), wide("Tell").as_ptr(), MB_OK | MB_ICONERROR);
+    }
+    1
+}
+
+struct MissingEngine(String);
+
+impl AsrEngine for MissingEngine {
+    fn name(&self) -> String {
+        "keine".into()
+    }
+    fn transcribe(&self, _samples: &[f32], _rate: u32) -> Result<String, AsrError> {
+        Err(AsrError::ModelMissing(self.0.clone()))
+    }
+}
+
+#[cfg(feature = "sherpa")]
+fn load_engine(layout: &Layout, config: &Config) -> Result<SharedEngine, String> {
+    use tell_core::asr::{SherpaConfig, SherpaOnnxEngine};
+    let dir = paths::model_dir(layout, &config.string("model-dir"), &config.string("model"), &|p| p.exists());
+    let mut sc = SherpaConfig::new(&dir);
+    sc.num_threads = tell_core::asr::auto_threads(config.int("num-threads"));
+    SherpaOnnxEngine::new(&sc).map(|e| Arc::new(e) as SharedEngine).map_err(|e| e.to_string())
+}
+
+#[cfg(not(feature = "sherpa"))]
+fn load_engine(_layout: &Layout, _config: &Config) -> Result<SharedEngine, String> {
+    Err("dieser Build enthält keine Spracherkennung".into())
+}
+
+/// Die geladene Erkennung, auch für die Vorab-Erkennung im Tasten-Thread (`None`, solange sie lädt)
+type EngineSlot = Arc<Mutex<Option<SharedEngine>>>;
+
+/// Ein hängender Erkennungs-Thread hält noch sein Modell: Tell startet neu, sobald keine Aufnahme läuft
+static RESTART: AtomicBool = AtomicBool::new(false);
+/// Umgebungsvariable des neuen Prozesses: PID des alten, auf dessen Ende er wartet
+const RESTART_WAIT: &str = "TELL_RESTART_WAIT";
+
+enum Job {
+    Deliver(Recording, Target, Option<JoinHandle<Early>>),
+    CatchUp,
+}
+
+/// Erkennung und Einfügen, ein Diktat nach dem anderen. Das Modell wird beim Start geladen, damit das erste Diktat nicht
+/// wartet; fehlt es, bleibt jede Aufnahme gesichert und lässt sich später nachholen. Jede Erkennung hat eine Zeitgrenze: hängt
+/// sie, bleibt die Aufnahme offen, das Modell wird neu geladen und das nächste Diktat läuft normal.
+fn delivery_thread(jobs: Receiver<Job>, layout: Layout, slot: EngineSlot, gate: Arc<DecodeGate>) {
+    let paths = Paths::new(&layout.home);
+    let store = RecordingStore::new(paths.recordings());
+    let config = Config::load(&paths.config());
+    let injector = SafeInjector::new(os::WinOs, config.bool("restore-clipboard"));
+    let publish = |engine: &Result<SharedEngine, String>| *slot.lock().unwrap() = engine.as_ref().ok().cloned();
+    let mut engine = load_engine(&layout, &config);
+    publish(&engine);
+    if let Err(e) = &engine {
+        log(&layout.home, &format!("Modell: {e}"));
+        ui::notify(&format!("Das Sprachmodell lädt nicht ({e}). Aufnahmen werden gesichert und lassen sich später nachholen."), true);
+    }
+    for job in jobs {
+        if engine.is_err() && !RESTART.load(Ordering::SeqCst) {
+            engine = load_engine(&layout, &Config::load(&paths.config()));
+            publish(&engine);
+        }
+        let asr: SharedEngine = match &engine {
+            Ok(e) => e.clone(),
+            Err(e) => Arc::new(MissingEngine(e.clone())),
+        };
+        let hung = match job {
+            Job::Deliver(rec, target, early) => {
+                let (report, hung) = session::deliver_guarded(&store, &layout.home, &rec, asr, early, session::PATIENCE, &gate, &injector, target);
+                if let Some(n) = &report.notice {
+                    log(&layout.home, &format!("{}: {n}", rec.id));
+                    ui::notify(n, true);
+                }
+                hung
+            }
+            Job::CatchUp => {
+                // Älteste zuerst, damit am Ende das neueste Diktat in der Zwischenablage liegt; Aufnahmen, an denen die
+                // Erkennung schon einmal hing, zuletzt. Zeitgrenze je Stück, unter dem Tor.
+                let dog = Arc::new(Watchdog::new(asr, session::PATIENCE));
+                let guarded = Gated::new(&*dog, &gate);
+                let mut todo = store.pending();
+                todo.reverse();
+                todo.sort_by_key(|p| p.quarantined);
+                let (mut done, mut newest_on_clipboard) = (0, false);
+                for p in &todo {
+                    if dog.hung() {
+                        break; // der Rest bleibt offen
+                    }
+                    let Ok(rec) = store.open(p) else { continue };
+                    let report = session::deliver(&store, &layout.home, &rec, &guarded, &injector, Target::StoreOnly);
+                    if report.text.is_some() {
+                        done += 1;
+                        newest_on_clipboard = report.on_clipboard;
+                    }
+                }
+                let notice = session::catch_up_notice(done, store.pending().len(), newest_on_clipboard);
+                if done > 0 && !newest_on_clipboard {
+                    log(&layout.home, "Nachholen: Zwischenablage nicht erreichbar");
+                }
+                ui::notify(&notice, true);
+                dog.hung()
+            }
+        };
+        if hung {
+            // Der hängende Thread läuft im Hintergrund weiter; sein Ergebnis wird nie eingefügt.
+            *slot.lock().unwrap() = None;
+            if stuck_decoders() > 0 {
+                log(&layout.home, &format!("Erkennung hing ({} Thread(s) hängen noch), Tell startet neu", stuck_decoders()));
+                RESTART.store(true, Ordering::SeqCst);
+                engine = Err("Tell startet nach einer hängenden Erkennung neu".into());
+            } else {
+                log(&layout.home, "Erkennung hing, Modell wird neu geladen");
+                engine = load_engine(&layout, &Config::load(&paths.config()));
+                publish(&engine);
+            }
+        }
+        ui::set_pending(store.pending().len());
+        ui::busy_finished();
+    }
+}
+
+/// Tastencodes, deren physischer Zustand „Kombination wird noch gehalten“ belegt
+fn held_vks(chord: &Chord) -> Vec<u16> {
+    chord
+        .tokens()
+        .iter()
+        .filter_map(|t| match t.as_str() {
+            "ctrl" => Some(0x11),
+            "alt" => Some(0x12),
+            "shift" => Some(0x10),
+            "super" => None,
+            other => vk_for(other),
+        })
+        .collect()
+}
+
+fn queue(jobs: &Sender<Job>, job: Job) {
+    ui::busy_started();
+    if jobs.send(job).is_err() {
+        ui::busy_finished();
+    }
+}
+
+/// Neuer Prozess, der auf das Ende dieses wartet; danach endet dieser (siehe `main`)
+fn restart(home: &Path) {
+    let spawned = std::env::current_exe().and_then(|exe| std::process::Command::new(exe).env(RESTART_WAIT, std::process::id().to_string()).spawn());
+    match spawned {
+        Ok(_) => {
+            log(home, "Neustart nach hängender Erkennung");
+            ui::quit();
+        }
+        Err(e) => {
+            log(home, &format!("Neustart nicht möglich: {e}"));
+            ui::notify(&format!("Die Erkennung hing und Tell kann nicht selbst neu starten ({e}). Beende Tell und starte es neu; deine Aufnahmen sind gesichert."), true);
+        }
+    }
+}
+
+/// Der neue Prozess nach `restart`: warten, bis der alte samt hängendem Thread weg ist (höchstens 15 s)
+fn wait_for_previous() {
+    let Some(pid) = std::env::var(RESTART_WAIT).ok().and_then(|p| p.parse::<u32>().ok()) else { return };
+    std::env::remove_var(RESTART_WAIT); // noch vor weiteren Threads
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    // SAFETY: Handle wird nur hier benutzt und geschlossen.
+    unsafe {
+        let h = OpenProcess(SYNCHRONIZE, 0, pid);
+        if !h.is_null() {
+            WaitForSingleObject(h, 15_000);
+            CloseHandle(h);
+        }
+    }
+}
+
+fn hotkey_thread(layout: Layout, jobs: Sender<Job>, slot: EngineSlot, gate: Arc<DecodeGate>) {
+    let paths = Paths::new(&layout.home);
+    let config = Config::load(&paths.config());
+    let mut hotkey = WindowsHotkey::new();
+    let mut chords: Vec<(TriggerId, Chord)> = Vec::new();
+    for (id, key) in [(TriggerId::Primary, "trigger.primary"), (TriggerId::Secondary, "trigger.secondary")] {
+        let value = config.string(key);
+        if value.is_empty() {
+            continue;
+        }
+        match Chord::parse(&value).map_err(|e| e.to_string()).and_then(|c| hotkey.register(id, &c).map(|_| c).map_err(|e| e.to_string())) {
+            Ok(c) => chords.push((id, c)),
+            Err(e) => {
+                log(&layout.home, &format!("Taste {value}: {e}"));
+                ui::notify(&format!("Die Diktat-Taste „{value}“ lässt sich nicht einrichten ({e})."), true);
+            }
+        }
+    }
+    let Some(events) = hotkey.events() else { return };
+    let home = layout.home.clone();
+    let prefs = Box::new(move || {
+        let c = Config::load(&Paths::new(&home).config());
+        (c.string("mic"), c.bool("avoid-bluetooth-mic"), c.int("pre-roll"))
+    });
+    let source: session::EngineSource = Arc::new(move || slot.lock().unwrap().clone());
+    let mut session = Session::new(RecordingStore::new(paths.recordings()), audio::WasapiMic::new(prefs)).with_early(source, gate);
+    let mut held: Vec<u16> = Vec::new();
+
+    let release = |session: &mut Session<audio::WasapiMic>| {
+        // Das Fenster, in dem die Taste losgelassen wurde, ist das Ziel; die Pille selbst nimmt nie den Fokus.
+        let target = os::WinOs.foreground().map(Target::Window).unwrap_or(Target::None);
+        let released = session.release();
+        ui::set_recording(false);
+        match released {
+            Released::Idle | Released::TooShort => {}
+            Released::Ready(rec) => queue(&jobs, Job::Deliver(rec, target, session.take_early())),
+            Released::ReadyWithWarning(rec, warning) => {
+                ui::notify(&warning, true);
+                queue(&jobs, Job::Deliver(rec, target, session.take_early()));
+            }
+            Released::Failed(e) => {
+                log(&layout.home, &e);
+                ui::notify(&e, true);
+            }
+        }
+    };
+
+    loop {
+        match events.recv_timeout(Duration::from_millis(500)) {
+            Ok(ev) if ev.trigger == TriggerId::Appshot => {}
+            Ok(ev) if ev.pressed => {
+                if session.is_recording() {
+                    continue;
+                }
+                if RESTART.load(Ordering::SeqCst) {
+                    ui::notify("Tell startet gerade neu. Gleich wieder bereit.", false);
+                    continue;
+                }
+                match session.press() {
+                    Ok(()) => {
+                        held = chords.iter().find(|(id, _)| *id == ev.trigger).map(|(_, c)| held_vks(c)).unwrap_or_default();
+                        ui::set_recording(true);
+                    }
+                    Err(e) => {
+                        log(&layout.home, &e);
+                        ui::notify(&e, true);
+                    }
+                }
+            }
+            // AltGr+Q und ähnliche Tastenkombinationen: der Hook hat abgebrochen, es wird nichts zugestellt.
+            Ok(ev) if ev.cancelled => {
+                session.cancel();
+                ui::set_recording(false);
+            }
+            Ok(_) => release(&mut session),
+            // Loslassen verpasst (UAC-Abfrage, Sperrbildschirm): der physische Tastenzustand entscheidet.
+            Err(RecvTimeoutError::Timeout) => {
+                if session.is_recording() && !held.is_empty() && !os::WinOs::keys_down(&held) {
+                    release(&mut session);
+                }
+                if !session.is_recording() {
+                    let current = Config::load(&paths.config()).string("trigger.primary");
+                    if let Ok(c) = Chord::parse(&current) {
+                        if !chords.iter().any(|(id, old)| *id == TriggerId::Primary && old == &c) {
+                            if hotkey.register(TriggerId::Primary, &c).is_ok() {
+                                chords.retain(|(id, _)| *id != TriggerId::Primary);
+                                ui::set_hotkey_label(&chord_label(c.tokens()));
+                                chords.push((TriggerId::Primary, c));
+                            }
+                        }
+                    }
+                }
+                if RESTART.load(Ordering::SeqCst) && !session.is_recording() {
+                    restart(&layout.home);
+                    return;
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+}
+
+/// Installierte Fassung: eine Minute nach dem Start und dann täglich nach Updates sehen. Die Portable-Fassung geht nie von
+/// selbst ins Netz, dort sucht nur der Menüpunkt.
+fn update_thread(home: std::path::PathBuf) {
+    std::thread::sleep(Duration::from_secs(60));
+    loop {
+        match update::check_and_download(None) {
+            Ok(update::Checked::Downloaded(v)) => ui::notify(&format!("Tell {v} ist geladen und wird beim nächsten Start installiert."), true),
+            Ok(_) => {}
+            Err(e) => log(&home, &format!("Update: {e}")),
+        }
+        std::thread::sleep(Duration::from_secs(24 * 3600));
+    }
+}
+
+fn on_menu(action: ui::MenuAction, layout: &Layout, jobs: &Sender<Job>) {
+    let recordings = Paths::new(&layout.home).recordings();
+    match action {
+        ui::MenuAction::OpenApp => ui::open_app(),
+        ui::MenuAction::CopyLast => match latest_text(&recordings) {
+            Some(text) => match os::WinOs.write_clipboard(&text, false, None) {
+                Ok(_) => ui::notify("Das letzte Diktat liegt in der Zwischenablage (Strg+V).", false),
+                Err(e) => ui::notify(&e, false),
+            },
+            None => ui::notify("Im Verlauf steht noch kein Diktat.", false),
+        },
+        ui::MenuAction::OpenHistory => {
+            let _ = std::fs::create_dir_all(&recordings);
+            // SAFETY: nullterminierte Zeichenketten; öffnet den Ordner im Explorer.
+            unsafe {
+                ShellExecuteW(std::ptr::null_mut(), wide("open").as_ptr(), wide(&recordings.display().to_string()).as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL);
+            }
+        }
+        ui::MenuAction::CatchUp => queue(jobs, Job::CatchUp),
+        ui::MenuAction::CheckUpdates => {
+            ui::notify("Suche nach Updates …", false);
+            let home = layout.home.clone();
+            std::thread::spawn(move || {
+                let text = match update::check_and_download(None) {
+                    Ok(update::Checked::Downloaded(v)) => format!("Tell {v} ist geladen und wird beim nächsten Start installiert."),
+                    Ok(update::Checked::UpToDate(v)) => format!("Tell {v} ist aktuell."),
+                    Ok(update::Checked::NotPackaged) => "Diese Kopie von Tell stammt nicht aus einem Installationspaket und aktualisiert sich nicht selbst.".into(),
+                    Err(e) => {
+                        log(&home, &format!("Update: {e}"));
+                        "Die Update-Suche ist fehlgeschlagen. Bitte später noch einmal versuchen.".into()
+                    }
+                };
+                ui::notify(&text, false);
+            });
+        }
+        ui::MenuAction::Quit => ui::quit(),
+    }
+}
+
+/// SID des angemeldeten Benutzers (`S-1-5-21-…`)
+fn user_sid() -> Option<String> {
+    // SAFETY: Token und SID-Zeichenkette werden nach Gebrauch freigegeben; der Puffer ist auf 8 Byte ausgerichtet (TOKEN_USER).
+    unsafe {
+        let mut token: HANDLE = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return None;
+        }
+        let mut len = 0u32;
+        GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut len);
+        let mut buf = vec![0u64; (len as usize).div_ceil(8)];
+        let ok = len > 0 && GetTokenInformation(token, TokenUser, buf.as_mut_ptr().cast(), len, &mut len) != 0;
+        CloseHandle(token);
+        if !ok {
+            return None;
+        }
+        let user = &*(buf.as_ptr() as *const TOKEN_USER);
+        let mut text: *mut u16 = std::ptr::null_mut();
+        if ConvertSidToStringSidW(user.User.Sid, &mut text) == 0 || text.is_null() {
+            return None;
+        }
+        let n = (0..).take_while(|&i| *text.add(i) != 0).count();
+        let sid = String::from_utf16_lossy(std::slice::from_raw_parts(text, n));
+        LocalFree(text.cast());
+        Some(sid)
+    }
+}
+
+/// Läuft für diesen Benutzer und diesen Datenordner schon ein Tell? `Global\`, damit es auch über Anmeldesitzungen hinweg
+/// (Remotedesktop neben der Konsole) bei einem bleibt; geht das nicht, gilt die eigene Sitzung.
+fn instance_id(home: &Path) -> String {
+    paths::instance_name(&user_sid().unwrap_or_else(|| "ohne-sid".into()), home)
+}
+fn already_running(home: &Path) -> bool {
+    let name = instance_id(home);
+    for scope in ["Global", "Local"] {
+        // SAFETY: benannter Mutex; das Handle bleibt bis zum Prozessende offen und hält die Sperre.
+        let (handle, error) = unsafe {
+            let h = CreateMutexW(std::ptr::null(), 0, wide(&format!("{scope}\\{name}")).as_ptr());
+            (h, GetLastError())
+        };
+        if !handle.is_null() {
+            return error == ERROR_ALREADY_EXISTS;
+        }
+    }
+    false
+}
+
+pub fn main() -> i32 {
+    // Als Erstes, noch vor Velopack und allem anderen: DLLs nur noch aus System32 laden, nie aus dem Arbeitsverzeichnis, aus PATH
+    // oder neben einer Datei, die der Nutzer geöffnet hat (DLL-Planting). Tell liefert keine eigenen DLLs, die Erkennung ist statisch gelinkt.
+    // SAFETY: reiner Prozess-Schalter ohne Zeiger. Scheitert er (sehr altes Windows), bleibt es bei der Windows-Voreinstellung.
+    unsafe { windows_sys::Win32::System::LibraryLoader::SetDefaultDllDirectories(windows_sys::Win32::System::LibraryLoader::LOAD_LIBRARY_SEARCH_SYSTEM32) };
+    update::startup();
+    let args: Vec<String> = std::env::args().collect();
+    let layout = layout();
+    // Daten älterer Versionen aus dem Programmordner holen, bevor irgendetwas sie liest (die Deinstallation löscht ihn). Geht das
+    // nicht, startet Tell nicht: sonst lägen Aufnahmen dort, wo die nächste Deinstallation sie löscht.
+    let mut conflicts = 0;
+    if let Some(old) = paths::legacy_home(&layout, &|k| std::env::var(k).ok()) {
+        let list = |l: &[std::path::PathBuf]| l.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ");
+        match paths::migrate(&old, &layout.home) {
+            Ok(m) => {
+                if !m.moved.is_empty() {
+                    log(&layout.home, &format!("Daten aus {} umgezogen: {}", old.display(), list(&m.moved)));
+                }
+                if !m.conflicts.is_empty() {
+                    log(&layout.home, &format!("Beim Umzug doppelt (neu bleibt, alt liegt unter {}): {}", paths::CONFLICT_DIR, list(&m.conflicts)));
+                }
+                conflicts = m.conflicts.len();
+            }
+            Err(e) => {
+                let text = format!(
+                    "Tell kann die Daten der älteren Version nicht umziehen:\n{e}\n\nBeende alle laufenden Tell-Fenster (auch im Infobereich) und starte Tell neu. Es wurde nichts gelöscht."
+                );
+                log(&layout.home, &text.replace('\n', " "));
+                if args.len() > 1 {
+                    attach_console();
+                    let _ = writeln!(std::io::stderr(), "tell: {}", text.replace('\n', " "));
+                    return 1;
+                }
+                return fatal(&text);
+            }
+        }
+    }
+    if args.len() > 1 {
+        return cli(&args, &layout);
+    }
+
+    wait_for_previous();
+    if already_running(&layout.home) {
+        ui::activate_existing(&instance_id(&layout.home));
+        return 0;
+    }
+    let paths = Paths::new(&layout.home);
+    if let Err(e) = std::fs::create_dir_all(paths.recordings()) {
+        return fatal(&format!("Tell kann seinen Datenordner nicht anlegen:\n{}\n\n{e}", layout.home.display()));
+    }
+    // SAFETY: einmaliger Aufruf vor dem ersten Fenster.
+    unsafe {
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+    log(&layout.home, &format!("Start {} ({})", env!("CARGO_PKG_VERSION"), layout.mode.as_str()));
+
+    let config = Config::load(&paths.config());
+    let pending = RecordingStore::new(paths.recordings()).recover().map(|p| p.len()).unwrap_or(0);
+    let key = Chord::parse(&config.string("trigger.primary")).map(|c| chord_label(c.tokens())).unwrap_or_default();
+
+    let (jobs, job_rx) = channel();
+    let slot: EngineSlot = Arc::default();
+    let delivery_slot = slot.clone();
+    let gate: Arc<DecodeGate> = Arc::default();
+    let delivery_gate = gate.clone();
+    let platform = Arc::new(RpcPlatform { layout: layout.clone(), jobs: jobs.clone(), slot: slot.clone() });
+    let extensions = crate::server::Extensions {
+        meetings: Some(Arc::new(crate::extensions::MeetingsExtension::new(
+            &layout.home,
+            Arc::new(WinMeetingLauncher { slot: slot.clone() }),
+        ))),
+        sync: Some(Arc::new(crate::extensions::SyncExtension::new(
+            &layout.home,
+            Arc::new(WinSyncRunner),
+        ))),
+        clips: Some(Arc::new(crate::extensions::ClipsExtension::new(
+            &layout.home,
+            Arc::new(WinClipRuntime),
+        ))),
+    };
+    let app = crate::server::App::new(&layout.home, platform, extensions);
+    let open_on_start = !app.onboarding_done();
+    let server = match crate::server::Server::start(app) {
+        Ok(s) => s,
+        Err(e) => return fatal(&format!("Tell App: {e}")),
+    };
+    let menu_jobs = jobs.clone();
+    let menu_layout = layout.clone();
+    let start_layout = layout.clone();
+    ui::run(
+        instance_id(&layout.home),
+        server.url,
+        layout.home.clone(),
+        open_on_start,
+        format!("Tell: {key} halten und sprechen"),
+        config.string("hud-anchor"),
+        Box::new(move |action| on_menu(action, &menu_layout, &menu_jobs)),
+        move || {
+            ui::set_pending(pending);
+            let mut text = if pending > 0 {
+                format!("Tell läuft. {pending} Diktate sind noch offen (Tray-Menü → Offene Diktate nachholen).")
+            } else {
+                format!("Tell läuft. {key} halten und sprechen.")
+            };
+            if conflicts > 0 {
+                text.push_str(&format!(" Beim Umzug lagen {conflicts} Dateien doppelt vor; die älteren liegen in TellData\\{}.", paths::CONFLICT_DIR));
+            }
+            ui::notify(&text, false);
+            let l = start_layout.clone();
+            std::thread::spawn(move || delivery_thread(job_rx, l, delivery_slot, delivery_gate));
+            let l = start_layout.clone();
+            std::thread::spawn(move || hotkey_thread(l, jobs, slot, gate));
+            if start_layout.mode == Mode::Installed {
+                let home = start_layout.home.clone();
+                std::thread::spawn(move || update_thread(home));
+            }
+        },
+    );
+    if RESTART.load(Ordering::SeqCst) {
+        // Der hängende Erkennungs-Thread steckt in der C++-Bibliothek; normales Beenden räumt sie auf, während er noch
+        // rechnet. Alle Aufnahmen sind auf der Platte, der neue Prozess wartet schon.
+        // SAFETY: beendet nur den eigenen Prozess.
+        unsafe { TerminateProcess(GetCurrentProcess(), 0) };
+    }
+    0
+}
+
+struct RpcPlatform {
+    layout: Layout,
+    jobs: Sender<Job>,
+    slot: EngineSlot,
+}
+impl crate::server::Platform for RpcPlatform {
+    fn status(&self) -> serde_json::Value {
+        let mut value = ui::rpc_status();
+        let loaded = self.slot.lock().unwrap().is_some();
+        let portable = self.layout.mode == Mode::Portable;
+        value["modelLoaded"] = serde_json::json!(loaded);
+        value["engineReady"] = serde_json::json!(loaded);
+        value["portable"] = serde_json::json!(portable);
+        value["mode"] = serde_json::json!(if portable { "portable" } else { "installed" });
+        value["update"] = serde_json::json!({
+            "state": if portable { "manual" } else { "uptodate" },
+            "version": env!("CARGO_PKG_VERSION"),
+        });
+        value
+    }
+    fn copy(&self, text: &str) -> Result<(), crate::server::RpcError> {
+        os::WinOs
+            .write_clipboard(text, false, None)
+            .map(|_| ())
+            .map_err(crate::server::RpcError::failed)
+    }
+    fn recover(&self) -> Result<(), crate::server::RpcError> {
+        ui::busy_started();
+        self.jobs.send(Job::CatchUp).map_err(|_| {
+            ui::busy_finished();
+            crate::server::RpcError::failed("Recovery worker unavailable")
+        })
+    }
+    fn mics(&self) -> crate::server::RpcResult {
+        audio::list_mics()
+            .map(|v| {
+                let mics: Vec<_> = v
+                    .into_iter()
+                    .map(|m| {
+                        serde_json::json!({
+                            "id": m.id,
+                            "name": m.name,
+                            "bluetooth": m.bluetooth,
+                            "default": m.default,
+                            "isDefault": m.default,
+                        })
+                    })
+                    .collect();
+                serde_json::json!({"ok": true, "mics": mics})
+            })
+            .map_err(crate::server::RpcError::failed)
+    }
+    fn mic_level(&self) -> crate::server::RpcResult {
+        let config = Config::load(&Paths::new(&self.layout.home).config());
+        let _com = wasapi::initialize_mta().ok();
+        struct Com;
+        impl Drop for Com {
+            fn drop(&mut self) {
+                unsafe { windows::Win32::System::Com::CoUninitialize() }
+            }
+        }
+        let _guard = _com.map(|_| Com);
+        let result = (|| -> Result<f32, String> {
+            let mics = audio::list_mics()?;
+            let mic = config.string("mic");
+            let selected = tell_core::platform::mic::choose_mic(
+                &mics,
+                Some(mic.as_str()).filter(|v| !v.is_empty()),
+                config.bool("avoid-bluetooth-mic"),
+            )
+            .map_err(|e| e.to_string())?;
+            let en = wasapi::DeviceEnumerator::new().map_err(|e| e.to_string())?;
+            let device = en.get_device(&selected.id).map_err(|e| e.to_string())?;
+            device
+                .get_audiometerinformation()
+                .and_then(|m| m.get_peak_value())
+                .map_err(|e| e.to_string())
+        })();
+        result
+            .map(|v| serde_json::json!({"level":v,"available":true}))
+            .map_err(crate::server::RpcError::failed)
+    }
+    fn autostart(&self) -> Result<bool, crate::server::RpcError> {
+        autostart::enabled().map_err(|e| crate::server::RpcError::failed(e.to_string()))
+    }
+    fn set_autostart(&self, on: bool) -> Result<(), crate::server::RpcError> {
+        autostart::set(on).map_err(|e| crate::server::RpcError::failed(e.to_string()))
+    }
+    fn update(&self) -> crate::server::RpcResult {
+        update::check_and_download(None)
+            .map(|c| match c {
+                update::Checked::NotPackaged => serde_json::json!({"state":"notPackaged"}),
+                update::Checked::UpToDate(v) => serde_json::json!({"state":"upToDate","version":v}),
+                update::Checked::Downloaded(v) => {
+                    serde_json::json!({"state":"downloaded","version":v})
+                }
+            })
+            .map_err(crate::server::RpcError::failed)
+    }
+    fn feedback(&self, body: &serde_json::Value) -> crate::server::RpcResult {
+        let mut enriched = body.clone();
+        if enriched["includeDiagnostics"].as_bool() == Some(true)
+            && enriched.get("diagnostics").is_none()
+        {
+            let pending = RecordingStore::new(Paths::new(&self.layout.home).recordings())
+                .pending()
+                .len();
+            let mic_count = audio::list_mics().map(|m| m.len()).unwrap_or(0);
+            let loaded = self.slot.lock().unwrap().is_some();
+            let portable = self.layout.mode == Mode::Portable;
+            let auto = autostart::enabled().unwrap_or(false);
+            enriched["diagnostics"] = serde_json::json!({
+                "pendingCount": pending,
+                "micCount": mic_count,
+                "modelLoaded": loaded,
+                "portable": portable,
+                "autostart": auto,
+            });
+        }
+        crate::feedback::send(&enriched)
+    }
+}
+
+struct WinActiveMeeting {
+    id: String,
+    title: String,
+    started: f64,
+    privacy: crate::meetings::MeetingPrivacy,
+    capture: crate::loopback::LoopbackCapture,
+    slot: EngineSlot,
+}
+
+impl crate::extensions::ActiveMeetingHandle for WinActiveMeeting {
+    fn id(&self) -> &str {
+        &self.id
+    }
+    fn title(&self) -> &str {
+        &self.title
+    }
+    fn started(&self) -> f64 {
+        self.started
+    }
+    fn privacy(&self) -> crate::meetings::MeetingPrivacy {
+        self.privacy
+    }
+    fn levels(&self) -> (f32, f32, Option<String>) {
+        let st = self.capture.status();
+        (st.mic_level, st.sys_level, st.warning)
+    }
+    fn mark(&mut self, text: String) -> Result<(), String> {
+        self.capture.mark(text)
+    }
+    fn stop(self: Box<Self>) -> Result<(crate::meetings::Meeting, Option<String>), String> {
+        let engine = self.slot.lock().unwrap().clone();
+        self.capture.stop(engine.as_ref())
+    }
+}
+
+struct WinMeetingLauncher {
+    slot: EngineSlot,
+}
+
+impl crate::extensions::MeetingLauncher for WinMeetingLauncher {
+    fn start(
+        &self,
+        session: crate::meetings::MeetingSession,
+    ) -> Result<Box<dyn crate::extensions::ActiveMeetingHandle>, String> {
+        let id = session.meeting().id.clone();
+        let title = session.meeting().title.clone();
+        let started = session.meeting().started;
+        let privacy = session.meeting().privacy;
+        let capture = crate::loopback::LoopbackCapture::start(session)?;
+        Ok(Box::new(WinActiveMeeting {
+            id,
+            title,
+            started,
+            privacy,
+            capture,
+            slot: self.slot.clone(),
+        }))
+    }
+}
+
+struct WinSyncRunner;
+
+impl crate::extensions::SyncRunner for WinSyncRunner {
+    fn run_once(
+        &self,
+        home: &Path,
+        pairing: &crate::sync::SyncPairing,
+    ) -> Result<crate::sync::SyncReport, String> {
+        let relay =
+            crate::sync::RelayClient::new(pairing, crate::sync::WinHttp).map_err(|e| e.to_string())?;
+        crate::sync::sync_once(home, &relay).map_err(|e| e.to_string())
+    }
+}
+
+struct WinClipRuntime;
+
+impl crate::extensions::ClipRuntime for WinClipRuntime {
+    fn capture(&self, mode: &str) -> Result<(String, Vec<u8>), String> {
+        let target = if mode == "window" {
+            crate::capture::CaptureTarget::ForegroundWindow
+        } else {
+            crate::capture::CaptureTarget::PrimaryScreen
+        };
+        let shot = crate::capture::capture(target).map_err(|e| e.to_string())?;
+        let png = shot.png().map_err(|e| e.to_string())?;
+        Ok((shot.window_title, png))
+    }
+    fn copy_clip(&self, markdown: &str, _png_path: &Path) -> Result<(), String> {
+        os::WinOs
+            .write_clipboard(markdown, false, None)
+            .map(|_| ())
+    }
+}

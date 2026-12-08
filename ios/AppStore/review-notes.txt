@@ -1,0 +1,43 @@
+ENGLISH
+
+Tell needs no account and no demo login. Once the speech model is set up, dictation and meetings work offline.
+
+WHY TELL ASKS FOR THESE PERMISSIONS
+- Microphone and speech recognition: dictation and meeting transcripts. Speech is processed on the iPhone and never sent to a server.
+- Keyboard "Allow Full Access": iOS gives a keyboard no microphone without it. Tell also uses it to paste the dictated text back and to offer the clipboard on the keyboard. Typing works without Full Access. Keystrokes and dictated text are not sent anywhere.
+- Local network (optional): only asked when the user pairs their own Mac for direct sync over Wi-Fi (Bonjour, _tell-sync._tcp).
+- Calendar (optional): only asked after tapping "Verbinden" in the Meetings tab. Tell reads the current event to suggest a title and participants. It never writes to the calendar.
+- Camera (optional): scans the QR code that pairs the user's own Mac.
+- Background audio: keeps a recording the user started running while the screen is locked. A recording never starts by itself.
+
+TEST IN TWO MINUTES
+1. Dictate in the app: open Tell and go through the short setup. In the "Verlauf" (history) tab, tap "Diktieren" at the top, say a sentence and tap "Fertig" to finish. The text appears in the history. If the button says "Einrichten", tap it once first: Tell then prepares the on-device speech model, a one-time download.
+2. Turn on the keyboard: Settings > General > Keyboard > Keyboards > Add New Keyboard > Tell, then turn on "Allow Full Access". Open Notes, switch to the Tell keyboard with the globe key, tap the Tell key and speak. On iOS 26 and later the keyboard dictates by itself and never opens another app. On iOS 18 it asks the user to dictate in the Tell app.
+3. Record a meeting: in the "Meetings" tab tap "Starten", speak for about 30 seconds, tap "Stopp". The transcript and summary appear in the meeting. Choosing "Lokal" before starting keeps that meeting on this iPhone only; it is never synced.
+4. Device sync is optional and off by default. Testing it needs a Mac running Tell, so it can be skipped.
+
+NETWORK
+Tell goes online only for the optional speech model download (Hugging Face) and for the optional device sync. Sync data is end-to-end encrypted on the iPhone with Apple CryptoKit before it leaves the device. The relay (sync.usetell.app) stores a random vault ID, an access check value and the encrypted packets with their size and time. There is no iCloud requirement, no account, no ads, no analytics and no crash SDK.
+
+Parts of the interface are in German.
+
+DEUTSCH
+
+Tell braucht kein Konto und keinen Demo-Login. Sobald das Sprachmodell eingerichtet ist, funktionieren Diktat und Meetings auch offline.
+
+WARUM TELL DIESE BERECHTIGUNGEN BRAUCHT
+- Mikrofon und Spracherkennung: Diktat und Meeting-Transkripte. Die Sprache wird auf dem iPhone verarbeitet und nie an einen Server geschickt.
+- Tastatur „Vollen Zugriff erlauben“: Ohne diese Freigabe gibt iOS einer Tastatur kein Mikrofon. Tell nutzt sie außerdem, um den diktierten Text einzufügen und die Zwischenablage auf der Tastatur anzubieten. Tippen geht auch ohne vollen Zugriff. Tastenanschläge und Diktate werden nirgends hingeschickt.
+- Lokales Netzwerk (optional): wird erst abgefragt, wenn jemand den eigenen Mac für den direkten Abgleich im WLAN koppelt (Bonjour, _tell-sync._tcp).
+- Kalender (optional): erst nach Tippen auf „Verbinden“ im Tab Meetings. Tell liest den aktuellen Termin, um Titel und Teilnehmer vorzuschlagen, und schreibt nie in den Kalender.
+- Kamera (optional): scannt den QR-Code zum Koppeln des eigenen Macs.
+- Hintergrund-Audio: hält eine selbst gestartete Aufnahme bei gesperrtem Bildschirm aktiv. Eine Aufnahme startet nie von selbst.
+
+IN ZWEI MINUTEN TESTEN
+1. In der App diktieren: Tell öffnen und die kurze Einrichtung durchgehen. Im Tab „Verlauf“ oben auf „Diktieren“ tippen, einen Satz sagen und zum Beenden auf „Fertig“ tippen. Der Text steht danach im Verlauf. Steht auf dem Knopf „Einrichten“, zuerst einmal darauf tippen: Tell bereitet dann das Sprachmodell auf dem Gerät vor, ein einmaliger Download.
+2. Tastatur einschalten: Einstellungen > Allgemein > Tastatur > Tastaturen > Tastatur hinzufügen > Tell, dann „Vollen Zugriff erlauben“. In Notizen mit der Globus-Taste zur Tell-Tastatur wechseln, auf die Tell-Taste tippen und sprechen. Ab iOS 26 diktiert die Tastatur selbst und öffnet keine andere App. Unter iOS 18 bittet sie, in der Tell-App zu diktieren.
+3. Meeting aufnehmen: im Tab „Meetings“ auf „Starten“ tippen, etwa 30 Sekunden sprechen, „Stopp“ tippen. Transkript und Zusammenfassung erscheinen im Meeting. Wer vor dem Start „Lokal“ wählt, behält dieses Meeting nur auf diesem iPhone, es wird nie abgeglichen.
+4. Der Geräte-Sync ist optional und standardmäßig aus. Zum Testen braucht er einen Mac mit Tell und kann übersprungen werden.
+
+NETZ
+Online geht Tell nur für den optionalen Download des Sprachmodells (Hugging Face) und für den optionalen Geräte-Sync. Sync-Daten werden auf dem iPhone mit Apple CryptoKit Ende-zu-Ende verschlüsselt, bevor sie das Gerät verlassen. Das Relay (sync.usetell.app) speichert eine zufällige Tresor-ID, einen Prüfwert für den Zugang und die verschlüsselten Pakete mit Größe und Zeitpunkt. Tell braucht kein iCloud und kein Konto und enthält keine Werbung, keine Analyse und kein Absturz-SDK.

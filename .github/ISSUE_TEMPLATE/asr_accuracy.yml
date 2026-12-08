@@ -1,0 +1,60 @@
+name: Recognition accuracy
+description: Tell misheard, misspelled or mangled what you said.
+labels: ["asr-accuracy"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please paraphrase or use a harmless test sentence. **Do not upload real recordings or private transcripts.**
+        Tip: many recurring errors are fixed instantly by adding the word to your dictionary
+        (`tell dictionary add <term> --alias "<what Tell heard>"`).
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform
+      options: [macOS, iOS, Windows, Linux]
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Tell version
+    validations:
+      required: true
+  - type: input
+    id: language
+    attributes:
+      label: Spoken language(s)
+      placeholder: "German with English tech terms"
+    validations:
+      required: true
+  - type: input
+    id: said
+    attributes:
+      label: What you said
+      placeholder: "Deploy the fix to Vercel."
+    validations:
+      required: true
+  - type: input
+    id: got
+    attributes:
+      label: What Tell wrote
+      placeholder: "Deploy the fix to for sell."
+    validations:
+      required: true
+  - type: dropdown
+    id: mic
+    attributes:
+      label: Microphone
+      options: [Built-in, USB, Bluetooth headset, AirPods, Other]
+  - type: dropdown
+    id: frequency
+    attributes:
+      label: How often
+      options: [Every time, Often, Once]
+  - type: checkboxes
+    id: dictionary
+    attributes:
+      label: Dictionary
+      options:
+        - label: The word is already in my dictionary

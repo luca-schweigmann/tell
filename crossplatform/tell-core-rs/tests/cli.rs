@@ -1,0 +1,791 @@
+//! Agent-CLI-Vertrag (D-014): Parsing, JSON-Schlüssel, Fehlerpfade, Roundtrips. Läuft ohne System: Umgebung, Befehle
+//! (`pactl`, `hyprctl` …) und Dateiprüfungen sind gefälscht, alle Daten liegen in einem temporären `TELL_HOME`.
+
+use serde_json::{json as j, Value};
+use std::io::{self, BufRead, Cursor, Write};
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use tell_core::cli::{run, Ctx, Outcome, Probe};
+use tell_core::platform::runner::{CmdOutput, ScriptedRunner};
+use tell_core::platform::{Chord, TriggerId};
+
+struct FakeProbe {
+    uinput: bool,
+    /// Ergebnis eines X11-Probegriffs
+    x11: Result<(), String>,
+    /// Was der laufende Dienst über seine Diktat-Taste meldet
+    daemon: Option<(bool, String)>,
+    terminal: bool,
+    input: Option<String>,
+    output: Arc<Mutex<Vec<u8>>>,
+}
+impl Default for FakeProbe {
+    fn default() -> Self {
+        Self { uinput: true, x11: Ok(()), daemon: None, terminal: false, input: None, output: Arc::new(Mutex::new(vec![])) }
+    }
+}
+struct TestWriter(Arc<Mutex<Vec<u8>>>);
+impl Write for TestWriter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().write(bytes)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+impl Probe for FakeProbe {
+    fn is_terminal(&self) -> bool {
+        self.terminal
+    }
+    fn stdio(&self) -> Option<(Box<dyn BufRead>, Box<dyn Write>)> {
+        Some((Box::new(Cursor::new(self.input.clone()?.into_bytes())), Box::new(TestWriter(self.output.clone()))))
+    }
+    fn daemon_hotkey(&self, _socket: &Path) -> Option<(bool, String)> {
+        self.daemon.clone()
+    }
+    fn x11_grab(&self, chords: &[(TriggerId, Chord)]) -> Result<(), String> {
+        assert!(!chords.is_empty(), "geprüft werden die eingestellten Tasten");
+        self.x11.clone()
+    }
+    fn exists(&self, p: &str) -> bool {
+        p == "/dev/uinput" && self.uinput
+    }
+    fn writable(&self, p: &str) -> bool {
+        p == "/dev/uinput" && self.uinput
+    }
+    fn socket_alive(&self, _p: &Path) -> bool {
+        false
+    }
+}
+
+const PACTL: &str = "Source #51\n\tName: alsa_input.pci-0000_00_1f.3.analog-stereo\n\tDescription: Built-in Audio Analog Stereo\n\tMonitor of Sink: n/a\n\nSource #77\n\tName: bluez_input.AA_BB.0\n\tDescription: WH-1000XM5\n\tMonitor of Sink: n/a\n\tProperties:\n\t\tdevice.bus = \"bluetooth\"\n";
+
+/// Mit `pw-record` als Aufnahmeprogramm, wie auf jedem PipeWire-System
+fn pactl_runner(installed: &[&str]) -> Arc<ScriptedRunner> {
+    let mut installed = installed.to_vec();
+    installed.push("pw-record");
+    tools_runner(&installed)
+}
+
+fn tools_runner(installed: &[&str]) -> Arc<ScriptedRunner> {
+    Arc::new(ScriptedRunner::new(installed, |c| {
+        Ok(match (c.program.as_str(), c.args.first().map(String::as_str)) {
+            ("pactl", Some("list")) => CmdOutput::ok(PACTL),
+            ("pactl", Some("get-default-source")) => CmdOutput::ok("bluez_input.AA_BB.0\n"),
+            ("pw-record", Some("--help")) => CmdOutput::ok("  --raw  rohe Samples\n"),
+            _ => CmdOutput::default(),
+        })
+    }))
+}
+
+fn ctx_with(home: &Path, os: &str, env: &[(&str, &str)], runner: Arc<ScriptedRunner>) -> Ctx {
+    let mut m: HashMap<String, String> = env.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+    m.insert("TELL_HOME".into(), home.display().to_string());
+    Ctx {
+        env: Box::new(move |k| m.get(k).cloned()),
+        os: os.into(),
+        arch: "x86_64".into(),
+        runner,
+        probe: Box::new(FakeProbe::default()),
+        tell_exe: "/usr/bin/tell".into(),
+        bundle_dir: None,
+    }
+}
+
+fn linux_ctx(home: &Path) -> Ctx {
+    ctx_with(home, "linux", &[("HYPRLAND_INSTANCE_SIGNATURE", "x"), ("WAYLAND_DISPLAY", "wayland-1")], pactl_runner(&["wtype", "wl-copy", "wl-paste", "hyprctl", "pactl"]))
+}
+
+fn tell(ctx: &Ctx, args: &[&str]) -> Outcome {
+    let mut v = vec!["tell".to_string()];
+    v.extend(args.iter().map(|s| s.to_string()));
+    run(&v, ctx)
+}
+
+fn json(o: &Outcome) -> Value {
+    serde_json::from_str(&o.stdout).unwrap_or_else(|e| panic!("kein JSON ({e}): {:?}\nstderr: {}", o.stdout, o.stderr))
+}
+
+fn ok_json(ctx: &Ctx, args: &[&str]) -> Value {
+    let o = tell(ctx, args);
+    assert_eq!(o.code, 0, "{args:?}: {} {}", o.stdout, o.stderr);
+    let v = json(&o);
+    assert_eq!(v["ok"], true, "{args:?}");
+    v
+}
+
+fn err_json(ctx: &Ctx, args: &[&str], exit: i32, code: &str) -> Value {
+    let o = tell(ctx, args);
+    assert_eq!(o.code, exit, "{args:?}: {} {}", o.stdout, o.stderr);
+    let v = json(&o);
+    assert_eq!(v["ok"], false, "{args:?}");
+    assert_eq!(v["error"]["code"], code, "{args:?}: {v}");
+    assert!(v["error"]["message"].as_str().map(|m| !m.is_empty()).unwrap_or(false));
+    v
+}
+
+fn keys(v: &Value) -> Vec<&str> {
+    let mut k: Vec<&str> = v.as_object().expect("Objekt").keys().map(String::as_str).collect();
+    k.sort();
+    k
+}
+
+// MARK: Parsing und Hilfe
+
+#[test]
+fn every_subcommand_has_help_and_json() {
+    let home = tempfile::tempdir().unwrap();
+    let ctx = linux_ctx(home.path());
+    let leaves: Vec<Vec<&str>> = vec![
+        vec!["status"], vec!["doctor"], vec!["setup"], vec!["onboard"], vec!["mcp-config"], vec!["mcp"], vec!["config", "list"], vec!["config", "get"], vec!["config", "set"], vec!["trigger", "list"],
+        vec!["trigger", "set"], vec!["mic", "list"], vec!["mic", "set"], vec!["dictionary", "list"], vec!["dictionary", "add"],
+        vec!["dictionary", "remove"], vec!["snippet", "list"], vec!["snippet", "add"], vec!["snippet", "remove"], vec!["postprocess"],
+        vec!["transcribe"], vec!["recover"],
+    ];
+    for leaf in leaves {
+        let mut args = leaf.clone();
+        args.push("--help");
+        let o = tell(&ctx, &args);
+        assert_eq!(o.code, 0, "{leaf:?}: {}", o.stderr);
+        assert!(o.stdout.contains("--json"), "{leaf:?} zeigt --json nicht:\n{}", o.stdout);
+        assert!(o.stdout.contains("Usage:"), "{leaf:?}");
+    }
+    let o = tell(&ctx, &["--help"]);
+    assert!(o.stdout.contains("Exit-Codes"));
+    assert_eq!(tell(&ctx, &["--version"]).code, 0);
+}
+
+#[test]
+fn usage_errors_exit_2_with_json_error_when_asked() {
+    let home = tempfile::tempdir().unwrap();
+    let ctx = linux_ctx(home.path());
+    err_json(&ctx, &["bogus", "--json"], 2, "usage");
+    err_json(&ctx, &["config", "set", "only-key", "--json"], 2, "usage");
+    let o = tell(&ctx, &["postprocess"]);
+    assert_eq!(o.code, 2);
+    assert!(o.stdout.is_empty() && o.stderr.contains("--text"), "{}", o.stderr);
+}
+
+// MARK: Onboarding / MCP
+
+#[test]
+fn setup_learns_mauritz_and_persists_swift_compatible_glossary_and_config() {
+    let home = tempfile::tempdir().unwrap();
+    let ctx = linux_ctx(home.path());
+    // Andere Einstellungen und bestehende Begriffe bleiben erhalten.
+    ok_json(&ctx, &["config", "set", "num-threads", "4", "--json"]);
+    ok_json(&ctx, &["dictionary", "add", "Supabase", "--json"]);
+    let args = ["setup", "--word", "Mauritz", "--alias", "Moritz", "--hotkey", "f9", "--json"];
+    let first = ok_json(&ctx, &args);
+    assert_eq!(keys(&first), vec!["config", "doctor_ok", "features", "learned", "mcp_command", "ok"]);
+    assert_eq!(first["learned"], j!({"term": "Mauritz", "aliases": ["moritz"]}));
+    assert_eq!(first["config"], j!({"trigger.primary": "f9", "style": "auto", "avoid-bluetooth-mic": true}));
+    assert_eq!(first["doctor_ok"], false, "Modell fehlt im Test");
+    assert_eq!(first["features"].as_array().unwrap().len(), 5);
+    assert_eq!(first["mcp_command"], "tell mcp-config --json");
+
+    let path = home.path().join("data/glossary.json");
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), j!({"terms": ["Supabase", "Mauritz"], "aliases": {"moritz": "Mauritz"}}));
+    assert!(text.starts_with("{\n  \"aliases\" : {\n    \"moritz\" : \"Mauritz\"\n  }"));
+    let config = std::fs::read_to_string(home.path().join("config.json")).unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&config).unwrap(), j!({"num-threads": 4, "trigger.primary": "f9"}));
+    assert_eq!(ok_json(&ctx, &args), first);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+    assert_eq!(std::fs::read_to_string(home.path().join("config.json")).unwrap(), config);
+    assert_eq!(ok_json(&ctx, &["postprocess", "--text", "ich heiße Moritz", "--json"])["text"], "ich heiße Mauritz");
+
+    let second = ok_json(&ctx, &["onboard", "--name", "Luca", "--style", "raw", "--json"]);
+    assert_eq!(second["config"]["style"], "raw");
+    assert_eq!(ok_json(&ctx, &["config", "get", "style", "--json"])["value"], "raw");
+    assert_eq!(second["learned"]["aliases"], j!([]));
+}
+
+#[test]
+fn setup_summary_does_not_mutate_or_read_stdin_and_invalid_args_are_rejected() {
+    let home = tempfile::tempdir().unwrap();
+    let ctx = linux_ctx(home.path());
+    let summary = tell(&ctx, &["setup"]);
+    assert_eq!(summary.code, 0);
+    assert!(summary.stdout.contains("Schritt 1"));
+    assert!(summary.stdout.contains("Wie heißt du"));
+    assert!(summary.stdout.contains("Schritt 3"));
+    assert!(summary.stdout.contains("Bluetooth-Schutz"));
+    assert!(summary.stdout.contains("Meetings & Clips"));
+    assert!(summary.stdout.contains("noch nicht im Linux/Rust-Kern"));
+    let json_summary = ok_json(&ctx, &["setup", "--json"]);
+    assert_eq!(json_summary["learned"], j!({"term": null, "aliases": []}));
+    err_json(&ctx, &["setup", "--word", "Mauritz", "--alias", "", "--hotkey", "f9", "--json"], 2, "invalid_alias");
+    err_json(&ctx, &["setup", "--word", "Mauritz", "--hotkey", "none", "--json"], 2, "invalid_value");
+    err_json(&ctx, &["setup", "--word", "Mauritz", "--style", "falsch", "--json"], 2, "usage");
+    err_json(&ctx, &["setup", "--alias", "Moritz", "--json"], 2, "usage");
+    assert!(!home.path().join("config.json").exists());
+    assert!(!home.path().join("data/glossary.json").exists());
+
+    ok_json(&ctx, &["trigger", "set", "secondary", "f9", "--json"]);
+    err_json(&ctx, &["setup", "--word", "Mauritz", "--hotkey", "f9", "--json"], 2, "chord_in_use");
+    assert!(!home.path().join("data/glossary.json").exists());
+}
+
+#[test]
+fn setup_interactive_wizard_and_json_bypass() {
+    let home = tempfile::tempdir().unwrap();
+    let mut ctx = linux_ctx(home.path());
+    let output = Arc::new(Mutex::new(vec![]));
+    ctx.probe = Box::new(FakeProbe {
+        terminal: true, input: Some("f9\nlight\nMauritz\nMoritz\n".into()), output: output.clone(), ..Default::default()
+    });
+    let summary = ok_json(&ctx, &["setup", "--json"]);
+    assert_eq!(summary["learned"]["term"], Value::Null);
+    assert!(output.lock().unwrap().is_empty(), "JSON enthält keine Prompts");
+    let wizard = tell(&ctx, &["onboard"]);
+    assert_eq!(wizard.code, 0, "{}", wizard.stderr);
+    let prompts = String::from_utf8(output.lock().unwrap().clone()).unwrap();
+    assert!(prompts.contains("Schritt 1"));
+    assert!(prompts.contains("Wie heißt du"));
+    assert!(prompts.contains("Gehört als"));
+    assert!(wizard.stdout.contains("Gemerkt — weitere Wörter jederzeit"));
+    assert!(wizard.stdout.contains("Schritt 3"));
+    assert_eq!(ok_json(&ctx, &["config", "get", "style", "--json"])["value"], "light");
+    assert_eq!(ok_json(&ctx, &["dictionary", "list", "--json"])["aliases"], j!([{"heard": "moritz", "fixed": "Mauritz"}]));
+
+    let before = std::fs::read(home.path().join("config.json")).unwrap();
+    ctx.probe = Box::new(FakeProbe { terminal: true, input: Some("f10\n".into()), ..Default::default() });
+    let eof = tell(&ctx, &["setup"]);
+    assert_eq!(eof.code, 1);
+    assert_eq!(std::fs::read(home.path().join("config.json")).unwrap(), before);
+}
+
+#[test]
+fn mcp_config_returns_launchable_stdio_config_and_cli_overview() {
+    let home = tempfile::tempdir().unwrap();
+    let ctx = linux_ctx(home.path());
+    let v = ok_json(&ctx, &["mcp-config", "--json"]);
+    assert_eq!(v["mcpServers"]["tell"]["command"], "/usr/bin/tell");
+    assert_eq!(v["mcpServers"]["tell"]["args"], j!(["mcp"]));
+    assert_eq!(v["mcpServers"]["tell"]["env"]["TELL_HOME"], home.path().display().to_string());
+    assert_eq!(v["cli"].as_array().unwrap().len(), 7);
+    assert!(v["cli"].as_array().unwrap().contains(&j!("tell setup --json")));
+    let human = tell(&ctx, &["mcp-config"]);
+    assert_eq!(human.code, 0);
+    assert!(human.stdout.contains("[mcp_servers.tell]"));
+    assert!(human.stdout.contains("Antigravity"));
+    assert!(!home.path().join("config.json").exists());
+    let metadata = ok_json(&ctx, &["mcp", "--json"]);
+    assert_eq!(metadata["transport"], "stdio");
+    assert_eq!(metadata["tools"].as_array().unwrap().len(), 5);
+}
+
+#[test]
+fn mcp_stdio_handshake_calls_errors_and_privacy() {
+    let home = tempfile::tempdir().unwrap();
+    let mut ctx = linux_ctx(home.path());
+    ok_json(&ctx, &["snippet", "add", "Signatur", "PRIVATE_SNIPPET_CONTENT", "--json"]);
+    let messages = [
+        j!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}}),
+        j!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        j!({"jsonrpc": "2.0", "id": "list", "method": "tools/list"}),
+        j!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "dictionary_add", "arguments": {"term": "Mauritz", "heard": "Moritz"}}}),
+        j!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "dictionary_list"}}),
+        j!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "snippets_list"}}),
+        j!({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "status"}}),
+        j!({"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "doctor"}}),
+        j!({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "dictionary_add", "arguments": {"term": ""}}}),
+        j!({"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "recover"}}),
+        j!({"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "dictionary_add", "arguments": {"term": 123}}}),
+        j!({"jsonrpc": "2.0", "method": "tools/call", "params": {"name": "dictionary_add", "arguments": {"term": "Notification"}}}),
+        j!({"jsonrpc": "2.0", "id": 10, "method": "ping"}),
+    ];
+    let input = messages.iter().map(Value::to_string).collect::<Vec<_>>().join("\n") + "\ninvalid json\n";
+    let output = Arc::new(Mutex::new(vec![]));
+    ctx.probe = Box::new(FakeProbe { input: Some(input), output: output.clone(), ..Default::default() });
+    let result = tell(&ctx, &["mcp"]);
+    assert_eq!(result.code, 0, "{}", result.stderr);
+    assert!(result.stdout.is_empty() && result.stderr.is_empty());
+    let text = String::from_utf8(output.lock().unwrap().clone()).unwrap();
+    assert!(!text.contains("PRIVATE_SNIPPET_CONTENT"));
+    let responses: Vec<Value> = text.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    assert_eq!(responses.len(), 12);
+    let by_id = |id: Value| responses.iter().find(|r| r["id"] == id).unwrap_or_else(|| panic!("ID {id} fehlt"));
+    let payload = |id: i32| -> Value {
+        serde_json::from_str(by_id(j!(id))["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+    };
+    assert_eq!(by_id(j!(1))["result"]["protocolVersion"], "2025-03-26");
+    assert_eq!(by_id(j!("list"))["result"]["tools"].as_array().unwrap().len(), 5);
+    assert_eq!(payload(2)["ok"], true);
+    assert_eq!(payload(3)["terms"], j!(["Mauritz"]));
+    assert_eq!(payload(3)["aliases"], j!([{"heard": "moritz", "fixed": "Mauritz"}]));
+    assert_eq!(payload(4)["count"], 1);
+    assert!(payload(4)["triggers"].as_array().unwrap()[0].as_str().unwrap().eq_ignore_ascii_case("signatur"));
+    assert_eq!(payload(5)["ok"], true);
+    assert_eq!(payload(6)["ok"], false, "Modell fehlt");
+    assert_eq!(by_id(j!(6))["result"]["isError"], true);
+    assert_eq!(payload(7)["error"]["code"], "invalid_term");
+    assert_eq!(by_id(j!(8))["error"]["code"], -32602);
+    assert_eq!(by_id(j!(9))["error"]["code"], -32602);
+    assert_eq!(by_id(j!(10))["result"], j!({}));
+    assert_eq!(by_id(Value::Null)["error"]["code"], -32700);
+    assert_eq!(ok_json(&ctx, &["dictionary", "list", "--json"])["terms"], j!(["Mauritz"]));
+}
+
+// MARK: config
+
+#[test]
+fn config_defaults_and_set_get_roundtrip() {
+    let home = tempfile::tempdir().unwrap();
+    let ctx = linux_ctx(home.path());
+    let list = ok_json(&ctx, &["config", "list", "--json"]);
+    assert_eq!(keys(&list), vec!["entries", "ok", "path"]);
+    let entries = list["entries"].as_array().unwrap();
+    let get = |k: &str| entries.iter().find(|e| e["key"] == k).unwrap_or_else(|| panic!("{k} fehlt"));
+    assert_eq!(get("avoid-bluetooth-mic")["value"], true);
+    assert_eq!(get("avoid-bluetooth-mic")["type"], "bool");
+    assert_eq!(get("num-threads")["value"], 0, "0 = automatisch");
+    assert_eq!(get("paste-restore-delay")["value"], 650);
+    assert_eq!(get("pre-roll")["type"], "int");
+    assert_eq!(get("auto-learn")["value"], true);
+    assert_eq!(get("hud-anchor")["type"], "enum");
+    assert!(get("hud-anchor")["values"].as_array().unwrap().iter().any(|v| v == "bottomRight"));
+    assert!(entries.iter().any(|e| e["key"] == "model"));
+    for e in entries {
+        assert_eq!(keys(e).iter().filter(|k| ["key", "value", "default", "type", "is_default", "description"].contains(k)).count(), 6, "{e}");
+    }
+
+    for (key, value, expected) in [
+        ("num-threads", "4", serde_json::json!(4)),
+        ("avoid-bluetooth-mic", "false", serde_json::json!(false)),
+        ("pre-roll", "0", serde_json::json!(0)),
+        ("auto-learn", "off", serde_json::json!(false)),
+        ("hud-anchor", "bottom-left", serde_json::json!("bottomLeft")),
+        ("model", "mein-modell", serde_json::json!("mein-modell")),
+    ] {
+        let set = ok_json(&ctx, &["config", "set", key, value, "--json"]);
+        assert_eq!(set["value"], expected, "{key}");
+        let got = ok_json(&ctx, &["config", "get", key, "--json"]);
+        assert_eq!(got["value"], expected, "{key}");
+        assert_eq!(got["is_default"], false);
+    }
+    // ohne --json: kurze menschliche Ausgabe
+    let o = tell(&ctx, &["config", "get", "num-threads"]);
+    assert_eq!((o.code, o.stdout.as_str()), (0, "4\n"));
+    assert!(tell(&ctx, &["config", "list"]).stdout.contains("hud-anchor = bottomLeft"));
+}
+
+#[test]
+fn config_error_paths() {
+    let home = tempfile::tempdir().unwrap();
+    let ctx = linux_ctx(home.path());
+    err_json(&ctx, &["config", "get", "gibt-es-nicht", "--json"], 2, "unknown_key");
+    err_json(&ctx, &["config", "set", "gibt-es-nicht", "1", "--json"], 2, "unknown_key");
+    err_json(&ctx, &["config", "set", "num-threads", "65", "--json"], 2, "invalid_value");
+    err_json(&ctx, &["config", "set", "num-threads", "abc", "--json"], 2, "invalid_value");
+    err_json(&ctx, &["config", "set", "avoid-bluetooth-mic", "vielleicht", "--json"], 2, "invalid_value");
+    err_json(&ctx, &["config", "set", "hud-anchor", "mitte", "--json"], 2, "invalid_value");
+    let o = tell(&ctx, &["config", "set", "nope", "1"]);
+    assert_eq!(o.code, 2);
+    assert!(o.stdout.is_empty() && o.stderr.starts_with("Fehler:"), "{}", o.stderr);
+    assert!(!home.path().join("config.json").exists(), "abgelehnte Werte schreiben nichts");
+}
+
+// MARK: trigger
+
+#[test]
+fn trigger_list_set_and_conflicts() {
+    let home = tempfile::tempdir().unwrap();
+    let ctx = linux_ctx(home.path());
+    let l = ok_json(&ctx, &["trigger", "list", "--json"]);
+    let t = l["triggers"].as_array().unwrap();
+    assert_eq!(t.iter().map(|x| x["name"].as_str().unwrap()).collect::<Vec<_>>(), vec!["primary", "secondary", "appshot"]);
+    assert_eq!(t[0]["chord"], "rightalt");
+    assert_eq!(t[1]["chord"], Value::Null);
+    let s = ok_json(&ctx, &["trigger", "set", "secondary", "Ctrl+Alt+Space", "--json"]);
+    assert_eq!(s["chord"], "ctrl+alt+space");
+    assert_eq!(ok_json(&ctx, &["config", "get", "trigger.secondary", "--json"])["value"], "ctrl+alt+space");
+    err_json(&ctx, &["trigger", "set", "appshot", "ctrl+alt+space", "--json"], 2, "chord_in_use");
+    err_json(&ctx, &["trigger", "set", "send", "f9", "--json"], 2, "unknown_trigger");
+    err_json(&ctx, &["trigger", "set", "primary", "ctrl+blub", "--json"], 2, "invalid_value");
+    err_json(&ctx, &["trigger", "set", "primary", "none", "--json"], 2, "invalid_value");
+    assert_eq!(ok_json(&ctx, &["trigger", "set", "secondary", "none", "--json"])["chord"], Value::Null);
+    // ohne laufenden Tell-Prozess: klarer Fehler statt Absturz
+    err_json(&ctx, &["trigger", "fire", "primary", "press", "--json"], 1, "not_running");
+}
+
+// MARK: mic
+
+#[test]
+fn mic_list_set_and_bluetooth_rule() {
+    let home = tempfile::tempdir().unwrap();
+    let ctx = linux_ctx(home.path());
+    let l = ok_json(&ctx, &["mic", "list", "--json"]);
+    assert_eq!(keys(&l), vec!["auto_choice", "auto_error", "avoid_bluetooth", "devices", "ok", "selected"]);
+    let d = l["devices"].as_array().unwrap();
+    assert_eq!(d.len(), 2);
+    assert_eq!(keys(&d[0]), vec!["auto_choice", "bluetooth", "default", "id", "name", "selected"]);
+    let bt = d.iter().find(|x| x["bluetooth"] == true).unwrap();
+    assert_eq!(bt["default"], true, "Standard ist das BT-Headset ...");
+    assert_eq!(bt["auto_choice"], false, "... wird aber nicht automatisch gewählt");
+    assert_eq!(l["auto_choice"], "alsa_input.pci-0000_00_1f.3.analog-stereo");
+
+    // avoid-bluetooth-mic aus: das Standardgerät gilt
+    ok_json(&ctx, &["config", "set", "avoid-bluetooth-mic", "false", "--json"]);
+    assert_eq!(ok_json(&ctx, &["mic", "list", "--json"])["auto_choice"], "bluez_input.AA_BB.0");
+    ok_json(&ctx, &["config", "set", "avoid-bluetooth-mic", "true", "--json"]);
+
+    let s = ok_json(&ctx, &["mic", "set", "bluez_input.AA_BB.0", "--json"]);
+    assert_eq!(s["bluetooth"], true);
+    assert!(s["warning"].as_str().unwrap().contains("ausdrücklich"));
+    assert_eq!(ok_json(&ctx, &["config", "get", "mic", "--json"])["value"], "bluez_input.AA_BB.0");
+    assert_eq!(ok_json(&ctx, &["mic", "set", "auto", "--json"])["selected"], Value::Null);
+    err_json(&ctx, &["mic", "set", "gibt-es-nicht", "--json"], 2, "unknown_mic");
+}
+
+#[test]
+fn mic_windows_is_a_clear_stub() {
+    let home = tempfile::tempdir().unwrap();
+    let ctx = ctx_with(home.path(), "windows", &[], Arc::new(ScriptedRunner::ok(&[])));
+    let v = err_json(&ctx, &["mic", "list", "--json"], 1, "unsupported_platform");
+    assert!(v["error"]["message"].as_str().unwrap().contains("Windows"));
+    err_json(&ctx, &["mic", "set", "x", "--json"], 1, "unsupported_platform");
+}
+
+#[test]
+fn mic_without_pactl_names_the_missing_tool() {
+    let home = tempfile::tempdir().unwrap();
+    let ctx = ctx_with(home.path(), "linux", &[], Arc::new(ScriptedRunner::ok(&[])));
+    let v = err_json(&ctx, &["mic", "list", "--json"], 1, "tool_missing");
+    assert!(v["error"]["message"].as_str().unwrap().contains("pactl"));
+}
+
+// MARK: dictionary
+
+#[test]
+fn dictionary_add_list_remove_in_tell_macos_format() {
+    let home = tempfile::tempdir().unwrap();
+    let ctx = linux_ctx(home.path());
+    assert_eq!(ok_json(&ctx, &["dictionary", "list", "--json"])["terms"], serde_json::json!([]));
+    assert_eq!(ok_json(&ctx, &["dictionary", "add", "Supabase", "--json"])["added"], true);
+    assert_eq!(ok_json(&ctx, &["dictionary", "add", "Supabase", "--json"])["added"], false, "doppelt ist kein Fehler");
+    ok_json(&ctx, &["dictionary", "add", "Gemma 4", "--heard", "Gemma Vier", "--json"]);
+    let l = ok_json(&ctx, &["dictionary", "list", "--json"]);
+    assert_eq!(keys(&l), vec!["aliases", "ok", "path", "terms"]);
+    assert_eq!(l["terms"], serde_json::json!(["Supabase", "Gemma 4"]));
+    assert_eq!(l["aliases"], serde_json::json!([{"heard": "gemma vier", "fixed": "Gemma 4"}]));
+    // die Datei hat exakt das Tell-macOS-Format (sortierte Schlüssel, `"key" : value`)
+    let text = std::fs::read_to_string(home.path().join("data/glossary.json")).unwrap();
+    assert!(text.contains("\"aliases\" : {\n    \"gemma vier\" : \"Gemma 4\"\n  }"), "{text}");
+    assert!(text.starts_with("{\n  \"aliases\" : {"));
+    // das Glossar wirkt im Nachbearbeiten
+    assert_eq!(ok_json(&ctx, &["postprocess", "--text", "wir nutzen gemma vier lokal", "--json"])["text"], "wir nutzen Gemma 4 lokal");
+    assert_eq!(ok_json(&ctx, &["dictionary", "remove", "--alias", "gemma vier", "--json"])["removed"], "gemma vier");
+    assert_eq!(ok_json(&ctx, &["dictionary", "remove", "Supabase", "--json"])["removed"], "Supabase");
+    err_json(&ctx, &["dictionary", "remove", "Supabase", "--json"], 1, "not_found");
+    err_json(&ctx, &["dictionary", "add", "", "--json"], 2, "invalid_term");
+    assert_eq!(ok_json(&ctx, &["dictionary", "list", "--json"])["terms"], serde_json::json!(["Gemma 4"]));
+}
+
+// MARK: snippet
+
+#[test]
+fn snippet_add_list_remove_and_expansion() {
+    let home = tempfile::tempdir().unwrap();
+    let ctx = linux_ctx(home.path());
+    let added = ok_json(&ctx, &["snippet", "add", "Kalender-Link", "https://cal.example/luca", "--json"]);
+    assert_eq!(added["result"], "added");
+    assert_eq!(keys(&added["snippet"]), vec!["device", "id", "rev", "text", "trigger", "updated"]);
+    let id = added["snippet"]["id"].as_str().unwrap().to_string();
+    assert_eq!(ok_json(&ctx, &["snippet", "add", "kalender link", "https://neu.example", "--json"])["result"], "updated");
+    let l = ok_json(&ctx, &["snippet", "list", "--json"]);
+    assert_eq!((l["count"].as_i64(), l["snippets"][0]["rev"].as_i64()), (Some(1), Some(2)));
+    assert_eq!(ok_json(&ctx, &["postprocess", "--text", "schick ihm meinen kalender link bitte", "--json"])["text"], "schick ihm meinen https://neu.example bitte");
+    let alone = ok_json(&ctx, &["postprocess", "--text", "Kalender Link.", "--json"]);
+    assert_eq!(alone["text"], "https://neu.example");
+    assert_eq!(alone["snippets"][0]["alone"], true);
+    assert_eq!(ok_json(&ctx, &["postprocess", "--text", "Kalender Link.", "--no-snippets", "--json"])["text"], "Kalender Link.");
+    err_json(&ctx, &["snippet", "add", "heute", "x", "--json"], 2, "invalid_snippet");
+    // Datei: 0600 und Löschmarker statt Löschen
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(home.path().join("data/snippets.json")).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+    assert_eq!(ok_json(&ctx, &["snippet", "remove", &id, "--json"])["removed"], id);
+    assert_eq!(ok_json(&ctx, &["snippet", "list", "--json"])["count"], 0);
+    let file = std::fs::read_to_string(home.path().join("data/snippets.json")).unwrap();
+    assert!(file.contains("\"deleted\" : true") && file.contains("\"rev\" : 3"), "{file}");
+    err_json(&ctx, &["snippet", "remove", "Kalender-Link", "--json"], 1, "not_found");
+}
+
+// MARK: postprocess
+
+#[test]
+fn postprocess_contract() {
+    let home = tempfile::tempdir().unwrap();
+    let ctx = linux_ctx(home.path());
+    let v = ok_json(&ctx, &["postprocess", "--text", "Ähm Cloud Code und Cloud Opus testen", "--json"]);
+    assert_eq!(keys(&v), vec!["input", "loops", "ok", "snapped", "snippets", "text"]);
+    assert_eq!(v["text"], "Claude Code und Claude Opus testen");
+    assert_eq!(v["snapped"], serde_json::json!(["Claude"]));
+    assert_eq!(v["loops"], 0);
+    assert_eq!(ok_json(&ctx, &["postprocess", "--text", "Bitte. Bitte. Bitte. Bitte", "--json"])["loops"], 1);
+    let o = tell(&ctx, &["postprocess", "--text", "Ähm hallo  Welt ."]);
+    assert_eq!((o.code, o.stdout.as_str()), (0, "Hallo Welt.\n"));
+}
+
+// MARK: transcribe, recover
+
+#[cfg(not(feature = "sherpa"))]
+#[test]
+fn transcribe_without_feature_is_a_clear_error() {
+    let home = tempfile::tempdir().unwrap();
+    let ctx = linux_ctx(home.path());
+    let v = err_json(&ctx, &["transcribe", "x.wav", "--threads", "4", "--json"], 1, "feature_disabled");
+    assert!(v["error"]["message"].as_str().unwrap().contains("sherpa"));
+}
+
+#[test]
+fn recover_lists_rescued_sessions() {
+    let home = tempfile::tempdir().unwrap();
+    let ctx = linux_ctx(home.path());
+    assert_eq!(ok_json(&ctx, &["recover", "--json"])["count"], 0);
+    let store = tell_core::recorder::RecordingStore::new(home.path().join("data/recordings"));
+    let mut rec = store.start(16_000).unwrap();
+    rec.write_block(&vec![100i16; 16_000]).unwrap();
+    assert_eq!(ok_json(&ctx, &["recover", "--json"])["count"], 0, "läuft noch");
+    drop(rec); // ohne finish
+    let v = ok_json(&ctx, &["recover", "--json"]);
+    assert_eq!(v["count"], 1);
+    assert_eq!(v["sessions"][0]["state"], "recorded");
+    assert!((v["sessions"][0]["seconds"].as_f64().unwrap() - 1.0).abs() < 1e-6);
+    assert_eq!(ok_json(&ctx, &["status", "--json"])["pending_sessions"], 1);
+}
+
+// MARK: status und doctor
+
+#[test]
+fn status_schema() {
+    let home = tempfile::tempdir().unwrap();
+    let ctx = linux_ctx(home.path());
+    let v = ok_json(&ctx, &["status", "--json"]);
+    assert_eq!(
+        keys(&v),
+        vec!["arch", "backend", "glossary", "home", "listener", "mic", "model", "ok", "os", "pending_sessions", "snippets", "triggers", "version"]
+    );
+    assert_eq!(v["backend"]["kind"], "hyprland");
+    assert_eq!(v["model"]["present"], false);
+    assert_eq!(v["triggers"]["primary"], "rightalt");
+    let human = tell(&ctx, &["status"]).stdout;
+    assert!(human.contains("hyprland") && human.contains("Datenordner:") && !human.contains("Home:"), "{human}");
+}
+
+fn install_model(home: &Path) {
+    let dir = home.join("models").join(tell_core::asr::PARAKEET_MODEL_NAME);
+    std::fs::create_dir_all(&dir).unwrap();
+    for f in tell_core::asr::PARAKEET_FILES {
+        std::fs::write(dir.join(f), b"x").unwrap();
+    }
+}
+
+#[test]
+fn doctor_reports_environment_and_exit_code() {
+    let home = tempfile::tempdir().unwrap();
+    let ctx = linux_ctx(home.path());
+    // Modell fehlt: nicht bereit, Exit 1, aber vollständiges JSON
+    let o = tell(&ctx, &["doctor", "--json"]);
+    assert_eq!(o.code, 1);
+    let v = json(&o);
+    assert_eq!(v["ok"], false);
+    assert!(v["problems"].as_array().unwrap().iter().any(|p| p.as_str().unwrap().starts_with("model:")));
+    for k in ["os", "arch", "backend", "model", "mic", "triggers", "tools", "uinput", "injector", "checks", "problems", "home"] {
+        assert!(v.get(k).is_some(), "{k} fehlt: {v}");
+    }
+    assert_eq!(v["backend"]["kind"], "hyprland");
+    assert_eq!(v["backend"]["compositor"], "hyprland");
+    for t in ["wtype", "wl-copy", "wl-paste", "xdotool", "hyprctl", "pactl", "parec"] {
+        assert!(v["tools"].get(t).is_some(), "Werkzeug {t}");
+    }
+    assert_eq!(v["tools"]["wtype"], true);
+    assert_eq!(v["tools"]["xdotool"], false);
+    assert_eq!(v["model"]["present"], false);
+    assert_eq!(v["model"]["files"].as_array().unwrap().len(), 4);
+    assert_eq!(v["uinput"], serde_json::json!({"present": true, "writable": true}));
+    assert_eq!(v["mic"]["chosen"], "alsa_input.pci-0000_00_1f.3.analog-stereo", "BT-Standard wird übersprungen");
+
+    install_model(home.path());
+    let o = tell(&ctx, &["doctor", "--json"]);
+    assert_eq!(o.code, 0, "{}", o.stdout);
+    let v = json(&o);
+    assert_eq!((v["ok"].clone(), v["model"]["present"].clone()), (Value::Bool(true), Value::Bool(true)));
+    assert!(v["checks"].as_array().unwrap().iter().all(|c| ["id", "ok", "required", "detail"].iter().all(|k| c.get(k).is_some())));
+    let human = tell(&ctx, &["doctor"]).stdout;
+    assert!(human.contains("Alles bereit") && human.contains("[ok] Diktat-Taste: ") && human.contains("[ok] Aufnahme: "), "{human}");
+    assert!(!human.contains('–') && !human.contains('—') && !human.contains("] hotkey"), "deutsche Namen, kein Gedankenstrich: {human}");
+}
+
+#[test]
+fn doctor_requires_a_capture_program() {
+    let home = tempfile::tempdir().unwrap();
+    install_model(home.path());
+    let env = [("HYPRLAND_INSTANCE_SIGNATURE", "x"), ("WAYLAND_DISPLAY", "wayland-1")];
+    let ctx = ctx_with(home.path(), "linux", &env, tools_runner(&["wtype", "wl-copy", "wl-paste", "hyprctl", "pactl"]));
+    let o = tell(&ctx, &["doctor", "--json"]);
+    assert_eq!(o.code, 1, "{}", o.stdout);
+    let v = json(&o);
+    assert!(v["problems"].as_array().unwrap().iter().any(|p| p.as_str().unwrap().starts_with("capture:") && p.as_str().unwrap().contains("arecord")), "{v}");
+    for tool in ["arecord", "pw-record"] {
+        let ctx = ctx_with(home.path(), "linux", &env, tools_runner(&["wtype", "wl-copy", "wl-paste", "hyprctl", "pactl", tool]));
+        assert_eq!(tell(&ctx, &["doctor", "--json"]).code, 0, "{tool} reicht");
+    }
+}
+
+#[test]
+fn doctor_names_ydotool_honestly_and_needs_a_writable_uinput_for_it() {
+    let home = tempfile::tempdir().unwrap();
+    install_model(home.path());
+    let env = [("HYPRLAND_INSTANCE_SIGNATURE", "x"), ("WAYLAND_DISPLAY", "wayland-1")];
+    let runner = || pactl_runner(&["ydotool", "wl-copy", "wl-paste", "hyprctl", "pactl"]);
+    let v = json(&tell(&ctx_with(home.path(), "linux", &env, runner()), &["doctor", "--json"]));
+    assert_eq!((v["ok"].clone(), v["injector"]["kind"].clone()), (Value::Bool(true), Value::from("wl-copy+ydotool")), "{v}");
+    let mut ctx = ctx_with(home.path(), "linux", &env, runner());
+    ctx.probe = Box::new(FakeProbe { uinput: false, ..Default::default() });
+    let o = tell(&ctx, &["doctor", "--json"]);
+    assert_eq!(o.code, 1);
+    let v = json(&o);
+    assert!(v["injector"]["missing"].as_array().unwrap().iter().any(|m| m.as_str().unwrap().contains("/dev/uinput")), "{v}");
+    let uinput = v["checks"].as_array().unwrap().iter().find(|c| c["id"] == "uinput").unwrap().clone();
+    assert_eq!((uinput["ok"].clone(), uinput["required"].clone()), (Value::Bool(false), Value::Bool(true)));
+    // mit wtype bleibt uinput nur ein Hinweis
+    let mut ctx = linux_ctx(home.path());
+    ctx.probe = Box::new(FakeProbe { uinput: false, ..Default::default() });
+    assert_eq!(tell(&ctx, &["doctor", "--json"]).code, 0);
+}
+
+#[test]
+fn doctor_finds_the_model_shipped_next_to_the_binary() {
+    let (home, bundle) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    install_model(bundle.path());
+    let mut ctx = ctx_with(home.path(), "windows", &[], Arc::new(ScriptedRunner::ok(&[])));
+    ctx.bundle_dir = Some(bundle.path().to_path_buf());
+    let v = json(&tell(&ctx, &["doctor", "--json"]));
+    assert_eq!(v["model"]["present"], true, "{v}");
+    assert!(v["model"]["dir"].as_str().unwrap().starts_with(&bundle.path().display().to_string()));
+    // ein Modell im Datenordner geht vor
+    install_model(home.path());
+    let v = json(&tell(&ctx, &["doctor", "--json"]));
+    assert!(v["model"]["dir"].as_str().unwrap().starts_with(&home.path().display().to_string()), "{v}");
+}
+
+#[test]
+fn selfcheck_reports_engine_and_recordings() {
+    let home = tempfile::tempdir().unwrap();
+    let v = ok_json(&linux_ctx(home.path()), &["selfcheck", "--json"]);
+    assert_eq!(v["recordings_writable"], true);
+    assert_eq!(v["engine_built"], cfg!(feature = "sherpa"));
+    // Release-Bauten ohne Erkennung bestehen nicht; das prüft die Startprüfung der gebauten Binärdatei (Updater-Tests, e2e.sh)
+}
+
+#[test]
+fn doctor_flags_missing_tools_per_backend() {
+    let home = tempfile::tempdir().unwrap();
+    install_model(home.path());
+    // Wayland ohne wtype
+    let runner = pactl_runner(&["wl-copy", "wl-paste", "pactl"]);
+    let ctx = ctx_with(home.path(), "linux", &[("WAYLAND_DISPLAY", "wayland-0"), ("XDG_CURRENT_DESKTOP", "GNOME")], runner);
+    let o = tell(&ctx, &["doctor", "--json"]);
+    assert_eq!(o.code, 1);
+    let v = json(&o);
+    assert_eq!(v["backend"]["kind"], "wayland_portal");
+    assert_eq!(v["injector"]["missing"], serde_json::json!(["wtype"]));
+    // X11 mit xdotool
+    let ctx = ctx_with(home.path(), "linux", &[("DISPLAY", ":0")], pactl_runner(&["xdotool", "pactl"]));
+    let o = tell(&ctx, &["doctor", "--json"]);
+    assert_eq!(o.code, 0, "{}", o.stdout);
+    assert_eq!(json(&o)["backend"]["kind"], "x11");
+    // Windows: Mikrofon nur Hinweis, nicht blockierend, und ohne veraltete Ankündigung
+    let ctx = ctx_with(home.path(), "windows", &[], Arc::new(ScriptedRunner::ok(&[])));
+    let o = tell(&ctx, &["doctor", "--json"]);
+    assert_eq!(o.code, 0, "{}", o.stdout);
+    let v = json(&o);
+    assert_eq!((v["backend"]["kind"].clone(), v["injector"]["kind"].clone()), (Value::from("windows"), Value::from("SendInput")));
+    assert!(!o.stdout.contains("kommt mit") && !o.stdout.contains("noch nicht umgesetzt"), "{}", o.stdout);
+}
+
+#[test]
+fn doctor_only_calls_the_hotkey_ready_where_tell_really_gets_the_key() {
+    let home = tempfile::tempdir().unwrap();
+    install_model(home.path());
+    let hotkey = |v: &Value| v["checks"].as_array().unwrap().iter().find(|c| c["id"] == "hotkey").cloned().unwrap();
+    // GNOME unter Wayland mit allen Werkzeugen: das Portal ist nicht angebunden, also nicht bereit, mit Ausweg
+    let ctx = ctx_with(home.path(), "linux", &[("WAYLAND_DISPLAY", "wayland-0"), ("XDG_CURRENT_DESKTOP", "GNOME")], pactl_runner(&["wtype", "wl-copy", "wl-paste", "pactl"]));
+    let o = tell(&ctx, &["doctor", "--json"]);
+    assert_eq!(o.code, 1, "{}", o.stdout);
+    let h = hotkey(&json(&o));
+    assert_eq!(h["ok"], false);
+    assert!(h["detail"].as_str().unwrap().contains("tell dictate toggle"), "{h}");
+    // X11: ok nur, wenn sich die eingestellten Tasten wirklich greifen lassen
+    let x11 = |probe: FakeProbe| {
+        let mut ctx = ctx_with(home.path(), "linux", &[("DISPLAY", ":0")], pactl_runner(&["xdotool", "pactl"]));
+        ctx.probe = Box::new(probe);
+        json(&tell(&ctx, &["doctor", "--json"]))
+    };
+    assert_eq!(hotkey(&x11(FakeProbe::default()))["ok"], true);
+    let v = x11(FakeProbe { x11: Err("X11: BadAccess".into()), ..Default::default() });
+    assert_eq!((v["ok"].clone(), hotkey(&v)["ok"].clone()), (Value::Bool(false), Value::Bool(false)));
+    assert!(hotkey(&v)["detail"].as_str().unwrap().contains("BadAccess"));
+    // läuft der Dienst, zählt seine Meldung (sein eigener Griff würde den Probegriff blockieren)
+    let v = x11(FakeProbe { x11: Err("belegt".into()), daemon: Some((true, "2 Taste(n) belegt".into())), ..Default::default() });
+    assert_eq!(hotkey(&v)["ok"], true, "{v}");
+    let v = x11(FakeProbe { daemon: Some((false, "Tastengriff beendet: X-Server weg".into())), ..Default::default() });
+    assert_eq!(hotkey(&v)["ok"], false);
+    assert!(hotkey(&v)["detail"].as_str().unwrap().contains("X-Server weg"), "{v}");
+    // Hyprland ohne hyprctl: die Bindung lässt sich nicht setzen
+    let ctx = ctx_with(home.path(), "linux", &[("WAYLAND_DISPLAY", "wayland-1"), ("HYPRLAND_INSTANCE_SIGNATURE", "x")], pactl_runner(&["wtype", "wl-copy", "wl-paste", "pactl"]));
+    assert_eq!(hotkey(&json(&tell(&ctx, &["doctor", "--json"])))["ok"], false);
+}
+
+#[test]
+fn correct_learns_only_with_auto_learn() {
+    let home = tempfile::tempdir().unwrap();
+    let ctx = linux_ctx(home.path());
+    let rec = home.path().join("data/recordings");
+    std::fs::create_dir_all(&rec).unwrap();
+    std::fs::write(rec.join("rec-20261204-100000-aaaa.done.wav"), b"RIFF").unwrap();
+    std::fs::write(rec.join("rec-20261204-100000-aaaa.raw.txt"), "das läuft auf super base").unwrap();
+    std::fs::write(rec.join("rec-20261204-100000-aaaa.txt"), "Das läuft auf super base.").unwrap();
+    // aus: nur festgehalten, das Glossar bleibt leer
+    ok_json(&ctx, &["config", "set", "auto-learn", "false", "--json"]);
+    let v = ok_json(&ctx, &["correct", "Das läuft auf Supabase.", "--json"]);
+    assert_eq!((v["auto_learn"].clone(), v["learned"].as_array().unwrap().len()), (Value::Bool(false), 0));
+    assert!(ok_json(&ctx, &["dictionary", "list", "--json"])["terms"].as_array().unwrap().is_empty());
+    // an: der Begriff landet im Glossar
+    ok_json(&ctx, &["config", "set", "auto-learn", "true", "--json"]);
+    let v = ok_json(&ctx, &["correct", "Das läuft auf Supabase.", "--json"]);
+    assert_eq!(v["id"], "rec-20261204-100000-aaaa");
+    assert!(v["learned"].as_array().unwrap().iter().any(|l| l["canonical"] == "Supabase"), "{v}");
+    // nichts zu korrigieren, unbekanntes Diktat
+    assert_eq!(tell(&ctx, &["correct", "Das läuft auf super base.", "--json"]).code, 2);
+    assert_eq!(tell(&ctx, &["correct", "x", "--id", "../etc", "--json"]).code, 1);
+}
+
+// MARK: echte Binärdatei
+
+#[test]
+fn real_binary_follows_the_contract() {
+    let home = tempfile::tempdir().unwrap();
+    let bin = env!("CARGO_BIN_EXE_tell");
+    let run = |args: &[&str]| std::process::Command::new(bin).args(args).env("TELL_HOME", home.path()).output().expect("tell starten");
+    let o = run(&["config", "set", "num-threads", "3", "--json"]);
+    assert_eq!(o.status.code(), Some(0));
+    let o = run(&["config", "get", "num-threads", "--json"]);
+    let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!((v["ok"].clone(), v["value"].clone()), (Value::Bool(true), Value::from(3)));
+    let o = run(&["config", "get", "nope", "--json"]);
+    assert_eq!(o.status.code(), Some(2));
+    let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(v["error"]["code"], "unknown_key");
+    let o = run(&["--help"]);
+    assert_eq!(o.status.code(), Some(0));
+    let o = run(&["postprocess", "--text", "Ähm hallo", "--json"]);
+    assert_eq!(serde_json::from_slice::<Value>(&o.stdout).unwrap()["text"], "Hallo");
+}

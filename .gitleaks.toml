@@ -1,0 +1,16 @@
+title = "Tell OSS Gitleaks Config"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Deterministic public crypto test vectors and synthetic redaction unit tests (no real secrets)"
+paths = [
+  '''(^|/)contract/tsb1-vectors\.json$''',
+  '''(^|/)app/Sources/SuperWispr/DeepAppContextSelfTest\.swift$''',
+  '''(^|/)TellCore/Tests/TellSyncTests/MeetingSyncTests\.swift$''',
+  '''(^|/)ios/HEXShared/KeyboardParakeetSettings\.swift$''',
+]
+regexes = [
+  '''^t3DrawEnabled$''',
+]

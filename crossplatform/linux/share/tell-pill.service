@@ -1,0 +1,14 @@
+[Unit]
+Description=Tell Aufnahme-Anzeige
+PartOf=tell.service
+After=tell.service
+
+[Service]
+ExecStart=%h/.local/share/tell/current/bin/tell-pill
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=yes
+ProtectSystem=strict
+
+[Install]
+WantedBy=tell.service

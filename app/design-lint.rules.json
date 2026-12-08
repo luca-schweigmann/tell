@@ -1,0 +1,23 @@
+{
+  "tokenFiles": ["Sources/SuperWispr/DesignTokens.swift"],
+  "excludeGlobs": ["Sources/SuperWispr/Render*.swift", "Sources/SuperWispr/DesignLint.swift"],
+  "baseline": "lint/design-system-baseline.json",
+  "rules": [
+    { "id": "no-raw-color", "pattern": "\\b(Color|UIColor|NSColor)\\((red|hue|white|\\.sRGB|hex|displayP3|srgbRed)", "message": "Hardcodierte Farbe. Fix: Rolle aus DS nehmen (DS.vermilion, DS.markIvory, DS.warning, DS.canvas …) oder neu in DesignTokens.swift anlegen." },
+    { "id": "no-raw-font-size", "pattern": "\\.system\\(size:", "message": "Feste Schriftgröße. Fix: DS.Typo-Stil (DS.Typo.rowTitle, DS.Typo.pageTitle, DS.pillFont) oder Textstil (.body, .callout) statt .system(size:)." },
+    { "id": "no-raw-spacing", "pattern": "\\.padding\\(\\s*(\\.[a-z]+\\s*,\\s*)?[1-9][0-9]*\\s*\\)|spacing:\\s*[1-9]", "message": "Freier Abstand. Fix: Stufe aus DS nehmen (DS.rowInset, DS.pageHorizontal, DS.pillSpacing) oder als Token in DesignTokens.swift anlegen." },
+    { "id": "no-raw-radius", "pattern": "cornerRadius:?\\s*\\(?\\s*[1-9]", "message": "Freier Radius. Fix: Radius-Token aus DesignTokens.swift (Karte, Steuerelement) statt Zahl." },
+    { "id": "no-raw-motion", "pattern": "\\.(spring|easeInOut|easeOut|easeIn)\\((response|duration):", "message": "Freie Animation. Fix: DS.Motion.pillIn / .pillOut / .pillMorph / .snappy / .gentle, über DS.Motion.respecting(…)." },
+    { "id": "no-sparkle", "pattern": "\"sparkles\"", "message": "Generische AI-Sparkles. Fix: TellStateMark (Apfel) oder ein sachliches SF Symbol.", "includeStrings": true },
+    { "id": "no-status-dot", "pattern": "●|Circle\\(\\)\\s*\\.fill\\(", "message": "Dekorativer Status-Punkt (DESIGN.md 6C). Fix: Zustand als Text oder Position; Aufnahme zeigt TellStateMark, nie einen Punkt.", "includeStrings": true },
+    { "id": "tap-needs-button", "pattern": "\\.onTapGesture\\s*\\{", "message": "Tippbares Element ohne Button (keine VoiceOver-Rolle). Fix: Button { … } label: { … }.buttonStyle(.plain)." },
+    { "id": "tell-no-record-dot", "pattern": "Circle\\(\\)[^\\n]{0,40}(vermilion|\\.red\\b|Color\\.red)", "message": "Roter Aufnahme-Punkt (D-008). Fix: TellStateMark(state: .listening, level: pegel) statt Circle() in Vermilion/Rot." },
+    { "id": "tell-no-green-check", "pattern": "\"checkmark[a-z.]*\"\\)[^\\n]*DS\\.success|DS\\.success\\)[^\\n]*\"checkmark", "message": "Grünes Häkchen (T1). Fix: in der Pille TellHitDone(label: …) (der Apfel-Treffer bestätigt allein), im Fenster schlichtes Häkchen in .secondary.", "includeStrings": true },
+    { "id": "tell-no-emoji", "pattern": "[\\U0001F300-\\U0001FAFF\\u2600-\\u27BF\\uFE0F]", "message": "Emoji im Text (T13). Fix: gezeichnete Glyphe (Image(systemName:), TellStateMark) statt Emoji; App-Shot-Modus über AppShotChipMode.label(.draw|.free, …).", "includeStrings": true },
+    { "id": "tell-cut-list", "pattern": "Vokabel-Boosting|Neural Engine|Mikrofon warm halten|Vokabel-Modell|glossary\\.json", "message": "Wort der Cut-Liste (DESIGN.md 7) auf einer Fläche. Fix: Wort streichen, die Automatik läuft weiter; Technik gehört höchstens nach „Über Tell“ oder ins Log.", "includeStrings": true },
+    { "id": "tell-no-spinner", "pattern": "\\bSpinner\\(\\)|ProgressView\\(\\)\\s*\\n?\\s*\\.progressViewStyle\\(\\.circular\\)", "message": "Spinner (T1). Fix: TellStateMark(state: .processing) – die Glanzkante läuft einmal über den Apfel." },
+    { "id": "tell-no-quote-pill", "pattern": "\"quote\\.(opening|closing|bubble)[^\"]*\"", "message": "Umrandete Zitat-Pille (T5). Fix: Zeitangabe rechts am Zeilenende (11 pt, sekundär, monospacedDigit), Klick öffnet die Beleg-Karte.", "includeStrings": true },
+    { "id": "tell-no-chat-input", "pattern": "(TextField|TextEditor)\\([^\\n]*(Frag |Frage an|Ask |Chat|Nachricht an Tell)", "message": "Chat-Eingabefeld in Tell (D-006). Fix: ⌘K-Trefferliste (CommandSearch) für Suche; Fragen beantwortet der eigene Agent über tell-mcp.", "includeStrings": true },
+    { "id": "tell-no-dot-chain", "pattern": "\" · \"|·", "message": "Punktkette `·` (Slop-Liste). Fix: Komma, eigene Zeile oder eigene Spalte (Uhrzeit rechts).", "includeStrings": true }
+  ]
+}

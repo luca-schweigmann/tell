@@ -1,0 +1,83 @@
+[package]
+name = "tell-win"
+version = "0.2.0"
+edition = "2021"
+description = "Tell für Windows 10/11 (x64): Tray, Pille, Hotkey, WASAPI, SendInput und Velopack-Updates auf dem Rust-Kern tell-core-rs"
+publish = false
+
+[lib]
+name = "tell_win"
+path = "src/lib.rs"
+
+[[bin]]
+name = "tell"
+path = "src/main.rs"
+
+[features]
+default = []
+# Spracherkennung (Parakeet über sherpa-onnx). Die statischen Bibliotheken gibt es nur für MSVC: Release-Builds laufen
+# mit `--target x86_64-pc-windows-msvc --features sherpa`, der GNU-Target dient nur der Kompilier-Prüfung unter Linux.
+sherpa = ["tell-core/sherpa"]
+# Nur für Prüfbauten (package-smoke, zero-admin-e2e): erlaubt `TELL_UPDATE_URL` und `win-update --feed`. Release-Fassungen
+# laden ausschließlich von der festen Adresse.
+test-update-feed = []
+
+[dependencies]
+tell-core = { path = "../tell-core-rs" }
+serde_json = "1"
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+aes-gcm = "0.10"
+hkdf = "0.12"
+sha2 = "0.10"
+base64 = "0.22"
+getrandom = "0.4"
+qrcode = { version = "0.14", default-features = false }
+png = "0.17"
+unicode-normalization = "0.1"
+url = "2"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+
+[target.'cfg(windows)'.dependencies]
+velopack = "1.2"
+wasapi = "0.28"
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Media_Audio",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant",
+    "Win32_UI_Shell_PropertiesSystem",
+] }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Networking_WinHttp",
+    "Win32_System_Performance",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_DataExchange",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_Threading",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(all(windows, target_env = "msvc"))'.dependencies]
+webview2-com = "0.39.1"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

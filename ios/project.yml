@@ -1,0 +1,250 @@
+name: TellIOS
+options:
+  minimumXcodeGenVersion: 2.40.0
+  bundleIdPrefix: app.usetell
+  deploymentTarget:
+    iOS: "18.0"
+  xcodeVersion: "2660"
+packages:
+  FluidAudio:
+    url: https://github.com/FluidInference/FluidAudio.git
+    exactVersion: 0.18.3
+  TellCore:
+    path: ../TellCore
+settings:
+  base:
+    DEVELOPMENT_TEAM: $(DEVELOPMENT_TEAM)
+    SWIFT_VERSION: 6.0
+    CODE_SIGN_STYLE: Automatic
+    TARGETED_DEVICE_FAMILY: "1"
+    MARKETING_VERSION: 1.0.2
+    CURRENT_PROJECT_VERSION: 27
+    SWIFT_EMIT_LOC_STRINGS: YES
+    LOCALIZATION_PREFERS_STRING_CATALOGS: YES
+targets:
+  TellIOS:
+    type: application
+    platform: iOS
+    sources:
+      - HEXMobile
+      - HEXShared
+      - HEXActivity
+    dependencies:
+      - package: FluidAudio
+      - package: TellCore
+        product: TellCore
+      - package: TellCore
+        product: TellMeetings
+      - package: TellCore
+        product: TellSync
+      - target: TellKeyboard
+        embed: true
+      - target: TellWidgets
+        embed: true
+    info:
+      path: HEXMobile/Info.plist
+      properties:
+        CFBundleDisplayName: Tell
+        CFBundleDevelopmentRegion: de
+        CFBundleLocalizations:
+          - de
+          - en
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        CADisableMinimumFrameDurationOnPhone: true
+        CFBundleURLTypes:
+          - CFBundleTypeRole: Editor
+            CFBundleURLName: app.usetell.Tell.keyboard-session
+            CFBundleURLSchemes:
+              - tell
+              - tell-dictation
+              - tell-sync
+        CFBundleDocumentTypes:
+          - CFBundleTypeName: Tell-Wörterdatei
+            CFBundleTypeRole: Viewer
+            LSHandlerRank: Owner
+            LSItemContentTypes:
+              - app.usetell.words
+        LSSupportsOpeningDocumentsInPlace: false
+        UTExportedTypeDeclarations:
+          - UTTypeIdentifier: app.usetell.words
+            UTTypeDescription: Tell-Wörterdatei
+            UTTypeConformsTo:
+              - public.json
+            UTTypeTagSpecification:
+              public.filename-extension:
+                - tellwords
+              public.mime-type:
+                - application/vnd.usetell.words+json
+        NSCalendarsFullAccessUsageDescription: Tell liest den aktuellen Termin direkt auf diesem iPhone, damit du Titel und Teilnehmer für dein Meeting übernehmen kannst.
+        NSCalendarsUsageDescription: Tell liest den aktuellen Termin direkt auf diesem iPhone, damit du Titel und Teilnehmer für dein Meeting übernehmen kannst.
+        NSCameraUsageDescription: Tell nutzt die Kamera nur, um den QR-Code vom Mac zum verschlüsselten Geräte-Abgleich zu scannen.
+        NSLocalNetworkUsageDescription: Tell sucht im eigenen WLAN nach deinem Mac, um Wörterbuch und Snippets direkt und verschlüsselt abzugleichen.
+        NSBonjourServices:
+          - _tell-sync._tcp
+        NSMicrophoneUsageDescription: Tell wandelt deine Sprache direkt auf diesem iPhone in Text um. Audio verlässt das Gerät nie.
+        NSSpeechRecognitionUsageDescription: Tell nutzt Apples lokale Spracherkennung auf diesem iPhone, um deine Sprache in Text umzuwandeln. Nichts wird an einen Server gesendet.
+        NSSupportsLiveActivities: true
+        ITSAppUsesNonExemptEncryption: false
+        UIBackgroundModes:
+          - audio
+        UILaunchScreen:
+          UIColorName: LaunchBackground
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+    settings:
+      base:
+        ASSETCATALOG_COMPILER_ACCENT_COLOR_NAME: AccentColor
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        CODE_SIGN_STYLE: Automatic
+        CODE_SIGN_ENTITLEMENTS: HEXMobile/HEXMobile.entitlements
+        GENERATE_INFOPLIST_FILE: NO
+        TARGETED_DEVICE_FAMILY: "1"
+        OTHER_LDFLAGS: $(inherited) -weak_framework FoundationModels
+        OTHER_SWIFT_FLAGS: $(inherited) -Xfrontend -disable-autolink-framework -Xfrontend FoundationModels
+        PRODUCT_BUNDLE_IDENTIFIER: app.usetell.Tell
+        PRODUCT_NAME: Tell
+    scheme:
+      gatherCoverageData: false
+      testTargets:
+        - TellIOSTests
+  TellKeyboard:
+    type: app-extension
+    platform: iOS
+    sources:
+      - HEXKeyboard
+      - HEXShared
+      - HEXMobile/Localizable.xcstrings
+    dependencies:
+      - package: FluidAudio
+      - package: TellCore
+        product: TellCore
+    info:
+      path: HEXKeyboard/Info.plist
+      properties:
+        CFBundleDisplayName: Tell
+        CFBundleDevelopmentRegion: de
+        CFBundleLocalizations:
+          - de
+          - en
+        NSMicrophoneUsageDescription: Tell wandelt deine Sprache direkt auf diesem iPhone in Text um. Audio verlässt das Gerät nie und wird nach der Transkription gelöscht.
+        NSSpeechRecognitionUsageDescription: Tell nutzt Apples lokale Spracherkennung auf diesem iPhone, um deine Sprache in Text umzuwandeln. Nichts wird an einen Server gesendet.
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NSExtension:
+          NSExtensionAttributes:
+            IsASCIICapable: true
+            PrefersRightToLeft: false
+            PrimaryLanguage: de-DE
+            RequestsOpenAccess: true
+          NSExtensionPointIdentifier: com.apple.keyboard-service
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).KeyboardViewController
+    settings:
+      base:
+        APPLICATION_EXTENSION_API_ONLY: YES
+        CODE_SIGN_ENTITLEMENTS: HEXKeyboard/HEXKeyboard.entitlements
+        COREML_CODEGEN_LANGUAGE: None
+        CODE_SIGN_STYLE: Automatic
+        GENERATE_INFOPLIST_FILE: NO
+        TARGETED_DEVICE_FAMILY: "1"
+        PRODUCT_BUNDLE_IDENTIFIER: app.usetell.Tell.keyboard
+        PRODUCT_NAME: TellKeyboard
+        SKIP_INSTALL: YES
+  TellWidgets:
+    type: app-extension
+    platform: iOS
+    sources:
+      - HEXWidgets
+      - HEXActivity
+      - HEXShared/HexTheme.swift
+      - HEXShared/TellMark.swift
+    info:
+      path: HEXWidgets/Info.plist
+      properties:
+        CFBundleDisplayName: Tell
+        CFBundleDevelopmentRegion: de
+        CFBundleLocalizations:
+          - de
+          - en
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension
+    settings:
+      base:
+        APPLICATION_EXTENSION_API_ONLY: YES
+        CODE_SIGN_STYLE: Automatic
+        GENERATE_INFOPLIST_FILE: NO
+        TARGETED_DEVICE_FAMILY: "1"
+        PRODUCT_BUNDLE_IDENTIFIER: app.usetell.Tell.widgets
+        PRODUCT_NAME: TellWidgets
+        SKIP_INSTALL: YES
+  TellIOSTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - HEXMobileTests
+    dependencies:
+      - target: TellIOS
+      - package: TellCore
+        product: TellCore
+      - package: TellCore
+        product: TellMeetings
+      - package: TellCore
+        product: TellSync
+    settings:
+      base:
+        BUNDLE_LOADER: $(TEST_HOST)
+        CODE_SIGN_STYLE: Automatic
+        GENERATE_INFOPLIST_FILE: YES
+        PRODUCT_BUNDLE_IDENTIFIER: app.usetell.Tell.tests
+        TEST_HOST: $(BUILT_PRODUCTS_DIR)/Tell.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/Tell
+  TellQAHost:
+    type: application
+    platform: iOS
+    sources:
+      - TellQAHost
+    info:
+      path: TellQAHost/Info.plist
+      properties:
+        CFBundleDisplayName: Tell QA
+        CFBundleDevelopmentRegion: de
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        UIBackgroundModes:
+          - audio
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+    settings:
+      base:
+        CODE_SIGN_ENTITLEMENTS: TellQAHost/TellQAHost.entitlements
+        CODE_SIGN_STYLE: Automatic
+        GENERATE_INFOPLIST_FILE: NO
+        PRODUCT_BUNDLE_IDENTIFIER: app.usetell.TellQAHost
+        PRODUCT_NAME: TellQAHost
+        TARGETED_DEVICE_FAMILY: "1"
+    scheme:
+      gatherCoverageData: false
+      testTargets:
+        - TellQAHostUITests
+  TellQAHostUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources:
+      - TellQAHostUITests
+    dependencies:
+      - target: TellQAHost
+    settings:
+      base:
+        CODE_SIGN_STYLE: Automatic
+        GENERATE_INFOPLIST_FILE: YES
+        PRODUCT_BUNDLE_IDENTIFIER: app.usetell.TellQAHost.uitests
+        TEST_TARGET_NAME: TellQAHost

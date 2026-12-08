@@ -1,0 +1,47 @@
+# Build artifacts
+.build/
+dist/
+target/
+target-e2e/
+DerivedData/
+*.xcarchive
+*.ipa
+*.dmg
+*.msix
+*.nupkg
+*.AppImage
+
+# Local agent & editor config
+.claude/settings.local.json
+CLAUDE.local.md
+AGENTS.local.md
+HANDOFF.md
+.DS_Store
+*.swp
+.vscode/
+.idea/
+.wrangler/
+
+# Secrets & local signing overrides
+.env
+.env.*
+*.p12
+*.pem
+*.key
+*.mobileprovision
+ios/Local.xcconfig
+
+# Audio recordings, datasets & downloaded ML models
+*.wav
+*.m4a
+*.mp3
+*.ogg
+*.flac
+*.onnx
+*.mlmodel
+*.mlmodelc/
+models/
+data/
+.venv/
+__pycache__/
+node_modules/

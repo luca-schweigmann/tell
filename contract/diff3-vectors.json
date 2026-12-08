@@ -1,0 +1,145 @@
+{
+  "format": "tell-diff3-vectors",
+  "version": 1,
+  "spec": "contract/diff3.md",
+  "separator": "\n\n",
+  "labels": {
+    "a": "Mac",
+    "b": "iPhone"
+  },
+  "markers": {
+    "start": "[Konflikt: Version <label>]",
+    "end": "[Konflikt: Ende]",
+    "deleted": "(gelöscht)"
+  },
+  "cases": [
+    {
+      "name": "disjunkte Absätze: beide Änderungen übernommen",
+      "base": "A\n\nB\n\nC",
+      "a": "A1\n\nB\n\nC",
+      "b": "A\n\nB\n\nC1",
+      "merged": "A1\n\nB\n\nC1",
+      "conflicts": 0
+    },
+    {
+      "name": "disjunkte Absätze mit Anker",
+      "base": "A\n\nB\n\nC\n\nD\n\nE",
+      "a": "A!\n\nB\n\nC\n\nD\n\nE!",
+      "b": "A!\n\nB\n\nC2\n\nD\n\nE",
+      "merged": "A!\n\nB\n\nC2\n\nD\n\nE!",
+      "conflicts": 0
+    },
+    {
+      "name": "identische Änderung kommt genau einmal",
+      "base": "A\n\nB",
+      "a": "A\n\nB2",
+      "b": "A\n\nB2",
+      "merged": "A\n\nB2",
+      "conflicts": 0
+    },
+    {
+      "name": "identische Einfügung kommt genau einmal",
+      "base": "A",
+      "a": "A\n\nX",
+      "b": "A\n\nX",
+      "merged": "A\n\nX",
+      "conflicts": 0
+    },
+    {
+      "name": "paralleles Anhängen: beides, erst a dann b",
+      "base": "A",
+      "a": "A\n\nMac neu",
+      "b": "A\n\niPhone neu",
+      "merged": "A\n\nMac neu\n\niPhone neu",
+      "conflicts": 0
+    },
+    {
+      "name": "Einfügung in der Mitte und Änderung am Ende",
+      "base": "1\n\n2\n\n3\n\n4",
+      "a": "1\n\n1.5\n\n2\n\n3\n\n4",
+      "b": "1\n\n2\n\n3\n\n4x",
+      "merged": "1\n\n1.5\n\n2\n\n3\n\n4x",
+      "conflicts": 0
+    },
+    {
+      "name": "Löschen gegen unberührt: Löschen gilt",
+      "base": "A\n\nB\n\nC",
+      "a": "A\n\nC",
+      "b": "A\n\nB\n\nC\n\nD",
+      "merged": "A\n\nC\n\nD",
+      "conflicts": 0
+    },
+    {
+      "name": "nur eine Seite geändert",
+      "base": "A",
+      "a": "A",
+      "b": "B",
+      "merged": "B",
+      "conflicts": 0
+    },
+    {
+      "name": "Konflikt im selben Absatz: beide Fassungen sichtbar",
+      "base": "Intro\n\nBudget 10k\n\nEnde",
+      "a": "Intro\n\nBudget 12k\n\nEnde",
+      "b": "Intro\n\nBudget 15k\n\nEnde",
+      "merged": "Intro\n\n[Konflikt: Version Mac]\n\nBudget 12k\n\n[Konflikt: Version iPhone]\n\nBudget 15k\n\n[Konflikt: Ende]\n\nEnde",
+      "conflicts": 1
+    },
+    {
+      "name": "Konflikt: Löschen gegen Ändern behält die Änderung",
+      "base": "A\n\nB\n\nC",
+      "a": "A\n\nC",
+      "b": "A\n\nB2\n\nC",
+      "merged": "A\n\n[Konflikt: Version Mac]\n\n(gelöscht)\n\n[Konflikt: Version iPhone]\n\nB2\n\n[Konflikt: Ende]\n\nC",
+      "conflicts": 1
+    },
+    {
+      "name": "Konflikt ohne Anker: ganze Notiz",
+      "base": "Hallo",
+      "a": "Hallo Mac",
+      "b": "Hallo iPhone",
+      "merged": "[Konflikt: Version Mac]\n\nHallo Mac\n\n[Konflikt: Version iPhone]\n\nHallo iPhone\n\n[Konflikt: Ende]",
+      "conflicts": 1
+    },
+    {
+      "name": "benachbarte Änderungen in gleich langen Bereichen: Absatz für Absatz zusammengeführt",
+      "base": "A\n\nB\n\nC",
+      "a": "A!\n\nB\n\nC!",
+      "b": "A!\n\nB2\n\nC",
+      "merged": "A!\n\nB2\n\nC!",
+      "conflicts": 0
+    },
+    {
+      "name": "zwei getrennte Konflikte",
+      "base": "X\n\nMitte\n\nY",
+      "a": "X1\n\nMitte\n\nY1",
+      "b": "X2\n\nMitte\n\nY2",
+      "merged": "[Konflikt: Version Mac]\n\nX1\n\n[Konflikt: Version iPhone]\n\nX2\n\n[Konflikt: Ende]\n\nMitte\n\n[Konflikt: Version Mac]\n\nY1\n\n[Konflikt: Version iPhone]\n\nY2\n\n[Konflikt: Ende]",
+      "conflicts": 2
+    },
+    {
+      "name": "Zeilenumbrüche innerhalb eines Absatzes bleiben erhalten",
+      "base": "Zeile 1\nZeile 2\n\nB",
+      "a": "Zeile 1\nZeile 2 neu\n\nB",
+      "b": "Zeile 1\nZeile 2\n\nB neu",
+      "merged": "Zeile 1\nZeile 2 neu\n\nB neu",
+      "conflicts": 0
+    },
+    {
+      "name": "verschieden lange Bereiche ohne Anker: Konflikt mit beiden Fassungen",
+      "base": "A\n\nB",
+      "a": "A1\n\nB\n\nX",
+      "b": "A\n\nB2",
+      "merged": "[Konflikt: Version Mac]\n\nA1\n\nB\n\nX\n\n[Konflikt: Version iPhone]\n\nA\n\nB2\n\n[Konflikt: Ende]",
+      "conflicts": 1
+    },
+    {
+      "name": "gleich lang, aber derselbe Absatz verschieden: ganzer Bereich als Konflikt",
+      "base": "A\n\nB",
+      "a": "A1\n\nB1",
+      "b": "A\n\nB2",
+      "merged": "[Konflikt: Version Mac]\n\nA1\n\nB1\n\n[Konflikt: Version iPhone]\n\nA\n\nB2\n\n[Konflikt: Ende]",
+      "conflicts": 1
+    }
+  ]
+}

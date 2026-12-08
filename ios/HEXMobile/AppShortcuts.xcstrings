@@ -1,0 +1,52 @@
+{
+  "sourceLanguage": "en",
+  "strings": {
+    "Dictate with ${applicationName}": {
+      "extractionState": "extracted_with_value",
+      "localizations": {
+        "de": {
+          "stringSet": {
+            "state": "translated",
+            "values": [
+              "Mit ${applicationName} diktieren",
+              "Diktat mit ${applicationName} starten"
+            ]
+          }
+        },
+        "en": {
+          "stringSet": {
+            "state": "new",
+            "values": [
+              "Dictate with ${applicationName}",
+              "Start ${applicationName} dictation"
+            ]
+          }
+        }
+      }
+    },
+    "Warm ${applicationName} keyboard": {
+      "extractionState": "extracted_with_value",
+      "localizations": {
+        "de": {
+          "stringSet": {
+            "state": "translated",
+            "values": [
+              "${applicationName} bereit machen",
+              "${applicationName} Bereit-Modus starten"
+            ]
+          }
+        },
+        "en": {
+          "stringSet": {
+            "state": "new",
+            "values": [
+              "Warm ${applicationName} keyboard",
+              "Start ${applicationName} session"
+            ]
+          }
+        }
+      }
+    }
+  },
+  "version": "1.3"
+}

@@ -1,0 +1,22 @@
+name = "tell-relay"
+main = "src/index.ts"
+compatibility_date = "2026-11-29"
+
+routes = [
+  { pattern = "sync.usetell.app", custom_domain = true }
+]
+
+[[durable_objects.bindings]]
+name = "VAULT"
+class_name = "VaultDO"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["VaultDO"]
+
+[[r2_buckets]]
+binding = "BLOBS"
+bucket_name = "tell-relay-blobs"
+
+[observability]
+enabled = false
