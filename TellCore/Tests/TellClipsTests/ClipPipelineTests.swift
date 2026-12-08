@@ -210,7 +210,8 @@ struct ClipPipelineTests {
         #expect(diff > 6, "Zoom verändert das Bild: mittlere Abweichung \(diff)")
         // vor dem Klick (Fahrt beginnt 0,35 s vorher) sind beide gleich
         let a0 = try await Self.signature(plainCopy, at: 0.05), b0 = try await Self.signature(zoomed.url, at: 0.05)
-        #expect(zip(a0, b0).map { abs(Int($0) - Int($1)) }.reduce(0, +) / a0.count < 3)
+        let diff0 = zip(a0, b0).map { abs(Int($0) - Int($1)) }.reduce(0, +) / a0.count
+        #expect(diff0 < 3)
         // geteilte Daten folgen dem Schnitt
         let share = pkg.manifest.trimmedForShare()
         #expect(share.markers.isEmpty)                         // Pfeil bei 0,4 s liegt vor dem Schnitt

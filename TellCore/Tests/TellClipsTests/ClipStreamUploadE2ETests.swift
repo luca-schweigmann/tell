@@ -145,7 +145,8 @@ struct ClipStreamUploadE2ETests {
         #expect(link.isLive && link.url?.absoluteString == "https://clips.example.com/c/\(link.remoteID)")
         #expect(worker.file(link.remoteID) == original, "Server setzt genau die Export-Bytes zusammen")
         let chunkPuts = worker.requests.filter { $0.contains("/chunk/") }
-        #expect(chunkPuts.count == original.count / (256 << 10) + 1 + 1, "13 Stücke plus eine Wiederholung: \(chunkPuts.count)")
+        let expectedPuts = original.count / (256 << 10) + 2
+        #expect(chunkPuts.count == expectedPuts, "13 Stücke plus eine Wiederholung: \(chunkPuts.count)")
         #expect(worker.requests.filter { $0.hasSuffix("/chunk/2") }.count == 2)
         #expect(worker.chunkSizes.allSatisfy { $0 <= 256 << 10 }, "kein Stück größer als 256 KiB")
         #expect(progress.values.first == 0 && progress.values.last == 1 && progress.values == progress.values.sorted())
