@@ -18,7 +18,7 @@ public final class ClipCompositor {
     public var mirrorCamera = true
 
     /// Obsidian hinter Letterbox und Nur-Kamera (#0B0C10)
-    public static let background = CIColor(red: 0x0B / 255, green: 0x0C / 255, blue: 0x10 / 255)
+    public static var background: CIColor { CIColor(red: 0x0B / 255, green: 0x0C / 255, blue: 0x10 / 255) }
 
     let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
     private var overlayCache: (marks: [ClipMark], image: CIImage)?
