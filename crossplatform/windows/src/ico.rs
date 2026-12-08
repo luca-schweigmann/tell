@@ -242,7 +242,33 @@ mod tests {
 
     #[test]
     fn committed_ico_is_reproducible_from_the_master() {
-        assert!(build_ico(&master()).unwrap() == ICO, "assets/tell.ico ist veraltet: cargo run --example build-ico");
+        let fresh = build_ico(&master()).unwrap();
+        let a = parse_ico(&fresh).unwrap();
+        let b = parse_ico(ICO).unwrap();
+        assert_eq!(a.len(), b.len(), "assets/tell.ico ist veraltet: cargo run --example build-ico");
+        for (ea, eb) in a.iter().zip(b.iter()) {
+            assert_eq!((ea.width, ea.height, ea.bit_count, ea.png), (eb.width, eb.height, eb.bit_count, eb.png));
+            let ba = &fresh[ea.offset..ea.offset + ea.len];
+            let bb = &ICO[eb.offset..eb.offset + eb.len];
+            if ea.png {
+                let (wa, ha, pa) = decode_png(ba).unwrap();
+                let (wb, hb, pb) = decode_png(bb).unwrap();
+                assert_eq!((wa, ha, pa.len()), (wb, hb, pb.len()));
+                assert!(
+                    pa.iter().zip(pb.iter()).all(|(&x, &y)| x.abs_diff(y) <= 1),
+                    "256-px-PNG weicht ab – assets/tell.ico neu bauen: cargo run --example build-ico"
+                );
+            } else {
+                // 40-Byte BITMAPINFOHEADER exakt, BGRA-Pixel bis auf ±1 Rundung (arm64 vs x86_64) gleich
+                assert_eq!(&ba[..40], &bb[..40]);
+                let px_len = (ea.width * ea.height * 4) as usize;
+                assert!(
+                    ba[40..40 + px_len].iter().zip(&bb[40..40 + px_len]).all(|(&x, &y)| x.abs_diff(y) <= 1),
+                    "{}px-DIB weicht ab – assets/tell.ico neu bauen: cargo run --example build-ico",
+                    ea.width
+                );
+            }
+        }
     }
 
     #[test]
