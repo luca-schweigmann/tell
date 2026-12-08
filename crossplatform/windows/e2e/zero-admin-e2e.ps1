@@ -48,6 +48,17 @@ function Step([string] $Name, [scriptblock] $Body) {
 }
 function Assert([bool] $Condition, [string] $Message) { if (-not $Condition) { throw $Message } }
 
+# Anzahl der Symbole einer Datei (ExtractIconExW, Index -1); 0 = generisches Windows-Symbol
+function Get-IconCount([string] $Path) {
+    if (-not ('Tell.IconProbe' -as [type])) {
+        Add-Type -Namespace Tell -Name IconProbe -MemberDefinition @'
+[System.Runtime.InteropServices.DllImport("shell32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+public static extern uint ExtractIconExW(string lpszFile, int nIconIndex, System.IntPtr[] phiconLarge, System.IntPtr[] phiconSmall, uint nIcons);
+'@
+    }
+    [int][Tell.IconProbe]::ExtractIconExW($Path, -1, $null, $null, 0)
+}
+
 function Test-Elevated {
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
     (New-Object Security.Principal.WindowsPrincipal $identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
@@ -292,6 +303,24 @@ try {
         Assert $s.ok ("Selbsttest: " + (Get-SelftestProblems $s))
         Assert ((Get-Check $s 'package').ok) 'läuft nicht als Velopack-Paket'
         (Get-Check $s 'package').detail
+    }
+
+    Step 'setup: Tell-Symbol in tell.exe, Setup.exe und Startmenü' {
+        $exeIcons = Get-IconCount $installedExe
+        Assert ($exeIcons -ge 1) "tell.exe ohne Symbol ($exeIcons)"
+        $setupIcons = Get-IconCount (Resolve-Path $SetupExe).Path
+        Assert ($setupIcons -ge 1) "Setup.exe ohne Symbol ($setupIcons)"
+        # Velopack legt die Verknüpfung im Startmenü des installierenden Benutzers an (Roaming neben $localAppData)
+        $programs = Join-Path (Split-Path $localAppData -Parent) 'Roaming\Microsoft\Windows\Start Menu\Programs'
+        $lnk = Get-ChildItem $programs -Filter 'Tell*.lnk' -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+        Assert ($null -ne $lnk) "keine Tell-Verknüpfung unter $programs"
+        $shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut($lnk.FullName)
+        $iconFile = ($shortcut.IconLocation -split ',')[0]
+        if (-not $iconFile) { $iconFile = $shortcut.TargetPath }
+        $iconFile = [Environment]::ExpandEnvironmentVariables($iconFile)
+        $lnkIcons = Get-IconCount $iconFile
+        Assert ($lnkIcons -ge 1) "Verknüpfung $($lnk.Name) zeigt auf $iconFile ohne Symbol ($lnkIcons)"
+        "tell.exe $exeIcons, Setup.exe $setupIcons, $($lnk.Name) → $(Split-Path $iconFile -Leaf) $lnkIcons"
     }
 
     # --- Umzug: ältere Versionen schrieben Aufnahmen in den Programmordner, den die Deinstallation löscht

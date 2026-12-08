@@ -16,6 +16,7 @@ pub mod os;
 pub mod selftest;
 pub mod ui;
 pub mod update;
+pub mod video_clip;
 
 use crate::hud::chord_label;
 use crate::insert::{InsertOs, SafeInjector, Target};
@@ -86,8 +87,19 @@ fn attach_console() {
 }
 
 fn cli(args: &[String], layout: &Layout) -> i32 {
+    if args[1] == "mcp" {
+        // MCP-Clients reichen stdin/stdout als Pipes durch: keine Konsole anhängen, nichts außer JSON-RPC auf stdout
+        return crate::mcp::run_cli(&layout.home, &args[2..]);
+    }
     attach_console();
-    let (code, stdout, stderr) = if args[1] == "win-selftest" {
+    let (code, stdout, stderr) = if args[1] == "win-render-hud" {
+        // Offscreen-Bögen der Pille und der Tray-Symbole (Sichtprüfung gegen Tell macOS, ohne Fenster)
+        let out = args.get(2).map(std::path::PathBuf::from).unwrap_or_else(|| std::path::PathBuf::from("tell-win-hud-ref"));
+        match crate::hud_render::render_all(&out) {
+            Ok(files) => (0, files.iter().map(|f| f.display().to_string() + "\n").collect::<String>(), String::new()),
+            Err(e) => (1, String::new(), format!("win-render-hud: {e}\n")),
+        }
+    } else if args[1] == "win-selftest" {
         let (code, text) = selftest::run(layout, args.iter().any(|a| a == "--json"));
         (code, text, String::new())
     } else if args[1] == "win-update" {
@@ -193,10 +205,20 @@ fn delivery_thread(jobs: Receiver<Job>, layout: Layout, slot: EngineSlot, gate: 
         };
         let hung = match job {
             Job::Deliver(rec, target, early) => {
+                let target_exe = remember_target_app(&store, &rec.id, target);
                 let (report, hung) = session::deliver_guarded(&store, &layout.home, &rec, asr, early, session::PATIENCE, &gate, &injector, target);
-                if let Some(n) = &report.notice {
-                    log(&layout.home, &format!("{}: {n}", rec.id));
-                    ui::notify(n, true);
+                match (&report.notice, &report.text) {
+                    (Some(n), _) => {
+                        log(&layout.home, &format!("{}: {n}", rec.id));
+                        ui::warn(n, true);
+                    }
+                    // Der Apfel-Treffer bestätigt allein: Pfeil fliegt ein, „Eingefügt“
+                    (None, Some(_)) => ui::delivered("Eingefügt"),
+                    (None, None) => {}
+                }
+                // Icon erst nach dem Einfügen holen: das Diktat wartet nie auf GDI
+                if let Some(exe) = target_exe {
+                    let _ = crate::app_icons::AppIconCache::new(&layout.home).icon_for_exe(&exe);
                 }
                 hung
             }
@@ -246,11 +268,41 @@ fn delivery_thread(jobs: Receiver<Job>, layout: Layout, slot: EngineSlot, gate: 
     }
 }
 
-/// Tastencodes, deren physischer Zustand „Kombination wird noch gehalten“ belegt
+/// Anzeigename aus dem EXE-Pfad: Dateiname ohne `.exe`, Schreibweise wie auf der Platte (`Slack`, `Code`, `chrome`)
+fn app_name(exe: &str) -> Option<String> {
+    let file = exe.rsplit(['\\', '/']).next().unwrap_or("").trim();
+    let stem = if file.to_ascii_lowercase().ends_with(".exe") { &file[..file.len() - 4] } else { file };
+    (!stem.is_empty()).then(|| stem.to_string())
+}
+
+/// Ziel-App eines Diktats neben der Aufnahme ablegen (`<id>.meta.json`), für Verlauf, Strg+K und App-Icon.
+/// Gibt den EXE-Pfad zurück. Schlägt es fehl, geht nur die App-Angabe verloren, nie das Diktat.
+fn remember_target_app(store: &RecordingStore, id: &str, target: Target) -> Option<String> {
+    let Target::Window(hwnd) = target else { return None };
+    let exe = os::window_exe(hwnd)?;
+    let meta = serde_json::json!({"app": app_name(&exe), "exe": exe});
+    let _ = tell_core::fsutil::write_atomic(&store.dir().join(format!("{id}.meta.json")), meta.to_string().as_bytes());
+    Some(exe)
+}
+
+/// Leiser Call-Hinweis: alle 3 s die sichtbaren Hauptfenster lesen (nie Fokus nehmen, nie ein Fenster zeigen). Läuft ein
+/// Meeting, ruht die Erkennung; die Oberfläche fragt den Hinweis über `GET /api/meetings` (`detectedCall`) ab.
+fn call_watch_thread(meetings: Arc<crate::extensions::MeetingsExtension>) {
+    let mut watcher = crate::calls::CallWatcher::default();
+    loop {
+        std::thread::sleep(Duration::from_secs(3));
+        let windows = if meetings.is_active() { Vec::new() } else { crate::calls::enumerate_top_windows() };
+        meetings.poll_calls(&mut watcher, &windows);
+    }
+}
+
+/// Tastencodes, deren physischer Zustand „Kombination wird noch gehalten“ belegt. Maustasten zählen hier nicht: der Hook
+/// schluckt sie, `GetAsyncKeyState` sieht sie darum nie gedrückt (dafür `still_held`).
 fn held_vks(chord: &Chord) -> Vec<u16> {
     chord
         .tokens()
         .iter()
+        .filter(|t| !tell_core::platform::chord::is_mouse_button(t))
         .filter_map(|t| match t.as_str() {
             "ctrl" => Some(0x11),
             "alt" => Some(0x12),
@@ -260,6 +312,34 @@ fn held_vks(chord: &Chord) -> Vec<u16> {
         })
         .collect()
 }
+
+/// Liegt die Eingabe gerade auf dem normalen Desktop? Auf dem sicheren Desktop (UAC-Abfrage, Sperrbildschirm) sieht kein
+/// Hook ein Loslassen; dort gilt eine gehaltene Maustaste als losgelassen.
+fn input_desktop_is_ours() -> bool {
+    use windows_sys::Win32::System::StationsAndDesktops::{CloseDesktop, OpenInputDesktop, DESKTOP_READOBJECTS};
+    // SAFETY: Handle wird nur geprüft und sofort geschlossen.
+    unsafe {
+        let desk = OpenInputDesktop(0, 0, DESKTOP_READOBJECTS);
+        if desk.is_null() {
+            return false;
+        }
+        CloseDesktop(desk);
+        true
+    }
+}
+
+/// Wird die Diktat-Kombination noch gehalten? Tasten über `GetAsyncKeyState`, Maustasten über den Hook-Zustand.
+fn still_held(chord: Option<&Chord>, vks: &[u16]) -> bool {
+    let keys = vks.is_empty() || os::WinOs::keys_down(vks);
+    let mouse = match chord.and_then(|c| c.key()).filter(|k| tell_core::platform::chord::is_mouse_button(k)) {
+        Some(button) => tell_core::platform::windows::mouse_button_held(button) && input_desktop_is_ours(),
+        None => true,
+    };
+    keys && mouse
+}
+
+/// Das `×` in der Pille: Aufnahme verwerfen (der Tasten-Thread holt es beim nächsten Takt ab)
+static CANCEL: AtomicBool = AtomicBool::new(false);
 
 fn queue(jobs: &Sender<Job>, job: Job) {
     ui::busy_started();
@@ -325,6 +405,9 @@ fn hotkey_thread(layout: Layout, jobs: Sender<Job>, slot: EngineSlot, gate: Arc<
     let source: session::EngineSource = Arc::new(move || slot.lock().unwrap().clone());
     let mut session = Session::new(RecordingStore::new(paths.recordings()), audio::WasapiMic::new(prefs)).with_early(source, gate);
     let mut held: Vec<u16> = Vec::new();
+    let mut held_chord: Option<Chord> = None;
+    let mut ticks = 0u32;
+    ui::set_cancel_handler(Box::new(|| CANCEL.store(true, Ordering::SeqCst)));
 
     let release = |session: &mut Session<audio::WasapiMic>| {
         // Das Fenster, in dem die Taste losgelassen wurde, ist das Ziel; die Pille selbst nimmt nie den Fokus.
@@ -346,7 +429,11 @@ fn hotkey_thread(layout: Layout, jobs: Sender<Job>, slot: EngineSlot, gate: Arc<
     };
 
     loop {
-        match events.recv_timeout(Duration::from_millis(500)) {
+        if CANCEL.swap(false, Ordering::SeqCst) && session.is_recording() {
+            session.cancel();
+            ui::set_recording(false);
+        }
+        match events.recv_timeout(Duration::from_millis(100)) {
             Ok(ev) if ev.trigger == TriggerId::Appshot => {}
             Ok(ev) if ev.pressed => {
                 if session.is_recording() {
@@ -358,7 +445,8 @@ fn hotkey_thread(layout: Layout, jobs: Sender<Job>, slot: EngineSlot, gate: Arc<
                 }
                 match session.press() {
                     Ok(()) => {
-                        held = chords.iter().find(|(id, _)| *id == ev.trigger).map(|(_, c)| held_vks(c)).unwrap_or_default();
+                        held_chord = chords.iter().find(|(id, _)| *id == ev.trigger).map(|(_, c)| c.clone());
+                        held = held_chord.as_ref().map(held_vks).unwrap_or_default();
                         ui::set_recording(true);
                     }
                     Err(e) => {
@@ -375,7 +463,11 @@ fn hotkey_thread(layout: Layout, jobs: Sender<Job>, slot: EngineSlot, gate: Arc<
             Ok(_) => release(&mut session),
             // Loslassen verpasst (UAC-Abfrage, Sperrbildschirm): der physische Tastenzustand entscheidet.
             Err(RecvTimeoutError::Timeout) => {
-                if session.is_recording() && !held.is_empty() && !os::WinOs::keys_down(&held) {
+                ticks = ticks.wrapping_add(1);
+                if !ticks.is_multiple_of(5) {
+                    continue; // alle 500 ms: Tastenzustand und geänderte Diktat-Taste prüfen
+                }
+                if session.is_recording() && held_chord.is_some() && !still_held(held_chord.as_ref(), &held) {
                     release(&mut session);
                 }
                 if !session.is_recording() {
@@ -567,18 +659,20 @@ pub fn main() -> i32 {
     let gate: Arc<DecodeGate> = Arc::default();
     let delivery_gate = gate.clone();
     let platform = Arc::new(RpcPlatform { layout: layout.clone(), jobs: jobs.clone(), slot: slot.clone() });
+    let meetings = Arc::new(crate::extensions::MeetingsExtension::new(
+        &layout.home,
+        Arc::new(WinMeetingLauncher { slot: slot.clone() }),
+    ));
+    let call_meetings = meetings.clone();
     let extensions = crate::server::Extensions {
-        meetings: Some(Arc::new(crate::extensions::MeetingsExtension::new(
-            &layout.home,
-            Arc::new(WinMeetingLauncher { slot: slot.clone() }),
-        ))),
+        meetings: Some(meetings),
         sync: Some(Arc::new(crate::extensions::SyncExtension::new(
             &layout.home,
             Arc::new(WinSyncRunner),
         ))),
         clips: Some(Arc::new(crate::extensions::ClipsExtension::new(
             &layout.home,
-            Arc::new(WinClipRuntime),
+            Arc::new(WinClipRuntime { slot: slot.clone() }),
         ))),
     };
     let app = crate::server::App::new(&layout.home, platform, extensions);
@@ -613,6 +707,7 @@ pub fn main() -> i32 {
             std::thread::spawn(move || delivery_thread(job_rx, l, delivery_slot, delivery_gate));
             let l = start_layout.clone();
             std::thread::spawn(move || hotkey_thread(l, jobs, slot, gate));
+            let _ = std::thread::Builder::new().name("tell-call-watch".into()).spawn(move || call_watch_thread(call_meetings));
             if start_layout.mode == Mode::Installed {
                 let home = start_layout.home.clone();
                 std::thread::spawn(move || update_thread(home));
@@ -727,6 +822,10 @@ impl crate::server::Platform for RpcPlatform {
             })
             .map_err(crate::server::RpcError::failed)
     }
+    fn hud_preview(&self) -> crate::server::RpcResult {
+        ui::preview();
+        Ok(serde_json::json!({"ok": true}))
+    }
     fn feedback(&self, body: &serde_json::Value) -> crate::server::RpcResult {
         let mut enriched = body.clone();
         if enriched["includeDiagnostics"].as_bool() == Some(true)
@@ -780,6 +879,10 @@ impl crate::extensions::ActiveMeetingHandle for WinActiveMeeting {
     fn mark(&mut self, text: String) -> Result<(), String> {
         self.capture.mark(text)
     }
+    fn write_note(&mut self, note_id: &str, text: &str, anchor_sec: f64) -> Result<(), String> {
+        let note_id = Some(note_id.to_string()).filter(|n| !n.is_empty());
+        self.capture.write_note(note_id, text.to_string(), anchor_sec)
+    }
     fn stop(self: Box<Self>) -> Result<(crate::meetings::Meeting, Option<String>), String> {
         let engine = self.slot.lock().unwrap().clone();
         self.capture.stop(engine.as_ref())
@@ -825,7 +928,9 @@ impl crate::extensions::SyncRunner for WinSyncRunner {
     }
 }
 
-struct WinClipRuntime;
+struct WinClipRuntime {
+    slot: EngineSlot,
+}
 
 impl crate::extensions::ClipRuntime for WinClipRuntime {
     fn capture(&self, mode: &str) -> Result<(String, Vec<u8>), String> {
@@ -842,5 +947,23 @@ impl crate::extensions::ClipRuntime for WinClipRuntime {
         os::WinOs
             .write_clipboard(markdown, false, None)
             .map(|_| ())
+    }
+    fn start_video(
+        &self,
+        store: &crate::clips::ClipStore,
+        partial: crate::clips::PartialVideo,
+        request: &crate::extensions::VideoRecordRequest,
+    ) -> Result<Box<dyn crate::extensions::ActiveVideoClip>, String> {
+        let slot = self.slot.clone();
+        let recorder = video_clip::VideoClipRecorder::start(
+            store.clone(),
+            partial,
+            video_clip::VideoClipOptions::from_request(request),
+            Box::new(move || slot.lock().unwrap().clone()),
+        )?;
+        Ok(Box::new(recorder))
+    }
+    fn share_transport(&self) -> Option<Arc<dyn crate::clip_share::HttpTransport>> {
+        Some(video_clip::transport())
     }
 }

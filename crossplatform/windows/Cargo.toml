@@ -1,6 +1,6 @@
 [package]
 name = "tell-win"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "Tell für Windows 10/11 (x64): Tray, Pille, Hotkey, WASAPI, SendInput und Velopack-Updates auf dem Rust-Kern tell-core-rs"
 publish = false
@@ -37,13 +37,22 @@ png = "0.17"
 unicode-normalization = "0.1"
 url = "2"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
+# Pille und Tray-Signet: reines Rust, keine C-Abhängigkeit (baut mit +crt-static und offscreen auf macOS/Linux)
+tiny-skia = { version = "0.11.4", default-features = false, features = ["std", "simd"] }
+ab_glyph = "0.2.32"
 
 [target.'cfg(windows)'.dependencies]
 velopack = "1.2"
 wasapi = "0.28"
 windows = { version = "0.62", features = [
     "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
     "Win32_Media_Audio",
+    "Win32_Media_MediaFoundation",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_Variant",
@@ -56,6 +65,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_Networking_WinHttp",
     "Win32_System_Performance",
     "Win32_System_Registry",
+    "Win32_System_StationsAndDesktops",
     "Win32_System_SystemInformation",
     "Win32_Security",
     "Win32_Security_Authorization",

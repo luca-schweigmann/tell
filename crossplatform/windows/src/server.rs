@@ -38,6 +38,10 @@ pub trait Extension: Send + Sync {
     fn handle_binary(&self, _method: &str, _path: &str) -> Option<Result<(String, Vec<u8>), RpcError>> {
         None
     }
+    /// Optional large file streamed from disk with HTTP `Range` support (e.g. `GET /api/clips/{id}/video`).
+    fn handle_media(&self, _method: &str, _path: &str) -> Option<Result<(String, PathBuf), RpcError>> {
+        None
+    }
 }
 #[derive(Default)]
 pub struct Extensions {
@@ -75,29 +79,119 @@ pub trait Platform: Send + Sync {
     fn feedback(&self, _: &Value) -> RpcResult {
         Err(RpcError(503, "Feedback unavailable".into()))
     }
+    /// Pille kurz als Vorschau zeigen (Einstellungen: Anker und Stil ausprobieren, ziehen zum Andocken)
+    fn hud_preview(&self) -> RpcResult {
+        Err(RpcError(503, "HUD unavailable".into()))
+    }
 }
 
 pub struct App {
+    home: PathBuf,
     paths: Paths,
     platform: Arc<dyn Platform>,
     extensions: Extensions,
+    mcp_command: String,
 }
-const CONFIG_KEYS: [(&str, &str); 4] = [
+/// Erscheinungsbild der App (`windows-shell.json`)
+const THEMES: [&str; 3] = ["system", "dark", "light"];
+
+/// Befehl, den ein MCP-Client startet: `"<pfad>\tell.exe" mcp` (Pfad in Anführungszeichen, wenn er Leerzeichen enthält)
+pub fn mcp_command_for(exe: &Path) -> String {
+    let exe = exe.display().to_string();
+    if exe.chars().any(char::is_whitespace) {
+        format!("\"{exe}\" mcp")
+    } else {
+        format!("{exe} mcp")
+    }
+}
+const CONFIG_KEYS: [(&str, &str); 6] = [
     ("hotkey", "trigger.primary"),
     ("mic", "mic"),
     ("avoidBluetooth", "avoid-bluetooth-mic"),
     ("preRollMs", "pre-roll"),
+    ("hudAnchor", "hud-anchor"),
+    ("pillStyle", "pill-style"),
 ];
 const MAX_BODY: usize = 128 * 1024;
 const MAX_HEADER: usize = 16 * 1024;
 
 impl App {
     pub fn new(home: &Path, platform: Arc<dyn Platform>, extensions: Extensions) -> Self {
+        let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("tell.exe"));
         Self {
+            home: home.to_path_buf(),
             paths: Paths::new(home),
             platform,
             extensions,
+            mcp_command: mcp_command_for(&exe),
         }
+    }
+    fn mcp_access_json(&self) -> Value {
+        let a = crate::mcp::McpAccess::load(&self.home);
+        json!({
+            "ok": true,
+            "dictationsShared": a.dictations,
+            "sharedMeetings": a.shared_meetings,
+            "mcpCommand": self.mcp_command,
+        })
+    }
+    /// `POST /api/mcp/access`: alles prüfen, dann schreiben. Lokale Meetings (POINT/Kunde) bleiben lokal (403).
+    fn save_mcp_access(&self, body: &Value) -> RpcResult {
+        use crate::mcp::McpAccess;
+        let obj = body
+            .as_object()
+            .ok_or_else(|| RpcError::bad("Expected object"))?;
+        let mut dictations = None;
+        let mut share = None;
+        let mut revoke = None;
+        let mut meeting_id = None;
+        let mut shared_flag = None;
+        for (k, v) in obj {
+            match (k.as_str(), v) {
+                ("ok", _) => {}
+                ("dictationsShared", Value::Bool(b)) => dictations = Some(*b),
+                ("shareMeetingId", Value::String(id)) if !id.is_empty() && id.len() <= 128 => share = Some(id.clone()),
+                ("revokeMeetingId", Value::String(id)) if !id.is_empty() && id.len() <= 128 => revoke = Some(id.clone()),
+                ("meetingId", Value::String(id)) if !id.is_empty() && id.len() <= 128 => meeting_id = Some(id.clone()),
+                ("shared", Value::Bool(b)) => shared_flag = Some(*b),
+                _ => return Err(RpcError::bad(format!("Unknown or invalid field: {k}"))),
+            }
+        }
+        if let (Some(id), Some(on)) = (meeting_id, shared_flag) {
+            if on { share = Some(id); } else { revoke = Some(id); }
+        }
+        let meeting = share
+            .as_deref()
+            .map(|id| {
+                crate::meetings::MeetingStore::new(&self.home)
+                    .get_optional(id)
+                    .map_err(|e| RpcError::bad(e.to_string()))?
+                    .ok_or_else(|| RpcError(404, "Meeting nicht gefunden.".into()))
+            })
+            .transpose()?;
+        if meeting
+            .as_ref()
+            .is_some_and(|m| m.privacy != crate::meetings::MeetingPrivacy::Standard)
+        {
+            return Err(RpcError(403, "Lokale Meetings bleiben lokal und lassen sich nicht für Agents freigeben.".into()));
+        }
+        let fail = |e: io::Error| {
+            if e.kind() == io::ErrorKind::PermissionDenied {
+                RpcError(403, e.to_string())
+            } else {
+                io_error(e)
+            }
+        };
+        if let Some(on) = dictations {
+            McpAccess::set_dictations(&self.home, on).map_err(fail)?;
+        }
+        if let Some(m) = &meeting {
+            McpAccess::share_meeting(&self.home, m).map_err(fail)?;
+        }
+        if let Some(id) = &revoke {
+            McpAccess::revoke_meeting(&self.home, id).map_err(fail)?;
+        }
+        Ok(self.mcp_access_json())
     }
     fn shell_path(&self) -> PathBuf {
         self.paths.config().with_file_name("windows-shell.json")
@@ -114,7 +208,12 @@ impl App {
     }
     fn configuration(&self) -> RpcResult {
         let c = Config::load(&self.paths.config());
-        let mut out = json!({"onboardingDone":self.onboarding_done(),"style":self.shell()["style"].as_str().unwrap_or("auto"),"autostart":self.platform.autostart()?});
+        let shell = self.shell();
+        let theme = shell["theme"]
+            .as_str()
+            .filter(|t| THEMES.contains(t))
+            .unwrap_or("system");
+        let mut out = json!({"onboardingDone":self.onboarding_done(),"style":shell["style"].as_str().unwrap_or("auto"),"theme":theme,"autostart":self.platform.autostart()?});
         for (external, internal) in CONFIG_KEYS {
             out[external] = c
                 .get(internal)
@@ -139,9 +238,12 @@ impl App {
                 let def = config::def(internal).unwrap();
                 let raw = match (&def.ty, v) {
                     (config::ValueType::String, Value::Null) if k == "mic" => String::new(),
-                    (config::ValueType::String | config::ValueType::Chord, Value::String(s)) => {
-                        s.clone()
-                    }
+                    (
+                        config::ValueType::String
+                        | config::ValueType::Chord
+                        | config::ValueType::Enum { .. },
+                        Value::String(s),
+                    ) => s.clone(),
                     (config::ValueType::Bool, Value::Bool(_))
                     | (config::ValueType::Int { .. }, Value::Number(_)) => v.to_string(),
                     _ => return Err(RpcError::bad(format!("Wrong type: {k}"))),
@@ -161,6 +263,7 @@ impl App {
                         shell[k] = v.clone()
                     }
                     "onboardingDone" if v.is_boolean() => shell[k] = v.clone(),
+                    "theme" if v.as_str().is_some_and(|t| THEMES.contains(&t)) => shell[k] = v.clone(),
                     "autostart" if v.is_boolean() => autostart = v.as_bool(),
                     _ => return Err(RpcError::bad(format!("Unknown or invalid setting: {k}"))),
                 }
@@ -226,7 +329,7 @@ impl App {
                     .transpose()?
                     .unwrap_or_default()
                     .to_lowercase();
-                let items: Vec<_> = history(&store)
+                let items: Vec<_> = history(&store, &self.home)
                     .into_iter()
                     .filter(|v| {
                         q.is_empty()
@@ -325,12 +428,29 @@ impl App {
                     Err(RpcError(404, "Snippet not found".into()))
                 }
             }
+            ("GET", "/api/search") => {
+                let q = query
+                    .split('&')
+                    .find_map(|pair| pair.strip_prefix("q="))
+                    .map(decode)
+                    .transpose()?
+                    .unwrap_or_default();
+                if q.len() > 1024 {
+                    return Err(RpcError::bad("Query too long"));
+                }
+                let mut out = crate::search::search_all(&self.home, &q).to_json();
+                out["ok"] = json!(true);
+                Ok(out)
+            }
+            ("GET", "/api/mcp/access") => Ok(self.mcp_access_json()),
+            ("POST", "/api/mcp/access") => self.save_mcp_access(body),
             ("GET", "/api/config") => self.configuration(),
             ("POST", "/api/config") => self.save_config(body),
             ("GET", "/api/mics") => self.platform.mics(),
             ("GET", "/api/mic-level") => self.platform.mic_level(),
             ("POST", "/api/update/check") => self.platform.update(),
             ("POST", "/api/feedback") => self.platform.feedback(body),
+            ("POST", "/api/hud/preview") => self.platform.hud_preview(),
             _ if path.starts_with("/api/history/") => {
                 let tail = &path["/api/history/".len()..];
                 if let ("POST", Some(id)) = (method, tail.strip_suffix("/copy")) {
@@ -380,6 +500,26 @@ impl App {
     }
     pub fn route_binary(&self, method: &str, target: &str) -> Option<Result<(String, Vec<u8>), RpcError>> {
         let (path, _) = target.split_once('?').unwrap_or((target, ""));
+        if let Some(key) = path.strip_prefix("/api/icons/") {
+            // Echte App-Icons aus `<home>/cache/icons/` (Schlüssel = bereinigter EXE-Name, nie ein Pfad)
+            return Some(if method != "GET" {
+                Err(RpcError(404, "Unknown route".into()))
+            } else {
+                crate::app_icons::AppIconCache::new(&self.home)
+                    .get(key)
+                    .map(|png| ("image/png".to_string(), png))
+                    .ok_or_else(|| RpcError(404, "Icon not found".into()))
+            });
+        }
+        let (ext, path) = self.extension_for(target)?;
+        ext.handle_binary(method, path)
+    }
+    pub fn route_media(&self, method: &str, target: &str) -> Option<Result<(String, PathBuf), RpcError>> {
+        let (ext, path) = self.extension_for(target)?;
+        ext.handle_media(method, path)
+    }
+    fn extension_for<'a>(&self, target: &'a str) -> Option<(&Arc<dyn Extension>, &'a str)> {
+        let (path, _) = target.split_once('?').unwrap_or((target, ""));
         let root = path
             .strip_prefix("/api/")
             .unwrap_or("")
@@ -392,7 +532,7 @@ impl App {
             "clips" => self.extensions.clips.as_ref(),
             _ => None,
         }?;
-        ext.handle_binary(method, path)
+        Some((ext, path))
     }
 }
 fn required<'a>(v: &'a Value, k: &str) -> R<&'a str> {
@@ -422,7 +562,27 @@ fn file_mtime_ms(path: &Path) -> Option<u64> {
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map(|d| d.as_millis() as u64)
 }
-fn history(store: &RecordingStore) -> Vec<Value> {
+/// Ziel-App eines Diktats aus `<id>.meta.json` (`{"app": "Slack", "exe": "C:\\…\\slack.exe"}`): Anzeigename und
+/// Icon-Schlüssel, Letzterer nur, wenn das Icon schon im Cache liegt.
+fn app_meta(store: &RecordingStore, icons: &crate::app_icons::AppIconCache, id: &str) -> (Option<String>, Option<String>) {
+    let meta: Value = fs::read(store.dir().join(format!("{id}.meta.json")))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    let field = |k: &str| {
+        meta[k]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    let icon_key = field("exe")
+        .and_then(|exe| crate::app_icons::sanitize_key(&exe))
+        .filter(|key| icons.path_for(key).is_some_and(|p| p.is_file()));
+    (field("app"), icon_key)
+}
+fn history(store: &RecordingStore, home: &Path) -> Vec<Value> {
+    let icons = crate::app_icons::AppIconCache::new(home);
     let mut rows = BTreeMap::new();
     for p in store.pending() {
         let ts = file_mtime_ms(&store.dir().join(format!("{}.wav", p.id)))
@@ -447,6 +607,15 @@ fn history(store: &RecordingStore) -> Vec<Value> {
             }
         }
     }
+    for (id, row) in rows.iter_mut() {
+        let (app, icon_key) = app_meta(store, &icons, id);
+        if let Some(app) = app {
+            row["app"] = json!(app);
+        }
+        if let Some(key) = icon_key {
+            row["iconKey"] = json!(key);
+        }
+    }
     rows.into_values().rev().collect()
 }
 fn delete_history(store: &RecordingStore, id: &str) -> R<()> {
@@ -462,7 +631,7 @@ fn delete_history(store: &RecordingStore, id: &str) -> R<()> {
     if store.dictation_text(Some(id)).is_none() {
         return Err(RpcError(404, "Recording not found".into()));
     }
-    for suffix in [".done.wav", ".raw.txt", ".txt"] {
+    for suffix in [".done.wav", ".raw.txt", ".meta.json", ".txt"] {
         let p = store.dir().join(format!("{id}{suffix}"));
         match fs::remove_file(p) {
             Ok(()) => {}
@@ -521,7 +690,7 @@ fn serve(mut stream: TcpStream, app: &App, authority: &str, token: &str) -> io::
     stream.set_write_timeout(Some(Duration::from_secs(3)))?;
     let result = read_request(&mut stream, authority, token);
     match result {
-        Ok((method, path, _body)) if method == "GET" && (path == "/" || path == "/index.html") => {
+        Ok((method, path, _body, _)) if method == "GET" && (path == "/" || path == "/index.html") => {
             let raw_html = include_str!(concat!(env!("OUT_DIR"), "/tell-ui.html"));
             let html = if raw_html.contains("__TELL_TOKEN__") {
                 raw_html.replacen("__TELL_TOKEN__", token, 1)
@@ -539,8 +708,13 @@ fn serve(mut stream: TcpStream, app: &App, authority: &str, token: &str) -> io::
                 html.as_bytes(),
             )
         }
-        Ok((method, path, body)) => {
-            if let Some(bin) = app.route_binary(&method, &path) {
+        Ok((method, path, body, range)) => {
+            if let Some(media) = app.route_media(&method, &path) {
+                match media {
+                    Ok((kind, file)) => serve_file(&mut stream, &kind, &file, range.as_deref()),
+                    Err(e) => error(&mut stream, e),
+                }
+            } else if let Some(bin) = app.route_binary(&method, &path) {
                 match bin {
                     Ok((kind, bytes)) => response(&mut stream, 200, &kind, &bytes),
                     Err(e) => error(&mut stream, e),
@@ -560,6 +734,7 @@ fn serve(mut stream: TcpStream, app: &App, authority: &str, token: &str) -> io::
         Err(e) => error(&mut stream, e),
     }
 }
+/// `<img>` und `<video>` können keinen Header setzen: Bilder, Videos und App-Icons nehmen `?token=` an (nur GET).
 fn clip_image_token_ok(method: &str, path: &str, token: &str) -> bool {
     if method != "GET" {
         return false;
@@ -567,15 +742,15 @@ fn clip_image_token_ok(method: &str, path: &str, token: &str) -> bool {
     let Some((p, q)) = path.split_once('?') else {
         return false;
     };
-    p.starts_with("/api/clips/")
-        && p.ends_with("/image")
-        && q.split('&').any(|pair| pair == format!("token={token}"))
+    let media = (p.starts_with("/api/clips/") && (p.ends_with("/image") || p.ends_with("/video")))
+        || p.strip_prefix("/api/icons/").is_some_and(|k| !k.is_empty() && !k.contains('/'));
+    media && q.split('&').any(|pair| pair == format!("token={token}"))
 }
 fn read_request(
     stream: &mut TcpStream,
     authority: &str,
     token: &str,
-) -> R<(String, String, Value)> {
+) -> R<(String, String, Value, Option<String>)> {
     let mut reader = BufReader::new(stream);
     let mut raw = Vec::new();
     while !raw.ends_with(b"\r\n\r\n") {
@@ -599,7 +774,7 @@ fn read_request(
     if request.next() != Some("HTTP/1.1")
         || request.next().is_some()
         || !path.starts_with('/')
-        || !matches!(method, "GET" | "POST" | "DELETE")
+        || !matches!(method, "GET" | "POST" | "PUT" | "PATCH" | "DELETE")
     {
         return Err(RpcError::bad("Invalid request"));
     }
@@ -644,7 +819,66 @@ fn read_request(
     } else {
         serde_json::from_slice(&bytes).map_err(|_| RpcError::bad("Invalid JSON"))?
     };
-    Ok((method.into(), path.into(), body))
+    let range = h.get("range").map(|v| v.to_string());
+    Ok((method.into(), path.into(), body, range))
+}
+
+/// Largest slice sent per `Range` response. The RPC server is serial: a capped slice keeps other requests responsive
+/// while `<video>` scrubs; browsers request the next slice on their own.
+const MAX_RANGE_SLICE: u64 = 4 * 1024 * 1024;
+
+/// Single byte range, same semantics as `parseRange` in `clip-worker`. `None` = ignore header (serve 200).
+pub fn parse_range(header: Option<&str>, size: u64) -> Option<Result<(u64, u64), ()>> {
+    let spec = header?.trim().strip_prefix("bytes=")?;
+    let (start, end) = spec.split_once('-')?;
+    if spec.contains(',') || (start.is_empty() && end.is_empty()) {
+        return None;
+    }
+    let num = |s: &str| s.parse::<u64>().ok();
+    if start.is_empty() {
+        let suffix = num(end)?;
+        if suffix == 0 || size == 0 {
+            return Some(Err(()));
+        }
+        let len = suffix.min(size);
+        return Some(Ok((size - len, len)));
+    }
+    let start = num(start)?;
+    if start >= size {
+        return Some(Err(()));
+    }
+    let last = if end.is_empty() { size - 1 } else { num(end)?.min(size - 1) };
+    if last < start {
+        return None;
+    }
+    Some(Ok((start, last - start + 1)))
+}
+
+fn serve_file(s: &mut TcpStream, kind: &str, path: &Path, range: Option<&str>) -> io::Result<()> {
+    use std::io::{Seek, SeekFrom};
+    let mut file = match fs::File::open(path) {
+        Ok(f) => f,
+        Err(_) => return error(s, RpcError(404, "Datei nicht gefunden.".into())),
+    };
+    let size = file.metadata()?.len();
+    let (code, offset, len) = match parse_range(range, size) {
+        None => (200, 0, size),
+        Some(Ok((offset, len))) => (206, offset, len.min(MAX_RANGE_SLICE)),
+        Some(Err(())) => {
+            write!(s, "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{size}\r\nContent-Length: 0\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n")?;
+            return Ok(());
+        }
+    };
+    let reason = if code == 206 { "Partial Content" } else { "OK" };
+    let content_range = if code == 206 {
+        format!("Content-Range: bytes {offset}-{}/{size}\r\n", offset + len - 1)
+    } else {
+        String::new()
+    };
+    write!(s, "HTTP/1.1 {code} {reason}\r\nContent-Type: {kind}\r\nContent-Length: {len}\r\n{content_range}Accept-Ranges: bytes\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nCross-Origin-Resource-Policy: same-origin\r\nReferrer-Policy: no-referrer\r\n\r\n")?;
+    file.seek(SeekFrom::Start(offset))?;
+    io::copy(&mut file.take(len), s)?;
+    Ok(())
 }
 fn error(s: &mut TcpStream, e: RpcError) -> io::Result<()> {
     response(
@@ -698,6 +932,25 @@ mod tests {
         fn recover(&self) -> R<()> {
             Ok(())
         }
+    }
+    #[test]
+    fn hud_anchor_pill_style_mouse_hotkey_and_preview() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = App::new(tmp.path(), Arc::new(Fake::default()), Extensions::default());
+        let c = app.route("GET", "/api/config", &Value::Null).unwrap();
+        assert_eq!(c["hudAnchor"], "topCenter");
+        assert_eq!(c["pillStyle"], "compact");
+        let c = app
+            .route("POST", "/api/config", &json!({"hudAnchor":"bottom-right","pillStyle":"sculpted","hotkey":"ctrl+XButton1"}))
+            .unwrap();
+        assert_eq!(c["hudAnchor"], "bottomRight");
+        assert_eq!(c["pillStyle"], "sculpted");
+        assert_eq!(c["hotkey"], "ctrl+mouse4");
+        assert!(app.route("POST", "/api/config", &json!({"hudAnchor":"mitte"})).is_err());
+        assert!(app.route("POST", "/api/config", &json!({"pillStyle":"rund"})).is_err());
+        assert!(app.route("POST", "/api/config", &json!({"pillStyle":3})).is_err());
+        // ohne Windows-Pille: sauberer 503, kein Absturz
+        assert_eq!(app.route("POST", "/api/hud/preview", &Value::Null).unwrap_err().0, 503);
     }
     #[test]
     fn crud_and_validation() {

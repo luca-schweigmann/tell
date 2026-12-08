@@ -67,6 +67,28 @@ fn window_integrity(window: WindowId) -> Option<u32> {
     }
 }
 
+/// Voller EXE-Pfad des Prozesses hinter einem Fenster (`C:\\…\\slack.exe`), z. B. für App-Name und Icon im Verlauf
+pub fn window_exe(window: WindowId) -> Option<String> {
+    use windows_sys::Win32::System::Threading::{QueryFullProcessImageNameW, PROCESS_NAME_WIN32};
+    // SAFETY: ein ungültiges Fenster liefert PID 0, ein gesperrter Prozess ein Null-Handle; das Handle wird geschlossen.
+    unsafe {
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(window as _, &mut pid);
+        if pid == 0 {
+            return None;
+        }
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() {
+            return None;
+        }
+        let mut buf = vec![0u16; 1024];
+        let mut size = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut size);
+        CloseHandle(process);
+        (ok != 0 && size > 0).then(|| String::from_utf16_lossy(&buf[..size as usize]))
+    }
+}
+
 /// Fenster, dem die Zwischenablage gehört, solange Tell sie hält. In der Tray-App ist es das Hauptfenster, dessen
 /// Nachrichtenschleife immer läuft.
 static OWNER: AtomicIsize = AtomicIsize::new(0);

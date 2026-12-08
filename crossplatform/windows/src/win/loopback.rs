@@ -132,7 +132,13 @@ pub struct CaptureStatus {
 }
 
 /// This handle is intentionally explicit: no background capture starts without a caller-provided MeetingSession.
-type MarkerCommand = (String, mpsc::SyncSender<Result<(), String>>);
+/// Befehle an den Aufnahme-Thread, der die `MeetingSession` allein besitzt (Marker und Notizzeilen speichert sie selbst,
+/// sonst überschriebe die Sitzung die Änderung beim nächsten Speichern).
+enum SessionCommand {
+    Mark(String),
+    Note(Option<String>, String, f64),
+}
+type MarkerCommand = (SessionCommand, mpsc::SyncSender<Result<(), String>>);
 
 pub struct LoopbackCapture {
     stop: Arc<AtomicBool>,
@@ -174,12 +180,18 @@ impl LoopbackCapture {
                     let mut last_mic = Instant::now();
                     let mut last_sys = Instant::now();
                     while !worker_stop.load(Ordering::Acquire) {
-                        while let Ok((text, reply)) = marker_rx.try_recv() {
-                            let result = qpc_hns().and_then(|now| {
-                                session
-                                    .mark(now.saturating_sub(origin) as f64 / 10_000_000., text)
-                                    .map_err(|e| e.to_string())
-                            });
+                        while let Ok((command, reply)) = marker_rx.try_recv() {
+                            let result = match command {
+                                SessionCommand::Mark(text) => qpc_hns().and_then(|now| {
+                                    session
+                                        .mark(now.saturating_sub(origin) as f64 / 10_000_000., text)
+                                        .map_err(|e| e.to_string())
+                                }),
+                                SessionCommand::Note(id, text, anchor_sec) => session
+                                    .write_note(id.as_deref(), &text, anchor_sec)
+                                    .map(|_| ())
+                                    .map_err(|e| e.to_string()),
+                            };
                             let _ = reply.send(result);
                         }
                         let _ = mic.event.wait_for_event(20);
@@ -246,9 +258,16 @@ impl LoopbackCapture {
         }
     }
     pub fn mark(&self, text: String) -> Result<(), String> {
+        self.command(SessionCommand::Mark(text))
+    }
+    /// Notizzeile im laufenden Meeting (`anchor_sec` = Meeting-Sekunde des ersten Zeichens)
+    pub fn write_note(&self, note_id: Option<String>, text: String, anchor_sec: f64) -> Result<(), String> {
+        self.command(SessionCommand::Note(note_id, text, anchor_sec))
+    }
+    fn command(&self, command: SessionCommand) -> Result<(), String> {
         let (reply, result) = mpsc::sync_channel(1);
         self.markers
-            .send((text, reply))
+            .send((command, reply))
             .map_err(|_| "Aufnahme läuft nicht mehr".to_string())?;
         result
             .recv()

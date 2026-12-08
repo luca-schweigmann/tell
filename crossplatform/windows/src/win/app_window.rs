@@ -17,6 +17,40 @@ thread_local! { static WINDOW: RefCell<HWND> = const { RefCell::new(null_mut()) 
 #[cfg(target_env = "msvc")]
 thread_local! { static VIEW: RefCell<Option<webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Controller>> = const { RefCell::new(None) }; }
 
+/// Das Tell-Symbol in Kantenlänge `size`: aus der Ressource `1 ICON` (MSVC-Build, `build.rs`), sonst aus dem eingebetteten
+/// `assets/tell.ico` (GNU-Prüfbau ohne Ressourcen-Compiler). Nie das generische Windows-Symbol.
+pub fn app_icon(size: i32) -> HICON {
+    // SAFETY: Ressource Nummer 1 des eigenen Moduls bzw. Bilddaten aus dem eingebetteten ICO mit korrekter Länge.
+    unsafe {
+        let instance = windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(null());
+        let icon = LoadImageW(instance, std::ptr::without_provenance::<u16>(1), IMAGE_ICON, size, size, LR_DEFAULTCOLOR);
+        if !icon.is_null() {
+            return icon as HICON;
+        }
+        static ICO: &[u8] = include_bytes!("../../assets/tell.ico");
+        match crate::ico::best_entry(ICO, size.max(16) as u32) {
+            Some(data) => CreateIconFromResourceEx(data.as_ptr(), data.len() as u32, 1, 0x0003_0000, size, size, LR_DEFAULTCOLOR),
+            None => null_mut(),
+        }
+    }
+}
+
+/// Titelleiste, Taskleiste und Alt+Tab: großes (32/48 px) und kleines (16/20 px) Symbol passend zur DPI des Fensters
+pub(crate) fn set_window_icons(hwnd: HWND) {
+    // SAFETY: Nachrichten an ein eigenes Fenster; die Symbole leben bis zum Prozessende (einmal je Fenster).
+    unsafe {
+        let dpi = windows_sys::Win32::UI::HiDpi::GetDpiForWindow(hwnd).max(96);
+        let big = app_icon(windows_sys::Win32::UI::HiDpi::GetSystemMetricsForDpi(SM_CXICON, dpi));
+        let small = app_icon(windows_sys::Win32::UI::HiDpi::GetSystemMetricsForDpi(SM_CXSMICON, dpi));
+        if !big.is_null() {
+            SendMessageW(hwnd, WM_SETICON, ICON_BIG as WPARAM, big as LPARAM);
+        }
+        if !small.is_null() {
+            SendMessageW(hwnd, WM_SETICON, ICON_SMALL as WPARAM, small as LPARAM);
+        }
+    }
+}
+
 pub fn open(url: &str, home: &Path) {
     let existing = WINDOW.with(|w| *w.borrow());
     if !existing.is_null() {
@@ -99,9 +133,7 @@ fn native(url: &str, home: &Path) -> Result<(), Box<dyn std::error::Error>> {
         wc.hInstance = instance;
         wc.lpfnWndProc = Some(proc);
         wc.lpszClassName = class.as_ptr();
-        let icon = include_bytes!("../../../../app/Resources/AppIcon-master-1024.png");
-        wc.hIcon =
-            CreateIconFromResourceEx(icon.as_ptr(), icon.len() as u32, 1, 0x00030000, 48, 48, 0);
+        wc.hIcon = app_icon(GetSystemMetrics(SM_CXICON));
         RegisterClassW(&wc);
         let hwnd = CreateWindowExW(
             0,
@@ -121,6 +153,7 @@ fn native(url: &str, home: &Path) -> Result<(), Box<dyn std::error::Error>> {
             return Err(std::io::Error::last_os_error().into());
         }
         WINDOW.with(|w| *w.borrow_mut() = hwnd);
+        set_window_icons(hwnd);
         let dark = 1i32;
         DwmSetWindowAttribute(
             hwnd,

@@ -7,7 +7,7 @@
 .DESCRIPTION
   Läuft unter Windows PowerShell 5.1 und PowerShell 7 (auch unter Linux, dort packt vpk für Windows).
   Voraussetzung: .NET 8 SDK und `dotnet tool install -g vpk`.
-  Signing is not done here; Authenticode signing (SignPath) runs as a separate step in .github/workflows/windows-release.yml.
+  Signiert wird hier nicht; Authenticode kommt nach Lucas Go als eigener Schritt dazu.
 
 .EXAMPLE
   cargo build --release --target x86_64-pc-windows-msvc --features sherpa
@@ -28,13 +28,30 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+$icon = Join-Path $root 'assets\tell.ico'
+if (-not (Test-Path $icon -PathType Leaf)) { throw "App-Symbol fehlt: $icon (cargo run --example build-ico)" }
+
+# Anzahl der Symbole in einer PE-Datei (ExtractIconExW mit Index -1). 0 heißt: Explorer, Taskleiste und Verknüpfungen
+# zeigen das generische Windows-Symbol.
+function Get-IconCount([string] $Path) {
+    if (-not ('Tell.IconProbe' -as [type])) {
+        Add-Type -Namespace Tell -Name IconProbe -MemberDefinition @'
+[System.Runtime.InteropServices.DllImport("shell32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+public static extern uint ExtractIconExW(string lpszFile, int nIconIndex, System.IntPtr[] phiconLarge, System.IntPtr[] phiconSmall, uint nIcons);
+'@
+    }
+    [int][Tell.IconProbe]::ExtractIconExW((Resolve-Path $Path).Path, -1, $null, $null, 0)
+}
+$onWindows = $PSVersionTable.PSVersion.Major -lt 6 -or $IsWindows
 $cargoVersion = (Select-String -Path (Join-Path $root 'Cargo.toml') -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
 if (-not $Version) {
     $Version = $cargoVersion
 }
 if (-not (Test-Path $Exe -PathType Leaf)) { throw "tell.exe nicht gefunden: $Exe" }
 if (-not (Get-Command vpk -ErrorAction SilentlyContinue)) { throw 'vpk fehlt. Installieren mit: dotnet tool install -g vpk' }
-if ($PSVersionTable.PSVersion.Major -lt 6 -or $IsWindows) {
+if ($onWindows) {
+    $iconCount = Get-IconCount $Exe
+    if ($iconCount -lt 1) { throw "tell.exe trägt kein Tell-Symbol (ExtractIconExW = $iconCount); build.rs bettet assets\tell.ico ein" }
     $vi = (Get-Item $Exe).VersionInfo
     if ($vi.ProductName -ne 'Tell' -or -not $vi.ProductVersion.StartsWith($cargoVersion)) {
         throw "PE-Metadaten für SignPath fehlen/stimmen nicht (ProductName='$($vi.ProductName)', ProductVersion='$($vi.ProductVersion)', erwartet Tell / $cargoVersion)"
@@ -58,7 +75,9 @@ if ($ModelDir) {
 
 # Velopack: Setup.exe, Portable.zip, Update-Paket und Feed (releases.win.json). Unter Linux/macOS packt `[win]` für Windows.
 $vpk = @('pack', '--packId', 'Tell', '--packVersion', $Version, '--packDir', $stage, '--mainExe', 'tell.exe',
-    '--packTitle', 'Tell', '--packAuthors', 'Luca Schweigmann', '--runtime', 'win-x64', '--outputDir', $feed)
+    '--packTitle', 'Tell', '--packAuthors', 'Luca Schweigmann', '--runtime', 'win-x64', '--outputDir', $feed,
+    # Setup.exe, Update.exe und die Verknüpfungen im Startmenü/Desktop tragen das Tell-Symbol
+    '--icon', $icon)
 if ($PSVersionTable.PSVersion.Major -ge 6 -and -not $IsWindows) { $vpk = @('[win]') + $vpk }
 & vpk @vpk
 if ($LASTEXITCODE -ne 0) { throw "vpk pack ist fehlgeschlagen (Exit $LASTEXITCODE)" }
@@ -70,6 +89,11 @@ $setup = Join-Path $OutDir 'Tell-win-x64-Setup.exe'
 $portable = Join-Path $OutDir 'Tell-win-x64-portable.zip'
 Move-Item -Force $setupSource.FullName $setup
 Move-Item -Force $portableSource.FullName $portable
+if ($onWindows) {
+    $setupIcons = Get-IconCount $setup
+    if ($setupIcons -lt 1) { throw "Tell-win-x64-Setup.exe trägt kein Symbol (ExtractIconExW = $setupIcons); vpk --icon prüfen" }
+    Write-Host "Symbole: tell.exe $iconCount, Setup.exe $setupIcons"
+}
 
 # portable.flag in die Wurzel des Zips: tell.exe liegt in current\ (wird bei Updates ersetzt), Flag und TellData\ bleiben.
 Add-Type -AssemblyName System.IO.Compression.FileSystem

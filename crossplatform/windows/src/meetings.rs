@@ -13,6 +13,10 @@ use tell_core::{
     wav,
 };
 
+pub use crate::meeting_synthesis::{
+    EnrichedNote, EvidenceItem, EvidenceKind, EvidenceRef, MeetingSynthesis, MissedPoint, NoteLine, TodoItem,
+};
+
 pub const SAMPLE_RATE: u32 = 16_000;
 const CHUNK: usize = 30 * SAMPLE_RATE as usize;
 pub type Result<T> = std::result::Result<T, MeetingError>;
@@ -112,6 +116,12 @@ pub struct Meeting {
     pub(crate) sync_profile: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) sync_meta: Option<String>,
+    /// Getippte Notizzeilen mit festem Zeitanker (ältere `meeting.json` ohne Feld: leer)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<NoteLine>,
+    /// Belegte Notizen (Ergänzt, Beschluss, To-dos, Nicht notiert), lokal erzeugt
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub synthesis: Option<MeetingSynthesis>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -151,7 +161,19 @@ impl Meeting {
             consent: None,
             sync_profile: None,
             sync_meta: None,
+            notes: vec![],
+            synthesis: None,
         }
+    }
+
+    /// Notizzeile anlegen/ändern; der Anker bleibt beim ersten Zeichen (siehe `meeting_synthesis::upsert_note`)
+    pub fn upsert_note(&mut self, id: Option<&str>, text: &str, now_sec: f64) -> Option<NoteLine> {
+        crate::meeting_synthesis::upsert_note(&mut self.notes, id, text, now_sec)
+    }
+
+    /// Belegte, lokale Synthese (kein Netz, also für jedes Profil erlaubt)
+    pub fn synthesize(&self) -> MeetingSynthesis {
+        crate::meeting_synthesis::synthesize(self)
     }
 
     pub fn to_markdown(&self) -> String {
@@ -167,6 +189,17 @@ impl Meeting {
                 .map(|m| (m.ts_sec, format!("**Marker:** {}", m.text))),
         );
         lines.sort_by(|a, b| a.0.total_cmp(&b.0));
+        if let Some(s) = &self.synthesis {
+            out.push_str(&crate::meeting_synthesis::to_markdown(s));
+            out.push_str("\n## Transkript\n\n");
+        } else if !self.notes.is_empty() {
+            out.push_str("## Notizen\n\n");
+            for n in &self.notes {
+                let sec = n.anchor_sec.max(0.) as u64;
+                out.push_str(&format!("- [{:02}:{:02}] {}\n", sec / 60, sec % 60, n.text));
+            }
+            out.push_str("\n## Transkript\n\n");
+        }
         for (ts, line) in lines {
             let sec = ts.max(0.) as u64;
             out.push_str(&format!("[{:02}:{:02}] {}\n\n", sec / 60, sec % 60, line));
@@ -243,6 +276,9 @@ impl MeetingStore {
             || m.markers
                 .iter()
                 .any(|s| !s.ts_sec.is_finite() || s.ts_sec < 0.)
+            || m.notes
+                .iter()
+                .any(|n| !n.anchor_sec.is_finite() || n.anchor_sec < 0. || !valid_id(&n.id))
         {
             return Err(MeetingError::Invalid);
         }
@@ -322,6 +358,50 @@ impl MeetingStore {
         meeting.privacy = MeetingPrivacy::Standard;
         ensure_private_dir(&self.root)?;
         write_atomic(&self.path(&meeting.id)?, &serde_json::to_vec_pretty(&meeting)?)?;
+        Ok(meeting)
+    }
+
+    /// Notizzeile eines gespeicherten (beendeten) Meetings schreiben. Während einer laufenden Aufnahme
+    /// `MeetingSession::write_note` nutzen, sonst überschreibt die Sitzung die Änderung.
+    pub fn write_note(&self, id: &str, note_id: Option<&str>, text: &str, now_sec: f64) -> Result<Meeting> {
+        let mut meeting = self.get_optional(id)?.ok_or(MeetingError::Invalid)?;
+        meeting.upsert_note(note_id, text, now_sec);
+        self.save(&meeting)?;
+        Ok(meeting)
+    }
+
+    /// Belegte Notizen lokal erzeugen und speichern. Erledigt-Häkchen bestehender To-dos bleiben erhalten.
+    pub fn synthesize(&self, id: &str) -> Result<Meeting> {
+        let mut meeting = self.get_optional(id)?.ok_or(MeetingError::Invalid)?;
+        let mut fresh = meeting.synthesize();
+        if let Some(old) = &meeting.synthesis {
+            for t in &mut fresh.todos {
+                t.done = old.todos.iter().any(|o| o.done && o.text == t.text);
+            }
+        }
+        meeting.synthesis = Some(fresh);
+        self.save(&meeting)?;
+        Ok(meeting)
+    }
+
+    /// Vorschlag eines lokalen Modells übernehmen; unbelegte Aussagen fallen heraus (`enforce_evidence`).
+    pub fn store_synthesis(&self, id: &str, candidate: MeetingSynthesis) -> Result<Meeting> {
+        let mut meeting = self.get_optional(id)?.ok_or(MeetingError::Invalid)?;
+        meeting.synthesis = Some(crate::meeting_synthesis::enforce_evidence(candidate, &meeting));
+        self.save(&meeting)?;
+        Ok(meeting)
+    }
+
+    /// To-do abhaken oder wieder öffnen
+    pub fn set_todo_done(&self, id: &str, index: usize, done: bool) -> Result<Meeting> {
+        let mut meeting = self.get_optional(id)?.ok_or(MeetingError::Invalid)?;
+        let todo = meeting
+            .synthesis
+            .as_mut()
+            .and_then(|s| s.todos.get_mut(index))
+            .ok_or(MeetingError::Invalid)?;
+        todo.done = done;
+        self.save(&meeting)?;
         Ok(meeting)
     }
 
@@ -481,6 +561,19 @@ impl MeetingSession {
         }
         Ok(())
     }
+    /// Notizzeile im laufenden Meeting; `ts_sec` = Meeting-Sekunde des Tastendrucks (Anker nur beim ersten Zeichen)
+    pub fn write_note(&mut self, note_id: Option<&str>, text: &str, ts_sec: f64) -> Result<Option<NoteLine>> {
+        if !ts_sec.is_finite() || ts_sec < 0. {
+            return Err(MeetingError::Invalid);
+        }
+        let before = self.meeting.notes.clone();
+        let line = self.meeting.upsert_note(note_id, text, ts_sec);
+        if let Err(error) = self.store.save(&self.meeting) {
+            self.meeting.notes = before;
+            return Err(error);
+        }
+        Ok(line)
+    }
     pub fn samples(&self, speaker: Speaker) -> u64 {
         match speaker {
             Speaker::Du => self.mic.samples(),
@@ -637,6 +730,45 @@ mod tests {
         assert_eq!(completed.segments[0].text, "Erster Teil");
         assert_eq!(completed.segments[1].ts_sec, 30.);
         assert!(completed.finished);
+    }
+
+    #[test]
+    fn old_meeting_json_loads_and_notes_survive_finish() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = MeetingStore::new(tmp.path());
+        let dir = tmp.path().join("data/meetings");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("alt-1.json"),
+            r#"{"id":"alt-1","title":"Alt","started":1.0,"privacy":"standard","segments":[{"ts_sec":0.0,"speaker":"Du","text":"Wir haben beschlossen, das Budget zu erhöhen."}]}"#,
+        )
+        .unwrap();
+        let old = store.get_optional("alt-1").unwrap().unwrap();
+        assert!(old.notes.is_empty() && old.synthesis.is_none());
+        let with_note = store.write_note("alt-1", None, "Budget", 3.).unwrap();
+        let note_id = with_note.notes[0].id.clone();
+        let edited = store.write_note("alt-1", Some(&note_id), "Budget erhöhen", 50.).unwrap();
+        assert_eq!(edited.notes[0].anchor_sec, 3.);
+        let done = store.synthesize("alt-1").unwrap();
+        let s = done.synthesis.as_ref().unwrap();
+        assert_eq!(s.enriched_notes[0].additions[0].kind, EvidenceKind::Decision);
+        assert!(done.to_markdown().contains("Beschluss:"));
+        assert!(store.set_todo_done("alt-1", 7, true).is_err());
+
+        let mut s = MeetingSession::start(
+            store.clone(),
+            MeetingPrivacy::Local,
+            1.,
+            RecordingConsent { given_at: 1., by: ConsentChannel::Verbal },
+        )
+        .unwrap();
+        let n = s.write_note(None, "E", 2.5).unwrap().unwrap();
+        s.write_note(Some(&n.id), "Entscheidung Budget", 9.).unwrap();
+        assert!(s.write_note(None, "x", f64::NAN).is_err());
+        s.push(Speaker::Du, &[1000; 1600]).unwrap();
+        let m = s.finish(None).unwrap();
+        let reloaded = store.get_optional(&m.id).unwrap().unwrap();
+        assert_eq!(reloaded.notes, vec![NoteLine { id: n.id, text: "Entscheidung Budget".into(), anchor_sec: 2.5 }]);
     }
 
     #[test]

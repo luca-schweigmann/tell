@@ -1,4 +1,5 @@
-//! Windows 11: globale Tasten per Low-Level-Hook (`SetWindowsHookExW(WH_KEYBOARD_LL)`) und Text-Einfügen per
+//! Windows 11: globale Tasten per Low-Level-Hook (`SetWindowsHookExW(WH_KEYBOARD_LL)`, für Maustasten-Auslöser zusätzlich
+//! `WH_MOUSE_LL`) und Text-Einfügen per
 //! `SendInput` mit `KEYEVENTF_UNICODE`. Die reinen Teile (Tastennamen, Tipp-Plan) sind plattformneutral und werden überall
 //! getestet; die Win32-Aufrufe stehen unter `cfg(windows)` und werden per `cargo check --target x86_64-pc-windows-gnu` geprüft.
 
@@ -45,6 +46,10 @@ pub fn vk_for(name: &str) -> Option<u16> {
         "grave" => 0xC0,
         "bracketleft" => 0xDB,
         "bracketright" => 0xDD,
+        // Maustasten (für `GetAsyncKeyState` und die Prüfung beim Binden)
+        "mouse3" => 0x04,
+        "mouse4" => 0x05,
+        "mouse5" => 0x06,
         _ => 0,
     };
     if fixed != 0 {
@@ -91,6 +96,61 @@ pub fn name_for_vk(vk: u32) -> Option<String> {
 /// Alle Tasten einer Kombination als VK (Kontrolle vor dem Binden)
 pub fn chord_vks(chord: &Chord) -> Option<Vec<u16>> {
     chord.tokens().iter().map(|t| vk_for(t)).collect()
+}
+
+const WM_MBUTTONDOWN: u32 = 0x0207;
+const WM_MBUTTONUP: u32 = 0x0208;
+const WM_XBUTTONDOWN: u32 = 0x020B;
+const WM_XBUTTONUP: u32 = 0x020C;
+
+/// Ereignis des Maus-Hooks → (Maustaste, gedrückt). `mouse_data` ist `MSLLHOOKSTRUCT.mouseData`: im oberen Wort steht
+/// bei XBUTTON-Nachrichten, welche Daumentaste es war (1 = XBUTTON1 = Zurück, 2 = XBUTTON2 = Vor).
+pub fn mouse_event(message: u32, mouse_data: u32) -> Option<(&'static str, bool)> {
+    let x = || match mouse_data >> 16 {
+        1 => Some("mouse4"),
+        2 => Some("mouse5"),
+        _ => None,
+    };
+    match message {
+        WM_MBUTTONDOWN => Some(("mouse3", true)),
+        WM_MBUTTONUP => Some(("mouse3", false)),
+        WM_XBUTTONDOWN => x().map(|n| (n, true)),
+        WM_XBUTTONUP => x().map(|n| (n, false)),
+        _ => None,
+    }
+}
+
+/// Platz einer Maustaste in den Zustandsfeldern des Hooks
+pub fn mouse_index(name: &str) -> Option<usize> {
+    super::chord::MOUSE_BUTTONS.iter().position(|m| *m == name)
+}
+
+/// Merkt sich je Maustaste, ob der Hook ihr Drücken geschluckt hat: dann wird auch das Loslassen geschluckt, sonst
+/// springt der Browser beim Loslassen von XBUTTON1 doch noch zurück. Löste das Drücken kein Diktat aus (z. B. `ctrl+mouse4`
+/// ohne Strg), bleibt die Taste für Browser und Explorer unangetastet.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct MouseSwallow {
+    swallowed: [bool; 3],
+    held: [bool; 3],
+}
+
+impl MouseSwallow {
+    /// `pressed_dictation`: dieses Drücken hat ein Diktat ausgelöst. Rückgabe: Ereignis schlucken?
+    pub fn on_event(&mut self, name: &str, down: bool, pressed_dictation: bool) -> bool {
+        let Some(i) = mouse_index(name) else { return false };
+        self.held[i] = down;
+        if down {
+            self.swallowed[i] = pressed_dictation;
+            pressed_dictation
+        } else {
+            std::mem::take(&mut self.swallowed[i])
+        }
+    }
+
+    /// Hält der Nutzer die Maustaste laut Hook noch? (`GetAsyncKeyState` sieht geschluckte Tasten nicht.)
+    pub fn held(&self, name: &str) -> bool {
+        mouse_index(name).is_some_and(|i| self.held[i])
+    }
 }
 
 /// AltGr schickt auf deutschen Layouts vor „Alt rechts“ ein künstliches „Strg links“ (Scancode 0x21D). Für Kombinationen
@@ -237,9 +297,13 @@ mod win {
         SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, VK_RETURN, VK_SHIFT,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CallNextHookEx, GetMessageW, PostThreadMessageW, SetWindowsHookExW, UnhookWindowsHookEx, KBDLLHOOKSTRUCT, LLKHF_INJECTED, MSG,
-        WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
+        CallNextHookEx, GetMessageW, PeekMessageW, PostThreadMessageW, SetWindowsHookExW, UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT, LLKHF_INJECTED,
+        LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
     };
+
+    /// Thread-Nachrichten an den Hook-Thread: Maus-Hook an/aus (nur solange ein Auslöser eine Maustaste nutzt)
+    const WM_MOUSE_HOOK_ON: u32 = WM_APP + 0x51;
+    const WM_MOUSE_HOOK_OFF: u32 = WM_APP + 0x52;
 
     // MARK: SendInput
 
@@ -296,6 +360,7 @@ mod win {
     struct HookState {
         keys: Vec<(TriggerId, TalkKey)>,
         tx: Sender<HotkeyEvent>,
+        mouse: MouseSwallow,
     }
 
     fn state() -> &'static Mutex<Option<HookState>> {
@@ -336,6 +401,42 @@ mod win {
         CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam)
     }
 
+    unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        if code >= 0 && lparam != 0 {
+            // SAFETY: bei WH_MOUSE_LL zeigt `lparam` auf eine gültige MSLLHOOKSTRUCT für die Dauer des Aufrufs.
+            let info = &*(lparam as *const MSLLHOOKSTRUCT);
+            if info.flags & LLMHF_INJECTED == 0 {
+                if let Some((name, down)) = mouse_event(wparam as u32, info.mouseData) {
+                    let mut swallow = false;
+                    if let Ok(mut guard) = state().lock() {
+                        if let Some(st) = guard.as_mut() {
+                            let ev = KeyEvent { key: name.to_string(), down };
+                            let mut pressed = false;
+                            // Nur Auslöser mit Maustaste hören Mausereignisse: ein Klick bricht kein AltGr-Diktat ab.
+                            for (id, key) in st.keys.iter_mut().filter(|(_, k)| k.chord().uses_mouse()) {
+                                let Some(event) = key.feed(&ev, info.time) else { continue };
+                                pressed |= event == TalkEvent::Pressed;
+                                let _ = st.tx.send(to_hotkey_event(*id, event));
+                            }
+                            swallow = st.mouse.on_event(name, down, pressed);
+                        }
+                    }
+                    if swallow {
+                        // Browser und Explorer sehen weder Drücken noch Loslassen: kein Zurück/Vor während des Diktats
+                        return 1;
+                    }
+                }
+            }
+        }
+        CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam)
+    }
+
+    /// Hält der Nutzer die Maustaste (`mouse3`/`mouse4`/`mouse5`) laut Hook noch? Für die Erholung nach verpasstem
+    /// Loslassen: `GetAsyncKeyState` meldet geschluckte Maustasten nie als gedrückt.
+    pub fn mouse_button_held(name: &str) -> bool {
+        state().lock().ok().and_then(|g| g.as_ref().map(|st| st.mouse.held(name))).unwrap_or(false)
+    }
+
     pub struct WindowsHotkey {
         rx: Option<Receiver<HotkeyEvent>>,
         thread_id: Option<u32>,
@@ -352,7 +453,7 @@ mod win {
                 return Ok(());
             }
             let (tx, rx) = channel();
-            *state().lock().unwrap() = Some(HookState { keys: vec![], tx });
+            *state().lock().unwrap() = Some(HookState { keys: vec![], tx, mouse: MouseSwallow::default() });
             self.rx = Some(rx);
             let (ready_tx, ready_rx) = channel::<Result<u32, String>>();
             let join = std::thread::spawn(move || {
@@ -367,9 +468,24 @@ mod win {
                         let _ = ready_tx.send(Err("SetWindowsHookExW lieferte kein Handle".into()));
                         return;
                     }
-                    let _ = ready_tx.send(Ok(GetCurrentThreadId()));
                     let mut msg: MSG = std::mem::zeroed();
-                    while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {}
+                    // Nachrichtenschlange anlegen, bevor andere Threads Nachrichten hierher schicken
+                    PeekMessageW(&mut msg, std::ptr::null_mut(), WM_APP, WM_APP, PM_NOREMOVE);
+                    let _ = ready_tx.send(Ok(GetCurrentThreadId()));
+                    let mut mouse: HHOOK = std::ptr::null_mut();
+                    while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+                        match msg.message {
+                            WM_MOUSE_HOOK_ON if mouse.is_null() => mouse = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), hmod, 0),
+                            WM_MOUSE_HOOK_OFF if !mouse.is_null() => {
+                                UnhookWindowsHookEx(mouse);
+                                mouse = std::ptr::null_mut();
+                            }
+                            _ => {}
+                        }
+                    }
+                    if !mouse.is_null() {
+                        UnhookWindowsHookEx(mouse);
+                    }
                     UnhookWindowsHookEx(hook);
                 }
             });
@@ -381,6 +497,16 @@ mod win {
                 }
                 Ok(Err(e)) => Err(HotkeyError::Command { program: "SetWindowsHookExW".into(), detail: e }),
                 Err(e) => Err(HotkeyError::Command { program: "SetWindowsHookExW".into(), detail: e.to_string() }),
+            }
+        }
+
+        /// Maus-Hook nur, solange ein Auslöser eine Maustaste nutzt (jeder Mausklick läuft sonst unnötig durch Tell)
+        fn sync_mouse_hook(&self) {
+            let Some(id) = self.thread_id else { return };
+            let wanted = state().lock().unwrap().as_ref().is_some_and(|st| st.keys.iter().any(|(_, k)| k.chord().uses_mouse()));
+            // SAFETY: Thread-Nachricht an den eigenen Hook-Thread; scheitert sie, bleibt der Zustand unverändert.
+            unsafe {
+                PostThreadMessageW(id, if wanted { WM_MOUSE_HOOK_ON } else { WM_MOUSE_HOOK_OFF }, 0, 0);
             }
         }
     }
@@ -405,6 +531,8 @@ mod win {
             let st = guard.as_mut().expect("Hook-Zustand");
             st.keys.retain(|(id, _)| *id != trigger);
             st.keys.push((trigger, TalkKey::new(chord.clone())));
+            drop(guard);
+            self.sync_mouse_hook();
             Ok(())
         }
 
@@ -412,6 +540,7 @@ mod win {
             if let Some(st) = state().lock().unwrap().as_mut() {
                 st.keys.retain(|(id, _)| *id != trigger);
             }
+            self.sync_mouse_hook();
             Ok(())
         }
 
@@ -437,7 +566,7 @@ mod win {
 }
 
 #[cfg(windows)]
-pub use win::{WindowsHotkey, WindowsInjector};
+pub use win::{mouse_button_held, WindowsHotkey, WindowsInjector};
 
 #[cfg(test)]
 mod tests {
@@ -455,6 +584,44 @@ mod tests {
             assert_eq!(name_for_vk(vk_for(n).unwrap() as u32).as_deref(), Some(n), "{n}");
         }
         assert!(chord_vks(&Chord::parse("ctrl+alt+space").unwrap()).is_some());
+    }
+
+    #[test]
+    fn mouse_buttons_map_to_vks_and_hook_messages() {
+        assert_eq!(vk_for("mouse3"), Some(0x04));
+        assert_eq!(vk_for("mouse4"), Some(0x05));
+        assert_eq!(vk_for("mouse5"), Some(0x06));
+        assert!(chord_vks(&Chord::parse("ctrl+mouse4").unwrap()).is_some());
+        assert_eq!(mouse_event(0x020B, 1 << 16), Some(("mouse4", true)));
+        assert_eq!(mouse_event(0x020C, 2 << 16), Some(("mouse5", false)));
+        assert_eq!(mouse_event(0x0207, 0), Some(("mouse3", true)));
+        assert_eq!(mouse_event(0x020B, 3 << 16), None);
+        assert_eq!(mouse_event(0x0201, 0), None, "linke Taste nie");
+        assert!(!needs_menu_mask(&Chord::parse("mouse4").unwrap()));
+    }
+
+    #[test]
+    fn bound_thumb_button_is_swallowed_down_and_up_only_when_it_dictates() {
+        let mut key = talk("mouse4");
+        let mut sw = MouseSwallow::default();
+        let pressed = key.feed(&KeyEvent::down("mouse4"), 0) == Some(TalkEvent::Pressed);
+        assert!(pressed && sw.on_event("mouse4", true, pressed), "Drücken geschluckt: Browser springt nicht zurück");
+        assert!(sw.held("mouse4"));
+        assert_eq!(key.feed(&KeyEvent::up("mouse4"), 900), Some(TalkEvent::Released));
+        assert!(sw.on_event("mouse4", false, false), "Loslassen ebenso");
+        assert!(!sw.held("mouse4"));
+
+        // ctrl+mouse4 ohne Strg: kein Diktat, Zurück im Browser bleibt erhalten
+        let mut ctrl = talk("ctrl+mouse4");
+        let pressed = ctrl.feed(&KeyEvent::down("mouse4"), 0) == Some(TalkEvent::Pressed);
+        assert!(!pressed && !sw.on_event("mouse4", true, pressed));
+        assert_eq!(ctrl.feed(&KeyEvent::up("mouse4"), 5), None);
+        assert!(!sw.on_event("mouse4", false, false));
+        // mit Strg schon
+        ctrl.feed(&KeyEvent::down("leftctrl"), 10);
+        assert_eq!(ctrl.feed(&KeyEvent::down("mouse4"), 20), Some(TalkEvent::Pressed));
+        assert!(sw.on_event("mouse4", true, true));
+        assert!(!sw.held("mouse5") && !sw.on_event("mouse1", true, true));
     }
 
     #[test]

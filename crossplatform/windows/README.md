@@ -1,76 +1,112 @@
-# Tell for Windows 10/11 (x64)
+# Tell für Windows 10/11 (x64)
 
-`tell.exe` is Tell for Windows, built on the shared Rust core in [`../tell-core-rs`](../tell-core-rs/). Hold a key,
-speak, release: the text appears in the active window. It needs no administrator rights, neither to install nor to
-run, and never writes to `HKLM` or `Program Files`.
+`tell.exe` ist die Windows-Fassung von Tell auf dem gemeinsamen Rust-Kern `../tell-core-rs`: Taste halten, sprechen,
+loslassen, der Text steht im aktiven Fenster. Sie braucht keine Administratorrechte, weder bei der Installation noch im
+Betrieb, und schreibt nichts nach `HKLM` oder `Program Files`.
 
-## Two editions
+## Zwei Auslieferungen
 
-| File | For | Writes to |
+| Datei | Für wen | Schreibt nach |
 |---|---|---|
-| `Tell-win-x64-Setup.exe` | Your own PC | App in `%LocalAppData%\Tell`, data in `%LocalAppData%\TellData`, uninstall entry in `HKCU` |
-| `Tell-win-x64-portable.zip` | Locked-down PCs | Only the extracted folder (`TellData\`) |
+| `Tell-win-x64-Setup.exe` | eigener PC | Programm in `%LocalAppData%\Tell`, Daten in `%LocalAppData%\TellData`, Uninstall-Eintrag in `HKCU` |
+| `Tell-win-x64-portable.zip` | gesperrte PCs wie bei POINT | nur in den entpackten Ordner (`TellData\`) |
 
-Portable mode is active when a `portable.flag` (or Velopack's `.portable`) sits next to the package root. It never
-touches `TELL_HOME` or `%LocalAppData%`.
+Portabel läuft Tell, sobald neben `tell.exe` eine Datei `portable.flag` liegt. Im Zip liegt `tell.exe` in `current\`
+(Velopack ersetzt diesen Ordner bei Updates), darum zählt dort das Flag in der Wurzel; Velopacks eigener Marker `.portable`
+gilt genauso. Im Portable-Modus werden `TELL_HOME` und `%LocalAppData%` nicht angefasst.
 
-The installed edition keeps app and data apart because Velopack deletes `%LocalAppData%\Tell` on uninstall. Data from
-older versions is migrated once on first start; nothing is overwritten, and if a file cannot be moved Tell refuses to
-start and names it, rather than leaving it where an uninstall would delete it. One tray app runs per user and data
-folder.
+Die installierte Fassung trennt Programm und Daten, weil Velopack bei der Deinstallation `%LocalAppData%\Tell` ganz löscht.
+Daten älterer Versionen (`config.json`, `data\`, `models\`, `logs\` im Programmordner) zieht der erste Start einmal nach
+`TellData` um. Liegt ein Eintrag schon an beiden Orten, kommen fehlende Dateien einzeln dazu; nichts wird überschrieben,
+verschiedene alte Dateien landen unter `TellData\Altdaten\` und die Startmeldung sagt das. Lässt sich etwas nicht
+verschieben (eine alte Instanz hält es offen), startet Tell nicht und nennt die Datei: sonst bliebe sie dort, wo die
+Deinstallation sie löscht. Pro Benutzer und Datenordner läuft höchstens eine Tray-App (Mutex aus SID und Ordner).
 
-The data folder holds `config.json`, `data\recordings\` (history: `.done.wav`, `.txt`, `.raw.txt` per dictation),
-`data\glossary.json`, `data\snippets.json`, `models\` and `logs\tell.log` (never dictated text).
+Im Datenordner liegen `config.json`, `data\recordings\` (der Verlauf: je Diktat `.done.wav`, `.txt`, `.raw.txt`),
+`data\glossary.json`, `data\snippets.json`, `models\` und `logs\tell.log` (ohne diktierten Text).
 
-## What happens when you dictate
+## Was beim Diktieren passiert
 
-1. **Key** (`trigger.primary`, default right Alt / AltGr): a low-level keyboard hook reports press and release. The
-   synthetic left Ctrl that AltGr sends on many layouts is ignored, and a mask key stops Alt or Win from opening menus
-   on release. Typing an AltGr character (AltGr+Q for `@`) never starts a dictation: another key within the first two
-   seconds discards the recording.
-2. **Recording** via WASAPI shared mode at 16 kHz mono. Every block goes to `<id>.wav.part` immediately. With
-   `pre-roll` (default 300 ms) the microphone stays open for 60 s after a dictation and keeps a short ring buffer so
-   the first syllable is never cut. Bluetooth microphones are never chosen automatically or held open.
-3. **Recognition** with Parakeet TDT 0.6B v3 through sherpa-onnx (threads = physical cores, max. 8). Long dictations
-   are recognized in chunks while you speak. A recognition that hangs longer than 2 min + 2 × the recording length is
-   abandoned, the model reloads and the recording stays recoverable. Post-processing follows, then the text is saved
-   as `<id>.txt` **before** anything is inserted.
-4. **Insertion:** short text is typed with `SendInput` Unicode (umlauts, €, emoji, independent of keyboard layout) in
-   50-character chunks, checking before each chunk that the target window is still in front. From 400 characters on,
-   Tell pastes through the clipboard and restores what was there, unless you copied something new in the meantime or
-   the clipboard holds rich content (then it types).
+1. **Taste** (`trigger.primary`, Standard `rightalt` = AltGr): ein Low-Level-Tastaturhook meldet Drücken und Loslassen.
+   Das künstliche „Strg links“, das AltGr auf deutschen Layouts mitschickt, wird übersprungen. Liegt die Taste allein auf
+   Alt oder Windows, verhindert eine Maskentaste, dass beim Loslassen Menüleiste oder Startmenü aufgehen. Wer mit AltGr
+   ein Zeichen tippt (AltGr+Q für „@“, AltGr+7 für „{“), diktiert nicht: kommt in den ersten zwei Sekunden nach dem
+   Drücken eine weitere Taste dazu, verwirft Tell die Aufnahme, egal wie lange die Tasten gehalten werden. Eine später
+   versehentlich berührte Taste beendet ein laufendes Diktat nicht.
+2. **Aufnahme** über WASAPI (Shared Mode, Windows wandelt nach 16 kHz mono). Jeder Block geht sofort in `<id>.wav.part`
+   auf die Platte. Mit `pre-roll` (Standard 300 ms) bleibt das Mikrofon nach einem Diktat 60 Sekunden offen und hält die
+   letzten Millisekunden in einem Ring; das nächste Diktat beginnt mit ihnen, wie unter macOS. Bluetooth-Mikrofone wählt
+   Tell nie von selbst und hält sie nie offen.
+3. **Erkennung** mit Parakeet TDT 0.6B v3 über sherpa-onnx (Threads: physische Kerne, höchstens 8, `num-threads`
+   überschreibt). Lange Diktate werden schon während des Sprechens stückweise erkannt, nach dem Loslassen bleibt nur das
+   letzte Stück. Hängt die Erkennung länger als 2 Minuten plus doppelte Aufnahmelänge, gibt Tell auf, lädt das Modell neu
+   und das nächste Diktat läuft normal; die Aufnahme bleibt offen. Danach die Nachbearbeitung des Kerns (Platzhalter
+   `{datum}`, `{uhrzeit}`, `{wochentag}` aus der Ortszeit). Der Text wird als `<id>.txt` gespeichert, bevor irgendetwas
+   eingefügt wird. Vom Verlauf bleiben die fünf neuesten zugestellten Aufnahmen (höchstens 7 Tage); offene nie gelöscht.
+4. **Einfügen:** kurze Texte tippt `SendInput` als Unicode (äöüß€ und Emoji unabhängig vom Tastaturlayout), in Stücken
+   von 50 Zeichen. Vor jedem Stück prüft Tell, ob das Zielfenster noch vorn ist. Ab 400 Zeichen fügt Tell über die
+   Zwischenablage ein und stellt den alten Inhalt wieder her. Hat der Nutzer inzwischen selbst kopiert, bleibt sein
+   Inhalt stehen; das prüft Tell jeweils, während es die Zwischenablage geöffnet hält. Liegt dort mehr als reiner Text
+   (Bild, Dateien, formatierter Text aus Word oder dem Browser), bleibt die Zwischenablage unberührt und auch der lange
+   Text wird getippt.
 
-The text is **not** inserted, but put on the clipboard and in history with a notice, when the target window runs
-elevated (Windows would silently drop the input), the window changed after key-up, or no input target exists (lock
-screen, UAC prompt).
+Der Text wird nicht eingefügt, sondern in Zwischenablage und Verlauf abgelegt und mit einem Hinweis gemeldet, wenn
 
-If recognition fails, the recording stays; **Recover pending dictations** in the tray menu recognizes it later and
-adds it to history without typing anywhere. After a crash, the next start rescues partial recordings.
+- das Zielfenster mit Administratorrechten läuft (Windows verwirft dort Eingaben eines normalen Programms stumm, darum
+  prüft Tell die Integritätsstufe vorher),
+- das Fenster seit dem Loslassen der Taste gewechselt hat (wechselt es erst mitten im Tippen, hört Tell sofort auf und
+  sagt, dass ein Teil schon dort steht),
+- kein Eingabefenster da ist (Sperrbildschirm, UAC-Abfrage) oder Windows die Eingabe ablehnt.
 
-## Interface
+Scheitert die Erkennung (Modell fehlt, lädt nicht), bleibt die Aufnahme liegen; „Offene Diktate nachholen“ im Tray-Menü
+erkennt sie später und legt sie in den Verlauf, ohne etwas in ein Fenster zu tippen. Das neueste kommt zusätzlich in die
+Zwischenablage; klappt das nicht, sagt die Meldung das und nennt nur den Verlauf. Nach einem Absturz rettet der nächste
+Start angefangene Aufnahmen.
 
-A tray icon with a state dot (ready, recording, recognizing) and a menu: copy last dictation, open history, recover
-pending dictations, check for updates, quit. The pill (position via `hud-anchor`) never takes focus and lets clicks
-through.
+## Oberfläche
+
+Tray-Symbol ist das Tell-Zeichen (Apfel mit Pfeil): in Ruhe als Umriss, hell oder dunkel passend zur Taskleiste
+(`SystemUsesLightTheme`), bei Aufnahme als roter Apfel, bei der Erkennung mit Glanzlauf. Menü: Letztes Diktat kopieren,
+Verlauf öffnen, Offene Diktate nachholen, Nach Updates suchen, Tell beenden.
+
+Die Pille folgt dem Mac (5.5.5): Tell-Zeichen mit Zuständen (bereit, hört zu, verarbeitet, Treffer, Warnung), Pegel in dB
+wie auf dem Mac, Zeit ab 5 s, Hinweis bei stummem Mikrofon. Stil über `pill-style` (`compact` 32 dp, `sculpted` 38 dp,
+`ambient` 40 dp), Lage über `hud-anchor` (sechs Punkte). Sie nimmt nie den Fokus; nur die Kapsel selbst ist klickbar:
+ziehen und loslassen dockt am nächsten Punkt an (auch per Wurf), Hover zeigt × zum Abbrechen. Gerendert wird mit
+tiny-skia in eine `UpdateLayeredWindow`-Fläche, pro Monitor-DPI scharf; „Animationen aus“ in Windows ersetzt Bewegung
+durch Einblenden.
+
+Diktat-Taste darf auch eine Maustaste sein (`mouse3` Mitte, `mouse4`/`mouse5` Seitentasten). Ein `WH_MOUSE_LL`-Hook
+schluckt nur diese eine Taste, solange sie gebunden ist.
+
+App-Symbol: `assets/tell.ico` (16 bis 256 px) aus `app/Resources/AppIcon-master-1024.png`, neu erzeugen mit
+`cargo run --example build-ico`; ein Test prüft, dass die Datei dazu passt. `build.rs` bettet es als `1 ICON` ein.
 
 ## Updates
 
-Velopack, per user, from `https://usetell.app/updates/win-x64`. Because Velopack does not verify signatures itself,
-release builds hard-code the source and reject `TELL_UPDATE_URL` and `win-update --feed`; those only work in debug and
-`test-update-feed` builds. The installed edition checks a minute after start and then daily, downloads in the
-background and applies on next start. A running dictation is never interrupted. The portable edition never goes
-online by itself.
+Velopack im Benutzerbereich gegen `https://usetell.app/updates/win-x64`. Velopack prüft keine Signatur, deshalb ist die
+Quelle in Release-Fassungen fest: sie lehnen `TELL_UPDATE_URL` und `win-update --feed` ab. Beides gilt nur in Debug-Builds
+und in Prüfbauten mit `--features test-update-feed` (Packaging-Prüfung und Zero-Admin-E2E bauen dafür eine eigene Fassung);
+`--feed` nennt die Quelle dort für genau einen Aufruf. Die installierte Fassung sieht eine Minute nach dem Start und dann täglich nach, lädt im Hintergrund und spielt
+das Paket beim nächsten Start ein. Ein laufendes Diktat wird nie durch einen Neustart unterbrochen. Die Portable-Fassung
+geht nie von selbst ins Netz; dort sucht nur der Menüpunkt.
 
-## Commands
+## Befehle
 
-`tell.exe` without arguments starts the tray app. With arguments it is the `tell` CLI against the Windows data folder
-(`status`, `config`, `postprocess`, `transcribe`, `recover`, …, all with `--json`), plus:
+`tell.exe` ohne Argumente startet die Tray-App. Mit Argumenten antwortet dieselbe Datei als CLI gegen den
+Windows-Datenordner: alle Befehle des Kerns (`status`, `config`, `postprocess`, `transcribe`, `recover` …, jeweils mit
+`--json`) sowie
 
-- `tell.exe win-selftest [--json]`: storage, permissions, clipboard round-trip with umlauts, hotkey, microphones,
-  model and package state. Sends no keys and opens no window.
-- `tell.exe win-update`: check for and download an update.
+- `tell.exe win-selftest [--json]`: Schreibort, Rechte, Zwischenablage mit Umlauten samt Wiederherstellung, Ablege-Weg,
+  Taste, Mikrofone, Modell, Paketstand. Sendet keine Tasten und öffnet kein Fenster. Liegt in der Zwischenablage gerade
+  ein Bild oder formatierter Text, lässt der Test sie in Ruhe und meldet die Zwischenablage-Prüfungen als „nicht
+  geprüft“; der Selbsttest ist dann nicht bestanden (Exit-Code 1), bis er mit reinem Text oder leerer Zwischenablage
+  wiederholt wird.
+- `tell.exe win-update`: sucht und lädt ein Update (wie der Menüpunkt).
+- `tell.exe win-render-hud [Ordner]`: rendert alle Pillen-Zustände und die Tray-Symbole als `win-hud-states.png` und
+  `win-hud-dpi.png` (headless, auch auf macOS/Linux per `cargo run --release --example render-hud <Ordner>`).
 
-## Build and package
+## Bauen und packen (Windows)
 
 ```powershell
 $env:RUSTFLAGS = '-C target-feature=+crt-static'
@@ -80,43 +116,60 @@ dotnet tool install -g vpk
 ./packaging/package.ps1 -Exe target\x86_64-pc-windows-msvc\release\tell.exe -ModelDir C:\models\parakeet-tdt-0.6b-v3-int8
 ```
 
-`dist\` then contains `Tell-win-x64-Setup.exe`, `Tell-win-x64-portable.zip`, `SHA256SUMS.txt`, `updates\` (Velopack
-feed) and `winget\` (manifest). The model ships next to `tell.exe`; a model in `<data>\models\` or the `model-dir`
-setting takes precedence.
+Ergebnis in `dist\`: `Tell-win-x64-Setup.exe`, `Tell-win-x64-portable.zip`, `SHA256SUMS.txt`, `updates\` (Velopack-Feed)
+und `winget\` (Manifest für `winget install LucaSchweigmann.Tell --scope user`). Das Modell liegt im Paket neben
+`tell.exe`; ein Modell unter `<Datenordner>\models\` oder die Einstellung `model-dir` gehen vor. Signiert wird noch nicht.
 
-## Verify
+## Prüfen
 
-| What | Where | Command |
+| Was | Wo | Befehl |
 |---|---|---|
-| Unit and flow tests | Any OS | `cargo test --manifest-path crossplatform/windows/Cargo.toml` |
-| Cross-compile, `tell.exe` under Wine, packaging, Velopack lifecycle | Linux | `bash crossplatform/windows/ci/linux-gate.sh --full` |
-| Zero-admin E2E as a fresh standard user, signing | GitHub-hosted Windows runner | `.github/workflows/windows-release.yml` |
-| Same E2E on a real PC without admin rights | Windows 10/11 | `./e2e/zero-admin-e2e.ps1 -SetupExe … -PortableZip … -AsCurrentUser` |
+| Tests, Kreuzkompilieren, `tell.exe` unter Wine, Packaging, Velopack-Lebenszyklus, MSVC-Build mit echter Erkennung | Linux-Box (Boat), nie auf dem Mac | `bash crossplatform/windows/ci/linux-gate.sh --full` |
+| Zero-Admin-E2E als frischer Standardbenutzer | Windows-Runner | `ci/windows-release.yml` (Entwurf, nur `workflow_dispatch`) |
+| Dieselbe E2E auf einem echten PC ohne Adminrechte | Windows 10/11 | `./e2e/zero-admin-e2e.ps1 -SetupExe … -PortableZip … -AsCurrentUser` |
 
-`-AsCurrentUser` aborts if a Tell folder already exists or Tell is running, and only removes what it installed itself.
+Die E2E mit `-AsCurrentUser` bricht sofort ab, wenn auf dem Konto schon ein Tell-Ordner unter `%LocalAppData%` liegt oder
+Tell läuft. Sie beendet und deinstalliert nur, was sie selbst gestartet und installiert hat.
 
-## Manual release checklist
+Der Workflow liegt als Entwurf unter `ci/`. Aktiv wird er erst, wenn Luca das Go gibt und die Datei nach
+`.github/workflows/` kopiert wird.
 
-Scripts never send keys to real programs or listen to a real microphone, so these are checked by hand:
+## Checkliste für Luca am echten Windows 11
 
-1. Portable zip on a PC without admin rights: tray icon and pill appear, no UAC prompt.
-2. Short dictations in Notepad, Edge, Word, Outlook, VS Code and Windows Terminal: umlauts and € are correct, the
-   first syllable is there, AltGr release does not open a menu.
-3. A dictation over 400 characters with a word on the clipboard: text pastes, the word is back afterwards. Same with
-   rich content on the clipboard: text is typed, the rich content is untouched.
-4. Switch windows during recognition: nothing is typed, a notice appears, Ctrl+V has the text. AltGr+Q held for half
-   a second does not start a dictation.
-5. Release over an elevated console: notice, text on the clipboard.
-6. Connect a Bluetooth headset: Tell keeps using the built-in or USB microphone.
-7. Dictate for 20 minutes, kill Tell in Task Manager, restart: the recording shows up as pending and can be recovered.
-8. `Setup.exe` as a standard user installs and uninstalls without UAC.
+Skripte senden keine Tasten in echte Programme und hören kein Mikrofon ab. Das hier geht nur von Hand:
 
-## Known limits
+1. Portable-Zip auf einem PC ohne Adminrechte entpacken, `Tell.exe` starten: Tray-Symbol und Pille „Tell läuft“ erscheinen,
+   keine UAC-Abfrage, SmartScreen-Hinweis einmal bestätigen (unsigniert).
+2. In Editor, Edge, Word, Outlook, VS Code und Windows Terminal je ein kurzes Diktat mit „Größe, Maß, fünf Euro, Müller“:
+   Umlaute und € stimmen, der erste Laut fehlt nicht, die Menüleiste geht beim Loslassen von AltGr nicht auf.
+3. Ein Diktat über 400 Zeichen, vorher im Editor ein Wort kopiert: Text kommt per Strg+V, das Wort liegt danach wieder
+   in der Zwischenablage. Dasselbe mit einem Absatz aus Word oder einem Bild in der Zwischenablage: der Text wird
+   getippt, Absatz bzw. Bild lassen sich danach unverändert einfügen.
+4. Diktieren, während der Erkennung in ein anderes Fenster klicken: nichts wird getippt, Hinweis erscheint, Strg+V liefert
+   den Text. In einer E-Mail „test@“ mit AltGr+Q tippen und die Tasten eine halbe Sekunde halten: es entsteht kein Diktat.
+5. Diktat im normalen Fenster beginnen, in eine „Als Administrator“-Konsole wechseln, loslassen: Hinweis mit
+   Administratorrechten, Text in der Zwischenablage. Erwartet und nicht zu ändern: solange ein Admin-Fenster vorn ist,
+   meldet Windows Tell keine Tastendrücke, die Diktat-Taste startet dort also nichts.
+6. Bluetooth-Headset verbinden: Tell nimmt weiter das eingebaute oder USB-Mikrofon.
+7. 20 Minuten am Stück diktieren; währenddessen Tell im Task-Manager beenden und neu starten: die Aufnahme taucht als
+   offenes Diktat auf und lässt sich nachholen.
+8. `Setup.exe` als Standardbenutzer: installiert ohne UAC, Startmenü-Eintrag da, Deinstallation über „Apps“ geht ohne
+   Adminrechte. Explorer, Startmenü, Taskleiste und Alt+Tab zeigen das Tell-Symbol, nicht das Windows-Standardsymbol.
+9. Diktat-Taste auf `mouse4` stellen: Seitentaste halten diktiert, der Browser geht dabei nicht zurück. Taste zurück auf
+   die Tastatur stellen: die Seitentaste wirkt wieder normal.
+10. Pille bei 100 % und 150 % Skalierung und auf zwei Monitoren: scharf, nimmt nie den Fokus, ziehen und werfen dockt an
+    einer Ecke bzw. Mitte an, × bei Hover bricht ab. Taskleiste hell/dunkel umstellen: Tray-Symbol wechselt die Farbe.
 
-- Uninstall keeps `%LocalAppData%\TellData` (history, glossary, model); delete it by hand to remove everything.
-- Hotkey and most settings are read at start; restart Tell after `tell.exe config set …`. Microphone settings apply
-  from the next dictation.
-- App-Shot (`trigger.appshot`) has no effect on Windows yet.
-- Pre-roll, early recognition, the speech gate, per-chunk timeouts and the restart after a hung recognition are
-  covered by unit/flow tests, cross-compilation and Wine, not yet by real Windows hardware with a microphone.
-- x64 only. ARM64 (Snapdragon X) needs its own build and measurements.
+## Bekannte Grenzen
+
+- Die Deinstallation lässt `%LocalAppData%\TellData` (Verlauf, Glossar, Modell) stehen; wer alles entfernen will, löscht
+  den Ordner von Hand.
+- Die Diktat-Taste und andere Einstellungen werden beim Start gelesen; nach `tell.exe config set …` Tell neu starten.
+  Mikrofon-Einstellungen gelten ab dem nächsten Diktat.
+- App-Shot (`trigger.appshot`) ist unter Windows noch ohne Wirkung.
+- Vorpuffer, Vorab-Erkennung, Erkennungs-Tor, Zeitgrenze je Stück und der Neustart nach einer hängenden Erkennung sind unter
+  Linux (Unit- und Flow-Tests, Kreuzkompilieren, Wine) geprüft, nicht auf echter Windows-Hardware mit Mikrofon.
+- Hängt eine Erkennung, bleibt ihr Thread samt Modell im Speicher, bis Tell neu startet. Tell startet deshalb von selbst
+  neu, sobald keine Aufnahme läuft; die betroffene Aufnahme liegt in Quarantäne und kommt nur über „Offene Diktate
+  nachholen“ wieder dran (zuletzt).
+- Nur x64. ARM64 (Snapdragon X) braucht einen eigenen Build und eigene Messungen.

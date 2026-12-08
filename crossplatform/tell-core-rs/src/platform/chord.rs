@@ -22,8 +22,15 @@ const NAMED_KEYS: [&str; 30] = [
     "menu", "print", "pause",
 ];
 
+/// Maustasten als Auslöser: mittlere Taste und die beiden Daumentasten (XBUTTON1 = Zurück, XBUTTON2 = Vor)
+pub const MOUSE_BUTTONS: [&str; 3] = ["mouse3", "mouse4", "mouse5"];
+
 pub fn is_modifier(name: &str) -> bool {
     GENERIC_MODS.contains(&name) || SIDE_MODS.contains(&name)
+}
+
+pub fn is_mouse_button(name: &str) -> bool {
+    MOUSE_BUTTONS.contains(&name)
 }
 
 fn canonical_name(raw: &str) -> Result<String, ChordError> {
@@ -57,11 +64,14 @@ fn canonical_name(raw: &str) -> Result<String, ChordError> {
         "`" => "grave",
         "[" => "bracketleft",
         "]" => "bracketright",
+        "middlemouse" | "mousemiddle" | "mmb" | "mbutton" | "button3" => "mouse3",
+        "xbutton1" | "mouseback" | "backmouse" | "thumb1" | "button4" => "mouse4",
+        "xbutton2" | "mouseforward" | "forwardmouse" | "thumb2" | "button5" => "mouse5",
         other => other,
     };
     let is_fkey = mapped.strip_prefix('f').and_then(|n| n.parse::<u8>().ok()).map(|n| (1..=24).contains(&n)).unwrap_or(false);
     let single = mapped.chars().count() == 1 && mapped.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit());
-    if is_modifier(mapped) || is_fkey || single || NAMED_KEYS.contains(&mapped) {
+    if is_modifier(mapped) || is_fkey || single || NAMED_KEYS.contains(&mapped) || is_mouse_button(mapped) {
         Ok(mapped.to_string())
     } else {
         Err(ChordError::UnknownKey(raw.trim().to_string()))
@@ -118,6 +128,11 @@ impl Chord {
         &self.tokens
     }
 
+    /// Haupttaste ist eine Maustaste (`mouse4`, `ctrl+mouse5` …)
+    pub fn uses_mouse(&self) -> bool {
+        self.key().is_some_and(is_mouse_button)
+    }
+
     /// Hyprland-Schreibweise `(MODS, KEY)` für `bind = MODS, KEY, exec, …`. Reine Modifier-Kombinationen werden zu einer
     /// Taste ohne Modifier (`Alt_R`), mehrere Modifier ohne Haupttaste gehen nicht.
     pub fn to_hyprland(&self) -> Result<(String, String), ChordError> {
@@ -150,6 +165,10 @@ impl Chord {
                 "down" => "Down".into(),
                 "left" => "Left".into(),
                 "right" => "Right".into(),
+                // Hyprland: mouse:274 Mitte, 275 Seite (Zurück), 276 Extra (Vor)
+                "mouse3" => "mouse:274".into(),
+                "mouse4" => "mouse:275".into(),
+                "mouse5" => "mouse:276".into(),
                 other if other.starts_with('f') && other.len() > 1 => other.to_uppercase(),
                 other => other.to_string(),
             }
@@ -286,6 +305,35 @@ mod tests {
         assert_eq!(m.feed(&KeyEvent::down("leftshift")), None);
         assert_eq!(m.feed(&KeyEvent::down("space")), None);
         assert!(!m.is_active());
+    }
+
+    #[test]
+    fn mouse_buttons_parse_alone_and_with_modifiers() {
+        assert_eq!(Chord::parse("mouse4").unwrap().canonical(), "mouse4");
+        assert_eq!(Chord::parse("XButton2").unwrap().canonical(), "mouse5");
+        assert_eq!(Chord::parse("Middle Mouse").unwrap().canonical(), "mouse3");
+        let c = Chord::parse("mouse4+Ctrl").unwrap();
+        assert_eq!(c.canonical(), "ctrl+mouse4");
+        assert!(c.uses_mouse() && !c.is_modifier_only());
+        assert!(!Chord::parse("ctrl+space").unwrap().uses_mouse());
+        assert!(matches!(Chord::parse("mouse4+mouse5"), Err(ChordError::TwoKeys(..))));
+        assert!(matches!(Chord::parse("mouse9"), Err(ChordError::UnknownKey(_))));
+        assert_eq!(Chord::parse("ctrl+mouse5").unwrap().to_hyprland().unwrap(), ("CTRL".into(), "mouse:276".into()));
+    }
+
+    #[test]
+    fn matcher_handles_mouse_buttons_like_keys() {
+        let mut m = ChordMatcher::new(Chord::parse("mouse4").unwrap());
+        assert_eq!(m.feed(&KeyEvent::down("mouse4")), Some(true));
+        assert_eq!(m.feed(&KeyEvent::up("mouse4")), Some(false));
+        let mut m = ChordMatcher::new(Chord::parse("ctrl+mouse4").unwrap());
+        assert_eq!(m.feed(&KeyEvent::down("mouse4")), None, "ohne Strg kein Diktat");
+        assert_eq!(m.feed(&KeyEvent::up("mouse4")), None);
+        assert_eq!(m.feed(&KeyEvent::down("leftctrl")), None);
+        assert_eq!(m.feed(&KeyEvent::down("mouse4")), Some(true));
+        assert_eq!(m.feed(&KeyEvent::up("mouse4")), Some(false));
+        let mut m = ChordMatcher::new(Chord::parse("mouse5").unwrap());
+        assert_eq!(m.feed(&KeyEvent::down("mouse4")), None, "die andere Daumentaste löst nicht aus");
     }
 
     #[test]

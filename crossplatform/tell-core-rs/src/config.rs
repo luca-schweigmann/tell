@@ -39,6 +39,7 @@ pub struct KeyDef {
 }
 
 pub const HUD_ANCHORS: [&str; 6] = ["topLeft", "topCenter", "topRight", "bottomLeft", "bottomCenter", "bottomRight"];
+pub const PILL_STYLES: [&str; 3] = ["compact", "sculpted", "ambient"];
 
 pub fn defs() -> Vec<KeyDef> {
     use serde_json::json;
@@ -48,6 +49,7 @@ pub fn defs() -> Vec<KeyDef> {
         KeyDef { key: "style", ty: ValueType::Enum { values: vec!["auto", "light", "raw"] }, default: json!("auto"), description: "Stilpräferenz (gespeichert; ändert die Nachbearbeitung im Rust-Kern noch nicht)" },
         KeyDef { key: "auto-learn", ty: ValueType::Bool, default: json!(true), description: "Aus Korrekturen nach dem Einfügen lernen" },
         KeyDef { key: "hud-anchor", ty: ValueType::Enum { values: HUD_ANCHORS.to_vec() }, default: json!("topCenter"), description: "Ecke der Aufnahme-Anzeige" },
+        KeyDef { key: "pill-style", ty: ValueType::Enum { values: PILL_STYLES.to_vec() }, default: json!("compact"), description: "Form der Aufnahme-Pille (compact 32 pt, sculpted 38 pt, ambient 40 pt mit Unterlicht)" },
         KeyDef { key: "model", ty: ValueType::String, default: json!(crate::asr::PARAKEET_MODEL_NAME), description: "Spracherkennungs-Modell (Ordnername unter models/)" },
         KeyDef { key: "model-dir", ty: ValueType::String, default: json!(""), description: "Modellordner (leer = <home>/models/<model>)" },
         KeyDef { key: "num-threads", ty: ValueType::Int { min: 0, max: 64 }, default: json!(0), description: "CPU-Threads der Erkennung (0 = automatisch: physische Kerne, höchstens 8)" },

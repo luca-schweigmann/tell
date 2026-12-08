@@ -1,0 +1,449 @@
+//! Wave 3 verdrahtet: echte HTTP-Anfragen gegen den Loopback-Server für Strg+K-Suche, App-Icons, MCP-Freigaben,
+//! Meeting-Notizen, Synthese, To-dos, Call-Hinweis, `theme` und Maustasten. Headless: keine Fenster, kein Netz.
+
+use serde_json::{json, Value};
+use std::{
+    fs,
+    io::{Read, Write},
+    net::TcpStream,
+    path::Path,
+    sync::Arc,
+};
+use tell_core::home::Paths;
+use tell_win::{
+    app_icons::AppIconCache,
+    calls::{CallWatcher, WindowInfo},
+    extensions::{ActiveMeetingHandle, MeetingLauncher, MeetingsExtension},
+    mcp::McpAccess,
+    meetings::{Meeting, MeetingPrivacy, MeetingSegment, MeetingSession, MeetingStore, Speaker},
+    server::{App, Extensions, Platform, Server},
+};
+
+struct Fake;
+impl Platform for Fake {}
+
+// MARK: Laufendes Meeting ohne Audio-Hardware
+
+struct FakeActive {
+    session: Option<MeetingSession>,
+    id: String,
+    started: f64,
+    privacy: MeetingPrivacy,
+}
+impl ActiveMeetingHandle for FakeActive {
+    fn id(&self) -> &str {
+        &self.id
+    }
+    fn title(&self) -> &str {
+        "Live"
+    }
+    fn started(&self) -> f64 {
+        self.started
+    }
+    fn privacy(&self) -> MeetingPrivacy {
+        self.privacy
+    }
+    fn levels(&self) -> (f32, f32, Option<String>) {
+        (0.1, 0.2, None)
+    }
+    fn mark(&mut self, text: String) -> Result<(), String> {
+        self.session.as_mut().unwrap().mark(1., text).map_err(|e| e.to_string())
+    }
+    fn write_note(&mut self, note_id: &str, text: &str, anchor_sec: f64) -> Result<(), String> {
+        let id = Some(note_id).filter(|n| !n.is_empty());
+        self.session
+            .as_mut()
+            .unwrap()
+            .write_note(id, text, anchor_sec)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+    fn stop(mut self: Box<Self>) -> Result<(Meeting, Option<String>), String> {
+        let m = self.session.take().unwrap().finish(None).map_err(|e| e.to_string())?;
+        Ok((m, None))
+    }
+}
+
+struct FakeLauncher;
+impl MeetingLauncher for FakeLauncher {
+    fn start(&self, session: MeetingSession) -> Result<Box<dyn ActiveMeetingHandle>, String> {
+        let m = session.meeting();
+        let (id, started, privacy) = (m.id.clone(), m.started, m.privacy);
+        Ok(Box::new(FakeActive {
+            session: Some(session),
+            id,
+            started,
+            privacy,
+        }))
+    }
+}
+
+// MARK: HTTP
+
+struct Client {
+    authority: String,
+    token: String,
+}
+
+struct Reply {
+    status: u16,
+    content_type: String,
+    body: Vec<u8>,
+}
+impl Reply {
+    fn json(&self) -> Value {
+        serde_json::from_slice(&self.body).unwrap_or_else(|_| panic!("kein JSON: {}", String::from_utf8_lossy(&self.body)))
+    }
+}
+
+impl Client {
+    fn start(app: App) -> Self {
+        let server = Server::start(app).unwrap();
+        let authority = server.url.strip_prefix("http://").unwrap().to_string();
+        let mut c = Self { authority, token: String::new() };
+        let root = String::from_utf8(c.raw("GET", "/", None, false).body).unwrap();
+        c.token = root
+            .split("name=\"tell-token\" content=\"")
+            .nth(1)
+            .unwrap()
+            .split('"')
+            .next()
+            .unwrap()
+            .to_string();
+        assert_eq!(c.token.len(), 64);
+        c
+    }
+
+    fn raw(&self, method: &str, path: &str, body: Option<&Value>, auth: bool) -> Reply {
+        let mut s = TcpStream::connect(&self.authority).unwrap();
+        let body = body.map(|b| b.to_string()).unwrap_or_default();
+        let token = if auth { format!("X-Tell-Token: {}\r\n", self.token) } else { String::new() };
+        write!(
+            s,
+            "{method} {path} HTTP/1.1\r\nHost: {}\r\n{token}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            self.authority,
+            body.len()
+        )
+        .unwrap();
+        let mut buf = Vec::new();
+        s.read_to_end(&mut buf).unwrap();
+        let split = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        let head = String::from_utf8_lossy(&buf[..split]).to_string();
+        let status = head[9..12].parse().unwrap();
+        let content_type = head
+            .lines()
+            .find_map(|l| l.strip_prefix("Content-Type: "))
+            .unwrap_or("")
+            .to_string();
+        Reply {
+            status,
+            content_type,
+            body: buf[split..].to_vec(),
+        }
+    }
+
+    fn call(&self, method: &str, path: &str, body: Option<Value>) -> Reply {
+        self.raw(method, path, body.as_ref(), true)
+    }
+
+    fn ok(&self, method: &str, path: &str, body: Option<Value>) -> Value {
+        let r = self.call(method, path, body);
+        assert_eq!(r.status, 200, "{method} {path}: {}", String::from_utf8_lossy(&r.body));
+        r.json()
+    }
+}
+
+fn app_with_meetings(home: &Path) -> (App, Arc<MeetingsExtension>) {
+    let meetings = Arc::new(MeetingsExtension::new(home, Arc::new(FakeLauncher)));
+    let ext = Extensions {
+        meetings: Some(meetings.clone()),
+        ..Extensions::default()
+    };
+    (App::new(home, Arc::new(Fake), ext), meetings)
+}
+
+fn finished_meeting(privacy: MeetingPrivacy, title: &str) -> Meeting {
+    let seg = |ts: f64, speaker, text: &str| MeetingSegment::new(ts, ts + 12., speaker, text.into());
+    let mut m = Meeting::new(privacy, 1_700_000_000.);
+    m.title = title.into();
+    m.finished = true;
+    m.duration_sec = 600.;
+    m.segments = vec![
+        seg(5., Speaker::Gegenüber, "Willkommen, heute geht es um den Relaunch der Webseite und das Budget."),
+        seg(40., Speaker::Gegenüber, "Das Budget für den Relaunch liegt bei 12.000 Euro. Wir haben beschlossen, im März live zu gehen."),
+        seg(70., Speaker::Du, "Ich kümmere mich um das Angebot der Agentur bis Freitag."),
+        seg(300., Speaker::Gegenüber, "Ein anderes Thema: die Newsletter-Anmeldung funktioniert auf Mobilgeräten nicht zuverlässig und verliert Kontakte."),
+    ];
+    m
+}
+
+// MARK: Tests
+
+#[test]
+fn search_route_decodes_umlauts_percent20_and_plus() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = Paths::new(tmp.path()).recordings();
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("rec-0001.txt"), "Notizen zum Café-Termin mit René am Donnerstag.").unwrap();
+    fs::write(dir.join("rec-0002.txt"), "Einkaufsliste Milch und Brot.").unwrap();
+    let c = Client::start(App::new(tmp.path(), Arc::new(Fake), Extensions::default()));
+
+    for path in [
+        "/api/search?q=caf%C3%A9+ren%C3%A9",
+        "/api/search?q=Caf%C3%A9%20Ren%C3%A9",
+        "/api/search?q=cafe%20rene",
+    ] {
+        let v = c.ok("GET", path, None);
+        assert_eq!(v["ok"], true);
+        let hits = v["history"].as_array().unwrap();
+        assert_eq!(hits.len(), 1, "{path}: {v}");
+        assert!(hits[0]["text"].as_str().unwrap().contains("René"));
+        assert!(v["meetings"].is_array() && v["words"].is_array());
+    }
+    assert_eq!(c.ok("GET", "/api/search?q=caf%C3%A9", None)["query"], "café");
+    assert_eq!(c.ok("GET", "/api/search?q=", None)["history"], json!([]));
+    assert_eq!(c.call("GET", "/api/search?q=%ZZ", None).status, 400);
+    assert_eq!(c.call("GET", "/api/search?q=%C3", None).status, 400);
+    // ohne Token kein Zugriff
+    assert_eq!(c.raw("GET", "/api/search?q=cafe", None, false).status, 401);
+}
+
+#[test]
+fn history_carries_app_and_icon_key_and_icons_route_serves_png() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = Paths::new(tmp.path()).recordings();
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("rec-0001.txt"), "Hallo Team").unwrap();
+    fs::write(
+        dir.join("rec-0001.meta.json"),
+        json!({"app": "Slack", "exe": "C:\\Users\\L\\AppData\\Local\\slack\\slack.exe"}).to_string(),
+    )
+    .unwrap();
+    fs::write(dir.join("rec-0002.txt"), "Code ohne Icon").unwrap();
+    fs::write(dir.join("rec-0002.meta.json"), json!({"app": "Code", "exe": "C:\\VS Code\\Code.exe"}).to_string()).unwrap();
+    fs::write(dir.join("rec-0003.txt"), "ohne App").unwrap();
+    let icons = AppIconCache::new(tmp.path());
+    icons.put_rgba("slack", 2, 2, &[255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255]).unwrap();
+
+    let c = Client::start(App::new(tmp.path(), Arc::new(Fake), Extensions::default()));
+    let items = c.ok("GET", "/api/history", None)["items"].as_array().unwrap().clone();
+    let by_id = |id: &str| items.iter().find(|i| i["id"] == id).unwrap().clone();
+    assert_eq!(by_id("rec-0001")["app"], "Slack");
+    assert_eq!(by_id("rec-0001")["iconKey"], "slack");
+    assert_eq!(by_id("rec-0002")["app"], "Code");
+    assert!(by_id("rec-0002").get("iconKey").is_none(), "kein Icon im Cache, kein Schlüssel");
+    assert!(by_id("rec-0003").get("app").is_none());
+
+    // Header-Token
+    let png = c.call("GET", "/api/icons/slack", None);
+    assert_eq!(png.status, 200);
+    assert_eq!(png.content_type, "image/png");
+    assert!(png.body.starts_with(b"\x89PNG\r\n\x1a\n"));
+    // ?token= für <img src>
+    let via_query = c.raw("GET", &format!("/api/icons/slack?token={}", c.token), None, false);
+    assert_eq!(via_query.status, 200);
+    assert_eq!(via_query.body, png.body);
+    assert_eq!(c.raw("GET", "/api/icons/slack?token=falsch", None, false).status, 401);
+    assert_eq!(c.raw("GET", "/api/icons/slack", None, false).status, 401);
+    // unbekannt oder Ausbruchsversuch: 404, nie eine Datei außerhalb des Cache
+    assert_eq!(c.call("GET", "/api/icons/code", None).status, 404);
+    assert_eq!(c.call("GET", "/api/icons/..%2F..%2Fconfig", None).status, 404);
+    assert_eq!(c.call("GET", "/api/icons/../../config.toml", None).status, 404);
+    assert_eq!(c.call("GET", "/api/icons/con", None).status, 404);
+
+    // Löschen nimmt die App-Angabe mit
+    c.ok("DELETE", "/api/history/rec-0001", None);
+    assert!(!dir.join("rec-0001.meta.json").exists());
+}
+
+#[test]
+fn mcp_access_route_shares_standard_and_rejects_local_meetings() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = MeetingStore::new(tmp.path());
+    let standard = finished_meeting(MeetingPrivacy::Standard, "Relaunch");
+    let local = finished_meeting(MeetingPrivacy::Local, "Kunde Meier");
+    store.save(&standard).unwrap();
+    store.save(&local).unwrap();
+    let (app, _) = app_with_meetings(tmp.path());
+    let c = Client::start(app);
+
+    let a = c.ok("GET", "/api/mcp/access", None);
+    assert_eq!(a["ok"], true);
+    assert_eq!(a["dictationsShared"], false);
+    assert_eq!(a["sharedMeetings"], json!([]));
+    assert!(a["mcpCommand"].as_str().unwrap().ends_with(" mcp"));
+
+    let a = c.ok("POST", "/api/mcp/access", Some(json!({"dictationsShared": true, "shareMeetingId": standard.id})));
+    assert_eq!(a["dictationsShared"], true);
+    assert_eq!(a["sharedMeetings"], json!([standard.id]));
+    let on_disk = McpAccess::load(tmp.path());
+    assert!(on_disk.dictations && on_disk.shared_meetings == [standard.id.clone()]);
+    assert_eq!(
+        c.ok("GET", &format!("/api/meetings/{}", standard.id), None)["meeting"]["sharedWithMcp"],
+        true
+    );
+
+    // POINT/Kunde (lokal) bleibt lokal: 403, nichts geschrieben, auch nicht die Diktat-Freigabe derselben Anfrage
+    let denied = c.call("POST", "/api/mcp/access", Some(json!({"dictationsShared": false, "shareMeetingId": local.id})));
+    assert_eq!(denied.status, 403);
+    assert_eq!(McpAccess::load(tmp.path()).shared_meetings, [standard.id.clone()]);
+    assert!(McpAccess::load(tmp.path()).dictations);
+    assert_eq!(c.ok("GET", &format!("/api/meetings/{}", local.id), None)["meeting"]["sharedWithMcp"], false);
+
+    assert_eq!(c.call("POST", "/api/mcp/access", Some(json!({"shareMeetingId": "gibt-es-nicht"}))).status, 404);
+    assert_eq!(c.call("POST", "/api/mcp/access", Some(json!({"dictationsShared": "ja"}))).status, 400);
+    assert_eq!(c.call("POST", "/api/mcp/access", Some(json!({"unbekannt": 1}))).status, 400);
+
+    let a = c.ok("POST", "/api/mcp/access", Some(json!({"revokeMeetingId": standard.id, "dictationsShared": false})));
+    assert_eq!(a["sharedMeetings"], json!([]));
+    assert_eq!(a["dictationsShared"], false);
+    assert_eq!(
+        c.ok("GET", &format!("/api/meetings/{}", standard.id), None)["meeting"]["sharedWithMcp"],
+        false
+    );
+}
+
+#[test]
+fn meeting_notes_live_and_finished_synthesis_and_todos_over_http() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (app, _) = app_with_meetings(tmp.path());
+    let c = Client::start(app);
+
+    // Live: Notiz läuft über die Sitzung (sonst überschriebe sie die Änderung beim Beenden)
+    let started = c.ok("POST", "/api/meetings/start", Some(json!({"privacy": "standard", "title": "Relaunch"})));
+    let live = started["active"]["id"].as_str().unwrap().to_string();
+    let m = c.ok("PUT", &format!("/api/meetings/{live}/notes"), Some(json!({"noteId": "n1", "text": "Budget Relaunch", "anchorSec": 55.0})))["meeting"].clone();
+    assert_eq!(m["notes"], json!([{"id": "n1", "noteId": "n1", "text": "Budget Relaunch", "anchorSec": 55.0}]));
+    // Bearbeiten ändert den Text, nie den Anker
+    let m = c.ok("PUT", &format!("/api/meetings/{live}/notes"), Some(json!({"noteId": "n1", "text": "Budget Relaunch 12k", "anchorSec": 99.0})))["meeting"].clone();
+    assert_eq!(m["notes"][0]["text"], "Budget Relaunch 12k");
+    assert_eq!(m["notes"][0]["anchorSec"], 55.0);
+    assert_eq!(c.call("POST", &format!("/api/meetings/{live}/synthesize"), None).status, 409);
+    assert_eq!(
+        c.call("PUT", &format!("/api/meetings/{live}/notes"), Some(json!({"noteId": "n2", "text": "x", "anchorSec": -1}))).status,
+        400
+    );
+    let stopped = c.ok("POST", "/api/meetings/stop", None);
+    // Notiz übersteht das Beenden; Synthese läuft automatisch (ohne Transkript bleibt die Notiz unverändert drin)
+    assert_eq!(stopped["meeting"]["notes"][0]["text"], "Budget Relaunch 12k");
+    let syn = &stopped["meeting"]["synthesis"];
+    assert!(syn.is_object(), "{stopped}");
+    assert_eq!(syn["enrichedNotes"][0]["noteText"], "Budget Relaunch 12k");
+    assert_eq!(stopped["meeting"]["sharedWithMcp"], false);
+
+    // Beendet, mit Transkript: Notizen über den Speicher, dann belegte Synthese
+    let store = MeetingStore::new(tmp.path());
+    let done = finished_meeting(MeetingPrivacy::Standard, "Relaunch");
+    store.save(&done).unwrap();
+    let id = done.id.clone();
+    c.ok("PUT", &format!("/api/meetings/{id}/notes"), Some(json!({"noteId": "a", "text": "Budget Relaunch", "anchorSec": 55})));
+    let m = c.ok("PUT", &format!("/api/meetings/{id}/notes"), Some(json!({"noteId": "b", "text": "todo Angebot Agentur", "anchorSec": 80})))["meeting"].clone();
+    assert_eq!(m["notes"].as_array().unwrap().len(), 2);
+    assert!(m["synthesis"].is_null());
+
+    let m = c.ok("POST", &format!("/api/meetings/{id}/synthesize"), None)["meeting"].clone();
+    let s = &m["synthesis"];
+    assert_eq!(s["source"], "local");
+    assert!(s["titleSuggestion"].is_string());
+    assert_eq!(s["omittedUnverifiedCount"], 0);
+    assert_eq!(s["enrichedNotes"][0]["noteText"], "Budget Relaunch");
+    assert_eq!(s["enrichedNotes"][0]["anchorSec"], 55.0);
+    let addition = &s["enrichedNotes"][0]["additions"][0];
+    assert!(matches!(addition["kind"].as_str(), Some("detail" | "decision")), "{addition}");
+    let ev = &addition["evidence"][0];
+    for k in ["segmentIndex", "tsSec", "speaker", "quote"] {
+        assert!(!ev[k].is_null(), "Beleg ohne {k}: {ev}");
+    }
+    let quote = ev["quote"].as_str().unwrap();
+    let seg = ev["segmentIndex"].as_u64().unwrap() as usize;
+    assert!(done.segments[seg].text.contains(quote), "Zitat wörtlich aus dem Segment");
+    let todos = s["todos"].as_array().unwrap();
+    assert!(!todos.is_empty(), "{s}");
+    assert!(todos.iter().all(|t| t["done"] == false && t.get("owner").is_some() && t.get("evidence").is_some()));
+    assert!(s["missedPoints"].is_array());
+    for p in s["missedPoints"].as_array().unwrap() {
+        assert!(p["heading"].is_string() && p["excerpt"].is_string() && p["evidence"]["quote"].is_string());
+    }
+
+    // To-do abhaken, erneute Synthese behält das Häkchen
+    let m = c.ok("PATCH", &format!("/api/meetings/{id}/todos/0"), Some(json!({"done": true})))["meeting"].clone();
+    assert_eq!(m["synthesis"]["todos"][0]["done"], true);
+    let m = c.ok("POST", &format!("/api/meetings/{id}/synthesize"), None)["meeting"].clone();
+    assert_eq!(m["synthesis"]["todos"][0]["done"], true);
+    assert_eq!(c.call("PATCH", &format!("/api/meetings/{id}/todos/999"), Some(json!({"done": true}))).status, 404);
+    assert_eq!(c.call("PATCH", &format!("/api/meetings/{id}/todos/x"), Some(json!({"done": true}))).status, 400);
+    assert_eq!(c.call("PATCH", &format!("/api/meetings/{id}/todos/0"), Some(json!({}))).status, 400);
+    assert_eq!(c.call("PUT", "/api/meetings/gibt-es-nicht/notes", Some(json!({"text": "x"}))).status, 404);
+    assert_eq!(c.call("POST", "/api/meetings/gibt-es-nicht/synthesize", None).status, 404);
+
+    // Gelöscht: Agent-Freigabe verschwindet mit
+    McpAccess::share_meeting(tmp.path(), &store.get_optional(&id).unwrap().unwrap()).unwrap();
+    c.ok("DELETE", &format!("/api/meetings/{id}"), None);
+    assert!(McpAccess::load(tmp.path()).shared_meetings.is_empty());
+}
+
+#[test]
+fn detected_call_appears_debounced_and_hides_during_meeting() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (app, meetings) = app_with_meetings(tmp.path());
+    let c = Client::start(app);
+    assert_eq!(c.ok("GET", "/api/meetings", None)["detectedCall"], Value::Null);
+
+    let zoom = vec![
+        WindowInfo::new("C:\\Program Files\\Zoom\\bin\\Zoom.exe", "Zoom Meeting"),
+        WindowInfo::new("C:\\Windows\\explorer.exe", "Dokumente"),
+    ];
+    let mut watcher = CallWatcher::default();
+    // erst nach zwei gleichen Abfragen (entprellt)
+    assert!(meetings.poll_calls(&mut watcher, &zoom).is_none());
+    assert_eq!(c.ok("GET", "/api/meetings", None)["detectedCall"], Value::Null);
+    assert!(meetings.poll_calls(&mut watcher, &zoom).is_some());
+    let call = c.ok("GET", "/api/meetings", None)["detectedCall"].clone();
+    assert_eq!(call["appName"], "Zoom");
+    assert_eq!(call["provider"], "zoom");
+    assert!(call["windowTitle"].as_str().unwrap().contains("Zoom"));
+    // bleibt stehen, solange der Call läuft
+    meetings.poll_calls(&mut watcher, &zoom);
+    assert_eq!(c.ok("GET", "/api/meetings", None)["detectedCall"]["provider"], "zoom");
+
+    // Meeting startet: Hinweis weg, Erkennung ruht
+    c.ok("POST", "/api/meetings/start", Some(json!({"privacy": "standard"})));
+    assert_eq!(c.ok("GET", "/api/meetings", None)["detectedCall"], Value::Null);
+    assert!(meetings.poll_calls(&mut watcher, &zoom).is_none());
+    assert_eq!(c.ok("GET", "/api/meetings", None)["detectedCall"], Value::Null);
+    c.ok("POST", "/api/meetings/stop", None);
+
+    // Call endet: Hinweis verschwindet
+    meetings.poll_calls(&mut watcher, &zoom);
+    meetings.poll_calls(&mut watcher, &zoom);
+    assert!(!c.ok("GET", "/api/meetings", None)["detectedCall"].is_null());
+    meetings.poll_calls(&mut watcher, &[]);
+    assert_eq!(c.ok("GET", "/api/meetings", None)["detectedCall"], Value::Null);
+}
+
+#[test]
+fn theme_hud_anchor_pill_style_and_mouse_triggers_over_http() {
+    let tmp = tempfile::tempdir().unwrap();
+    let c = Client::start(App::new(tmp.path(), Arc::new(Fake), Extensions::default()));
+    let cfg = c.ok("GET", "/api/config", None);
+    assert_eq!(cfg["theme"], "system");
+    for theme in ["dark", "light", "system"] {
+        assert_eq!(c.ok("POST", "/api/config", Some(json!({"theme": theme})))["theme"], theme);
+    }
+    assert_eq!(c.call("POST", "/api/config", Some(json!({"theme": "pink"}))).status, 400);
+    assert_eq!(c.call("POST", "/api/config", Some(json!({"theme": 1}))).status, 400);
+    c.ok("POST", "/api/config", Some(json!({"theme": "dark"})));
+    let shell: Value = serde_json::from_slice(&fs::read(Paths::new(tmp.path()).config().with_file_name("windows-shell.json")).unwrap()).unwrap();
+    assert_eq!(shell["theme"], "dark");
+
+    for style in ["compact", "sculpted", "ambient"] {
+        assert_eq!(c.ok("POST", "/api/config", Some(json!({"pillStyle": style})))["pillStyle"], style);
+    }
+    assert_eq!(c.ok("POST", "/api/config", Some(json!({"hudAnchor": "bottom-right"})))["hudAnchor"], "bottomRight");
+    for (input, canonical) in [("mouse3", "mouse3"), ("mouse4", "mouse4"), ("mouse5", "mouse5"), ("ctrl+mouse4", "ctrl+mouse4"), ("XButton2", "mouse5")] {
+        assert_eq!(c.ok("POST", "/api/config", Some(json!({"hotkey": input})))["hotkey"], canonical, "{input}");
+    }
+    assert_eq!(c.call("POST", "/api/config", Some(json!({"hotkey": "mouse9"}))).status, 400);
+    // das Theme blieb über alle anderen Speichervorgänge erhalten
+    assert_eq!(c.ok("GET", "/api/config", None)["theme"], "dark");
+}

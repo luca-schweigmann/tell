@@ -7,6 +7,7 @@ use std::{
 fn main() {
     println!("cargo:rerun-if-changed=ui");
     println!("cargo:rerun-if-changed=Cargo.toml");
+    println!("cargo:rerun-if-changed=assets/tell.ico");
     let html = fs::read("ui/index.html").unwrap_or_else(|e| {
         if e.kind() != std::io::ErrorKind::NotFound {
             panic!("Tell UI: {e}");
@@ -16,15 +17,16 @@ fn main() {
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     fs::write(out_dir.join("tell-ui.html"), html).unwrap();
 
-    // SignPath Foundation erzwingt PE-Metadaten (ProductName + ProductVersion) via File Metadata Restrictions.
-    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
-        && env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")
-    {
-        embed_windows_version_info(&out_dir);
+    // SignPath Foundation erzwingt PE-Metadaten (ProductName + ProductVersion) via File Metadata Restrictions. Dieselbe
+    // Ressource trägt das App-Symbol (`1 ICON`): Explorer, Taskleiste, Alt+Tab und Velopack-Verknüpfungen zeigen Tell.
+    // GNU-Prüfbauten (Linux-Gate, Wine) nehmen windres, wenn es da ist; ohne lädt die App das Symbol zur Laufzeit aus dem ICO.
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        let msvc = env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc");
+        embed_windows_version_info(&out_dir, msvc);
     }
 }
 
-fn embed_windows_version_info(out_dir: &Path) {
+fn embed_windows_version_info(out_dir: &Path, msvc: bool) {
     let ver = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.0.0".into());
     let nums: Vec<u16> = ver
         .split('.')
@@ -36,10 +38,15 @@ fn embed_windows_version_info(out_dir: &Path) {
         nums.get(1).copied().unwrap_or(0),
         nums.get(2).copied().unwrap_or(0),
     );
+    let manifest = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
+    let icon = manifest.join("assets").join("tell.ico");
+    assert!(icon.is_file(), "App-Symbol fehlt: {} (cargo run --example build-ico)", icon.display());
+    let icon_rc = rc_string(&icon);
     let rc_path = out_dir.join("tell-version.rc");
     let res_path = out_dir.join("tell-version.res");
     let rc = format!(
-        r#"1 VERSIONINFO
+        r#"1 ICON "{icon_rc}"
+1 VERSIONINFO
 FILEVERSION {maj},{min},{pat},0
 PRODUCTVERSION {maj},{min},{pat},0
 FILEFLAGSMASK 0x3fL
@@ -70,6 +77,21 @@ END
     );
     fs::write(&rc_path, rc).expect("tell-version.rc schreiben");
 
+    if !msvc {
+        let obj = out_dir.join("tell-version.o");
+        let windres = ["x86_64-w64-mingw32-windres", "windres"]
+            .into_iter()
+            .find(|w| Command::new(w).arg("--version").output().is_ok_and(|o| o.status.success()));
+        let Some(windres) = windres else {
+            println!("cargo:warning=windres fehlt: tell.exe (GNU) ohne eingebettetes Symbol, die App lädt es aus assets/tell.ico");
+            return;
+        };
+        let status = Command::new(windres).arg(&rc_path).arg("-O").arg("coff").arg("-o").arg(&obj).status().expect("windres starten");
+        assert!(status.success(), "windres fehlgeschlagen mit Status {status}");
+        println!("cargo:rustc-link-arg-bin=tell={}", obj.display());
+        return;
+    }
+
     let rc_exe = find_rc_exe().expect("Windows SDK rc.exe nicht gefunden (nötig für PE-Metadaten / SignPath)");
     let status = Command::new(&rc_exe)
         .arg("/nologo")
@@ -80,6 +102,11 @@ END
         .unwrap_or_else(|e| panic!("rc.exe ({}) starten fehlgeschlagen: {e}", rc_exe.display()));
     assert!(status.success(), "rc.exe fehlgeschlagen mit Status {status}");
     println!("cargo:rustc-link-arg-bin=tell={}", res_path.display());
+}
+
+/// Pfad als RC-Zeichenkette: Backslashes verdoppelt (rc.exe liest `\\` als `\`), Anführungszeichen verdoppelt
+fn rc_string(path: &Path) -> String {
+    path.display().to_string().replace('\\', "\\\\").replace('"', "\"\"")
 }
 
 fn find_rc_exe() -> Option<PathBuf> {

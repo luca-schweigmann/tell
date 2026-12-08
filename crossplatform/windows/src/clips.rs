@@ -1,4 +1,14 @@
-//! Explicitly captured App-Shots. The image and note remain local.
+//! Lokale Clips: App-Shots (`shot.png`) und Loom-Videoclips (`video.mp4` + `thumb.png`).
+//!
+//! Layout unter `data/clips/<id>/`:
+//! - `clip.json`    Metadaten (alte App-Shot-Dateien lesen sich unverändert, alle neuen Felder haben `#[serde(default)]`)
+//! - `shot.png`     App-Shot (nur `kind = shot`)
+//! - `video.mp4`    Videoclip (nur `kind = video`)
+//! - `thumb.png`    Vorschaubild des Videoclips
+//! - `.local-seal`  Sperrmarke, solange `privacy != standard` (zweite Absicherung neben `clip.json`, wie `ClipProfileSeal`
+//!   auf dem Mac): fehlt `clip.json` oder ist es manipuliert, bleibt der Clip trotzdem offline.
+//! - `.partial/`    laufende Aufnahme: `pending.json` (Entwurf), `audio.wav` (wächst während der Aufnahme), `video.mp4`
+//!   (vom Encoder). Ein Absturz verliert so nie die Stimme; `recover_partials` macht beim nächsten Start daraus einen Clip.
 use serde::{Deserialize, Serialize};
 use std::{
     fs, io,
@@ -6,27 +16,211 @@ use std::{
 };
 use tell_core::fsutil::{ensure_private_dir, uuid_v4, write_atomic};
 
+pub const SEAL_FILE: &str = ".local-seal";
+pub const PARTIAL_DIR: &str = ".partial";
+const PENDING_FILE: &str = "pending.json";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ClipKind {
+    #[default]
+    Shot,
+    Video,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StudioStyle {
+    Original,
+    #[default]
+    Obsidian,
+}
+
+/// Datenschutz-Profil eines Clips. Alles außer `Standard` verlässt den Rechner nie (kein Share-Link, kein Upload).
+/// `point`/`kunde` (Profile vom Mac) lesen sich als `Confidential`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ClipPrivacy {
+    #[default]
+    Standard,
+    Local,
+    #[serde(alias = "point", alias = "kunde")]
+    Confidential,
+}
+
+impl ClipPrivacy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ClipPrivacy::Standard => "standard",
+            ClipPrivacy::Local => "local",
+            ClipPrivacy::Confidential => "confidential",
+        }
+    }
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "standard" => Some(Self::Standard),
+            "local" | "lokal" => Some(Self::Local),
+            "confidential" | "point" | "kunde" => Some(Self::Confidential),
+            _ => None,
+        }
+    }
+    pub fn is_offline(self) -> bool {
+        self != ClipPrivacy::Standard
+    }
+}
+
+impl StudioStyle {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            StudioStyle::Original => "original",
+            StudioStyle::Obsidian => "obsidian",
+        }
+    }
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "original" => Some(Self::Original),
+            "obsidian" => Some(Self::Obsidian),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Clip {
     pub id: String,
+    #[serde(default)]
+    pub kind: ClipKind,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
     pub window_title: String,
+    #[serde(default)]
     pub note: String,
+    #[serde(default)]
     pub created: f64,
+    #[serde(default)]
+    pub duration_sec: f64,
+    #[serde(default)]
+    pub width: u32,
+    #[serde(default)]
+    pub height: u32,
+    #[serde(default)]
+    pub studio_style: StudioStyle,
+    #[serde(default)]
+    pub privacy: ClipPrivacy,
+    #[serde(default)]
+    pub share_url: Option<String>,
+    #[serde(default)]
+    pub share_id: Option<String>,
+    #[serde(default)]
+    pub transcript: String,
 }
 
 impl Clip {
-    pub fn to_markdown(&self) -> String {
-        format!(
-            "# App-Shot\n\n**Fenster:** {}\n\n{}\n",
-            self.window_title.replace(['\r', '\n'], " "),
-            self.note
-        )
+    fn draft(kind: ClipKind, created: f64) -> Self {
+        Clip {
+            id: uuid_v4(),
+            kind,
+            title: String::new(),
+            window_title: String::new(),
+            note: String::new(),
+            created,
+            duration_sec: 0.,
+            width: 0,
+            height: 0,
+            studio_style: StudioStyle::default(),
+            privacy: ClipPrivacy::default(),
+            share_url: None,
+            share_id: None,
+            transcript: String::new(),
+        }
     }
+    pub fn display_title(&self) -> &str {
+        if !self.title.trim().is_empty() {
+            &self.title
+        } else if !self.window_title.trim().is_empty() {
+            &self.window_title
+        } else if self.kind == ClipKind::Video {
+            "Clip"
+        } else {
+            "App-Shot"
+        }
+    }
+    pub fn to_markdown(&self) -> String {
+        match self.kind {
+            ClipKind::Shot => format!(
+                "# App-Shot\n\n**Fenster:** {}\n\n{}\n",
+                self.window_title.replace(['\r', '\n'], " "),
+                self.note
+            ),
+            ClipKind::Video => {
+                let mut md = format!("# {}\n\n", self.display_title().replace(['\r', '\n'], " "));
+                if let Some(url) = &self.share_url {
+                    md.push_str(&format!("**Link:** {url}\n\n"));
+                }
+                md.push_str(&format!("**Dauer:** {}\n", format_duration(self.duration_sec)));
+                if !self.note.trim().is_empty() {
+                    md.push_str(&format!("\n{}\n", self.note));
+                }
+                if !self.transcript.trim().is_empty() {
+                    md.push_str(&format!("\n## Transkript\n\n{}\n", self.transcript.trim()));
+                }
+                md
+            }
+        }
+    }
+}
+
+pub fn format_duration(sec: f64) -> String {
+    let s = if sec.is_finite() { sec.max(0.).round() as u64 } else { 0 };
+    format!("{}:{:02}", s / 60, s % 60)
+}
+
+/// Laufende Videoaufnahme: Entwurf + Verzeichnis, in das Encoder und Audio schreiben.
+#[derive(Debug, Clone)]
+pub struct PartialVideo {
+    pub clip: Clip,
+    pub dir: PathBuf,
+}
+
+impl PartialVideo {
+    pub fn video_path(&self) -> PathBuf {
+        self.dir.join("video.mp4")
+    }
+    pub fn audio_path(&self) -> PathBuf {
+        self.dir.join("audio.wav")
+    }
+    pub fn thumb_path(&self) -> PathBuf {
+        self.dir.join("thumb.png")
+    }
+}
+
+/// Ergebnis der Aufnahme, das `finalize_video` in einen fertigen Clip übernimmt.
+#[derive(Debug, Clone, Default)]
+pub struct VideoFinish {
+    pub duration_sec: f64,
+    pub width: u32,
+    pub height: u32,
+    pub transcript: String,
+    pub thumb_png: Option<Vec<u8>>,
+}
+
+/// Was `recover_partials` vorgefunden hat.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RecoveryReport {
+    /// zu fertigen Clips gemacht
+    pub recovered: Vec<String>,
+    /// kein gültiges Video, aber Audio liegt noch in `.partial/` (bleibt stehen, nichts gelöscht)
+    pub audio_only: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
 pub struct ClipStore {
     root: PathBuf,
+}
+
+fn invalid(msg: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, msg.to_string())
 }
 
 impl ClipStore {
@@ -35,15 +229,17 @@ impl ClipStore {
             root: home.join("data/clips"),
         }
     }
-    fn dir(&self, id: &str) -> io::Result<PathBuf> {
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+    pub fn dir(&self, id: &str) -> io::Result<PathBuf> {
         if !crate::meetings::valid_id(id) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Ungültige Clip-ID",
-            ));
+            return Err(invalid("Ungültige Clip-ID"));
         }
         Ok(self.root.join(id))
     }
+
+    /// Alter Name, bleibt für bestehende Aufrufer.
     pub fn create(
         &self,
         window_title: String,
@@ -51,18 +247,26 @@ impl ClipStore {
         created: f64,
         png: &[u8],
     ) -> io::Result<Clip> {
+        self.create_shot(window_title, note, created, png)
+    }
+
+    pub fn create_shot(
+        &self,
+        window_title: String,
+        note: String,
+        created: f64,
+        png: &[u8],
+    ) -> io::Result<Clip> {
         if !created.is_finite() || !png.starts_with(b"\x89PNG\r\n\x1a\n") {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Ungültiger Clip",
-            ));
+            return Err(invalid("Ungültiger Clip"));
         }
-        let clip = Clip {
-            id: uuid_v4(),
-            window_title,
-            note,
-            created,
-        };
+        let mut clip = Clip::draft(ClipKind::Shot, created);
+        clip.window_title = window_title;
+        clip.note = note;
+        if let Some((w, h)) = png_size(png) {
+            clip.width = w;
+            clip.height = h;
+        }
         let dir = self.dir(&clip.id)?;
         ensure_private_dir(&dir)?;
         // The image is durable even if metadata persistence fails.
@@ -70,25 +274,238 @@ impl ClipStore {
         self.save(&clip)?;
         Ok(clip)
     }
+
+    /// Legt die Aufnahme an, bevor das erste Bild entsteht. Sperrmarke und Entwurf liegen sofort auf der Platte.
+    pub fn begin_video(
+        &self,
+        title: String,
+        window_title: String,
+        privacy: ClipPrivacy,
+        studio_style: StudioStyle,
+        created: f64,
+    ) -> io::Result<PartialVideo> {
+        if !created.is_finite() {
+            return Err(invalid("Ungültige Startzeit"));
+        }
+        let mut clip = Clip::draft(ClipKind::Video, created);
+        clip.title = title;
+        clip.window_title = window_title;
+        clip.privacy = privacy;
+        clip.studio_style = studio_style;
+        let dir = self.dir(&clip.id)?;
+        let partial = dir.join(PARTIAL_DIR);
+        ensure_private_dir(&partial)?;
+        self.write_seal(&dir, privacy)?;
+        write_atomic(&partial.join(PENDING_FILE), &serde_json::to_vec_pretty(&clip)?)?;
+        Ok(PartialVideo { clip, dir: partial })
+    }
+
+    /// Prüft das MP4, schiebt es atomar an seinen Platz, schreibt Vorschaubild und Metadaten, räumt `.partial/` weg.
+    /// Schlägt etwas fehl, bleibt `.partial/` unangetastet (Audio + Video wiederherstellbar).
+    pub fn finalize_video(&self, partial: &PartialVideo, finish: VideoFinish) -> io::Result<Clip> {
+        let dir = self.dir(&partial.clip.id)?;
+        if partial.dir != dir.join(PARTIAL_DIR) {
+            return Err(invalid("Aufnahme gehört nicht zu diesem Clip"));
+        }
+        let src = partial.video_path();
+        crate::clip_share::validate_mp4_file(&src)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+        let mut clip = partial.clip.clone();
+        // Profil von der Platte: wurde es während der Aufnahme verschärft, gilt das strengere
+        if let Ok(bytes) = fs::read(partial.dir.join(PENDING_FILE)) {
+            if let Ok(disk) = serde_json::from_slice::<Clip>(&bytes) {
+                if disk.id == clip.id && disk.privacy.is_offline() {
+                    clip.privacy = disk.privacy;
+                }
+            }
+        }
+        clip.duration_sec = if finish.duration_sec.is_finite() { finish.duration_sec.max(0.) } else { 0. };
+        clip.width = finish.width;
+        clip.height = finish.height;
+        clip.transcript = finish.transcript;
+        if let Some(png) = finish.thumb_png.as_deref() {
+            if png.starts_with(b"\x89PNG\r\n\x1a\n") {
+                write_atomic(&dir.join("thumb.png"), png)?;
+            }
+        } else if partial.thumb_path().is_file() {
+            fs::rename(partial.thumb_path(), dir.join("thumb.png"))?;
+        }
+        fs::rename(&src, dir.join("video.mp4"))?;
+        self.write_seal(&dir, clip.privacy)?;
+        self.save(&clip)?;
+        // Audio bleibt erhalten, bis der Clip vollständig steht; danach ist es im MP4 (AAC) und im Transkript.
+        let _ = fs::remove_dir_all(&partial.dir);
+        Ok(clip)
+    }
+
+    /// Bricht eine Aufnahme ab und löscht alles, was zu ihr gehört.
+    pub fn discard_partial(&self, partial: &PartialVideo) -> io::Result<()> {
+        let dir = self.dir(&partial.clip.id)?;
+        if dir.join("clip.json").is_file() {
+            return Err(invalid("Clip ist schon fertig"));
+        }
+        match fs::remove_dir_all(&dir) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
+    }
+
+    /// Nach einem Absturz: jede liegengebliebene Aufnahme mit gültigem MP4 wird ein Clip. Ohne gültiges MP4 bleibt
+    /// `.partial/` mit `audio.wav` stehen (nie still gelöscht).
+    pub fn recover_partials(&self) -> io::Result<RecoveryReport> {
+        let mut report = RecoveryReport::default();
+        let entries = match fs::read_dir(&self.root) {
+            Ok(e) => e,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(report),
+            Err(e) => return Err(e),
+        };
+        for e in entries.flatten() {
+            let partial_dir = e.path().join(PARTIAL_DIR);
+            let Ok(bytes) = fs::read(partial_dir.join(PENDING_FILE)) else { continue };
+            let Ok(clip) = serde_json::from_slice::<Clip>(&bytes) else { continue };
+            if clip.id != e.file_name().to_string_lossy() || e.path().join("clip.json").is_file() {
+                continue;
+            }
+            let partial = PartialVideo { clip, dir: partial_dir };
+            if crate::clip_share::validate_mp4_file(&partial.video_path()).is_ok() {
+                let finish = VideoFinish {
+                    duration_sec: wav_seconds(&partial.audio_path()).unwrap_or(0.),
+                    ..VideoFinish::default()
+                };
+                if let Ok(c) = self.finalize_video(&partial, finish) {
+                    report.recovered.push(c.id);
+                    continue;
+                }
+            }
+            if partial.audio_path().is_file() {
+                report.audio_only.push(partial.clip.id.clone());
+            }
+        }
+        Ok(report)
+    }
+
+    /// Aufnahmen ohne fertigen Clip (z. B. nach Absturz mit kaputtem MP4): Entwurf + Sekunden Audio, nichts wird gelöscht.
+    pub fn list_partials(&self) -> io::Result<Vec<(Clip, f64)>> {
+        let entries = match fs::read_dir(&self.root) {
+            Ok(e) => e,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(vec![]),
+            Err(e) => return Err(e),
+        };
+        let mut out = vec![];
+        for e in entries.flatten() {
+            if e.path().join("clip.json").is_file() {
+                continue;
+            }
+            let partial = e.path().join(PARTIAL_DIR);
+            let Ok(bytes) = fs::read(partial.join(PENDING_FILE)) else { continue };
+            let Ok(clip) = serde_json::from_slice::<Clip>(&bytes) else { continue };
+            if clip.id == e.file_name().to_string_lossy() {
+                let sec = wav_seconds(&partial.join("audio.wav")).unwrap_or(0.);
+                out.push((clip, sec));
+            }
+        }
+        out.sort_by(|a, b| b.0.created.total_cmp(&a.0.created));
+        Ok(out)
+    }
+
+    /// Pfad des gesicherten Audios einer liegengebliebenen Aufnahme
+    pub fn partial_audio_path(&self, id: &str) -> io::Result<PathBuf> {
+        Ok(self.dir(id)?.join(PARTIAL_DIR).join("audio.wav"))
+    }
+
+    fn write_seal(&self, dir: &Path, privacy: ClipPrivacy) -> io::Result<()> {
+        let seal = dir.join(SEAL_FILE);
+        if privacy.is_offline() {
+            write_atomic(&seal, privacy.as_str().as_bytes())
+        } else {
+            match fs::remove_file(&seal) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+                _ => Ok(()),
+            }
+        }
+    }
+
+    pub fn is_sealed(&self, id: &str) -> bool {
+        // Ungültige ID: so behandeln, als wäre der Clip versiegelt (fail closed)
+        self.dir(id).map(|d| d.join(SEAL_FILE).exists()).unwrap_or(true)
+    }
+
     pub fn save(&self, clip: &Clip) -> io::Result<()> {
         let dir = self.dir(&clip.id)?;
-        if !dir.join("shot.png").is_file() {
-            return Err(io::Error::new(io::ErrorKind::NotFound, "Clip-Bild fehlt"));
+        let payload = match clip.kind {
+            ClipKind::Shot => "shot.png",
+            ClipKind::Video => "video.mp4",
+        };
+        if !dir.join(payload).is_file() {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "Clip-Datei fehlt"));
+        }
+        // Sperrmarke darf nie fehlen, solange das Profil offline ist
+        if clip.privacy.is_offline() && !dir.join(SEAL_FILE).exists() {
+            self.write_seal(&dir, clip.privacy)?;
         }
         write_atomic(&dir.join("clip.json"), &serde_json::to_vec_pretty(clip)?)
     }
+
     pub fn get(&self, id: &str) -> io::Result<Clip> {
-        let clip: Clip = serde_json::from_slice(&fs::read(self.dir(id)?.join("clip.json"))?)?;
+        let dir = self.dir(id)?;
+        let mut clip: Clip = serde_json::from_slice(&fs::read(dir.join("clip.json"))?)?;
         if clip.id != id {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "Clip-ID stimmt nicht",
             ));
         }
+        // Sperrmarke ohne passendes Profil: die Marke gewinnt (nie lockerer als die Platte)
+        if !clip.privacy.is_offline() && dir.join(SEAL_FILE).exists() {
+            clip.privacy = match fs::read_to_string(dir.join(SEAL_FILE)).ok().and_then(|s| ClipPrivacy::parse(&s)) {
+                Some(p) if p.is_offline() => p,
+                _ => ClipPrivacy::Local,
+            };
+        }
         Ok(clip)
     }
+
+    /// Profil ändern. Der Share-Link gilt danach nicht mehr (`share_url` weg); `share_id` bleibt, damit der Link beim
+    /// Worker noch widerrufen werden kann.
+    pub fn set_privacy(&self, id: &str, privacy: ClipPrivacy) -> io::Result<Clip> {
+        let mut clip = self.get(id)?;
+        let dir = self.dir(id)?;
+        clip.privacy = privacy;
+        clip.share_url = None;
+        // Sperrmarke zuerst setzen (strenger), beim Lockern erst nach den Metadaten entfernen
+        if privacy.is_offline() {
+            self.write_seal(&dir, privacy)?;
+            self.save(&clip)?;
+        } else {
+            self.save(&clip)?;
+            self.write_seal(&dir, privacy)?;
+        }
+        Ok(clip)
+    }
+
+    pub fn set_share(&self, id: &str, share_id: Option<String>, share_url: Option<String>) -> io::Result<Clip> {
+        let mut clip = self.get(id)?;
+        if share_url.is_some() && (clip.privacy.is_offline() || self.is_sealed(id)) {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "Clip bleibt lokal"));
+        }
+        clip.share_id = share_id;
+        clip.share_url = share_url;
+        self.save(&clip)?;
+        Ok(clip)
+    }
+
+    /// Alter Name für das App-Shot-Bild.
     pub fn image(&self, id: &str) -> io::Result<PathBuf> {
         Ok(self.dir(id)?.join("shot.png"))
+    }
+    pub fn video_path(&self, id: &str) -> io::Result<PathBuf> {
+        Ok(self.dir(id)?.join("video.mp4"))
+    }
+    /// Vorschaubild: `thumb.png` (Video) oder `shot.png` (App-Shot)
+    pub fn thumb_path(&self, id: &str) -> io::Result<PathBuf> {
+        let dir = self.dir(id)?;
+        let thumb = dir.join("thumb.png");
+        Ok(if thumb.is_file() { thumb } else { dir.join("shot.png") })
     }
     pub fn delete(&self, id: &str) -> io::Result<bool> {
         let dir = self.dir(id)?;
@@ -116,6 +533,22 @@ impl ClipStore {
     }
 }
 
+fn png_size(png: &[u8]) -> Option<(u32, u32)> {
+    if png.len() < 24 || &png[12..16] != b"IHDR" {
+        return None;
+    }
+    let w = u32::from_be_bytes(png[16..20].try_into().ok()?);
+    let h = u32::from_be_bytes(png[20..24].try_into().ok()?);
+    Some((w, h))
+}
+
+fn wav_seconds(path: &Path) -> Option<f64> {
+    let info = tell_core::wav::read_info(path).ok()??;
+    let len = fs::metadata(path).ok()?.len().saturating_sub(tell_core::wav::HEADER_LEN);
+    let per_sec = info.sample_rate as u64 * info.channels.max(1) as u64 * 2;
+    (per_sec > 0).then(|| len as f64 / per_sec as f64)
+}
+
 pub fn encode_png(width: u32, height: u32, rgba: &[u8]) -> io::Result<Vec<u8>> {
     let mut bytes = vec![];
     {
@@ -130,6 +563,8 @@ pub fn encode_png(width: u32, height: u32, rgba: &[u8]) -> io::Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::clip_share::tests_support::tiny_mp4;
+
     #[test]
     fn shot_roundtrip() {
         let tmp = tempfile::tempdir().unwrap();
@@ -147,9 +582,99 @@ mod tests {
             clip.to_markdown(),
             "# App-Shot\n\n**Fenster:** Editor\n\nNotiz\n"
         );
+        assert_eq!((clip.width, clip.height), (1, 1));
         clip.note = "Neu".into();
         store.save(&clip).unwrap();
         assert_eq!(store.list().unwrap(), vec![clip]);
         assert!(store.get("../outside").is_err());
+    }
+
+    #[test]
+    fn legacy_clip_json_still_reads() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = ClipStore::new(tmp.path());
+        let id = "0f1e2d3c-aaaa-4bbb-8ccc-000000000001";
+        let dir = tmp.path().join("data/clips").join(id);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("shot.png"), encode_png(1, 1, &[0, 0, 0, 255]).unwrap()).unwrap();
+        fs::write(
+            dir.join("clip.json"),
+            format!(r#"{{"id":"{id}","window_title":"Alt","note":"n","created":5.0}}"#),
+        )
+        .unwrap();
+        let c = store.get(id).unwrap();
+        assert_eq!(c.kind, ClipKind::Shot);
+        assert_eq!(c.privacy, ClipPrivacy::Standard);
+        assert_eq!(c.studio_style, StudioStyle::Obsidian);
+        assert_eq!(c.share_url, None);
+        assert_eq!(store.thumb_path(id).unwrap(), dir.join("shot.png"));
+    }
+
+    #[test]
+    fn video_lifecycle_seal_and_share() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = ClipStore::new(tmp.path());
+        let p = store
+            .begin_video("Demo".into(), "Editor".into(), ClipPrivacy::Standard, StudioStyle::Obsidian, 10.)
+            .unwrap();
+        assert!(p.dir.join(PENDING_FILE).is_file());
+        assert!(store.list().unwrap().is_empty(), "laufende Aufnahme taucht nicht in der Liste auf");
+        // ohne gültiges MP4 kein Clip, Entwurf bleibt
+        fs::write(p.video_path(), b"kaputt").unwrap();
+        assert!(store.finalize_video(&p, VideoFinish::default()).is_err());
+        assert!(p.dir.is_dir());
+        fs::write(p.video_path(), tiny_mp4()).unwrap();
+        let thumb = encode_png(2, 1, &[0; 8]).unwrap();
+        let c = store
+            .finalize_video(
+                &p,
+                VideoFinish { duration_sec: 61.4, width: 1280, height: 720, transcript: "Hallo".into(), thumb_png: Some(thumb) },
+            )
+            .unwrap();
+        assert!(!p.dir.exists());
+        assert_eq!(c.kind, ClipKind::Video);
+        assert!(store.video_path(&c.id).unwrap().is_file());
+        assert!(store.thumb_path(&c.id).unwrap().ends_with("thumb.png"));
+        assert!(c.to_markdown().contains("**Dauer:** 1:01"));
+        let shared = store.set_share(&c.id, Some("abcdefABCDEF123".into()), Some("https://x/c/abcdefABCDEF123".into())).unwrap();
+        assert!(shared.share_url.is_some());
+        let local = store.set_privacy(&c.id, ClipPrivacy::Local).unwrap();
+        assert_eq!(local.share_url, None);
+        assert_eq!(local.share_id.as_deref(), Some("abcdefABCDEF123"));
+        assert!(store.is_sealed(&c.id));
+        assert!(store.set_share(&c.id, Some("x".into()), Some("https://x".into())).is_err());
+        // Manipuliertes clip.json (privacy entfernt): Sperrmarke gewinnt
+        let path = store.dir(&c.id).unwrap().join("clip.json");
+        let mut raw: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        raw["privacy"] = "standard".into();
+        fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
+        assert_eq!(store.get(&c.id).unwrap().privacy, ClipPrivacy::Local);
+        let back = store.set_privacy(&c.id, ClipPrivacy::Standard).unwrap();
+        assert_eq!(back.privacy, ClipPrivacy::Standard);
+        assert!(!store.is_sealed(&c.id));
+        assert!(store.delete(&c.id).unwrap());
+    }
+
+    #[test]
+    fn crashed_recording_is_recovered_or_kept() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = ClipStore::new(tmp.path());
+        let ok = store.begin_video("A".into(), String::new(), ClipPrivacy::Confidential, StudioStyle::Original, 1.).unwrap();
+        fs::write(ok.video_path(), tiny_mp4()).unwrap();
+        fs::write(ok.audio_path(), tell_core::wav::encode(&[0i16; 48000], 48000)).unwrap();
+        let audio = store.begin_video("B".into(), String::new(), ClipPrivacy::Standard, StudioStyle::Obsidian, 2.).unwrap();
+        fs::write(audio.audio_path(), tell_core::wav::encode(&[0i16; 160], 16000)).unwrap();
+        let report = store.recover_partials().unwrap();
+        assert_eq!(report.recovered, vec![ok.clip.id.clone()]);
+        assert_eq!(report.audio_only, vec![audio.clip.id.clone()]);
+        let c = store.get(&ok.clip.id).unwrap();
+        assert_eq!(c.privacy, ClipPrivacy::Confidential);
+        assert!((c.duration_sec - 1.).abs() < 1e-6);
+        assert!(store.is_sealed(&c.id));
+        assert!(audio.audio_path().is_file(), "Audio ohne Video wird nie gelöscht");
+        let left = store.list_partials().unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].0.id, audio.clip.id);
+        assert!((left[0].1 - 0.01).abs() < 1e-6);
     }
 }

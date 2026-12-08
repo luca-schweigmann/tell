@@ -172,6 +172,23 @@ fn flush(queue: &mut VecDeque<u8>, recorder: &mut SafeRecorder, tap: Option<&Sen
     Ok(())
 }
 
+/// RMS und Spitzenwert der Bytes ab `from` (16 Bit little endian, ohne Allokation)
+fn level_of(queue: &VecDeque<u8>, from: usize) -> (f32, i16) {
+    let from = from & !1;
+    let (mut sum, mut peak, mut n) = (0f64, 0i32, 0usize);
+    let mut it = queue.range(from..);
+    while let (Some(&lo), Some(&hi)) = (it.next(), it.next()) {
+        let v = i16::from_le_bytes([lo, hi]) as i32;
+        sum += (v * v) as f64;
+        peak = peak.max(v.abs());
+        n += 1;
+    }
+    if n == 0 {
+        return (0.0, 0);
+    }
+    (((sum / n as f64).sqrt() / 32768.0) as f32, peak.min(i16::MAX as i32) as i16)
+}
+
 /// Gerät anhalten, damit es beim nächsten Diktat wieder starten kann; `false`: es ist unbrauchbar und wird neu geöffnet
 fn halt(open: &Open) -> bool {
     open.client.stop_stream().is_ok() && open.client.reset_stream().is_ok()
@@ -225,9 +242,15 @@ fn pump(open: &Open, recorder: &mut SafeRecorder, tap: Option<&Sender<Vec<i16>>>
             continue;
         }
         silent_waits = 0;
+        let before = queue.len();
         if drain(open, &mut queue).is_err() {
             warning = Some("Das Mikrofon wurde getrennt. Was bis dahin aufgenommen wurde, ist gesichert.".to_string());
             break;
+        }
+        // Audio-Wahrheit und Waveform der Pille: Pegel und Spitze jedes Pakets (alle ~10 ms; die Pille liest höchstens 30/s)
+        if queue.len() > before + 1 {
+            let (rms, peak) = level_of(&queue, before);
+            super::ui::push_audio(rms, peak);
         }
         if let Err(e) = flush(&mut queue, recorder, tap, false) {
             warning = Some(e);

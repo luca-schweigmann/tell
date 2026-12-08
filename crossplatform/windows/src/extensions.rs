@@ -2,7 +2,11 @@
 //! OS-specific capture, loopback, clipboard and WinHTTP transport are injected by `win::mod`
 //! so every route, JSON contract, privacy rule and auth gate is tested headlessly on all OSes.
 
-use crate::clips::{Clip, ClipStore};
+use crate::calls::{detect_call, CallWatcher, DetectedCall, WindowInfo};
+use crate::clip_share::{HttpTransport, ShareError, WorkerConfig};
+use crate::clips::{Clip, ClipKind, ClipPrivacy, ClipStore, PartialVideo, StudioStyle};
+use crate::mcp::McpAccess;
+use crate::meeting_synthesis::{EvidenceKind, EvidenceRef, MeetingSynthesis};
 use crate::meetings::{
     ConsentChannel, Meeting, MeetingPrivacy, MeetingSession, MeetingStore, RecordingConsent,
     Speaker,
@@ -52,7 +56,70 @@ fn meeting_summary_json(m: &Meeting) -> Value {
     })
 }
 
-fn meeting_detail_json(m: &Meeting) -> Value {
+fn evidence_json(e: &EvidenceRef) -> Value {
+    json!({
+        "segmentIndex": e.segment_index,
+        "tsSec": e.ts_sec,
+        "speaker": e.speaker,
+        "quote": e.quote,
+    })
+}
+
+/// Belegte Notizen für die Oberfläche (camelCase). Gespeichert bleibt `meeting.json` in snake_case (Mac- und MCP-Parität).
+pub fn synthesis_json(s: &MeetingSynthesis) -> Value {
+    let enriched: Vec<Value> = s
+        .enriched_notes
+        .iter()
+        .map(|n| {
+            json!({
+                "noteId": n.note_id,
+                "noteText": n.note_text,
+                "anchorSec": n.anchor_sec,
+                "additions": n.additions.iter().map(|a| json!({
+                    "kind": match a.kind {
+                        EvidenceKind::Detail => "detail",
+                        EvidenceKind::Decision => "decision",
+                    },
+                    "text": a.text,
+                    "evidence": a.evidence.iter().map(evidence_json).collect::<Vec<_>>(),
+                })).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    let todos: Vec<Value> = s
+        .todos
+        .iter()
+        .map(|t| {
+            json!({
+                "text": t.text,
+                "owner": t.owner,
+                "done": t.done,
+                "evidence": t.evidence.as_ref().map(evidence_json),
+            })
+        })
+        .collect();
+    let missed: Vec<Value> = s
+        .missed_points
+        .iter()
+        .map(|p| {
+            json!({
+                "heading": p.heading,
+                "excerpt": p.excerpt,
+                "evidence": evidence_json(&p.evidence),
+            })
+        })
+        .collect();
+    json!({
+        "source": s.source,
+        "titleSuggestion": s.title_suggestion,
+        "enrichedNotes": enriched,
+        "todos": todos,
+        "missedPoints": missed,
+        "omittedUnverifiedCount": s.omitted_unverified_count,
+    })
+}
+
+fn meeting_detail_json(m: &Meeting, shared_with_mcp: bool) -> Value {
     let segments: Vec<Value> = m
         .segments
         .iter()
@@ -74,6 +141,18 @@ fn meeting_detail_json(m: &Meeting) -> Value {
             })
         })
         .collect();
+    let notes: Vec<Value> = m
+        .notes
+        .iter()
+        .map(|n| {
+            json!({
+                "id": n.id,
+                "noteId": n.id,
+                "text": n.text,
+                "anchorSec": n.anchor_sec,
+            })
+        })
+        .collect();
     json!({
         "id": m.id,
         "title": m.title,
@@ -85,6 +164,9 @@ fn meeting_detail_json(m: &Meeting) -> Value {
         "finished": m.finished,
         "segments": segments,
         "markers": markers,
+        "notes": notes,
+        "synthesis": m.synthesis.as_ref().map(synthesis_json),
+        "sharedWithMcp": shared_with_mcp,
     })
 }
 
@@ -99,6 +181,10 @@ pub trait ActiveMeetingHandle: Send {
     fn privacy(&self) -> MeetingPrivacy;
     fn levels(&self) -> (f32, f32, Option<String>);
     fn mark(&mut self, text: String) -> Result<(), String>;
+    /// Notizzeile im laufenden Meeting. Die Sitzung speichert sie selbst (`MeetingSession::write_note`); leere `note_id` = neu.
+    fn write_note(&mut self, _note_id: &str, _text: &str, _anchor_sec: f64) -> Result<(), String> {
+        Err("Notizen sind in diesem Meeting nicht verfügbar.".into())
+    }
     fn stop(self: Box<Self>) -> Result<(Meeting, Option<String>), String>;
 }
 
@@ -106,19 +192,130 @@ pub trait MeetingLauncher: Send + Sync {
     fn start(&self, session: MeetingSession) -> Result<Box<dyn ActiveMeetingHandle>, String>;
 }
 
+/// Gerade erkannter Call (Zoom, Teams, Meet …) für den leisen Hinweis in der Oberfläche
+pub type DetectedCallSlot = Arc<Mutex<Option<DetectedCall>>>;
+
 pub struct MeetingsExtension {
+    home: PathBuf,
     store: MeetingStore,
     launcher: Arc<dyn MeetingLauncher>,
     active: Mutex<Option<Box<dyn ActiveMeetingHandle>>>,
+    detected_call: DetectedCallSlot,
+}
+
+fn detected_call_json(c: &DetectedCall) -> Value {
+    json!({
+        "appName": c.app_name,
+        "windowTitle": c.window_title,
+        "provider": c.provider,
+        "providerName": c.provider.display_name(),
+        "iconKey": crate::app_icons::sanitize_key(&c.process_path),
+    })
 }
 
 impl MeetingsExtension {
     pub fn new(home: &Path, launcher: Arc<dyn MeetingLauncher>) -> Self {
         Self {
+            home: home.to_path_buf(),
             store: MeetingStore::new(home),
             launcher,
             active: Mutex::new(None),
+            detected_call: Arc::default(),
         }
+    }
+
+    /// Läuft gerade eine Meeting-Aufnahme?
+    pub fn is_active(&self) -> bool {
+        self.active.lock().unwrap().is_some()
+    }
+
+    /// Slot des Call-Hinweises (der Windows-Abfrage-Thread schreibt, `GET /api/meetings` liest)
+    pub fn detected_call(&self) -> DetectedCallSlot {
+        self.detected_call.clone()
+    }
+
+    /// Eine Abfrage des Call-Hinweises über eine Fensterliste. Läuft ein Meeting, ruht die Erkennung und der Hinweis
+    /// verschwindet. Entprellt über `CallWatcher`; endet der Call, verschwindet der Hinweis. Kein Fokus, kein Fenster.
+    pub fn poll_calls(&self, watcher: &mut CallWatcher, windows: &[WindowInfo]) -> Option<DetectedCall> {
+        if self.is_active() {
+            *self.detected_call.lock().unwrap() = None;
+            *watcher = CallWatcher::new(watcher.confirm_polls, watcher.release_polls);
+            return None;
+        }
+        let announced = watcher.poll(windows);
+        let mut slot = self.detected_call.lock().unwrap();
+        if let Some(call) = &announced {
+            *slot = Some(call.clone());
+        } else if detect_call(windows).is_none() {
+            *slot = None;
+        }
+        slot.clone()
+    }
+
+    fn shared_with_mcp(&self, id: &str) -> bool {
+        McpAccess::load(&self.home).shared_meetings.iter().any(|m| m == id)
+    }
+
+    fn detail(&self, m: &Meeting) -> Value {
+        meeting_detail_json(m, self.shared_with_mcp(&m.id))
+    }
+
+    fn detail_response(&self, m: &Meeting) -> RpcResult {
+        Ok(json!({ "ok": true, "meeting": self.detail(m) }))
+    }
+
+    fn existing(&self, id: &str) -> Result<Meeting, RpcError> {
+        self.store
+            .get_optional(id)
+            .map_err(|e| RpcError::bad(e.to_string()))?
+            .ok_or_else(|| RpcError(404, "Meeting nicht gefunden.".into()))
+    }
+
+    fn active_is(&self, id: &str) -> bool {
+        self.active
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|a| a.id() == id)
+    }
+
+    /// `PUT /api/meetings/{id}/notes`: laufend über die Sitzung, sonst direkt im Speicher
+    fn write_note(&self, id: &str, body: &Value) -> RpcResult {
+        let text = body["text"]
+            .as_str()
+            .ok_or_else(|| RpcError::bad("text fehlt"))?;
+        if text.len() > 16 * 1024 {
+            return Err(RpcError::bad("Notiz zu lang"));
+        }
+        let note_id = match &body["noteId"] {
+            Value::Null => "",
+            Value::String(s) => s.as_str(),
+            _ => return Err(RpcError::bad("noteId ungültig")),
+        };
+        let anchor_sec = match &body["anchorSec"] {
+            Value::Null => 0.,
+            v => v
+                .as_f64()
+                .filter(|a| a.is_finite() && *a >= 0.)
+                .ok_or_else(|| RpcError::bad("anchorSec ungültig"))?,
+        };
+        {
+            let mut guard = self.active.lock().unwrap();
+            if let Some(active) = guard.as_mut().filter(|a| a.id() == id) {
+                active
+                    .write_note(note_id, text, anchor_sec)
+                    .map_err(RpcError::failed)?;
+                drop(guard);
+                return self.detail_response(&self.existing(id)?);
+            }
+        }
+        self.existing(id)?;
+        let note_id = Some(note_id).filter(|n| !n.is_empty());
+        let meeting = self
+            .store
+            .write_note(id, note_id, text, anchor_sec)
+            .map_err(|e| RpcError::failed(e.to_string()))?;
+        self.detail_response(&meeting)
     }
 
     fn active_json(handle: &dyn ActiveMeetingHandle) -> Value {
@@ -140,6 +337,12 @@ impl Extension for MeetingsExtension {
     fn handle(&self, method: &str, path: &str, body: &Value) -> RpcResult {
         match (method, path) {
             ("GET", "/api/meetings") => {
+                let detected_call = self
+                    .detected_call
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .map(detected_call_json);
                 let active_guard = self.active.lock().unwrap();
                 let active_id = active_guard.as_ref().map(|a| a.id().to_string());
                 let active = active_guard.as_deref().map(Self::active_json);
@@ -154,7 +357,8 @@ impl Extension for MeetingsExtension {
                     .filter(|m| active_id.as_deref() != Some(m.id.as_str()))
                     .map(meeting_summary_json)
                     .collect();
-                Ok(json!({ "ok": true, "active": active, "items": items }))
+                let detected_call = if active.is_some() { None } else { detected_call };
+                Ok(json!({ "ok": true, "active": active, "items": items, "detectedCall": detected_call }))
             }
             ("POST", "/api/meetings/start") => {
                 let mut guard = self.active.lock().unwrap();
@@ -185,6 +389,7 @@ impl Extension for MeetingsExtension {
                     .map_err(RpcError::failed)?;
                 let active_val = Self::active_json(handle.as_ref());
                 *guard = Some(handle);
+                *self.detected_call.lock().unwrap() = None;
                 Ok(json!({ "ok": true, "active": active_val }))
             }
             ("POST", "/api/meetings/stop") => {
@@ -195,10 +400,12 @@ impl Extension for MeetingsExtension {
                     .take()
                     .ok_or_else(|| RpcError(409, "Kein Meeting aktiv.".into()))?;
                 let (meeting, warning) = handle.stop().map_err(RpcError::failed)?;
+                // Belegte Notizen gleich erzeugen; scheitert das, bleibt das gespeicherte Meeting unverändert erhalten.
+                let meeting = self.store.synthesize(&meeting.id).unwrap_or(meeting);
                 Ok(json!({
                     "ok": true,
                     "id": meeting.id,
-                    "meeting": meeting_detail_json(&meeting),
+                    "meeting": self.detail(&meeting),
                     "warning": warning,
                 }))
             }
@@ -243,10 +450,56 @@ impl Extension for MeetingsExtension {
                         .store
                         .promote_to_standard(id)
                         .map_err(|e| RpcError::bad(e.to_string()))?;
-                    return Ok(json!({
-                        "ok": true,
-                        "meeting": meeting_detail_json(&meeting),
-                    }));
+                    return self.detail_response(&meeting);
+                }
+                if let ("PUT", Some(id)) = (method, tail.strip_suffix("/notes")) {
+                    return self.write_note(id, body);
+                }
+                if let ("POST", Some(id)) = (method, tail.strip_suffix("/title")) {
+                    let title: String = body["title"]
+                        .as_str()
+                        .ok_or_else(|| RpcError::bad("title fehlt"))?
+                        .trim()
+                        .chars()
+                        .take(200)
+                        .collect();
+                    let mut meeting = self.existing(id)?;
+                    meeting.title = title;
+                    self.store
+                        .save(&meeting)
+                        .map_err(|e| RpcError::failed(e.to_string()))?;
+                    return self.detail_response(&meeting);
+                }
+                if let ("POST", Some(id)) = (method, tail.strip_suffix("/synthesize")) {
+                    if self.active_is(id) {
+                        return Err(RpcError(409, "Laufendes Meeting erst beenden.".into()));
+                    }
+                    self.existing(id)?;
+                    let meeting = self
+                        .store
+                        .synthesize(id)
+                        .map_err(|e| RpcError::failed(e.to_string()))?;
+                    return self.detail_response(&meeting);
+                }
+                if let (Some((id, idx)), "PATCH") = (tail.split_once("/todos/"), method) {
+                    let index: usize = idx
+                        .parse()
+                        .map_err(|_| RpcError::bad("Ungültiger To-do-Index"))?;
+                    let done = body["done"]
+                        .as_bool()
+                        .ok_or_else(|| RpcError::bad("done fehlt"))?;
+                    if self.active_is(id) {
+                        return Err(RpcError(409, "Laufendes Meeting erst beenden.".into()));
+                    }
+                    let meeting = self.existing(id)?;
+                    if meeting.synthesis.as_ref().is_none_or(|s| index >= s.todos.len()) {
+                        return Err(RpcError(404, "To-do nicht gefunden.".into()));
+                    }
+                    let meeting = self
+                        .store
+                        .set_todo_done(id, index, done)
+                        .map_err(|e| RpcError::failed(e.to_string()))?;
+                    return self.detail_response(&meeting);
                 }
                 if !tail.contains('/') {
                     match method {
@@ -258,10 +511,7 @@ impl Extension for MeetingsExtension {
                                 .ok_or_else(|| {
                                     RpcError(404, "Meeting nicht gefunden.".into())
                                 })?;
-                            return Ok(json!({
-                                "ok": true,
-                                "meeting": meeting_detail_json(&meeting),
-                            }));
+                            return self.detail_response(&meeting);
                         }
                         "DELETE" => {
                             if self
@@ -282,6 +532,10 @@ impl Extension for MeetingsExtension {
                                 .map_err(|e| RpcError::bad(e.to_string()))?;
                             if !existed {
                                 return Err(RpcError(404, "Meeting nicht gefunden.".into()));
+                            }
+                            // Eine Agent-Freigabe auf ein gelöschtes Meeting hat keinen Sinn mehr
+                            if self.shared_with_mcp(tail) {
+                                let _ = McpAccess::revoke_meeting(&self.home, tail);
                             }
                             return Ok(json!({ "ok": true }));
                         }
@@ -491,33 +745,246 @@ impl Extension for SyncExtension {
 // CLIPS
 // ============================================================================
 
+/// Optionen einer Videoaufnahme (aus `POST /api/clips/record/start`)
+#[derive(Debug, Clone, PartialEq)]
+pub struct VideoRecordRequest {
+    /// `screen` oder `window` (Vordergrundfenster beim Start)
+    pub mode: String,
+    pub title: String,
+    pub privacy: ClipPrivacy,
+    pub studio_style: StudioStyle,
+    pub camera: bool,
+    pub mic: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct VideoRecordStatus {
+    pub elapsed_sec: f64,
+    pub mic_level: f32,
+    pub mic: bool,
+    pub camera: bool,
+    pub frames: u64,
+    pub warning: Option<String>,
+}
+
+/// Laufende Videoaufnahme. `stop` liefert den fertigen Clip; scheitert es, bleibt `.partial/` wiederherstellbar.
+pub trait ActiveVideoClip: Send {
+    fn id(&self) -> &str;
+    fn status(&self) -> VideoRecordStatus;
+    fn stop(self: Box<Self>) -> Result<(Clip, Option<String>), String>;
+    fn cancel(self: Box<Self>);
+}
+
 pub trait ClipRuntime: Send + Sync {
     fn capture(&self, mode: &str) -> Result<(String, Vec<u8>), String>;
     fn copy_clip(&self, markdown: &str, png_path: &Path) -> Result<(), String>;
+    /// Startet eine Videoaufnahme in einen schon angelegten Entwurf (`ClipStore::begin_video`).
+    fn start_video(
+        &self,
+        _store: &ClipStore,
+        _partial: PartialVideo,
+        _request: &VideoRecordRequest,
+    ) -> Result<Box<dyn ActiveVideoClip>, String> {
+        Err("Videoclips sind auf diesem System nicht verfügbar.".into())
+    }
+    /// HTTPS-Weg zum `clip-worker` (None = Teilen nicht verfügbar)
+    fn share_transport(&self) -> Option<Arc<dyn HttpTransport>> {
+        None
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum ShareJob {
+    Uploading,
+    Failed(String, u16),
 }
 
 pub struct ClipsExtension {
+    home: PathBuf,
     store: ClipStore,
     runtime: Arc<dyn ClipRuntime>,
+    active: Mutex<Option<Box<dyn ActiveVideoClip>>>,
+    shares: Arc<Mutex<std::collections::HashMap<String, ShareJob>>>,
+    lang: String,
+}
+
+fn share_status(e: &ShareError) -> u16 {
+    match e {
+        ShareError::PrivacyBlocked(_) => 403,
+        ShareError::NotConfigured | ShareError::InsecureWorker => 409,
+        ShareError::NotVideo | ShareError::InvalidMp4(_) => 400,
+        ShareError::MissingFile(_) => 404,
+        ShareError::Unauthorized
+        | ShareError::Revoked
+        | ShareError::TooLarge
+        | ShareError::Http(..)
+        | ShareError::Transport(_) => 502,
+        ShareError::Store(_) => 500,
+    }
+}
+
+fn share_error(e: ShareError) -> RpcError {
+    RpcError(share_status(&e), e.to_string())
 }
 
 impl ClipsExtension {
     pub fn new(home: &Path, runtime: Arc<dyn ClipRuntime>) -> Self {
+        let store = ClipStore::new(home);
+        // Liegengebliebene Aufnahmen (Absturz) werden beim Start zu Clips; ohne gültiges Video bleibt das Audio liegen.
+        let _ = store.recover_partials();
         Self {
-            store: ClipStore::new(home),
+            home: home.to_path_buf(),
+            store,
             runtime,
+            active: Mutex::new(None),
+            shares: Arc::default(),
+            lang: "de".into(),
         }
     }
 
-    fn clip_json(c: &Clip) -> Value {
-        json!({
+    fn clip_json(&self, c: &Clip) -> Value {
+        let mut v = json!({
             "id": c.id,
+            "kind": match c.kind { ClipKind::Shot => "shot", ClipKind::Video => "video" },
             "timestamp": c.created,
+            "title": c.display_title(),
             "windowTitle": c.window_title,
             "note": c.note,
             "markdown": c.to_markdown(),
             "imageUrl": format!("/api/clips/{}/image", c.id),
+            "durationSec": c.duration_sec,
+            "width": c.width,
+            "height": c.height,
+            "studioStyle": c.studio_style.as_str(),
+            "privacy": c.privacy.as_str(),
+            "shareUrl": c.share_url,
+            "transcript": c.transcript,
+        });
+        if c.kind == ClipKind::Video {
+            v["videoUrl"] = format!("/api/clips/{}/video", c.id).into();
+        }
+        let job = self.shares.lock().unwrap().get(&c.id).cloned();
+        v["shareState"] = match (&job, &c.share_url) {
+            (Some(ShareJob::Uploading), _) => "uploading".into(),
+            (Some(ShareJob::Failed(e, _)), _) => {
+                v["shareError"] = e.clone().into();
+                "error".into()
+            }
+            (None, Some(_)) => "shared".into(),
+            (None, None) => "none".into(),
+        };
+        v
+    }
+
+    fn get(&self, id: &str) -> Result<Clip, RpcError> {
+        self.store
+            .get(id)
+            .map_err(|_| RpcError(404, "Clip nicht gefunden.".into()))
+    }
+
+    fn recording_json(rec: &dyn ActiveVideoClip) -> Value {
+        let st = rec.status();
+        json!({
+            "id": rec.id(),
+            "elapsedSec": st.elapsed_sec,
+            "micLevel": st.mic_level,
+            "mic": st.mic,
+            "camera": st.camera,
+            "frames": st.frames,
+            "warning": st.warning,
         })
+    }
+
+    fn start_recording(&self, body: &Value) -> RpcResult {
+        let mut active = self.active.lock().unwrap();
+        if active.is_some() {
+            return Err(RpcError(409, "Es läuft schon eine Aufnahme.".into()));
+        }
+        let mode = body["mode"].as_str().unwrap_or("screen");
+        if !matches!(mode, "screen" | "window") {
+            return Err(RpcError::bad("Ungültiger Modus"));
+        }
+        let privacy = match body["privacy"].as_str() {
+            None => ClipPrivacy::Standard,
+            Some(p) => ClipPrivacy::parse(p).ok_or_else(|| RpcError::bad("Ungültiges Profil"))?,
+        };
+        let studio_style = match body["studioStyle"].as_str() {
+            None => StudioStyle::Obsidian,
+            Some(s) => StudioStyle::parse(s).ok_or_else(|| RpcError::bad("Ungültiger Stil"))?,
+        };
+        let request = VideoRecordRequest {
+            mode: mode.into(),
+            title: body["title"].as_str().map(str::trim).unwrap_or("").chars().take(300).collect(),
+            privacy,
+            studio_style,
+            camera: body["camera"].as_bool().unwrap_or(false),
+            mic: body["mic"].as_bool().unwrap_or(true),
+        };
+        let partial = self
+            .store
+            .begin_video(request.title.clone(), String::new(), privacy, studio_style, epoch_sec())
+            .map_err(|e| RpcError::failed(e.to_string()))?;
+        let rec = match self.runtime.start_video(&self.store, partial.clone(), &request) {
+            Ok(rec) => rec,
+            Err(e) => {
+                // Nichts aufgenommen: Entwurf wieder weg
+                let _ = self.store.discard_partial(&partial);
+                return Err(RpcError(503, e));
+            }
+        };
+        let json = Self::recording_json(rec.as_ref());
+        *active = Some(rec);
+        Ok(json!({ "ok": true, "recording": json }))
+    }
+
+    fn start_share(&self, id: &str) -> RpcResult {
+        // Profil zuerst, synchron: 403 bevor irgendetwas anderes passiert
+        crate::clip_share::privacy_gate(&self.store, id).map_err(share_error)?;
+        let config = WorkerConfig::load(&self.home).ok_or_else(|| share_error(ShareError::NotConfigured))?;
+        let transport = self
+            .runtime
+            .share_transport()
+            .ok_or_else(|| RpcError(503, "Teilen ist auf diesem System nicht verfügbar.".into()))?;
+        {
+            let mut shares = self.shares.lock().unwrap();
+            if shares.get(id) == Some(&ShareJob::Uploading) {
+                return Err(RpcError(409, "Upload läuft schon.".into()));
+            }
+            shares.insert(id.to_string(), ShareJob::Uploading);
+        }
+        // Upload im Hintergrund: der RPC-Server ist seriell und soll während eines 20-Minuten-Uploads antworten
+        let (store, shares, id_owned, lang) = (self.store.clone(), self.shares.clone(), id.to_string(), self.lang.clone());
+        let spawned = std::thread::Builder::new().name("tell-clip-share".into()).spawn(move || {
+            let result = crate::clip_share::upload_clip(&store, &id_owned, Some(&config), transport.as_ref(), &lang);
+            let mut shares = shares.lock().unwrap();
+            match result {
+                Ok(_) => {
+                    shares.remove(&id_owned);
+                }
+                Err(e) => {
+                    let code = share_status(&e);
+                    shares.insert(id_owned, ShareJob::Failed(e.to_string(), code));
+                }
+            }
+        });
+        if let Err(e) = spawned {
+            self.shares.lock().unwrap().remove(id);
+            return Err(RpcError::failed(e.to_string()));
+        }
+        Ok(json!({ "ok": true, "state": "uploading" }))
+    }
+
+    fn revoke_share(&self, id: &str) -> Result<Clip, RpcError> {
+        let clip = self.get(id)?;
+        if clip.share_id.is_none() {
+            return Ok(clip);
+        }
+        let config = WorkerConfig::load(&self.home);
+        let transport = self
+            .runtime
+            .share_transport()
+            .ok_or_else(|| RpcError(503, "Teilen ist auf diesem System nicht verfügbar.".into()))?;
+        crate::clip_share::delete_share(&self.store, id, config.as_ref(), transport.as_ref()).map_err(share_error)
     }
 }
 
@@ -530,9 +997,19 @@ impl Extension for ClipsExtension {
                     .list()
                     .map_err(|e| RpcError::failed(e.to_string()))?
                     .iter()
-                    .map(Self::clip_json)
+                    .map(|c| self.clip_json(c))
                     .collect();
-                Ok(json!({ "ok": true, "items": items }))
+                // Liegengebliebene Aufnahmen (Absturz, Encoder-Fehler): Audio ist gesichert, die UI kann sie anbieten
+                let active = self.active.lock().unwrap().as_ref().map(|r| r.id().to_string());
+                let recoverable: Vec<Value> = self
+                    .store
+                    .list_partials()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|(c, _)| Some(&c.id) != active.as_ref())
+                    .map(|(c, sec)| json!({ "id": c.id, "title": c.display_title(), "timestamp": c.created, "audioSec": sec }))
+                    .collect();
+                Ok(json!({ "ok": true, "items": items, "recoverable": recoverable }))
             }
             ("POST", "/api/clips/capture") => {
                 let mode = body["mode"].as_str().unwrap_or("screen");
@@ -547,39 +1024,166 @@ impl Extension for ClipsExtension {
                 let (title, png) = self.runtime.capture(mode).map_err(RpcError::failed)?;
                 let clip = self
                     .store
-                    .create(title, note, epoch_sec(), &png)
+                    .create_shot(title, note, epoch_sec(), &png)
                     .map_err(|e| RpcError::failed(e.to_string()))?;
-                Ok(json!({ "ok": true, "item": Self::clip_json(&clip) }))
+                Ok(json!({ "ok": true, "item": self.clip_json(&clip) }))
+            }
+            ("POST", "/api/clips/record/start") => self.start_recording(body),
+            ("GET", "/api/clips/record/status") => {
+                let active = self.active.lock().unwrap();
+                Ok(json!({
+                    "ok": true,
+                    "recording": active.as_deref().map(Self::recording_json),
+                }))
+            }
+            ("POST", "/api/clips/record/stop") => {
+                let rec = self
+                    .active
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .ok_or_else(|| RpcError(409, "Keine Aufnahme aktiv.".into()))?;
+                let (clip, warning) = rec.stop().map_err(|e| {
+                    RpcError::failed(format!("{e} Die Aufnahme bleibt gesichert und wird beim nächsten Start wiederhergestellt."))
+                })?;
+                Ok(json!({ "ok": true, "item": self.clip_json(&clip), "warning": warning }))
+            }
+            ("POST", "/api/clips/record/cancel") => {
+                let rec = self
+                    .active
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .ok_or_else(|| RpcError(409, "Keine Aufnahme aktiv.".into()))?;
+                rec.cancel();
+                Ok(json!({ "ok": true }))
+            }
+            ("GET", "/api/clips/worker") => {
+                let config = WorkerConfig::load(&self.home);
+                Ok(json!({
+                    "ok": true,
+                    "configured": config.is_some(),
+                    "host": config.map(|c| c.display_host()),
+                }))
+            }
+            ("POST", "/api/clips/worker") => {
+                let config = WorkerConfig::new(
+                    body["url"].as_str().unwrap_or(""),
+                    body["token"].as_str().unwrap_or(""),
+                )
+                .map_err(|e| RpcError::bad(e.to_string()))?;
+                config.save(&self.home).map_err(|e| RpcError::failed(e.to_string()))?;
+                Ok(json!({ "ok": true, "configured": true, "host": config.display_host() }))
+            }
+            ("DELETE", "/api/clips/worker") => {
+                WorkerConfig::clear(&self.home).map_err(|e| RpcError::failed(e.to_string()))?;
+                Ok(json!({ "ok": true, "configured": false }))
             }
             _ => {
                 let tail = path
                     .strip_prefix("/api/clips/")
                     .ok_or_else(|| RpcError(404, "Unbekannte Clip-Route".into()))?;
-                if let ("POST", Some(id)) = (method, tail.strip_suffix("/copy")) {
-                    let clip = self
-                        .store
-                        .get(id)
-                        .map_err(|_| RpcError(404, "Clip nicht gefunden.".into()))?;
-                    let img = self
-                        .store
-                        .image(id)
-                        .map_err(|e| RpcError::failed(e.to_string()))?;
-                    self.runtime
-                        .copy_clip(&clip.to_markdown(), &img)
-                        .map_err(RpcError::failed)?;
-                    return Ok(json!({ "ok": true }));
+                let (id, action) = tail.split_once('/').unwrap_or((tail, ""));
+                if id.is_empty() || action.contains('/') {
+                    return Err(RpcError(404, "Unbekannte Clip-Route".into()));
                 }
-                if method == "DELETE" && !tail.contains('/') {
-                    let existed = self
-                        .store
-                        .delete(tail)
-                        .map_err(|e| RpcError::bad(e.to_string()))?;
-                    if !existed {
-                        return Err(RpcError(404, "Clip nicht gefunden.".into()));
+                match (method, action) {
+                    ("GET", "") => {
+                        let clip = self.get(id)?;
+                        Ok(json!({ "ok": true, "item": self.clip_json(&clip) }))
                     }
-                    return Ok(json!({ "ok": true }));
+                    ("POST" | "PATCH", "") => {
+                        let mut clip = self.get(id)?;
+                        if let Some(t) = body["title"].as_str() {
+                            clip.title = t.trim().chars().take(300).collect();
+                        }
+                        if let Some(n) = body["note"].as_str() {
+                            clip.note = n.trim().chars().take(10_000).collect();
+                        }
+                        self.store
+                            .save(&clip)
+                            .map_err(|e| RpcError::failed(e.to_string()))?;
+                        Ok(json!({ "ok": true, "item": self.clip_json(&clip) }))
+                    }
+                    ("POST", "copy") => {
+                        let clip = self.get(id)?;
+                        let img = self
+                            .store
+                            .thumb_path(id)
+                            .map_err(|e| RpcError::failed(e.to_string()))?;
+                        self.runtime
+                            .copy_clip(&clip.to_markdown(), &img)
+                            .map_err(RpcError::failed)?;
+                        Ok(json!({ "ok": true }))
+                    }
+                    ("POST", "share") => {
+                        self.get(id)?;
+                        self.start_share(id)
+                    }
+                    ("GET", "share") => {
+                        let clip = self.get(id)?;
+                        let item = self.clip_json(&clip);
+                        Ok(json!({
+                            "ok": true,
+                            "state": item["shareState"],
+                            "url": clip.share_url,
+                            "error": item["shareError"],
+                        }))
+                    }
+                    ("DELETE", "share") => {
+                        let clip = self.revoke_share(id)?;
+                        self.shares.lock().unwrap().remove(id);
+                        Ok(json!({ "ok": true, "item": self.clip_json(&clip) }))
+                    }
+                    ("POST", "privacy") => {
+                        let privacy = body["privacy"]
+                            .as_str()
+                            .and_then(ClipPrivacy::parse)
+                            .ok_or_else(|| RpcError::bad("Ungültiges Profil"))?;
+                        self.get(id)?;
+                        // Ein laufender Upload prüft das Siegel vor jedem Request frisch und baut sich dann selbst zurück.
+                        let mut clip = self
+                            .store
+                            .set_privacy(id, privacy)
+                            .map_err(|e| RpcError::failed(e.to_string()))?;
+                        let mut warning = None;
+                        if privacy.is_offline() && clip.share_id.is_some() {
+                            match self.revoke_share(id) {
+                                Ok(c) => clip = c,
+                                Err(e) => warning = Some(format!("Link konnte noch nicht widerrufen werden: {}", e.1)),
+                            }
+                        }
+                        Ok(json!({ "ok": true, "item": self.clip_json(&clip), "warning": warning }))
+                    }
+                    ("DELETE", "") => {
+                        if self.active.lock().unwrap().as_ref().is_some_and(|r| r.id() == id) {
+                            return Err(RpcError(409, "Aufnahme läuft noch. Erst stoppen oder abbrechen.".into()));
+                        }
+                        let clip = match self.store.get(id) {
+                            Ok(c) => Some(c),
+                            Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {
+                                return Err(RpcError::bad(e.to_string()))
+                            }
+                            Err(_) => None,
+                        };
+                        // Geteilter Clip: Link zuerst widerrufen, sonst bliebe er ohne lokale ID im Netz
+                        if clip.as_ref().is_some_and(|c| c.share_id.is_some()) && body["force"].as_bool() != Some(true) {
+                            self.revoke_share(id).map_err(|e| {
+                                RpcError(e.0, format!("{} Clip bleibt, bis der Link widerrufen ist.", e.1))
+                            })?;
+                        }
+                        let existed = self
+                            .store
+                            .delete(id)
+                            .map_err(|e| RpcError::bad(e.to_string()))?;
+                        if !existed {
+                            return Err(RpcError(404, "Clip nicht gefunden.".into()));
+                        }
+                        self.shares.lock().unwrap().remove(id);
+                        Ok(json!({ "ok": true }))
+                    }
+                    _ => Err(RpcError(404, "Unbekannte Clip-Route".into())),
                 }
-                Err(RpcError(404, "Unbekannte Clip-Route".into()))
             }
         }
     }
@@ -594,10 +1198,28 @@ impl Extension for ClipsExtension {
         }
         let res = self
             .store
-            .image(id)
+            .thumb_path(id)
             .and_then(fs::read)
             .map(|bytes| ("image/png".to_string(), bytes))
             .map_err(|_| RpcError(404, "Clip-Bild nicht gefunden.".into()));
+        Some(res)
+    }
+
+    fn handle_media(&self, method: &str, path: &str) -> Option<Result<(String, PathBuf), RpcError>> {
+        if method != "GET" {
+            return None;
+        }
+        let id = path.strip_prefix("/api/clips/")?.strip_suffix("/video")?;
+        if id.contains('/') {
+            return None;
+        }
+        let res = self
+            .store
+            .video_path(id)
+            .ok()
+            .filter(|p| p.is_file())
+            .map(|p| ("video/mp4".to_string(), p))
+            .ok_or_else(|| RpcError(404, "Clip-Video nicht gefunden.".into()));
         Some(res)
     }
 }
