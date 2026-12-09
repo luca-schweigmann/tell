@@ -1,5 +1,6 @@
 # Tell Windows x64 Build + Zero-Admin E2E (manual workflow_dispatch, read-only, no public release).
-# dorthin kopiert wird. Nur von Hand startbar (workflow_dispatch), ohne Secrets, ohne Veröffentlichung.
+# Nur von Hand startbar, ohne Veröffentlichung. Ein Secret braucht nur die optionale SignPath-Signierung
+# (crossplatform/windows/packaging/SIGNPATH.md).
 #
 # Baut Tell für Windows x64 mit Spracherkennung, packt Setup.exe und portable.zip und fährt die Zero-Admin-E2E:
 # Installation, Selbsttest, echte Erkennung, Update und Deinstallation unter einem frisch angelegten Standardbenutzer.
@@ -29,7 +30,8 @@ jobs:
   windows-x64:
     # Windows Server 2025 teilt den Kern mit Windows 11 24H2; ein Client-Image mit Windows 11 x64 bietet GitHub nicht an.
     runs-on: windows-2025
-    timeout-minutes: 45
+    # Build und E2E brauchen rund 30 Minuten; der Rest ist Wartezeit auf die manuelle SignPath-Freigabe.
+    timeout-minutes: 120
     defaults:
       run:
         shell: pwsh
@@ -39,6 +41,19 @@ jobs:
       RUSTFLAGS: -C target-feature=+crt-static
     steps:
       - uses: actions/checkout@v4
+
+      # Vor dem Build, damit eine unvollständige Einrichtung nicht erst nach 30 Minuten auffällt
+      - name: SignPath-Vorabprüfung
+        id: signpath-preflight
+        if: ${{ success() && vars.SIGNPATH_ORGANIZATION_ID != '' }}
+        env:
+          SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:SIGNPATH_API_TOKEN)) {
+            throw "Repository-Secret SIGNPATH_API_TOKEN fehlt oder ist leer, obwohl die Variable SIGNPATH_ORGANIZATION_ID gesetzt ist. Setzen mit 'gh secret set SIGNPATH_API_TOKEN' (siehe crossplatform/windows/packaging/SIGNPATH.md)."
+          }
+          $version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          "product-version=$version" >> $env:GITHUB_OUTPUT
 
       - name: Tests (Kern und Windows)
         run: |
@@ -113,11 +128,13 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: tell-win-x64-signpath-input
+          if-no-files-found: error
           path: |
             crossplatform/windows/dist/Tell-win-x64-Setup.exe
             crossplatform/windows/dist/Tell-win-x64-portable.zip
 
       - name: SignPath Authenticode-Signierung (aktiv sobald OSS-SignPath-Secrets gesetzt sind)
+        id: signpath
         if: ${{ success() && vars.SIGNPATH_ORGANIZATION_ID != '' }}
         uses: signpath/github-action-submit-signing-request@v3
         with:
@@ -127,41 +144,96 @@ jobs:
           signing-policy-slug: ${{ vars.SIGNPATH_POLICY_SLUG || 'release-signing' }}
           artifact-configuration-slug: ${{ vars.SIGNPATH_ARTIFACT_CONFIG_SLUG || 'tell-windows' }}
           github-artifact-id: ${{ steps.upload-signpath-input.outputs.artifact-id }}
+          parameters: |
+            productVersion: ${{ toJSON(steps.signpath-preflight.outputs.product-version) }}
           wait-for-completion: true
+          # Jede Release-Signatur wird von Hand freigegeben; der Standard von 600 s ist dafür zu knapp
+          wait-for-completion-timeout-in-seconds: 3600
           output-artifact-directory: crossplatform/windows/dist-signed
 
       - name: Signierte Prüfsummen und WinGet-Manifeste nachziehen
         if: ${{ success() && vars.SIGNPATH_ORGANIZATION_ID != '' }}
+        env:
+          SIGNPATH_REQUEST_ID: ${{ steps.signpath.outputs.signing-request-id }}
+          SIGNPATH_REQUEST_URL: ${{ steps.signpath.outputs.signing-request-web-url }}
+          PRODUCT_VERSION: ${{ steps.signpath-preflight.outputs.product-version }}
         run: |
-          $signed = Resolve-Path 'dist-signed'
+          Write-Host "SignPath Signing Request: $env:SIGNPATH_REQUEST_ID ($env:SIGNPATH_REQUEST_URL)"
+          $signed = (Resolve-Path 'dist-signed').Path
           $setup = Join-Path $signed 'Tell-win-x64-Setup.exe'
           $portable = Join-Path $signed 'Tell-win-x64-portable.zip'
-          if (-not (Test-Path $setup) -or -not (Test-Path $portable)) {
-            throw "SignPath-Ausgabe unvollständig in $signed"
-          }
-          foreach ($bin in @($setup)) {
-            $sig = Get-AuthenticodeSignature -FilePath $bin
-            if ($sig.Status -ne 'Valid') {
-              throw "Authenticode-Signatur ungültig für $bin ($($sig.Status): $($sig.StatusMessage))"
+          foreach ($file in @($setup, $portable)) {
+            if (-not (Test-Path $file -PathType Leaf) -or (Get-Item $file).Length -eq 0) {
+              throw "SignPath-Ausgabe unvollständig: $file fehlt oder ist leer"
             }
           }
-          $version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+
+          # Gültige Signatur mit Zeitstempel und unveränderte PE-Metadaten
+          function Test-TellSignature([string] $Path, [string] $Name) {
+            $sig = Get-AuthenticodeSignature -FilePath $Path
+            if ($sig.Status -ne 'Valid') {
+              throw "Authenticode-Signatur ungültig für $Name ($($sig.Status): $($sig.StatusMessage))"
+            }
+            if (-not $sig.SignerCertificate -or [string]::IsNullOrWhiteSpace($sig.SignerCertificate.Subject)) {
+              throw "Signaturzertifikat ohne Subject für $Name"
+            }
+            if (-not $sig.TimeStamperCertificate) {
+              throw "Signatur ohne Zeitstempel für $Name (würde mit dem Zertifikat ablaufen)"
+            }
+            $info = (Get-Item $Path).VersionInfo
+            if ($info.ProductName -ne 'Tell' -or -not "$($info.ProductVersion)".StartsWith($env:PRODUCT_VERSION)) {
+              throw "PE-Metadaten stimmen nicht für $Name (ProductName='$($info.ProductName)', ProductVersion='$($info.ProductVersion)', erwartet Tell / $env:PRODUCT_VERSION)"
+            }
+            "| $Name | $($sig.SignerCertificate.Subject) | $($sig.SignerCertificate.Thumbprint) | $($sig.TimeStamperCertificate.Subject) |"
+          }
+
+          $proof = @(Test-TellSignature $setup 'Tell-win-x64-Setup.exe')
+          $temp = Join-Path $env:RUNNER_TEMP "signpath-verify-$([guid]::NewGuid().ToString('N'))"
+          try {
+            New-Item -ItemType Directory -Path $temp | Out-Null
+            $app = Join-Path $temp 'tell.exe'
+            Add-Type -AssemblyName System.IO.Compression.FileSystem
+            $zip = [System.IO.Compression.ZipFile]::OpenRead($portable)
+            try {
+              # Nur die eine Datei entpacken; das Modell im Zip bleibt, wo es ist
+              $entry = $zip.GetEntry('current/tell.exe')
+              if (-not $entry) { throw "current/tell.exe fehlt in $portable" }
+              [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $app)
+            } finally { $zip.Dispose() }
+            $proof += Test-TellSignature $app 'current/tell.exe (portable.zip)'
+          } finally {
+            Remove-Item -Recurse -Force $temp -ErrorAction SilentlyContinue
+          }
+
           $sums = foreach ($file in @($setup, $portable)) {
             $hash = (Get-FileHash $file -Algorithm SHA256).Hash.ToLowerInvariant()
             "$hash  $(Split-Path $file -Leaf)"
           }
           Set-Content -Path (Join-Path $signed 'SHA256SUMS.txt') -Value $sums -Encoding utf8
-          $setupHash = (Get-FileHash $setup -Algorithm SHA256).Hash
+          $setupHash = (Get-FileHash $setup -Algorithm SHA256).Hash.ToUpperInvariant()
           $winget = Join-Path $signed 'winget'
           New-Item -ItemType Directory -Force -Path $winget | Out-Null
           foreach ($template in Get-ChildItem 'packaging/winget' -Filter '*.yaml') {
-            $text = (Get-Content $template.FullName -Raw).Replace('{{VERSION}}', $version).Replace('{{SETUP_SHA256}}', $setupHash).Replace('{{SETUP_URL}}', 'https://usetell.app/download/Tell-win-x64-Setup.exe')
+            $text = (Get-Content $template.FullName -Raw).Replace('{{VERSION}}', $env:PRODUCT_VERSION).Replace('{{SETUP_SHA256}}', $setupHash).Replace('{{SETUP_URL}}', 'https://usetell.app/download/Tell-win-x64-Setup.exe')
             Set-Content -Path (Join-Path $winget $template.Name) -Value $text -Encoding utf8 -NoNewline
           }
+
+          $summary = @(
+            '## SignPath signing proof'
+            ''
+            "- Signing request ID: $env:SIGNPATH_REQUEST_ID"
+            "- Signing request URL: $env:SIGNPATH_REQUEST_URL"
+            "- Verified at (UTC): $([DateTime]::UtcNow.ToString('yyyy-MM-dd HH:mm:ss'))"
+            ''
+            '| File | Signer subject | Thumbprint | Timestamp authority |'
+            '| --- | --- | --- | --- |'
+          ) + $proof + @('', '### SHA256SUMS.txt', '', '```text') + $sums + @('```')
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value $summary -Encoding utf8
 
       - name: Signierte Pakete sichern (SignPath)
         if: ${{ success() && vars.SIGNPATH_ORGANIZATION_ID != '' }}
         uses: actions/upload-artifact@v4
         with:
           name: tell-win-x64-signed
+          if-no-files-found: error
           path: crossplatform/windows/dist-signed/

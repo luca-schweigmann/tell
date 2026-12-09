@@ -7,7 +7,7 @@
 .DESCRIPTION
   Läuft unter Windows PowerShell 5.1 und PowerShell 7 (auch unter Linux, dort packt vpk für Windows).
   Voraussetzung: .NET 8 SDK und `dotnet tool install -g vpk`.
-  Signiert wird hier nicht; Authenticode kommt nach Lucas Go als eigener Schritt dazu.
+  Signiert wird hier nicht; Authenticode läuft als eigener Schritt im Release-Workflow (siehe SIGNPATH.md).
 
 .EXAMPLE
   cargo build --release --target x86_64-pc-windows-msvc --features sherpa

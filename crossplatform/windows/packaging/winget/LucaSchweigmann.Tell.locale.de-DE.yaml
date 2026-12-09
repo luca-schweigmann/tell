@@ -6,7 +6,7 @@ Publisher: Luca Schweigmann
 PublisherUrl: https://usetell.app
 PackageName: Tell
 PackageUrl: https://usetell.app
-License: Proprietary
+License: MIT
 ShortDescription: Diktieren in jedes Fenster. Taste halten, sprechen, loslassen. Die Erkennung läuft lokal auf dem PC.
 Tags:
   - diktat

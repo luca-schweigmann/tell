@@ -7,7 +7,7 @@
   Zwei Betriebsarten:
   - Auf einem CI-Runner (läuft als Administrator): das Skript legt einen frischen Standardbenutzer an, führt alle
     Tell-Schritte unter dessen Konto aus und räumt ihn danach wieder weg.
-  - Mit -AsCurrentUser auf einem echten PC (z. B. POINT): alles läuft unter dem angemeldeten Konto, es wird kein
+  - Mit -AsCurrentUser auf einem echten PC: alles läuft unter dem angemeldeten Konto, es wird kein
     Benutzer angelegt. Das Skript bricht ab, wenn dieses Konto erhöht läuft, wenn dort schon ein Tell-Ordner unter
     %LocalAppData% liegt oder wenn Tell gerade läuft: der Lauf installiert und deinstalliert und würde sonst eine
     bestehende Installation samt Verlauf löschen und laufende Diktate beenden.
