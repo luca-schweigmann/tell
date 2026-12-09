@@ -4,14 +4,19 @@
   Matches the `tell-win-x64-signpath-input` GitHub Actions artifact (.zip wrapper).
   Signs Tell-win-x64-Setup.exe and current/tell.exe inside Tell-win-x64-portable.zip
   in a single approval step.
+  The metadata restrictions are required by SignPath Foundation; the workflow passes
+  productVersion (the Cargo.toml version). See SIGNPATH.md.
 -->
 <artifact-configuration xmlns="http://signpath.io/artifact-configuration/v1">
+  <parameters>
+    <parameter name="productVersion" required="true" />
+  </parameters>
   <zip-file>
-    <pe-file path="Tell-win-x64-Setup.exe">
+    <pe-file path="Tell-win-x64-Setup.exe" product-name="Tell" product-version="${productVersion}">
       <authenticode-sign />
     </pe-file>
     <zip-file path="Tell-win-x64-portable.zip">
-      <pe-file path="current/tell.exe">
+      <pe-file path="current/tell.exe" product-name="Tell" product-version="${productVersion}">
         <authenticode-sign />
       </pe-file>
     </zip-file>
