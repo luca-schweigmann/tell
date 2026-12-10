@@ -14,6 +14,16 @@ if TellCLI.isInvocation(args) {
     let seconds = i + 1 < args.count ? Double(args[i + 1]) ?? 10 : 10
     let expected = i + 2 < args.count ? Int(args[i + 2]) ?? 1 : 1
     exit(MainActor.assumeIsolated { TellCLIBridge.listenProbe(seconds: seconds, expected: expected) })
+} else if let i = args.firstIndex(of: "--webhook-e2e-probe") {
+    // Echter Webhook-Lauf gegen einen Loopback-Empfänger (app/scripts/webhook-e2e.sh): nur mit isoliertem SUPERWISPR_HOME
+    guard i + 1 < args.count else {
+        print("Nutzung: SUPERWISPR_HOME=<leer> TELL_WEBHOOK_SECRET_FILE=<datei> --webhook-e2e-probe http://127.0.0.1:<port>"); exit(2)
+    }
+    Task { @MainActor in exit(await WebhookE2EProbe.run(base: args[i + 1])) }
+    dispatchMain()
+} else if let i = args.firstIndex(of: "--render-webhooks") {
+    guard i + 1 < args.count else { print("Nutzung: --render-webhooks <ordner>"); exit(2) }
+    exit(MainActor.assumeIsolated { SettingsRenderer.runWebhooks(dir: args[i + 1]) })
 } else if args.contains("--selftest") {
     Task { @MainActor in exit(await SelfTest.run()) }
     dispatchMain()
@@ -118,6 +128,10 @@ if TellCLI.isInvocation(args) {
 } else if let i = args.firstIndex(of: "--render-earned-invite") {
     guard i + 1 < args.count else { print("Nutzung: --render-earned-invite <ordner>"); exit(2) }
     exit(MainActor.assumeIsolated { SettingsRenderer.runEarnedInvite(dir: args[i + 1]) })
+} else if let i = args.firstIndex(of: "--meeting-video-e2e-probe") {
+    guard i + 1 < args.count else { print("Nutzung: --meeting-video-e2e-probe <ausgabeordner>"); exit(2) }
+    Task { @MainActor in exit(await MeetingVideoE2EProbe.run(outDir: args[i + 1])) }
+    dispatchMain()
 } else if let i = args.firstIndex(of: "--render-meetings") {
     guard i + 1 < args.count else { print("Nutzung: --render-meetings <ordner>"); exit(2) }
     exit(MainActor.assumeIsolated { MeetingsRenderer.run(dir: args[i + 1]) })
@@ -169,7 +183,7 @@ if TellCLI.isInvocation(args) {
     }
     exit(0)
 } else if let i = args.firstIndex(of: "--render-killer") {
-    // Audio-Wahrheit, Snippets, Chamäleon, Rettung: Pillen hell/dunkel + Wörterbuch mit Snippets (Design-Review)
+    // Audio-Wahrheit, Snippets, Chamäleon, Rettung: Pillen hell/dunkel + Wörterbuch mit Snippets (Review-Board)
     guard i + 1 < args.count else { print("Nutzung: --render-killer <ordner>"); exit(2) }
     _ = NSApplication.shared
     let dir = URL(fileURLWithPath: args[i + 1])

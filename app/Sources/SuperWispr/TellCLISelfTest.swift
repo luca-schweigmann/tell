@@ -2,6 +2,7 @@ import Combine
 import CoreGraphics
 import Foundation
 import TellCore
+import TellMCP
 
 /// D-014: `tell` CLI headless prüfen. Läuft auf eigenem `SUPERWISPR_HOME` (Temp-Ordner) und eigener UserDefaults-Suite,
 /// rührt nie die echten Einstellungen, das echte Wörterbuch oder echte Snippets an. Mikrofone, laufende App und Rechte
@@ -48,6 +49,7 @@ enum TellCLISelfTest {
         mic(env, cap, report)
         dictionary(env, cap, home: home, report)
         snippets(env, cap, home: home, report)
+        history(env, cap, home: home, report)
         invalid(env, cap, report)
         installer(root: root, report)
         await parallelWrites(home: root.appendingPathComponent("parallel"), suiteName: suiteName, report)
@@ -124,10 +126,10 @@ enum TellCLISelfTest {
         let sub = call(env, cap, ["trigger", "--help"])
         let j = call(env, cap, ["help", "--json"])
         let cmds = (j.json?["commands"] as? [[String: Any]])?.compactMap { $0["command"] as? String } ?? []
-        let ok = h.code == 0 && ["status", "doctor", "config", "trigger", "mic", "dictionary", "snippet"].allSatisfy { h.text.contains("tell \($0)") }
-            && sub.code == 0 && sub.text.contains("cmd+mouse3") && j.code == 0 && j.json?["ok"] as? Bool == true && cmds.count == 8
+        let ok = h.code == 0 && ["status", "doctor", "config", "trigger", "mic", "dictionary", "snippet", "history"].allSatisfy { h.text.contains("tell \($0)") }
+            && sub.code == 0 && sub.text.contains("cmd+mouse3") && j.code == 0 && j.json?["ok"] as? Bool == true && cmds.count == 9
             && !h.text.contains("—") && !h.text.contains("–")
-        report("tell CLI: --help, <befehl> --help, help --json (8 Befehle, keine Gedankenstriche)", ok, cmds.joined(separator: ","))
+        report("tell CLI: --help, <befehl> --help, help --json (9 Befehle, keine Gedankenstriche)", ok, cmds.joined(separator: ","))
     }
 
     static func status(_ env: inout TellCLI.Env, _ cap: Capture, home: URL, _ report: Report) {
@@ -338,6 +340,91 @@ enum TellCLISelfTest {
                ok, "items \(items.count), Modus \(String(mode, radix: 8))")
     }
 
+    /// `tell history`: Opt-in aus = enabled false (Exit 0, nie eine Datenbank), an = Filter wie `tell_search_dictations`, ungültige Eingaben Exit 2
+    static func history(_ env: TellCLI.Env, _ cap: Capture, home: URL, _ report: Report) {
+        let fm = FileManager.default
+        let db = home.appendingPathComponent("data/history.db")
+        let accessFile = home.appendingPathComponent(MCPAccessSettings.fileName)
+        func texts(_ r: (code: Int32, json: [String: Any]?, text: String)) -> [String] {
+            (r.json?["dictations"] as? [[String: Any]] ?? []).compactMap { $0["text"] as? String }
+        }
+        func iso(_ s: String) -> Double { ISO8601DateFormatter().date(from: s)!.timeIntervalSince1970 }
+
+        // 1. Opt-in aus, kein Verlauf: ehrlicher Hinweis, Exit 0, keine Datenbank
+        let offJSON = call(env, cap, ["history", "--json"])
+        let offText = call(env, cap, ["history"])
+        let off = offJSON.code == 0 && offJSON.json?["ok"] as? Bool == true && offJSON.json?["enabled"] as? Bool == false
+            && offJSON.json?["count"] as? Int == 0 && (offJSON.json?["dictations"] as? [Any])?.isEmpty == true
+            && (offJSON.json?["hint"] as? String)?.contains("Datenschutz & Geräte") == true
+            && offText.code == 0 && offText.text.contains("Datenschutz & Geräte, Geräte & Verbindungen") && !fm.fileExists(atPath: db.path)
+
+        // 2. Verlauf vorhanden, Opt-in weiter aus: nichts kommt heraus
+        let h = DictationHistory(url: db)
+        let now = Date().timeIntervalSince1970
+        let rows: [(Double, String, String)] = [
+            (iso("2020-12-08T10:00:00Z"), "com.apple.Notes", "Alt Yoga Termin."),
+            (iso("2020-12-09T08:00:00Z"), "com.apple.mail", "Morgens Yoga Termin bestätigen."),
+            (iso("2020-12-09T08:30:00Z"), "com.bank.app", "Bank Yoga Überweisung."),
+            (iso("2020-12-09T09:00:00Z"), "com.apple.Notes", "Angebot für den Kunde Yoga."),
+            (iso("2020-12-09T09:30:00Z"), "com.apple.Notes", "Projekt Phoenix Yoga Zahlen."),
+            (now - 3600, "com.apple.Notes", "Frisch Yoga notiert."),
+        ]
+        for (t, app, text) in rows { h.record(app: app, mode: "notes", raw: text, text: text, sttMs: nil, polishMs: nil, ts: t) }
+        let stillOff = call(env, cap, ["history", "--json", "--query", "Yoga"])
+        let closed = stillOff.code == 0 && stillOff.json?["enabled"] as? Bool == false && stillOff.json?["count"] as? Int == 0 && texts(stillOff).isEmpty
+
+        // 3. Opt-in an: Filter und Zeitraum
+        try? MCPAccessSettings(dictations: true, protectedApps: ["com.bank.app"], protectedLabels: ["Phoenix"]).save(to: accessFile)
+        let all = call(env, cap, ["history", "--json", "--limit", "50"])
+        let q = call(env, cap, ["history", "--json", "--query", "termin"])
+        let since = call(env, cap, ["history", "--json", "--since", "2020-12-09", "--until", "2020-12-09"])
+        let recent = call(env, cap, ["history", "--json", "--since", "24h"])
+        let oldOnly = call(env, cap, ["history", "--json", "--until=2020-12-08"])
+        let one = call(env, cap, ["history", "--json", "--limit", "1"])
+        let human = call(env, cap, ["history", "--since", "2020-12-09", "--until", "2020-12-09"])
+        let on = all.json?["enabled"] as? Bool == true
+            && texts(all) == ["Frisch Yoga notiert.", "Morgens Yoga Termin bestätigen.", "Alt Yoga Termin."]
+            && texts(q) == ["Morgens Yoga Termin bestätigen.", "Alt Yoga Termin."] && q.json?["query"] as? String == "termin"
+            && texts(since) == ["Morgens Yoga Termin bestätigen."] && since.json?["since"] as? String == "2020-12-09T00:00:00Z"
+            && texts(recent) == ["Frisch Yoga notiert."] && texts(oldOnly) == ["Alt Yoga Termin."]
+            && texts(one) == ["Frisch Yoga notiert."] && one.json?["count"] as? Int == 1
+            && human.code == 0 && human.text.contains("Morgens Yoga Termin bestätigen.") && human.text.contains("(com.apple.mail)")
+            && !human.text.contains("Alt Yoga")
+        let hidden = !all.text.contains("Überweisung") && !all.text.contains("Kunde") && !all.text.contains("Phoenix")
+
+        // 4. ungültige Eingaben: Exit 2, nie still ignoriert
+        let bad: [(Int32, [String: Any]?)] = [["--since", "gestern"], ["--until", "2020-02-30"], ["--since", "0h"], ["--limit", "0"],
+                                              ["--limit", "51"], ["--limit", "viele"], ["--query", "  "], ["now"], ["--mode", "hold"]]
+            .map { extra in let r = call(env, cap, ["history", "--json"] + extra); return (r.code, r.json) }
+        let invalid = bad.allSatisfy { $0.0 == 2 && $0.1?["ok"] as? Bool == false }
+            && ((bad[0].1?["error"] as? [String: Any])?["code"] as? String) == "invalid_date"
+        let plainBad = call(env, cap, ["history", "--since", "gestern"])
+
+        // 5. Opt-in an, aber kein Verlauf: leer, und Lesen legt nie eine Datenbank an
+        let fresh = home.deletingLastPathComponent().appendingPathComponent("history-fresh", isDirectory: true)
+        try? fm.createDirectory(at: fresh, withIntermediateDirectories: true)
+        try? MCPAccessSettings(dictations: true).save(to: fresh.appendingPathComponent(MCPAccessSettings.fileName))
+        var freshEnv = env
+        freshEnv.home = fresh
+        let empty = call(freshEnv, cap, ["history", "--json"])
+        let none = empty.code == 0 && empty.json?["enabled"] as? Bool == true && empty.json?["count"] as? Int == 0
+            && !fm.fileExists(atPath: fresh.appendingPathComponent("data/history.db").path)
+
+        // 6. kaputte Freigabe: fail-closed
+        try? Data("kaputt".utf8).write(to: accessFile)
+        let broken = call(env, cap, ["history", "--json"])
+        let failClosed = broken.json?["enabled"] as? Bool == false && texts(broken).isEmpty
+        try? fm.removeItem(at: accessFile)
+        try? fm.removeItem(at: db)
+
+        report("tell history: Opt-in aus = enabled false (Exit 0, keine Datenbank), kaputte Freigabe fail-closed", off && closed && failClosed,
+               "off \(off), closed \(closed), failClosed \(failClosed)")
+        report("tell history: --query, --since/--until (ISO und 24h), --limit, --json und Text; geschützte App, Kunde, Label fehlen",
+               on && hidden && none, "on \(on), hidden \(hidden), leer \(none)")
+        report("tell history: ungültige Eingaben (Datum, Limit, Query, Wort, Option) enden mit Exit 2 und Fehlercode",
+               invalid && plainBad.code == 2 && plainBad.text.hasPrefix("tell: --since"), bad.map { String($0.0) }.joined(separator: ","))
+    }
+
     static func invalid(_ env: TellCLI.Env, _ cap: Capture, _ report: Report) {
         let unknown = call(env, cap, ["bogus", "--json"])
         let option = call(env, cap, ["status", "--wat"])
@@ -524,8 +611,10 @@ enum TellCLISelfTest {
         let banned = ["URLSession", "URLRequest", "NWConnection", "MeetingArchive", "MeetingsController", "LiveSession",
                       "DictationHistory", "DictationStore", "RecordingStore", "RecordingSpool", "MeetingSearch", "TellSync"]
         let hits = banned.filter { code.contains($0) }
-        report("tell CLI: Privacy-Invariante (kein Netz, keine Meetings, kein Verlauf, keine Aufnahmen im Quelltext)", hits.isEmpty,
-               hits.joined(separator: ", "))
+        // Verlauf nur über den gemeinsamen, nur lesenden Kern (gleiche Freigabe und Filter wie der MCP-Server)
+        let viaCore = code.contains("AgentDictations.search(home:")
+        report("tell CLI: Privacy-Invariante (kein Netz, keine Meetings, keine Aufnahmen, Verlauf nur über AgentDictations im Quelltext)",
+               hits.isEmpty && viaCore, hits.joined(separator: ", "))
     }
 
     /// Echter Beweis über zwei Prozesse: ein Listener (`--cli-listen`, gleicher Codepfad wie die App: `TellCLIBridge` +

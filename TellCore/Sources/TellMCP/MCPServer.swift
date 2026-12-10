@@ -35,14 +35,14 @@ public final class MCPServer: @unchecked Sendable {
         public var snippets: @Sendable () -> [MCPSnippet]
         /// Agent-Freigaben aus Tell (`mcp-access.json`), bei jedem Aufruf frisch; Standard: alles aus
         public var access: @Sendable () -> MCPAccessSettings
-        /// Diktatverlauf (Suchwort, Höchstzahl), neueste zuerst. Wird nur bei eingeschaltetem Opt-in aufgerufen.
-        public var dictations: @Sendable (String, Int) -> [DictationHistory.Row]
+        /// Diktatverlauf (Suchwort, Zeitraum, Höchstzahl), neueste zuerst. Wird nur bei eingeschaltetem Opt-in aufgerufen.
+        public var dictations: @Sendable (String, DictationHistory.TimeRange, Int) -> [DictationHistory.Row]
         public init(includeProtected: Bool = false, meetings: @escaping @Sendable () -> [Meeting],
                     glossary: @escaping @Sendable () -> LocalGlossaryData, shares: AgentShareStore = AgentShareStore(),
                     clips: @escaping @Sendable () -> [ClipPackage] = { [] }, enricher: any NoteEnricher = FoundationModelsEnricher(),
                     snippets: @escaping @Sendable () -> [MCPSnippet] = { [] },
                     access: @escaping @Sendable () -> MCPAccessSettings = { MCPAccessSettings() },
-                    dictations: @escaping @Sendable (String, Int) -> [DictationHistory.Row] = { _, _ in [] },
+                    dictations: @escaping @Sendable (String, DictationHistory.TimeRange, Int) -> [DictationHistory.Row] = { _, _, _ in [] },
                     validationLog: MCPValidationLog? = nil) {
             self.includeProtected = includeProtected; self.meetings = meetings; self.glossary = glossary; self.shares = shares
             self.clips = clips; self.enricher = enricher; self.validationLog = validationLog

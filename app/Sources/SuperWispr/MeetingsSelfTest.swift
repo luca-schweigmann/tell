@@ -501,8 +501,8 @@ enum MeetingsSelfTest {
         let pasteWrites = all.components(separatedBy: "setString(").count - 1
         let dashes = all.filter { $0 == "\u{2014}" || $0 == "\u{2013}" }.count
         let sending = ["NSSharingService", "MFMailCompose", "SMTP", "sendMail", "NSAppleScript"].filter { all.contains($0) }
-        report("Meetings Quelltext (P0 #9, T8): keine Netz-API, kein Mail-Versand (nur mailto-Entwurf), genau zwei Zwischenablage-Stellen (Hinweis kopieren, Follow-up kopieren, nur per Klick), 0 Gedankenstriche",
-               read == meetingFiles.count && network.isEmpty && sending.isEmpty && pasteWrites == 2 && dashes == 0
+        report("Meetings Quelltext (P0 #9, T8): keine Netz-API, kein Mail-Versand (nur mailto-Entwurf), genau drei Zwischenablage-Stellen (Hinweis kopieren, Video-Einwilligungs-Hinweis kopieren, Follow-up kopieren, nur per Klick), 0 Gedankenstriche",
+               read == meetingFiles.count && network.isEmpty && sending.isEmpty && pasteWrites == 3 && dashes == 0
                && all.contains("NSWorkspace.shared.open($0)"),
                "Dateien \(read)/\(meetingFiles.count), Netz \(network), Versand \(sending), setString \(pasteWrites), Striche \(dashes)")
         // Kalender: kein Startpfad, Systemdialog nur aus `requestAccess` (Klick), nie beim Start der App

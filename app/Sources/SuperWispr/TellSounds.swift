@@ -46,6 +46,10 @@ final class TellSounds {
         engine.play(sound)
     }
 
+    /// Sofort stoppen (Ruhezustand, Bildschirm aus, Sitzung inaktiv). Die Engine stoppt ohnehin 1,5 s nach dem letzten
+    /// Ton von selbst; der nächste Ton startet sie wieder.
+    func stop() { engine?.stop() }
+
     /// Vorschau beim Umschalten des Klangs (einmal `.recordStart`)
     func preview(_ theme: SoundTheme, settings: Settings) {
         guard live, settings.soundEffects, let engine = engine(for: theme) else { return }

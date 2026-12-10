@@ -1,6 +1,7 @@
 import AppKit
 import SwiftUI
 import TellCore
+import TellMCP
 import TellSync
 
 /// Offscreen-Fenster, das sich wie das aktive Fenster zeichnet (aktive Ampel, Akzentfarben statt grauer Inaktiv-Optik).
@@ -194,7 +195,7 @@ enum SettingsRenderer {
         }
     }
 
-    /// Tell 5.0: Sidebar mit 3 Einträgen, dichter Verlauf, Wörter, Einstellungsfenster, ⌘K (Design-Review)
+    /// Tell 5.0: Sidebar mit 3 Einträgen, dichter Verlauf, Wörter, Einstellungsfenster, ⌘K (Review-Board)
     static func tell5Jobs() -> [Job] {
         let both: (String, MainSection, SettingsTab?, (@MainActor (AppState) -> Void)?) -> [Job] = { name, section, tab, setup in
             [true, false].map { dark in
@@ -369,5 +370,63 @@ enum SettingsRenderer {
             }
         }
         return render(jobs, into: dir, prefix: "\(stem)-") ? 0 : 1
+    }
+
+    // MARK: Webhooks (Einstellungen › Datenschutz & Geräte)
+
+    /// Beispielzustand für Renders: drei Adressen (zugestellt, fehlgeschlagen, aus), nie Dateien oder Netz
+    static func webhooksPreview(empty: Bool = false) -> WebhookService {
+        if empty { return .preview(endpoints: [], delivery: [:]) }
+        let eps = [
+            WebhookEndpoint(id: "a1", url: "https://hooks.example.com/tell/events", events: [.dictationCreated, .clipCreated],
+                            payloadMode: .idOnly, enabled: true, secretRef: "r1"),
+            WebhookEndpoint(id: "b2", url: "https://automation.example.org/webhook/tell-transkripte",
+                            events: [.transcriptReady, .meetingCompleted, .clipCreated], payloadMode: .inline, enabled: true, secretRef: "r2"),
+            WebhookEndpoint(id: "c3", url: "http://127.0.0.1:8787/tell", events: WebhookEvent.subscribable, payloadMode: .idOnly,
+                            enabled: false, secretRef: "r3"),
+        ]
+        return .preview(endpoints: eps, delivery: [
+            "a1": .init(state: .ok, detail: "Zugestellt, vor 2 Min."),
+            "b2": .init(state: .failed, detail: "Fehlgeschlagen: HTTP 500, vor 12 Min."),
+        ])
+    }
+
+    /// `--render-webhooks <ordner>`: Abschnitt (gefüllt und leer), Hinzufügen-Sheet (leer, Fehler, Secret) und die ganze
+    /// Datenschutz-Seite des Einstellungsfensters, hell und dunkel
+    static func runWebhooks(dir: String) -> Int32 {
+        let pageWidth = DS.contentMaxWidth + 2 * DS.pageHorizontal
+        let section: (Bool) -> @MainActor (Bool) -> Data? = { empty in
+            { dark in
+                let view = WebhooksSection(service: webhooksPreview(empty: empty)).padding(DS.pageHorizontal).frame(width: pageWidth)
+                    .background(DS.canvas)
+                return snapshotSheet(view, width: pageWidth, dark: dark)
+            }
+        }
+        let sheet: (String, WebhookAddSheet.Phase) -> @MainActor (Bool) -> Data? = { url, phase in
+            { dark in snapshotSheet(WebhookAddSheet(service: webhooksPreview(empty: true), url: url, phase: phase) {},
+                                    width: DS.Clip.sheetWidth, dark: dark) }
+        }
+        let full: @MainActor (Bool) -> Data? = { dark in
+            let saved = WebhookService.shared
+            WebhookService.shared = webhooksPreview()
+            defer { WebhookService.shared = saved }
+            let state = sampleState()
+            state.settingsTab = .privacy
+            return snapshotSettingsWindow(state: state, size: CGSize(width: SettingsWindowController.size.width, height: 1_240), dark: dark)
+        }
+        let secret = String(repeating: "9f3c1a7e", count: 8)
+        let cases: [(String, @MainActor (Bool) -> Data?)] = [
+            ("01-section-filled", section(false)), ("02-section-empty", section(true)),
+            ("03-add-sheet", sheet("https://hooks.example.com/tell", .form)),
+            ("04-add-sheet-error", sheet("http://example.com/tell", .form)),
+            ("05-secret-sheet", sheet("", .secret(url: "https://hooks.example.com/tell", secret: secret))),
+            ("06-settings-privacy-full", full),
+        ]
+        let jobs = cases.flatMap { name, make in
+            [true, false].map { dark in
+                Job(name: "\(name)-\(dark ? "dark" : "light")", section: .history, size: windowSize, dark: dark, custom: make)
+            }
+        }
+        return render(jobs, into: URL(fileURLWithPath: dir)) ? 0 : 1
     }
 }

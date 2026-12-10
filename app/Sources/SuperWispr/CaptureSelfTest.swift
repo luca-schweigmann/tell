@@ -18,6 +18,14 @@ enum CaptureSelfTest {
         return b
     }
 
+    static func silence(rate: Double, frames: Int) -> AVAudioPCMBuffer {
+        let fmt = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: rate, channels: 1, interleaved: false)!
+        let b = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: AVAudioFrameCount(frames))!
+        b.frameLength = AVAudioFrameCount(frames)
+        b.floatChannelData![0].update(repeating: 0, count: frames)
+        return b
+    }
+
     static func run(report: (String, Bool, String) -> Void) async {
         let dir = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("sw-cap-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -54,6 +62,33 @@ enum CaptureSelfTest {
                    "Vorpuffer \(pre) Samples, gesamt \(got.count), Ring \(cap.availablePreRollMs) ms")
         } catch { report("Vorpuffer", false, "\(error)") }
 
+        // 2c) Leerlauf-Vorpuffer ohne Konverter: warmer Eingang (48 kHz stereo, 10-ms-Puffer wie CoreAudio) rechnet nichts
+        //     um; erst der Tastendruck rechnet einmal die letzten 300 ms um. Ratenwechsel leert den Roh-Ring.
+        do {
+            let cap = AudioCapture()
+            cap.simulateRunning = true
+            var ph = 0.0
+            for _ in 0..<150 { cap.ingest(buffer(rate: 48_000, channels: 2, frames: 480, phase: &ph)) }   // 1,5 s Leerlauf
+            let idle = cap.conversionCounts
+            let idleMs = cap.availablePreRollMs
+            let pre = try cap.begin(spool: nil, usePreRoll: true, startEngine: false)
+            let afterBegin = cap.conversionCounts
+            cap.ingest(buffer(rate: 48_000, channels: 2, frames: 480, phase: &ph))
+            let rec = cap.conversionCounts
+            let got = cap.cancel()
+            // Inhalt stimmt: Sinus 0,3 → RMS ≈ 0,212 · 32768 ≈ 6950 (Stereo gemittelt, nicht verdoppelt)
+            let head = got.prefix(pre)
+            let rms = head.isEmpty ? 0 : (head.reduce(0.0) { $0 + Double($1) * Double($1) } / Double(head.count)).squareRoot()
+            cap.ingest(buffer(rate: 44_100, channels: 1, frames: 441, phase: &ph))   // Ratenwechsel im Leerlauf
+            let afterSwitch = cap.availablePreRollMs
+            let ok = idle.live == 0 && idle.preRoll == 0 && idleMs >= 990 && pre == 4_800 && afterBegin.preRoll == 1
+                && afterBegin.live == 0 && rec.live == 1 && abs(got.count - 4_960) <= 64 && abs(rms - 6_950) < 700
+                && afterSwitch == 10 && cap.conversionCounts.live == 1
+            report("Vorpuffer im Leerlauf: 0 Konverter-Läufe je Puffer, 1 Umrechnung beim Tastendruck, Ratenwechsel leert",
+                   ok, "Leerlauf \(idle.live)/\(idle.preRoll) Läufe, Ring \(idleMs) ms, Vorpuffer \(pre) (RMS \(Int(rms))), "
+                       + "Start \(afterBegin.live)/\(afterBegin.preRoll), Aufnahme \(rec.live), gesamt \(got.count), nach Wechsel \(afterSwitch) ms")
+        } catch { report("Vorpuffer im Leerlauf", false, "\(error)") }
+
         // 2b) Neues Diktat während des Nachlaufs: keins klaut dem anderen Samples
         do {
             let cap = AudioCapture()
@@ -70,6 +105,65 @@ enum CaptureSelfTest {
             report("Nachlauf: neues Diktat während des alten bleibt getrennt", abs(a.count - 8_000) <= 400 && abs(b.count - 16_000) <= 400,
                    "erstes \(a.count), zweites \(b.count)")
         } catch { report("Nachlauf", false, "\(error)") }
+
+        // 2d) Rücken an Rücken: B startet während A's Nachlauf. A's Konverter-Filterrest landet in A (Samples und Spool),
+        //     nichts davon in B; B beginnt mit frischem Konverter. A spricht (Sinus), B schweigt: jedes Sample von A in
+        //     B wäre laut. `simulateRunning` lässt `end()` den Nachlauf wirklich abwarten, A wird also echt geparkt.
+        do {
+            let cap = AudioCapture()
+            cap.simulateRunning = true
+            let spA = try RecordingSpool(directory: dir), spB = try RecordingSpool(directory: dir)
+            var ph = 0.0
+            try cap.begin(spool: spA, usePreRoll: false, startEngine: false)
+            let genA = cap.recordingGeneration
+            for _ in 0..<5 { cap.ingest(buffer(rate: 48_000, channels: 1, frames: 4_800, phase: &ph)) }   // 0,5 s Sprache
+            let t0 = Date()
+            async let first = cap.end(tailMs: 300, generation: genA)
+            try? await Task.sleep(for: .milliseconds(50))
+            try cap.begin(spool: spB, usePreRoll: false, startEngine: false)                         // während Nachlauf
+            let genB = cap.recordingGeneration
+            for _ in 0..<10 { cap.ingest(silence(rate: 48_000, frames: 4_800)) }                       // 1 s Stille
+            let a = await first
+            let waited = Date().timeIntervalSince(t0)
+            let b = cap.cancel()
+            let fileA = spA.finalize().flatMap { try? WavReader.read16kMono($0.path) } ?? []
+            let fileB = spB.finalize().flatMap { try? WavReader.read16kMono($0.path) } ?? []
+            let leak = b.prefix(320).map { abs(Int($0)) }.max() ?? 0
+            let ok = waited >= 0.25 && genA != genB && abs(a.count - 8_000) <= 2 && abs(b.count - 16_000) <= 2
+                && leak <= 8 && fileA == a && fileB == b
+            report("Rücken an Rücken: Konverter-Rest von A bleibt in A (Samples + Spool), B startet ohne Rest",
+                   ok, "A \(a.count) (Datei \(fileA.count)), B \(b.count) (Datei \(fileB.count)), Rest von A in B max \(leak), "
+                       + "Nachlauf \(Int(waited * 1000)) ms")
+        } catch { report("Rücken an Rücken", false, "\(error)") }
+
+        // 2e) Engine-Abbau leert den Roh-Ring: nach Ruhezustand/Gerätewechsel und Neustart mit gleicher Rate wird kein
+        //     altes Audio vorangestellt. `RawRing.prepare` belegt vor dem Start vor und leert nur bei Ratenwechsel.
+        do {
+            let cap = AudioCapture()
+            cap.simulateRunning = true
+            var ph = 0.0
+            for _ in 0..<100 { cap.ingest(buffer(rate: 48_000, channels: 1, frames: 480, phase: &ph)) }   // 1 s vor dem Abbau
+            let before = cap.availablePreRollMs
+            cap.stopEngine()
+            let afterStop = cap.availablePreRollMs
+            cap.ingest(silence(rate: 48_000, frames: 480))                                              // Neustart, 10 ms
+            let afterRestart = cap.availablePreRollMs
+            let pre = try cap.begin(spool: nil, usePreRoll: true, startEngine: false)
+            let got = cap.cancel()
+            let stale = got.prefix(pre).map { abs(Int($0)) }.max() ?? 0
+            var ring = RawRing()
+            ring.prepare(rate: 48_000)
+            let cap0 = ring.capacity, count0 = ring.count
+            ring.append(silence(rate: 48_000, frames: 480))
+            ring.prepare(rate: 48_000)
+            let kept = ring.count
+            ring.prepare(rate: 44_100)
+            let ringOK = cap0 == 48_000 && count0 == 0 && kept == 480 && ring.count == 0 && ring.capacity == 44_100
+            let ok = before >= 990 && afterStop == 0 && afterRestart == 10 && pre <= 160 && stale <= 8 && ringOK
+            report("Engine-Abbau leert den Vorpuffer: kein altes Audio nach Neustart, Ring vorbelegt",
+                   ok, "vorher \(before) ms, nach Abbau \(afterStop) ms, nach Neustart \(afterRestart) ms, Vorpuffer \(pre) "
+                       + "(max \(stale)), Ring vorbelegt \(cap0)/\(count0), gleiche Rate behält \(kept)")
+        } catch { report("Engine-Abbau leert den Vorpuffer", false, "\(error)") }
 
         // 3) Spool schreibt während der Aufnahme (nicht erst am Ende) und überlebt einen Absturz
         do {

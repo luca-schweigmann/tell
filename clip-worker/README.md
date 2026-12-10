@@ -1,17 +1,18 @@
-# Tell Clip Worker
+# Tell Clip Worker (BYO Cloudflare R2)
 
-Share Tell clips from your own Cloudflare account. Videos live in your R2 bucket; a tiny Worker serves them at
-`/c/<id>`. No login, no cookie banner, no trackers, no external fonts.
+Teile Tell-Clips über deinen eigenen Cloudflare-Account. Die Videos liegen in deinem R2-Bucket, ein kleiner Worker zeigt sie unter `/c/<id>` an: ohne Login, ohne Cookie-Banner, ohne Tracker, ohne externe Schriften.
 
-## Cost
+*Share Tell clips from your own Cloudflare account: videos live in your R2 bucket, a tiny Worker serves them at `/c/<id>`. No login, no cookies, no trackers.*
 
-- **Zero egress fees:** R2 does not charge for downloads.
-- **Free tier:** 10 GB storage per month, 1 M writes and 10 M reads, 100,000 Worker requests per day.
-  For most people this stays free.
+## Was es kostet / Cost
 
-## Set up in three minutes
+- **0 € Egress:** R2 berechnet keinen Download-Traffic.
+- **Free Tier:** 10 GB Speicher pro Monat, 1 Mio. Schreib- und 10 Mio. Lese-Operationen, Workers 100.000 Aufrufe pro Tag.
+- Für die meisten Leute bleibt das dauerhaft kostenlos.
 
-Requirements: a Cloudflare account and Node.js 22.18 or newer.
+## Einrichten in 3 Minuten / 3-minute setup
+
+Voraussetzung: Cloudflare-Account und Node 22.18 oder neuer.
 
 ```bash
 cd clip-worker
@@ -20,97 +21,91 @@ npx wrangler r2 bucket create tell-clips
 npx wrangler deploy
 ```
 
-The viewer then runs at `https://tell-clips.<your-subdomain>.workers.dev/c/<id>`.
+Danach läuft der Viewer unter `https://tell-clips.<dein-subdomain>.workers.dev/c/<id>`.
 
-**Custom domain:** enable a `routes` entry in `wrangler.toml` and deploy again, for example
-`routes = [{ pattern = "clips.example.com", custom_domain = true }]`. Links then look like
-`https://clips.example.com/c/<id>`.
+**Eigene Domain / custom domain:** In `wrangler.toml` eine der beiden `routes`-Zeilen aktivieren und erneut `npx wrangler deploy`:
 
-## Uploading clips
+- `usetell.app/c/*` ist die Route für Tells eigene Instanz (Zone `usetell.app`).
+- Für deine Domain: `routes = [{ pattern = "clips.example.com", custom_domain = true }]`. Links sehen dann so aus: `https://clips.example.com/c/<id>`.
 
-### Through the Worker (what the Tell app does)
+## Clips hochladen / Upload
 
-Set an upload token once (without it, uploads are disabled and return `401`):
+### Über den Worker (Tell-App, Standard)
+
+Einmal ein Upload-Token setzen (ohne Token sind Uploads aus, `401`):
 
 ```bash
 npx wrangler secret put UPLOAD_TOKEN
 ```
 
-| Request | Effect |
+| Aufruf | Wirkung |
 |---|---|
-| `PUT /upload/<id>` | Video (body = MP4, or WebM with `Content-Type: video/webm`). Optional headers: `X-Tell-Title` (percent-encoded), `X-Tell-Lang` (`de`/`en`), `X-Tell-Seconds`, `X-Tell-Recorded`, `X-Tell-Width`, `X-Tell-Height`, `X-Tell-Privacy` |
-| `PUT /upload/<id>?teil=poster` | Poster image, JPEG (default) or PNG (`Content-Type: image/png`) |
-| `PUT /upload/<id>?teil=meta` | `meta.json` (title, language, chapters, transcript), max. 512 KB |
-| `DELETE /upload/<id>` | Revoke the link: deletes `<id>/video`, `<id>/poster` and `<id>/meta.json` |
+| `PUT /upload/<id>` | Video (Body = MP4, mit `Content-Type: video/webm` auch WebM). Optionale Header: `X-Tell-Title` (percent-encoded), `X-Tell-Lang` (`de`/`en`), `X-Tell-Seconds`, `X-Tell-Recorded`, `X-Tell-Width`, `X-Tell-Height`, `X-Tell-Privacy` |
+| `PUT /upload/<id>?teil=poster` | Vorschaubild, JPG (Standard) oder PNG (`Content-Type: image/png`) |
+| `PUT /upload/<id>?teil=meta` | `meta.json` (Titel, Sprache, Kapitel, Transkript), max. 512 KB |
+| `DELETE /upload/<id>` | Link widerrufen: löscht `<id>/video`, `<id>/poster` und `<id>/meta.json` |
 
-Every request needs `Authorization: Bearer <UPLOAD_TOKEN>`; the comparison runs in constant time. Responses:
-`201 { "ok": true, "url": "https://…/c/<id>" }` or `200 { "ok": true, "revoked": "<id>" }`.
+Alle Aufrufe brauchen `Authorization: Bearer <UPLOAD_TOKEN>`; der Vergleich läuft in konstanter Zeit. Antwort: `201 { "ok": true, "url": "https://…/c/<id>" }` bzw. `200 { "ok": true, "revoked": "<id>" }`.
 
 ```bash
-curl -X PUT "https://clips.example.com/upload/<id>" -H "Authorization: Bearer $UPLOAD_TOKEN" \
+curl -X PUT "https://usetell.app/upload/<id>" -H "Authorization: Bearer $UPLOAD_TOKEN" \
   -H "Content-Type: video/mp4" -H "X-Tell-Seconds: 94" --data-binary @clip.mp4
 ```
 
-### Directly into the bucket
+### Direkt in den Bucket
 
-You can also upload through the S3-compatible R2 API. Per clip (ID: 6 to 64 characters from `a-z A-Z 0-9 _ -`;
-Tell uses random, unguessable IDs):
+Alternativ lädt man über die S3-kompatible R2-API hoch. Pro Clip (ID: 6 bis 64 Zeichen aus `a-z A-Z 0-9 _ -`, Tell nimmt zufällige, nicht erratbare IDs):
 
-| Key | Content |
+| Key | Inhalt |
 |---|---|
-| `<id>/video` | MP4 or WebM with `Content-Type` set |
-| `<id>/poster` | Optional JPEG or PNG (becomes `og:image`) |
-| `<id>/meta.json` | Optional `{ "title", "lang", "chapters": [{ "t": 0, "title": "…" }], "transcript": [{ "t": 3.5, "text": "…" }] }` |
+| `<id>/video` | MP4 oder WebM, `Content-Type` gesetzt |
+| `<id>/poster` | optional, JPG oder PNG (wird `og:image`) |
+| `<id>/meta.json` | optional, `{ "title", "lang", "chapters": [{ "t": 0, "title": "…" }], "transcript": [{ "t": 3.5, "text": "…" }] }` |
 
-Video metadata (`x-amz-meta-*`): `title` (UTF-8, percent-encoded), `lang` (`de`/`en`), `duration` (seconds),
-`recorded` (ISO date), `width`, `height`, `privacy`.
+Metadaten am Video (`x-amz-meta-*`): `title` (UTF-8 percent-encoded), `lang` (`de`/`en`), `duration` (Sekunden), `recorded` (ISO-Datum), `width`, `height`, `privacy`.
+
+Manuell, zum Beispiel mit der AWS CLI:
 
 ```bash
 aws s3 cp clip.mp4 s3://tell-clips/<id>/video \
   --endpoint-url https://<ACCOUNT_ID>.r2.cloudflarestorage.com \
   --content-type video/mp4 \
-  --metadata duration=94,recorded=2026-11-29
+  --metadata duration=94,recorded=2026-11-29,privacy=privat
 ```
 
-## Language
+## Sprache / Language
 
-The page speaks German or English: `lang` from `meta.json` or the video metadata wins, otherwise `Accept-Language`
-(`de` if German appears anywhere in it, else `en`). Without `Accept-Language` (many link-preview bots) the page stays
-German.
+Die Seite spricht Deutsch oder Englisch. Reihenfolge: `lang` aus `meta.json` oder am Video, sonst `Accept-Language` (`de`, sobald Deutsch darin vorkommt, sonst `en`). Ohne `Accept-Language` (viele Link-Vorschau-Bots) bleibt es Deutsch. Auf Englisch fällt die Generation-AI-Zeile weg.
 
-## Branding and download button
+## Tell-Branding und Download-Knopf
 
-By default two quiet lines sit under the video: the Tell mark with *Recorded with Tell* and a credits line, plus a
-download button on Macs (on other devices: *Send link to myself* and *Copy link*).
+Unter dem Video stehen standardmäßig zwei leise Zeilen: das Tell-Signet mit `Aufgenommen mit Tell · Diktat für den Mac, kostenlos und lokal` und `Wie das gebaut ist: Generation AI`. Rechts daneben auf dem Mac ein Knopf, auf anderen Geräten `Link an mich schicken` und `Link kopieren`.
 
 ```toml
 [vars]
-SHOW_TELL_BRANDING = "true"   # "false" = white-label
-DOWNLOAD_URL = ""             # empty: Mac button links to the waitlist; set: button links to DOWNLOAD_URL?ref=clip
+SHOW_TELL_BRANDING = "true"   # "false" oder "aus" = white-label; "an" geht auch
+DOWNLOAD_URL = ""             # leer: Mac-Knopf "Auf die Warteliste" → usetell.app/?ref=clip#zugang
+                              # gesetzt: Mac-Knopf "Tell laden" → DOWNLOAD_URL?ref=clip
 ```
 
-With `SHOW_TELL_BRANDING = "false"` both lines disappear completely, including on 404 pages and in `og:site_name`.
+Dann `npx wrangler deploy`. Mit `SHOW_TELL_BRANDING = "false"` verschwinden beide Zeilen komplett, auch aus 404-Seiten und `og:site_name`. Die alte Variable `BRANDING = "an" | "aus"` aus `workers/tell-clips` wird weiter gelesen, wenn `SHOW_TELL_BRANDING` fehlt.
 
-## Privacy
+## Datenschutz / Privacy (D-012)
 
-- Clips recorded under a **local-only privacy profile** never leave the device; the Tell app does not upload them.
-- **Second line of defense on upload:** an `X-Tell-Privacy` header or a `"privacy"` field in `meta.json` with a
-  local-only value (`local`, `confidential` or one of the built-in local profile identifiers the apps send) is
-  rejected with `403 privacy_local_only`. Nothing is written to the bucket. Encoded values are normalized first.
-- **Third line of defense on delivery:** if any stored object carries a local-only privacy value (case-insensitive),
-  the viewer, video and poster all answer `403` with `Cache-Control: no-store`. A mis-uploaded clip cannot go public.
-- Pages are `noindex`; without the link, nobody finds the clip.
-- Video and poster are served with `Cache-Control: no-store`, so a revocation (`DELETE /upload/<id>` or deleting from
-  the bucket) takes effect immediately. The viewer page expires after at most 60 seconds.
+- Meetings und Aufnahmen mit dem Profil **POINT** oder **Kunde** bleiben zu 100 % lokal. Tell lädt sie nie hoch.
+- Zweite Sicherung im Worker, beim Hochladen: `X-Tell-Privacy: point|kunde` oder `"privacy": "point"|"kunde"` in `meta.json` → `403`, nichts landet im Bucket.
+- Dritte Sicherung beim Ausliefern: Trägt ein Objekt `privacy: point` oder `privacy: kunde` (Groß/klein egal), antwortet der Worker mit `403` und `Cache-Control: no-store`, auch für Video und Poster. So kann ein falsch hochgeladener Clip nicht öffentlich werden.
+- Die Seiten sind `noindex`. Wer den Link nicht kennt, findet den Clip nicht.
+- Video und Poster werden mit `Cache-Control: no-store` ausgeliefert, damit ein Widerruf mit `DELETE /upload/<id>` (oder Löschen im Bucket) sofort wirksam wird und kein Browser-Cache alte Medien ohne Rückfrage weiter ausliefert. Die Viewer-Seite ist nach spätestens 60 Sekunden weg.
 
-## Develop
+## Entwickeln / Develop
 
 ```bash
-npm test                    # node --test, no install needed (Node strips the TypeScript types itself)
-node scripts/preview.mjs    # static previews (de, en, white-label) into /tmp/tell-clip-preview
-npx wrangler dev            # local run with a real R2 binding
+node --test test/worker.test.mjs   # keine Installation nötig, Node entfernt die TypeScript-Typen selbst
+node scripts/preview.mjs           # statische Vorschau (de, en, white-label) mit dunklem Poster-Frame nach /tmp/tell-d013-proof
+npx wrangler dev                   # lokal mit echtem R2-Binding
 ```
 
-Routes: `GET /c/:id` (viewer), `GET /c/:id/video` (range requests, `206`/`416`/`304`, `If-Range`),
-`GET /c/:id/poster`, `PUT`/`DELETE /upload/:id`. Without a poster the player shows a dark Obsidian frame instead of an
-empty box.
+Routen: `GET /c/:id` (Viewer), `GET /c/:id/video` (Range-Requests, `206`/`416`/`304`, `If-Range`), `GET /c/:id/poster`, `PUT`/`DELETE /upload/:id`.
+
+Ohne Poster zeigt der Player eine dunkle Obsidian-Fläche (`data:`-SVG) statt eines leeren Kastens. Dieser Ordner ist die eine Quelle für Tell Clips (D-012, D-013); `workers/tell-clips` im Landingpage-Repo ist darin aufgegangen. Umzug: Binding `CLIPS` heißt hier `CLIPS_BUCKET`, Keys sind `<id>/video` und `<id>/poster` statt `video.mp4`/`poster.jpg`.

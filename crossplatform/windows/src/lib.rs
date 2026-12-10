@@ -17,10 +17,13 @@ pub mod mcp;
 pub mod meeting_synthesis;
 pub mod meetings;
 pub mod paths;
+pub mod power;
 pub mod search;
 pub mod server;
 pub mod session;
 pub mod sync;
+pub mod theme;
+pub mod updater;
 
 #[cfg(windows)]
 pub mod win;

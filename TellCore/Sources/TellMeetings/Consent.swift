@@ -8,6 +8,13 @@ public enum RecordingMode: String, Codable, Sendable {
     case memoryOnlyTranscript
     /// Spool auf Platte (Crash-sicher), nur mit ausdrücklicher Einwilligung; Löschfrist aus dem Privacy-Profil.
     case consentAudio
+    /// Bild und Ton (§ 201 StGB, KunstUrhG § 22): strengste Stufe. Wie `consentAudio` mit Ton-Spool, dazu ein lokales
+    /// `video.mp4` vom Call-Fenster. Nur mit ausdrücklicher Einwilligung aller, Standard ist aus.
+    case consentVideo
+
+    /// Liegt Ton auf der Platte? (`consentAudio` und `consentVideo`)
+    public var keepsAudio: Bool { self != .memoryOnlyTranscript }
+    public var recordsVideo: Bool { self == .consentVideo }
 }
 
 public struct ConsentRecord: Codable, Sendable, Hashable {
@@ -25,18 +32,19 @@ public struct ConsentRecord: Codable, Sendable, Hashable {
 
     public static let memoryOnly = ConsentRecord(mode: .memoryOnlyTranscript)
 
-    /// `consentAudio` ohne Zeitpunkt und Kanal ist keine Einwilligung.
+    /// `consentAudio` und `consentVideo` ohne Zeitpunkt und Kanal sind keine Einwilligung.
     public var isValid: Bool {
         switch mode {
         case .memoryOnlyTranscript: true
-        case .consentAudio: givenAt != nil && by != .none
+        case .consentAudio, .consentVideo: givenAt != nil && by != .none
         }
     }
 }
 
 /// Ein-Klick-Hinweis für den Call-Chat. Der Satz sagt, was wirklich passiert (lokal, kein Cloud-Dienst).
 public enum ConsentNotice {
-    public static func chatText(mode: RecordingMode, profile: MeetingPrivacyProfile) -> String {
+    public static func chatText(mode: RecordingMode, profile: MeetingPrivacyProfile,
+                                videoRetentionDays: Int = MeetingVideo.defaultRetentionDays) -> String {
         let local = profile.capabilities.cloudLLM == .never
             ? "Alles bleibt auf meinem Rechner, nichts geht in eine Cloud."
             : "Das Transkript bleibt auf meinem Rechner."
@@ -45,6 +53,9 @@ public enum ConsentNotice {
             return "Kurzer Hinweis: Ich schreibe mit einem lokalen Tool mit. Es wird kein Audio gespeichert, nur Text. \(local) Ist das ok für dich?"
         case .consentAudio:
             return "Kurzer Hinweis: Ich würde das Gespräch gern mit einem lokalen Tool aufnehmen und mitschreiben. \(local) Das Audio wird nach der Verarbeitung gelöscht. Ist das ok für dich?"
+        case .consentVideo:
+            // Video verlässt den Rechner nie: der Satz gilt für jedes Profil gleich
+            return "Kurzer Hinweis: Ich würde das Gespräch gern lokal mit Bild und Ton aufnehmen und mitschreiben. Bild und Ton bleiben auf meinem Rechner, nichts geht in eine Cloud, und die Aufnahme wird nach \(videoRetentionDays) Tagen automatisch gelöscht. Ist das ok für dich?"
         }
     }
 }

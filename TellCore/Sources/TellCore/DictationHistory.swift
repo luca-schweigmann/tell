@@ -18,6 +18,23 @@ public final class DictationHistory: @unchecked Sendable {
         public var polishMs: Double?
     }
 
+    /// Zeitfenster für `search`: `since` einschließlich, `until` einschließlich oder (Datum ohne Uhrzeit = Tagesende) ausschließlich
+    public struct TimeRange: Sendable, Equatable {
+        public var since: Date?
+        public var until: Date?
+        public var untilExclusive: Bool
+        public init(since: Date? = nil, until: Date? = nil, untilExclusive: Bool = false) {
+            self.since = since; self.until = until; self.untilExclusive = untilExclusive
+        }
+        public static let all = TimeRange()
+        public var isBounded: Bool { since != nil || until != nil }
+        public func contains(_ ts: Double) -> Bool {
+            if let since, ts < since.timeIntervalSince1970 { return false }
+            if let until { return untilExclusive ? ts < until.timeIntervalSince1970 : ts <= until.timeIntervalSince1970 }
+            return true
+        }
+    }
+
     public static let shared = DictationHistory()
 
     private let fixedURL: URL?
@@ -83,14 +100,18 @@ public final class DictationHistory: @unchecked Sendable {
         } ?? nil
     }
 
-    /// Neueste zuerst; `query` sucht in Rohtext, Text und Korrektur (wie früher `/history?q=`)
-    public func search(_ query: String = "", limit: Int = 50) -> [Row] {
+    /// Neueste zuerst; `query` sucht in Rohtext, Text und Korrektur (wie früher `/history?q=`), `range` grenzt nach Zeitpunkt ein
+    public func search(_ query: String = "", range: TimeRange = .all, limit: Int = 50) -> [Row] {
         withDB { db in
-            guard let st = Self.prepare(db, "select \(Self.columns) from dictations where raw like ?1 or text like ?1 "
-                                        + "or coalesce(corrected,'') like ?1 order by id desc limit ?2") else { return [] }
+            let untilOp = range.untilExclusive ? "<" : "<="
+            guard let st = Self.prepare(db, "select \(Self.columns) from dictations where (raw like ?1 or text like ?1 "
+                                        + "or coalesce(corrected,'') like ?1) and (?3 is null or ts >= ?3) "
+                                        + "and (?4 is null or ts \(untilOp) ?4) order by id desc limit ?2") else { return [] }
             defer { sqlite3_finalize(st) }
             Self.bind(st, 1, "%\(query)%")
             sqlite3_bind_int64(st, 2, sqlite3_int64(max(1, limit)))
+            Self.bind(st, 3, range.since?.timeIntervalSince1970)
+            Self.bind(st, 4, range.until?.timeIntervalSince1970)
             var out: [Row] = []
             while sqlite3_step(st) == SQLITE_ROW { out.append(Self.read(st)) }
             return out

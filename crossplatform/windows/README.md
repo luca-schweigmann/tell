@@ -34,9 +34,11 @@ Im Datenordner liegen `config.json`, `data\recordings\` (der Verlauf: je Diktat 
    Drücken eine weitere Taste dazu, verwirft Tell die Aufnahme, egal wie lange die Tasten gehalten werden. Eine später
    versehentlich berührte Taste beendet ein laufendes Diktat nicht.
 2. **Aufnahme** über WASAPI (Shared Mode, Windows wandelt nach 16 kHz mono). Jeder Block geht sofort in `<id>.wav.part`
-   auf die Platte. Mit `pre-roll` (Standard 300 ms) bleibt das Mikrofon nach einem Diktat 60 Sekunden offen und hält die
-   letzten Millisekunden in einem Ring; das nächste Diktat beginnt mit ihnen, wie unter macOS. Bluetooth-Mikrofone wählt
-   Tell nie von selbst und hält sie nie offen.
+   auf die Platte. Mit `pre-roll` (Standard 300 ms) bleibt das Mikrofon nach einem Diktat am Netzteil 60 Sekunden offen und hält
+   die letzten Millisekunden in einem Ring; das nächste Diktat beginnt mit ihnen, wie unter macOS. Auf Akku, im
+   Energiesparmodus, bei gesperrter Sitzung, dunklem Bildschirm und im Ruhezustand geht das Mikrofon direkt nach dem
+   Diktat zu (`src/power.rs`, wie macOS 5.5.6), damit Windows im Leerlauf in den Standby geht; eine laufende Aufnahme
+   bricht das nie ab. Bluetooth-Mikrofone wählt Tell nie von selbst und hält sie nie offen.
 3. **Erkennung** mit Parakeet TDT 0.6B v3 über sherpa-onnx (Threads: physische Kerne, höchstens 8, `num-threads`
    überschreibt). Lange Diktate werden schon während des Sprechens stückweise erkannt, nach dem Loslassen bleibt nur das
    letzte Stück. Hängt die Erkennung länger als 2 Minuten plus doppelte Aufnahmelänge, gibt Tell auf, lädt das Modell neu
@@ -103,6 +105,10 @@ Windows-Datenordner: alle Befehle des Kerns (`status`, `config`, `postprocess`, 
   geprüft“; der Selbsttest ist dann nicht bestanden (Exit-Code 1), bis er mit reinem Text oder leerer Zwischenablage
   wiederholt wird.
 - `tell.exe win-update`: sucht und lädt ein Update (wie der Menüpunkt).
+- `tell.exe win-rpc-probe <Portdatei> [--load-model] [--max-seconds N]`: der echte RPC-Server der App (`Server::start`, echte
+  Windows-Plattform und Erweiterungen) ohne Tray, Pille, Hotkey und Mikrofon, nur auf `127.0.0.1` (freier Port). Schreibt
+  `{"url","pid"}` in die Portdatei; das Sitzungs-Token steht wie in der App nur im HTML von `GET /`, nie in einer Datei.
+  Für die headless Live-Phase der E2E (Update-Suche, Screenshots, Leerlauf-Messung); kein Ersatz für die App.
 - `tell.exe win-render-hud [Ordner]`: rendert alle Pillen-Zustände und die Tray-Symbole als `win-hud-states.png` und
   `win-hud-dpi.png` (headless, auch auf macOS/Linux per `cargo run --release --example render-hud <Ordner>`).
 
@@ -127,6 +133,24 @@ und `winget\` (Manifest für `winget install LucaSchweigmann.Tell --scope user`)
 | Tests, Kreuzkompilieren, `tell.exe` unter Wine, Packaging, Velopack-Lebenszyklus, MSVC-Build mit echter Erkennung | Linux-Box (Boat), nie auf dem Mac | `bash crossplatform/windows/ci/linux-gate.sh --full` |
 | Zero-Admin-E2E als frischer Standardbenutzer | Windows-Runner | `ci/windows-release.yml` (Entwurf, nur `workflow_dispatch`) |
 | Dieselbe E2E auf einem echten PC ohne Adminrechte | Windows 10/11 | `./e2e/zero-admin-e2e.ps1 -SetupExe … -PortableZip … -AsCurrentUser` |
+
+Mit `-ReleaseSetupExe dist\Tell-win-x64-Setup.exe` (der Workflow setzt es) kommt nach der Standardprüfung eine Live-Phase mit
+dem echten Release-Setup, also ohne `test-update-feed`, hinzu. Sie läuft unter demselben Standardbenutzer und ohne Tasten,
+Klicks oder Einfügen in echte Apps:
+
+| Schritt | Beweis |
+|---|---|
+| `win-update` gegen `https://usetell.app/updates/win-x64` | Exit 0, `ok`, Zustand `up_to_date` oder `downloaded`: WinHTTP, Windows-Zertifikatsspeicher, Weiterleitungen und `releases.win.json` laufen auf echtem Windows |
+| `win-rpc-probe` | `GET /` liefert die Oberfläche, `/api/*` ohne oder mit falschem Token 401, fremder Host-Kopf 403 |
+| `POST /api/update/check` | antwortet unter 500 ms, `mic-level` und `status` antworten währenddessen sofort, `update/status` endet in `upToDate`, `downloaded` oder `notPackaged` (nie `error`) |
+| Edge headless, 1200x820 | je Einstellungen und Verlauf in Dark und Light ein PNG; geprüft werden Größe, Streuung und dass Dark dunkler als Light ist |
+| `tell webhook test` | echter Python-Empfänger auf `127.0.0.1` rechnet `X-Tell-Signature-256` (HMAC-SHA256) unabhängig nach: `VALID`; eine gesperrte Adresse (Cloud-Metadata) sendet nichts |
+| `tell history --json` | Opt-in aus: `enabled:false`; ein echtes, mit Parakeet erkanntes Diktat (`recover --transcribe`) erscheint nach dem Einschalten |
+| Leerlauf | CPU (% eines Kerns und der Maschine) und RAM (Working Set, privat) des `tell.exe` mit geladenem Modell über 10 s ohne Anfragen |
+
+Alle Messwerte und Schrittergebnisse stehen in `e2e-live-report.json`, die Bilder in `win-e2e-screenshots\`; der Workflow
+lädt beides im Artefakt `tell-win-x64` hoch. Nach einem geladenen Update beginnt die Phase mit einer frischen Installation,
+weil jeder weitere Start von `tell.exe` ein fertig geladenes Paket einspielen würde.
 
 Die E2E mit `-AsCurrentUser` bricht sofort ab, wenn auf dem Konto schon ein Tell-Ordner unter `%LocalAppData%` liegt oder
 Tell läuft. Sie beendet und deinstalliert nur, was sie selbst gestartet und installiert hat.

@@ -106,7 +106,7 @@ public enum MeetingAudioRecovery {
     /// Lohnt der Knopf? Kein Transkript (und noch nie nachgetragen), eine offene „Text fehlt“-Marke, oder ein
     /// abgestürztes Meeting, dessen Audio über die letzte gesicherte Stelle hinausreicht.
     public static func canRecover(_ m: Meeting, audio: AudioSummary) -> Bool {
-        guard m.consent.mode == .consentAudio, audio.hasAudio else { return false }
+        guard m.consent.mode.keepsAudio, audio.hasAudio else { return false }
         if m.segments.isEmpty, !m.markers.contains(where: { $0.detail.hasSuffix(recoveredSuffix) }) { return true }
         return m.markers.contains { marker in
             guard isOpenGap(marker) else { return false }

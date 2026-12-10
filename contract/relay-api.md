@@ -1,4 +1,4 @@
-# Tell Relay API v1
+# Tell Relay API v1 (D-017 · S1)
 
 Zero-Knowledge-Briefkasten für `TSB1`-Blobs. Der Server sieht nur `vault_id`, zufällige Blob-Namen, Größen,
 Zeitpunkte und IP-Adressen. Der Worker terminiert TLS und hasht den Bearer-Token mit SHA-256. Er leitet nur den Hash in einem internen Header an das VaultDO weiter. Der Klartext-Token wird weder protokolliert noch gespeichert. Bundle-Key und Klartextinhalte bleiben beim Client.

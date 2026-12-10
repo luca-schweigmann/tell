@@ -122,6 +122,12 @@ public struct Meeting: Codable, Sendable, Identifiable {
     public var segments: [TranscriptSegment]
     public var notes: [MeetingNote]
     public var markers: [TimelineMarker]
+    /// Optionales lokales Meeting-Video (`MeetingVideo.fileName` im Audio-Ordner des Meetings), nur mit `consentVideo`
+    public var videoFileName: String?
+    /// Gewählte Aufbewahrung in Tagen (nil = Standard 30)
+    public var videoRetentionDays: Int?
+    /// Danach löscht `MeetingCleanup.sweepExpiredVideos` das Video, nie Transkript oder Notizen
+    public var videoExpiresAt: Date?
 
     public init(id: String, title: String, startedAt: Date, endedAt: Date? = nil, profile: MeetingPrivacyProfile,
                 consent: ConsentRecord, owner: Attendee, attendees: [Attendee] = [], calendarEventTitle: String? = nil,
@@ -136,6 +142,7 @@ public struct Meeting: Codable, Sendable, Identifiable {
     public mutating func changeProfile(to new: MeetingPrivacyProfile) -> Bool {
         guard profile.canChange(to: new) else { return false }
         profile = new
+        tightenVideoExpiry(now: Date())
         return true
     }
 

@@ -43,7 +43,7 @@ struct MCPValidationTests {
             case "tell_quote": ["meeting_id": "meeting", "segment_id": "s02"]
             case "tell_get_clip_frame": ["clip_id": "clip", "timestamp_s": 1.5, "max_width": 320]
             case "tell_get_clip": ["clip_id": "clip"]
-            case "tell_search_dictations": ["query": "term", "limit": 2]
+            case "tell_search_dictations": ["query": "term", "since": "2026-01-01", "until": "2026-01-02", "limit": 2]
             default:
                 tool.contains("search") ? ["query": "term", "fields": ["title"], "since": "2026-01-01", "until": "2026-01-02", "limit": 2]
                     : ["since": "2026-01-01", "until": "2026-01-02", "limit": 2]

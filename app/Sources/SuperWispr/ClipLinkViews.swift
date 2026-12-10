@@ -3,7 +3,7 @@ import SwiftUI
 import TellClips
 import TellCore
 
-// MARK: - Share-Link über den eigenen clip-worker
+// MARK: - Share-Link über den eigenen clip-worker (D-012/D-013)
 //
 // „Link erstellen“ exportiert den Ausschnitt (share.mp4) und lädt Video, Vorschaubild und meta.json in den eigenen
 // Worker. POINT und Kunde sehen den Knopf nie; selbst ein direkter Aufruf endet in `ClipUploader` vor dem ersten Request.

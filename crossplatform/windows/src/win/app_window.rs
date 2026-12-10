@@ -1,19 +1,31 @@
 //! App window lives on the tray STA. Closing hides it; the RPC server stays alive.
 use super::wide;
+use crate::theme::{self, Theme};
 use std::{
     cell::RefCell,
-    path::Path,
+    path::{Path, PathBuf},
     ptr::{null, null_mut},
+    sync::OnceLock,
 };
 use windows_sys::Win32::{
     Foundation::*,
+    Graphics::{
+        Dwm::{DwmSetWindowAttribute, DWMSBT_MAINWINDOW, DWMWA_CAPTION_COLOR, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE},
+        Gdi::{CreateSolidBrush, DeleteObject, InvalidateRect, HBRUSH},
+    },
+    System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD},
     UI::{Shell::ShellExecuteW, WindowsAndMessaging::*},
 };
 
 #[cfg(target_env = "msvc")]
-use windows_sys::Win32::{Graphics::Dwm::*, System::LibraryLoader::GetModuleHandleW};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+
+/// Datenordner (für das gespeicherte Theme); gesetzt beim ersten `open`
+static HOME: OnceLock<PathBuf> = OnceLock::new();
 
 thread_local! { static WINDOW: RefCell<HWND> = const { RefCell::new(null_mut()) }; }
+// Hintergrundpinsel der Fensterklasse in der aktuellen Theme-Farbe (wird bei Theme-Wechsel ersetzt und freigegeben)
+thread_local! { static BRUSH: RefCell<HBRUSH> = const { RefCell::new(null_mut()) }; }
 #[cfg(target_env = "msvc")]
 thread_local! { static VIEW: RefCell<Option<webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Controller>> = const { RefCell::new(None) }; }
 
@@ -51,7 +63,104 @@ pub(crate) fn set_window_icons(hwnd: HWND) {
     }
 }
 
+/// Dunkle Apps unter Windows? (`AppsUseLightTheme` = 0). Ist der Wert nicht lesbar, gilt dunkel wie die Voreinstellung von Tell.
+fn system_apps_dark() -> bool {
+    let mut value: u32 = 1;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    // SAFETY: liest einen DWORD in einen lokalen Puffer passender Größe.
+    let rc = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            wide(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize").as_ptr(),
+            wide("AppsUseLightTheme").as_ptr(),
+            RRF_RT_REG_DWORD,
+            null_mut(),
+            (&mut value as *mut u32).cast(),
+            &mut size,
+        )
+    };
+    rc != 0 || value == 0
+}
+
+/// Ist die App gerade dunkel? Gewähltes Theme aus `windows-shell.json`, bei `system` die Windows-Einstellung.
+fn dark_now() -> bool {
+    let theme = HOME.get().map(|h| theme::read(h)).unwrap_or(Theme::System);
+    theme.is_dark(system_apps_dark())
+}
+
+/// Titelleiste passend zum Theme: dunkle/helle Titelleiste (Windows 10 20H1+ und 11) und Mica als Titelleisten-Material (Windows 11
+/// 22H2+). Alles fail-soft: Windows 10 kennt das Backdrop-Attribut nicht und behält die einfarbige Titelleiste; Windows 11 21H2 färbt
+/// sie stattdessen in den Hintergrund der Oberfläche.
+fn chrome(hwnd: HWND, dark: bool) {
+    // SAFETY: Attribute eines eigenen Fensters, jeweils Zeiger auf einen lokalen Wert der angegebenen Größe.
+    unsafe {
+        let immersive = i32::from(dark);
+        let size = std::mem::size_of::<i32>() as u32;
+        // Attribut 19 hieß dasselbe in Windows-10-Vorabversionen (vor 20H1)
+        if DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE as u32, (&immersive as *const i32).cast(), size) < 0 {
+            DwmSetWindowAttribute(hwnd, 19, (&immersive as *const i32).cast(), size);
+        }
+        let backdrop = DWMSBT_MAINWINDOW;
+        let mica = DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE as u32, (&backdrop as *const i32).cast(), size) >= 0;
+        // Mica trägt die Titelleiste selbst (Standardfarbe); ohne Mica die Farbe der Oberfläche, falls das System sie kennt
+        let caption: u32 = if mica { 0xFFFF_FFFF } else { theme::colorref(theme::background(dark)) };
+        DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR as u32, (&caption as *const u32).cast(), 4);
+    }
+}
+
+/// Neuer Klassenpinsel in der Farbe der Oberfläche; ersetzt und löscht den alten (nur im UI-Thread)
+fn paint_background(hwnd: HWND, dark: bool) {
+    // SAFETY: Pinsel gehört diesem Thread; der alte wird erst nach dem Austausch in der Klasse gelöscht.
+    unsafe {
+        let brush = CreateSolidBrush(theme::colorref(theme::background(dark)));
+        if brush.is_null() {
+            return;
+        }
+        SetClassLongPtrW(hwnd, GCLP_HBRBACKGROUND, brush as isize);
+        BRUSH.with(|b| {
+            let old = std::mem::replace(&mut *b.borrow_mut(), brush);
+            if !old.is_null() {
+                DeleteObject(old);
+            }
+        });
+        InvalidateRect(hwnd, null(), 1);
+    }
+}
+
+/// Erscheinungsbild neu anwenden: nach dem Speichern des Themes in der Oberfläche und wenn Windows zwischen hell und dunkel
+/// wechselt (nur im UI-Thread, tut nichts ohne offenes Fenster).
+pub fn apply_theme() {
+    let hwnd = WINDOW.with(|w| *w.borrow());
+    if hwnd.is_null() {
+        return;
+    }
+    let dark = dark_now();
+    chrome(hwnd, dark);
+    paint_background(hwnd, dark);
+    #[cfg(target_env = "msvc")]
+    VIEW.with(|v| {
+        if let Some(c) = v.borrow().as_ref() {
+            web_background(c, dark);
+        }
+    });
+}
+
+/// Startfarbe von WebView2: ohne sie zeigt es bis zum ersten Paint der Seite weiß
+#[cfg(target_env = "msvc")]
+fn web_background(controller: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Controller, dark: bool) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{ICoreWebView2Controller2, COREWEBVIEW2_COLOR};
+    use windows::core::Interface;
+    let (r, g, b) = theme::background(dark);
+    // SAFETY: COM-Aufruf im UI-Thread auf dem Controller dieses Fensters. Ältere WebView2-Laufzeiten ohne Controller2 bleiben weiß.
+    unsafe {
+        if let Ok(c2) = controller.cast::<ICoreWebView2Controller2>() {
+            let _ = c2.SetDefaultBackgroundColor(COREWEBVIEW2_COLOR { A: 255, R: r, G: g, B: b });
+        }
+    }
+}
+
 pub fn open(url: &str, home: &Path) {
+    let _ = HOME.set(home.to_path_buf());
     let existing = WINDOW.with(|w| *w.borrow());
     if !existing.is_null() {
         unsafe {
@@ -134,6 +243,10 @@ fn native(url: &str, home: &Path) -> Result<(), Box<dyn std::error::Error>> {
         wc.lpfnWndProc = Some(proc);
         wc.lpszClassName = class.as_ptr();
         wc.hIcon = app_icon(GetSystemMetrics(SM_CXICON));
+        // Fensterhintergrund in der Farbe der Oberfläche, damit vor dem ersten Paint nichts Weißes aufblitzt
+        let dark = dark_now();
+        wc.hbrBackground = CreateSolidBrush(theme::colorref(theme::background(dark)));
+        BRUSH.with(|b| *b.borrow_mut() = wc.hbrBackground);
         RegisterClassW(&wc);
         let hwnd = CreateWindowExW(
             0,
@@ -154,13 +267,7 @@ fn native(url: &str, home: &Path) -> Result<(), Box<dyn std::error::Error>> {
         }
         WINDOW.with(|w| *w.borrow_mut() = hwnd);
         set_window_icons(hwnd);
-        let dark = 1i32;
-        DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
-            (&dark as *const i32).cast(),
-            4,
-        );
+        chrome(hwnd, dark);
         let result = (|| -> Result<(), Box<dyn std::error::Error>> {
             let (tx, rx) = channel();
             let profile = wide(&home.join("webview").to_string_lossy());
@@ -195,6 +302,7 @@ fn native(url: &str, home: &Path) -> Result<(), Box<dyn std::error::Error>> {
                 }),
             )?;
             let controller = rx.recv()?.ok_or("Missing WebView2 controller")?;
+            web_background(&controller, dark);
             let web = controller.CoreWebView2()?;
             let settings = web.Settings()?;
             settings.SetAreDevToolsEnabled(false)?;

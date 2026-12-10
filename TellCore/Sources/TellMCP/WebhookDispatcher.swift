@@ -1,0 +1,259 @@
+import Foundation
+import TellCore
+
+// MARK: - Transport
+
+public struct WebhookRequest: Sendable, Equatable {
+    public var url: URL
+    public var headers: [String: String]
+    public var body: Data
+}
+
+public struct WebhookResponse: Sendable, Equatable {
+    public var statusCode: Int
+    public init(statusCode: Int) { self.statusCode = statusCode }
+}
+
+public enum WebhookTransportError: Error, Sendable, Equatable {
+    case timeout
+    case blockedTarget
+    case network
+}
+
+/// Austauschbarer HTTP-Weg (Tests: deterministisch, produktiv: `URLSessionWebhookTransport`)
+public protocol WebhookHTTPTransport: Sendable {
+    func send(_ request: WebhookRequest) async throws -> WebhookResponse
+}
+
+/// Produktiv: eigene `URLSession`, 10 s Timeout, keine Weiterleitungen (SSRF per 302), kein Cookie-Speicher, kein Cache
+public struct URLSessionWebhookTransport: WebhookHTTPTransport {
+    public static let timeout: TimeInterval = 10
+    private let session: URLSession
+
+    public init() {
+        let c = URLSessionConfiguration.ephemeral
+        c.timeoutIntervalForRequest = Self.timeout
+        c.timeoutIntervalForResource = Self.timeout
+        c.httpCookieStorage = nil
+        c.httpShouldSetCookies = false
+        c.urlCache = nil
+        c.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        c.waitsForConnectivity = false
+        session = URLSession(configuration: c)
+    }
+
+    /// Lehnt jede Weiterleitung ab: der Task endet mit der 3xx-Antwort selbst
+    private final class NoRedirect: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+        func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                        newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+            completionHandler(nil)
+        }
+    }
+
+    public func send(_ request: WebhookRequest) async throws -> WebhookResponse {
+        // zweite Absicherung neben dem Dispatcher: auch ein direkter Aufruf sendet nie an ein verbotenes Ziel
+        guard case .success = WebhookTargetValidator.validate(request.url.absoluteString) else { throw WebhookTransportError.blockedTarget }
+        var r = URLRequest(url: request.url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: Self.timeout)
+        r.httpMethod = "POST"
+        r.httpBody = request.body
+        r.httpShouldHandleCookies = false
+        for (k, v) in request.headers { r.setValue(v, forHTTPHeaderField: k) }
+        do {
+            let (_, response) = try await session.data(for: r, delegate: NoRedirect())
+            guard let http = response as? HTTPURLResponse else { throw WebhookTransportError.network }
+            return WebhookResponse(statusCode: http.statusCode)
+        } catch let e as WebhookTransportError {
+            throw e
+        } catch let e as URLError where e.code == .timedOut {
+            throw WebhookTransportError.timeout
+        } catch {
+            throw WebhookTransportError.network
+        }
+    }
+}
+
+/// Löst einen Namen in numerische Adressen auf (Tests: fest vorgegeben)
+public typealias WebhookHostResolver = @Sendable (String) -> [String]
+
+public func systemWebhookResolve(_ host: String) -> [String] {
+    var hints = addrinfo(ai_flags: 0, ai_family: AF_UNSPEC, ai_socktype: SOCK_STREAM, ai_protocol: 0, ai_addrlen: 0,
+                         ai_canonname: nil, ai_addr: nil, ai_next: nil)
+    var head: UnsafeMutablePointer<addrinfo>?
+    guard getaddrinfo(host, nil, &hints, &head) == 0, let first = head else { return [] }
+    defer { freeaddrinfo(head) }
+    var out: [String] = []
+    var cur: UnsafeMutablePointer<addrinfo>? = first
+    while let p = cur {
+        var buf = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+        if p.pointee.ai_family == AF_INET {
+            p.pointee.ai_addr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { sa in
+                var a = sa.pointee.sin_addr
+                if inet_ntop(AF_INET, &a, &buf, socklen_t(buf.count)) != nil { out.append(String(cString: buf)) }
+            }
+        } else if p.pointee.ai_family == AF_INET6 {
+            p.pointee.ai_addr.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { sa in
+                var a = sa.pointee.sin6_addr
+                if inet_ntop(AF_INET6, &a, &buf, socklen_t(buf.count)) != nil { out.append(String(cString: buf)) }
+            }
+        }
+        cur = p.pointee.ai_next
+    }
+    return out
+}
+
+// MARK: - Dispatcher
+
+public struct WebhookDeliveryResult: Sendable, Equatable {
+    public var ok: Bool
+    public var httpCode: Int?
+    /// kurzer Fehlercode (`http_500`, `timeout`, `secret_missing` …), nie Inhalt
+    public var error: String?
+}
+
+public struct WebhookRunSummary: Sendable, Equatable {
+    public var delivered = 0
+    public var retrying = 0
+    public var dead = 0
+    public var cancelled = 0
+}
+
+/// Reiht Ereignisse ein (`emit`, nur mit `WebhookPermit`) und stellt fällige Zustellungen zu (`deliverDue`).
+/// Ohne aktiven Endpunkt passiert nichts: weder eine Datenbank noch ein Netzaufruf.
+public final class WebhookDispatcher: Sendable {
+    private let config: @Sendable () -> WebhookConfig
+    private let secrets: WebhookSecretStore
+    private let transport: WebhookHTTPTransport
+    private let resolver: WebhookHostResolver
+    private let access: @Sendable () -> MCPAccessSettings
+    private let now: @Sendable () -> Date
+    public let outbox: WebhookOutbox
+    private let busy = Busy()
+
+    private final class Busy: @unchecked Sendable {
+        private let lock = NSLock()
+        private var on = false
+        func acquire() -> Bool { lock.withLock { if on { return false }; on = true; return true } }
+        func release() { lock.withLock { on = false } }
+    }
+
+    public init(outbox: WebhookOutbox = WebhookOutbox(), secrets: WebhookSecretStore = KeychainWebhookSecretStore(),
+                transport: WebhookHTTPTransport = URLSessionWebhookTransport(),
+                config: @escaping @Sendable () -> WebhookConfig = { WebhookConfig.load() },
+                access: @escaping @Sendable () -> MCPAccessSettings = { MCPAccessSettings.load() },
+                resolver: @escaping WebhookHostResolver = systemWebhookResolve,
+                now: @escaping @Sendable () -> Date = { Date() }) {
+        self.outbox = outbox; self.secrets = secrets; self.transport = transport; self.config = config
+        self.access = access; self.resolver = resolver; self.now = now
+    }
+
+    // MARK: Einreihen
+
+    /// Eine Zustellung je aktivem, abonniertem Endpunkt. Rückgabe: Zahl der eingereihten Zustellungen (0 = nichts passiert).
+    @discardableResult
+    public func emit(_ permit: WebhookPermit) -> Int {
+        let cfg = config()
+        let targets = cfg.activeEndpoints(secrets: secrets).filter { $0.subscribes(to: permit.event) }
+        guard !targets.isEmpty else { return 0 }
+        let eventID = UUID().uuidString.lowercased()
+        var queued = 0
+        for ep in targets {
+            var data: [String: WebhookJSON] = ep.payloadMode == .inline ? permit.inline : [:]
+            data["resource"] = .string(permit.resource.rawValue)
+            let envelope = WebhookEnvelope(eventID: eventID, event: permit.event, occurredAt: permit.occurredAt.formatted(.iso8601),
+                                           sourceDevice: cfg.sourceDevice, resourceID: permit.resourceID, payloadMode: ep.payloadMode,
+                                           data: data)
+            guard let body = try? envelope.body() else { continue }
+            if outbox.enqueue(id: UUID().uuidString.lowercased(), endpointID: ep.id, event: permit.event.rawValue,
+                              resource: permit.resource.rawValue, eventID: eventID, body: body, at: now()) { queued += 1 }
+        }
+        return queued
+    }
+
+    // MARK: Zustellen
+
+    /// Alle fälligen Zustellungen (parallel), danach Status, Versuche und nächster Termin in der Outbox. Ein zweiter
+    /// gleichzeitiger Aufruf kehrt sofort leer zurück.
+    @discardableResult
+    public func deliverDue() async -> WebhookRunSummary {
+        var summary = WebhookRunSummary()
+        guard busy.acquire() else { return summary }
+        defer { busy.release() }
+        let cfg = config()
+        let dictationsAllowed = access().dictations
+        var work: [(WebhookOutbox.Due, WebhookEndpoint, WebhookEvent)] = []
+        for due in outbox.due(at: now()) {
+            let e = due.entry
+            // Widerruf gilt sofort: Endpunkt gelöscht oder aus, Abo weg, Diktat-Freigabe zurückgenommen
+            guard let ep = cfg.endpoints.first(where: { $0.id == e.endpointID }), ep.enabled, let event = WebhookEvent(rawValue: e.event),
+                  ep.subscribes(to: event) else {
+                outbox.cancel(id: e.id, reason: "endpoint_changed", at: now()); summary.cancelled += 1; continue
+            }
+            if e.resource == WebhookPermit.Resource.dictation.rawValue, !dictationsAllowed {
+                outbox.cancel(id: e.id, reason: "access_revoked", at: now()); summary.cancelled += 1; continue
+            }
+            work.append((due, ep, event))
+        }
+        let results = await withTaskGroup(of: (String, WebhookDeliveryResult).self) { group in
+            for (due, ep, event) in work {
+                group.addTask { (due.entry.id, await self.attempt(ep, deliveryID: due.entry.id, event: event, body: due.body)) }
+            }
+            var out: [String: WebhookDeliveryResult] = [:]
+            for await (id, r) in group { out[id] = r }
+            return out
+        }
+        for (due, _, _) in work {
+            guard let r = results[due.entry.id] else { continue }
+            if r.ok, let code = r.httpCode {
+                outbox.markDelivered(id: due.entry.id, httpCode: code, at: now()); summary.delivered += 1
+            } else if outbox.markFailure(id: due.entry.id, httpCode: r.httpCode, error: r.error ?? "unknown", at: now()) == .dead {
+                summary.dead += 1
+            } else {
+                summary.retrying += 1
+            }
+        }
+        return summary
+    }
+
+    /// Testereignis direkt an einen Endpunkt (auch ausgeschaltet), ohne Outbox und ohne Inhalt
+    public func sendTestEvent(to endpointID: String) async -> WebhookDeliveryResult {
+        let cfg = config()
+        guard let ep = cfg.endpoints.first(where: { $0.id == endpointID }) else { return WebhookDeliveryResult(ok: false, error: "endpoint_unknown") }
+        let envelope = WebhookEnvelope(eventID: UUID().uuidString.lowercased(), event: .test, occurredAt: now().formatted(.iso8601),
+                                       sourceDevice: cfg.sourceDevice, resourceID: ep.id, payloadMode: .idOnly,
+                                       data: ["resource": .string("test")])
+        guard let body = try? envelope.body() else { return WebhookDeliveryResult(ok: false, error: "encode_failed") }
+        return await attempt(ep, deliveryID: UUID().uuidString.lowercased(), event: .test, body: body)
+    }
+
+    /// Ein Sendeversuch: Ziel prüfen, DNS gegen die Sperrliste prüfen, Secret holen (fail-closed), signieren, senden
+    func attempt(_ ep: WebhookEndpoint, deliveryID: String, event: WebhookEvent, body: Data) async -> WebhookDeliveryResult {
+        func fail(_ code: String, _ http: Int? = nil) -> WebhookDeliveryResult { WebhookDeliveryResult(ok: false, httpCode: http, error: code) }
+        guard case .success(let target) = WebhookTargetValidator.validate(ep.url) else { return fail("target_rejected") }
+        guard let secret = secrets.usableSecret(for: ep.secretRef) else { return fail("secret_missing") }
+        if target.needsResolution {
+            let addresses = resolver(target.host)
+            if addresses.isEmpty { return fail("dns_failed") }
+            if addresses.contains(where: WebhookTargetValidator.isBlocked) { return fail("target_blocked") }
+        }
+        let ts = Int(now().timeIntervalSince1970)
+        let request = WebhookRequest(url: target.url, headers: [
+            "Content-Type": "application/json; charset=utf-8", "User-Agent": "Tell-Webhooks/1",
+            "X-Tell-Event": event.rawValue, "X-Tell-Delivery": deliveryID, "X-Tell-Timestamp": String(ts),
+            "X-Tell-Signature-256": WebhookSigner.signature(secret: secret, timestamp: ts, body: body),
+        ], body: body)
+        do {
+            let code = try await transport.send(request).statusCode
+            switch code {
+            case 200..<300: return WebhookDeliveryResult(ok: true, httpCode: code)
+            case 300..<400: return fail("redirect_blocked", code)
+            default: return fail("http_\(code)", code)
+            }
+        } catch WebhookTransportError.timeout {
+            return fail("timeout")
+        } catch WebhookTransportError.blockedTarget {
+            return fail("target_blocked")
+        } catch {
+            return fail("network_error")
+        }
+    }
+}

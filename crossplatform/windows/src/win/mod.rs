@@ -13,9 +13,11 @@ pub mod audio;
 pub mod app_window;
 pub mod autostart;
 pub mod os;
+pub mod powerwatch;
 pub mod selftest;
 pub mod ui;
 pub mod update;
+pub mod winhttp;
 pub mod video_clip;
 
 use crate::hud::chord_label;
@@ -92,6 +94,10 @@ fn cli(args: &[String], layout: &Layout) -> i32 {
         return crate::mcp::run_cli(&layout.home, &args[2..]);
     }
     attach_console();
+    if args[1] == "win-rpc-probe" {
+        // Läuft bis zum Ende der Prüfung und schreibt selbst; kein gebündeltes stdout am Ende
+        return rpc_probe(args, layout);
+    }
     let (code, stdout, stderr) = if args[1] == "win-render-hud" {
         // Offscreen-Bögen der Pille und der Tray-Symbole (Sichtprüfung gegen Tell macOS, ohne Fenster)
         let out = args.get(2).map(std::path::PathBuf::from).unwrap_or_else(|| std::path::PathBuf::from("tell-win-hud-ref"));
@@ -106,7 +112,7 @@ fn cli(args: &[String], layout: &Layout) -> i32 {
         // Headless-Gegenstück zum Menüpunkt „Nach Updates suchen“ (für die E2E-Prüfung und Skripte)
         match crate::feed::explicit(args, crate::feed::OVERRIDES) {
             Err(e) => (2, serde_json::json!({"ok": false, "error": {"code": "feed_locked", "message": e}}).to_string() + "\n", String::new()),
-            Ok(source) => match update::check_and_download(source.as_deref()) {
+            Ok(source) => match update::check_and_download(source.as_deref(), &crate::updater::Reporter::none()) {
                 Ok(c) => {
                     let (state, version) = match c {
                         update::Checked::NotPackaged => ("not_packaged", String::new()),
@@ -492,16 +498,31 @@ fn hotkey_thread(layout: Layout, jobs: Sender<Job>, slot: EngineSlot, gate: Arc<
     }
 }
 
+/// Der eine Update-Lauf des Prozesses: Menüpunkt, Tages-Timer und Oberfläche teilen ihn (höchstens eine Suche zur Zeit)
+fn update_job() -> crate::updater::UpdateJob {
+    static JOB: std::sync::OnceLock<crate::updater::UpdateJob> = std::sync::OnceLock::new();
+    JOB.get_or_init(crate::updater::UpdateJob::new).clone()
+}
+
+/// Suche samt Download; jeder Fehler steht ungekürzt in `tell.log`, die Oberfläche bekommt eine bereinigte Kurzfassung
+fn run_update(home: &Path, reporter: &crate::updater::Reporter) -> Result<update::Checked, String> {
+    update::check_and_download(None, reporter).inspect_err(|e| log(home, &format!("Update: {e}")))
+}
+
 /// Installierte Fassung: eine Minute nach dem Start und dann täglich nach Updates sehen. Die Portable-Fassung geht nie von
 /// selbst ins Netz, dort sucht nur der Menüpunkt.
 fn update_thread(home: std::path::PathBuf) {
     std::thread::sleep(Duration::from_secs(60));
     loop {
-        match update::check_and_download(None) {
-            Ok(update::Checked::Downloaded(v)) => ui::notify(&format!("Tell {v} ist geladen und wird beim nächsten Start installiert."), true),
-            Ok(_) => {}
-            Err(e) => log(&home, &format!("Update: {e}")),
-        }
+        let h = home.clone();
+        // Läuft schon eine Suche (Menüpunkt, Oberfläche), überspringt der Tages-Timer diese Runde
+        update_job().start(move |reporter| {
+            let outcome = run_update(&h, reporter);
+            if let Ok(update::Checked::Downloaded(v)) = &outcome {
+                ui::notify(&format!("Tell {v} ist geladen und wird beim nächsten Start installiert."), true);
+            }
+            outcome
+        });
         std::thread::sleep(Duration::from_secs(24 * 3600));
     }
 }
@@ -526,20 +547,22 @@ fn on_menu(action: ui::MenuAction, layout: &Layout, jobs: &Sender<Job>) {
         }
         ui::MenuAction::CatchUp => queue(jobs, Job::CatchUp),
         ui::MenuAction::CheckUpdates => {
-            ui::notify("Suche nach Updates …", false);
             let home = layout.home.clone();
-            std::thread::spawn(move || {
-                let text = match update::check_and_download(None) {
+            let started = update_job().start(move |reporter| {
+                ui::notify("Suche nach Updates …", false);
+                let outcome = run_update(&home, reporter);
+                let text = match &outcome {
                     Ok(update::Checked::Downloaded(v)) => format!("Tell {v} ist geladen und wird beim nächsten Start installiert."),
                     Ok(update::Checked::UpToDate(v)) => format!("Tell {v} ist aktuell."),
                     Ok(update::Checked::NotPackaged) => "Diese Kopie von Tell stammt nicht aus einem Installationspaket und aktualisiert sich nicht selbst.".into(),
-                    Err(e) => {
-                        log(&home, &format!("Update: {e}"));
-                        "Die Update-Suche ist fehlgeschlagen. Bitte später noch einmal versuchen.".into()
-                    }
+                    Err(e) => format!("Die Update-Suche ist fehlgeschlagen: {}", crate::updater::sanitize_detail(e)),
                 };
                 ui::notify(&text, false);
+                outcome
             });
+            if !started {
+                ui::notify("Die Update-Suche läuft bereits.", false);
+            }
         }
         ui::MenuAction::Quit => ui::quit(),
     }
@@ -591,6 +614,65 @@ fn already_running(home: &Path) -> bool {
         }
     }
     false
+}
+
+/// Der RPC-Kern der App samt Erweiterungen (Meetings, Sync, Clips) mit der echten Windows-Plattform. Tray-App und
+/// `win-rpc-probe` bauen ihn gleich auf; zurück kommt zusätzlich die Meeting-Erweiterung für den Call-Hinweis.
+fn build_app(layout: &Layout, jobs: &Sender<Job>, slot: &EngineSlot) -> (crate::server::App, Arc<crate::extensions::MeetingsExtension>) {
+    let platform = Arc::new(RpcPlatform { layout: layout.clone(), jobs: jobs.clone(), slot: slot.clone() });
+    let meetings = Arc::new(crate::extensions::MeetingsExtension::new(&layout.home, Arc::new(WinMeetingLauncher { slot: slot.clone() })));
+    let extensions = crate::server::Extensions {
+        meetings: Some(meetings.clone()),
+        sync: Some(Arc::new(crate::extensions::SyncExtension::new(&layout.home, Arc::new(WinSyncRunner)))),
+        clips: Some(Arc::new(crate::extensions::ClipsExtension::new(&layout.home, Arc::new(WinClipRuntime { slot: slot.clone() })))),
+    };
+    (crate::server::App::new(&layout.home, platform, extensions), meetings)
+}
+
+/// `tell.exe win-rpc-probe <Portdatei> [--load-model] [--max-seconds N]`: der echte RPC-Server der App (`Server::start`, echte
+/// `RpcPlatform`, dieselben Erweiterungen) ohne Tray, Pille, Hotkey und Mikrofon, für die headless E2E-Prüfung auf dem
+/// Windows-Runner. Bindet nur `127.0.0.1` (freier Port) und schreibt `{"url","pid"}` atomar in die Portdatei; das
+/// Sitzungs-Token steht wie in der App nur im ausgelieferten HTML von `GET /`, nie in einer Datei. Mit `--load-model` lädt
+/// die Probe das Sprachmodell wie die App (für eine ehrliche Ruhe-Messung). Aufträge der Wiederherstellung werden hier
+/// nicht abgearbeitet. Endet nach `--max-seconds` (Standard 1800) oder wenn der Prozess beendet wird.
+fn rpc_probe(args: &[String], layout: &Layout) -> i32 {
+    let fail = |text: String| -> i32 {
+        let _ = writeln!(std::io::stderr(), "win-rpc-probe: {text}");
+        1
+    };
+    let Some(portfile) = args.get(2).filter(|a| !a.starts_with("--")).map(std::path::PathBuf::from) else {
+        return fail("Aufruf: tell.exe win-rpc-probe <Portdatei> [--load-model] [--max-seconds N]".into());
+    };
+    let max_seconds = args.windows(2).find(|w| w[0] == "--max-seconds").and_then(|w| w[1].parse::<u64>().ok()).unwrap_or(1800);
+    let paths = Paths::new(&layout.home);
+    if let Err(e) = std::fs::create_dir_all(paths.recordings()) {
+        return fail(format!("Datenordner nicht anlegbar: {e}"));
+    }
+    let (jobs, job_rx) = channel::<Job>();
+    // Niemand arbeitet Aufträge ab; der Empfänger bleibt offen, damit `POST /api/history/recover` nicht an einem toten Kanal scheitert
+    std::thread::spawn(move || job_rx.into_iter().for_each(drop));
+    let slot: EngineSlot = Arc::default();
+    let (app, _meetings) = build_app(layout, &jobs, &slot);
+    let server = match crate::server::Server::start(app) {
+        Ok(s) => s,
+        Err(e) => return fail(format!("Server startet nicht: {e}")),
+    };
+    if args.iter().any(|a| a == "--load-model") {
+        let (layout, slot) = (layout.clone(), slot.clone());
+        std::thread::spawn(move || match load_engine(&layout, &Config::load(&Paths::new(&layout.home).config())) {
+            Ok(engine) => *slot.lock().unwrap() = Some(engine),
+            Err(e) => log(&layout.home, &format!("win-rpc-probe: Modell: {e}")),
+        });
+    }
+    if let Some(dir) = portfile.parent().filter(|d| !d.as_os_str().is_empty()) {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let info = serde_json::json!({"url": server.url, "pid": std::process::id()});
+    if let Err(e) = tell_core::fsutil::write_atomic(&portfile, info.to_string().as_bytes()) {
+        return fail(format!("Portdatei nicht schreibbar: {e}"));
+    }
+    std::thread::sleep(Duration::from_secs(max_seconds));
+    0
 }
 
 pub fn main() -> i32 {
@@ -650,6 +732,8 @@ pub fn main() -> i32 {
     log(&layout.home, &format!("Start {} ({})", env!("CARGO_PKG_VERSION"), layout.mode.as_str()));
 
     let config = Config::load(&paths.config());
+    // offene Webhook-Zustellungen nach einem Neustart weiterführen (ohne Outbox ein einziger Dateizugriff)
+    tell_core::webhooks::resume(&layout.home);
     let pending = RecordingStore::new(paths.recordings()).recover().map(|p| p.len()).unwrap_or(0);
     let key = Chord::parse(&config.string("trigger.primary")).map(|c| chord_label(c.tokens())).unwrap_or_default();
 
@@ -658,24 +742,7 @@ pub fn main() -> i32 {
     let delivery_slot = slot.clone();
     let gate: Arc<DecodeGate> = Arc::default();
     let delivery_gate = gate.clone();
-    let platform = Arc::new(RpcPlatform { layout: layout.clone(), jobs: jobs.clone(), slot: slot.clone() });
-    let meetings = Arc::new(crate::extensions::MeetingsExtension::new(
-        &layout.home,
-        Arc::new(WinMeetingLauncher { slot: slot.clone() }),
-    ));
-    let call_meetings = meetings.clone();
-    let extensions = crate::server::Extensions {
-        meetings: Some(meetings),
-        sync: Some(Arc::new(crate::extensions::SyncExtension::new(
-            &layout.home,
-            Arc::new(WinSyncRunner),
-        ))),
-        clips: Some(Arc::new(crate::extensions::ClipsExtension::new(
-            &layout.home,
-            Arc::new(WinClipRuntime { slot: slot.clone() }),
-        ))),
-    };
-    let app = crate::server::App::new(&layout.home, platform, extensions);
+    let (app, call_meetings) = build_app(&layout, &jobs, &slot);
     let open_on_start = !app.onboarding_done();
     let server = match crate::server::Server::start(app) {
         Ok(s) => s,
@@ -811,16 +878,14 @@ impl crate::server::Platform for RpcPlatform {
     fn set_autostart(&self, on: bool) -> Result<(), crate::server::RpcError> {
         autostart::set(on).map_err(|e| crate::server::RpcError::failed(e.to_string()))
     }
-    fn update(&self) -> crate::server::RpcResult {
-        update::check_and_download(None)
-            .map(|c| match c {
-                update::Checked::NotPackaged => serde_json::json!({"state":"notPackaged"}),
-                update::Checked::UpToDate(v) => serde_json::json!({"state":"upToDate","version":v}),
-                update::Checked::Downloaded(v) => {
-                    serde_json::json!({"state":"downloaded","version":v})
-                }
-            })
-            .map_err(crate::server::RpcError::failed)
+    fn update_job(&self) -> Option<crate::updater::UpdateJob> {
+        Some(update_job())
+    }
+    fn update_run(&self, reporter: &crate::updater::Reporter) -> Result<update::Checked, String> {
+        run_update(&self.layout.home, reporter)
+    }
+    fn theme_changed(&self) {
+        ui::theme_changed();
     }
     fn hud_preview(&self) -> crate::server::RpcResult {
         ui::preview();

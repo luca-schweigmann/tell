@@ -1,6 +1,7 @@
 import AVFoundation
 import AppKit
 import Foundation
+import TellClips
 import TellCore
 import TellMeetings
 
@@ -55,6 +56,23 @@ final class MeetingsController: ObservableObject {
     /// rechte Schublade (300 pt): Transkript auf Abruf oder der Follow-up-Entwurf; standardmäßig zu
     enum Drawer: Equatable { case transcript, followUp }
     enum ExportState: Equatable { case idle, done(URL), failed(String) }
+    enum VideoState: Equatable {
+        case off
+        case starting
+        /// kein eindeutiges Call-Fenster: Mensch wählt (Liste in `videoChoices`)
+        case needsWindow
+        case recording(window: String)
+        /// Video ging nicht (Freigabe fehlt, Fenster weg, …); das Meeting läuft weiter
+        case failed(String)
+        var isRecording: Bool { if case .recording = self { true } else { false } }
+        var isActive: Bool { switch self { case .starting, .needsWindow, .recording: true; default: false } }
+    }
+    struct VideoInfo: Equatable {
+        var bytes: Int64
+        var expiresAt: Date?
+        var canExportToClips: Bool
+        var lockReason: String?
+    }
 
     typealias Transcribe = @Sendable ([Int16]) async throws -> String
     typealias MakeCapture = @MainActor (_ mic: any TrackSink, _ system: any TrackSink) throws -> any MeetingCapture
@@ -65,7 +83,7 @@ final class MeetingsController: ObservableObject {
     @Published private(set) var session = MeetingSessionState()
     @Published var mode: RecordingMode = .memoryOnlyTranscript {
         // „Mit Audio“ gewählt: Platz sofort prüfen, damit die Warnung vor dem Start steht (P0 #8)
-        didSet { if mode == .consentAudio && !isRecording { disk = DiskSpace.evaluate(diskFree()) } }
+        didSet { if mode.keepsAudio && !isRecording { disk = DiskSpace.evaluate(diskFree()) } }
     }
     @Published private(set) var summary: MeetingSummary?
     @Published private(set) var summarizing = false
@@ -126,6 +144,12 @@ final class MeetingsController: ObservableObject {
     @Published private(set) var playingFrom: Double?
     /// Beleg-Karte im Dokument (Klick auf Zeile oder Zahl), nil = zu
     @Published private(set) var evidenceFocus: EvidenceFocus?
+    /// Meeting-Video (opt-in, nur mit `mode == .consentVideo`): Zustand für Kopf und Video-Zeile
+    @Published private(set) var videoState: VideoState = .off
+    /// Fenster zur Auswahl, wenn kein Call-Fenster eindeutig war (nie ein stilles Vollbild)
+    @Published private(set) var videoChoices: [CallWindowCandidate] = []
+    /// Fertiges Video des offenen Meetings (Größe, Ablauf) für die Karte, nil = keins auf der Platte
+    @Published private(set) var videoInfo: VideoInfo?
     /// Pegel je Spur für die Mini-Pegel im Kopf (vom Audio-Thread geschrieben, von der Ansicht gelesen)
     let micLevel = MeetingLevel()
     let systemLevel = MeetingLevel()
@@ -167,6 +191,16 @@ final class MeetingsController: ObservableObject {
     var playAudio: @MainActor (URL, Double) -> Bool = MeetingsController.playFromDisk
     /// Datei und Sekunde in der Datei zur Meeting-Sekunde einer Spur (Zeitachse neben der WAV)
     var audioLocation: @MainActor (Meeting, AudioSource, Double) -> (url: URL, offset: Double)? = MeetingsController.consentAudioLocation
+    /// Fenster-Liste für das Meeting-Video (Selftest und Render: Attrappe, nie ScreenCaptureKit)
+    var listVideoWindows: () async throws -> [CallWindowCandidate] = { try await ScreenCaptureWindowSource.listWindows() }
+    /// Video-Aufnahme anlegen (Selftest: Attrappe)
+    var makeVideoRecorder: @MainActor (URL, CallWindowCandidate, MeetingVideoAudioTap, MeetingVideoAudioTap) throws -> MeetingVideoRecorder = {
+        try MeetingVideoRecorder(directory: $0, window: $1, tapMic: $2, tapSystem: $3)   // echte Quelle: ScreenCaptureKit
+    }
+    /// Clip-Speicher für „In TellClips öffnen“ (Selftest: Temp-Ordner)
+    var clipStore: ClipStore = .standard
+    /// Clip aus dem Meeting-Video ist im Verlauf (Verlauf neu laden)
+    var onClipImported: (ClipPackage) -> Void = { _ in }
     /// ⌘Q wartet höchstens so lange auf die laufende Erkennung und den RAM-Puffer, der Rest bleibt als Lücke sichtbar
     var terminationLimit: Double = 8
 
@@ -175,6 +209,14 @@ final class MeetingsController: ObservableObject {
     private var micBuffer: MemoryOnlyAudioBuffer?
     private var systemBuffer: MemoryOnlyAudioBuffer?
     private var spools: [ConsentAudioSink] = []
+    private let videoTapMic = MeetingVideoAudioTap(source: .microphone)
+    private let videoTapSystem = MeetingVideoAudioTap(source: .system)
+    private var videoRecorder: MeetingVideoRecorder?
+    private var videoStartTask: Task<Void, Never>?
+    /// Call-App, die beim Start erkannt war (Hinweis für die Fenster-Wahl)
+    private var videoHintBundle: String?
+    /// Modus vor dem Video-Opt-in, damit „Video aus“ zurückführt (Text oder Audio)
+    private var modeBeforeVideo: RecordingMode = .memoryOnlyTranscript
     private var pump: Task<Void, Never>?
     private var journal: Task<Void, Never>?
     private var watchdog: Task<Void, Never>?
@@ -252,6 +294,7 @@ final class MeetingsController: ObservableObject {
             NSLog("Tell Meetings: Nacharbeit für %@ noch offen (%@)", left.key, left.value.failed.map(\.rawValue).joined(separator: ", "))
         }
         let r = archiveStore.recover(except: isRecording ? meeting?.id : nil)
+        sweepExpiredVideos()
         reloadArchive()
         // fertige Meetings in die Datenbank ihres Profils (idempotent, schreibt nur Änderungen). Offene Nacharbeit
         // (Schützen, Sync-Löschen) bleibt draußen: ein altes Privat-Journal käme sonst zurück nach `tell.db`.
@@ -327,6 +370,8 @@ final class MeetingsController: ObservableObject {
         exportState = .idle
         problem = nil
         protectionPending = nil
+        videoState = .off; videoChoices = []; videoInfo = nil
+        if mode.recordsVideo { mode = modeBeforeVideo }   // Video ist nie vorbelegt: jedes Meeting entscheidet neu
         noticeCopiedAt = nil
         noteIDs = []; noteStamps = [:]; noteCounter = 0; segmentCounter = 0
         visibleSegments = []
@@ -374,6 +419,7 @@ final class MeetingsController: ObservableObject {
                 guard commit() else { holdUnsaved(Self.leaveUnsavedNotice); return }
             } else if journalWriter.saveNow(m, archive: archiveStore) { mirror(m) }
         }
+        sweepExpiredVideos()
         reloadArchive()
         screen = .list
     }
@@ -423,7 +469,7 @@ final class MeetingsController: ObservableObject {
         stopPlayback()
         cancelRetranscribe()
         meeting = nil
-        audioAvailable = false; audioSummary = .none
+        audioAvailable = false; audioSummary = .none; videoInfo = nil
         session = MeetingSessionState()
         summary = nil
         focusedSegment = nil
@@ -484,6 +530,11 @@ final class MeetingsController: ObservableObject {
         }
         meeting = m
         defaults.set(p.rawValue, forKey: "meetingsProfile")
+        // POINT/Kunde: kein Video. Vor dem Start fällt der Opt-in zurück, im Meeting endet das Video sofort (Datei bleibt lokal)
+        if !p.allowsMeetingVideo {
+            if !isRecording, !isFinished, mode.recordsVideo { mode = modeBeforeVideo }
+            if isRecording, videoState.isActive { Task { await finishVideo(reason: "Das Profil \(p.shortTitle) erlaubt kein Bild.") } }
+        }
         guard isRecording || isFinished, from != m.profile else { return }
         if isRecording { m.notes = notes }
         markDirty()
@@ -559,12 +610,18 @@ final class MeetingsController: ObservableObject {
             let given = channel != nil ? now() : noticeCopiedAt
             let by: ConsentRecord.Channel = channel ?? (noticeCopiedAt != nil ? .chat : .none)
             consent = ConsentRecord(mode: .memoryOnlyTranscript, givenAt: given, by: by, noticeText: noticeText)
-        case .consentAudio:
-            consent = ConsentRecord(mode: .consentAudio, givenAt: channel == nil ? nil : now(), by: channel ?? .none, noticeText: noticeText)
+        case .consentAudio, .consentVideo:
+            consent = ConsentRecord(mode: mode, givenAt: channel == nil ? nil : now(), by: channel ?? .none, noticeText: noticeText)
         }
         var s = session
         do { try s.userStarted(consent: consent) } catch {
-            problem = "Mit Audio geht nur, wenn alle zugestimmt haben."
+            problem = consent.mode.recordsVideo ? "Mit Bild und Ton geht nur, wenn alle zugestimmt haben."
+                                                : "Mit Audio geht nur, wenn alle zugestimmt haben."
+            return false
+        }
+        // Video nie in Profilen ohne Video-Erlaubnis (POINT/Kunde): kein stilles Herabstufen, der Start wird abgelehnt
+        if consent.mode.recordsVideo, !m.profile.allowsMeetingVideo {
+            problem = "Video gibt es nur im Profil Standard. \(m.profile.shortTitle) bleibt ohne Bild."
             return false
         }
         guard recognitionReady() else {
@@ -574,7 +631,7 @@ final class MeetingsController: ObservableObject {
         // P0 #8: vor dem Start Platz für Journal (und Audio) prüfen
         disk = DiskSpace.evaluate(diskFree())
         if case .critical(let b) = disk {
-            problem = consent.mode == .consentAudio
+            problem = consent.mode.keepsAudio
                 ? "Zu wenig Speicher für Audio (\(DiskSpace.label(b))). Wähle Nur Text oder mach Platz frei."
                 : "Speicher fast voll (\(DiskSpace.label(b))). Mach Platz frei, damit Notizen gesichert werden."
             return false
@@ -584,13 +641,15 @@ final class MeetingsController: ObservableObject {
         let mMeter = TrackMeter(startedAt: t0), sMeter = TrackMeter(startedAt: t0)
         var micSink: any TrackSink = mic, systemSink: any TrackSink = system
         spools = []
-        if consent.mode == .consentAudio {
+        if consent.mode.keepsAudio {
             do {
                 let dir = Self.audioDirectory(profile: m.profile, meetingID: m.id)
                 let a = try ConsentAudioSink(directory: dir.appendingPathComponent("mic", isDirectory: true), consent: consent)
                 let b = try ConsentAudioSink(directory: dir.appendingPathComponent("system", isDirectory: true), consent: consent)
                 spools = [a, b]
                 micSink = TeeSink(mic, a); systemSink = TeeSink(system, b)
+                // Zweig für das Video: tut nichts, bis ein Video läuft
+                if consent.mode.recordsVideo { micSink = TeeSink(micSink, videoTapMic); systemSink = TeeSink(systemSink, videoTapSystem) }
             } catch {
                 problem = "Audio-Ordner ließ sich nicht anlegen."
                 return false
@@ -613,6 +672,8 @@ final class MeetingsController: ObservableObject {
         m.consent = consent
         m.startedAt = now()
         m.endedAt = nil
+        m.clearVideo()
+        m.videoRetentionDays = consent.mode.recordsVideo ? MeetingVideo.defaultRetentionDays : nil
         meeting = m
         session = s
         capture = cap
@@ -622,6 +683,10 @@ final class MeetingsController: ObservableObject {
         liveSignal = false
         callSilent = false
         problem = nil
+        videoInfo = nil
+        videoState = .off
+        videoChoices = []
+        videoHintBundle = suggestion?.bundleID
         // der Termin, zu dem gerade mitgeschrieben wird, meldet sich nach dem Stopp nicht noch einmal
         if let e = upcomingEvent { dismissedEvents.insert(e.id) }
         upcomingEvent = nil
@@ -653,6 +718,8 @@ final class MeetingsController: ObservableObject {
                 if self.dirtySince != nil { self.commitInBackground() }
             }
         }
+        // Video: Meeting läuft schon; Fehler hier betreffen nur das Video
+        if consent.mode.recordsVideo { beginVideo() }
         // eigener Takt, unabhängig von der Erkennung (die kann hängen)
         watchdog = Task { [weak self] in
             while !Task.isCancelled {
@@ -661,6 +728,7 @@ final class MeetingsController: ObservableObject {
                 self.checkTracks()
             }
         }
+        if let started = meeting { WebhookService.shared.emitMeeting(started, event: .meetingStarted) }
         return true
     }
 
@@ -689,6 +757,7 @@ final class MeetingsController: ObservableObject {
         journal?.cancel(); journal = nil
         watchdog?.cancel(); watchdog = nil
         capture?.stop()
+        await finishVideo(reason: nil)
         await finishRecognition(after: running, limit: drainLimit)
         micBuffer?.purge(); systemBuffer?.purge()
         micBuffer = nil; systemBuffer = nil
@@ -702,6 +771,7 @@ final class MeetingsController: ObservableObject {
         if deleteAfterStop.contains(m.id) { return finishStop(deleting: m) }
         m = meeting ?? m
         m.endedAt = now()
+        if m.hasVideo { m.attachVideo(finishedAt: m.endedAt ?? now()) }   // Ablauf zählt ab dem Ende (Profil von jetzt)
         m.markers += capture?.markers ?? []
         capture = nil
         m.notes = NoteParagraphs.notes(ids: noteIDs, stamps: noteStamps)
@@ -723,6 +793,12 @@ final class MeetingsController: ObservableObject {
         refreshShare()
         refreshAudioState()
         reloadArchive()
+        if let finished = meeting {
+            WebhookService.shared.emitMeeting(finished, event: .meetingCompleted)
+            if !finished.segments.isEmpty {
+                WebhookService.shared.emitMeeting(finished, event: .transcriptReady)
+            }
+        }
     }
 
     /// Während des Stopps gelöscht: Aufnahme-Reste abräumen, nichts mehr sichern, dann wie von Hand löschen
@@ -1054,7 +1130,7 @@ final class MeetingsController: ObservableObject {
     /// Speicher-Zeile für die Kopfleiste: vor dem Start nur bei „Mit Audio“, während der Aufnahme immer
     var diskNotice: (text: String, urgent: Bool)? {
         let audio: Bool
-        if isRecording { audio = !spools.isEmpty && !audioHalted } else if !isFinished && mode == .consentAudio { audio = true } else { return nil }
+        if isRecording { audio = !spools.isEmpty && !audioHalted } else if !isFinished && mode.keepsAudio { audio = true } else { return nil }
         guard let t = DiskSpace.notice(disk, recordingAudio: audio || audioHalted) else { return nil }
         if case .critical = disk { return (t, true) }
         return (t, false)
@@ -1238,7 +1314,7 @@ final class MeetingsController: ObservableObject {
     /// Profil in Worten (einheitliche Datenschutz-Sprache: Standard vs. Lokal)
     var profileWords: String {
         var w = profile.unifiedTitle
-        if mode == .consentAudio { w += ", Audio wird behalten" }
+        if mode.recordsVideo { w += ", Bild und Ton werden behalten" } else if mode == .consentAudio { w += ", Audio wird behalten" }
         return w
     }
 
@@ -1339,7 +1415,8 @@ final class MeetingsController: ObservableObject {
     /// Audio-Stand neu lesen: beim Öffnen, nach dem Stopp, nach dem Schützen (Ordner zieht um), nach dem Nachtragen.
     /// Liest nur Verzeichnis und WAV-Köpfe, einmal je Anlass.
     func refreshAudioState() {
-        guard let m = meeting, m.consent.mode == .consentAudio, !isRecording else {
+        refreshVideoInfo()
+        guard let m = meeting, m.consent.mode.keepsAudio, !isRecording else {
             audioAvailable = false; audioSummary = .none; return
         }
         audioAvailable = audioFile(m, .microphone) != nil || audioFile(m, .system(process: nil)) != nil
@@ -1369,7 +1446,7 @@ final class MeetingsController: ObservableObject {
     /// Rückgabe: neue Segmente, nil = nichts gemacht.
     @discardableResult
     func retranscribeFromAudio() async -> Int? {
-        guard let m = meeting, isFinished, !finishing, m.consent.mode == .consentAudio else { return nil }
+        guard let m = meeting, isFinished, !finishing, m.consent.mode.keepsAudio else { return nil }
         // ein abgebrochener Lauf übernimmt noch sein Teilergebnis: nie zwei Läufe auf demselben Stand
         guard retranscribeTask == nil else {
             if retranscribingMeetingID != m.id { problem = "Das vorige Nachtragen endet gerade. Gleich kannst du es erneut versuchen." }
@@ -1641,5 +1718,195 @@ final class MeetingsController: ObservableObject {
         if text.contains("Process Tap") { return "Systemaudio fehlt. Erlaube Tell die Systemaudioaufnahme in den Datenschutz-Einstellungen." }
         if text.contains("561017449") || text.lowercased().contains("microphone") { return "Mikrofon ist nicht freigegeben." }
         return "Aufnahme ging nicht: \(error.localizedDescription)"
+    }
+}
+
+
+// MARK: - Meeting-Video (opt-in, nur das Call-Fenster, lokal)
+
+extension MeetingsController {
+    var videoOptIn: Bool { mode.recordsVideo }
+    /// Profile ohne Netz-Allowlist (POINT, Kunde) filmen nie
+    var canRecordVideo: Bool { profile.allowsMeetingVideo }
+
+    /// Opt-in vor dem Start (Standard AUS, nie Auto-Start). Video braucht Ton mit Einwilligung: der Modus wird `consentVideo`.
+    func setVideoOptIn(_ on: Bool) {
+        guard !isRecording, !isFinished else { return }
+        if on {
+            guard profile.allowsMeetingVideo else {
+                problem = "Video gibt es nur im Profil Standard. \(profile.shortTitle) bleibt ohne Bild."
+                return
+            }
+            if !mode.recordsVideo { modeBeforeVideo = mode }
+            mode = .consentVideo
+        } else if mode.recordsVideo {
+            mode = modeBeforeVideo
+        }
+    }
+
+    /// Fertiger Satz für den Call-Chat (Bild und Ton), 1 Klick; zählt als Einwilligung per Chat im Protokoll
+    var videoNoticeText: String {
+        ConsentNotice.chatText(mode: .consentVideo, profile: profile, videoRetentionDays: meeting?.videoRetentionDays ?? MeetingVideo.defaultRetentionDays)
+    }
+
+    func copyVideoNotice(to pb: NSPasteboard = .general) {
+        pb.clearContents()
+        pb.setString(videoNoticeText, forType: .string)
+        noticeCopiedAt = now()
+    }
+
+    /// Fenster suchen und starten. Eindeutiges Call-Fenster: sofort; sonst `needsWindow` mit Liste. Nie Vollbild.
+    func beginVideo() {
+        guard isRecording, let m = meeting, m.consent.mode.recordsVideo, m.profile.allowsMeetingVideo, videoRecorder == nil else { return }
+        videoStartTask?.cancel()
+        videoState = .starting
+        videoStartTask = Task { [weak self] in await self?.resolveVideoWindow() }
+    }
+
+    private func resolveVideoWindow() async {
+        do {
+            let all = try await listVideoWindows()
+            guard isRecording, !Task.isCancelled else { return }
+            switch CallWindowPolicy.pick(from: all, preferredBundleID: videoHintBundle, excluding: Bundle.main.bundleIdentifier) {
+            case .window(let w): await startVideo(window: w)
+            case .choose(let list): videoChoices = list; videoState = .needsWindow
+            case .none: videoState = .failed("Kein Fenster gefunden. Öffne den Call und suche erneut.")
+            }
+        } catch {
+            videoFailed(error)
+        }
+    }
+
+    func chooseVideoWindow(_ w: CallWindowCandidate) {
+        guard isRecording, videoRecorder == nil else { return }
+        videoStartTask?.cancel()
+        videoStartTask = Task { [weak self] in await self?.startVideo(window: w) }
+    }
+
+    private func startVideo(window w: CallWindowCandidate) async {
+        guard isRecording, let m = meeting, m.profile.allowsMeetingVideo, videoRecorder == nil else { return }
+        videoState = .starting
+        do {
+            let rec = try makeVideoRecorder(Self.audioDirectory(profile: m.profile, meetingID: m.id), w, videoTapMic, videoTapSystem)
+            rec.onInterrupted = { [weak self] reason in Task { @MainActor in await self?.finishVideo(reason: "Video beendet: \(reason). Das Aufgenommene ist gesichert.") } }
+            try await rec.start()
+            // während des Starts gestoppt oder Profil strenger: gar nicht erst behalten
+            guard isRecording, !Task.isCancelled, meeting?.profile.allowsMeetingVideo == true else { await rec.cancel(); return }
+            videoRecorder = rec
+            videoChoices = []
+            videoState = .recording(window: w.label)
+            announce("Video-Aufnahme läuft")
+        } catch {
+            videoFailed(error)
+        }
+    }
+
+    private func videoFailed(_ error: Error) {
+        NSLog("Tell Meetings: Video nicht gestartet (%@)", String(describing: error))
+        videoState = .failed(Self.describeVideo(error))
+    }
+
+    static func describeVideo(_ error: Error) -> String {
+        if let e = error as? MeetingVideoError { return e.description }
+        let text = "\(error)"
+        if text.contains("-3801") || text.lowercased().contains("declined") { return MeetingVideoError.noScreenPermission.description }
+        return "Video ging nicht: \(error.localizedDescription)"
+    }
+
+    /// Video beenden (Klick oder Meeting-Ende, Fenster zu, Profil strenger). Datei wird `video.mp4`, Ablauf zählt ab jetzt.
+    /// Das Meeting bleibt davon unberührt.
+    func finishVideo(reason: String?) async {
+        videoStartTask?.cancel(); videoStartTask = nil
+        guard let rec = videoRecorder else {
+            if videoState.isActive { videoState = .off }
+            videoChoices = []
+            return
+        }
+        videoRecorder = nil
+        do {
+            let f = try await rec.finish()
+            meeting?.attachVideo(retentionDays: meeting?.videoRetentionDays, finishedAt: now())
+            markDirty()
+            videoState = .off
+            if let why = reason ?? f.interruption { problem = why }
+            announce("Video gespeichert")
+        } catch {
+            NSLog("Tell Meetings: Video nicht gespeichert (%@)", String(describing: error))
+            videoState = .failed("Das Video ließ sich nicht speichern. Text und Ton sind gesichert.")
+        }
+    }
+
+    func stopVideo() { Task { await finishVideo(reason: nil) } }
+
+    // MARK: Karte im fertigen Meeting
+
+    func refreshVideoInfo() {
+        guard let m = meeting, m.hasVideo, !isRecording,
+              let url = cleanup.videoURL(profile: m.profile, meetingID: m.id),
+              let size = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.size] as? NSNumber else { videoInfo = nil; return }
+        videoInfo = VideoInfo(bytes: size.int64Value, expiresAt: m.videoExpiresAt, canExportToClips: m.canExportVideoToClips,
+                              lockReason: m.profile.canExportVideoToClips ? nil : ClipSharePolicy(profile: m.profile).lockReason)
+    }
+
+    /// „Video jetzt löschen“: nur die Videodatei, Transkript, Notizen und Audio bleiben
+    @discardableResult
+    func deleteVideo() -> Bool {
+        guard var m = meeting, isFinished, !finishing, m.hasVideo else { return false }
+        let c = cleanup
+        var ok = c.removeVideoFiles(profile: m.profile, meetingID: m.id)
+        for p in MeetingPrivacyProfile.allCases where p != m.profile { ok = c.removeVideoFiles(profile: p, meetingID: m.id) && ok }
+        guard ok else { problem = "Das Video ließ sich nicht löschen."; return false }
+        m.clearVideo()
+        meeting = m
+        markDirty()
+        commit()
+        refreshVideoInfo()
+        announce("Video gelöscht")
+        return true
+    }
+
+    /// Fertiges Video als lokales Clip-Paket in TellClips. Gesperrte Profile (POINT/Kunde) werfen vor jedem Dateizugriff.
+    @discardableResult
+    func openMeetingVideoInClips(meetingID: String) async -> ClipPackage? {
+        guard let m = meeting?.id == meetingID ? meeting : archiveStore.meeting(meetingID) else {
+            problem = "Dieses Meeting gibt es auf diesem Mac nicht."
+            return nil
+        }
+        guard m.hasVideo else { problem = "Zu diesem Meeting liegt kein Video."; return nil }
+        guard m.profile.canExportVideoToClips else {
+            problem = ClipSharePolicy(profile: m.profile).lockReason ?? "Dieses Profil lässt kein Video in Clips zu."
+            return nil
+        }
+        guard let url = cleanup.videoURL(profile: m.profile, meetingID: m.id), FileManager.default.fileExists(atPath: url.path) else {
+            problem = "Die Videodatei liegt nicht mehr auf diesem Mac."
+            return nil
+        }
+        do {
+            let pkg = try await ClipVideoImport.importVideo(at: url, profile: m.profile, title: m.title.isEmpty ? "Meeting-Video" : m.title,
+                                                             createdAt: m.startedAt, store: clipStore)
+            problem = nil
+            onClipImported(pkg)
+            announce("Video ist in TellClips")
+            return pkg
+        } catch {
+            problem = (error as? ClipVideoImport.ImportError)?.description ?? "Video ließ sich nicht öffnen: \(error.localizedDescription)"
+            return nil
+        }
+    }
+
+    /// Abgelaufene Videos löschen (Start der App, Rückkehr zur Übersicht). Transkript und Notizen bleiben.
+    @discardableResult
+    func sweepExpiredVideos() -> MeetingCleanup.VideoSweep {
+        let running = isRecording || finishing ? meeting?.id : nil
+        let c = cleanup
+        let r = journalWriter.exclusive { c.sweepExpiredVideos(now: now(), except: running) }
+        if r.standardChanged { onSyncableChange() }
+        if r.partialsRemoved > 0 { NSLog("Tell Meetings: %d unvollständige Videos entfernt", r.partialsRemoved) }
+        if !r.failed.isEmpty { NSLog("Tell Meetings: %d abgelaufene Videos ließen sich nicht löschen, nächster Versuch folgt", r.failed.count) }
+        if let id = meeting?.id, r.removed.contains(id), running == nil {
+            meeting?.clearVideo()
+            refreshVideoInfo()
+        }
+        return r
     }
 }

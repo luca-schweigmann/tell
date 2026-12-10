@@ -1,7 +1,7 @@
 import Foundation
 
 /// Design-System-Lint im Selftest (Gate A, `outtrue`-Muster): liest dieselbe `design-lint.rules.json` wie der globale
-/// Lint-Skript des Design-Systems, leert Kommentare (und ohne `includeStrings` auch Strings) genau wie
+/// Hook (`~/.agents/scripts/swift-design-lint.py`), leert Kommentare (und ohne `includeStrings` auch Strings) genau wie
 /// das Skript und vergleicht mit der Ratchet-Baseline `lint/design-system-baseline.json`. Jede Meldung nennt den Fix.
 struct DesignLint {
     struct Rule: Decodable {

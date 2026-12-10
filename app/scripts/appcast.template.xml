@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Sparkle-2-Appcast-Vorlage für https://usetell.app/appcast.xml
+  Der öffentliche Build liest diesen Feed (docs/public-release.md, Abschnitt 4). sign_update immer mit dem Schlüsselbund-Konto app.usetell.Tell.
+
+  Platzhalter je Release:
+    {{VERSION}}        CFBundleShortVersionString, z. B. 3.9.0
+    {{BUILD}}          CFBundleVersion (steigt immer; danach entscheidet Sparkle, was neuer ist)
+    {{PUB_DATE}}       RFC 822, Ausgabe von:  LC_ALL=C date -u "+%a, %d %b %Y %H:%M:%S +0000"
+    {{LENGTH}}         Bytes des fertig gestempelten DMG (stat -f%z)
+    {{ED_SIGNATURE}}   Ausgabe von Sparkles sign_update für genau dieses DMG
+    {{NOTES_HTML}}     kurze Release-Notes als HTML
+
+  Sparkles generate_appcast kann Einträge, Länge und Signatur auch selbst erzeugen.
+-->
+<rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle">
+  <channel>
+    <title>Tell</title>
+    <link>https://usetell.app/appcast.xml</link>
+    <description>Updates für Tell</description>
+    <language>de</language>
+    <item>
+      <title>Tell {{VERSION}}</title>
+      <pubDate>{{PUB_DATE}}</pubDate>
+      <sparkle:version>{{BUILD}}</sparkle:version>
+      <sparkle:shortVersionString>{{VERSION}}</sparkle:shortVersionString>
+      <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+      <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+      <description><![CDATA[{{NOTES_HTML}}]]></description>
+      <enclosure url="https://usetell.app/download/Tell-{{VERSION}}-arm64.dmg"
+                 length="{{LENGTH}}"
+                 type="application/octet-stream"
+                 sparkle:edSignature="{{ED_SIGNATURE}}" />
+    </item>
+  </channel>
+</rss>

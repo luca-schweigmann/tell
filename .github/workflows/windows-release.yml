@@ -4,6 +4,10 @@
 #
 # Baut Tell für Windows x64 mit Spracherkennung, packt Setup.exe und portable.zip und fährt die Zero-Admin-E2E:
 # Installation, Selbsttest, echte Erkennung, Update und Deinstallation unter einem frisch angelegten Standardbenutzer.
+# Danach folgt die Live-Phase mit dem echten Release-Setup (dist/Tell-win-x64-Setup.exe, ohne test-update-feed): win-update
+# gegen den echten Feed, der echte RPC-Server (win-rpc-probe) mit nicht blockierender Update-Suche, Edge-Screenshots der
+# Oberfläche (Dark und Light), ein Loopback-Webhook mit geprüfter Signatur, tell history --json und die Leerlauf-Messung.
+# Beides läuft nur hier, nichts davon veröffentlicht etwas: Ergebnis, Messwerte und Screenshots liegen im Artefakt.
 name: Tell Windows (Build + Zero-Admin-E2E)
 
 on:
@@ -105,6 +109,9 @@ jobs:
           -UpdateFeed dist-e2e-next/updates
           -UpdateVersion $env:TELL_NEXT
           -ResultPath "$env:RUNNER_TEMP\e2e-result.json"
+          -ReleaseSetupExe dist/Tell-win-x64-Setup.exe
+          -LiveReportPath "$env:RUNNER_TEMP\e2e-live-report.json"
+          -ScreenshotDir "$env:RUNNER_TEMP\win-e2e-screenshots"
 
       - name: Ergebnis und Pakete sichern
         id: upload-unsigned
@@ -121,6 +128,8 @@ jobs:
             crossplatform/windows/dist/updates/
             crossplatform/windows/dist/winget/
             ${{ runner.temp }}/e2e-result.json
+            ${{ runner.temp }}/e2e-live-report.json
+            ${{ runner.temp }}/win-e2e-screenshots/
 
       - name: SignPath-Eingabe sichern (nur zu signierende Binaries)
         id: upload-signpath-input

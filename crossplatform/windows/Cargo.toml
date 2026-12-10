@@ -1,6 +1,6 @@
 [package]
 name = "tell-win"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 description = "Tell für Windows 10/11 (x64): Tray, Pille, Hotkey, WASAPI, SendInput und Velopack-Updates auf dem Rust-Kern tell-core-rs"
 publish = false
@@ -42,7 +42,8 @@ tiny-skia = { version = "0.11.4", default-features = false, features = ["std", "
 ab_glyph = "0.2.32"
 
 [target.'cfg(windows)'.dependencies]
-velopack = "1.2"
+# `public-utils` macht `bundle::Manifest` benennbar, den die Update-Quelle (`win/winhttp.rs`) in der Trait-Signatur braucht
+velopack = { version = "1.2", features = ["public-utils"] }
 wasapi = "0.28"
 windows = { version = "0.62", features = [
     "Win32_Foundation",
@@ -64,7 +65,9 @@ windows-sys = { version = "0.61", features = [
     "Win32_Graphics_Gdi",
     "Win32_Networking_WinHttp",
     "Win32_System_Performance",
+    "Win32_System_Power",
     "Win32_System_Registry",
+    "Win32_System_RemoteDesktop",
     "Win32_System_StationsAndDesktops",
     "Win32_System_SystemInformation",
     "Win32_Security",

@@ -7,6 +7,7 @@ tar xzf tell-linux-x86_64.tar.gz && tell-*/install.sh   # lädt einmalig das Spr
 tell setup                                              # eigener Name, Diktat-Taste, Start-Check
 tell doctor                                             # was fehlt noch?
 tell update                                             # nur auf Aufruf, signiert
+tell ui                                                 # Oberfläche im Browser: Status, Verlauf, Wörterbuch, Snippets, Einstellungen
 ```
 
 - **System:** x86_64 mit **glibc >= 2.39** (Ubuntu 24.04 oder neuer, Fedora 40 oder neuer, Arch); ältere Systeme und musl (Alpine) laden die Binärdatei nicht, `install.sh` sagt das vorher. Das AppImage braucht zusätzlich FUSE 3: `fusermount3` (Paket `fuse3`); ohne FUSE `./Tell-linux-x86_64.AppImage --appimage-extract-and-run`.
@@ -35,6 +36,25 @@ tell config get style
 
 Diktieren, Wörterbuch und Snippets laufen lokal unter Linux. Meetings, Clips und Geräte-Sync sind Teil der Tell-Plattform, aber noch nicht im Linux/Rust-Kern umgesetzt.
 
+## Oberfläche: `tell ui`
+
+`tell ui [--port 0] [--no-open]` startet einen schlanken Server auf `127.0.0.1` und öffnet ihn mit `xdg-open`. Es ist dieselbe Oberfläche wie Tell für Windows (`windows/ui/index.html`): Status, Verlauf, Wörterbuch, Snippets, Einstellungen. Die Seite gibt es nur mit dem Sitzungs-Token in der Adresse (`/?token=…`), jede Abfrage unter `/api/` braucht ihn als Header `X-Tell-Token`; ohne Token 401, fremder `Host` oder `Origin` 403. Ohne Dienst zeigt die Seite das und liest Verlauf, Wörterbuch und Einstellungen trotzdem von der Platte. Meetings, Clips und Geräte-Sync gibt es unter Linux noch nicht; die Oberfläche bekommt dafür leere Listen.
+
+Der Starter `tell.desktop` (Anwendungsmenü, Rechtsklick: „Diktat umschalten“) wird von `install.sh` nach `~/.local/share/applications/` gelegt und steckt im AppImage.
+
+**Diktat-Taste unter GNOME und KDE (Wayland):** `tell doctor` fragt das Portal `org.freedesktop.portal.GlobalShortcuts` wirklich ab (`gdbus`, sonst `busctl`) und sagt, ob es da ist. Tell bindet es noch nicht selbst an; in beiden Fällen legst du ein eigenes Tastenkürzel auf `tell dictate toggle` (GNOME: Einstellungen → Tastatur → Tastenkürzel anpassen → Eigene Kürzel; KDE: Systemeinstellungen → Tastenkürzel → Befehl hinzufügen).
+
+## Webhooks
+
+Tell kann nach jedem fertigen Diktat einen Endpunkt benachrichtigen (n8n, Zapier, eigener Server): Vertrag in `contract/events-v1.md`, Standard aus. Ohne `webhooks.json` kostet das nichts (ein Dateizugriff je Diktat, kein Thread, keine Outbox).
+
+```sh
+tell webhook status                       # Endpunkte (ohne Secret und Adresspfad), letzte Zustellungen (ohne Inhalte)
+tell webhook test ep-1                    # webhook.test an einen konfigurierten Endpunkt (ID oder genau dessen Adresse)
+```
+
+`~/.local/share/tell/webhooks.json` (Beispiel in `contract/events-v1.md`) und das Secret als Datei `~/.local/share/tell/webhook-secrets/<secret_ref>` mit Rechten 0600 und mindestens 16 Byte; ist sie für andere lesbar oder zu kurz, wird nichts gesendet. Diktate feuern nur mit `"dictations": true` in `mcp-access.json`, nie aus geschützten Apps und nie mit `Kunde`, `POINT` oder einem eigenen Lokal-Label im Text. Remote-Ziele nur über `https://` (über `curl`, an die geprüfte Adresse gebunden), `http://` nur für `127.0.0.1`, `[::1]` und `localhost`; Sperrliste und Zahlenformen wie im Vertrag. Wiederholungen nach 1 s, 5 s, 30 s und 2 min, danach `dead`; offene Zustellungen überleben einen Neustart (`data/webhooks-outbox.json`, 0600, ohne Inhalte nach Abschluss).
+
 ## Coding-Agents verbinden
 
 ```sh
@@ -47,5 +67,7 @@ Den ausgegebenen Block in die Konfiguration des gewünschten Agents übernehmen.
 ## Bauen und prüfen
 
 `package.sh` baut Tarball, Manifest und AppImage nach `dist/`; Signieren steht im Kopf der Datei. Vor jedem Release läuft `e2e.sh` auf echter Hardware unter Hyprland: schwache Hardware (2 Kerne, 2 GB), installieren, per Taste in Terminal und GTK-Feld diktieren, gute und manipulierte Updates bei laufender Aufnahme, eine signierte, aber kaputte Version (Tell bleibt), Absturz mitten im Diktat. Ohne Hyprland und GPU (Boat-Box) läuft dasselbe unter sway headless: `e2e-boat.sh` holt Pakete, Modell und eine lange LibriVox-Lesung. `live-check.sh` prüft X11-Taste und langes Tippen unter Xvfb sowie den echten Einfüge-Weg unter sway.
+
+`e2e-webhooks-ui-boat.sh` ist der Lauf für Webhooks, `tell ui` und die Budgets aus `docs/performance-budgets.md` auf einer frischen Boat-Box: Gate (Tests, `cargo check` für `x86_64-pc-windows-gnu`), Release-Binary mit sherpa, echter Dienst mit echtem Modell und virtuellem Mikrofon unter Xvfb, dann `e2e_webhooks_ui.py` mit einem echten Loopback-Empfänger (HMAC unabhängig in Python), `tell history`, `tell ui` per HTTP und der Messung von Leerlauf-CPU, RAM und 3-s-Latenz. Die Zahlen landen in `e2e-webhooks-ui.json`.
 
 Das AppImage enthält nur Dienst und Befehle. Es aktualisiert sich nicht selbst.

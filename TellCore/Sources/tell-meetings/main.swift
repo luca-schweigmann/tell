@@ -6,7 +6,7 @@ import TellMeetings
 /// Smoke-Runner und Werkzeug für Tell Meetings.
 ///   tell-meetings smoke --out <ordner> [--profile point|kunde|privat|genai]
 ///   tell-meetings export --meeting <meeting.json> --out <ordner>
-///   tell-meetings notice [--mode memoryOnlyTranscript|consentAudio] [--profile point]
+///   tell-meetings notice [--mode memoryOnlyTranscript|consentAudio|consentVideo] [--profile point]
 ///   tell-meetings detect                     (nur lesen: welche App nutzt gerade das Mikrofon)
 ///   tell-meetings capture-probe --seconds N  (echte Zwei-Spur-Aufnahme nur im RAM; braucht Mikrofon- und Systemaudio-Freigabe)
 ///   tell-meetings list [--json] [--include-protected] [--dir <ordner>]

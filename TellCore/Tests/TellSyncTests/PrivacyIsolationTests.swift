@@ -12,7 +12,7 @@ private func tempDir(_ tag: String) -> URL {
 }
 
 private let relayURL = URL(string: "https://relay.test")!
-private let secret = "STRENG-GEHEIM-POINT-Gehaltsliste-7731"
+private let probeMarker = "Lokal-Vertraulich-Marker-7731"
 
 /// Alle Bytes, die ein Transport je gesehen hat, entschlüsselt: kein geschützter Inhalt darf darin vorkommen.
 private func assertClean(_ transport: any SyncTransport, key: SyncKey, _ where_: String) async throws {
@@ -20,11 +20,11 @@ private func assertClean(_ transport: any SyncTransport, key: SyncKey, _ where_:
     #expect(!names.isEmpty, "\(where_): nichts übertragen")
     for n in names {
         let raw = try await transport.download(n)
-        #expect(raw.range(of: Data(secret.utf8)) == nil, "\(where_): Klartext im Blob")
+        #expect(raw.range(of: Data(probeMarker.utf8)) == nil, "\(where_): Klartext im Blob")
         let bundle = try SyncEnvelope.open(raw, key: key)
         for r in bundle.records {
-            #expect(r.payload.map { $0.range(of: Data(secret.utf8)) == nil } ?? true, "\(where_): geschützter Inhalt in \(r.key.id)")
-            #expect(r.base.map { !$0.text.contains(secret) } ?? true, "\(where_): geschützter Inhalt in Basis von \(r.key.id)")
+            #expect(r.payload.map { $0.range(of: Data(probeMarker.utf8)) == nil } ?? true, "\(where_): geschützter Inhalt in \(r.key.id)")
+            #expect(r.base.map { !$0.text.contains(probeMarker) } ?? true, "\(where_): geschützter Inhalt in Basis von \(r.key.id)")
             #expect(!r.key.id.contains("geheim"), "\(where_): geschützte ID \(r.key.id)")
             #expect(r.profile != .point && r.profile != .kunde, "\(where_): Profil \(String(describing: r.profile))")
         }
@@ -41,8 +41,8 @@ struct PrivacyIsolationTests {
 
         // Mac: geschützte Inhalte in der getrennten Datei, außerhalb des Sync-Kontexts geschrieben
         let protectedDB = try TellDatabase.open(.protected, in: macDir)
-        try protectedDB.upsert(.init(id: "geheim-1", kind: "document", created: 1, updated: 1, profile: "point", title: "POINT", body: secret))
-        try protectedDB.upsert(.init(id: "geheim-2", kind: "meeting", created: 1, updated: 1, profile: "kunde", body: secret))
+        try protectedDB.upsert(.init(id: "geheim-1", kind: "document", created: 1, updated: 1, profile: "point", title: "POINT", body: probeMarker))
+        try protectedDB.upsert(.init(id: "geheim-2", kind: "meeting", created: 1, updated: 1, profile: "kunde", body: probeMarker))
         let protectedBytes = try Data(contentsOf: protectedDB.url)
 
         let mac = try SyncDatabaseBridge.openStandard(in: macDir)
@@ -76,7 +76,7 @@ struct PrivacyIsolationTests {
             try await SyncDatabaseBridge.sync(db: phone, store: store, remotes: [remote])
             #expect(try phone.item("plan")?.body == "Absatz 1\n\nAbsatz 2", "\(remote.id)")
             #expect(try phone.glossary().terms == ["Nordstern"] && phone.snippets().map(\.text) == ["Liebe Grüße"], "\(remote.id)")
-            #expect(try phone.item("geheim-1") == nil && phone.search("Gehaltsliste").isEmpty, "\(remote.id)")
+            #expect(try phone.item("geheim-1") == nil && phone.search("Vertraulich").isEmpty, "\(remote.id)")
             #expect(try phone.pendingChanges().isEmpty, "\(remote.id): eingespielter Stand darf kein Echo erzeugen")
             // auf dem iPhone entsteht keine geschützte Datei durch Sync
             #expect(!FileManager.default.fileExists(atPath: dir.appendingPathComponent(TellDatabase.protectedFileName).path))
@@ -96,15 +96,15 @@ struct PrivacyIsolationTests {
 
         // die geschützte Datei wurde vom Sync weder gelesen noch verändert, und sie liegt nirgends im Sync-Bereich
         #expect(try Data(contentsOf: protectedDB.url) == protectedBytes)
-        #expect(try protectedDB.search("Gehaltsliste").count == 2)
+        #expect(try protectedDB.search("Vertraulich").count == 2)
         let syncFiles = FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil)!.compactMap { $0 as? URL }
             .filter { !$0.resolvingSymlinksInPath().path.hasPrefix(macDir.resolvingSymlinksInPath().path) }
         for f in syncFiles where (try? f.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true {
             #expect(f.lastPathComponent != TellDatabase.protectedFileName)
-            #expect((try Data(contentsOf: f)).range(of: Data(secret.utf8)) == nil, "Klartext in \(f.path)")
+            #expect((try Data(contentsOf: f)).range(of: Data(probeMarker.utf8)) == nil, "Klartext in \(f.path)")
         }
         for s in [s3.objects.values.map { $0 }, dav.files.values.map { $0 }].joined() {
-            #expect(s.range(of: Data(secret.utf8)) == nil)
+            #expect(s.range(of: Data(probeMarker.utf8)) == nil)
         }
     }
 
@@ -118,8 +118,8 @@ struct PrivacyIsolationTests {
         try macStore.enable(key: key)
         // auch wenn ein Aufrufer geschützte Inhalte direkt ins Replikat drücken will: sie werden nicht staged
         var snap = try SyncDatabaseBridge.snapshot(of: macDB)
-        snap.documents.append(SyncTextDocument(id: "geheim-3", title: "POINT", text: secret, profile: .point))
-        snap.documents.append(SyncTextDocument(id: "geheim-4", title: "Kunde", text: secret, profile: .kunde))
+        snap.documents.append(SyncTextDocument(id: "geheim-3", title: "POINT", text: probeMarker, profile: .point))
+        snap.documents.append(SyncTextDocument(id: "geheim-4", title: "Kunde", text: probeMarker, profile: .kunde))
         _ = try await macStore.sync(local: snap, remotes: [], includesDocuments: true, apply: { _ in })
 
         let server = BonjourSyncServer(key: key, mirror: macStore.blobs, advertise: false)

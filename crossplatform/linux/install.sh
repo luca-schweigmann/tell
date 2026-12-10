@@ -56,6 +56,12 @@ mkdir -p "$units"
 for unit in tell.service tell-pill.service; do
   sed "s|%h/.local/share/tell|$home|g" "$home/current/share/$unit" > "$units/$unit"
 done
+# Starter im Anwendungsmenü: öffnet die Oberfläche (`tell ui`). Der Pfad ist absolut, weil Menüs ~/.local/bin oft nicht im PATH haben.
+apps="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
+mkdir -p "$apps"
+sed "s|^Exec=tell |Exec=$HOME/.local/bin/tell |; s|^Icon=tell\$|Icon=$home/current/share/tell.png|" "$home/current/share/tell.desktop" > "$apps/tell.desktop"
+chmod 644 "$apps/tell.desktop"
+command -v update-desktop-database >/dev/null && update-desktop-database "$apps" 2>/dev/null || true
 systemctl --user daemon-reload
 systemctl --user enable tell.service tell-pill.service
 systemctl --user restart tell.service
@@ -64,6 +70,7 @@ echo
 echo "Tell $version läuft. Für die Diktiertaste unter Hyprland ans Ende von ~/.config/hypr/hyprland.lua:"
 echo "  dofile(\"$home/current/share/hyprland.lua\")"
 echo "Auf anderen Oberflächen eine Taste auf diesen Befehl legen: tell dictate toggle"
+echo "Oberfläche (Status, Verlauf, Wörterbuch, Einstellungen): im Anwendungsmenü \"Tell\" oder tell ui"
 echo "Alles prüfen: tell doctor"
 echo "In 60 Sekunden starten: tell setup (eigener Name, Wörterbuch und Diktat-Taste)"
 echo "Coding-Agents verbinden: tell mcp-config"

@@ -567,7 +567,19 @@ async function handleApi(req, res, url) {
   if (p === "/api/hud/preview" && m === "POST") { S.hudPreviews++; return json(res, 200, { ok: true, anchor: S.config.hudAnchor, style: S.config.pillStyle }); }
   if (p === "/api/mics" && m === "GET") return json(res, 200, { ok: true, mics: S.mics });
   if (p === "/api/mic-level" && m === "GET") return json(res, 200, { ok: true, level: level(0.4, 1.4) });
-  if (p === "/api/update/check" && m === "POST") { await delay(900); return json(res, 200, { ok: true, state: S.status.update.state, version: S.status.update.version }); }
+  // Wie die echte Tell: POST startet die Suche im Hintergrund und antwortet sofort, GET /api/update/status zeigt den Verlauf
+  if (p === "/api/update/check" && m === "POST") {
+    const busy = S.updateRun && ["checking", "downloading"].includes(S.updateRun.state);
+    if (!busy) {
+      const run = (S.updateRun = { state: "checking" });
+      const ready = S.status.update.state === "ready";
+      setTimeout(() => { if (ready) run.state = "downloading", run.version = "0.3.1", run.progress = 0; }, 600);
+      for (let i = 1; i <= 4; i++) setTimeout(() => { if (run.state === "downloading") run.progress = i * 25; }, 600 + i * 500);
+      setTimeout(() => { Object.assign(run, ready ? { state: "downloaded", version: "0.3.1" } : { state: "upToDate", version: S.status.update.version }); S.status.update = { state: run.state, version: run.version }; }, 600 + (ready ? 2600 : 900));
+    }
+    return json(res, 200, { ok: true, started: !busy, ...(busy ? S.updateRun : { state: "checking" }) });
+  }
+  if (p === "/api/update/status" && m === "GET") return json(res, 200, { ok: true, ...(S.updateRun || { state: "idle" }) });
   if (p === "/api/feedback" && m === "POST") {
     await delay(600);
     if (!["bug", "idea"].includes(body.kind) || !body.title || !body.body) return json(res, 400, { ok: false, error: "Titel oder Beschreibung sind noch zu kurz." });

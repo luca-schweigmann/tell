@@ -15,7 +15,7 @@ use crate::platform::hotkey::{detect_backend, BackendDetection};
 use crate::platform::mic::{choose_mic, MicDevice, MicError, MicSource, PactlMicSource};
 use crate::platform::runner::{CommandRunner, SystemRunner};
 use crate::platform::trigger_socket;
-use crate::platform::{Chord, TriggerId};
+use crate::platform::{Chord, RunOptions, TriggerId};
 use crate::recorder::RecordingStore;
 use crate::snippets::{self, AddResult, PlaceholderValues, SnippetStore};
 use clap::{Args, Parser, Subcommand};
@@ -245,6 +245,36 @@ enum Cmd {
         #[arg(long)]
         id: Option<String>,
     },
+    /// Eigene Diktate lesen, neueste zuerst (nur lesend; nur mit Freigabe `dictations: true` in mcp-access.json)
+    History {
+        /// Nur Diktate, die alle Wörter enthalten (ohne Groß-/Kleinschreibung und Akzente)
+        #[arg(long, allow_hyphen_values = true)]
+        query: Option<String>,
+        /// Ab diesem Zeitpunkt: ISO 8601 (2026-12-09, 2026-12-09T08:00:00Z) oder relativ (30m, 24h, 7d, 2w)
+        #[arg(long, allow_hyphen_values = true)]
+        since: Option<String>,
+        /// Bis zu diesem Zeitpunkt: ISO 8601 oder relativ; ein Datum ohne Uhrzeit schließt den ganzen Tag (UTC) ein
+        #[arg(long, allow_hyphen_values = true)]
+        until: Option<String>,
+        /// Anzahl der Diktate, 1 bis 50 (Standard 10)
+        #[arg(long, allow_hyphen_values = true)]
+        limit: Option<String>,
+    },
+    /// Ausgehende Webhooks (Tell Events v1): Endpunkt prüfen, Zustell-Log ansehen
+    Webhook {
+        #[command(subcommand)]
+        action: WebhookCmd,
+    },
+    /// Tell-Oberfläche (Status, Verlauf, Wörterbuch, Snippets, Einstellungen) im Browser öffnen: lokaler Server auf 127.0.0.1
+    #[cfg(unix)]
+    Ui {
+        /// Port auf 127.0.0.1 (0 = frei wählen)
+        #[arg(long, default_value_t = 0)]
+        port: u16,
+        /// Nur die Adresse ausgeben, keinen Browser öffnen
+        #[arg(long)]
+        no_open: bool,
+    },
     /// Startprüfung einer neuen Version für den Updater
     #[command(hide = true)]
     Selfcheck,
@@ -268,6 +298,17 @@ enum Cmd {
     /// Neue Version laden, Signatur prüfen und umschalten
     #[cfg(unix)]
     Update,
+}
+
+#[derive(Subcommand, Debug)]
+enum WebhookCmd {
+    /// Ein `webhook.test` an einen konfigurierten Endpunkt senden (ID oder genau dessen Adresse aus webhooks.json)
+    Test {
+        /// Endpunkt-ID oder Adresse; Adressen außerhalb von webhooks.json werden nie angesprochen
+        target: String,
+    },
+    /// Endpunkte (ohne Secret, ohne Pfad der Adresse) und letzte Zustellungen (ohne Inhalte)
+    Status,
 }
 
 #[derive(Args, Debug, Default)]
@@ -448,6 +489,10 @@ fn dispatch(cmd: &Cmd, ctx: &Ctx, out: &mut Out) {
         Cmd::Recover { transcribe: false } => recover_cmd(ctx, out),
         Cmd::Recover { transcribe: true } => recover_transcribe(ctx, out),
         Cmd::Correct { text, id } => correct_cmd(text, id.as_deref(), ctx, out),
+        Cmd::History { query, since, until, limit } => history_cmd(query.as_deref(), since.as_deref(), until.as_deref(), limit.as_deref(), ctx, out),
+        Cmd::Webhook { action } => webhook_cmd(action, ctx, out),
+        #[cfg(unix)]
+        Cmd::Ui { port, no_open } => linux::ui(*port, *no_open, ctx, out),
         Cmd::Selfcheck => selfcheck(ctx, out),
         #[cfg(target_os = "linux")]
         Cmd::ClipboardServe { probe } => clipboard_serve(*probe, out),
@@ -611,6 +656,11 @@ fn doctor(ctx: &Ctx, out: &mut Out) {
     };
     let (hotkey_ok, hotkey_detail) = crate::platform::hold_to_talk(&backend, &has, &x11_state);
     checks.push(Check { id: "hotkey", ok: hotkey_ok, required: true, detail: hotkey_detail });
+    // GNOME und KDE unter Wayland: gibt es das GlobalShortcuts-Portal wirklich? Ehrlich geprüft, nie angenommen.
+    let portal = (backend.backend == crate::platform::HotkeyBackend::WaylandPortal).then(|| portal_check(ctx, &backend));
+    if let Some((ok, detail)) = &portal {
+        checks.push(Check { id: "portal", ok: *ok, required: false, detail: detail.clone() });
+    }
 
     // Modell
     let dir = model_dir(ctx, &cfg, &paths);
@@ -686,6 +736,35 @@ fn doctor(ctx: &Ctx, out: &mut Out) {
     }
 }
 
+/// Version des `org.freedesktop.portal.GlobalShortcuts`-Portals aus der Ausgabe von `gdbus` (`(<uint32 1>,)`) oder `busctl` (`u 1`)
+fn portal_version(output: &str) -> Option<u32> {
+    let after = output.split("uint32").nth(1).or_else(|| output.trim().strip_prefix("u "))?;
+    after.trim_start().chars().take_while(char::is_ascii_digit).collect::<String>().parse().ok()
+}
+
+/// (verfügbar, Erklärung): fragt den laufenden Portal-Dienst nach `GlobalShortcuts`
+fn portal_check(ctx: &Ctx, backend: &BackendDetection) -> (bool, String) {
+    let desktop = backend.compositor.clone().unwrap_or_else(|| "Wayland".into());
+    let gdbus = ["call", "--session", "--timeout", "3", "--dest", "org.freedesktop.portal.Desktop", "--object-path", "/org/freedesktop/portal/desktop", "--method", "org.freedesktop.DBus.Properties.Get", "org.freedesktop.portal.GlobalShortcuts", "version"];
+    let busctl = ["--user", "get-property", "org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop", "org.freedesktop.portal.GlobalShortcuts", "version"];
+    let opts = RunOptions::default();
+    let answer = if ctx.runner.exists("gdbus") {
+        ctx.runner.run("gdbus", &gdbus, &opts)
+    } else if ctx.runner.exists("busctl") {
+        ctx.runner.run("busctl", &busctl, &opts)
+    } else {
+        return (false, format!("{desktop}: Portal nicht prüfbar (gdbus und busctl fehlen). Tell dictate toggle auf eine Taste legen: GNOME Einstellungen → Tastatur → Tastenkürzel anpassen, KDE Systemeinstellungen → Tastenkürzel"));
+    };
+    let how_to = "Tell bindet das Portal noch nicht selbst an. Lege ein eigenes Tastenkürzel auf `tell dictate toggle` (GNOME: Einstellungen → Tastatur → Tastenkürzel anpassen → Eigene Kürzel; KDE: Systemeinstellungen → Tastenkürzel → Befehl hinzufügen): einmal drücken startet, nochmal drücken fügt ein";
+    match answer {
+        Ok(o) if o.status == 0 => match portal_version(&String::from_utf8_lossy(&o.stdout)) {
+            Some(v) => (true, format!("{desktop}: Portal org.freedesktop.portal.GlobalShortcuts Version {v} ist da. {how_to}")),
+            None => (false, format!("{desktop}: Portal antwortet unverständlich. {how_to}")),
+        },
+        _ => (false, format!("{desktop}: kein GlobalShortcuts-Portal (ein aktuelles xdg-desktop-portal-gnome oder -kde mit GlobalShortcuts fehlt oder ist zu alt). {how_to}")),
+    }
+}
+
 /// Deutscher Name einer Prüfung für die menschliche Ausgabe (im JSON bleibt die `id`)
 fn check_label(id: &str) -> &'static str {
     match id {
@@ -696,6 +775,7 @@ fn check_label(id: &str) -> &'static str {
         "engine" => "Erkennung",
         "mic" => "Mikrofon",
         "uinput" => "uinput",
+        "portal" => "GlobalShortcuts-Portal",
         _ => "Prüfung",
     }
 }
@@ -890,8 +970,9 @@ fn mcp_config(ctx: &Ctx, out: &mut Out) {
     let server = mcp_server_config(ctx);
     let servers = json!({"tell": server});
     let cli = json!(["tell status --json", "tell doctor --json", "tell transcribe <wav> --json",
-        "tell dictionary list --json", "tell snippets list --json", "tell correct <text> --json", "tell setup --json"]);
-    let privacy = "Tell läuft lokal über stdio, ohne Port und ohne Token. Der verbundene Agent kann das Wörterbuch lesen/ändern und Snippet-Auslöser sehen. Keine Diktate, Snippet-Texte, Aufnahmen oder privaten Meetings. Agent-Clients können Tool-Ergebnisse ihrerseits übertragen.";
+        "tell dictionary list --json", "tell snippets list --json", "tell correct <text> --json", "tell setup --json",
+        "tell history [--query <text>] [--since <iso|24h|7d>] [--until <iso>] [--limit <1..50>] --json"]);
+    let privacy = "Tell läuft lokal über stdio, ohne Port und ohne Token. Der verbundene Agent kann das Wörterbuch lesen/ändern und Snippet-Auslöser sehen. Keine Diktate, Snippet-Texte, Aufnahmen oder privaten Meetings (Diktate liest nur `tell history`, rein lesend und nur mit Freigabe in Tell). Agent-Clients können Tool-Ergebnisse ihrerseits übertragen.";
     out.ok(json!({"mcpServers": servers, "cli": cli, "privacy": privacy}), || {
         format!("Claude Code / Cursor / Antigravity: diesen MCP-Block in den Client übernehmen:\n{}\nCodex (config.toml):\n[mcp_servers.tell]\ncommand = {}\nargs = [\"mcp\"]\n[mcp_servers.tell.env]\nTELL_HOME = {}\n\nCLI (JSON):\n{}\n\n{privacy}",
             pretty(&json!({"mcpServers": servers})), server["command"], server["env"]["TELL_HOME"],
@@ -1461,6 +1542,91 @@ fn caught_up(v: Value, out: &mut Out) {
     }
 }
 
+/// `tell history`: Diktatverlauf für Agents, rein lesend. Eingaben werden vor allem anderen streng geprüft (Exit 2, der
+/// Fehler nennt nur den Parameter, nie den Wert); ohne Freigabe in `mcp-access.json` kommt `enabled: false` mit Exit 0.
+fn webhook_cmd(action: &WebhookCmd, ctx: &Ctx, out: &mut Out) {
+    use crate::webhooks;
+    let home = ctx.home();
+    match action {
+        WebhookCmd::Test { target } => match webhooks::send_test(&home, target, &webhooks::SystemTransport) {
+            Ok(r) => {
+                let human = format!("webhook.test an {}: HTTP {} in {} ms{}", r.endpoint_id, r.http_code, r.millis, if r.delivered { " (zugestellt)" } else { " (nicht zugestellt)" });
+                out.ok(json!({"endpoint": r.endpoint_id, "http_code": r.http_code, "delivered": r.delivered, "millis": r.millis}), || human);
+                if !r.delivered {
+                    out.code = 1;
+                }
+            }
+            Err(e) => {
+                let exit = if matches!(e, webhooks::TestError::Send(_)) { 1 } else { 2 };
+                out.fail(e.code(), e.to_string(), exit);
+            }
+        },
+        WebhookCmd::Status => {
+            let cfg = webhooks::Config::load(&home);
+            let endpoints: Vec<Value> = cfg
+                .iter()
+                .flat_map(|c| &c.endpoints)
+                .map(|e| {
+                    // nur Schema, Host und Port: der Pfad einer Adresse ist oft selbst das Geheimnis
+                    let origin = webhooks::parse_url(&e.url).map(|t| format!("{}://{}:{}", if t.https { "https" } else { "http" }, t.host, t.port)).unwrap_or_else(|err| format!("abgelehnt ({})", err.code()));
+                    let secret = webhooks::load_secret(&home, &e.secret_ref).map(|_| "ok".to_string()).unwrap_or_else(|err| err.to_string());
+                    json!({"id": e.id, "origin": origin, "events": e.events, "payload_mode": if e.inline { "inline" } else { "id_only" }, "enabled": e.enabled, "secret": secret})
+                })
+                .collect();
+            let log: Vec<Value> = webhooks::log(&home).into_iter().rev().take(20).map(|r| json!({"delivery_id": r["delivery_id"], "endpoint_id": r["endpoint_id"], "event": r["event"], "status": r["status"], "attempts": r["attempts"], "http_code": r["http_code"], "last_error": r["last_error"]})).collect();
+            let human = if endpoints.is_empty() {
+                "Keine Webhooks konfiguriert (webhooks.json fehlt oder ist leer).".to_string()
+            } else {
+                let mut lines: Vec<String> = endpoints.iter().map(|e| format!("{} {} {} {} (Secret: {})", e["id"].as_str().unwrap_or(""), e["origin"].as_str().unwrap_or(""), if e["enabled"] == true { "an" } else { "aus" }, e["events"], e["secret"].as_str().unwrap_or(""))).collect();
+                lines.extend(log.iter().map(|r| format!("  {} {} {} nach {} Versuch(en)", r["event"].as_str().unwrap_or(""), r["endpoint_id"].as_str().unwrap_or(""), r["status"].as_str().unwrap_or(""), r["attempts"])));
+                lines.join("\n")
+            };
+            out.ok(json!({"endpoints": endpoints, "deliveries": log}), || human);
+        }
+    }
+}
+
+fn history_cmd(query: Option<&str>, since: Option<&str>, until: Option<&str>, limit: Option<&str>, ctx: &Ctx, out: &mut Out) {
+    use crate::history;
+    let limit = match limit.map(str::trim) {
+        None => history::DEFAULT_LIMIT,
+        Some(raw) => match raw.parse::<usize>() {
+            Ok(n) if (1..=history::MAX_LIMIT).contains(&n) => n,
+            _ => return out.fail("invalid_limit", format!("--limit muss eine ganze Zahl von 1 bis {} sein.", history::MAX_LIMIT), 2),
+        },
+    };
+    let query = match query.map(str::trim) {
+        Some("") => return out.fail("invalid_query", "--query braucht mindestens ein Wort.", 2),
+        other => other.unwrap_or(""),
+    };
+    let range = match history::range(since, until, now_secs()) {
+        Ok(r) => r,
+        Err(e) => {
+            return out.fail("invalid_date", format!("--{} ist kein gültiges Datum. Erlaubt: ISO 8601 (2026-12-09 oder 2026-12-09T08:00:00Z) oder relativ wie 30m, 24h, 7d, 2w.", e.param), 2);
+        }
+    };
+    let result = history::search(&ctx.home(), &ctx.paths().recordings(), query, &range, limit);
+    let human = || -> String {
+        if result["enabled"] != true {
+            return history::OFF_HINT.to_string();
+        }
+        let rows = result["dictations"].as_array().map(Vec::as_slice).unwrap_or_default();
+        if rows.is_empty() {
+            return "Keine Diktate gefunden".into();
+        }
+        rows.iter()
+            .map(|r| {
+                let when = r["at"].as_str().map(|a| format!("{} {} UTC", &a[..10], &a[11..16])).unwrap_or_else(|| "?".into());
+                let app = r["app"].as_str().map(|a| format!(" ({a})")).unwrap_or_default();
+                format!("#{} {when}{app}\n{}", r["id"].as_str().unwrap_or(""), r["text"].as_str().unwrap_or(""))
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    };
+    let text = human();
+    out.ok(result, || text);
+}
+
 /// Nachbearbeitung wie im Dienst (Glossar, Snippets, Platzhalter aus der Ortszeit)
 fn post_text(home: &Path, raw: &str) -> String {
     let values = PlaceholderValues::now();
@@ -1673,6 +1839,7 @@ mod linux {
             }),
             patience: Duration::from_secs(120),
         };
+        let hook_home = (paths.home.clone(), paths.recordings());
         let interrupted = std::fs::read_dir(paths.recordings()).is_ok_and(|d| d.flatten().any(|e| e.file_name().to_string_lossy().ends_with(".wav.part")));
 
         let path = socket(ctx);
@@ -1680,6 +1847,9 @@ mod linux {
             Ok(d) => d,
             Err(e) => return out.fail("not_started", e.to_string(), 1),
         };
+        // Webhooks: ohne webhooks.json passiert hier nichts (ein Dateizugriff je Diktat)
+        service.set_dictation_hook(Box::new(move |id, text| crate::webhooks::dictation_created(&hook_home.0, &hook_home.1, id, text)));
+        crate::webhooks::resume(&paths.home);
         match trigger_socket::listen(&ctx.socket_path()) {
             Ok(events) => service.follow(events),
             Err(e) => return out.fail("not_started", e.to_string(), 1),
@@ -1720,6 +1890,42 @@ mod linux {
         eprintln!("tell: {message}");
         // ohne Aufräumen der C++-Bibliothek: das stürzt ab, solange noch ein Thread lädt oder erkennt
         unsafe { libc::_exit(code) }
+    }
+
+    /// Öffnet den Browser, ohne auf ihn zu warten (`xdg-open` bleibt bei manchen Browsern bis zu deren Ende stehen)
+    fn open_browser(ctx: &Ctx, url: &str) -> bool {
+        if !ctx.runner.exists("xdg-open") {
+            return false;
+        }
+        std::process::Command::new("xdg-open")
+            .arg(url)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map(|mut child| {
+                std::thread::spawn(move || child.wait());
+            })
+            .is_ok()
+    }
+
+    pub(super) fn ui(port: u16, no_open: bool, ctx: &Ctx, out: &mut Out) {
+        use crate::ui_server::{copy_to_clipboard, UiCtx, UiServer};
+        let server = match UiServer::bind(UiCtx { home: ctx.home(), socket: socket(ctx), version: VERSION, copy: Box::new(|t| copy_to_clipboard(t)) }, port) {
+            Ok(s) => s,
+            Err(e) => return out.fail("ui_bind", format!("Die Oberfläche startet nicht (127.0.0.1:{port}): {e}"), 1),
+        };
+        let opened = !no_open && open_browser(ctx, &server.url);
+        let hint = if no_open { "" } else if opened { "Der Browser öffnet sich." } else { "Öffne die Adresse selbst im Browser (xdg-open fehlt oder scheiterte)." };
+        let line = if out.json {
+            pretty(&json!({"ok": true, "url": server.url, "port": server.port, "token": server.token, "opened": opened}))
+        } else {
+            format!("Tell-Oberfläche: {}\n{hint} Strg+C beendet sie.\n", server.url)
+        };
+        // sofort ausgeben: `out` wird erst am Ende des Befehls geschrieben, `serve` kehrt nie zurück
+        let _ = std::io::stdout().write_all(line.as_bytes());
+        let _ = std::io::stdout().flush();
+        server.serve();
     }
 
     pub(super) fn dictate(action: &str, ctx: &Ctx, out: &mut Out) {

@@ -75,14 +75,19 @@ struct NetworkInventoryTests {
     /// Ordner ist nicht freigegeben:
     /// - `BonjourSyncTransport.swift` (TellSync): opt-in Geräte-Sync nur im LAN, AES-256-GCM nach gegenseitigem
     ///   Tresor-Handshake, transportiert nur `TSB1`-Blobs aus `TellSyncStore`, das POINT/Kunde nie exportiert.
-    /// - `ClipUploader.swift` (TellClips): jeder Upload-Request entsteht nur über
+    /// - `ClipUploader.swift` (TellClips, D-012/D-013): jeder Upload-Request entsteht nur über
     ///   `ClipWorkerRequests(permit:)`, und `ClipUploadPermit` gibt es für POINT/Kunde nie.
     /// - `ClipStreamUpload.swift` (TellClips, D-022): Streaming-Upload; `init` nur über `ClipWorkerRequests.streamInit(permit:)`,
     ///   alle weiteren Requests über `ClipWorkerRequests(permit:)`, geprüft vor dem ersten Byte wie beim Direkt-Upload.
     /// - `TellRelayTransport.swift`, `BYOStorageTransport.swift` (TellSync, D-017): opt-in Geräte-Sync über Tell Relay
     ///   bzw. eigenen S3/R2-/WebDAV-Speicher. Jeder Upload prüft `SyncEnvelope.hasSealedShape` (nur gepaddete TSB1-Hüllen),
     ///   die Inhalte stammen aus `TellSyncStore`, das POINT/Kunde nie exportiert (`PrivacyIsolationTests`).
+    /// - `WebhookDispatcher.swift` (TellMCP, Tell Webhooks): ausgehende Ereignisse nur an vom Menschen eingetragene Endpunkte.
+    ///   Eingereiht wird ausschließlich mit einem `WebhookPermit` (für POINT/Kunde nicht konstruierbar), das Ziel prüft
+    ///   `WebhookTargetValidator` (https, SSRF-Sperrliste, DNS), `URLSession` folgt keinen Weiterleitungen. Ohne aktiven Endpunkt
+    ///   kein Netzaufruf (`WebhookEngineTests`).
     static let allowed: Set<String> = [
+        "TellCore/Sources/TellMCP/WebhookDispatcher.swift",
         "TellCore/Sources/TellSync/BonjourSyncTransport.swift",
         "TellCore/Sources/TellClips/ClipUploader.swift",
         "TellCore/Sources/TellClips/ClipStreamUpload.swift",

@@ -30,6 +30,7 @@ enum SelfTest {
         await StreamingSelfTest.run(report: report)
         await ExpressiveVoiceSelfTest.run(report: report)
         await CaptureSelfTest.run(report: report)
+        IdlePowerSelfTest.run(report: report)
         await ReviewSelfTest.run(report: report)
         await GateSelfTest.run(report: report)
         DeepAppContextSelfTest.run(report: report)

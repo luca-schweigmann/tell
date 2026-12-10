@@ -192,7 +192,7 @@ struct TellStateMark: View {
             default:
                 TellMarkCanvas(fill: state == .listening || state == .processing ? 1 : 0,
                                cold: state == .cold, ink: ink, size: size,
-                               sheen: state == .processing ? (clock.map { min(1, $0 / 0.7) } ?? -1) : nil)
+                               sheen: state == .processing ? (clock.map { min(1, $0 / TellMarkCanvas.sheenDuration) } ?? -1) : nil)
                     .animation(DS.Motion.respecting(.easeOut(duration: 0.12)), value: state)
                     .scaleEffect(state == .listening ? Self.breath(level) : 1, anchor: .center)
                     .animation(DS.reducedMotion ? nil : .linear(duration: 1.0 / 30), value: level)
@@ -205,16 +205,23 @@ struct TellStateMark: View {
 }
 
 /// Spielt den Treffer einmal ab (ab Erscheinen), danach Endbild. Reduced Motion: sofort Endbild.
+/// Nach `TellHitCanvas.duration` hält die TimelineView an (kein 60-fps-Neuzeichnen des Endbilds).
 struct TellHitPlayer: View {
     var size: CGFloat = 16
     @State private var start: Date?
+    @State private var finished = false
     var body: some View {
-        let still = DS.reducedMotion || start == nil
+        let still = DS.reducedMotion || start == nil || finished
         TimelineView(.animation(minimumInterval: 1 / 60, paused: still)) { tl in
             let t = still ? 2 : tl.date.timeIntervalSince(start ?? tl.date)
             TellHitCanvas(t: min(2, t), size: size)
         }
-        .onAppear { if !DS.reducedMotion { start = Date() } }
+        .onAppear { if !DS.reducedMotion { finished = false; start = Date() } }
+        .task(id: start) {
+            guard start != nil else { return }
+            try? await Task.sleep(for: .seconds(TellHitCanvas.duration + TellHitCanvas.settleMargin))
+            if !Task.isCancelled { finished = true }
+        }
     }
 }
 
@@ -227,6 +234,10 @@ struct TellMarkCanvas: View, Animatable {
     /// nil = keine Glanzkante; -1 = läuft einmal ab Erscheinen; 0…1 = feste Stelle (Offscreen-Render)
     var sheen: Double?
     @State private var sheenStart: Date?
+    /// Glanzkante einmal durchgelaufen: TimelineView hält an (auch wenn `.processing` länger stehen bleibt)
+    @State private var sheenFinished = false
+    /// Dauer des Glanz-Durchlaufs (s)
+    nonisolated static let sheenDuration: Double = 0.7
 
     /// Rand der Zeichenfläche in Glyph-Einheiten (≥ `TellStateMark.drawBack` + Finne)
     private static let pad: CGFloat = 4
@@ -237,13 +248,13 @@ struct TellMarkCanvas: View, Animatable {
     }
 
     var body: some View {
-        let running = sheen == -1 && sheenStart != nil && !DS.reducedMotion
+        let running = sheen == -1 && sheenStart != nil && !DS.reducedMotion && !sheenFinished
         TimelineView(.animation(minimumInterval: 1 / 60, paused: !running)) { tl in
             let s: Double? = {
                 guard let sheen else { return nil }
                 if sheen >= 0 { return sheen }
-                guard let start = sheenStart, !DS.reducedMotion else { return nil }
-                let p = tl.date.timeIntervalSince(start) / 0.7
+                guard let start = sheenStart, !DS.reducedMotion, !sheenFinished else { return nil }
+                let p = tl.date.timeIntervalSince(start) / Self.sheenDuration
                 return p <= 1 ? p : nil
             }()
             // Zeichenfläche ragt über die Layout-Box hinaus: der gespannte Pfeil (`.ready`) wird nie abgeschnitten
@@ -257,7 +268,12 @@ struct TellMarkCanvas: View, Animatable {
                     .offset(x: -Self.pad * size / 18, y: -Self.pad * size / 18)
                 }
         }
-        .onAppear { if sheen == -1 { sheenStart = Date() } }
+        .onAppear { if sheen == -1 { sheenFinished = false; sheenStart = Date() } }
+        .task(id: sheenStart) {
+            guard sheenStart != nil else { return }
+            try? await Task.sleep(for: .seconds(Self.sheenDuration + TellHitCanvas.settleMargin))
+            if !Task.isCancelled { sheenFinished = true }
+        }
         .allowsHitTesting(false)
     }
 
@@ -300,16 +316,18 @@ struct TellMarkCanvas: View, Animatable {
 /// Apfel staucht und federt nach, Ring-Puls und drei Saftspritzer, dann gleitet „Eingefügt“ herein.
 /// Zeichnet über die eigene 18-pt-Box hinaus (Overlay), damit der Pfeil sichtbar aus der Pille heranfliegt.
 /// Reduced Motion, feste Render-Uhr oder Offscreen-Render (kein onAppear): Endzustand.
+/// Nach `TellHitCanvas.duration` hält die TimelineView an: das Endbild bleibt stehen, nichts zeichnet mit 60 fps weiter.
 struct TellHitDone: View {
     var label: String = "Eingefügt"
     var font: Font = DS.pillFont
     var spacing: CGFloat = DS.pillSpacing
     var size: CGFloat = 16
     @State private var start: Date?
+    @State private var finished = false
     @Environment(\.pillClock) private var clock
 
     var body: some View {
-        let still = DS.reducedMotion || clock != nil || start == nil
+        let still = DS.reducedMotion || clock != nil || start == nil || finished
         TimelineView(.animation(minimumInterval: 1 / 60, paused: still)) { tl in
             let t = still ? 2 : tl.date.timeIntervalSince(start ?? tl.date)
             let p = min(1, max(0, (t - TellHitCanvas.impact + 0.04) / 0.22))
@@ -321,7 +339,12 @@ struct TellHitDone: View {
                     .blur(radius: CGFloat(1 - e) * 2)
             }
         }
-        .onAppear { if !DS.reducedMotion && clock == nil { start = Date() } }
+        .onAppear { if !DS.reducedMotion && clock == nil { finished = false; start = Date() } }
+        .task(id: start) {
+            guard start != nil else { return }
+            try? await Task.sleep(for: .seconds(TellHitCanvas.duration + TellHitCanvas.settleMargin))
+            if !Task.isCancelled { finished = true }
+        }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(label)
     }
@@ -339,7 +362,19 @@ struct TellHitCanvas: View {
     var size: CGFloat = 16
     /// ruhendes Signet (noch kein Audio): Apfel in gedämpftem Platin, kein Pfeil, kein Treffer
     var dormant = false
-    static let impact = 0.24
+    nonisolated static let impact = 0.24
+    /// Gesamtdauer der Animation (s): Text ist bei 0,42 s da, Ring-Puls bei 0,62 s, Spritzer bei 0,66 s fertig; das
+    /// Nachfedern des Apfels (exp(−6,5·w)) liegt bei 1,2 s unter 0,3 %. Danach zeigen die Player das Endbild (t = 2).
+    nonisolated static let duration: Double = 1.2
+    /// Luft nach `duration`, bevor die TimelineView anhält
+    nonisolated static let settleMargin: Double = 0.05
+    /// Rest-Bewegung (Stauchen/Nachfedern) zur Zeit `t` (0…1); für den Selftest des Stopp-Zeitpunkts
+    nonisolated static func residualMotion(at t: Double) -> Double {
+        let w = max(0, t - impact)
+        let ring = max(0, 1 - w / 0.38), splash = max(0, 1 - w / 0.42)
+        let text = max(0, 1 - (t - impact + 0.04) / 0.22)
+        return t < impact ? 1 : max(exp(-6.5 * w), exp(-9 * w), ring, splash, min(1, text))
+    }
     /// Zeichenfläche in Glyph-Einheiten: 22 links, 6 oben/unten zusätzlich
     private static let padL: CGFloat = 22, padV: CGFloat = 6
 

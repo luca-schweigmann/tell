@@ -8,7 +8,7 @@ import PackageDescription
 // - TellMCP       lokaler MCP-Server (stdio, JSON-RPC 2.0) für Agents: Meetings und Clips, Privacy-Guard für POINT/Kunde
 // - TellSync      Ende-zu-Ende-verschlüsselter Geräte-Sync (D-017, Zero-Knowledge, 12 Wörter, Transport austauschbar):
 //                 Replikat-Speicher, Tell Relay, BYO S3/R2/WebDAV/Ordner, Bonjour-Peer im LAN; kein iCloud (Foundation, CryptoKit, Network)
-// - TellClips     Clips („wie Loom, nur besser“): Datenmodell, Geometrie, Kamera-Box, Auto-Zoom, Mixer,
+// - TellClips     Clips („wie Loom, nur besser“, D-012): Datenmodell, Geometrie, Kamera-Box, Auto-Zoom, Mixer,
 //                 CoreImage/Metal-Compositor, AVAssetWriter H.264/AAC, Clip-Pakete, Trim-Export (ohne ScreenCaptureKit)
 let package = Package(
     name: "TellCore",
@@ -33,7 +33,7 @@ let package = Package(
         .executableTarget(name: "tell-clips", dependencies: ["TellClips", "TellCore"], path: "Sources/tell-clips"),
         .executableTarget(name: "tell-meetings", dependencies: ["TellMeetings", "TellCore", "TellMCP"], path: "Sources/tell-meetings"),
         .executableTarget(name: "tell-mcp", dependencies: ["TellMCP", "TellMeetings", "TellCore", "TellClips"], path: "Sources/tell-mcp"),
-        // Paritäts- und Tempo-Messung der nativen Nachbearbeitung über JSONL (Release-Gate bench/real/run_native.sh, docs/architecture.md)
+        // Paritäts- und Tempo-Messung der nativen Nachbearbeitung über JSONL (Release-Gate bench/real/run_native.sh, docs/native-swift.md)
         .executableTarget(name: "tell-text", dependencies: ["TellCore"], path: "Sources/tell-text"),
         .testTarget(name: "TellCoreTests", dependencies: ["TellCore"], path: "Tests/TellCoreTests", exclude: ["Fixtures"]),
         .testTarget(name: "TellMeetingsTests", dependencies: ["TellMeetings", "TellCore"], path: "Tests/TellMeetingsTests"),

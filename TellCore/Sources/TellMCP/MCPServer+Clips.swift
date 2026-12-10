@@ -6,7 +6,7 @@ import TellMeetings
 
 /// Clip-Tools des MCP-Servers: auflisten, durchsuchen, framegenaues Einzelbild mit Zitat.
 ///
-/// Privacy-Schloss: POINT und Kunde dürfen nie über MCP hinaus (`ClipSharePolicy.mcp`). Ohne Startflag gibt es
+/// Privacy-Schloss (D-012): POINT und Kunde dürfen nie über MCP hinaus (`ClipSharePolicy.mcp`). Ohne Startflag gibt es
 /// solche Clips für den Agenten nicht (keine Liste, keine Suche, kein Zähler, `not_found`). Mit `--include-protected`
 /// erscheinen sie nur als Metadaten ohne Titel; Suche und Bild bleiben trotzdem gesperrt (`local_only`), auch für lokale
 /// Empfänger, weil Bild und Transkript eines Kunden-Clips nie in einen Agent-Kontext gehören. Maßgeblich ist das Profil-Siegel

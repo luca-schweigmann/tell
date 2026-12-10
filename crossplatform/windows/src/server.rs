@@ -7,7 +7,7 @@ use std::{
     io::{self, BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Condvar, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tell_core::{
@@ -73,12 +73,19 @@ pub trait Platform: Send + Sync {
     fn set_autostart(&self, _: bool) -> R<()> {
         Err(RpcError(503, "Autostart unavailable".into()))
     }
-    fn update(&self) -> RpcResult {
-        Err(RpcError(503, "Update unavailable".into()))
+    /// Zustand der Update-Suche; `None` = diese Plattform kann keine Updates suchen
+    fn update_job(&self) -> Option<crate::updater::UpdateJob> {
+        None
+    }
+    /// Die eigentliche Suche samt Download. Läuft nie im RPC-Thread, sondern in dem des `UpdateJob`.
+    fn update_run(&self, _: &crate::updater::Reporter) -> Result<crate::updater::Checked, String> {
+        Err("Update unavailable".into())
     }
     fn feedback(&self, _: &Value) -> RpcResult {
         Err(RpcError(503, "Feedback unavailable".into()))
     }
+    /// Das Erscheinungsbild (`theme`) wurde gespeichert: Titelleiste und Fensterhintergrund sollen sofort passen
+    fn theme_changed(&self) {}
     /// Pille kurz als Vorschau zeigen (Einstellungen: Anker und Stil ausprobieren, ziehen zum Andocken)
     fn hud_preview(&self) -> RpcResult {
         Err(RpcError(503, "HUD unavailable".into()))
@@ -194,7 +201,7 @@ impl App {
         Ok(self.mcp_access_json())
     }
     fn shell_path(&self) -> PathBuf {
-        self.paths.config().with_file_name("windows-shell.json")
+        crate::theme::shell_path(&self.home)
     }
     fn shell(&self) -> Value {
         fs::read(self.shell_path())
@@ -269,6 +276,7 @@ impl App {
                 }
             }
         }
+        let theme_changed = obj.contains_key("theme");
         if let Some(on) = autostart {
             self.platform.set_autostart(on)?;
         }
@@ -278,6 +286,9 @@ impl App {
         }
         tell_core::fsutil::write_atomic(&self.shell_path(), &serde_json::to_vec(&shell).unwrap())
             .map_err(io_error)?;
+        if theme_changed {
+            self.platform.theme_changed();
+        }
         self.configuration()
     }
     pub fn route(&self, method: &str, target: &str, body: &Value) -> RpcResult {
@@ -317,6 +328,10 @@ impl App {
                     .and_then(|e| e.handle("GET", "/api/meetings", &Value::Null).ok())
                     .map(|v| !v["active"].is_null())
                     .unwrap_or(false);
+                // Nach der ersten Suche zeigt `update` den echten Stand (suche, lädt, bereit, Fehler) statt des Grundzustands
+                if let Some(job) = self.platform.update_job().filter(|j| j.state() != crate::updater::State::Idle) {
+                    status["update"] = job.snapshot();
+                }
                 status["syncEnabled"] = json!(sync_enabled);
                 status["meetingActive"] = json!(meeting_active);
                 Ok(status)
@@ -448,7 +463,22 @@ impl App {
             ("POST", "/api/config") => self.save_config(body),
             ("GET", "/api/mics") => self.platform.mics(),
             ("GET", "/api/mic-level") => self.platform.mic_level(),
-            ("POST", "/api/update/check") => self.platform.update(),
+            // Stößt die Suche an und antwortet sofort; den Verlauf liefert `GET /api/update/status`. Höchstens ein Lauf zur Zeit.
+            ("POST", "/api/update/check") => {
+                let job = self.platform.update_job().ok_or_else(|| RpcError(503, "Update unavailable".into()))?;
+                let platform = self.platform.clone();
+                let started = job.start(move |reporter| platform.update_run(reporter));
+                let mut out = if started { json!({"state": "checking"}) } else { job.snapshot() };
+                out["ok"] = json!(true);
+                out["started"] = json!(started);
+                Ok(out)
+            }
+            ("GET", "/api/update/status") => {
+                let job = self.platform.update_job().ok_or_else(|| RpcError(503, "Update unavailable".into()))?;
+                let mut out = job.snapshot();
+                out["ok"] = json!(true);
+                Ok(out)
+            }
             ("POST", "/api/feedback") => self.platform.feedback(body),
             ("POST", "/api/hud/preview") => self.platform.hud_preview(),
             _ if path.starts_with("/api/history/") => {
@@ -661,10 +691,73 @@ fn decode(s: &str) -> R<String> {
     String::from_utf8(out).map_err(|_| RpcError::bad("Invalid UTF-8"))
 }
 
+/// Höchstens so viele Verbindungen werden gleichzeitig bedient. Der Rest wartet im Listen-Backlog des Betriebssystems (kein
+/// Fehler, nur kurz Warten); jede Verbindung ist durch die 3-s-Fristen in `serve` zeitlich begrenzt.
+const MAX_CONNECTIONS: usize = 8;
+
+/// Zählsemaphor für gleichzeitige Verbindungen
+struct Slots {
+    used: Mutex<usize>,
+    freed: Condvar,
+    max: usize,
+}
+/// Ein belegter Platz; gibt sich beim Beenden (auch bei Panik des Handlers) wieder frei
+struct Slot(Arc<Slots>);
+
+impl Slots {
+    fn new(max: usize) -> Arc<Self> {
+        Arc::new(Self { used: Mutex::new(0), freed: Condvar::new(), max })
+    }
+    /// Wartet, bis ein Platz frei ist
+    fn acquire(self: &Arc<Self>) -> Slot {
+        let mut used = self.used.lock().unwrap_or_else(|e| e.into_inner());
+        while *used >= self.max {
+            used = self.freed.wait(used).unwrap_or_else(|e| e.into_inner());
+        }
+        *used += 1;
+        Slot(self.clone())
+    }
+}
+impl Drop for Slot {
+    fn drop(&mut self) {
+        *self.0.used.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+        self.0.freed.notify_one();
+    }
+}
+
+/// Zustand, den alle Verbindungen teilen
+struct Shared {
+    app: App,
+    authority: String,
+    token: String,
+    /// Schreibende Anfragen an den Kern-Speicher (Einstellungen, Glossar, Snippets, Verlauf löschen) laufen nacheinander, damit
+    /// zwei gleichzeitige Lese-ändern-schreiben-Vorgänge auf derselben Datei sich nie überschreiben. Lesende laufen nie darauf.
+    write_gate: Mutex<()>,
+}
+
+/// `path` ist `root` selbst oder liegt darunter (`/api/sync` und `/api/sync/pair`, nicht `/api/syncfoo`)
+fn under(path: &str, root: &str) -> bool {
+    path.strip_prefix(root).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// Muss diese Anfrage das Schreib-Tor nehmen? Lesende nie. Erweiterungen (eigene Sperren), Update-Suche, Feedback (Netz), Pille
+/// und das Anstoßen der Wiederherstellung berühren den Kern-Speicher nicht und dürfen nebenher laufen.
+fn needs_write_gate(method: &str, path: &str) -> bool {
+    if method == "GET" {
+        return false;
+    }
+    let path = path.split_once('?').map_or(path, |(p, _)| p);
+    !["/api/meetings", "/api/sync", "/api/clips", "/api/update", "/api/feedback", "/api/hud", "/api/history/recover"]
+        .iter()
+        .any(|root| under(path, root))
+}
+
 pub struct Server {
     pub url: String,
 }
 impl Server {
+    /// Startet den Loopback-Server. Jede Verbindung läuft in einem eigenen kurzlebigen Thread, höchstens `MAX_CONNECTIONS`
+    /// gleichzeitig: ein langsamer Aufruf (Mikrofon-Pegel, `<video>`-Range, Suche) hält nie `/api/status` oder den Verlauf auf.
     pub fn start(app: App) -> io::Result<Self> {
         let listener = TcpListener::bind(("127.0.0.1", 0))?;
         let authority = listener.local_addr()?.to_string();
@@ -675,17 +768,26 @@ impl Server {
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect::<String>();
+        let shared = Arc::new(Shared { app, authority, token, write_gate: Mutex::new(()) });
+        let slots = Slots::new(MAX_CONNECTIONS);
         std::thread::Builder::new()
             .name("tell-rpc".into())
             .spawn(move || {
                 for stream in listener.incoming().flatten() {
-                    let _ = serve(stream, &app, &authority, &token);
+                    let slot = slots.acquire();
+                    let shared = shared.clone();
+                    // Scheitert das Starten, wird der Verschluss samt Stream und Platz freigegeben; die Verbindung schließt.
+                    let _ = std::thread::Builder::new().name("tell-rpc-conn".into()).spawn(move || {
+                        let _slot = slot;
+                        let _ = serve(stream, &shared);
+                    });
                 }
             })?;
         Ok(Self { url })
     }
 }
-fn serve(mut stream: TcpStream, app: &App, authority: &str, token: &str) -> io::Result<()> {
+fn serve(mut stream: TcpStream, shared: &Shared) -> io::Result<()> {
+    let (app, authority, token) = (&shared.app, shared.authority.as_str(), shared.token.as_str());
     stream.set_read_timeout(Some(Duration::from_secs(3)))?;
     stream.set_write_timeout(Some(Duration::from_secs(3)))?;
     let result = read_request(&mut stream, authority, token);
@@ -720,7 +822,11 @@ fn serve(mut stream: TcpStream, app: &App, authority: &str, token: &str) -> io::
                     Err(e) => error(&mut stream, e),
                 }
             } else {
-                match app.route(&method, &path, &body) {
+                let routed = {
+                    let _gate = needs_write_gate(&method, &path).then(|| shared.write_gate.lock().unwrap_or_else(|e| e.into_inner()));
+                    app.route(&method, &path, &body)
+                };
+                match routed {
                     Ok(value) => response(
                         &mut stream,
                         200,
@@ -823,8 +929,8 @@ fn read_request(
     Ok((method.into(), path.into(), body, range))
 }
 
-/// Largest slice sent per `Range` response. The RPC server is serial: a capped slice keeps other requests responsive
-/// while `<video>` scrubs; browsers request the next slice on their own.
+/// Largest slice sent per `Range` response. A capped slice keeps each `<video>` connection short, so it never holds one of the
+/// `MAX_CONNECTIONS` slots for long while the player scrubs; browsers request the next slice on their own.
 const MAX_RANGE_SLICE: u64 = 4 * 1024 * 1024;
 
 /// Single byte range, same semantics as `parseRange` in `clip-worker`. `None` = ignore header (serve 200).
@@ -916,8 +1022,42 @@ mod tests {
     struct Fake {
         clipboard: Mutex<String>,
         autostart: AtomicBool,
+        update: crate::updater::UpdateJob,
+        /// Wenn gesetzt, wartet `update_run` darauf und liefert dann dieses Ergebnis
+        update_gate: Mutex<Option<std::sync::mpsc::Receiver<Result<crate::updater::Checked, String>>>>,
+        update_runs: std::sync::atomic::AtomicU32,
+        /// Wenn gesetzt, hält der nächste `mic_level` an diesem Tor an (langsamer Aufruf für die Nebenläufigkeitsprüfung)
+        slow_gate: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        slow_entered: AtomicBool,
+        theme_calls: std::sync::atomic::AtomicU32,
     }
     impl Platform for Fake {
+        fn theme_changed(&self) {
+            self.theme_calls.fetch_add(1, Ordering::SeqCst);
+        }
+        fn mic_level(&self) -> RpcResult {
+            let gate = self.slow_gate.lock().unwrap().take();
+            if let Some(rx) = gate {
+                self.slow_entered.store(true, Ordering::SeqCst);
+                let _ = rx.recv_timeout(Duration::from_secs(10));
+            }
+            Ok(json!({"level":0.0,"available":false}))
+        }
+        fn update_job(&self) -> Option<crate::updater::UpdateJob> {
+            Some(self.update.clone())
+        }
+        fn update_run(&self, reporter: &crate::updater::Reporter) -> Result<crate::updater::Checked, String> {
+            self.update_runs.fetch_add(1, Ordering::SeqCst);
+            let gate = self.update_gate.lock().unwrap().take();
+            match gate {
+                Some(rx) => {
+                    reporter.downloading("9.9.9");
+                    reporter.progress(25);
+                    rx.recv().unwrap_or_else(|_| Err("Tor geschlossen".into()))
+                }
+                None => Ok(crate::updater::Checked::UpToDate("5.5.6".into())),
+            }
+        }
         fn copy(&self, text: &str) -> R<()> {
             *self.clipboard.lock().unwrap() = text.into();
             Ok(())
@@ -951,6 +1091,21 @@ mod tests {
         assert!(app.route("POST", "/api/config", &json!({"pillStyle":3})).is_err());
         // ohne Windows-Pille: sauberer 503, kein Absturz
         assert_eq!(app.route("POST", "/api/hud/preview", &Value::Null).unwrap_err().0, 503);
+    }
+    #[test]
+    fn saving_the_theme_notifies_the_platform_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fake = Arc::new(Fake::default());
+        let app = App::new(tmp.path(), fake.clone(), Extensions::default());
+        assert_eq!(app.route("POST", "/api/config", &json!({"theme":"light"})).unwrap()["theme"], "light");
+        assert_eq!(fake.theme_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(crate::theme::read(tmp.path()), crate::theme::Theme::Light);
+        app.route("POST", "/api/config", &json!({"preRollMs":300})).unwrap();
+        assert!(app.route("POST", "/api/config", &json!({"theme":"bunt"})).is_err());
+        assert_eq!(fake.theme_calls.load(Ordering::SeqCst), 1, "nur gültige Theme-Änderungen melden sich");
+        app.route("POST", "/api/config", &json!({"theme":"dark"})).unwrap();
+        assert_eq!(fake.theme_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(crate::theme::read(tmp.path()), crate::theme::Theme::Dark);
     }
     #[test]
     fn crud_and_validation() {
@@ -1040,6 +1195,263 @@ mod tests {
         let mut out = String::new();
         stream.read_to_string(&mut out).unwrap();
         out
+    }
+    fn wait_update(app: &App, done: impl Fn(&Value) -> bool) -> Value {
+        let end = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let v = app.route("GET", "/api/update/status", &Value::Null).unwrap();
+            if done(&v) {
+                return v;
+            }
+            assert!(std::time::Instant::now() < end, "Update-Zustand nicht erreicht: {v}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+    #[test]
+    fn update_check_starts_in_background_and_reports_through_status() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fake = Arc::new(Fake::default());
+        let (gate, rx) = std::sync::mpsc::channel();
+        *fake.update_gate.lock().unwrap() = Some(rx);
+        let app = App::new(tmp.path(), fake.clone(), Extensions::default());
+        assert_eq!(app.route("GET", "/api/update/status", &Value::Null).unwrap()["state"], "idle");
+        assert_eq!(app.route("GET", "/api/status", &Value::Null).unwrap()["update"], Value::Null);
+
+        // POST kehrt zurück, obwohl die Suche noch blockiert ist
+        let r = app.route("POST", "/api/update/check", &Value::Null).unwrap();
+        assert_eq!((r["ok"].clone(), r["state"].clone(), r["started"].clone()), (json!(true), json!("checking"), json!(true)));
+        let v = wait_update(&app, |v| v["state"] == "downloading");
+        assert_eq!((v["version"].clone(), v["progress"].clone()), (json!("9.9.9"), json!(25)));
+        let st = app.route("GET", "/api/status", &Value::Null).unwrap();
+        assert_eq!(st["update"]["state"], "downloading");
+        assert_eq!(st["update"]["progress"], 25);
+
+        // zweiter Klick: kein zweiter Lauf, aktueller Stand kommt zurück
+        let again = app.route("POST", "/api/update/check", &Value::Null).unwrap();
+        assert_eq!((again["started"].clone(), again["state"].clone()), (json!(false), json!("downloading")));
+        assert_eq!(fake.update_runs.load(Ordering::SeqCst), 1);
+
+        gate.send(Ok(crate::updater::Checked::Downloaded("9.9.9".into()))).unwrap();
+        let v = wait_update(&app, |v| v["state"] == "downloaded");
+        assert_eq!(v["version"], "9.9.9");
+        assert_eq!(app.route("GET", "/api/status", &Value::Null).unwrap()["update"]["state"], "downloaded");
+
+        // danach ist eine neue Suche möglich (hier ohne Tor: sofort aktuell)
+        assert_eq!(app.route("POST", "/api/update/check", &Value::Null).unwrap()["started"], true);
+        let v = wait_update(&app, |v| v["state"] == "upToDate");
+        assert_eq!(v["version"], "5.5.6");
+        assert_eq!(fake.update_runs.load(Ordering::SeqCst), 2);
+    }
+    #[test]
+    fn update_errors_and_not_packaged_reach_the_ui_state() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fake = Arc::new(Fake::default());
+        let (gate, rx) = std::sync::mpsc::channel();
+        *fake.update_gate.lock().unwrap() = Some(rx);
+        let app = App::new(tmp.path(), fake, Extensions::default());
+        app.route("POST", "/api/update/check", &Value::Null).unwrap();
+        gate.send(Err("Der Update-Feed wurde nicht gefunden (HTTP 404) unter C:\\Users\\x\\feed".into())).unwrap();
+        let v = wait_update(&app, |v| v["state"] == "error");
+        assert_eq!(v["detail"], "Der Update-Feed wurde nicht gefunden (HTTP 404) unter");
+        // Ohne Update-Unterstützung der Plattform: sauberes 503 statt Absturz
+        struct Bare;
+        impl Platform for Bare {}
+        let bare = App::new(tmp.path(), Arc::new(Bare), Extensions::default());
+        assert_eq!(bare.route("POST", "/api/update/check", &Value::Null).unwrap_err().0, 503);
+        assert_eq!(bare.route("GET", "/api/update/status", &Value::Null).unwrap_err().0, 503);
+        assert_eq!(bare.route("GET", "/api/status", &Value::Null).unwrap()["update"], Value::Null);
+    }
+    fn http(server: &Server, token: &str, method: &str, path: &str) -> String {
+        let authority = server.url.strip_prefix("http://").unwrap();
+        let mut stream = TcpStream::connect(authority).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        write!(stream, "{method} {path} HTTP/1.1\r\nHost: {authority}\r\nX-Tell-Token: {token}\r\nContent-Length: 0\r\n\r\n").unwrap();
+        let mut out = String::new();
+        stream.read_to_string(&mut out).expect("RPC antwortet nicht innerhalb von 3 s");
+        out
+    }
+    #[test]
+    fn long_update_check_does_not_block_other_rpc_requests() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fake = Arc::new(Fake::default());
+        let (gate, rx) = std::sync::mpsc::channel();
+        *fake.update_gate.lock().unwrap() = Some(rx);
+        let server = Server::start(App::new(tmp.path(), fake, Extensions::default())).unwrap();
+        let root = request(&server, "/", "");
+        let token = root.split("name=\"tell-token\" content=\"").nth(1).unwrap().split('"').next().unwrap().to_string();
+        let t = std::time::Instant::now();
+        let post = http(&server, &token, "POST", "/api/update/check");
+        assert!(post.starts_with("HTTP/1.1 200") && post.contains("\"state\":\"checking\""), "{post}");
+        // Die Suche hängt noch am Tor; der serielle RPC-Thread muss trotzdem sofort antworten
+        for path in ["/api/mic-level", "/api/status", "/api/update/status"] {
+            let r = http(&server, &token, "GET", path);
+            assert!(r.starts_with("HTTP/1.1 200"), "{path}: {r}");
+        }
+        assert!(t.elapsed() < Duration::from_secs(2), "RPC wurde durch die Update-Suche aufgehalten: {:?}", t.elapsed());
+        gate.send(Ok(crate::updater::Checked::UpToDate("5.5.6".into()))).unwrap();
+        let end = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let r = http(&server, &token, "GET", "/api/update/status");
+            if r.contains("\"state\":\"upToDate\"") {
+                break;
+            }
+            assert!(std::time::Instant::now() < end, "{r}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    /// Erweiterung, die nur ein Video aus einer Datei ausliefert (Range-Streaming)
+    struct MediaExt(PathBuf);
+    impl Extension for MediaExt {
+        fn handle(&self, _: &str, _: &str, _: &Value) -> RpcResult {
+            Ok(json!({"ok":true,"items":[]}))
+        }
+        fn handle_media(&self, method: &str, path: &str) -> Option<Result<(String, PathBuf), RpcError>> {
+            (method == "GET" && path.ends_with("/video")).then(|| Ok(("video/mp4".to_string(), self.0.clone())))
+        }
+    }
+    fn token_of(server: &Server) -> String {
+        let root = request(server, "/", "");
+        root.split("name=\"tell-token\" content=\"").nth(1).unwrap().split('"').next().unwrap().to_string()
+    }
+    fn http_with(server: &Server, token: &str, method: &str, path: &str, extra: &str, body: &str) -> String {
+        let authority = server.url.strip_prefix("http://").unwrap();
+        let mut stream = TcpStream::connect(authority).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        write!(stream, "{method} {path} HTTP/1.1\r\nHost: {authority}\r\nX-Tell-Token: {token}\r\n{extra}Content-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        let mut out = String::new();
+        stream.read_to_string(&mut out).expect("RPC antwortet nicht innerhalb von 3 s");
+        out
+    }
+    #[test]
+    fn slow_request_does_not_block_parallel_requests_status_history_and_range_streaming() {
+        let tmp = tempfile::tempdir().unwrap();
+        let video = tmp.path().join("clip.mp4");
+        fs::write(&video, (0..=255u8).cycle().take(64 * 1024).collect::<Vec<u8>>()).unwrap();
+        let fake = Arc::new(Fake::default());
+        let (release, gate) = std::sync::mpsc::channel();
+        *fake.slow_gate.lock().unwrap() = Some(gate);
+        let rec = Paths::new(tmp.path()).recordings();
+        fs::create_dir_all(&rec).unwrap();
+        fs::write(rec.join("rec-1.txt"), "Hallo Welt").unwrap();
+        let extensions = Extensions { clips: Some(Arc::new(MediaExt(video))), ..Default::default() };
+        let server = Arc::new(Server::start(App::new(tmp.path(), fake.clone(), extensions)).unwrap());
+        let token = token_of(&server);
+
+        // Der langsame Aufruf hängt (echter HTTP-Request über Loopback) …
+        let slow = {
+            let (server, token) = (server.clone(), token.clone());
+            std::thread::spawn(move || http_with(&server, &token, "GET", "/api/mic-level", "", ""))
+        };
+        let end = std::time::Instant::now() + Duration::from_secs(3);
+        while !fake.slow_entered.load(Ordering::SeqCst) {
+            assert!(std::time::Instant::now() < end, "der langsame Aufruf kam nie beim Handler an");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // … und alle anderen Anfragen werden trotzdem sofort beantwortet
+        let t = std::time::Instant::now();
+        let status = http_with(&server, &token, "GET", "/api/status", "", "");
+        assert!(status.starts_with("HTTP/1.1 200") && status.contains("\"ok\":true"), "{status}");
+        let history = http_with(&server, &token, "GET", "/api/history", "", "");
+        assert!(history.starts_with("HTTP/1.1 200") && history.contains("rec-1"), "{history}");
+        let range = http_with(&server, &token, "GET", "/api/clips/x/video", "Range: bytes=10-19\r\n", "");
+        assert!(range.starts_with("HTTP/1.1 206") && range.contains("Content-Range: bytes 10-19/65536"), "{range}");
+        let write = http_with(&server, &token, "POST", "/api/config", "Content-Type: application/json\r\n", "{\"preRollMs\":450}");
+        assert!(write.starts_with("HTTP/1.1 200"), "{write}");
+        assert!(t.elapsed() < Duration::from_secs(2), "parallele Anfragen wurden aufgehalten: {:?}", t.elapsed());
+        assert!(!slow.is_finished(), "der langsame Aufruf muss noch hängen, sonst beweist der Test nichts");
+
+        release.send(()).unwrap();
+        let done = slow.join().unwrap();
+        assert!(done.starts_with("HTTP/1.1 200") && done.contains("\"available\":false"), "{done}");
+    }
+
+    #[test]
+    fn parallel_writes_are_serialized_and_all_succeed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let server = Arc::new(Server::start(App::new(tmp.path(), Arc::new(Fake::default()), Extensions::default())).unwrap());
+        let token = token_of(&server);
+        let threads: Vec<_> = (0..16)
+            .map(|i| {
+                let (server, token) = (server.clone(), token.clone());
+                std::thread::spawn(move || {
+                    let ms = 200 + i * 10;
+                    let r = http_with(&server, &token, "POST", "/api/config", "Content-Type: application/json\r\n", &format!("{{\"preRollMs\":{ms}}}"));
+                    assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+                    ms
+                })
+            })
+            .collect();
+        let written: Vec<i64> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+        let c = http_with(&server, &token, "GET", "/api/config", "", "");
+        let body = c.split("\r\n\r\n").nth(1).unwrap();
+        let v: Value = serde_json::from_str(body).unwrap();
+        assert!(written.contains(&v["preRollMs"].as_i64().unwrap()), "Datei beschädigt oder fremder Wert: {v}");
+    }
+
+    #[test]
+    fn more_connections_than_slots_all_get_served() {
+        let tmp = tempfile::tempdir().unwrap();
+        let server = Arc::new(Server::start(App::new(tmp.path(), Arc::new(Fake::default()), Extensions::default())).unwrap());
+        let token = token_of(&server);
+        let threads: Vec<_> = (0..(MAX_CONNECTIONS * 3))
+            .map(|_| {
+                let (server, token) = (server.clone(), token.clone());
+                std::thread::spawn(move || http_with(&server, &token, "GET", "/api/status", "", ""))
+            })
+            .collect();
+        for t in threads {
+            assert!(t.join().unwrap().starts_with("HTTP/1.1 200"));
+        }
+    }
+
+    #[test]
+    fn connection_slots_are_bounded_and_released_on_drop() {
+        let slots = Slots::new(2);
+        let (a, b) = (slots.acquire(), slots.acquire());
+        let got = Arc::new(AtomicBool::new(false));
+        let waiter = {
+            let (slots, got) = (slots.clone(), got.clone());
+            std::thread::spawn(move || {
+                let _third = slots.acquire();
+                got.store(true, Ordering::SeqCst);
+            })
+        };
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!got.load(Ordering::SeqCst), "der dritte Platz darf erst nach einer Freigabe kommen");
+        drop(a);
+        waiter.join().unwrap();
+        assert!(got.load(Ordering::SeqCst));
+        // auch eine Panik gibt den Platz frei
+        let slots = Slots::new(1);
+        let s2 = slots.clone();
+        let _ = std::thread::spawn(move || {
+            let _slot = s2.acquire();
+            panic!("Handler abgestürzt");
+        })
+        .join();
+        let _again = slots.acquire();
+        drop(b);
+    }
+
+    #[test]
+    fn only_core_store_writes_take_the_write_gate() {
+        for (m, p) in [("POST", "/api/config"), ("POST", "/api/glossary"), ("DELETE", "/api/snippets"), ("POST", "/api/mcp/access"), ("DELETE", "/api/history/rec-1"), ("POST", "/api/history/rec-1/copy")] {
+            assert!(needs_write_gate(m, p), "{m} {p}");
+        }
+        for (m, p) in [
+            ("GET", "/api/config"),
+            ("GET", "/api/mic-level"),
+            ("POST", "/api/update/check"),
+            ("POST", "/api/feedback"),
+            ("POST", "/api/hud/preview"),
+            ("POST", "/api/history/recover"),
+            ("POST", "/api/clips/x/share"),
+            ("POST", "/api/sync/pair?x=1"),
+            ("DELETE", "/api/meetings/m1"),
+        ] {
+            assert!(!needs_write_gate(m, p), "{m} {p}");
+        }
+        assert!(needs_write_gate("POST", "/api/syncfoo"), "nur echte Unterpfade zählen als Erweiterung");
     }
     #[test]
     fn http_auth_origin_and_ephemeral_token() {

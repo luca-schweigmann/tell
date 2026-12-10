@@ -45,6 +45,7 @@ if [ "$FORCE_DEV_INSTALL" = 0 ]; then
         refuse_applications "in /Applications liegt Tell mit $PUBLIC_ID, ein Install ersetzte es durch den privaten Build. Nur bauen: --no-install"
     fi
 fi
+# Ein externer Scratch-Pfad (z. B. andere Platte) kommt über TELL_BUILD_SCRATCH.
 SCRATCH="${TELL_BUILD_SCRATCH:-$PWD/.build}"
 
 swift build -c release --scratch-path "$SCRATCH"
@@ -83,20 +84,20 @@ has_rpath || { echo "rpath @executable_path/../Frameworks fehlt" >&2; exit 1; }
 # App-Icon: Assets.car (macOS 26, Full-Bleed) + AppIcon.icns (Rückfall); neu erzeugen mit scripts/build-icon.sh
 cp "$PWD/Resources/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
 cp "$PWD/Resources/Assets.car" "$APP/Contents/Resources/Assets.car"
-cat > "$APP/Contents/Info.plist" <<PLIST
+cat > "$APP/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-    <key>CFBundleIdentifier</key><string>${TELL_BUNDLE_ID:-app.usetell.Tell}</string>
+    <key>CFBundleIdentifier</key><string>de.lucaschweigmann.superwispr</string>
     <key>CFBundleName</key><string>Tell</string>
     <key>CFBundleDisplayName</key><string>Tell</string>
     <key>CFBundleExecutable</key><string>Tell</string>
     <key>CFBundleIconFile</key><string>AppIcon</string>
     <key>CFBundleIconName</key><string>AppIcon</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>5.5.5</string>
-    <key>CFBundleVersion</key><string>42</string>
+    <key>CFBundleShortVersionString</key><string>5.6.0</string>
+    <key>CFBundleVersion</key><string>44</string>
     <key>CFBundleURLTypes</key>
     <array>
         <dict>

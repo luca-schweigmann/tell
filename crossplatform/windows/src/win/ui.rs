@@ -41,6 +41,7 @@ const WM_TRAY: u32 = WM_APP + 1;
 const WM_REFRESH: u32 = WM_APP + 2;
 const WM_QUIT_APP: u32 = WM_APP + 3;
 const WM_OPEN_APP: u32 = WM_APP + 4;
+const WM_THEME: u32 = WM_APP + 5;
 /// Bild-Takt der Pille (auf dem Pillen-Fenster)
 const FRAME_TIMER: usize = 2;
 const TRAY_ID: u32 = 1;
@@ -242,6 +243,17 @@ pub fn preview() {
         reload_hud_config(s);
         s.preview_until = Some(Instant::now() + Duration::from_secs(6));
     });
+}
+
+/// Das Theme wurde gespeichert (RPC, beliebiger Thread): Titelleiste und Fensterhintergrund im UI-Thread nachziehen
+pub fn theme_changed() {
+    let hwnd = MAIN.load(Ordering::Relaxed);
+    if hwnd != 0 {
+        // SAFETY: wie in `refresh`.
+        unsafe {
+            PostMessageW(hwnd as HWND, WM_THEME, 0, 0);
+        }
+    }
 }
 
 pub fn quit() {
@@ -795,6 +807,10 @@ fn handler() -> &'static Mutex<Option<Box<dyn Fn(MenuAction) + Send>>> {
 }
 
 unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    // Akku, Sperre, Bildschirm aus, Ruhezustand: das Mikrofon sofort freigeben (siehe `powerwatch`)
+    if let Some(result) = super::powerwatch::handle(msg, wparam, lparam) {
+        return result;
+    }
     match msg {
         WM_OPEN_APP => {
             open_app();
@@ -823,13 +839,19 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
         // Hell/Dunkel der Taskleiste gewechselt: Tray-Symbol in passender Tinte neu zeichnen
         WM_SETTINGCHANGE => {
             apply(hwnd, true);
+            super::app_window::apply_theme(); // `system`: Windows wechselt zwischen hell und dunkel
             DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_THEME => {
+            super::app_window::apply_theme();
+            0
         }
         WM_QUIT_APP => {
             DestroyWindow(hwnd);
             0
         }
         WM_DESTROY => {
+            super::powerwatch::unregister(hwnd);
             tray(hwnd, NIM_DELETE, TrayState::Idle, "", None);
             PostQuitMessage(0);
             0
@@ -927,6 +949,7 @@ pub fn run(instance_name: String, url: String, home: std::path::PathBuf, open_on
         PILL.store(pill as isize, Ordering::Relaxed);
         MAIN.store(main as isize, Ordering::Relaxed);
         super::os::set_clipboard_owner(main as isize);
+        super::powerwatch::register(main);
         let tip = state().lock().unwrap().tooltip.clone();
         tray(main, NIM_ADD, TrayState::Idle, &tip, None);
         ready();

@@ -82,7 +82,9 @@ struct MeetingDocumentView: View {
             Button("Ja, mündlich") { meetings.start(consentChannel: .verbal) }
             Button("Abbrechen", role: .cancel) {}
         } message: {
-            Text("Mit Audio liegt der Ton bis zur Löschfrist des Profils auf diesem Mac.")
+            Text(meetings.mode.recordsVideo
+                 ? "Mit Bild und Ton liegt das Video \(meetings.meeting?.videoRetentionDays ?? MeetingVideo.defaultRetentionDays) Tage auf diesem Mac, dann löscht Tell es. Es geht nie in eine Cloud."
+                 : "Mit Audio liegt der Ton bis zur Löschfrist des Profils auf diesem Mac.")
         }
     }
 
@@ -91,6 +93,10 @@ struct MeetingDocumentView: View {
             MeetingHeaderView(state: state, meetings: meetings, askConsent: $askConsent)
                 .frame(width: column)
             MeetingNoticeArea(state: state, meetings: meetings)
+                .frame(width: column)
+            MeetingVideoRow(meetings: meetings)
+                .frame(width: column)
+            MeetingVideoCard(state: state, meetings: meetings)
                 .frame(width: column)
             content
                 .frame(width: column)
@@ -159,6 +165,7 @@ struct MeetingHeaderView: View {
     /// Zwei Spuren, Signet und Uhr: nur während der Aufnahme
     private var live: some View {
         HStack(spacing: 14) {
+            if meetings.videoState.isRecording { RecVideoBadge() }
             HStack(spacing: 12) {
                 MeetingLevelMeter(label: "Du", level: meetings.micLevel, warn: meetings.micHealth.isProblem, now: meetings.monotonic)
                 MeetingLevelMeter(label: "Call", level: meetings.systemLevel, warn: meetings.callSilent, now: meetings.monotonic)
@@ -173,6 +180,7 @@ struct MeetingHeaderView: View {
                     Text(MeetingTime.label(meetings.elapsed))
                         .font(.system(size: 12.5, weight: .medium))
                         .monospacedDigit()
+                        .fixedSize()
                         .foregroundStyle(.secondary)
                         .contentTransition(.numericText())
                         .accessibilityLabel("Aufnahme läuft, \(MeetingTime.label(meetings.elapsed))")
@@ -197,7 +205,7 @@ struct MeetingHeaderView: View {
                 Task { await meetings.stop() }
             } else if meetings.isFinished {
                 if meetings.drawer == .followUp { meetings.drawer = nil } else { Task { await meetings.showFollowUp() } }
-            } else if meetings.mode == .consentAudio {
+            } else if meetings.mode.keepsAudio {
                 askConsent = true
             } else {
                 meetings.start()
@@ -260,8 +268,8 @@ struct MeetingMetaRow: View {
                     Button("Auf Standard (Sync) umstellen…") { askReleaseToStandard = true }
                 }
             }
-            Toggle("Audio behalten", isOn: Binding(get: { meetings.mode == .consentAudio },
-                                                    set: { meetings.mode = $0 ? .consentAudio : .memoryOnlyTranscript }))
+            Toggle("Audio behalten", isOn: Binding(get: { meetings.mode.keepsAudio },
+                                                    set: { meetings.mode = $0 ? (meetings.mode.recordsVideo ? .consentVideo : .consentAudio) : .memoryOnlyTranscript }))
                 .disabled(meetings.isRecording || meetings.isFinished)
             Button(copied ? "Hinweis kopiert" : "Hinweis kopieren") {
                 meetings.copyNotice()
@@ -448,7 +456,8 @@ struct MeetingFooter: View {
                     .font(.system(size: 11.5))
                     .foregroundStyle(.tertiary)
             } else if !meetings.isRecording && !meetings.isFinished {
-                Text(meetings.mode == .memoryOnlyTranscript ? "Standard: Nur Text, kein Audio auf Platte" : "Mit Audio, nur nach Zustimmung aller")
+                Text(meetings.mode == .memoryOnlyTranscript ? "Standard: Nur Text, kein Audio auf Platte"
+                     : meetings.mode.recordsVideo ? "Mit Bild und Ton, nur nach Zustimmung aller" : "Mit Audio, nur nach Zustimmung aller")
                     .font(.system(size: 11.5))
                     .foregroundStyle(.tertiary)
             }

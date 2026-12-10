@@ -14,6 +14,12 @@
   Beendet und deinstalliert wird nur, was dieser Lauf selbst gestartet und installiert hat.
   Ohne Fenster, Tasten und Mikrofon: was Hände braucht, steht in der Checkliste in README.md.
 
+  Mit -ReleaseSetupExe kommt eine Live-Phase gegen die echte Release-Fassung hinzu (frisch installiert, nach der ersten
+  Deinstallation): `win-update` gegen den echten Feed, der echte RPC-Server (`tell.exe win-rpc-probe`) samt nicht
+  blockierender Update-Suche und Browser-Screenshots (Dark und Light), ein Loopback-Webhook mit unabhängig geprüfter
+  Signatur, `tell history --json` mit Opt-in aus und an sowie Leerlauf-CPU und -RAM. Alle Messwerte stehen in
+  e2e-live-report.json. Kein Schritt der Live-Phase sendet Tasten, Klicks oder Einfügen in fremde Apps.
+
 .EXAMPLE
   ./zero-admin-e2e.ps1 -SetupExe dist\Tell-win-x64-Setup.exe -PortableZip dist\Tell-win-x64-portable.zip `
       -ModelDir C:\models\parakeet-tdt-0.6b-v3-int8 -UpdateFeed dist-next\updates -UpdateVersion 0.1.1
@@ -30,6 +36,13 @@ param(
     [string] $UpdateVersion,
     # Optionaler Ausgabepfad für e2e-result.json (Standard: im eigenen Lauf-Ordner)
     [string] $ResultPath,
+    # Echtes Release-Setup (ohne test-update-feed) für die Live-Phase: Update gegen den echten Feed, laufender RPC-Server,
+    # Oberflächen-Screenshots, Webhook, Verlauf und Leerlauf-Messung (leer = Live-Phase wird übersprungen)
+    [string] $ReleaseSetupExe,
+    # Ausgabepfad für e2e-live-report.json (Standard: im eigenen Lauf-Ordner)
+    [string] $LiveReportPath,
+    # Ordner für die Screenshots der laufenden Oberfläche (Standard: win-e2e-screenshots im eigenen Lauf-Ordner)
+    [string] $ScreenshotDir,
     [switch] $AsCurrentUser
 )
 $ErrorActionPreference = 'Stop'
@@ -106,8 +119,7 @@ if (-not $AsCurrentUser) {
 
 # Programm unter dem Testkonto starten, stdout einsammeln. Umgebungsvariablen gehen über cmd, weil Start-Process sie mit
 # -Credential nicht durchreicht.
-function Invoke-Tell([string] $Exe, [string[]] $Arguments, [hashtable] $Environment = @{}, [int] $TimeoutSeconds = 300) {
-    $stdout = Join-Path $work ("out-{0}.txt" -f [guid]::NewGuid().ToString('N'))
+function New-TellLaunch([string] $Exe, [string[]] $Arguments, [hashtable] $Environment, [string] $Stdout) {
     $effectiveEnv = @{}
     if ($credential) {
         $userProfile = "$env:SystemDrive\Users\$userName"
@@ -123,12 +135,17 @@ function Invoke-Tell([string] $Exe, [string[]] $Arguments, [hashtable] $Environm
     foreach ($kv in $Environment.GetEnumerator()) { $effectiveEnv[$kv.Key] = $kv.Value }
     $set = ($effectiveEnv.GetEnumerator() | ForEach-Object { "set `"$($_.Key)=$($_.Value)`"&& " }) -join ''
     $quoted = ($Arguments | ForEach-Object { '"{0}"' -f $_ }) -join ' '
-    $command = "/d /c `"$set`"$Exe`" $quoted > `"$stdout`" 2>&1`""
+    $command = "/d /c `"$set`"$Exe`" $quoted > `"$Stdout`" 2>&1`""
     $params = @{ FilePath = 'cmd.exe'; ArgumentList = $command; WorkingDirectory = $work; PassThru = $true }
     if ($credential) { $params.Credential = $credential; $params.LoadUserProfile = $true } else { $params.WindowStyle = 'Hidden' }
+    $params
+}
+function Invoke-Tell([string] $Exe, [string[]] $Arguments, [hashtable] $Environment = @{}, [int] $TimeoutSeconds = 300) {
+    $stdout = Join-Path $work ("out-{0}.txt" -f [guid]::NewGuid().ToString('N'))
+    $params = New-TellLaunch $Exe $Arguments $Environment $stdout
     $process = Start-Process @params
     $null = $process.Handle  # sonst bleibt ExitCode nach WaitForExit leer
-    if (-not $process.WaitForExit($TimeoutSeconds * 1000)) { $process.Kill(); throw "Zeitüberschreitung: $Exe $quoted" }
+    if (-not $process.WaitForExit($TimeoutSeconds * 1000)) { $process.Kill(); throw "Zeitüberschreitung: $Exe $($Arguments -join ' ')" }
     $text = if (Test-Path $stdout) { Get-Content $stdout -Raw -Encoding utf8 } else { '' }
     [pscustomobject]@{ ExitCode = $process.ExitCode; Output = "$text".Trim() }
 }
@@ -204,6 +221,134 @@ function Stop-E2ETell {
         if (-not $owner -or -not $owner.Equals($userName, [System.StringComparison]::OrdinalIgnoreCase)) { continue }
         Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
     }
+}
+
+# --- Hilfen der Live-Phase (-ReleaseSetupExe)
+$script:live = [ordered]@{}
+$script:background = New-Object System.Collections.Generic.List[int]   # Hintergrundprozesse dieses Laufs (Probe, Empfänger)
+function Get-Prop($Object, [string] $Name) {
+    if ($null -ne $Object -and $Object.PSObject.Properties.Name -contains $Name) { $Object.$Name } else { $null }
+}
+function Stop-Background {
+    foreach ($id in @($script:background)) { Stop-Process -Id $id -Force -ErrorAction SilentlyContinue }
+    $script:background.Clear()
+}
+
+# Release-Setup still installieren; nur in einen freien %LocalAppData%\Tell dieses Laufs (die erste Deinstallation kann
+# den Ordner noch kurz halten, er gehört dem Lauf und wird dann entfernt)
+function Install-Release {
+    $setup = Join-Path $work 'Tell-win-x64-Release-Setup.exe'
+    Copy-Item $ReleaseSetupExe $setup -Force
+    $tellDir = Join-Path $localAppData 'Tell'
+    $deadline = (Get-Date).AddSeconds(60)
+    while ((Test-Path $tellDir) -and (Get-Date) -lt $deadline) { Start-Sleep -Seconds 2 }
+    if (Test-Path $tellDir) { Remove-Item -Recurse -Force $tellDir }
+    $script:setupStarted = $true
+    $r = Invoke-Tell $setup @('--silent')
+    Assert ($r.ExitCode -eq 0) "Release-Setup.exe endet mit $($r.ExitCode): $($r.Output)"
+    Assert (Test-Path $installedExe) "$installedExe fehlt nach dem Release-Setup"
+    # Setup startet Tell; ohne Stopp suchte dessen Update-Timer nach einer Minute selbst im echten Feed
+    Stop-E2ETell
+}
+function Uninstall-Release {
+    $updateExe = Join-Path $localAppData 'Tell\Update.exe'
+    Assert (Test-Path $updateExe) "$updateExe fehlt"
+    $r = Invoke-Tell $updateExe @('--uninstall', '--silent')
+    $deadline = (Get-Date).AddSeconds(60)
+    while ((Test-Path $installedExe) -and (Get-Date) -lt $deadline) { Start-Sleep -Seconds 2 }
+    Assert (-not (Test-Path $installedExe)) 'tell.exe liegt nach der Deinstallation noch da'
+    $data = Join-Path $localAppData 'TellData'
+    if (Test-Path $data) { Remove-Item -Recurse -Force $data }
+    "Exit $($r.ExitCode)"
+}
+
+# Eine Anfrage an den RPC-Server der Probe, mit Antwortzeit. Host-Kopf optional, um die Origin-Sperre zu prüfen.
+function Invoke-Rpc([string] $Base, [string] $Method, [string] $Path, [string] $Token = '', [string] $Body = '', [string] $HostHeader = '') {
+    $handler = New-Object System.Net.Http.HttpClientHandler
+    $handler.UseProxy = $false
+    $client = New-Object System.Net.Http.HttpClient($handler)
+    $client.Timeout = [TimeSpan]::FromSeconds(60)
+    try {
+        $request = New-Object System.Net.Http.HttpRequestMessage([System.Net.Http.HttpMethod]::new($Method), ($Base + $Path))
+        if ($Token) { $null = $request.Headers.TryAddWithoutValidation('X-Tell-Token', $Token) }
+        if ($HostHeader) { $request.Headers.Host = $HostHeader }
+        if ($Body) { $request.Content = New-Object System.Net.Http.StringContent($Body, [System.Text.Encoding]::UTF8, 'application/json') }
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        $response = $client.SendAsync($request).GetAwaiter().GetResult()
+        $text = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+        $ms = $sw.Elapsed.TotalMilliseconds
+        $json = $null
+        try { $json = $text | ConvertFrom-Json } catch { }
+        [pscustomobject]@{ Status = [int]$response.StatusCode; Text = $text; Json = $json; Ms = [math]::Round($ms, 1); ContentType = "$($response.Content.Headers.ContentType)" }
+    } finally { $client.Dispose() }
+}
+
+# CPU und Speicher eines laufenden Prozesses über ein Zeitfenster im Leerlauf (nichts wird währenddessen angefragt)
+function Measure-Idle([int] $ProcessId, [int] $Seconds = 10) {
+    $p = Get-Process -Id $ProcessId -ErrorAction Stop
+    $cpu0 = $p.TotalProcessorTime.TotalSeconds
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    Start-Sleep -Seconds $Seconds
+    $p.Refresh()
+    $elapsed = $sw.Elapsed.TotalSeconds
+    $cpu = $p.TotalProcessorTime.TotalSeconds - $cpu0
+    $cores = [Environment]::ProcessorCount
+    [ordered]@{
+        window_s = [math]::Round($elapsed, 2)
+        cpu_seconds = [math]::Round($cpu, 3)
+        cpu_percent_of_one_core = [math]::Round(100 * $cpu / $elapsed, 3)
+        cpu_percent_of_machine = [math]::Round(100 * $cpu / $elapsed / $cores, 3)
+        cores = $cores
+        working_set_mb = [math]::Round($p.WorkingSet64 / 1MB, 1)
+        private_mb = [math]::Round($p.PrivateMemorySize64 / 1MB, 1)
+        peak_working_set_mb = [math]::Round($p.PeakWorkingSet64 / 1MB, 1)
+        threads = $p.Threads.Count
+    }
+}
+
+# Grobe Bildkennzahlen eines Screenshots: Größe, mittlere Helligkeit (0 bis 255) und Streuung (0 = einfarbige Fläche)
+function Get-ImageStats([string] $Png) {
+    Add-Type -AssemblyName System.Drawing
+    $bmp = New-Object System.Drawing.Bitmap($Png)
+    try {
+        $values = New-Object System.Collections.Generic.List[double]
+        $stepX = [Math]::Max(1, [int]($bmp.Width / 48))
+        $stepY = [Math]::Max(1, [int]($bmp.Height / 32))
+        for ($y = 0; $y -lt $bmp.Height; $y += $stepY) {
+            for ($x = 0; $x -lt $bmp.Width; $x += $stepX) {
+                $c = $bmp.GetPixel($x, $y)
+                $values.Add(0.299 * $c.R + 0.587 * $c.G + 0.114 * $c.B)
+            }
+        }
+        $mean = ($values | Measure-Object -Average).Average
+        $var = ($values | ForEach-Object { ($_ - $mean) * ($_ - $mean) } | Measure-Object -Average).Average
+        [pscustomobject]@{ Width = $bmp.Width; Height = $bmp.Height; Mean = [math]::Round($mean, 1); StdDev = [math]::Round([math]::Sqrt($var), 1) }
+    } finally { $bmp.Dispose() }
+}
+
+# Echter Browser (Edge headless) gegen die laufende Oberfläche; Edge steht auf jedem Windows-Runner und jedem Windows 11
+function Save-Screenshot([string] $Url, [string] $File) {
+    $edge = @("${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe", "$env:ProgramFiles\Microsoft\Edge\Application\msedge.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
+    Assert ($null -ne $edge) 'msedge.exe nicht gefunden'
+    $profileDir = Join-Path $work ('edge-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+    New-Item -ItemType Directory -Force (Split-Path $File) | Out-Null
+    Remove-Item $File -ErrorAction SilentlyContinue
+    $edgeArgs = @('--headless=new', '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--hide-scrollbars',
+        '--window-size=1200,820', '--virtual-time-budget=8000', ('--user-data-dir="{0}"' -f $profileDir), ('--screenshot="{0}"' -f $File), $Url)
+    $process = Start-Process -FilePath $edge -ArgumentList $edgeArgs -PassThru -WindowStyle Hidden
+    $null = $process.Handle
+    $deadline = (Get-Date).AddSeconds(90)
+    while ((Get-Date) -lt $deadline) {
+        if ((Test-Path $File) -and (Get-Item $File).Length -gt 0) { break }
+        if ($process.HasExited -and -not (Test-Path $File)) { break }
+        Start-Sleep -Milliseconds 500
+    }
+    Start-Sleep -Milliseconds 500
+    # Reste genau dieses Profils beenden, damit der Lauf-Ordner wieder frei wird
+    Get-CimInstance Win32_Process -Filter "Name = 'msedge.exe'" -ErrorAction SilentlyContinue |
+        Where-Object { $_.CommandLine -and $_.CommandLine.Contains($profileDir) } |
+        ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+    Assert ((Test-Path $File) -and (Get-Item $File).Length -gt 1000) "kein Screenshot entstanden: $File"
 }
 
 # HKLM-Stellen, an die sich Installer üblicherweise schreiben
@@ -395,8 +540,333 @@ try {
         Remove-Item -Recurse -Force $data
         "Exit $($r.ExitCode); Programm entfernt, Nutzerdaten blieben bis zum Aufräumen erhalten"
     }
+
+    # --- 6. Live-Phase: die echte Release-Fassung (ohne test-update-feed) gegen echte Dienste, ohne Tasten, Klicks und Einfügen
+    if ($ReleaseSetupExe) {
+        $tellHome = Join-Path $localAppData 'TellData'
+        $liveFeed = 'https://usetell.app/updates/win-x64'
+        $script:dictation = $null
+        $script:probe = $null
+        $script:receiverOut = $null
+        try {
+            Step 'live: Release-Setup installieren und als Release-Bau erkennen' {
+                Install-Release
+                $s = Invoke-TellJson $installedExe @('win-selftest', '--json')
+                Assert ($s.mode -eq 'installed') "mode = $($s.mode)"
+                Assert (-not $s.elevated) 'Tell läuft erhöht'
+                Assert ((Get-Check $s 'package').ok) 'läuft nicht als Velopack-Paket'
+                # Beweis, dass dies kein Prüfbau ist: ein Prüfbau (test-update-feed) nähme --feed an
+                $locked = Invoke-Tell $installedExe @('win-update', '--feed', "$work\nirgendwo")
+                $lockedJson = try { $locked.Output | ConvertFrom-Json } catch { $null }
+                Assert ($locked.ExitCode -eq 2 -and (Get-Prop (Get-Prop $lockedJson 'error') 'code') -eq 'feed_locked') "Das Setup stammt nicht aus einem Release-Bau (win-update --feed: Exit $($locked.ExitCode) $($locked.Output))"
+                $script:live['release'] = [ordered]@{
+                    package = (Get-Check $s 'package').detail
+                    file_version = (Get-Item $installedExe).VersionInfo.ProductVersion
+                    selftest_ok = [bool]$s.ok
+                    feed_flag_locked = $true
+                }
+                (Get-Check $s 'package').detail
+            }
+
+            Step "live: win-update gegen den echten Feed $liveFeed (WinHTTP, Windows-Zertifikatsspeicher, Weiterleitungen)" {
+                $sw = [System.Diagnostics.Stopwatch]::StartNew()
+                $r = Invoke-Tell $installedExe @('win-update') @{} 1200
+                $seconds = [math]::Round($sw.Elapsed.TotalSeconds, 1)
+                $u = try { $r.Output | ConvertFrom-Json } catch { throw "Keine JSON-Ausgabe von win-update (Exit $($r.ExitCode)): $($r.Output)" }
+                $script:live['update_cli'] = [ordered]@{
+                    exit_code = $r.ExitCode; ok = (Get-Prop $u 'ok'); state = (Get-Prop $u 'state'); version = (Get-Prop $u 'version')
+                    feed = (Get-Prop $u 'feed'); seconds = $seconds; error = (Get-Prop $u 'error')
+                }
+                Assert ($r.ExitCode -eq 0 -and (Get-Prop $u 'ok') -eq $true) "win-update: Exit $($r.ExitCode): $($r.Output)"
+                Assert ((Get-Prop $u 'feed') -eq $liveFeed) "Feed = $(Get-Prop $u 'feed')"
+                Assert (@('up_to_date', 'downloaded') -contains (Get-Prop $u 'state')) "Zustand $(Get-Prop $u 'state')"
+                "$(Get-Prop $u 'state') $(Get-Prop $u 'version') in $seconds s"
+            }
+            # Ein geladenes Paket spielt jeder nächste Start von tell.exe ein und startet neu: für die weiteren Schritte frisch installieren
+            if ($script:live['update_cli'] -and $script:live['update_cli']['state'] -eq 'downloaded') {
+                Step 'live: frische Installation nach geladenem Update (sonst spielte der nächste Start es ein)' {
+                    Stop-E2ETell
+                    $null = Uninstall-Release
+                    Install-Release
+                    'neu installiert'
+                }
+            }
+
+            # --- Verlauf (tell history --json): Opt-in aus, dann ein echtes Diktat, dann Opt-in an
+            Step 'live: tell history --json ohne Freigabe (Opt-in aus)' {
+                $null = Invoke-TellJson $installedExe @('status', '--json')   # legt den Datenordner an
+                $h = Invoke-TellJson $installedExe @('history', '--json')
+                $script:live['history_off'] = [ordered]@{ enabled = (Get-Prop $h 'enabled'); count = (Get-Prop $h 'count') }
+                Assert ((Get-Prop $h 'ok') -eq $true -and (Get-Prop $h 'enabled') -eq $false -and (Get-Prop $h 'count') -eq 0) "history ohne Freigabe: $($h | ConvertTo-Json -Compress)"
+                'enabled=false, count=0'
+            }
+            if ($ModelDir) {
+                Step 'live: echtes Diktat aus einem Testclip (Aufnahme, Erkennung mit Parakeet, Text gesichert über recover --transcribe)' {
+                    $source = Get-ChildItem (Join-Path $ModelDir 'test_wavs') -Filter '*.wav' | Select-Object -First 1
+                    Assert ($null -ne $source) "keine WAV in $ModelDir\test_wavs"
+                    $recordings = Join-Path $tellHome 'data\recordings'
+                    New-Item -ItemType Directory -Force $recordings | Out-Null
+                    $id = 'rec-{0}-{1}' -f (Get-Date).ToUniversalTime().ToString('yyyyMMdd-HHmmss'), [guid]::NewGuid().ToString('N').Substring(0, 8)
+                    Convert-WavTo16k $source.FullName (Join-Path $recordings "$id.wav")
+                    $r = Invoke-TellJson $installedExe @('recover', '--transcribe', '--json')
+                    Assert ((Get-Prop $r 'ok') -eq $true -and (Get-Prop $r 'transcribed') -ge 1) "recover --transcribe: $($r | ConvertTo-Json -Compress -Depth 4)"
+                    $txt = Join-Path $recordings "$id.txt"
+                    Assert (Test-Path $txt) "$txt fehlt: der Text wurde nicht gesichert"
+                    $text = (Get-Content $txt -Raw -Encoding utf8).Trim()
+                    Assert ($text.Length -gt 0) 'gesicherter Text ist leer'
+                    $script:dictation = [pscustomobject]@{ Id = $id; Text = $text }
+                    $script:live['dictation'] = [ordered]@{ id = $id; chars = $text.Length; source_clip = $source.Name }
+                    "$id ($($text.Length) Zeichen): $text"
+                }
+                Step 'live: tell history --json mit Freigabe an liefert das echte Diktat' {
+                    Assert ($null -ne $script:dictation) 'kein Diktat vorhanden (Schritt davor fehlgeschlagen)'
+                    [System.IO.File]::WriteAllText((Join-Path $tellHome 'mcp-access.json'), '{"dictations": true}', (New-Object System.Text.UTF8Encoding($false)))
+                    $h = Invoke-TellJson $installedExe @('history', '--json')
+                    Assert ((Get-Prop $h 'enabled') -eq $true -and (Get-Prop $h 'count') -ge 1) "history mit Freigabe: $($h | ConvertTo-Json -Compress -Depth 4)"
+                    $item = @($h.dictations) | Where-Object { $_.id -eq $script:dictation.Id } | Select-Object -First 1
+                    Assert ($null -ne $item) "Diktat $($script:dictation.Id) fehlt in tell history"
+                    Assert ($item.text.Trim() -eq $script:dictation.Text) "Text weicht ab: history '$($item.text)' gegen recover '$($script:dictation.Text)'"
+                    $word = ([regex]::Matches($script:dictation.Text, '[A-Za-zÄÖÜäöüß]{4,}') | ForEach-Object Value | Sort-Object Length -Descending | Select-Object -First 1)
+                    $found = $null
+                    if ($word) {
+                        $q = Invoke-TellJson $installedExe @('history', '--query', "$word".ToUpperInvariant(), '--json')
+                        $found = Get-Prop $q 'count'
+                        Assert ($found -ge 1) "--query $word findet das Diktat nicht"
+                    }
+                    $script:live['history_on'] = [ordered]@{ enabled = $true; count = $h.count; text = $item.text; at = (Get-Prop $item 'at'); query_word = $word; query_count = $found }
+                    "enabled=true, count=$($h.count), Text gleich"
+                }
+            }
+
+            # --- Webhook: echter Loopback-Empfänger, Signatur unabhängig in Python geprüft
+            Step 'live: tell webhook test gegen einen Loopback-Empfänger (X-Tell-Signature-256 HMAC-SHA256 in Python geprüft)' {
+                $python = (Get-Command python -ErrorAction SilentlyContinue | Select-Object -First 1)
+                Assert ($null -ne $python) 'python nicht gefunden (der Empfänger ist ein kleines Python-Skript)'
+                $secretFile = Join-Path $tellHome 'webhook-secrets\e2e-secret'
+                New-Item -ItemType Directory -Force (Split-Path $secretFile) | Out-Null
+                $secret = -join (1..48 | ForEach-Object { '{0:x}' -f (Get-Random -Maximum 16) })
+                [System.IO.File]::WriteAllBytes($secretFile, [System.Text.Encoding]::ASCII.GetBytes($secret))
+                # Nur Benutzer und Administratoren dürfen das Secret lesen (Windows-Entsprechung zu 0600)
+                if ($AsCurrentUser) { icacls $secretFile /inheritance:r /grant:r "${env:USERNAME}:(F)" | Out-Null }
+                else { icacls $secretFile /inheritance:r /grant:r "${userName}:(R)" "BUILTIN\Administrators:(F)" | Out-Null }
+                $portFile = Join-Path $work 'webhook-port.txt'
+                $received = Join-Path $work 'webhook-received.json'
+                $script:receiverOut = $received
+                Remove-Item $portFile, $received -ErrorAction SilentlyContinue
+                $rxArgs = @('-I', ('"{0}"' -f (Join-Path $PSScriptRoot 'webhook-receiver.py')), '--secret-file', ('"{0}"' -f $secretFile),
+                    '--portfile', ('"{0}"' -f $portFile), '--out', ('"{0}"' -f $received), '--max-seconds', '900')
+                $rx = Start-Process -FilePath $python.Source -ArgumentList $rxArgs -PassThru -WindowStyle Hidden
+                $script:background.Add($rx.Id)
+                $deadline = (Get-Date).AddSeconds(30)
+                while (-not (Test-Path $portFile) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 300 }
+                Assert (Test-Path $portFile) 'Der Webhook-Empfänger meldet keinen Port'
+                $port = [int](Get-Content $portFile -Raw).Trim()
+                $config = [ordered]@{ schema = 1; source_device = 'tell-windows-e2e'; endpoints = @(
+                    [ordered]@{ id = 'e2e-loopback'; url = "http://127.0.0.1:$port/hook"; events = @('dictation.created'); payload_mode = 'id_only'; enabled = $true; secret_ref = 'e2e-secret' }) }
+                [System.IO.File]::WriteAllText((Join-Path $tellHome 'webhooks.json'), ($config | ConvertTo-Json -Depth 5), (New-Object System.Text.UTF8Encoding($false)))
+
+                $w = Invoke-TellJson $installedExe @('webhook', 'test', 'e2e-loopback', '--json')
+                Assert ((Get-Prop $w 'ok') -eq $true -and (Get-Prop $w 'delivered') -eq $true -and (Get-Prop $w 'http_code') -eq 200) "webhook test: $($w | ConvertTo-Json -Compress)"
+                $deadline = (Get-Date).AddSeconds(15)
+                $records = @()
+                do {
+                    Start-Sleep -Milliseconds 300
+                    if (Test-Path $received) { try { $records = @(Get-Content $received -Raw | ConvertFrom-Json) } catch { } }
+                } until ($records.Count -ge 1 -or (Get-Date) -gt $deadline)
+                Assert ($records.Count -ge 1) 'Der Empfänger hat keine Anfrage bekommen'
+                $rec = $records[0]
+                Assert ($rec.event -eq 'webhook.test') "X-Tell-Event = $($rec.event)"
+                Assert ($rec.signature -eq 'VALID') "X-Tell-Signature-256 = $($rec.signature)"
+                Assert ($rec.fresh -eq $true) 'X-Tell-Timestamp ist nicht frisch'
+                Assert ($rec.schema -eq 'tell.event.v1') "schema = $($rec.schema)"
+                $status = Invoke-TellJson $installedExe @('webhook', 'status', '--json')
+                $endpoint = @($status.endpoints) | Select-Object -First 1
+                Assert ((Get-Prop $endpoint 'secret') -eq 'ok') "webhook status: Secret $(Get-Prop $endpoint 'secret')"
+                $script:live['webhook'] = [ordered]@{ http_code = $w.http_code; millis = (Get-Prop $w 'millis'); event = $rec.event; signature = $rec.signature; fresh = $rec.fresh; schema = $rec.schema; user_agent = $rec.user_agent; requests = $records.Count }
+                "HTTP $($w.http_code) in $($w.millis) ms, Signatur $($rec.signature)"
+            }
+            Step 'live: tell webhook test lehnt eine gesperrte Adresse ab (Cloud-Metadata, kein Netzaufruf)' {
+                Assert ($null -ne $script:receiverOut) 'Der Empfänger lief nicht (Schritt davor fehlgeschlagen)'
+                $before = @(Get-Content $script:receiverOut -Raw | ConvertFrom-Json).Count
+                $r = Invoke-Tell $installedExe @('webhook', 'test', 'http://169.254.169.254/latest', '--json')
+                Assert ($r.ExitCode -ne 0) "gesperrte Adresse wurde nicht abgelehnt: $($r.Output)"
+                $after = @(Get-Content $script:receiverOut -Raw | ConvertFrom-Json).Count
+                Assert ($after -eq $before) 'Der Empfänger bekam eine Anfrage'
+                "Exit $($r.ExitCode)"
+            }
+
+            # --- Echter RPC-Server der Release-Fassung. Ab hier startet kein weiterer tell.exe-Aufruf mehr, denn die Update-Suche
+            #     kann ein Paket laden, das jeder nächste Start einspielt.
+            Step 'live: echten RPC-Server starten (tell.exe win-rpc-probe, 127.0.0.1) und Modell laden' {
+                $portFile = Join-Path $work 'rpc-probe.json'
+                $probeOut = Join-Path $work 'rpc-probe-out.txt'
+                Remove-Item $portFile -ErrorAction SilentlyContinue
+                $params = New-TellLaunch $installedExe @('win-rpc-probe', $portFile, '--load-model', '--max-seconds', '1800') @{} $probeOut
+                $wrapper = Start-Process @params
+                $script:background.Add($wrapper.Id)
+                $deadline = (Get-Date).AddSeconds(60)
+                while (-not (Test-Path $portFile) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 300 }
+                $out = if (Test-Path $probeOut) { Get-Content $probeOut -Raw } else { '' }
+                Assert (Test-Path $portFile) "win-rpc-probe schreibt keine Portdatei. Ausgabe: $out"
+                $info = Get-Content $portFile -Raw | ConvertFrom-Json
+                $root = Invoke-Rpc $info.url 'GET' '/'
+                $token = if ($root.Text -match 'name="tell-token" content="([0-9a-f]{64})"') { $Matches[1] } else { '' }
+                Assert ($token.Length -eq 64) 'GET / liefert kein Sitzungs-Token'
+                $script:probe = [pscustomobject]@{ Url = $info.url; ProcessId = [int]$info.pid; Token = $token }
+                $started = Get-Date
+                $deadline = $started.AddSeconds(240)
+                $loaded = $false
+                do {
+                    $st = Invoke-Rpc $script:probe.Url 'GET' '/api/status' $token
+                    $loaded = ($st.Status -eq 200 -and (Get-Prop $st.Json 'modelLoaded') -eq $true)
+                    if (-not $loaded) { Start-Sleep -Seconds 2 }
+                } until ($loaded -or (Get-Date) -gt $deadline)
+                Assert $loaded "Das Sprachmodell lädt nicht innerhalb von 240 s: $($st.Text)"
+                $loadSeconds = [math]::Round(((Get-Date) - $started).TotalSeconds, 1)
+                $script:live['rpc_probe'] = [ordered]@{ url = $info.url; pid = $script:probe.ProcessId; model_load_seconds = $loadSeconds }
+                "$($info.url) pid $($info.pid), Modell nach $loadSeconds s"
+            }
+            Step 'live: RPC GET / (Oberfläche), Token-Schutz und Origin-Sperre' {
+                Assert ($null -ne $script:probe) 'Probe läuft nicht'
+                $url = $script:probe.Url; $token = $script:probe.Token
+                $root = Invoke-Rpc $url 'GET' '/'
+                Assert ($root.Status -eq 200 -and $root.ContentType -like 'text/html*' -and $root.Text.Length -gt 50000) "GET /: HTTP $($root.Status) $($root.ContentType) $($root.Text.Length) Bytes"
+                Assert ($root.Text -notmatch '__TELL_TOKEN__') 'Platzhalter für das Token blieb im HTML stehen'
+                $none = Invoke-Rpc $url 'GET' '/api/status'
+                $wrong = Invoke-Rpc $url 'GET' '/api/status' ('0' * 64)
+                $ok = Invoke-Rpc $url 'GET' '/api/status' $token
+                $foreign = Invoke-Rpc $url 'GET' '/api/status' $token '' 'evil.example'
+                Assert ($none.Status -eq 401) "/api/status ohne Token: HTTP $($none.Status)"
+                Assert ($wrong.Status -eq 401) "/api/status mit falschem Token: HTTP $($wrong.Status)"
+                Assert ($ok.Status -eq 200 -and (Get-Prop $ok.Json 'ok') -eq $true -and (Get-Prop $ok.Json 'platform') -eq 'windows') "/api/status mit Token: HTTP $($ok.Status) $($ok.Text)"
+                Assert ($foreign.Status -eq 403) "fremder Host-Kopf: HTTP $($foreign.Status)"
+                $script:live['rpc_auth'] = [ordered]@{ root_status = $root.Status; root_bytes = $root.Text.Length; api_without_token = $none.Status; api_wrong_token = $wrong.Status; api_with_token = $ok.Status; foreign_host = $foreign.Status; version = (Get-Prop $ok.Json 'version'); mode = (Get-Prop $ok.Json 'mode'); status_ms = $ok.Ms }
+                "/ 200 ($($root.Text.Length) Bytes), api ohne Token 401, falsches Token 401, mit Token 200, fremder Host 403; Version $(Get-Prop $ok.Json 'version')"
+            }
+            Step 'live: Leerlauf von CPU und RAM des echten tell.exe (10 s, Modell geladen, keine Anfragen)' {
+                Assert ($null -ne $script:probe) 'Probe läuft nicht'
+                Start-Sleep -Seconds 15   # das Laden des Modells ausklingen lassen
+                $idle = Measure-Idle $script:probe.ProcessId 10
+                $script:live['idle'] = $idle
+                "CPU $($idle.cpu_percent_of_one_core) % eines Kerns ($($idle.cpu_percent_of_machine) % der Maschine), RAM $($idle.working_set_mb) MB (privat $($idle.private_mb) MB), $($idle.threads) Threads"
+            }
+            Step 'live: Update-Suche über RPC blockiert nichts (POST /api/update/check < 500 ms, mic-level und status sofort, dann Status bis Ende)' {
+                Assert ($null -ne $script:probe) 'Probe läuft nicht'
+                $url = $script:probe.Url; $token = $script:probe.Token
+                $post = Invoke-Rpc $url 'POST' '/api/update/check' $token
+                $mic = Invoke-Rpc $url 'GET' '/api/mic-level' $token
+                $stat = Invoke-Rpc $url 'GET' '/api/status' $token
+                $again = Invoke-Rpc $url 'POST' '/api/update/check' $token
+                Assert ($post.Status -eq 200 -and (Get-Prop $post.Json 'ok') -eq $true) "POST /api/update/check: HTTP $($post.Status) $($post.Text)"
+                Assert ($post.Ms -lt 500) "POST /api/update/check brauchte $($post.Ms) ms"
+                Assert ($stat.Status -eq 200 -and $stat.Ms -lt 500) "GET /api/status während der Suche: HTTP $($stat.Status) in $($stat.Ms) ms"
+                # Ohne Audiogerät (Runner) darf mic-level mit einem Fehlerstatus antworten, aber nie hängen
+                Assert ($mic.Ms -lt 1000) "GET /api/mic-level brauchte $($mic.Ms) ms (HTTP $($mic.Status))"
+                $during = Get-Prop (Get-Prop $stat.Json 'update') 'state'
+                $maxPoll = 0.0; $maxProgress = 0; $final = $null
+                $sw = [System.Diagnostics.Stopwatch]::StartNew()
+                $deadline = (Get-Date).AddSeconds(1200)
+                do {
+                    Start-Sleep -Seconds 2
+                    $poll = Invoke-Rpc $url 'GET' '/api/update/status' $token
+                    $maxPoll = [math]::Max($maxPoll, $poll.Ms)
+                    $state = Get-Prop $poll.Json 'state'
+                    $progress = Get-Prop $poll.Json 'progress'
+                    if ($null -ne $progress) { $maxProgress = [math]::Max($maxProgress, [double]$progress) }
+                    if ($state -eq 'error') { throw "Update-Suche über RPC endet mit error: $(Get-Prop $poll.Json 'detail')" }
+                    if (@('upToDate', 'downloaded', 'notPackaged') -contains $state) { $final = $poll.Json }
+                } until ($null -ne $final -or (Get-Date) -gt $deadline)
+                Assert ($null -ne $final) 'Update-Suche über RPC endet nicht innerhalb von 1200 s'
+                Assert ($maxPoll -lt 1000) "GET /api/update/status brauchte bis zu $maxPoll ms"
+                $seconds = [math]::Round($sw.Elapsed.TotalSeconds, 1)
+                $script:live['rpc_update'] = [ordered]@{
+                    post_ms = $post.Ms; post_started = (Get-Prop $post.Json 'started'); second_post_started = (Get-Prop $again.Json 'started')
+                    mic_level_ms = $mic.Ms; mic_level_http = $mic.Status; status_ms = $stat.Ms; status_update_state_during = $during
+                    final_state = $final.state; final_version = (Get-Prop $final 'version'); seconds = $seconds
+                    max_poll_ms = $maxPoll; max_progress = $maxProgress
+                }
+                "POST $($post.Ms) ms, mic-level $($mic.Ms) ms (HTTP $($mic.Status)), status $($stat.Ms) ms ($during), Ende $($final.state) nach $seconds s"
+            }
+            if ($script:dictation) {
+                Step 'live: RPC GET /api/history zeigt das echte Diktat' {
+                    $h = Invoke-Rpc $script:probe.Url 'GET' '/api/history' $script:probe.Token
+                    Assert ($h.Status -eq 200) "GET /api/history: HTTP $($h.Status)"
+                    $item = @($h.Json.items) | Where-Object { $_.id -eq $script:dictation.Id } | Select-Object -First 1
+                    Assert ($null -ne $item) "Diktat $($script:dictation.Id) fehlt im Verlauf der Oberfläche"
+                    "$(@($h.Json.items).Count) Einträge"
+                }
+            }
+            Step 'live: Screenshots der laufenden Oberfläche (Edge headless 1200x820, Dark und Light, Einstellungen und Verlauf)' {
+                Assert ($null -ne $script:probe) 'Probe läuft nicht'
+                $url = $script:probe.Url; $token = $script:probe.Token
+                $dir = if ($ScreenshotDir) { $ScreenshotDir } else { Join-Path $work 'win-e2e-screenshots' }
+                New-Item -ItemType Directory -Force $dir | Out-Null
+                $null = Invoke-Rpc $url 'POST' '/api/config' $token '{"onboardingDone":true}'
+                $shots = New-Object System.Collections.Generic.List[object]
+                $means = @{}
+                foreach ($theme in 'dark', 'light') {
+                    $set = Invoke-Rpc $url 'POST' '/api/config' $token ('{"theme":"' + $theme + '"}')
+                    Assert ($set.Status -eq 200 -and (Get-Prop $set.Json 'theme') -eq $theme) "Theme $theme nicht gesetzt: HTTP $($set.Status) $($set.Text)"
+                    foreach ($page in 'einstellungen', 'verlauf') {
+                        $file = Join-Path $dir ("tell-windows-{0}-{1}.png" -f $page, $theme)
+                        Save-Screenshot "$url/#/$page" $file
+                        $stats = Get-ImageStats $file
+                        Assert ($stats.Width -ge 1000 -and $stats.Height -ge 700) "$file ist nur $($stats.Width)x$($stats.Height)"
+                        Assert ($stats.StdDev -gt 4) "$file ist eine einfarbige Fläche (Streuung $($stats.StdDev))"
+                        $means["$theme-$page"] = $stats.Mean
+                        $shots.Add([ordered]@{ file = (Split-Path $file -Leaf); theme = $theme; page = $page; bytes = (Get-Item $file).Length; width = $stats.Width; height = $stats.Height; mean_luminance = $stats.Mean; stddev = $stats.StdDev })
+                    }
+                }
+                foreach ($page in 'einstellungen', 'verlauf') {
+                    $dark = $means["dark-$page"]; $light = $means["light-$page"]
+                    Assert ($dark -lt $light - 40) "${page}: Dark ($dark) ist nicht dunkler als Light ($light)"
+                }
+                $script:live['screenshots'] = $shots.ToArray()
+                "$($shots.Count) Screenshots in $dir"
+            }
+        } finally {
+            Stop-Background
+            Stop-E2ETell
+        }
+        Step 'live: Deinstallation der Release-Fassung' {
+            Uninstall-Release
+        }
+        Step 'live: weiter kein Schreibzugriff auf HKLM oder Program Files' {
+            $changes = @(Compare-Object -ReferenceObject $hklmBefore -DifferenceObject (Get-HklmSnapshot) | ForEach-Object { "$($_.SideIndicator) $($_.InputObject)" })
+            Assert ($changes.Count -eq 0) ("HKLM hat sich verändert ($($changes.Count) Zeilen): " + (($changes | Select-Object -First 8) -join ' ; '))
+            $now = (Get-ChildItem $env:ProgramFiles, ${env:ProgramFiles(x86)} -Directory -Filter 'Tell*' -ErrorAction SilentlyContinue | Measure-Object).Count
+            Assert ($now -eq $programFilesBefore) 'Unter Program Files liegt ein Tell-Ordner'
+            'HKLM unverändert'
+        }
+    }
 } finally {
+    Stop-Background
     Stop-E2ETell
+    if ($ReleaseSetupExe) {
+        # Der Bericht entsteht auch, wenn die Live-Phase mittendrin abbricht: gemessen ist, was bis dahin lief
+        try {
+            $liveFile = if ($LiveReportPath) { $LiveReportPath } else { Join-Path $work 'e2e-live-report.json' }
+            $liveDir = Split-Path -Parent $liveFile
+            if ($liveDir) { New-Item -ItemType Directory -Force -Path $liveDir | Out-Null }
+            $liveSteps = @($results | Where-Object { $_.name -like 'live:*' })
+            $os = Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue
+            $report = [ordered]@{
+                ok = ($liveSteps.Count -gt 0 -and @($liveSteps | Where-Object { -not $_.ok }).Count -eq 0)
+                run_id = $runId
+                generated_utc = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
+                runner = [ordered]@{
+                    os = if ($os) { $os.Caption } else { '' }
+                    build = if ($os) { $os.BuildNumber } else { '' }
+                    cores = [Environment]::ProcessorCount
+                    ram_gb = if ($os) { [math]::Round($os.TotalVisibleMemorySize / 1MB, 1) } else { $null }
+                }
+                steps = $liveSteps
+                measurements = $script:live
+            }
+            $report | ConvertTo-Json -Depth 8 | Set-Content $liveFile -Encoding utf8
+            Write-Host "Live-Bericht: $liveFile"
+        } catch { Write-Host "Live-Bericht nicht geschrieben: $_" }
+    }
     if (-not $AsCurrentUser) {
         Remove-LocalUser -Name $userName -ErrorAction SilentlyContinue
         Get-CimInstance Win32_UserProfile -ErrorAction SilentlyContinue | Where-Object { $_.LocalPath -like "*\$userName" } | Remove-CimInstance -ErrorAction SilentlyContinue

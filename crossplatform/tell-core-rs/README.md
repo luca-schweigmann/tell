@@ -29,6 +29,7 @@ kurze menschliche Ausgabe. Exit-Codes: `0` Erfolg, `1` Laufzeit-/Umgebungsfehler
 ```text
 tell status | doctor | recover [--transcribe]
 tell correct "<richtiger Text>" [--id <diktat>]                  (lernt nur mit auto-learn)
+tell history [--query <text>] [--since <iso|30m|24h|7d|2w>] [--until <iso>] [--limit <1..50>]   (nur lesend, nur mit Freigabe)
 tell config list | get <key> | set <key> <value>
 tell trigger list | set <primary|secondary|appshot> <chord>     (fire <name> press|release: versteckt, für Compositor-Bindungen)
 tell mic list | set <id|auto>
@@ -37,6 +38,15 @@ tell snippet list | add <trigger> <text> | remove <id|trigger>
 tell postprocess --text "…" [--no-glossary] [--no-snippets]
 tell transcribe <wav> [--threads N]                             (nur mit --features sherpa)
 ```
+
+**`tell history`** (Parität zu Tell macOS `tell history` und MCP `tell_search_dictations`, Kern in `src/history.rs`): liest nur lesend die
+zugestellten Diktate aus `data/recordings/` und legt nie Dateien oder Ordner an. Ohne `"dictations": true` in `<TELL_HOME>/mcp-access.json`
+(fehlt, kaputt oder `false`: aus) kommt `{"ok": true, "enabled": false, "count": 0, "dictations": [], "hint": …}` mit Exit 0 und der Ordner
+bleibt ungelesen. Mit Freigabe fehlen Diktate aus `protectedApps` (Anzeigename oder Programm) und solche, die `Kunde`, `POINT` oder ein
+`protectedLabels`-Label nennen (Wortfolge, ohne Groß-/Kleinschreibung, Akzente und Satzzeichen). `--since`/`--until` nehmen ISO 8601
+(`2026-12-09`, `2026-12-09T08:00:00Z`, mit Versatz) oder relativ (`30m`, `24h`, `7d`, `2w`); ein Datum ohne Uhrzeit gilt in UTC und schließt
+als `--until` den ganzen Tag ein. Falsche Werte für `--since`, `--until`, `--limit` (nur 1 bis 50) und `--query` (nicht leer) enden mit Exit 2,
+auch ohne Freigabe, und der Fehler nennt nie den übergebenen Wert. Die Zeit eines Diktats ist die Änderungszeit seiner Textdatei.
 
 Erfolg und Fehler:
 

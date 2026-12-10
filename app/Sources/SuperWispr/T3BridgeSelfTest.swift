@@ -114,7 +114,7 @@ enum T3BridgeSelfTest {
     }
 
     /// Echte DB auf diesem Mac: fehlt sie (frischer Mac ohne T3) oder hat sie keinen ORCHESTRATOR-Chat (fremder Mac,
-    /// anderer Chat-Name), ist das kein Produktfehler → SKIP statt FAIL. Nur lesend, Grenzen ≤ 5 und < 20 ms gelten immer.
+    /// Lucas Chat-Name), ist das kein Produktfehler → SKIP statt FAIL. Nur lesend, Grenzen ≤ 5 und < 20 ms gelten immer.
     enum RealDBVerdict: Equatable {
         case skip(String)
         case checked(ok: Bool, orchestrator: Bool, detail: String)
@@ -159,7 +159,7 @@ enum T3BridgeSelfTest {
     }
 
     private static func titles(_ report: (String, Bool, String) -> Void) {
-        let cases = ["ORCHESTRATOR", "[P1b · ACME] Roadmap 2027, Launch & Strategietage", "[Nachtlauf] Tell v3 & Talk-to-Mac Voice-Stack",
+        let cases = ["ORCHESTRATOR", "[P1b · ACME] Roadmap 2027, Launch & Strategietage", "[Nachtlauf] SuperWispr v3 & Talk-to-Mac Voice-Stack",
                      "Umfang des 200-Dollar-Plans", "[Ben]", "Superkalifragilistischexpialigetisch-Langwort"]
         let short = cases.map(T3Bridge.shortTitle)
         let ok = short[0] == "ORCHESTRATOR" && short.allSatisfy { $0.count <= 22 } && !short[1].hasPrefix("[")
@@ -172,10 +172,10 @@ enum T3BridgeSelfTest {
 
     private static func format(_ report: (String, Bool, String) -> Void) {
         var safari = DictationContext(bundleID: "com.apple.Safari", appName: "Safari")
-        safari.windowTitle = "Design Review"; safari.domain = "localhost"
+        safari.windowTitle = "Review-Board"; safari.domain = "localhost"
         let m1 = T3Bridge.formatMessage(text: "Schau dir das an.", context: safari, screenshotPath: nil)
         report("T3-Nachricht: Kontext-Kopf Safari · Titel (Domain)",
-               m1 == "[Kontext: Safari · \"Design Review\" (localhost)]\nSchau dir das an.", m1)
+               m1 == "[Kontext: Safari · \"Review-Board\" (localhost)]\nSchau dir das an.", m1)
         var finder = DictationContext(bundleID: "com.apple.finder", appName: "Finder"); finder.windowTitle = "Dokumente"
         report("T3-Nachricht: Finder ohne Domain", T3Bridge.formatMessage(text: "x", context: finder, screenshotPath: nil)
                == "[Kontext: Finder · \"Dokumente\"]\nx", "")
@@ -276,11 +276,11 @@ enum T3BridgeSelfTest {
 
         // App-Shot-Kontextpaket (URL, Datei, Repo, AX-Fenstertext; nie für Passwortfeld oder T3 Code)
         var safari = DictationContext(bundleID: "com.apple.Safari", appName: "Safari")
-        safari.windowTitle = "Design Review"
-        safari.fullURL = "http://127.0.0.1:8787/#tell"
+        safari.windowTitle = "Review-Board"
+        safari.fullURL = "http://127.0.0.1:8787/#superwispr"
         safari.documentPath = "/tmp/test.md"
         safari.screenSnippet = "Karte 1 · App-Shot testen"
-        safari.mouseTarget = MouseTarget(cgPoint: CGPoint(x: 400, y: 300), relX: 64, relY: 42, role: "AXButton", label: "Speichern", parentLabel: "Design Review")
+        safari.mouseTarget = MouseTarget(cgPoint: CGPoint(x: 400, y: 300), relX: 64, relY: 42, role: "AXButton", label: "Speichern", parentLabel: "Review-Board")
         let pktDir = dir.appendingPathComponent("packets", isDirectory: true)
         let pkt = T3Bridge.writeContextPacket(context: safari, screenshotPath: "/x/shot-1.png", dir: pktDir)
         let pktBody = pkt.flatMap { try? String(contentsOf: $0, encoding: .utf8) } ?? ""
@@ -290,8 +290,8 @@ enum T3BridgeSelfTest {
         let perms = pkt.flatMap { (try? FileManager.default.attributesOfItem(atPath: $0.path)[.posixPermissions] as? NSNumber)?.intValue }
         let msgWithMouse = T3Bridge.formatMessage(text: "Fix das hier", context: safari, screenshotPath: nil)
         report("App-Shot-Kontextpaket + Mausziel: 0600, volle URL + Datei + Mausziel + AX-Text, nie bei Passwortfeld oder T3 Code",
-               pkt != nil && perms == 0o600 && pktBody.contains("- **URL:** http://127.0.0.1:8787/\n") && !pktBody.contains("#tell")
-               && pktBody.contains("Button \"Speichern\"") && msgWithMouse.contains("[Maus: Button \"Speichern\" in \"Design Review\" (64 %, 42 %)]")
+               pkt != nil && perms == 0o600 && pktBody.contains("- **URL:** http://127.0.0.1:8787/\n") && !pktBody.contains("#superwispr")
+               && pktBody.contains("Button \"Speichern\"") && msgWithMouse.contains("[Maus: Button \"Speichern\" in \"Review-Board\" (64 %, 42 %)]")
                && secPkt == nil && t3Pkt == nil,
                pkt?.lastPathComponent ?? "nil")
 
@@ -371,7 +371,7 @@ enum T3BridgeSelfTest {
                badURLs.isEmpty && broken.allSatisfy { !$0.contains("secret") && !$0.contains("SAPISIDHASH") },
                (badURLs + broken).joined(separator: " | "))
 
-        let secrets = ["Bearer abcDEF123456ghi", "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sflKxwRJSMeKKF2QT4", #"{"password":"hunter2secret"}"#,
+        let secrets = ["Bearer abcDEF123456ghi", "eyJhbGciOiJIUzI1NiJ9." + "eyJzdWIiOiIxIn0.sflKxwRJSMeKKF2QT4", #"{"password":"hunter2secret"}"#,
                        "access_token=zzzsecret", "ghp_" + "testtokenplaceholder0000000000000000", "GET /x/y?apikey=zzzsecret&b=1"]
         let leaked = secrets.map(AsideBridge.scrub).filter { s in
             ["abcDEF123456ghi", "eyJhbGci", "hunter2secret", "zzzsecret", "testtokenplaceholder"].contains { s.contains($0) }

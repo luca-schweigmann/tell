@@ -49,7 +49,7 @@ function env(overrides = {}, objects) {
 const get = (path, e, headers = {}) => worker.fetch(new Request(ORIGIN + path, { headers }), e);
 
 describe("GET /c/:id viewer", () => {
-  test("200 HTML with Tell branding, ref link, Generation AI line, OG tags, escaped title", async () => {
+  test("200 HTML with D-013 branding, ref link, Generation AI line, OG tags, escaped title", async () => {
     const res = await get(`/c/${ID}`, env());
     assert.equal(res.status, 200);
     assert.match(res.headers.get("content-type"), /^text\/html/);
@@ -262,7 +262,7 @@ describe("missing object", () => {
   });
 });
 
-describe("privacy defense in depth (local-only profiles)", () => {
+describe("privacy defense in depth (D-012)", () => {
   for (const privacy of ["point", "kunde", "POINT", "Kunde", " KUNDE "]) {
     test(`privacy="${privacy}" → 403 no-store on every route`, async () => {
       const e = env({}, {
@@ -345,11 +345,8 @@ describe("privacy defense in depth (local-only profiles)", () => {
     assert.ok(html.includes(".stage video{aspect-ratio:1920/1080}"));
   });
 
-  test("isPrivacyBlocked only matches local-only profiles", () => {
+  test("isPrivacyBlocked only matches point/kunde", () => {
     assert.equal(isPrivacyBlocked({ privacy: "privat" }), false);
-    assert.equal(isPrivacyBlocked({ privacy: "localhost" }), false);
-    assert.equal(isPrivacyBlocked({ privacy: "Local" }), true);
-    assert.equal(isPrivacyBlocked({ privacy: "confidential" }), true);
     assert.equal(isPrivacyBlocked({ privacy: "pointless" }), false);
     assert.equal(isPrivacyBlocked({}), false);
     assert.equal(isPrivacyBlocked(undefined), false);
@@ -509,7 +506,7 @@ describe("language de / en", () => {
     }
   });
 
-  test("Accept-Language with de anywhere → German copy incl. Generation AI", async () => {
+  test("Accept-Language with de anywhere → German D-013 copy incl. Generation AI", async () => {
     for (const al of ["de-DE,de;q=0.9", "en-US,de;q=0.7", "de"]) {
       const html = await (await get(`/c/${ID}`, env(), { "Accept-Language": al })).text();
       assert.ok(html.includes("Aufgenommen mit Tell · Diktat für den Mac, kostenlos und lokal"), al);
@@ -544,7 +541,7 @@ describe("language de / en", () => {
     assert.equal(detectLang(undefined, "fr-FR,fr;q=0.9"), "en");
     assert.equal(detectLang(undefined, "fr,de;q=0.5"), "de");
     assert.equal(detectLang(undefined, "dev"), "en");
-    assert.equal(detectLang("xx", null), "de", "no header → German default");
+    assert.equal(detectLang("xx", null), "de", "no header → German D-013 default");
   });
 });
 

@@ -2,17 +2,19 @@ import AppKit
 import AVFoundation
 import Foundation
 import TellCore
+import TellMCP
 
 /// D-014: Agent-First `tell` CLI. Läuft headless im selben Binary wie Tell.app (`main.swift` fängt es vor `NSApplication`
 /// ab), liest und schreibt dieselben UserDefaults und Dateien wie die App und meldet jede Änderung per
 /// `DistributedNotificationCenter`, damit die laufende App sofort neu lädt (ohne Neustart, ohne `defaults write`).
 ///
-/// Privacy-Invariante: die CLI liest und schreibt nie Meetings, Verlauf, Aufnahmen oder Transkripte und geht nie ins Netz.
-/// Sie kennt nur Einstellungen, Auslöser, Mikrofonwahl, Wörterbuch und Snippets.
+/// Privacy-Invariante: die CLI liest und schreibt nie Meetings, Aufnahmen oder Transkripte und geht nie ins Netz.
+/// Sie kennt Einstellungen, Auslöser, Mikrofonwahl, Wörterbuch und Snippets. Den Diktatverlauf liest nur `tell history`,
+/// ausschließlich lesend, nur mit dem Opt-in aus Tell und mit denselben Filtern wie `tell_search_dictations` (`AgentDictations`).
 enum TellCLI {
     static let changedNotification = Notification.Name("app.usetell.Tell.cliConfigChanged")
     static let statusRequestNotification = Notification.Name("app.usetell.Tell.cliStatusRequest")
-    static let commands = ["status", "doctor", "config", "trigger", "mic", "dictionary", "snippet", "help", "version"]
+    static let commands = ["status", "doctor", "config", "trigger", "mic", "dictionary", "snippet", "history", "help", "version"]
     /// lokaler Build (`build-app.sh`) und öffentlicher Build (`package-dmg.sh`)
     static let knownBundleIDs = ["de.lucaschweigmann.superwispr", "app.usetell.Tell"]
     /// Diktier-Apps, die denselben Auslöser oder das Mikrofon belegen könnten (nur Namen, nie Inhalte)
@@ -116,7 +118,7 @@ enum TellCLI {
         var options: [String: String] = [:]
     }
 
-    static let valueOptions: Set<String> = ["--mode", "--alias"]
+    static let valueOptions: Set<String> = ["--mode", "--alias", "--query", "--since", "--until", "--limit"]
 
     static func parse(_ argv: [String]) throws -> Parsed {
         var p = Parsed()
@@ -166,6 +168,7 @@ enum TellCLI {
         case "mic": return try mic(rest, env: env, settings: settings)
         case "dictionary": return try dictionary(rest, options: p.options, env: env)
         case "snippet": return try snippet(rest, env: env)
+        case "history": return try history(rest, options: p.options, env: env)
         default:
             throw Failure(code: "unknown_command", message: "Unbekannter Befehl \(cmd!).", hint: "Befehle: \(commands.joined(separator: ", "))")
         }
@@ -911,6 +914,51 @@ enum TellCLI {
         }
     }
 
+    // MARK: history
+
+    /// `tell history`: eigene Diktate lesen, neueste zuerst. Nur lesend, nie eine neue Datenbank. Freigabe und Filter kommen aus
+    /// `AgentDictations`, also dieselben wie bei `tell_search_dictations`: ohne Opt-in `enabled: false` (Exit 0) mit Hinweis.
+    static func history(_ args: [String], options: [String: String], env: Env) throws -> Output {
+        try noExtra(args, "history")
+        for key in options.keys.sorted() where !["--query", "--since", "--until", "--limit"].contains(key) {
+            throw Failure(code: "unknown_option", message: "Unbekannte Option \(key).", hint: "tell history --help zeigt die Optionen.")
+        }
+        var limit = 10
+        if let raw = options["--limit"] {
+            guard let n = Int(raw.trimmingCharacters(in: .whitespaces)), (1...50).contains(n) else {
+                throw Failure(code: "invalid_limit", message: "--limit muss eine ganze Zahl von 1 bis 50 sein.")
+            }
+            limit = n
+        }
+        var query = ""
+        if let raw = options["--query"] {
+            query = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !query.isEmpty else { throw Failure(code: "invalid_query", message: "--query braucht mindestens ein Wort.") }
+        }
+        let range: AgentDictations.TimeRange
+        do {
+            range = try AgentDictations.range(since: options["--since"], until: options["--until"])
+        } catch let e as AgentDictations.InvalidBound {
+            throw Failure(code: "invalid_date", message: "--\(e.param) ist kein gültiges Datum.",
+                          hint: "ISO 8601 (2026-12-09 oder 2026-12-09T08:00:00Z) oder relativ wie 30m, 24h, 7d, 2w.")
+        }
+        let result = AgentDictations.search(home: env.home, query: query, range: range, limit: limit)
+        guard result["enabled"] as? Bool == true else {
+            return Output(json: result, text: AgentDictations.offHint)
+        }
+        let rows = result["dictations"] as? [[String: Any]] ?? []
+        guard !rows.isEmpty else { return Output(json: result, text: "Keine Diktate gefunden") }
+        let local = DateFormatter()
+        local.dateFormat = "yyyy-MM-dd HH:mm"
+        let parser = ISO8601DateFormatter()
+        let text = rows.map { r -> String in
+            let when = (r["at"] as? String).flatMap(parser.date(from:)).map(local.string(from:)) ?? "?"
+            let app = (r["app"] as? String).map { " (\($0))" } ?? ""
+            return "#\(r["id"] as? Int ?? 0) \(when)\(app)\n\(r["text"] as? String ?? "")"
+        }.joined(separator: "\n\n")
+        return Output(json: result, text: text)
+    }
+
     // MARK: Hilfe
 
     static let helpTopics: [String: String] = [
@@ -921,6 +969,7 @@ enum TellCLI {
         "mic": "tell mic list [--json]\ntell mic set <uid|name|auto|builtin> [--json]\n  auto = Systemstandard (ohne Bluetooth, solange avoid-bluetooth-mic an ist).",
         "dictionary": "tell dictionary list [--json]\ntell dictionary add <term> [--alias <gehört>] [--json]\ntell dictionary remove <term> [--json]\ntell dictionary remove --alias <gehört> [--json]",
         "snippet": "tell snippet list [--json]\ntell snippet add <auslöser> <text> [--json]\ntell snippet remove <auslöser> [--json]",
+        "history": "tell history [--query <text>] [--since <iso|24h|7d>] [--until <iso|24h|7d>] [--limit <1..50>] [--json]\n  Eigene Diktate lesen, neueste zuerst, nur lesend. Nur mit Opt-in in Tell unter Datenschutz & Geräte, Geräte & Verbindungen, sonst enabled=false und Exit 0.\n  Geschützte Apps, Kunde und eigene Lokal-Labels fehlen immer. Zeit: ISO 8601 oder relativ (30m, 24h, 7d, 2w); ein Datum ohne Uhrzeit gilt in UTC.",
         "version": "tell version [--json]",
     ]
 
@@ -931,14 +980,14 @@ enum TellCLI {
             }
             return Output(json: ["command": topic, "usage": t.components(separatedBy: "\n")], text: t)
         }
-        let order = ["status", "doctor", "config", "trigger", "mic", "dictionary", "snippet", "version"]
+        let order = ["status", "doctor", "config", "trigger", "mic", "dictionary", "snippet", "history", "version"]
         let text = """
         tell: Tell vom Terminal aus prüfen und live einstellen (für Agents und Menschen)
 
         \(order.compactMap { helpTopics[$0] }.joined(separator: "\n\n"))
 
         Überall: --json (maschinenlesbar, Feld ok), --help. Exit 0 = Erfolg, 1 = nicht gefunden oder Fehler offen, 2 = ungültige Eingabe.
-        Änderungen gelten sofort in der laufenden App, ohne Neustart. Meetings, Verlauf und Aufnahmen liest die CLI nie.
+        Änderungen gelten sofort in der laufenden App, ohne Neustart. Meetings und Aufnahmen liest die CLI nie, den Diktatverlauf nur mit tell history und Opt-in.
         """
         return Output(json: ["commands": order.map { ["command": $0, "usage": (helpTopics[$0] ?? "").components(separatedBy: "\n")] },
                              "flags": ["--json", "--help"], "exitCodes": ["0": "ok", "1": "nicht gefunden oder Fehler offen", "2": "ungültige Eingabe"]],

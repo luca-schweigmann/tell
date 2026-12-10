@@ -4,7 +4,7 @@ import Foundation
 import Security
 import TellCore
 
-// MARK: - Share-Link über den eigenen clip-worker
+// MARK: - Share-Link über den eigenen clip-worker (D-012, D-013)
 //
 // Spricht genau das Protokoll von `clip-worker/` (master): `PUT /upload/<id>` (Video), `?teil=poster` (JPG),
 // `?teil=meta` (meta.json ≤ 512 KiB), `DELETE /upload/<id>` (Widerruf), immer mit `Authorization: Bearer <token>`.

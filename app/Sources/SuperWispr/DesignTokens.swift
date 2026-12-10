@@ -29,6 +29,7 @@ enum DS {
     /// T3-Bestätigung bleibt kurz stehen
     static let t3SentHold: TimeInterval = 0.9
     static let success = Color(nsColor: .systemGreen)
+    static let failure = Color(nsColor: .systemRed)
     static let warning = Color(nsColor: .systemOrange)
     /// Grüner Text auf grün getönter Fläche: hell dunkler (Kontrast ≥ 4,5:1), dunkel das Systemgrün
     static let successText = Color(nsColor: NSColor(name: nil) { a in
@@ -451,7 +452,7 @@ struct TellFieldStyle: ViewModifier {
     }
 }
 
-// MARK: - Clips: Foto/Video-Schalter, Clip-Aufnahme, Clip im Verlauf
+// MARK: - Clips (D-012): Foto/Video-Schalter, Clip-Aufnahme, Clip im Verlauf
 
 extension DS {
     enum Clip {

@@ -630,6 +630,8 @@ struct PrivacyPane: View {
                 AgentDictationsRow(settings: settings, previewOn: state.previewCLIState == nil ? nil : false)
             }
 
+            WebhooksSection(service: WebhookService.shared)
+
             TellSection(title: "System") {
                 TellRow(title: "Berechtigungen", subtitle: permissionLine,
                         subtitleColor: state.needsPermission ? DS.warning : .secondary) {

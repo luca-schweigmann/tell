@@ -104,6 +104,16 @@ final class HUDModel: ObservableObject {
     }
     /// Zuletzt sichtbarer Zustand: wird beim Ausblenden weiter gezeichnet (kein leeres Schrumpfen)
     @Published private(set) var lastVisible: HUDPhase = .preview
+    /// Panel nach dem Ausblenden abgeräumt (`orderOut`): Die Pille zeigt dann die ruhende Vorschau statt des letzten
+    /// Zustands, damit im unsichtbaren Fenster keine TimelineView (Treffer, Glanzkante) weiterläuft. `present()` setzt
+    /// es vor dem nächsten Zustand zurück, das Auftauchen federt wie bisher.
+    @Published var orderedOut = false
+
+    /// Rein, testbar: welcher Zustand gezeichnet wird. Ausgeblendet und abgeräumt: ruhende Vorschau (keine Animation).
+    nonisolated static func displayedPhase(phase: HUDPhase, lastVisible: HUDPhase, orderedOut: Bool) -> HUDPhase {
+        if phase != .hidden { return phase }
+        return orderedOut ? .preview : lastVisible
+    }
     @Published var levels: [Float] = Array(repeating: 0, count: HUDModel.barCount)
     /// Markierung aktiv = Umschreiben (Indigo-Label); andere Badges zeigt die Pille bewusst nicht
     @Published var badge: ContextBadge = .none
@@ -120,7 +130,7 @@ final class HUDModel: ObservableObject {
     /// T3-Pille: Klick auf den Ziel-Chip (= Tab) und auf die Kamera (= S)
     var onT3Cycle: (() -> Void)?
     var onT3Camera: (() -> Void)?
-    /// App-Shot-Pille: `Foto | Video` → Tell Clips
+    /// App-Shot-Pille: `Foto | Video` → Tell Clips (D-012)
     var onAppShotVideo: (() -> Void)?
     /// kurzer oranger Hinweis in der T3-Pille (z. B. „Bildschirmaufnahme fehlt – ohne Bild“)
     @Published var t3Hint: String?
@@ -210,7 +220,7 @@ enum HUDFlick {
 
 // MARK: - Stil
 
-/// Drei Pillen-Varianten (Design-Review). Eingebaut ist `.compact` (Variante B).
+/// Drei Pillen-Varianten (Review-Board). Eingebaut ist `.compact` (Variante B, Lucas Wahl).
 enum PillStyle: String, CaseIterable, Sendable {
     /// A — Sculpted Obsidian: 38 pt, Obsidian-Glas + Top-Specular-Rim, 18 Platin-Balken mit Vermilion-Peak-Glow
     case sculpted
@@ -240,7 +250,7 @@ struct HUDView: View {
 
     var body: some View {
         let hidden = model.phase == .hidden
-        let shown = hidden ? model.lastVisible : model.phase
+        let shown = HUDModel.displayedPhase(phase: model.phase, lastVisible: model.lastVisible, orderedOut: model.orderedOut)
         let rm = DS.reducedMotion
         let a = model.anchor
         // Aus der Ankerkante auftauchen: oben angedockt kommt sie von oben, unten von unten
@@ -655,7 +665,7 @@ enum AppShotChipMode: Equatable {
 }
 
 /// Ziel-Chip der T3-/App-Shot-Pille: Zeichnen (ruhiges Platin-Glas, Stift-Glyphe), Frei bedienen (Indigo, Zeiger-Glyphe),
-/// normale Chats als `→ <Chat-Titel>`. Vermilion bleibt beim Apfel/Audio (DESIGN.md §2).
+/// normale Chats als `→ ORCHESTRATOR`. Vermilion bleibt beim Apfel/Audio (DESIGN.md §2).
 struct T3TargetChip: View {
     var target: String
     var action: () -> Void
@@ -1040,6 +1050,9 @@ final class HUDController {
             try? await Task.sleep(for: .seconds(0.3))
             guard !Task.isCancelled, let self, self.model.phase == .hidden else { return }
             self.panel.orderOut(nil)
+            // unsichtbar: auf die ruhende Vorschau umschalten, ohne Morph-Animation (nichts läuft im Leerlauf)
+            var t = Transaction(); t.disablesAnimations = true
+            withTransaction(t) { self.model.orderedOut = true }
         }
     }
 
@@ -1090,6 +1103,7 @@ final class HUDController {
     }
 
     private func present() {
+        if model.orderedOut { model.orderedOut = false }
         let screen = Self.targetScreen()
         // Im Modus „Aktiver Bildschirm (Maus)“ folgt die Pille auch dann sofort dem Maus-Monitor, wenn sie
         // gerade noch auf einem anderen Monitor ausblendete.

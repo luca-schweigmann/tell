@@ -121,5 +121,68 @@ final class TellSoundEngineTests: XCTestCase {
         XCTAssertTrue(engine.isMuted)
         print("TELL-PLAY-CALL-MS max=\(lat.max()!)")
     }
+
+    /// Wartet bis `cond` gilt (höchstens `timeout` s); gibt den Endzustand zurück.
+    private func waitUntil(_ timeout: TimeInterval, _ cond: () -> Bool) -> Bool {
+        let end = Date().addingTimeInterval(timeout)
+        while !cond() && Date() < end { RunLoop.current.run(until: Date().addingTimeInterval(0.01)) }
+        return cond()
+    }
+
+    private func makeIdleEngine(_ delay: TimeInterval) throws -> TellSoundEngine {
+        let engine: TellSoundEngine
+        do { engine = try TellSoundEngine(theme: .studio, idleStopDelay: delay) } catch { throw XCTSkip("no audio output: \(error)") }
+        engine.volume = 0   // headless: nichts hörbar
+        return engine
+    }
+
+    func testEngineIdleAutoStopAndLazyRestart() throws {
+        let engine = try makeIdleEngine(0.2)
+        XCTAssertEqual(engine.idleStopDelay, 0.2)
+        XCTAssertFalse(engine.isRunning, "init darf die Audio-Hardware nicht streamen lassen")
+        engine.play(.pasteTick)
+        guard engine.isRunning else { throw XCTSkip("Audio-Engine startet hier nicht (headless ohne Ausgang)") }
+        XCTAssertTrue(waitUntil(2) { !engine.isRunning }, "Engine stoppt nach idleStopDelay von selbst")
+        engine.play(.recordStart)
+        XCTAssertTrue(engine.isRunning, "nächster Ton startet die Engine wieder")
+        // weitere Töne verlängern das Fenster (Debounce): kurz vor Ablauf noch an
+        Thread.sleep(forTimeInterval: 0.12)
+        engine.play(.recordStop)
+        Thread.sleep(forTimeInterval: 0.12)
+        XCTAssertTrue(engine.isRunning, "Debounce: neuer Ton setzt den Idle-Stopp zurück")
+        XCTAssertTrue(waitUntil(2) { !engine.isRunning })
+    }
+
+    func testEngineExplicitStop() throws {
+        let engine = try makeIdleEngine(5)
+        engine.play(.pasteTick)
+        guard engine.isRunning else { throw XCTSkip("Audio-Engine startet hier nicht (headless ohne Ausgang)") }
+        engine.stop()
+        XCTAssertFalse(engine.isRunning, "stop() stoppt sofort")
+        engine.isMuted = true
+        engine.play(.pasteTick)
+        XCTAssertFalse(engine.isRunning, "stumm: play() startet die Engine nicht")
+        engine.isMuted = false
+        engine.play(.pasteTick)
+        XCTAssertTrue(engine.isRunning)
+        engine.stop()
+        XCTAssertFalse(engine.isRunning)
+    }
+
+    func testConfigurationChangeWhileStoppedDoesNotRestart() throws {
+        let engine = try makeIdleEngine(0.15)
+        engine.postConfigurationChangeForTesting()
+        XCTAssertFalse(engine.isRunning, "Konfigurationswechsel nach init startet nichts")
+        engine.play(.pasteTick)
+        guard engine.isRunning else { throw XCTSkip("Audio-Engine startet hier nicht (headless ohne Ausgang)") }
+        XCTAssertTrue(waitUntil(2) { !engine.isRunning })
+        engine.postConfigurationChangeForTesting()
+        XCTAssertFalse(engine.isRunning, "Konfigurationswechsel im Leerlauf startet die Engine nicht neu")
+        XCTAssertFalse(waitUntil(0.4) { engine.isRunning }, "auch später nicht")
+        engine.play(.pasteTick)
+        engine.stop()
+        engine.postConfigurationChangeForTesting()
+        XCTAssertFalse(engine.isRunning, "nach stop() startet ein Konfigurationswechsel nichts")
+    }
     #endif
 }

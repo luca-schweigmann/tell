@@ -136,7 +136,7 @@ enum T3Bridge {
         return b.contains("t3code") || b.contains("t3-code")
     }
 
-    /// Einzeiliger Kontext-Kopf, z. B. `[Kontext: Safari · "Design Review" (localhost)]`.
+    /// Einzeiliger Kontext-Kopf, z. B. `[Kontext: Safari · "Review-Board" (localhost)]`.
     /// nil: kein Kontext, Passwortfeld/Secure Input, oder T3 Code selbst ist vorne.
     static func contextHeader(_ ctx: DictationContext?) -> String? {
         guard let ctx, !ctx.secure, !isT3App(ctx.bundleID) else { return nil }

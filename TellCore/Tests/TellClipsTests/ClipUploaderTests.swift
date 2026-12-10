@@ -54,7 +54,7 @@ final class RecordingTransport: ClipHTTPTransport, @unchecked Sendable {
     }
 }
 
-@Suite("Clip-Upload über den eigenen clip-worker", .serialized)
+@Suite("Clip-Upload über den eigenen clip-worker (D-012/D-013)", .serialized)
 struct ClipUploaderTests {
     static let config = ClipWorkerConfig(base: "https://clips.example.com/", token: "geheim-123")!
 

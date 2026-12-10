@@ -109,9 +109,9 @@ struct Wave4AMCPStdioE2ETests {
             clips: { clipStore.list() }, enricher: ExtractiveEnricher(),
             snippets: { [MCPSnippet(id: "s1", trigger: "Kalender-Link", text: "https://cal.com/luca/30min"),
                          MCPSnippet(id: "s2", trigger: "WLAN", text: "Passwort: hunter2-example"),
-                         MCPSnippet(id: "s3", trigger: "Schlüssel", text: "sk-proj-8f7a6c5b4e3d2c1b0a9f")] },
+                         MCPSnippet(id: "s3", trigger: "Schlüssel", text: "sk-" + "proj-8f7a6c5b4e3d2c1b0a9f")] },
             access: { access.settings },
-            dictations: { q, n in access.countRead(); return history.search(q, limit: n) }))
+            dictations: { q, r, n in access.countRead(); return history.search(q, range: r, limit: n) }))
         return World(archive: archive, keys: keys, index: index, shares: shares, clips: clips, access: access, history: history, server: server)
     }
 

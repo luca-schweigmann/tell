@@ -1,16 +1,19 @@
 //! Mikrofon über WASAPI (Shared Mode). Windows wandelt selbst nach 16 kHz/mono/16 Bit (`AUTOCONVERTPCM`), Tell rechnet also
 //! nichts um. Das Gerät wird beim Start geöffnet und bleibt vorbereitet, damit beim Tastendruck nur noch `Start` läuft. Mit
-//! Vorpuffer (`pre-roll`) läuft es nach einem Diktat 60 Sekunden weiter und hält die letzten Millisekunden in einem Ring, wie
-//! Tell macOS: das nächste Diktat beginnt mit ihnen, die erste Silbe fehlt nie. Bluetooth-Mikrofone bleiben nie offen. Alle
+//! Vorpuffer (`pre-roll`) läuft es nach einem Diktat am Netzteil 60 Sekunden weiter und hält die letzten Millisekunden in einem
+//! Ring, wie Tell macOS 5.5.6: das nächste Diktat beginnt mit ihnen, die erste Silbe fehlt nie. Auf Akku, im Energiesparmodus, bei
+//! gesperrter Sitzung, dunklem Bildschirm und im Ruhezustand bleibt das Mikrofon nie offen (`crate::power`, `win/powerwatch.rs`),
+//! damit Windows ungestört in den Standby geht. Bluetooth-Mikrofone bleiben nie offen. Alle
 //! COM-Objekte leben in einem eigenen Thread. Die Gerätewahl (alle Geräte samt Eigenschaften) läuft nicht bei jedem
 //! Tastendruck, sondern nur, wenn sich Einstellung, Standardgerät oder Geräteliste ändern oder ein Gerät versagt hat.
 
+use crate::power::{self, PreRollPolicy};
 use crate::session::{is_bluetooth_enumerator, MicCapture, SAMPLE_RATE};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 use tell_core::platform::{choose_mic, ChoiceCache, MicDevice};
 use tell_core::preroll::{samples_for, Ring};
 use tell_core::recorder::SafeRecorder;
@@ -194,10 +197,6 @@ fn halt(open: &Open) -> bool {
     open.client.stop_stream().is_ok() && open.client.reset_stream().is_ok()
 }
 
-/// So lange bleibt das Mikrofon nach einem Diktat warm. Unter Windows zeigt die Taskleiste „Mikrofon in Verwendung“, solange das
-/// Gerät offen ist: 10 Minuten wie unter Linux wirkten wie heimliches Mithören, darum nur 60 Sekunden.
-pub const WARM_FOR: Duration = Duration::from_secs(60);
-
 /// Warmer Leerlauf nach einem Diktat: das Gerät läuft weiter und füllt den Vorpuffer
 struct Warm {
     until: Instant,
@@ -275,29 +274,77 @@ struct Start {
     done: Sender<(SafeRecorder, Option<String>)>,
 }
 
-/// Nächster Befehl. Läuft das Gerät warm, füllt es währenddessen den Vorpuffer und geht nach `WARM_FOR` aus.
-fn next(commands: &Receiver<Start>, dev: &mut Option<Open>, warm: &mut Option<Warm>) -> Option<Start> {
+/// Befehl an den Mikrofon-Thread
+enum Msg {
+    Start(Start),
+    /// Stromlage hat sich verschlechtert (Akku, Energiesparmodus, Sperre, Bildschirm aus, Ruhezustand): Warm-Leerlauf und bei
+    /// Ruhe auch das vorbereitete Gerät sofort freigeben. Eine laufende Aufnahme sieht das erst nach ihrem Ende.
+    Release,
+}
+
+/// Sender zum Mikrofon-Thread für `release_idle` (gesetzt von `WasapiMic::new`)
+static RELEASE: Mutex<Option<Sender<Msg>>> = Mutex::new(None);
+
+/// Das Mikrofon sofort freigeben, soweit keine Aufnahme läuft. Wird aus der Nachrichtenschleife gerufen, wenn Windows auf Akku,
+/// in den Energiesparmodus, in die Sperre, in den Ruhezustand oder den Bildschirm ausschaltet (`win/powerwatch.rs`).
+pub fn release_idle() {
+    if let Some(tx) = RELEASE.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        let _ = tx.send(Msg::Release);
+    }
+}
+
+/// Warm-Leerlauf beenden (Gerät anhalten) und bei Ruhe das vorbereitete Gerät schließen. Nie während einer Aufnahme: der Aufruf
+/// kommt nur zwischen Diktaten.
+fn release(dev: &mut Option<Open>, warm: &mut Option<Warm>) {
+    let power = power::shared().snapshot();
+    if warm.take().is_some() && !dev.as_ref().is_some_and(halt) {
+        *dev = None;
+    }
+    if power.idle.any() {
+        // Nach Sperre/Ruhezustand ist das Gerät oft ungültig; es öffnet beim nächsten Diktat frisch.
+        *dev = None;
+    }
+}
+
+/// Nächster Befehl. Läuft das Gerät warm, füllt es währenddessen den Vorpuffer und geht aus, sobald das Fenster endet oder die
+/// Stromlage es nicht mehr zulässt (spätestens nach 100 ms, meist sofort über `Msg::Release`).
+fn next(commands: &Receiver<Msg>, dev: &mut Option<Open>, warm: &mut Option<Warm>) -> Option<Start> {
     loop {
         let (Some(o), Some(w)) = (dev.as_ref(), warm.as_mut()) else {
             *warm = None;
-            return commands.recv().ok();
+            match commands.recv() {
+                Ok(Msg::Start(start)) => return Some(start),
+                Ok(Msg::Release) => {
+                    release(dev, warm);
+                    continue;
+                }
+                Err(_) => return None,
+            }
         };
         match commands.try_recv() {
-            Ok(c) => return Some(c),
+            Ok(Msg::Start(start)) => return Some(start),
+            Ok(Msg::Release) => {
+                if !power::shared().snapshot().warm_allowed() {
+                    release(dev, warm);
+                }
+                continue;
+            }
             Err(TryRecvError::Disconnected) => return None,
             Err(TryRecvError::Empty) => {}
         }
         let gone = idle(o, w).is_err();
-        if gone || Instant::now() >= w.until {
+        // `bluetooth` ist schon beim Eintritt in den Warm-Zustand ausgeschlossen
+        if gone || !PreRollPolicy::should_stay_warm(false, power::shared().snapshot(), Instant::now(), w.until) {
+            let idle_power = power::shared().snapshot().idle.any();
             *warm = None;
-            if gone || !halt(o) {
+            if gone || idle_power || !halt(o) {
                 *dev = None;
             }
         }
     }
 }
 
-fn capture_thread(commands: Receiver<Start>, prefs: MicPrefs) {
+fn capture_thread(commands: Receiver<Msg>, prefs: MicPrefs) {
     let _com = Com::mta();
     let mut enumerator = DeviceEnumerator::new().ok();
     let mut dev: Option<Open> = None;
@@ -372,8 +419,11 @@ fn capture_thread(commands: Receiver<Start>, prefs: MicPrefs) {
         let warning = pump(open, &mut recorder, tap.as_ref(), &stop);
         drop(tap); // Ende der Aufnahme für die Vorab-Erkennung
         let capacity = samples_for(want.pre_roll_ms, SAMPLE_RATE);
-        if warning.is_none() && capacity > 0 && !open.bluetooth {
-            warm = Some(Warm { until: Instant::now() + WARM_FOR, ring: Ring::new(capacity), queue: VecDeque::new() });
+        // Auf Akku, im Energiesparmodus und in der Ruhe ist das Fenster 0: das Mikrofon geht direkt nach dem Diktat zu
+        let power = power::shared().snapshot();
+        let window = PreRollPolicy::warm_window(power.on_battery, power.power_saver, power.idle);
+        if warning.is_none() && capacity > 0 && !open.bluetooth && !window.is_zero() {
+            warm = Some(Warm { until: Instant::now() + window, ring: Ring::new(capacity), queue: VecDeque::new() });
         } else if warning.is_some() || !halt(open) {
             dev = None;
         }
@@ -385,13 +435,14 @@ fn capture_thread(commands: Receiver<Start>, prefs: MicPrefs) {
 }
 
 pub struct WasapiMic {
-    commands: Sender<Start>,
+    commands: Sender<Msg>,
     running: Option<(Arc<AtomicBool>, Receiver<(SafeRecorder, Option<String>)>)>,
 }
 
 impl WasapiMic {
     pub fn new(prefs: MicPrefs) -> Self {
         let (commands, rx) = channel();
+        *RELEASE.lock().unwrap_or_else(|e| e.into_inner()) = Some(commands.clone());
         std::thread::Builder::new().name("tell-mic".into()).spawn(move || capture_thread(rx, prefs)).expect("Mikrofon-Thread");
         Self { commands, running: None }
     }
@@ -402,8 +453,9 @@ impl MicCapture for WasapiMic {
         let stop = Arc::new(AtomicBool::new(false));
         let (started_tx, started_rx) = channel();
         let (done_tx, done_rx) = channel();
-        if let Err(e) = self.commands.send(Start { recorder, tap, stop: stop.clone(), started: started_tx, done: done_tx }) {
-            return Err((Some(e.0.recorder), "Der Mikrofon-Thread läuft nicht mehr. Bitte Tell neu starten.".into()));
+        if let Err(e) = self.commands.send(Msg::Start(Start { recorder, tap, stop: stop.clone(), started: started_tx, done: done_tx })) {
+            let Msg::Start(start) = e.0 else { unreachable!("gerade als Start gesendet") };
+            return Err((Some(start.recorder), "Der Mikrofon-Thread läuft nicht mehr. Bitte Tell neu starten.".into()));
         }
         match started_rx.recv() {
             Ok(Ok(pre_roll)) => {

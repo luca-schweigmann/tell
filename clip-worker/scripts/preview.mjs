@@ -1,5 +1,5 @@
 // Writes static previews of the real renderViewerHtml() output (branded de, branded en, white-label).
-// Usage: node scripts/preview.mjs [outDir]   (default /tmp/tell-clip-preview)
+// Usage: node scripts/preview.mjs [outDir]   (default /tmp/tell-d013-proof)
 //
 // Static file:// previews have no /c/<id>/video to load, so Chrome would draw its loading
 // spinner as a tiny white speck in the empty player. The previews therefore get a local,
@@ -8,7 +8,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { renderViewerHtml } from "../src/viewer.ts";
 
-const outDir = process.argv[2] || "/tmp/tell-clip-preview";
+const outDir = process.argv[2] || "/tmp/tell-d013-proof";
 mkdirSync(outDir, { recursive: true });
 
 // A still from a screen recording: obsidian desktop, a Tell onboarding window, the floating pill.

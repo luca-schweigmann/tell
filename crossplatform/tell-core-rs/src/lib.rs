@@ -9,6 +9,7 @@ pub mod context;
 pub mod daemon;
 pub mod fsutil;
 pub mod glossary;
+pub mod history;
 pub mod home;
 pub mod learning;
 pub mod pipeline;
@@ -21,6 +22,9 @@ pub mod swift_json;
 pub mod term_snapper;
 pub mod text_kit;
 #[cfg(unix)]
+pub mod ui_server;
+#[cfg(unix)]
 pub mod updater;
 pub mod wav;
+pub mod webhooks;
 pub mod wordlists;

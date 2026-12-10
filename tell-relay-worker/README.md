@@ -1,35 +1,28 @@
 # tell-relay-worker
 
-Tell Relay: a zero-knowledge mailbox for encrypted `TSB1` sync blobs. Contract: [`contract/relay-api.md`](../contract/relay-api.md).
-A Cloudflare Worker (`src/index.ts`), one Durable Object with SQLite per vault (`src/vault-do.ts`) and R2 for the bytes.
+Zero-Knowledge-Briefkasten fuer verschluesselte `TSB1`-Sync-Blobs (Tell Relay). Vertrag: `contract/relay-api.md`.
+Cloudflare Worker (`src/index.ts`) + ein Durable Object (SQLite) je Tresor (`src/vault-do.ts`) + R2 fuer die Bytes.
 
-## What the server sees
+## Was der Server sieht
 
-- **Sees:** `vault_id`, random blob names, sizes, timestamps, SHA-256 of the already-encrypted blobs, IP addresses,
+- Sieht: `vault_id`, zufaellige Blob-Namen, Groessen, Zeitpunkte, SHA-256 der (bereits verschluesselten) Blobs, IP-Adressen,
   `hex(SHA-256(relay_token))`.
-- **Never sees:** the plaintext token (the Worker hashes it and passes only the hash to the Durable Object), the
-  `bundle_key`, or any plaintext content. Tokens and blob contents are never logged.
+- Sieht nie: den Klartext-Token (der Worker hasht ihn und reicht nur den Hash ans Durable Object), den `bundle_key`,
+  Klartext-Inhalte. Es gibt kein Logging von Tokens oder Blob-Inhalten.
 
-## Test
-
-```sh
-npm ci
-npm run typecheck
-npm test
-```
-
-Vitest runs with `@cloudflare/vitest-plugin` (Miniflare with real Durable Object SQLite and an R2 simulation).
-`QUOTA_BYTES` is 9 MiB in `vitest.config.ts`; production uses 1 GiB.
-
-## Deploy your own
+## Lokal testen (nicht auf dem Mac installieren, Box nutzen)
 
 ```sh
-npx wrangler login
-npx wrangler r2 bucket create tell-relay-blobs
-# wrangler.toml: point `routes` at your own domain, or remove it and set workers_dev = true
-npx wrangler deploy
-curl https://<your-relay>/v1/health   # → ok
+~/.agents/scripts/boat-run.sh --repo <scratch-repo mit tell-relay-worker/> --type large --delete -- \
+  'npm ci && npx tsc --noEmit && npx vitest run'
 ```
 
-Then enter the relay URL in Tell under Device Sync. The hosted instance runs at `https://sync.usetell.app`.
-See [`docs/sync-and-self-hosting.md`](../docs/sync-and-self-hosting.md).
+Vitest laeuft mit `@cloudflare/vitest-plugin` (Nachfolger von `@cloudflare/vitest-pool-workers`, Miniflare mit echter
+DO-SQLite und R2-Simulation). `QUOTA_BYTES` ist in `vitest.config.ts` auf 9 MiB gesetzt; Produktiv gilt 1 GiB.
+
+## Live-Status (deployt seit 02.12.2026)
+
+- [x] `wrangler r2 bucket create tell-relay-blobs`
+- [x] `wrangler deploy` (Worker `tell-relay` + DO-Migration `v1`, `workers_dev = false`)
+- [x] Custom Domain `https://sync.usetell.app` (Cloudflare-DNS, `GET /v1/health` -> `200 ok`, 7/7 Live-E2E-Checks grün)
+- [x] Client-Basis-URL `https://sync.usetell.app` in Tell Mac (`5.4.0`) & Tell iOS verdrahtet

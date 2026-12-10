@@ -1,4 +1,4 @@
-# TSB1 · Schlüssel und Blob-Format
+# TSB1 · Schlüssel und Blob-Format (D-017 · S2)
 
 Ein Format für alle Transporte (Tell Relay, Bonjour-LAN, BYO S3/R2/WebDAV/Ordner). Swift: `TellCore/Sources/TellSync/SyncKey.swift`,
 `TellSync.swift` (`SyncEnvelope`). Vektoren: `tsb1-vectors.json` (erzeugt von der unabhängigen Node-Referenz

@@ -4,7 +4,7 @@ import SwiftUI
 import TellClips
 import TellCore
 
-// MARK: - Verlauf mit Clips: Clips stehen zwischen den Diktaten ihres Tages, neueste zuerst
+// MARK: - Verlauf mit Clips (D-012): Clips stehen zwischen den Diktaten ihres Tages, neueste zuerst
 
 /// Ein Eintrag im Verlauf: Diktat oder Clip
 enum HistoryEntry: Identifiable, Equatable {

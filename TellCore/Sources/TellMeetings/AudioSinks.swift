@@ -140,7 +140,7 @@ public final class ConsentAudioSink: TrackSink, @unchecked Sendable {
     public enum Failure: Error { case noConsent }
 
     public init(directory: URL, consent: ConsentRecord) throws {
-        guard consent.mode == .consentAudio, consent.isValid else { throw Failure.noConsent }
+        guard consent.mode.keepsAudio, consent.isValid else { throw Failure.noConsent }
         self.consent = consent
         spool = try RecordingSpool(directory: directory)
         timelineURL = AudioTimeline.url(for: spool.partURL)

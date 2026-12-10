@@ -34,7 +34,7 @@ app=dist/Tell.AppDir
 cp -R "$tree" "$app"
 rm "$app/install.sh"
 cp share/tell.png "$app/tell.png"
-printf '[Desktop Entry]\nType=Application\nName=Tell\nComment=Diktieren, lokal auf deinem Rechner\nExec=tell\nIcon=tell\nCategories=Utility;\nTerminal=true\n' > "$app/tell.desktop"
+cp share/tell.desktop "$app/tell.desktop"
 printf '#!/bin/sh\n# ohne Befehl startet der Diktat-Dienst\n[ $# -gt 0 ] || set -- daemon\nexec "$(dirname "$(readlink -f "$0")")/bin/tell" "$@"\n' > "$app/AppRun"
 chmod 755 "$app/AppRun"
 [ "$("$app/AppRun" --version)" = "tell $version" ]

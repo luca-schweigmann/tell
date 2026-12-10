@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import TellClips
 import TellCore
 import TellMeetings
 
@@ -257,6 +258,123 @@ enum MeetingsRenderer {
         m.screen = .document
     }
 
+
+    // MARK: Meeting-Video (opt-in): Schalter, REC VIDEO, Fenster-Wahl, Karte im fertigen Meeting
+
+    /// Controller mit synthetischer Bildquelle: echter Recorder und `ClipWriter`, aber kein Fenster und keine Freigabe nötig
+    static func videoController(_ state: AppState, archive: URL, windows: [CallWindowCandidate]) -> MeetingsController {
+        let m = state.meetings
+        controller(m, archive: archive)
+        m.now = Date.init
+        m.monotonic = { ProcessInfo.processInfo.systemUptime }
+        m.agentShares = AgentShareStore(url: archive.appendingPathComponent("agent-shares.json"))
+        m.clipStore = ClipStore(root: archive.appendingPathComponent("Clips", isDirectory: true), keys: renderKeys)
+        m.listVideoWindows = { windows }
+        m.makeVideoRecorder = { dir, w, mic, sys in
+            try MeetingVideoRecorder(directory: dir, window: w, tapMic: mic, tapSystem: sys, source: MeetingVideoE2EProbe.SyntheticWindowSource())
+        }
+        return m
+    }
+
+    static let zoomWindow = CallWindowCandidate(windowID: 1, bundleID: "us.zoom.xos", appName: "Zoom", title: "Zoom Meeting", width: 1280, height: 720)
+
+    @discardableResult
+    static func pollUntil(_ seconds: Double = 8, _ cond: @escaping @MainActor () -> Bool) -> Bool {
+        wait {
+            let end = Date().addingTimeInterval(seconds)
+            while Date() < end, !cond() { try? await Task.sleep(for: .milliseconds(50)) }
+            return cond()
+        }
+    }
+
+    /// Alle Video-Bilder (hell und dunkel) nach `dir`. Schreibt nur in `tmp` (eigenes `SUPERWISPR_HOME`).
+    static func renderVideo(dir: URL, tmp: URL) -> Bool {
+        let home = tmp.appendingPathComponent("home", isDirectory: true)
+        try? FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        let previous = ProcessInfo.processInfo.environment["SUPERWISPR_HOME"]
+        setenv("SUPERWISPR_HOME", home.path, 1)
+        defer { if let previous { setenv("SUPERWISPR_HOME", previous, 1) } else { unsetenv("SUPERWISPR_HOME") } }
+        var ok = true
+        func shoot(_ name: String, _ state: AppState) {
+            for dark in [false, true] {
+                let url = dir.appendingPathComponent("\(name)-\(dark ? "dark" : "light").png")
+                let data = SettingsRenderer.snapshot(MeetingsPane(state: state, meetings: state.meetings), size: MeetingLayout.window, dark: dark,
+                                                     styleMask: MainWindowController.styleMask, style: MainWindowController.style)
+                let done = data.map { (try? $0.write(to: url)) != nil } ?? false
+                print("\(done ? "OK" : "FEHLER") \(url.path)")
+                ok = ok && done
+            }
+        }
+        func fresh(_ n: String, windows: [CallWindowCandidate] = [zoomWindow]) -> (AppState, MeetingsController) {
+            let state = SettingsRenderer.sampleState()
+            state.previewMeetings = true
+            state.mainSection = .meetings
+            let m = videoController(state, archive: tmp.appendingPathComponent(n, isDirectory: true), windows: windows)
+            return (state, m)
+        }
+        // 1 vor dem Start: Opt-in an, Einwilligungs-Hinweis kopieren
+        do {
+            let (state, m) = fresh("bereit")
+            m.newMeeting(); m.setProfile(.privat); m.setVideoOptIn(true); m.screen = .document
+            shoot("meeting-video-bereit", state)
+        }
+        // 1b gesperrt in POINT/Lokal
+        do {
+            let (state, m) = fresh("gesperrt")
+            m.newMeeting(); m.setProfile(.point); m.setVideoOptIn(true); m.screen = .document
+            shoot("meeting-video-gesperrt", state)
+        }
+        // 2 Aufnahme läuft: permanente rote Anzeige REC VIDEO
+        do {
+            let (state, m) = fresh("aktiv")
+            m.newMeeting(); m.setProfile(.privat); m.setTitle("Testimonial-Gespräch mit Sam"); m.setVideoOptIn(true)
+            _ = m.start(consentChannel: .chat)
+            pollUntil { m.videoState.isRecording }
+            m.monotonic = { 1_000 }   // ab hier feste Uhr: kein Wächter-Hinweis im Standbild
+            feed(m, upTo: 90)
+            typeNote(m, ["Zitat für die Website: Kurs hat mir geholfen"], at: 40)
+            lastCapture?.mic.append((0..<8_000).map { Int16(sin(Double($0) * 0.07) * 6_000) }, t: 91)
+            m.micLevel.record(rms: 0.035, now: m.monotonic()); m.systemLevel.record(rms: 0.09, now: m.monotonic())
+            m.screen = .document
+            shoot("meeting-video-aktiv", state)
+            wait { await m.stop(summarize: false); return true }
+        }
+        // 3 mehrdeutig: Fenster wählen
+        do {
+            let chrome1 = CallWindowCandidate(windowID: 11, bundleID: "com.google.Chrome", appName: "Chrome", title: "Posteingang", width: 1400, height: 900)
+            let chrome2 = CallWindowCandidate(windowID: 12, bundleID: "com.google.Chrome", appName: "Chrome", title: "Angebot Yoga-Kurs", width: 1400, height: 900)
+            let (state, m) = fresh("waehlen", windows: [chrome1, chrome2])
+            m.newMeeting(); m.setProfile(.privat); m.setVideoOptIn(true)
+            _ = m.start(consentChannel: .verbal)
+            pollUntil { m.videoState == .needsWindow }
+            m.screen = .document
+            shoot("meeting-video-fenster-waehlen", state)
+            wait { await m.stop(summarize: false); return true }
+        }
+        // 4 fertig: Karte mit Größe, Ablauf, In TellClips öffnen, Video jetzt löschen (Standard) und gesperrt (nachträglich Lokal)
+        for locked in [false, true] {
+            let (state, m) = fresh(locked ? "fertig-gesperrt" : "fertig")
+            m.newMeeting(); m.setProfile(.privat); m.setTitle("Testimonial-Gespräch mit Sam"); m.setVideoOptIn(true)
+            _ = m.start(consentChannel: .chat)
+            pollUntil { m.videoState.isRecording }
+            feed(m, upTo: 120)
+            wait {
+                for step in 0..<20 {
+                    lastCapture?.mic.append((0..<4_000).map { Int16(sin(Double($0) * 0.07) * 6_000) }, t: Double(step) * 0.25)
+                    try? await Task.sleep(for: .milliseconds(250))
+                }
+                await m.stop(summarize: false)
+                return true
+            }
+            m.selectTab(.enhanced)
+            if locked { m.setProfile(.point) }
+            m.refreshAudioState()
+            m.screen = .document
+            shoot(locked ? "meeting-video-fertig-gesperrt" : "meeting-video-fertig", state)
+        }
+        return ok
+    }
+
     static func run(dir path: String) -> Int32 {
         NSApplication.shared.setActivationPolicy(.prohibited)
         let dir = URL(fileURLWithPath: path, isDirectory: true)
@@ -316,6 +434,7 @@ enum MeetingsRenderer {
                 ok = ok && done
             }
         }
+        ok = renderVideo(dir: dir, tmp: tmp) && ok
         // Call-Hinweis oben rechts, auf hellem und dunklem Schreibtisch
         for dark in [false, true] {
             let m = MeetingsController(defaults: UserDefaults(suiteName: defaultsSuite) ?? .standard)

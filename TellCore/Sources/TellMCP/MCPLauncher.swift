@@ -78,9 +78,9 @@ public enum MCPLauncher {
         return MCPServer.Config(includeProtected: options.includeProtected,
                                 meetings: sharedMeetings(index, shares: shares), glossary: { glossary.load() }, shares: shares, clips: { clips.list() },
                                 snippets: { MCPSnippet.load() }, access: { MCPAccessSettings.load() },
-                                dictations: { query, limit in
+                                dictations: { query, range, limit in
                                     // nur lesen: ohne vorhandenen Verlauf legt der Server keine Datenbank an
-                                    FileManager.default.fileExists(atPath: history.url.path) ? history.search(query, limit: limit) : []
+                                    FileManager.default.fileExists(atPath: history.url.path) ? history.search(query, range: range, limit: limit) : []
                                 },
                                 validationLog: MCPValidationLog(url: logURL))
     }

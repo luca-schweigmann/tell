@@ -81,17 +81,11 @@ function readMeta(meta: Record<string, string> | undefined, key: string): string
   return undefined;
 }
 
-/**
- * Privacy values that mark a clip as local-only. `local` and `confidential` are the generic markers; `point` and
- * `kunde` are the identifiers of the two built-in local-only profiles that shipping Tell clients send.
- */
-export const LOCAL_ONLY_PRIVACY = /^(local|confidential|point|kunde)\b/;
-
-/** Defense in depth: clips with a local-only privacy profile are never stored or served, even if mis-uploaded. */
+/** D-012 defense in depth: POINT and Kunde clips are never served, even if mis-uploaded. */
 export function isPrivacyBlocked(meta: Record<string, string> | undefined): boolean {
   const value = readMeta(meta, "privacy");
   if (value === undefined) return false;
-  return LOCAL_ONLY_PRIVACY.test(value.trim().toLowerCase());
+  return /^(point|kunde)\b/.test(value.trim().toLowerCase());
 }
 
 /** Single byte range only. Returns null to ignore the header (serve 200). */
@@ -193,8 +187,8 @@ async function loadExtras(bucket: R2BucketLike, id: string): Promise<ClipExtras 
   }
   if (!obj) return empty;
   // Fail closed: if meta.json exists but exceeds MAX_META_BYTES, refuse all clip routes rather than skipping privacy checks.
-  if (obj.size > MAX_META_BYTES) return { ...empty, privacy: "local" };
-  if (isPrivacyBlocked(obj.customMetadata)) return { ...empty, privacy: "local" };
+  if (obj.size > MAX_META_BYTES) return { ...empty, privacy: "point" };
+  if (isPrivacyBlocked(obj.customMetadata)) return { ...empty, privacy: "point" };
   let data: unknown;
   try {
     data = JSON.parse(await obj.text());
@@ -386,7 +380,7 @@ async function upload(request: Request, env: Env, id: string): Promise<Response>
 
   if (await bucket.head(`revoked/${id}`)) return json(410, { error: "revoked" });
 
-  // Defense in depth: normalize once before checking and storing so encoded values never bypass the offline lock.
+  // D-012 defense in depth: normalize once before checking and storing so encoded values never bypass the offline lock.
   const rawPrivacyHeader = request.headers.get("X-Tell-Privacy");
   const normalizedPrivacy = decodeHeader(rawPrivacyHeader, 40);
   if (

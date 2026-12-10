@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -31,6 +31,10 @@ const RATE: u32 = 16_000;
 /// Kürzer ist kein Wort, nur ein versehentlicher Tastendruck
 const MIN_SAMPLES: u64 = RATE as u64 / 4;
 const MAX_CONNECTIONS: usize = 16;
+
+/// Wird mit (ID, Text) aufgerufen, sobald ein Diktat erkannt und gespeichert ist, nach der Antwort an `dictate` und ohne zu
+/// blockieren (Webhooks). Ohne gesetzten Hook kostet es nichts.
+pub type DictationHook = Box<dyn Fn(&str, &str) + Send + Sync>;
 
 pub type Engine = Arc<dyn AsrEngine>;
 /// Beendet eine laufende Aufnahme; `Err`, wenn das Mikrofon vorher ausgefallen war
@@ -168,6 +172,7 @@ struct Shared {
     jobs: Sender<Work>,
     gate: Arc<DecodeGate>,
     next_recording: AtomicU64,
+    on_dictation: OnceLock<DictationHook>,
 }
 
 fn fail(code: &str, message: impl Into<String>) -> Value {
@@ -452,6 +457,12 @@ impl Shared {
             eprintln!("tell: {w}");
             (self.notify)(&w);
         }
+        // Text gespeichert (eingefügt oder nur im Verlauf): Ereignis für Webhooks
+        let saved = match &result {
+            Ok(Ok(d)) => Some((d.id.clone(), d.text.clone())),
+            Ok(Err(DeliverError::Inject { text, .. })) => Some((job.recording.id.clone(), text.clone())),
+            _ => None,
+        };
         let text_ms = pasting.lock().unwrap().map(|t| t.duration_since(job.released).as_millis() as u64);
         let seconds = job.recording.seconds();
         let mut answer = match result {
@@ -489,6 +500,9 @@ impl Shared {
             s.stuck |= stuck;
         });
         let _ = job.reply.send(answer);
+        if let (Some((id, text)), Some(hook)) = (saved, self.on_dictation.get()) {
+            hook(&id, &text);
+        }
         if hung {
             self.give_up_hung_engine(stuck);
         }
@@ -692,6 +706,7 @@ impl Daemon {
             jobs,
             gate: Arc::default(),
             next_recording: AtomicU64::new(0),
+            on_dictation: OnceLock::new(),
         });
 
         let s = shared.clone();
@@ -732,6 +747,11 @@ impl Daemon {
             }
         });
         Ok(Self { shared, listener })
+    }
+
+    /// Meldet jedes erkannte und gespeicherte Diktat (ID, Text), etwa an die Webhooks. Einmal setzen, vor `run`.
+    pub fn set_dictation_hook(&self, hook: DictationHook) {
+        let _ = self.shared.on_dictation.set(hook);
     }
 
     pub fn stopper(&self) -> Stopper {

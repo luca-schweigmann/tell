@@ -206,7 +206,7 @@ enum Wave4ASelfTest {
                                              snippets: { [MCPSnippet(id: "a", trigger: "Adresse", text: "Hauptstraße 1, Musterstadt"),
                                                           MCPSnippet(id: "b", trigger: "WLAN", text: "Passwort: geheim123")] },
                                              access: { MCPAccessSettings.load(from: accessURL) },
-                                             dictations: { q, n in history.search(q, limit: n) }))
+                                             dictations: { q, r, n in history.search(q, range: r, limit: n) }))
         func call(_ tool: String, _ args: [String: Any] = [:]) async -> [String: Any] {
             let msg: [String: Any] = ["jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": ["name": tool, "arguments": args]]
             guard let data = try? JSONSerialization.data(withJSONObject: msg), let out = await server.handle(line: String(decoding: data, as: UTF8.self)),

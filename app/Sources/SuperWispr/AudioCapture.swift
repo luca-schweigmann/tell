@@ -7,7 +7,9 @@ import TellCore
 /// - liefert 16 kHz mono Int16, egal welches Eingabeformat; wechselt das Format mitten in der Aufnahme
 ///   (Gerätewechsel, Rate/Format des Geräts), wird der alte Konverter geleert und ein neuer gebaut,
 ///   es geht nichts verloren
-/// - Ringpuffer der letzten 1 s: läuft die Engine schon (Vorpuffer), beginnt das Diktat 300 ms vor dem Tastendruck
+/// - Ringpuffer der letzten 1 s: läuft die Engine schon (Vorpuffer), beginnt das Diktat 300 ms vor dem Tastendruck.
+///   Im Leerlauf nur Roh-Kopie (mono Float32, Hardware-Rate, fest vorbelegt): kein Konverter, keine Allokation je
+///   Callback; umgerechnet wird einmal beim Tastendruck, nur der 300-ms-Schnitt
 /// - schreibt jede Aufnahme parallel in einen Spool auf der SSD (siehe RecordingSpool), keine Höchstdauer
 final class AudioCapture: NSObject, @unchecked Sendable {
     enum PreRoll: String, CaseIterable, Identifiable, Sendable {
@@ -16,7 +18,7 @@ final class AudioCapture: NSObject, @unchecked Sendable {
         var title: String {
             switch self {
             case .off: return "Aus"
-            case .warm: return "10 min nach Diktat"
+            case .warm: return "1 min am Netzteil"
             case .always: return "Immer"
             }
         }
@@ -32,7 +34,11 @@ final class AudioCapture: NSObject, @unchecked Sendable {
     private var unit: Active?
     private let controlQueue = DispatchQueue(label: "superwispr.capture")
     private var converter: AVAudioConverter?
-    private var ring = Ring(capacity: 16_000)
+    /// Roh-Ring (Leerlauf und Aufnahme): mono Float32 in Hardware-Rate, 1 s, neu nur bei Ratenwechsel
+    private var raw = RawRing()
+    /// Selftest: AVAudioConverter-Läufe im Aufnahme-Pfad bzw. für den Vorpuffer-Schnitt (im Leerlauf bleiben beide 0)
+    private var liveConversions = 0
+    private var preRollConversions = 0
     private var recording = false
     private var samples: [Int16] = []
     private var spool: RecordingSpool?
@@ -71,9 +77,13 @@ final class AudioCapture: NSObject, @unchecked Sendable {
     var stayWarm: (@Sendable () -> Bool)?
 
     var isRunning: Bool { lock.withLock { unit != nil } }
+    /// Liefert der Eingang Puffer (echte Engine oder Selftest-Simulation)? Entscheidet über Nachlauf und Vorpuffer.
+    private var engineLive: Bool { lock.withLock { simulateRunning || unit != nil } }
     var isRecording: Bool { lock.withLock { recording } }
     /// Wie viel Vorpuffer gerade bereitliegt (ms)
-    var availablePreRollMs: Int { lock.withLock { ring.count * 1000 / 16_000 } }
+    var availablePreRollMs: Int { lock.withLock { raw.milliseconds } }
+    /// Selftest: wie oft AVAudioConverter lief (Aufnahme-Puffer, Vorpuffer-Schnitte beim Start)
+    var conversionCounts: (live: Int, preRoll: Int) { lock.withLock { (liveConversions, preRollConversions) } }
 
     enum CaptureError: Error, LocalizedError {
         case noInput
@@ -88,7 +98,16 @@ final class AudioCapture: NSObject, @unchecked Sendable {
     func begin(spool: RecordingSpool?, keyDown: UInt64 = mach_absolute_time(), usePreRoll: Bool,
                startEngine: Bool = true) throws -> Int {
         lock.lock()
-        if recording { parked[generation] = samples }   // Vorgänger steckt noch im Nachlauf
+        if recording {
+            // Vorgänger steckt noch im Nachlauf: sein Konverter-Filterrest (≈ 15 ms Endkonsonant) gehört ihm, nicht
+            // der neuen Aufnahme. Erst leeren und anhängen (Samples und Spool), dann parken; die neue startet frisch.
+            if let c = converter {
+                let rest = Self.drain(c)
+                converter = nil
+                if !rest.isEmpty { samples.append(contentsOf: rest); self.spool?.append(rest) }
+            }
+            parked[generation] = samples
+        } else { converter?.reset() }                   // kein Filter-Rest der letzten Aufnahme in der neuen
         generation += 1
         samples = []
         self.spool = spool
@@ -96,12 +115,12 @@ final class AudioCapture: NSObject, @unchecked Sendable {
         var pre = 0
         let running = simulateRunning || (unit != nil)
         if running && usePreRoll {
-            let p = ring.last(Self.preRollMs * 16)
+            let p = preRollSlice()
             samples.append(contentsOf: p)
             spool?.append(p)
             pre = p.count
         } else if !running {
-            ring.clear()
+            raw.clear()
             coldStartAt = keyDown
         }
         lock.unlock()
@@ -120,7 +139,7 @@ final class AudioCapture: NSObject, @unchecked Sendable {
     /// verspätete Stopp-Aufgabe würde dann das Audio der nächsten Aufnahme nehmen.
     func end(tailMs: Int = AudioCapture.tailMs, generation explicitGen: Int? = nil) async -> [Int16] {
         let gen = explicitGen ?? lock.withLock { generation }
-        if tailMs > 0, isRunning { try? await Task.sleep(for: .milliseconds(tailMs)) }
+        if tailMs > 0, engineLive { try? await Task.sleep(for: .milliseconds(tailMs)) }
         return take(gen)
     }
 
@@ -148,7 +167,7 @@ final class AudioCapture: NSObject, @unchecked Sendable {
             }
         }
         // enge Toleranz: der Standard-Timer schlägt 5–10 ms zu spät an (gemessen 41–45 ms statt 35 ms)
-        if tail > 0, isRunning { try? await Task.sleep(for: .milliseconds(tail), tolerance: StreamTurbo.tailTolerance) } else { tail = 0 }
+        if tail > 0, engineLive { try? await Task.sleep(for: .milliseconds(tail), tolerance: StreamTurbo.tailTolerance) } else { tail = 0 }
         return (take(gen), tail)
     }
 
@@ -170,6 +189,13 @@ final class AudioCapture: NSObject, @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         if gen != generation { return parked.removeValue(forKey: gen) ?? [] }   // inzwischen läuft schon die nächste
         recording = false
+        // Filter-Rest des Konverters (≈ 15 ms Endkonsonant) gehört noch zu dieser Aufnahme: leeren, anhängen, verwerfen.
+        // Im Leerlauf rechnet kein Konverter mehr mit, die nächste Aufnahme beginnt mit einem frischen.
+        if let c = converter {
+            let rest = Self.drain(c)
+            converter = nil
+            if !rest.isEmpty { samples.append(contentsOf: rest); spool?.append(rest) }
+        }
         spool = nil
         coldStartAt = nil
         let out = samples
@@ -193,12 +219,13 @@ final class AudioCapture: NSObject, @unchecked Sendable {
 
     func ingest(_ buffer: AVAudioPCMBuffer) {
         lock.lock()
-        let converted = convert(buffer)
-        ring.append(converted)
+        raw.append(buffer)   // Vorpuffer: nur kopieren (keine Allokation, kein Konverter)
+        guard recording else { lock.unlock(); return }   // Leerlauf: nichts weiter
         var level: Float = -1
         var peak: Int16 = -1
         var cold: Double?
-        if recording {
+        do {   // Aufnahme: in 16 kHz Int16 umrechnen, Pegel/Spitze für Waveform und Watchdog
+            let converted = convert(buffer)
             samples.append(contentsOf: converted)
             spool?.append(converted)
             if !converted.isEmpty {
@@ -228,6 +255,7 @@ final class AudioCapture: NSObject, @unchecked Sendable {
         }
         if converter == nil { converter = AVAudioConverter(from: buffer.format, to: Self.targetFormat) }
         guard let converter else { return out }
+        liveConversions += 1
         let ratio = Self.targetFormat.sampleRate / buffer.format.sampleRate
         let capacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 64
         guard let dst = AVAudioPCMBuffer(pcmFormat: Self.targetFormat, frameCapacity: capacity) else { return out }
@@ -242,6 +270,40 @@ final class AudioCapture: NSObject, @unchecked Sendable {
         }
         if error == nil { out += Self.samples(of: dst) }
         return out
+    }
+
+    /// Die letzten 300 ms des Roh-Rings einmal nach 16 kHz Int16 (unter dem Lock, beim Tastendruck). 20 ms Vorlauf
+    /// füllen das Filter, zurück kommen genau die letzten `preRollMs` (weniger, wenn der Ring noch kürzer ist).
+    private func preRollSlice() -> [Int16] {
+        let want = Self.preRollMs * 16
+        let rate = raw.rate
+        guard rate > 0, raw.count > 0 else { return [] }
+        let frames = min(raw.count, Int((rate * Double(Self.preRollMs) / 1000).rounded()) + Int(rate * 0.02))
+        let slice = raw.last(frames)
+        guard let fmt = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: rate, channels: 1, interleaved: false),
+              let src = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: AVAudioFrameCount(slice.count)),
+              let dst = AVAudioPCMBuffer(pcmFormat: Self.targetFormat,
+                                         frameCapacity: AVAudioFrameCount(Double(slice.count) * Self.targetFormat.sampleRate / rate) + 256),
+              let conv = AVAudioConverter(from: fmt, to: Self.targetFormat) else { return [] }
+        src.frameLength = AVAudioFrameCount(slice.count)
+        slice.withUnsafeBufferPointer { src.floatChannelData![0].update(from: $0.baseAddress!, count: slice.count) }
+        preRollConversions += 1
+        var out: [Int16] = []
+        nonisolated(unsafe) var given = false
+        nonisolated(unsafe) let input = src
+        for _ in 0..<4 {
+            dst.frameLength = 0
+            var error: NSError?
+            let st = conv.convert(to: dst, error: &error) { _, status in
+                if given { status.pointee = .endOfStream; return nil }
+                given = true
+                status.pointee = .haveData
+                return input
+            }
+            out += Self.samples(of: dst)
+            if error != nil || st == .endOfStream || st == .error || dst.frameLength == 0 { break }
+        }
+        return out.count > want ? Array(out.suffix(want)) : out
     }
 
     private static func drain(_ c: AVAudioConverter) -> [Int16] {
@@ -334,6 +396,14 @@ final class AudioCapture: NSObject, @unchecked Sendable {
         if st != noErr { throw fail("InputCallback", st) }
         st = AudioUnitInitialize(au)
         if st != noErr { throw fail("Initialize", st) }
+        // Alles vorbelegen, bevor CoreAudio den ersten Callback schickt: Arbeitspuffer für die größte mögliche
+        // Slice und den Roh-Ring für diese Rate. So allokiert schon der erste Leerlauf-Callback 0 Bytes.
+        var maxFrames: UInt32 = 0
+        var mfSize = u32
+        if AudioUnitGetProperty(au, kAudioUnitProperty_MaximumFramesPerSlice, kAudioUnitScope_Global, 0, &maxFrames, &mfSize) != noErr
+            || maxFrames == 0 { maxFrames = InputContext.minFrames }
+        c.takeUnretainedValue().preallocate(frames: maxFrames)
+        lock.withLock { raw.prepare(rate: hw.mSampleRate) }
         st = AudioOutputUnitStart(au)
         if st != noErr { throw fail("Start", st) }
         lock.withLock { unit = Active(unit: au, context: c, device: device.id, sampleRate: hw.mSampleRate,
@@ -347,7 +417,24 @@ final class AudioCapture: NSObject, @unchecked Sendable {
         let unit: AudioUnit
         let format: AVAudioFormat
         weak var owner: AudioCapture?
-        init(unit: AudioUnit, format: AVAudioFormat, owner: AudioCapture) { self.unit = unit; self.format = format; self.owner = owner }
+        static let minFrames: UInt32 = 4_096
+        /// vorbelegter Puffer, nur vom Audio-Thread benutzt; neu nur, wenn CoreAudio mehr Frames als bisher liefert
+        private var buffer: AVAudioPCMBuffer?
+        init(unit: AudioUnit, format: AVAudioFormat, owner: AudioCapture) {
+            self.unit = unit; self.format = format; self.owner = owner
+            buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: Self.minFrames)
+        }
+        /// Vor `AudioOutputUnitStart` (noch kein Audio-Thread): auf `kAudioUnitProperty_MaximumFramesPerSlice` vergrößern
+        func preallocate(frames: UInt32) {
+            let want = max(frames, Self.minFrames)
+            if let buffer, buffer.frameCapacity >= want { return }
+            buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: want)
+        }
+        func buffer(frames: UInt32) -> AVAudioPCMBuffer? {
+            if let buffer, buffer.frameCapacity >= frames { return buffer }
+            buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: max(frames, Self.minFrames))
+            return buffer
+        }
     }
 
     private struct Active {
@@ -361,7 +448,7 @@ final class AudioCapture: NSObject, @unchecked Sendable {
     /// Eingangs-Callback (Audio-Thread): Frames abholen und wie bisher in `ingest` geben.
     private static let inputProc: AURenderCallback = { refCon, flags, timeStamp, bus, frames, _ in
         let ctx = Unmanaged<InputContext>.fromOpaque(refCon).takeUnretainedValue()
-        guard frames > 0, let buf = AVAudioPCMBuffer(pcmFormat: ctx.format, frameCapacity: frames) else { return noErr }
+        guard frames > 0, let buf = ctx.buffer(frames: frames) else { return noErr }
         buf.frameLength = frames
         let abl = UnsafeMutableAudioBufferListPointer(buf.mutableAudioBufferList)
         for i in 0..<abl.count { abl[i].mDataByteSize = frames * UInt32(MemoryLayout<Float32>.size) }
@@ -416,8 +503,14 @@ final class AudioCapture: NSObject, @unchecked Sendable {
     private func teardown() {
         removeDeviceListeners()
         let a = lock.withLock { () -> Active? in let a = unit; unit = nil; _activeDevice = nil; return a }
+        if let a { AudioOutputUnitStop(a.unit) }   // wartet, bis der laufende Callback fertig ist
+        // Kein Callback läuft mehr: alter Vorpuffer (vor Ruhezustand/Gerätewechsel) darf nie einer späteren Aufnahme
+        // vorangestellt werden, auch nicht nach Neustart mit gleicher Rate. Ohne Aufnahme auch kein Konverter-Rest.
+        lock.withLock {
+            raw.clear()
+            if !recording { converter = nil }
+        }
         guard let a else { return }
-        AudioOutputUnitStop(a.unit)          // wartet, bis der laufende Callback fertig ist
         AudioUnitUninitialize(a.unit)
         AudioComponentInstanceDispose(a.unit)
         a.context.release()
@@ -498,22 +591,53 @@ final class AudioCapture: NSObject, @unchecked Sendable {
     }
 }
 
-/// Fester Ringpuffer für Int16.
-struct Ring {
-    private var buf: [Int16]
+/// Fester Roh-Ringpuffer: mono Float32 in Hardware-Rate, 1 s. Mehrkanal wird gemittelt. Bei Ratenwechsel neu
+/// angelegt (und geleert), sonst keine Allokation je Puffer.
+struct RawRing {
+    private var buf: [Float] = []
     private var head = 0
     private(set) var count = 0
-    init(capacity: Int) { buf = [Int16](repeating: 0, count: capacity) }
+    private(set) var rate: Double = 0
     var capacity: Int { buf.count }
+    var milliseconds: Int { rate > 0 ? Int(Double(count) * 1000 / rate) : 0 }
 
-    mutating func append(_ s: [Int16]) {
-        let cap = buf.count
-        let src = s.count > cap ? Array(s.suffix(cap)) : s
-        for v in src { buf[head] = v; head = (head + 1) % cap }
-        count = min(cap, count + src.count)
+    mutating func append(_ b: AVAudioPCMBuffer) {
+        guard let ch = b.floatChannelData else { return }
+        let n = Int(b.frameLength), chans = Int(b.format.channelCount), sr = b.format.sampleRate
+        guard n > 0, chans > 0, sr > 0 else { return }
+        if sr != rate || buf.isEmpty { prepare(rate: sr) }
+        let cap = buf.count, stride = b.stride, interleaved = b.format.isInterleaved
+        let first = max(0, n - cap), inv = 1 / Float(chans)
+        var h = head
+        buf.withUnsafeMutableBufferPointer { dst in
+            for i in first..<n {
+                var v: Float = 0
+                if interleaved {
+                    for c in 0..<chans { v += ch[0][i * stride + c] }
+                } else {
+                    for c in 0..<chans { v += ch[c][i] }
+                }
+                dst[h] = chans == 1 ? v : v * inv
+                h += 1
+                if h == cap { h = 0 }
+            }
+        }
+        head = h
+        count = min(cap, count + (n - first))
     }
+
+    /// Vorbelegen für eine Rate (vor dem Start der Engine): gleiche Rate und schon belegt -> nichts tun.
+    /// Andere Rate -> neu anlegen und leeren.
+    mutating func prepare(rate sr: Double) {
+        guard sr > 0, sr != rate || buf.isEmpty else { return }
+        rate = sr
+        buf = [Float](repeating: 0, count: max(1, Int(sr.rounded(.up))))
+        head = 0; count = 0
+    }
+
     mutating func clear() { head = 0; count = 0 }
-    func last(_ n: Int) -> [Int16] {
+
+    func last(_ n: Int) -> [Float] {
         let k = min(n, count)
         guard k > 0 else { return [] }
         let cap = buf.count

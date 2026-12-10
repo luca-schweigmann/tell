@@ -788,9 +788,9 @@ mod tests {
 
     #[test]
     fn snaps_exact_and_fuzzy() {
-        let t = terms(&["Supabase", "TypeScript", "GitHub"]);
+        let t = terms(&["Supabase", "LinearApp", "GitHub"]);
         assert_eq!(snap("läuft auf Superbase", &t, &[]).text, "läuft auf Supabase");
-        assert_eq!(snap("die type script app", &t, &[]).text, "die TypeScript app");
+        assert_eq!(snap("die linear app läuft", &t, &[]).text, "die LinearApp läuft");
         assert_eq!(snap("auf github", &t, &[]).snapped, vec!["GitHub".to_string()]);
     }
 

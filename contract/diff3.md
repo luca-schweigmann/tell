@@ -1,4 +1,4 @@
-# Absatz-diff3
+# Absatz-diff3 (D-017 · S3)
 
 Swift: `TellCore/Sources/TellSync/ParagraphMerge.swift`. Vektoren: `diff3-vectors.json`.
 

@@ -1,0 +1,19 @@
+[Desktop Entry]
+Type=Application
+Version=1.5
+Name=Tell
+GenericName=Diktat
+Comment=Diktieren, lokal auf deinem Rechner: Verlauf, Wörterbuch, Snippets und Einstellungen
+Comment[en]=Dictation that stays on your machine: history, dictionary, snippets and settings
+Exec=tell ui
+Icon=tell
+Terminal=false
+StartupNotify=false
+Categories=AudioVideo;Audio;
+Keywords=Diktat;Sprache;Spracherkennung;Dictation;Voice;Speech;
+Actions=Toggle;
+
+[Desktop Action Toggle]
+Name=Diktat umschalten
+Name[en]=Toggle dictation
+Exec=tell dictate toggle

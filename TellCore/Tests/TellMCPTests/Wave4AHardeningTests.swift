@@ -112,7 +112,7 @@ struct Wave4AHardeningTests {
         }
         let s = MCPServer(config: .init(meetings: { [] }, glossary: { LocalGlossaryData() }, enricher: ExtractiveEnricher(),
                                         access: { MCPAccessSettings(dictations: true, protectedLabels: ["Projekt-Nord"]) },
-                                        dictations: { q, n in history.search(q, limit: n) }))
+                                        dictations: { q, r, n in history.search(q, range: r, limit: n) }))
         let r = try await MCPServerTests.call(s, "tell_search_dictations", ["limit": 50])
         let shown = (r["dictations"] as? [[String: Any]] ?? []).compactMap { $0["text"] as? String }
         #expect(shown == ["Projekt Süd planen.", "Nordprojekt ist ein anderes Wort."], "\(shown)")

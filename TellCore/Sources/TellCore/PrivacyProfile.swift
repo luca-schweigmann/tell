@@ -57,6 +57,12 @@ public enum MeetingPrivacyProfile: String, Codable, Sendable, CaseIterable {
         }
     }
 
+    /// Meeting-Video (Bild des Call-Fensters) darf nur in Profilen mit Netz-Allowlist entstehen und in Clips wandern.
+    /// Fail-closed: abgeleitet aus der leeren Host-Allowlist, nicht aus einer Namensliste. Jedes künftige Profil ohne
+    /// Allowlist ist damit automatisch gesperrt. POINT und Kunde: kein Video-Export, kein Teilen, keine neue Aufnahme.
+    public var canExportVideoToClips: Bool { !capabilities.networkAllowlist.isEmpty }
+    public var allowsMeetingVideo: Bool { canExportVideoToClips }
+
     /// Einzige Stelle, an der eine Cloud-Erlaubnis entsteht. `nil` heißt: kein Netzaufruf, egal was der Aufrufer will.
     /// `userClicked` ist die ausdrückliche Freigabe pro Meeting (nur `privat` braucht sie).
     public func cloudPermit(for url: URL, userClicked: Bool = false) -> CloudPermit? {

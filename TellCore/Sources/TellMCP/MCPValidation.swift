@@ -27,7 +27,8 @@ enum MCPValidation {
         "tell_get_clip_frame": ["clip_id": ["clipId", "id"], "timestamp_s": ["timestamp", "t", "time_s", "seconds", "second"],
                                 "max_width": ["maxWidth", "width"]],
         "tell_get_clip": ["clip_id": ["clipId", "id"]],
-        "tell_search_dictations": ["query": ["q", "search", "term"], "limit": ["max_results", "count", "top_k"]],
+        "tell_search_dictations": ["query": ["q", "search", "term"], "since": filters["since"]!, "until": filters["until"]!,
+                                   "limit": ["max_results", "count", "top_k"]],
     ]
 
     static var toolNames: [String] { MCPServer.tools.compactMap { $0["name"] as? String }.sorted() }
@@ -52,7 +53,9 @@ enum MCPValidation {
             let p = props[key] as? [String: Any] ?? [:]
             let values = (p["enum"] as? [String]) ?? (p["items"] as? [String: Any])?["enum"] as? [String]
             if let values { return "\(key) (\(values.joined(separator: ", ")))" }
-            if key == "since" || key == "until" { return "\(key) (ISO 8601: YYYY-MM-DD oder YYYY-MM-DDTHH:MM:SSZ)" }
+            if key == "since" || key == "until" {
+                return "\(key) (ISO 8601: YYYY-MM-DD oder YYYY-MM-DDTHH:MM:SSZ" + (tool == "tell_search_dictations" ? ", oder relativ wie 24h, 7d" : "") + ")"
+            }
             if key == "include_transcript" { return "\(key) (true, false)" }
             if key == "timestamp_s" { return "\(key) (Sekunden ab Ausschnitt-Beginn, ≥ 0)" }
             if let min = p["minimum"] as? Int, let max = p["maximum"] as? Int { return "\(key) (\(min) bis \(max))" }
@@ -69,7 +72,7 @@ enum MCPValidation {
         case "tell_search_meetings", "tell_search_clips": #"{"query":"Begriff"}"#
         case "tell_get_clip_frame": frameExample ?? #"{"clip_id":"<uuid>","timestamp_s":1.5}"#
         case "tell_get_clip": #"{"clip_id":"<uuid>"}"#
-        case "tell_search_dictations": #"{"query":"Begriff","limit":10}"#
+        case "tell_search_dictations": #"{"query":"Begriff","since":"7d","limit":10}"#
         default: "{}"
         }
     }
@@ -127,7 +130,10 @@ enum MCPValidation {
                 args[key] = n
             case "since", "until":
                 guard let s = value as? String else { throw invalid }
-                guard let bound = dateBound(s, endOfDay: key == "until") else { throw failure(tool, "invalid_date", key) }
+                // Diktate nehmen zusätzlich relative Angaben (24h, 7d); jede ungültige Angabe wird abgelehnt, nie ignoriert
+                let parsed = tool == "tell_search_dictations" ? AgentDictations.bound(s, isUntil: key == "until")
+                    : dateBound(s, endOfDay: key == "until")
+                guard let bound = parsed else { throw failure(tool, "invalid_date", key) }
                 args[key] = bound.date
                 if key == "until", bound.exclusive { args["_until_exclusive"] = true }
             case "profile", "format", "style":

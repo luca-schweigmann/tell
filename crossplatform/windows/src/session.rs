@@ -176,7 +176,15 @@ pub struct Report {
 pub fn deliver<O: InsertOs>(store: &RecordingStore, home: &Path, rec: &Recording, asr: &dyn AsrEngine, injector: &SafeInjector<O>, target: Target) -> Report {
     injector.arm(target);
     let post = |raw: &str| finish_text(home, raw);
-    match store.deliver(rec, asr, &post, injector) {
+    let result = store.deliver(rec, asr, &post, injector);
+    // Text steht im Verlauf (eingefügt oder nur gespeichert): `dictation.created` für Webhooks. Ohne `webhooks.json` kostet das
+    // einen Dateizugriff, mit aktivem Endpunkt läuft alles weitere in eigenen Threads.
+    match &result {
+        Ok(d) => tell_core::webhooks::dictation_created(home, store.dir(), &d.id, &d.text),
+        Err(DeliverError::Inject { text, .. }) => tell_core::webhooks::dictation_created(home, store.dir(), &rec.id, text),
+        Err(_) => {}
+    }
+    match result {
         Ok(d) => {
             let outcome = injector.take_outcome();
             Report { text: Some(d.text), notice: outcome.and_then(Outcome::notice).map(str::to_string), on_clipboard: outcome.is_some_and(Outcome::on_clipboard) }

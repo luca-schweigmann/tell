@@ -10,7 +10,7 @@ private func tempDir(_ tag: String) -> URL {
     URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("tellsync-\(tag)-\(UUID().uuidString)", isDirectory: true)
 }
 
-private let secret = "POINT-Gehaltsrunde-Trainer-4711"
+private let probeMarker = "Lokal-Vertraulich-Marker-4711"
 
 private func meeting(_ id: String, profile: String = "privat", title: String = "Vereinsabend", notes: [String: String]) -> TellDatabase.MeetingRecord {
     TellDatabase.MeetingRecord(
@@ -117,11 +117,11 @@ struct MeetingSyncTests {
 
         // POINT- und Kunde-Meeting: tell.db nimmt sie nicht, sie liegen in tell-protected.db (außerhalb des Sync-Kontexts)
         for p in ["point", "kunde"] {
-            #expect(throws: TellDatabase.Failure.protectedProfile(p)) { try mac.saveMeeting(meeting("lokal-\(p)", profile: p, notes: ["n": secret]), updated: 2) }
+            #expect(throws: TellDatabase.Failure.protectedProfile(p)) { try mac.saveMeeting(meeting("lokal-\(p)", profile: p, notes: ["n": probeMarker]), updated: 2) }
         }
         let prot = try TellDatabase.open(.protected, in: data)
-        #expect(try prot.saveMeeting(meeting("lokal-point", profile: "point", title: secret, notes: ["n": secret]), updated: 2))
-        #expect(try prot.saveMeeting(meeting("lokal-kunde", profile: "kunde", notes: ["n": secret]), updated: 2))
+        #expect(try prot.saveMeeting(meeting("lokal-point", profile: "point", title: probeMarker, notes: ["n": probeMarker]), updated: 2))
+        #expect(try prot.saveMeeting(meeting("lokal-kunde", profile: "kunde", notes: ["n": probeMarker]), updated: 2))
         let protectedBytes = try Data(contentsOf: prot.url)
 
         let round = try await SyncDatabaseBridge.sync(db: mac, store: store, remotes: [("folder", transport)])
@@ -131,7 +131,7 @@ struct MeetingSyncTests {
         #expect(try Data(contentsOf: prot.url) == protectedBytes)
         for f in FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil)!.compactMap({ $0 as? URL })
         where !f.resolvingSymlinksInPath().path.hasPrefix(data.resolvingSymlinksInPath().path) {
-            #expect((try? Data(contentsOf: f))?.range(of: Data(secret.utf8)) == nil, "Klartext in \(f.lastPathComponent)")
+            #expect((try? Data(contentsOf: f))?.range(of: Data(probeMarker.utf8)) == nil, "Klartext in \(f.lastPathComponent)")
         }
 
         // die Brücke nimmt die geschützte Datei nicht an, im Sync-Kontext lässt sie sich nicht öffnen
@@ -143,8 +143,8 @@ struct MeetingSyncTests {
 
         // auch ein manipulierter Aufrufer bringt kein Lokal-Meeting ins Replikat
         var forged = try SyncDatabaseBridge.snapshot(of: mac)
-        forged.meetings.append(SyncMeeting(id: "lokal-point", title: secret, started: 1, profile: .point))
-        forged.notes.append(SyncMeetingNote(id: "lokal-point/n", meetingID: "lokal-point", title: secret, text: secret, profile: .point))
+        forged.meetings.append(SyncMeeting(id: "lokal-point", title: probeMarker, started: 1, profile: .point))
+        forged.notes.append(SyncMeetingNote(id: "lokal-point/n", meetingID: "lokal-point", title: probeMarker, text: probeMarker, profile: .point))
         let staged = try store.stage(local: forged, includesMeetings: true)
         #expect(staged.staged.refused == 2 && staged.report.sent == 0)
         #expect(bytes(byo) == after)

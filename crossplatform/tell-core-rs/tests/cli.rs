@@ -141,7 +141,7 @@ fn every_subcommand_has_help_and_json() {
         vec!["status"], vec!["doctor"], vec!["setup"], vec!["onboard"], vec!["mcp-config"], vec!["mcp"], vec!["config", "list"], vec!["config", "get"], vec!["config", "set"], vec!["trigger", "list"],
         vec!["trigger", "set"], vec!["mic", "list"], vec!["mic", "set"], vec!["dictionary", "list"], vec!["dictionary", "add"],
         vec!["dictionary", "remove"], vec!["snippet", "list"], vec!["snippet", "add"], vec!["snippet", "remove"], vec!["postprocess"],
-        vec!["transcribe"], vec!["recover"],
+        vec!["transcribe"], vec!["recover"], vec!["history"],
     ];
     for leaf in leaves {
         let mut args = leaf.clone();
@@ -265,7 +265,7 @@ fn mcp_config_returns_launchable_stdio_config_and_cli_overview() {
     assert_eq!(v["mcpServers"]["tell"]["command"], "/usr/bin/tell");
     assert_eq!(v["mcpServers"]["tell"]["args"], j!(["mcp"]));
     assert_eq!(v["mcpServers"]["tell"]["env"]["TELL_HOME"], home.path().display().to_string());
-    assert_eq!(v["cli"].as_array().unwrap().len(), 7);
+    assert_eq!(v["cli"].as_array().unwrap().len(), 8);
     assert!(v["cli"].as_array().unwrap().contains(&j!("tell setup --json")));
     let human = tell(&ctx, &["mcp-config"]);
     assert_eq!(human.code, 0);
@@ -766,6 +766,181 @@ fn correct_learns_only_with_auto_learn() {
     // nichts zu korrigieren, unbekanntes Diktat
     assert_eq!(tell(&ctx, &["correct", "Das läuft auf super base.", "--json"]).code, 2);
     assert_eq!(tell(&ctx, &["correct", "x", "--id", "../etc", "--json"]).code, 1);
+}
+
+// MARK: history (Diktatverlauf für Agents)
+
+/// Diktat in `data/recordings` ablegen; `age` = Sekunden vor jetzt
+fn dictation(home: &Path, id: &str, text: &str, age: u64, meta: Option<&str>) {
+    let dir = home.join("data/recordings");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(format!("{id}.txt"));
+    std::fs::write(&path, text).unwrap();
+    if let Some(m) = meta {
+        std::fs::write(dir.join(format!("{id}.meta.json")), m).unwrap();
+    }
+    let now = std::time::SystemTime::now();
+    std::fs::File::options().write(true).open(&path).unwrap().set_modified(now - std::time::Duration::from_secs(age)).unwrap();
+}
+
+fn dictation_texts(v: &Value) -> Vec<String> {
+    v["dictations"].as_array().unwrap().iter().map(|d| d["text"].as_str().unwrap().to_string()).collect()
+}
+
+#[test]
+fn history_is_off_by_default_and_never_touches_the_disk() {
+    let home = tempfile::tempdir().unwrap();
+    let ctx = linux_ctx(home.path());
+    for access in [None, Some("{kaputt"), Some(r#"{"dictations": false}"#), Some(r#"{"dictations": "ja"}"#)] {
+        if let Some(a) = access {
+            std::fs::write(home.path().join("mcp-access.json"), a).unwrap();
+        }
+        let v = ok_json(&ctx, &["history", "--json"]);
+        assert_eq!(keys(&v), vec!["count", "dictations", "enabled", "hint", "ok"]);
+        assert_eq!((v["enabled"].clone(), v["count"].clone(), v["dictations"].clone()), (j!(false), j!(0), j!([])));
+        assert!(v["hint"].as_str().unwrap().contains("mcp-access.json"));
+        let human = tell(&ctx, &["history"]);
+        assert_eq!(human.code, 0);
+        assert!(human.stdout.contains("Diktatverlauf für Agents ist aus"), "{}", human.stdout);
+    }
+    // auch mit passender Suche und Zeit: nichts davon wird gelesen, nichts angelegt
+    dictation(home.path(), "rec-1", "Streng geheim", 5, None);
+    let v = ok_json(&ctx, &["history", "--query", "geheim", "--since", "1h", "--limit", "5", "--json"]);
+    assert_eq!(v["enabled"], false);
+    assert!(!v.to_string().contains("geheim"));
+    let fresh = tempfile::tempdir().unwrap();
+    let ctx = linux_ctx(fresh.path());
+    ok_json(&ctx, &["history", "--json"]);
+    assert_eq!(std::fs::read_dir(fresh.path()).unwrap().count(), 0, "history legt nie Dateien oder Ordner an");
+}
+
+#[test]
+fn history_validates_input_with_exit_2_and_never_echoes_values() {
+    let home = tempfile::tempdir().unwrap();
+    let ctx = linux_ctx(home.path());
+    // gilt vor der Freigabe: auch ohne Opt-in wird eine falsche Eingabe nicht verschluckt
+    for _ in 0..2 {
+        for bad in ["0", "51", "-1", "1.5", "abc", "", " ", "10x", "99999999999999999999"] {
+            err_json(&ctx, &["history", "--limit", bad, "--json"], 2, "invalid_limit");
+        }
+        for bad in ["", "  "] {
+            err_json(&ctx, &["history", "--query", bad, "--json"], 2, "invalid_query");
+        }
+        for (flag, param) in [("--since", "--since"), ("--until", "--until")] {
+            for bad in ["geheim-42", "", "0d", "24 h", "2026-02-30", "2026-12-09T09:00:00", "100000d", "1.5h", "morgen"] {
+                let v = err_json(&ctx, &["history", flag, bad, "--json"], 2, "invalid_date");
+                let message = v["error"]["message"].as_str().unwrap();
+                assert!(message.contains(param), "{message}");
+                if !bad.is_empty() {
+                    assert!(!message.contains(bad), "Wert wird nicht zurückgespiegelt: {message}");
+                }
+            }
+        }
+        // ohne --json: Fehler auf stderr, stdout leer
+        let o = tell(&ctx, &["history", "--limit", "0"]);
+        assert_eq!((o.code, o.stdout.as_str()), (2, ""));
+        assert!(o.stderr.contains("--limit"), "{}", o.stderr);
+        // unbekannte Option oder Argument: clap, ebenfalls Exit 2
+        assert_eq!(tell(&ctx, &["history", "--foo", "--json"]).code, 2);
+        assert_eq!(tell(&ctx, &["history", "extra", "--json"]).code, 2);
+        std::fs::write(home.path().join("mcp-access.json"), r#"{"dictations": true}"#).unwrap();
+    }
+    // gültige Grenzen
+    for good in ["1", "10", "50", " 7 "] {
+        ok_json(&ctx, &["history", "--limit", good, "--json"]);
+    }
+    for good in ["30m", "24h", "7d", "2w", "2026-12-09", "2026-12-09T08:00:00Z", "2026-12-09T08:00:00+02:00", "2026-12-09 08:00:00Z"] {
+        ok_json(&ctx, &["history", "--since", good, "--until", good, "--json"]);
+    }
+}
+
+#[test]
+fn history_filters_orders_and_respects_protection() {
+    let home = tempfile::tempdir().unwrap();
+    let ctx = linux_ctx(home.path());
+    std::fs::write(
+        home.path().join("mcp-access.json"),
+        r#"{"dictations": true, "protectedApps": ["Banking"], "protectedLabels": ["Projekt-Nord"], "sharedMeetings": ["x"]}"#,
+    )
+    .unwrap();
+    // leerer Verlauf ohne Aufnahmeordner: leer und nichts angelegt
+    let v = ok_json(&ctx, &["history", "--json"]);
+    assert_eq!((v["enabled"].clone(), v["count"].clone()), (j!(true), j!(0)));
+    assert!(v.get("hint").is_none());
+    assert!(!home.path().join("data").exists());
+
+    dictation(home.path(), "rec-a", "Erste Notiz zum Café", 7200, Some(r#"{"app":"Notizen"}"#));
+    dictation(home.path(), "rec-b", "Zweite Notiz", 3600, None);
+    dictation(home.path(), "rec-c", "Der Kunde Meier will Rabatt", 1800, None);
+    dictation(home.path(), "rec-d", "Überweisung vorbereiten", 900, Some(r#"{"app":"Banking"}"#));
+    dictation(home.path(), "rec-e", "Das Projekt Nord startet", 600, None);
+    dictation(home.path(), "rec-f", "Dritte Notiz zum POINT Termin", 120, None);
+    dictation(home.path(), "rec-g", "Vierte Notiz", 60, Some(r#"{"app":"Code","exe":"C:\\Code\\Code.exe"}"#));
+    let all = ok_json(&ctx, &["history", "--json"]);
+    assert_eq!(keys(&all), vec!["count", "dictations", "enabled", "ok"]);
+    assert_eq!(dictation_texts(&all), ["Vierte Notiz", "Zweite Notiz", "Erste Notiz zum Café"]);
+    assert_eq!(all["dictations"][0]["app"], "Code");
+    assert_eq!(all["dictations"][0]["id"], "rec-g");
+    let at = all["dictations"][0]["at"].as_str().unwrap();
+    assert!(at.len() == 20 && at.ends_with('Z') && at.as_bytes()[10] == b'T', "{at}");
+    // Suche ohne Akzent, alle Wörter
+    assert_eq!(dictation_texts(&ok_json(&ctx, &["history", "--query", "notiz CAFE", "--json"])), ["Erste Notiz zum Café"]);
+    let q = ok_json(&ctx, &["history", "--query", "  notiz  ", "--json"]);
+    assert_eq!(q["query"], "notiz");
+    assert_eq!(q["count"], 3);
+    // geschützte Inhalte tauchen nie auf, auch nicht bei gezielter Suche
+    for probe in ["kunde", "rabatt", "überweisung", "projekt nord", "point", "termin"] {
+        assert_eq!(ok_json(&ctx, &["history", "--query", probe, "--json"])["count"], 0, "{probe}");
+    }
+    // limit
+    assert_eq!(dictation_texts(&ok_json(&ctx, &["history", "--limit", "1", "--json"])), ["Vierte Notiz"]);
+    // Zeitfenster, relativ und ISO
+    let v = ok_json(&ctx, &["history", "--since", "90m", "--until", "45m", "--json"]);
+    assert_eq!(dictation_texts(&v), ["Zweite Notiz"]);
+    assert_eq!(ok_json(&ctx, &["history", "--since", "40m", "--until", "5m", "--json"])["count"], 0, "nur geschützte Diktate liegen im Fenster");
+    assert!(v["since"].as_str().unwrap().ends_with('Z') && v["until"].as_str().unwrap().ends_with('Z'));
+    assert_eq!(dictation_texts(&ok_json(&ctx, &["history", "--since", "30m", "--json"])), ["Vierte Notiz"]);
+    assert_eq!(dictation_texts(&ok_json(&ctx, &["history", "--until", "90m", "--json"])), ["Erste Notiz zum Café"]);
+    assert_eq!(ok_json(&ctx, &["history", "--until", "150m", "--json"])["count"], 0);
+    assert_eq!(ok_json(&ctx, &["history", "--since", "2030-01-01", "--json"])["count"], 0);
+    assert_eq!(ok_json(&ctx, &["history", "--until", "2000-01-01", "--json"])["count"], 0);
+    assert_eq!(ok_json(&ctx, &["history", "--since", "2000-01-01", "--until", "2999-12-31", "--json"])["count"], 3);
+    // Widerruf gilt sofort
+    std::fs::write(home.path().join("mcp-access.json"), r#"{"dictations": false}"#).unwrap();
+    assert_eq!(ok_json(&ctx, &["history", "--json"])["enabled"], false);
+    // Lesen verändert nichts
+    assert_eq!(std::fs::read_dir(home.path().join("data/recordings")).unwrap().count(), 10, "7 Texte und 3 Meta-Dateien, unverändert");
+}
+
+#[test]
+fn history_human_output_lists_id_time_app_and_text() {
+    let home = tempfile::tempdir().unwrap();
+    let ctx = linux_ctx(home.path());
+    std::fs::write(home.path().join("mcp-access.json"), r#"{"dictations": true}"#).unwrap();
+    let none = tell(&ctx, &["history"]);
+    assert_eq!((none.code, none.stdout.as_str()), (0, "Keine Diktate gefunden\n"));
+    dictation(home.path(), "rec-1", "Hallo Welt", 10, Some(r#"{"app":"Notizen"}"#));
+    dictation(home.path(), "rec-2", "Noch eins", 5, None);
+    let o = tell(&ctx, &["history"]);
+    assert_eq!(o.code, 0);
+    let blocks: Vec<&str> = o.stdout.trim_end().split("\n\n").collect();
+    assert_eq!(blocks.len(), 2, "{}", o.stdout);
+    assert!(blocks[0].starts_with("#rec-2 ") && blocks[0].contains(" UTC\nNoch eins"), "{}", blocks[0]);
+    assert!(blocks[1].starts_with("#rec-1 ") && blocks[1].contains(" UTC (Notizen)\nHallo Welt"), "{}", blocks[1]);
+}
+
+#[test]
+fn real_binary_history_exit_codes() {
+    let home = tempfile::tempdir().unwrap();
+    let bin = env!("CARGO_BIN_EXE_tell");
+    let run = |args: &[&str]| std::process::Command::new(bin).args(args).env("TELL_HOME", home.path()).output().expect("tell starten");
+    let o = run(&["history", "--json"]);
+    assert_eq!(o.status.code(), Some(0));
+    let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!((v["ok"].clone(), v["enabled"].clone(), v["count"].clone()), (j!(true), j!(false), j!(0)));
+    assert_eq!(run(&["history", "--since", "gestern", "--json"]).status.code(), Some(2));
+    assert_eq!(run(&["history", "--limit", "51"]).status.code(), Some(2));
+    assert_eq!(std::fs::read_dir(home.path()).unwrap().count(), 0);
 }
 
 // MARK: echte Binärdatei

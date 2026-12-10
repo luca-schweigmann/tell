@@ -244,6 +244,68 @@ public struct MeetingCleanup: Sendable {
         return results
     }
 
+    // MARK: Meeting-Video (Frist und manuelles Löschen)
+
+    public struct VideoSweep: Sendable, Equatable {
+        /// Meetings, deren abgelaufenes Video entfernt wurde
+        public var removed: [String] = []
+        /// Datei ließ sich nicht löschen (Rechte, Sperre): bleibt, nächster Lauf versucht es erneut
+        public var failed: [String] = []
+        /// liegengebliebene `video.part.mp4` (Absturz mitten in der Aufnahme, nie abspielbar) entfernt
+        public var partialsRemoved = 0
+        /// `tell.db` hat sich geändert (Standard-Meeting): Geräte-Sync anstoßen
+        public var standardChanged = false
+        public init() {}
+    }
+
+    /// `<audio>/<profil>/<id>/video.mp4`. nil für IDs, die einen Pfad bilden könnten.
+    public func videoURL(profile: MeetingPrivacyProfile, meetingID: String, partial: Bool = false) -> URL? {
+        audioDirectory(profile: profile, meetingID: meetingID)?
+            .appendingPathComponent(partial ? MeetingVideo.partialFileName : MeetingVideo.fileName)
+    }
+
+    /// Nur die Video-Dateien eines Meetings entfernen (Transkript, Notizen und Audio bleiben). true = nichts mehr da.
+    @discardableResult
+    public func removeVideoFiles(profile: MeetingPrivacyProfile, meetingID: String) -> Bool {
+        let fm = FileManager.default
+        var ok = true
+        for partial in [false, true] {
+            guard let u = videoURL(profile: profile, meetingID: meetingID, partial: partial), fm.fileExists(atPath: u.path) else { continue }
+            if (try? fm.removeItem(at: u)) == nil { ok = false }
+        }
+        return ok
+    }
+
+    /// Abgelaufene Meeting-Videos löschen, ohne Transkript, Notizen oder Audio anzufassen. Reihenfolge: erst die Datei,
+    /// dann der Journal-Eintrag (stürzt der Lauf dazwischen ab, findet der nächste Lauf das Meeting weiter abgelaufen
+    /// und räumt nur noch den Eintrag auf). `running`: dieses Meeting nimmt gerade auf, nichts anfassen. Meetings mit
+    /// offener Nacharbeit (Löschen, Schützen) bekommen ihr Journal nie zurückgeschrieben, nur die Datei geht weg.
+    @discardableResult
+    public func sweepExpiredVideos(now: Date = Date(), except running: String? = nil) -> VideoSweep {
+        var r = VideoSweep()
+        let held = try? heldFromMirroring()
+        let fm = FileManager.default
+        // Absturz-Reste: beim Start nimmt nichts auf; was laufen kann, steht in `running`
+        for p in MeetingPrivacyProfile.allCases {
+            let dir = audioRoot.appendingPathComponent(p.rawValue, isDirectory: true)
+            for d in (try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? [] where d.lastPathComponent != running {
+                let part = d.appendingPathComponent(MeetingVideo.partialFileName)
+                if fm.fileExists(atPath: part.path), (try? fm.removeItem(at: part)) != nil { r.partialsRemoved += 1 }
+            }
+        }
+        for var m in archive.loadAll().meetings where m.id != running && m.videoIsExpired(at: now) {
+            guard removeVideoFiles(profile: m.profile, meetingID: m.id) else { r.failed.append(m.id); continue }
+            // das Video kann nach einem Profilwechsel noch im alten Ordner liegen (Umzug offen): überall wegräumen
+            for p in MeetingPrivacyProfile.allCases where p != m.profile { _ = removeVideoFiles(profile: p, meetingID: m.id) }
+            r.removed.append(m.id)
+            guard let held, !held.contains(m.id) else { continue }
+            m.clearVideo()
+            guard archive.save(m) else { continue }
+            if m.endedAt != nil, (try? database.save(m, now: now)) == true { r.standardChanged = true }
+        }
+        return r
+    }
+
     // MARK: Schritte
 
     private func run(_ step: Step, kind: Kind, id: String, meeting: Meeting?, profile: MeetingPrivacyProfile?,

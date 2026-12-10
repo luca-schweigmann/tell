@@ -30,7 +30,7 @@ struct LocalClipTranscriber: ClipTranscriber {
     }
 }
 
-/// Tell Clips: vom `Video`-Schalter der App-Shot-Pille über Setup, Bereichswahl und Aufnahme bis ins Clip-Paket.
+/// Tell Clips (D-012): vom `Video`-Schalter der App-Shot-Pille über Setup, Bereichswahl und Aufnahme bis ins Clip-Paket.
 /// Diktat und App-Shot bleiben unberührt: dieser Controller lebt nur, solange ein Clip vorbereitet oder aufgenommen wird.
 @MainActor
 final class ClipsController: ObservableObject {
@@ -473,6 +473,7 @@ final class ClipsController: ObservableObject {
             plan = nil
             phase = .idle
             onFinished?(pkg)
+            WebhookService.shared.emitClip(pkg.manifest)   // `clip.created`: nie Pfad, nie Lokal-Profil (WebhookPermit)
             if let interruption { onMessage?(interruption.notice) }
             transcribe(pkg)
         } catch {

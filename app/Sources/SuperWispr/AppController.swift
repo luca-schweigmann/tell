@@ -2,6 +2,7 @@
 import AppKit
 import Combine
 import ServiceManagement
+import os
 import SwiftUI
 import TellClips
 import TellCore
@@ -108,7 +109,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
     private var t3Run: T3Run?
     private let drawOverlay = AppShotDrawOverlay()
-    /// Tell Clips: Video aus der App-Shot-Pille, teilt sich das Zeichen-Overlay
+    /// Tell Clips (D-012): Video aus der App-Shot-Pille, teilt sich das Zeichen-Overlay
     private lazy var clips = ClipsController(drawOverlay: drawOverlay)
     private var t3HintTask: Task<Void, Never>?
     private let watcher = AutoLearnWatcher()
@@ -136,6 +137,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         setupStatusItem()
         state.updater = updater   // vor jedem Fenster; ohne Update-Feed bleibt er untätig
         settings.recordFirstUseIfNeeded()   // D-013: lokal, nur der Zeitpunkt des ersten Starts
+        WebhookService.shared.resumeIfNeeded()   // offene Wiederholungen nach dem Neustart; ohne webhooks.json nur ein Dateitest
         state.onOpenMain = { [weak self] in self?.openMainWindow() }
         state.onOpenSettings = { [weak self] in self?.openSettingsWindow() }
         state.onMicTest = { [weak self] in self?.toggleMicTest() }
@@ -200,9 +202,16 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self.finishRecording(sendEnter: false)   // kein Eingang mehr: verarbeiten, was da ist
             }
         }
-        // läuft auf der Capture-Queue: UserDefaults statt Settings (Main-Actor)
+        // läuft auf der Capture-Queue: UserDefaults statt Settings (Main-Actor), Warm-Fenster aus der Lock-Box.
+        // Nach Ablauf des Fensters, auf Akku, im Stromsparmodus, bei Bildschirm aus, gesperrter Sitzung oder im
+        // Ruhezustand baut kein CoreAudio-Ereignis den Eingang wieder auf.
+        let warmBox = warmUntilBox, idleBox = idleStateBox
         capture.stayWarm = {
-            UserDefaults.standard.string(forKey: "preRoll") != AudioCapture.PreRoll.off.rawValue && !AudioCapture.activeInputIsBluetooth()
+            let mode = AudioCapture.PreRoll(rawValue: UserDefaults.standard.string(forKey: "preRoll") ?? "") ?? .warm
+            return PreRollPolicy.shouldStayWarm(mode: mode, isBluetooth: AudioCapture.activeInputIsBluetooth(),
+                                                onBattery: PreRollPolicy.onBattery(), lowPowerMode: PreRollPolicy.lowPowerMode(),
+                                                displayInactive: idleBox.withLock { $0.any },
+                                                now: Date(), warmUntil: warmBox.withLock { $0 })
         }
         capture.onDeviceChange = { [weak self] in
             DispatchQueue.main.async { MainActor.assumeIsolated { self?.refreshMic() } }
@@ -345,6 +354,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if recordingActive { _ = capture.cancel(); spool?.finalize() }   // Aufnahme bleibt gesichert
         state.meetings.saveBeforeExit()   // letzte synchrone Sicherung: Notizen, Text und wartende Journal-Writes
         capture.stopEngine()
+        TellSounds.shared.stop()
+        powerSourceObserver?.invalidate(); powerSourceObserver = nil
         monitor.stop()
     }
 
@@ -1029,40 +1040,84 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var preRollActive: Bool {
         settings.preRoll != .off && !AudioCapture.activeInputIsBluetooth()
     }
-    private var warmUntil = Date.distantPast
+    /// Ende des Warm-Fensters; auch von der Capture-Queue gelesen (`capture.stayWarm`), deshalb in einer Lock-Box
+    private let warmUntilBox = OSAllocatedUnfairLock(initialState: Date.distantPast)
+    private var warmUntil: Date {
+        get { warmUntilBox.withLock { $0 } }
+        set { warmUntilBox.withLock { $0 = newValue } }
+    }
+    /// Bildschirm aus / Sitzung inaktiv / Ruhezustand; wie `warmUntilBox` auch von der Capture-Queue gelesen
+    private let idleStateBox = OSAllocatedUnfairLock(initialState: PreRollPolicy.IdleState())
     private var warmTimerTask: Task<Void, Never>?
+    private var powerSourceObserver: PowerSourceObserver?
 
-    /// Nach jedem Diktat: aus (Kaltstart beim nächsten), 10 min warm, oder immer an.
+    /// Vorpuffer-Modus bei der aktuellen Strom- und Bildschirmlage (Akku/Stromsparmodus/Bildschirm aus, `PreRollPolicy`).
+    private var effectivePreRoll: AudioCapture.PreRoll {
+        PreRollPolicy.effectiveMode(settings.preRoll, onBattery: PreRollPolicy.onBattery(), lowPowerMode: PreRollPolicy.lowPowerMode(),
+                                    displayInactive: idleStateBox.withLock { $0.any })
+    }
+
+    /// Engine nur stoppen, wenn weder ein Diktat noch dessen Nachlauf läuft: `recordingActive` ist schon `false`,
+    /// während `capture.endAdaptive()` noch die 35 ms Nachlauf sammelt. Danach stoppt `afterCapture()` selbst.
+    private func stopEngineIfIdle() {
+        guard !recordingActive, !capture.isRecording else { return }
+        capture.stopEngine()
+    }
+
+    /// Nach jedem Diktat: aus (Kaltstart beim nächsten), 60 s warm am Netzteil, oder immer an.
+    /// Auf Akku oder im Stromsparmodus ist `.warm` aus: kein Mikrofon hält den Mac wach.
     private func afterCapture() {
         guard !recordingActive else { return }   // nächstes Diktat läuft schon
-        warmTimerTask?.cancel()
-        guard preRollActive else { capture.stopEngine(); return }
-        if settings.preRoll == .warm {
-            warmUntil = Date().addingTimeInterval(600)
+        warmTimerTask?.cancel(); warmTimerTask = nil
+        let mode = effectivePreRoll
+        guard mode != .off, preRollActive else { warmUntil = .distantPast; stopEngineIfIdle(); return }
+        if mode == .warm {
+            let window = PreRollPolicy.warmWindowAC
+            warmUntil = Date().addingTimeInterval(window)
             warmTimerTask = Task { [weak self] in
-                try? await Task.sleep(for: .seconds(600))
+                try? await Task.sleep(for: .seconds(window))
                 guard !Task.isCancelled, let self, !self.recordingActive else { return }
-                self.capture.stopEngine()
+                self.warmUntil = .distantPast
+                self.stopEngineIfIdle()
             }
         }
     }
 
-    /// Einstellung geändert, Start, Aufwachen: Engine passend an/aus.
+    /// Einstellung geändert, Start, Aufwachen, Netzteil/Stromsparmodus gewechselt: Engine passend an/aus.
     private func applyPreRoll() {
         guard !recordingActive else { return }
         let micOK = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
-        switch settings.preRoll {
+        switch effectivePreRoll {
         case .always where micOK && preRollActive:
             if !capture.isRunning { try? capture.startEngine() }
         case .warm where micOK && preRollActive && Date() < warmUntil:
             if !capture.isRunning { try? capture.startEngine() }
         default:
-            warmTimerTask?.cancel()
-            capture.stopEngine()
+            warmTimerTask?.cancel(); warmTimerTask = nil
+            warmUntil = .distantPast
+            stopEngineIfIdle()
         }
     }
 
+    /// Leerlauf (Ruhezustand, Bildschirm aus, Sitzung inaktiv): Warm-Fenster beenden, Mikrofon und Töne aus.
+    /// Eine laufende Aufnahme (auch freihändig über viele Minuten) und ihr Nachlauf werden nie abgeschnitten: dann
+    /// bleibt der Eingang an, `afterCapture()` stoppt ihn danach (der Leerlauf-Zustand gilt dann schon).
+    private func enterIdle() {
+        warmTimerTask?.cancel(); warmTimerTask = nil
+        warmUntil = .distantPast
+        stopEngineIfIdle()
+        TellSounds.shared.stop()
+    }
+
+    /// Leerlauf-Grund setzen/löschen. Gesetzt: alles aus. Gelöscht: Vorpuffer neu bewerten (öffnet nur, wenn kein
+    /// anderer Grund mehr gilt).
+    private func setIdle(_ reason: PreRollPolicy.IdleState.Reason, _ on: Bool) {
+        idleStateBox.withLock { $0.set(reason, on) }
+        if on { enterIdle() } else { applyPreRoll() }
+    }
+
     private var sleepObservers: [NSObjectProtocol] = []
+    private var powerObservers: [NSObjectProtocol] = []
 
     private func observeSleep() {
         let nc = NSWorkspace.shared.notificationCenter
@@ -1070,16 +1125,37 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             MainActor.assumeIsolated {
                 guard let self else { return }
                 if self.recordingActive { self.monitor.forceIdle(); self.finishRecording(sendEnter: false) }  // nichts verlieren
-                self.capture.stopEngine()
+                // stoppt sofort ohne Aufnahme; sonst nach dem Nachlauf über `afterCapture()` (Ruhezustand gilt schon)
+                self.setIdle(.system, true)
             }
         })
+        // Bildschirm aus / Sitzung inaktiv: `willSleep` kommt im Leerlauf nie, solange `coreaudiod` eine
+        // PreventUserIdleSystemSleep-Zusicherung hält. Deshalb schon hier alles Audio freigeben und den Zustand
+        // merken: weder ein Diktat-Ende noch ein Netzteil-/Geräte-Ereignis öffnet den Eingang, solange er gilt.
+        let idleReasons: [(Notification.Name, PreRollPolicy.IdleState.Reason, Bool)] = [
+            (NSWorkspace.screensDidSleepNotification, .screen, true),
+            (NSWorkspace.screensDidWakeNotification, .screen, false),
+            (NSWorkspace.sessionDidResignActiveNotification, .session, true),
+            (NSWorkspace.sessionDidBecomeActiveNotification, .session, false),
+        ]
+        for (name, reason, on) in idleReasons {
+            sleepObservers.append(nc.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.setIdle(reason, on) }   // beim Aufwachen startet nur `.always` wieder
+            })
+        }
         sleepObservers.append(nc.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
-                self?.applyPreRoll()
+                self?.setIdle(.system, false)
                 self?.refreshStatus()
                 self?.state.deviceSync.syncAfterWake()
             }
         })
+        // Stromsparmodus und Netzteil ab/an: Netzteil ziehen stoppt einen warmen Eingang sofort
+        powerObservers.append(NotificationCenter.default.addObserver(forName: .NSProcessInfoPowerStateDidChange, object: nil,
+                                                                     queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.applyPreRoll() }
+        })
+        powerSourceObserver = PowerSourceObserver { [weak self] in self?.applyPreRoll() }
     }
 
     /// `Foto | Video` in der App-Shot-Pille (oder V): App-Shot verwerfen, Clip-Setup mit demselben Fenster öffnen
@@ -1405,6 +1481,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 TextReplacer.selectJustInserted(text, app: app)
             }
         }
+        // Webhooks: nur gespeicherte, nicht private Diktate; ohne `webhooks.json` ist das ein Dateitest (WebhookService)
+        if out.privacy == nil, let id = out.id { WebhookService.shared.emitDictation(id: id) }
         guard case .pasted(let result) = out.kind else { return }
         var trace = LatencyLog.Trace(
             audio_s: LatencyLog.Trace.round1(audioSeconds), after_keyup_ms: ms, stt_ms: Int(out.sttMs.rounded()),
