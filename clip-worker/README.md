@@ -92,7 +92,7 @@ Dann `npx wrangler deploy`. Mit `SHOW_TELL_BRANDING = "false"` verschwinden beid
 
 ## Datenschutz / Privacy (D-012)
 
-- Meetings und Aufnahmen mit dem Profil **POINT** oder **Kunde** bleiben zu 100 % lokal. Tell lädt sie nie hoch.
+- Meetings und Aufnahmen mit einem strikt lokalen Datenschutzprofil (`Lokal` oder `Kunde`) bleiben zu 100 % auf dem Gerät. Tell lädt sie nie hoch.
 - Zweite Sicherung im Worker, beim Hochladen: `X-Tell-Privacy: point|kunde` oder `"privacy": "point"|"kunde"` in `meta.json` → `403`, nichts landet im Bucket.
 - Dritte Sicherung beim Ausliefern: Trägt ein Objekt `privacy: point` oder `privacy: kunde` (Groß/klein egal), antwortet der Worker mit `403` und `Cache-Control: no-store`, auch für Video und Poster. So kann ein falsch hochgeladener Clip nicht öffentlich werden.
 - Die Seiten sind `noindex`. Wer den Link nicht kennt, findet den Clip nicht.

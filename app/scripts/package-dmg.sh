@@ -71,7 +71,11 @@ fi
 
 NOTARY_TOOL=""
 SIGN_MODE="local"
-TEAM_ID="${TELL_TEAM_ID:-9HM9S8R3G3}"
+TEAM_ID="${TELL_TEAM_ID:-}"
+if [ -z "$TEAM_ID" ] && command -v security >/dev/null 2>&1; then
+    TEAM_ID="$(security find-identity -v -p codesigning 2>/dev/null \
+        | sed -nE 's/.*\(([A-Z0-9]{10})\)"$/\1/p' | head -n 1 || true)"
+fi
 if [ "$MODE" = notarize ]; then
     step "Preflight: Developer ID (lokal oder Apple Cloud-Managed) und Notarisierung (asc oder notarytool)"
     SIGN_ID="$(identity 'Developer ID Application:')"
@@ -79,6 +83,7 @@ if [ "$MODE" = notarize ]; then
         SIGN_MODE="local"
         echo "Signatur lokal: $SIGN_ID"
     elif command -v xcodebuild >/dev/null 2>&1; then
+        [ -n "$TEAM_ID" ] || die "TELL_TEAM_ID fehlt für Cloud-Managed Signing (Apple Developer Team-ID setzen)."
         SIGN_MODE="cloud"
         SIGN_ID="$(identity 'Apple Development:')"
         [ -n "$SIGN_ID" ] || SIGN_ID="-"

@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 
-/// `SuperWispr --render-variants <ordner>`: Review-Board-Medien, alles offscreen (kein Fenster wird gezeigt).
+/// `Tell --render-variants <ordner>`: Vorschau-Medien, alles offscreen (kein Fenster wird gezeigt).
 /// - `pill-variants-compare.png`: 3 Pillen-Varianten (A eingebaut, B, C) auf hellem und dunklem Hintergrund
 /// - `pill-popin-motion.mp4`: 180 Bilder @ 60 fps (3,0 s) mit denselben Springs wie die App, per ffmpeg (H.264)
 /// - `hud-sheet.png` (+ `-recording`, `-anchors`): alle Pillen-Zustände

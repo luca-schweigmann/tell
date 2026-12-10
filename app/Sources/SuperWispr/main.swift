@@ -183,7 +183,7 @@ if TellCLI.isInvocation(args) {
     }
     exit(0)
 } else if let i = args.firstIndex(of: "--render-killer") {
-    // Audio-Wahrheit, Snippets, Chamäleon, Rettung: Pillen hell/dunkel + Wörterbuch mit Snippets (Review-Board)
+    // Audio-Wahrheit, Snippets, Chamäleon, Rettung: Pillen hell/dunkel + Wörterbuch mit Snippets (Vorschau-Export)
     guard i + 1 < args.count else { print("Nutzung: --render-killer <ordner>"); exit(2) }
     _ = NSApplication.shared
     let dir = URL(fileURLWithPath: args[i + 1])

@@ -66,7 +66,7 @@ enum PublicRenderer {
         return s
     }
 
-    /// Dateiname je Bereich (Review-Board)
+    /// Dateiname je Bereich (Vorschau-Export)
     static func fileName(_ s: MainSection) -> String {
         switch s {
         case .history: return "history"
@@ -75,7 +75,7 @@ enum PublicRenderer {
         }
     }
 
-    /// Dateiname je Einstellungs-Reiter (Review-Board, Namen wie vor 5.0)
+    /// Dateiname je Einstellungs-Reiter (Vorschau-Export, Namen wie vor 5.0)
     static func fileName(_ t: SettingsTab) -> String {
         switch t {
         case .general: return "settings-general"

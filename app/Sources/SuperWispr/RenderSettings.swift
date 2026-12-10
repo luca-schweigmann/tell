@@ -195,7 +195,7 @@ enum SettingsRenderer {
         }
     }
 
-    /// Tell 5.0: Sidebar mit 3 Einträgen, dichter Verlauf, Wörter, Einstellungsfenster, ⌘K (Review-Board)
+    /// Tell 5.0: Sidebar mit 3 Einträgen, dichter Verlauf, Wörter, Einstellungsfenster, ⌘K (Vorschau-Export)
     static func tell5Jobs() -> [Job] {
         let both: (String, MainSection, SettingsTab?, (@MainActor (AppState) -> Void)?) -> [Job] = { name, section, tab, setup in
             [true, false].map { dark in

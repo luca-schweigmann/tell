@@ -4,8 +4,8 @@
 # Mikrofon unter Xvfb (X11-Einfügen über xdotool in ein xterm) und prüft dann gegen einen echten Loopback-Empfänger
 # (HMAC unabhängig in Python), `tell history`, `tell ui` und die Budgets aus docs/performance-budgets.md.
 # Davor das Gate: Kern- und Windows-Tests und `cargo check` für x86_64-pc-windows-gnu.
-#   boat-run.sh --repo … --type xlarge --timeout 3600 --delete -- 'bash crossplatform/linux/e2e-webhooks-ui-boat.sh'
-# Ergebnis: $BOAT_OUT/e2e-webhooks-ui.json und e2e-webhooks-ui.log (kommen von boat-run.sh zurück).
+#   bash crossplatform/linux/e2e-webhooks-ui-boat.sh
+# Ergebnis: $BOAT_OUT/e2e-webhooks-ui.json und e2e-webhooks-ui.log (Standard: crossplatform/linux/e2e-out).
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 repo=$(pwd)

@@ -172,10 +172,10 @@ enum T3BridgeSelfTest {
 
     private static func format(_ report: (String, Bool, String) -> Void) {
         var safari = DictationContext(bundleID: "com.apple.Safari", appName: "Safari")
-        safari.windowTitle = "Review-Board"; safari.domain = "localhost"
+        safari.windowTitle = "Dashboard"; safari.domain = "localhost"
         let m1 = T3Bridge.formatMessage(text: "Schau dir das an.", context: safari, screenshotPath: nil)
         report("T3-Nachricht: Kontext-Kopf Safari · Titel (Domain)",
-               m1 == "[Kontext: Safari · \"Review-Board\" (localhost)]\nSchau dir das an.", m1)
+               m1 == "[Kontext: Safari · \"Dashboard\" (localhost)]\nSchau dir das an.", m1)
         var finder = DictationContext(bundleID: "com.apple.finder", appName: "Finder"); finder.windowTitle = "Dokumente"
         report("T3-Nachricht: Finder ohne Domain", T3Bridge.formatMessage(text: "x", context: finder, screenshotPath: nil)
                == "[Kontext: Finder · \"Dokumente\"]\nx", "")
@@ -276,11 +276,11 @@ enum T3BridgeSelfTest {
 
         // App-Shot-Kontextpaket (URL, Datei, Repo, AX-Fenstertext; nie für Passwortfeld oder T3 Code)
         var safari = DictationContext(bundleID: "com.apple.Safari", appName: "Safari")
-        safari.windowTitle = "Review-Board"
+        safari.windowTitle = "Dashboard"
         safari.fullURL = "http://127.0.0.1:8787/#superwispr"
         safari.documentPath = "/tmp/test.md"
         safari.screenSnippet = "Karte 1 · App-Shot testen"
-        safari.mouseTarget = MouseTarget(cgPoint: CGPoint(x: 400, y: 300), relX: 64, relY: 42, role: "AXButton", label: "Speichern", parentLabel: "Review-Board")
+        safari.mouseTarget = MouseTarget(cgPoint: CGPoint(x: 400, y: 300), relX: 64, relY: 42, role: "AXButton", label: "Speichern", parentLabel: "Dashboard")
         let pktDir = dir.appendingPathComponent("packets", isDirectory: true)
         let pkt = T3Bridge.writeContextPacket(context: safari, screenshotPath: "/x/shot-1.png", dir: pktDir)
         let pktBody = pkt.flatMap { try? String(contentsOf: $0, encoding: .utf8) } ?? ""
@@ -291,7 +291,7 @@ enum T3BridgeSelfTest {
         let msgWithMouse = T3Bridge.formatMessage(text: "Fix das hier", context: safari, screenshotPath: nil)
         report("App-Shot-Kontextpaket + Mausziel: 0600, volle URL + Datei + Mausziel + AX-Text, nie bei Passwortfeld oder T3 Code",
                pkt != nil && perms == 0o600 && pktBody.contains("- **URL:** http://127.0.0.1:8787/\n") && !pktBody.contains("#superwispr")
-               && pktBody.contains("Button \"Speichern\"") && msgWithMouse.contains("[Maus: Button \"Speichern\" in \"Review-Board\" (64 %, 42 %)]")
+               && pktBody.contains("Button \"Speichern\"") && msgWithMouse.contains("[Maus: Button \"Speichern\" in \"Dashboard\" (64 %, 42 %)]")
                && secPkt == nil && t3Pkt == nil,
                pkt?.lastPathComponent ?? "nil")
 

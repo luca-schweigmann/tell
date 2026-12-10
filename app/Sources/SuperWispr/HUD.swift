@@ -220,7 +220,7 @@ enum HUDFlick {
 
 // MARK: - Stil
 
-/// Drei Pillen-Varianten (Review-Board). Eingebaut ist `.compact` (Variante B, Lucas Wahl).
+/// Drei Pillen-Varianten. Eingebaut ist `.compact` (Variante B, Standard).
 enum PillStyle: String, CaseIterable, Sendable {
     /// A — Sculpted Obsidian: 38 pt, Obsidian-Glas + Top-Specular-Rim, 18 Platin-Balken mit Vermilion-Peak-Glow
     case sculpted

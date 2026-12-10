@@ -10,11 +10,10 @@ Cloudflare Worker (`src/index.ts`) + ein Durable Object (SQLite) je Tresor (`src
 - Sieht nie: den Klartext-Token (der Worker hasht ihn und reicht nur den Hash ans Durable Object), den `bundle_key`,
   Klartext-Inhalte. Es gibt kein Logging von Tokens oder Blob-Inhalten.
 
-## Lokal testen (nicht auf dem Mac installieren, Box nutzen)
+## Lokal testen
 
 ```sh
-~/.agents/scripts/boat-run.sh --repo <scratch-repo mit tell-relay-worker/> --type large --delete -- \
-  'npm ci && npx tsc --noEmit && npx vitest run'
+cd tell-relay-worker && npm ci && npx tsc --noEmit && npx vitest run
 ```
 
 Vitest laeuft mit `@cloudflare/vitest-plugin` (Nachfolger von `@cloudflare/vitest-pool-workers`, Miniflare mit echter

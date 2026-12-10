@@ -687,7 +687,7 @@ mod tests {
 
     /// Mikrofon, das laufend 16 kHz Ton (Wert 257) liefert
     fn talking() -> CaptureCommand {
-        CaptureCommand { program: "sh", args: vec!["-c".into(), "while :; do head -c 320 /dev/zero | tr '\\0' '\\1'; sleep 0.01; done".into()] }
+        device(1)
     }
 
     fn warm_mic(cmd: CaptureCommand, settings: Arc<Mutex<MicSettings>>, bluetooth: bool, warm_for: Duration) -> WarmMic {
@@ -762,9 +762,16 @@ mod tests {
         assert_eq!(mic.probes(), 2, "nach dem Ausfall neu geprüft");
     }
 
-    /// Mikrofon, das laufend den Wert `byte` × 257 liefert (zwei angeschlossene Geräte unterscheidbar)
+    /// Mikrofon, das laufend den Wert `byte` × 257 liefert (zwei angeschlossene Geräte unterscheidbar).
+    /// Erzeugt einen 50-ms-Block einmal vor der Schleife, damit langsame CI-Runner nicht 30× pro Vorpuffer forken müssen.
     fn device(byte: u8) -> CaptureCommand {
-        CaptureCommand { program: "sh", args: vec!["-c".into(), format!("while :; do head -c 320 /dev/zero | tr '\\0' '\\{byte:o}'; sleep 0.01; done")] }
+        CaptureCommand {
+            program: "sh",
+            args: vec![
+                "-c".into(),
+                format!("chunk=$(head -c 1600 /dev/zero | tr '\\0' '\\{byte:o}'); while :; do printf '%s' \"$chunk\"; sleep 0.01; done"),
+            ],
+        }
     }
 
     #[test]

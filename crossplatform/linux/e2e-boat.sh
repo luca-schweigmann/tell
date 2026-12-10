@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# e2e.sh auf einer frischen Boat-Box (Ubuntu 24.04, KVM ohne GPU und ohne Hyprland): Pakete, Modell und eine echte lange
-# Sprachprobe holen, dann e2e.sh unter sway headless. Nur in der Box starten:
-#   boat-run.sh --repo … --type xlarge --timeout 3600 -- 'bash crossplatform/linux/e2e-boat.sh'
+# e2e.sh auf einer frischen Linux-VM (Ubuntu 24.04, ohne GPU): Pakete, Modell und eine echte lange
+# Sprachprobe holen, dann e2e.sh unter sway headless starten:
+#   bash crossplatform/linux/e2e-boat.sh
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 export DEBIAN_FRONTEND=noninteractive

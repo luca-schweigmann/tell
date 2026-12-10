@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Echte Oberflächen ohne Hardware: unter Xvfb der X11-Tastengriff (XTEST über xdotool) und langes Tippen in Stücken in ein
 # xterm; unter sway headless die Mehrformat-Zwischenablage (Data-Control) und der echte Einfüge-Weg (wl-copy --foreground,
-# wtype, Zurücklegen) in ein foot-Terminal. Läuft in einer frischen Linux-Box, nie auf dem Mac:
-#   boat-run.sh --repo … -- 'bash crossplatform/linux/live-check.sh'
+# wtype, Zurücklegen) in ein foot-Terminal. Läuft auf einer frischen Linux-VM:
+#   bash crossplatform/linux/live-check.sh
 # Ersetzt keinen Lauf an echter Hardware mit Mikrofon und echten Apps (e2e.sh).
 set -euo pipefail
 cd "$(dirname "$0")/../tell-core-rs"

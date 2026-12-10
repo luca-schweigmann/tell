@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Linux-Gate für Tell Windows: Kern- und Windows-Tests, danach Kreuzkompilieren nach x86_64-pc-windows-gnu.
-# Läuft in einer frischen Linux-Box (boat-run.sh … -- 'bash crossplatform/windows/ci/linux-gate.sh'), nicht auf dem Mac.
+# Läuft auf einer frischen Linux-VM (`bash crossplatform/windows/ci/linux-gate.sh`).
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 

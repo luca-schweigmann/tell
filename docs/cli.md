@@ -6,7 +6,7 @@ Mit `tell` prüfen und stellen Agents (Claude Code, Codex, Antigravity, Ben, Her
 
 - **Im Bundle:** `Tell.app/Contents/Helpers/tell` ist ein relativer Symlink auf `../MacOS/Tell` (dasselbe Binary, headless). `Contents/MacOS/tell` geht nicht, weil APFS ohne Groß/Klein-Unterscheidung `tell` und `Tell` als dieselbe Datei sieht.
 - **In den PATH:** Tell > Einstellungen > Datenschutz > Schalter `Tell CLI (Terminal & KI-Agents)` legt `~/.local/bin/tell` atomar als Symlink auf `Contents/Helpers/tell` an; Ausschalten entfernt per `unlink` nur genau diesen eigenen Verweis. Ein fremder Eintrag (Datei oder Symlink) bleibt unberührt, die Zeile zeigt dann „schon ein anderer Befehl“. Zeigt der Link auf eine alte Tell-Kopie, muss er manuell entfernt werden.
-- **Entwickler-Build:** `app/.build/debug/SuperWispr <befehl>`. Jedes Wort als erstes Argument geht in die CLI, auch ein vertippter Befehl (der endet mit Exit 2). Die App startet so nie versehentlich.
+- **Entwickler-Build:** `app/dist/Tell.app/Contents/MacOS/Tell <befehl>` (oder `swift run --package-path app <befehl>`). Jedes Wort als erstes Argument geht in die CLI, auch ein vertippter Befehl (der endet mit Exit 2). Die App startet so nie versehentlich.
 
 ## Regeln
 
@@ -86,4 +86,4 @@ tell snippet add "kalender link" "https://cal.com/luca"
 
 ## Prüfen
 
-`app/.build/debug/SuperWispr --selftest --skip-models` enthält `TellCLISelfTest`. Der Test läuft mit eigenem `SUPERWISPR_HOME` und eigener UserDefaults-Suite und prüft alle Befehle, ungültige Eingaben und den Installer. Als echten Beweis startet er das eigene Binary als CLI-Prozess (`config set`, `trigger set`) und prüft, dass ein Beobachter die Distributed Notification empfängt und `Settings` live neu lädt.
+`Tell.app/Contents/MacOS/Tell --selftest --skip-models` enthält `TellCLISelfTest`. Der Test läuft mit eigenem `SUPERWISPR_HOME` und eigener UserDefaults-Suite und prüft alle Befehle, ungültige Eingaben und den Installer. Als echten Beweis startet er das eigene Binary als CLI-Prozess (`config set`, `trigger set`) und prüft, dass ein Beobachter die Distributed Notification empfängt und `Settings` live neu lädt.
