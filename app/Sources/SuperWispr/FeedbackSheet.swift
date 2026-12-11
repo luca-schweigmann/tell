@@ -14,19 +14,50 @@ struct FeedbackDiagnostics: Equatable {
     var architecture: String
     var memoryGB: Int
     var speech: String
+    var speechEngine: String
     var microphone: String
     var accessibility: String
+    var screenCapture: String
+    var runningFromDiskImage: Bool
     var note: String?
 
     var lines: [String] {
-        [appVersion, osVersion, "Mac: \(architecture), \(memoryGB) GB RAM", "Spracherkennung: \(speech)",
-         "Mikrofon: \(microphone)", "Bedienungshilfen: \(accessibility)"] + (note.map { ["Hinweis: \($0)"] } ?? [])
+        var out = [
+            appVersion,
+            osVersion,
+            "Mac: \(architecture), \(memoryGB) GB RAM",
+            "Spracherkennung: \(speech) (\(speechEngine))",
+            "Mikrofon: \(microphone)",
+            "Bedienungshilfen: \(accessibility)",
+            "Bildschirmaufnahme: \(screenCapture)",
+        ]
+        if runningFromDiskImage {
+            out.append("Startort: Disk-Image")
+        }
+        if let note {
+            out.append("Hinweis: \(note)")
+        }
+        return out
     }
 
     var text: String { lines.joined(separator: "\n") }
 
+    /// Strikte Allowlist für den Engine-Namen (nie Pfade oder Freitext).
+    static func normalizeEngine(_ raw: String?) -> String {
+        guard let key = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !key.isEmpty else {
+            return LocalSTT.parakeetName
+        }
+        switch key {
+        case LocalSTT.parakeetName, "cohere-nano-metal", "cohere-nano-coreml", "cohere-nano-fallback":
+            return key
+        default:
+            return "unbekannt"
+        }
+    }
+
     static func build(info: [String: Any]?, os: OperatingSystemVersion, architecture: String, memoryBytes: UInt64,
                       sttReady: Bool, sttLoading: Bool, micAuthorized: Bool?, accessibility: Bool,
+                      screenCapture: Bool = false, speechEngine: String? = nil, runningFromDiskImage: Bool = false,
                       statusNote: String?, privateTerms: [String]) -> FeedbackDiagnostics {
         let short = (info?["CFBundleShortVersionString"] as? String) ?? "Entwicklungs-Build"
         let build = (info?["CFBundleVersion"] as? String).map { " (Build \($0))" } ?? ""
@@ -36,8 +67,11 @@ struct FeedbackDiagnostics: Equatable {
             appVersion: "Tell \(short)\(build)", osVersion: osText, architecture: architecture,
             memoryGB: Int(gib.rounded()),
             speech: sttReady ? "Bereit" : (sttLoading ? "Lädt" : "Nicht geladen"),
+            speechEngine: normalizeEngine(speechEngine),
             microphone: micAuthorized == true ? "erlaubt" : (micAuthorized == false ? "fehlt" : "nicht gefragt"),
             accessibility: accessibility ? "erlaubt" : "fehlt",
+            screenCapture: screenCapture ? "erlaubt" : "fehlt",
+            runningFromDiskImage: runningFromDiskImage,
             note: sanitize(note: statusNote, privateTerms: privateTerms))
     }
 
@@ -66,10 +100,14 @@ struct FeedbackDiagnostics: Equatable {
         let home = FileManager.default.homeDirectoryForCurrentUser.lastPathComponent
         let privateTerms = [NSUserName(), NSFullUserName(), home] + state.settings.customLocalLabels
             + state.localGlossary.terms + Array(state.localGlossary.aliases.keys)
+        let engine = state.settings.asrEngine == .cohereNano && state.cohereBackend == nil
+            ? "cohere-nano-fallback" : state.activeASRName
         return build(info: Bundle.main.infoDictionary, os: ProcessInfo.processInfo.operatingSystemVersion,
                      architecture: currentArchitecture, memoryBytes: ProcessInfo.processInfo.physicalMemory,
                      sttReady: state.sttReady, sttLoading: state.sttLoading, micAuthorized: state.micAuthorized,
-                     accessibility: state.accessibility, statusNote: state.statusNote, privateTerms: privateTerms)
+                     accessibility: state.accessibility, screenCapture: ScreenCaptureAccess.granted,
+                     speechEngine: engine, runningFromDiskImage: ScreenCaptureAccess.isRunningFromDiskImage,
+                     statusNote: state.statusNote, privateTerms: privateTerms)
     }
 }
 

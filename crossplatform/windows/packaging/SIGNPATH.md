@@ -1,4 +1,6 @@
-# Authenticode signing with SignPath Foundation
+# Authenticode signing with SignPath Foundation (optional / currently inactive)
+
+> **Status (2026-12-10):** SignPath Foundation declined the initial free OSS application due to early public repository visibility. Windows releases currently remain unsigned unless `SIGNPATH_ORGANIZATION_ID` or an alternative signing backend is configured.
 
 `.github/workflows/windows-release.yml` signs the Windows release through
 [SignPath Foundation](https://signpath.org) as soon as the repository variable `SIGNPATH_ORGANIZATION_ID` is set.

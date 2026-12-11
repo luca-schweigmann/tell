@@ -148,6 +148,7 @@ final class AudioCapture: NSObject, @unchecked Sendable {
     /// `streaming`: langes Diktat mit laufendem Streaming-Turbo; der Rest endet dann bei Stille am festen Schnitt
     /// (Sprechende + 250 ms), der Nachlauf läge dahinter (`StreamTurbo.needsTail`).
     func endAdaptive(tailMs: Int = AudioCapture.tailMs, streaming: Bool = false,
+                     profile: SpeculationProfile = .standard,
                      generation explicitGen: Int? = nil) async -> (samples: [Int16], tailMs: Int) {
         let gen = explicitGen ?? lock.withLock { generation }
         var tail = tailMs
@@ -161,8 +162,8 @@ final class AudioCapture: NSObject, @unchecked Sendable {
                 return (Array(samples[StreamTurbo.alignedSuffixStart(count: samples.count)...]), samples.count)
             }
             if !recent.isEmpty {
-                let needs = total <= SpeculationPolicy.maxSamples ? SpeechActivity.needsTail(recent[...])
-                    : SpeechActivity(recent).cut() == nil
+                let needs = total <= SpeculationPolicy.maxSamples ? SpeechActivity.needsTail(recent[...], profile: profile)
+                    : SpeechActivity(recent).cut(margin: profile.pauseFrames) == nil
                 if !needs { tail = 0 }
             }
         }

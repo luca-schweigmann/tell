@@ -538,7 +538,7 @@ enum Tell40SelfTest {
             var q = r.req(); q.incognito = true
             let out = await p.run(samples: samples, q)
             report("Privat: Inkognito + Erkennung scheitert → WAV trotzdem gelöscht, ehrlicher Hinweis",
-                   !r.audioKept && out.hudMessage == "Nicht erkannt – privat, keine Aufnahme gespeichert", out.hudMessage ?? "-")
+                   !r.audioKept && out.hudMessage == "Nicht erkannt, privat, keine Aufnahme gespeichert", out.hudMessage ?? "-")
         }
         do {   // Gegenprobe: normales Diktat speichert wie bisher
             let (r, p, sink) = rig()
@@ -607,7 +607,7 @@ enum Tell40SelfTest {
             let bad = await p2.run(samples: samples, r2.req("com.apple.Notes", ctx: ctx, rewrite: true))
             report("Routing: Umschreiben lokal; Guard lehnt ab → Auswahl unverändert",
                    ok.kind == .pasted(.pasted) && r.pasted == ["- Punkt A\n- Punkt B"]
-                   && bad.kind == .rewriteUnavailable && r2.pasted.isEmpty && bad.hudMessage == "Umschreiben nicht sicher – Auswahl unverändert",
+                   && bad.kind == .rewriteUnavailable && r2.pasted.isEmpty && bad.hudMessage == "Umschreiben nicht sicher, Auswahl unverändert",
                    "\(r.pasted) / \(bad.kind) \(bad.guardFallbackReason ?? "-")")
         }
         do {   // „nur schnell“: kein Umschreiben (Auswahl bleibt), auto: umgeschrieben

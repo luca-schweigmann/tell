@@ -64,7 +64,7 @@
     "Sources/SuperWispr/MeetingEvidence.swift": 1
   },
   "tell-no-dot-chain": {
-    "Sources/SuperWispr/AppController.swift": 3,
+    "Sources/SuperWispr/AppController.swift": 1,
     "Sources/SuperWispr/AppShotComposer.swift": 2,
     "Sources/SuperWispr/AppShotDrawOverlay.swift": 1,
     "Sources/SuperWispr/AppShotPipeline.swift": 2,
@@ -72,7 +72,7 @@
     "Sources/SuperWispr/AsideBridge.swift": 1,
     "Sources/SuperWispr/ContextCapture.swift": 2,
     "Sources/SuperWispr/DeepAppContext.swift": 3,
-    "Sources/SuperWispr/LatencyGate.swift": 7,
+    "Sources/SuperWispr/LatencyGate.swift": 5,
     "Sources/SuperWispr/PublicReadinessTools.swift": 1,
     "Sources/SuperWispr/T3Bridge.swift": 3,
     "Sources/SuperWispr/main.swift": 8

@@ -103,7 +103,7 @@ enum PipelineSelfTest {
             let r = Rig()
             let out = await r.pipeline(local: aneThrows).run(samples: samples, r.req())
             report("Fehler: Erkennung wirft → Aufnahme gesichert", out.kind == .sttFailed("Attrappe: Fehler") && r.audioKept
-                   && r.pasted.isEmpty && out.hudMessage == "Aufnahme gesichert – im Menü erneut umwandeln",
+                   && r.pasted.isEmpty && out.hudMessage == "Aufnahme gesichert, im Menü erneut umwandeln",
                    "\(out.kind) audio=\(r.audioKept) hud=\(out.hudMessage ?? "-")")
         }
         // 2) Modell noch nicht geladen: Hinweis, warten, dann Neural Engine
@@ -121,7 +121,7 @@ enum PipelineSelfTest {
             let out = await r.pipeline(local: nil).run(samples: samples, r.req())
             report("Fehler: Modell lädt nie → Aufnahme gesichert, nichts eingefügt",
                    out.kind == .sttFailed(LocalSTT.STTError.notReady.localizedDescription) && r.pasted.isEmpty && r.audioKept
-                   && out.hudMessage == "Aufnahme gesichert – im Menü erneut umwandeln", "\(out.kind)")
+                   && out.hudMessage == "Aufnahme gesichert, im Menü erneut umwandeln", "\(out.kind)")
         }
         // 2c) Warteschlange für Diktate während des Erststarts (Nachholen nach Modellstart, Dedup, Limit 5, Verfall 10 min)
         do {
@@ -170,7 +170,7 @@ enum PipelineSelfTest {
             let r = Rig(); r.pasteResult = .clipboardOnly
             let out = await r.pipeline(local: ane).run(samples: samples, r.req())
             report("Fehler: Einfügen unmöglich → Zwischenablage + Speicher", out.kind == .pasted(.clipboardOnly)
-                   && r.store.last()?.text == r.pasted.first && r.history.count() == 1 && out.hudMessage == "In der Zwischenablage – mit ⌘V einfügen",
+                   && r.store.last()?.text == r.pasted.first && r.history.count() == 1 && out.hudMessage == "In der Zwischenablage, mit ⌘V einfügen",
                    "\(out.kind) hud=\(out.hudMessage ?? "-")")
         }
         // 6) Passwortfeld: nie einfügen, nie auf die Platte (kein Verlauf, WAV gelöscht) und nie ungefragt
@@ -198,7 +198,7 @@ enum PipelineSelfTest {
             let out = await p.run(samples: samples, r.req(ctx: ctx, rewrite: true))
             report("Fehler: Umschreiben ohne Apple Intelligence → Auswahl unverändert", out.kind == .rewriteUnavailable && r.pasted.isEmpty
                    && r.store.last()?.status == "rewrite_failed" && rf.calls == 0
-                   && out.hudMessage == "Umschreiben braucht Apple Intelligence – Auswahl unverändert", "\(out.kind)")
+                   && out.hudMessage == "Umschreiben braucht Apple Intelligence, Auswahl unverändert", "\(out.kind)")
         }
 
         // Boost-Filter: kleingeschriebene Originale nie ersetzen, Rest gezielt anwenden

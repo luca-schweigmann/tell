@@ -54,7 +54,7 @@ enum Wave1SelfTest {
         plain.incognito = true
         let normal = await control.pipeline(local: fails).run(samples: samples, plain)
         report("Wave 1 · Erneut umwandeln im Privatmodus löscht die gerettete WAV nie (normales Inkognito-Diktat schon)",
-               kept.audioKept && out.recordingKept && out.hudMessage == "Aufnahme gesichert – im Menü erneut umwandeln"
+               kept.audioKept && out.recordingKept && out.hudMessage == "Aufnahme gesichert, im Menü erneut umwandeln"
                && !control.audioKept && !normal.recordingKept,
                "behalten \(kept.audioKept) hud „\(out.hudMessage ?? "-")“, Inkognito gelöscht \(!control.audioKept)")
 
@@ -64,7 +64,7 @@ enum Wave1SelfTest {
         noFile.recording = nil
         let lost = await none.pipeline(local: fails).run(samples: samples, noFile)
         report("Wave 1 · HUD sagt „gesichert“ nur mit gesicherter Aufnahme",
-               !lost.recordingKept && lost.hudMessage == "Nicht erkannt – Aufnahme ließ sich nicht sichern",
+               !lost.recordingKept && lost.hudMessage == "Nicht erkannt, Aufnahme ließ sich nicht sichern",
                "hud „\(lost.hudMessage ?? "-")“")
 
         // Platte bleibt voll während des Diktats: RAM gedeckelt, Dauerfehler erkannt, Datei unvollständig → nie „gesichert“
@@ -103,7 +103,7 @@ enum Wave1SelfTest {
         let kept2 = await gp.run(samples: samples, gr)
         report("Wave 1b · Platte dauerhaft voll: RAM-Puffer gedeckelt, Aufnahme stoppt, unvollständige Datei heißt nie „gesichert“",
                bounded && stopWanted && !fin.complete && partial && !enospc.recordingKept
-               && enospc.hudMessage == "Nicht erkannt – Aufnahme ließ sich nicht sichern" && kept2.recordingKept,
+               && enospc.hudMessage == "Nicht erkannt, Aufnahme ließ sich nicht sichern" && kept2.recordingKept,
                "gedeckelt \(bounded), Stopp \(stopWanted), verloren \(fin.lostSamples), hud „\(enospc.hudMessage ?? "-")“, Gegenprobe \(kept2.recordingKept)")
     }
 

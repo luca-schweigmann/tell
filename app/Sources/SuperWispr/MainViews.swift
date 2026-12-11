@@ -526,7 +526,7 @@ struct CohereRows: View {
     private var downloadLine: String {
         if let p = state.cohereDownloadProgress { return "Lädt, \(AppState.percent(p))" }
         return state.cohereDownloadError.map { "Nicht geladen: \($0)" }
-            ?? "Genauer als der Standard, \(CohereSTT.downloadSizeMB) MB einmalig, danach offline."
+            ?? "Genauer als der Standard, \(CohereSTT.preferredDownloadSizeMB) MB einmalig, danach offline."
     }
 
     var body: some View {
@@ -647,18 +647,10 @@ struct PrivacyPane: View {
     var body: some View {
         TellPage(title: SettingsTab.privacy.title) {
             TellSection(title: "Datenschutz") {
-                HStack(alignment: .center, spacing: DS.cardGap) {
-                    HStack(spacing: DS.Clip.gap) {
-                        Image(systemName: settings.incognitoMode ? "lock.fill" : "lock.open")
-                            .font(DS.Typo.rowTitle)
-                            .foregroundStyle(settings.incognitoMode ? Color.primary : Color.secondary)
-                            .frame(width: DS.cardGap)
-                        TellRowLabel(title: "Diktat-Schutz",
-                                     subtitle: settings.incognitoMode
-                                         ? "Lokal: kein Verlauf, keine Audio-Dateien."
-                                         : "Standard: Verlauf auf diesem Mac, Teilen und Sync auf Wunsch.")
-                    }
-                    Spacer(minLength: DS.Clip.gap)
+                TellRow(title: "Diktat-Schutz",
+                        subtitle: settings.incognitoMode
+                            ? "Lokal: kein Verlauf, keine Audio-Dateien."
+                            : "Standard: Verlauf auf diesem Mac, Teilen und Sync auf Wunsch.") {
                     Picker("Diktat-Schutz", selection: dictationPrivacyMode) {
                         ForEach(PrivacyMode.allCases) { Text($0.title).tag($0) }
                     }
@@ -666,9 +658,6 @@ struct PrivacyPane: View {
                     .labelsHidden()
                     .fixedSize()
                 }
-                .padding(.horizontal, DS.rowInset)
-                .padding(.vertical, DS.Clip.rowHorizontal)
-                .frame(maxWidth: .infinity, minHeight: DS.rowMinHeight, alignment: .leading)
                 TellDivider()
                 TellRow(title: "Ausgeschlossene Apps", subtitle: excludedSummary) {
                     Button("Bearbeiten …") { showExcludedSheet = true }

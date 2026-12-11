@@ -53,7 +53,7 @@ enum HUDRenderer {
         Row(caption: "Vorschau aus Einstellungen", phase: .preview),
         Row(caption: "Gelernt (Hover)", phase: .learned("Gelernt: super base → Supabase"), hovering: true),
         Row(caption: "Zwischenablage", phase: .clipboard),
-        Row(caption: "Hinweis / Schutz", phase: .message("Passwortfeld – nichts eingefügt")),
+        Row(caption: "Hinweis / Schutz", phase: .message("Passwortfeld: nichts eingefügt")),
         Row(caption: "Ruhige Bestätigung", phase: .info("Rückgängig gemacht")),
     ]
 
@@ -74,12 +74,12 @@ enum HUDRenderer {
         Row(caption: "T3: Hover – × bricht ab", phase: .recordingT3(target: "ORCHESTRATOR", withScreenshot: true, screenPermMissing: false),
             elapsed: 3, hovering: true),
         Row(caption: "T3: Freigabe fehlt (kurz)", phase: .recordingT3(target: "ORCHESTRATOR", withScreenshot: false, screenPermMissing: true),
-            hint: "Bildschirmaufnahme fehlt – ohne Bild"),
+            hint: "Bildschirmaufnahme fehlt, ohne Bild"),
         Row(caption: "T3: Freigabe fehlt (danach)", phase: .recordingT3(target: "ORCHESTRATOR", withScreenshot: false, screenPermMissing: true), elapsed: 6),
         Row(caption: "T3: Sendet", phase: .sendingT3(target: "ORCHESTRATOR")),
         Row(caption: "T3: Gesendet", phase: .sentT3(target: "ORCHESTRATOR", withScreenshot: false)),
         Row(caption: "T3: Gesendet mit Screenshot", phase: .sentT3(target: T3Bridge.shortTitle("[Ben] Always-On Agent & Alltags-Blocker"), withScreenshot: true)),
-        Row(caption: "T3: nicht erreichbar", phase: .message("T3 nicht erreichbar – Text in Zwischenablage")),
+        Row(caption: "T3: nicht erreichbar", phase: .message("T3 nicht erreichbar, Text in Zwischenablage")),
     ]
 
     static func runT3(outPath: String) -> Int32 {

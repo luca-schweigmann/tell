@@ -53,11 +53,22 @@ enum CohereSelfTest {
     }
 
     private static func selection(_ report: Report, root: URL) {
-        let engines = [CohereConfig.engine(stored: nil, cohereInstalled: false), CohereConfig.engine(stored: nil, cohereInstalled: true),
-                       CohereConfig.engine(stored: "parakeet", cohereInstalled: true), CohereConfig.engine(stored: "cohereNano", cohereInstalled: false),
-                       CohereConfig.engine(stored: "quatsch", cohereInstalled: false)]
-        report("Cohere-Wahl: ohne Wahl nur mit Modell Cohere, eine Wahl gilt immer",
-               engines == [.parakeet, .cohereNano, .parakeet, .cohereNano, .parakeet], engines.map(\.rawValue).joined(separator: ","))
+        let engines = [
+            CohereConfig.engine(stored: nil, cohereInstalled: false),
+            CohereConfig.engine(stored: nil, cohereInstalled: true),
+            CohereConfig.engine(stored: "parakeet", cohereInstalled: true),
+            CohereConfig.engine(stored: "cohereNano", cohereInstalled: false),
+            CohereConfig.engine(stored: "quatsch", cohereInstalled: false),
+            // Frischer Erststart auf macOS 26+ (kein Parakeet lokal) → Cohere Metal 4 Standard
+            CohereConfig.engine(stored: nil, cohereInstalled: false, metal4Available: true, parakeetInstalled: false),
+            // Bestehende macOS-26-Installation mit Parakeet → bleibt Parakeet (kein unerwarteter Download)
+            CohereConfig.engine(stored: nil, cohereInstalled: false, metal4Available: true, parakeetInstalled: true),
+            // macOS 14–25 frisch → Parakeet Standard
+            CohereConfig.engine(stored: nil, cohereInstalled: false, metal4Available: false, parakeetInstalled: false),
+        ]
+        report("Cohere-Wahl: frischer macOS-26-Start wählt Cohere Metal 4, bestehendes Parakeet & macOS 14–25 bleiben stabil, Wahl gilt immer",
+               engines == [.parakeet, .cohereNano, .parakeet, .cohereNano, .parakeet, .cohereNano, .parakeet, .parakeet],
+               engines.map(\.rawValue).joined(separator: ","))
 
         let ok = CohereSTT.backends(metal: true, coreML: true, metal4: true) == [.metal, .coreML]
             && CohereSTT.backends(metal: true, coreML: true, metal4: false) == [.coreML]
@@ -189,6 +200,43 @@ enum CohereSelfTest {
                failed && afterError && incomplete && cancelThrew && afterCancel && paths.coreMLComplete
                && !fm.fileExists(atPath: staging.path) && !fm.fileExists(atPath: marker.path) && steps.last == 1,
                "fehler=\(afterError) lücke=\(incomplete) abbruch=\(afterCancel) fertig=\(paths.coreMLComplete) \(steps.last)")
+
+        // Metal-4-Download: SHA-256-Prüfung (fail-closed bei Manipulierung) und atomare Übernahme
+        let metalPaths = CohereModelPaths(models: root.appendingPathComponent("metal-dl", isDirectory: true))
+        let metalStaging = metalPaths.models.appendingPathComponent("\(CohereModelPaths.metalName).partial", isDirectory: true)
+        let metalMarker = LocalSTT.downloadMarker(for: metalPaths.metalDir)
+        let payloads: [String: Data] = [
+            "index.json": Data("{\"ok\":1}".utf8),
+            "vocab.json": Data("[]".utf8),
+            "alignment.json": Data("{}".utf8),
+            "weights.bin": Data(repeating: 0x2A, count: 4096),
+        ]
+        func hashOf(_ data: Data) -> String {
+            let tmp = root.appendingPathComponent("h-\(UUID().uuidString)")
+            defer { try? fm.removeItem(at: tmp) }
+            try? data.write(to: tmp)
+            return (try? CohereSTT.sha256Hex(of: tmp)) ?? ""
+        }
+        let manifest = payloads.keys.sorted().map { name in
+            CohereSTT.MetalModelFile(name: name, bytes: Int64(payloads[name]!.count), sha256: hashOf(payloads[name]!))
+        }
+        var mismatchCaught = false
+        do {
+            try await CohereSTT.downloadMetalModel(paths: metalPaths, manifest: manifest, fetchFile: { src, dst, cb in
+                let data = src.lastPathComponent == "weights.bin" ? Data("corrupt".utf8) : (payloads[src.lastPathComponent] ?? Data())
+                try data.write(to: dst); cb(Int64(data.count))
+            })
+        } catch CohereSTT.DownloadError.checksumMismatch("weights.bin") { mismatchCaught = true } catch {}
+        let metalCleanAfterBad = !fm.fileExists(atPath: metalPaths.metalDir.path)
+            && !fm.fileExists(atPath: metalStaging.path) && !fm.fileExists(atPath: metalMarker.path)
+        let metalSteps = Counter()
+        try? await CohereSTT.downloadMetalModel(paths: metalPaths, manifest: manifest, fetchFile: { src, dst, cb in
+            let data = payloads[src.lastPathComponent] ?? Data()
+            try data.write(to: dst); cb(Int64(data.count))
+        }, onProgress: { metalSteps.add($0) })
+        report("Cohere-Metal-4-Download: SHA-256 fail-closed bei Manipulation, atomar fertig mit Fortschritt 1,0",
+               mismatchCaught && metalCleanAfterBad && metalPaths.metalComplete && metalPaths.metalHasAlignment && metalSteps.last == 1,
+               "mismatch=\(mismatchCaught) clean=\(metalCleanAfterBad) complete=\(metalPaths.metalComplete) steps=\(metalSteps.last)")
     }
 
     private final class Counter: @unchecked Sendable {
@@ -216,8 +264,9 @@ enum CohereSelfTest {
         let bad = call(["config", "set", "cohere-language", "xx"])
         let badEngine = call(["config", "set", "asr-engine", "whisper"])
         let settings = Settings(defaults: suite)
+        let expectedDefault = CohereSTT.metal4Available ? "cohere-nano" : "parakeet"
         report("tell config set asr-engine / cohere-mode / cohere-language: gespeichert, geprüft, Standard bleibt wählbar",
-               defaultEngine == "parakeet" && keep.code == 0 && kept == "parakeet" && set.code == 0 && set.json?["value"] as? String == "cohere-nano"
+               defaultEngine == expectedDefault && keep.code == 0 && kept == "parakeet" && set.code == 0 && set.json?["value"] as? String == "cohere-nano"
                && mode.code == 0 && lang.code == 0 && bad.code != 0 && badEngine.code != 0
                && settings.asrEngine == .cohereNano && settings.cohereMode == .verbatim && settings.cohereLanguage == .de,
                "\(defaultEngine ?? "-") \(kept ?? "-") \(set.json ?? [:])")

@@ -82,17 +82,17 @@ extension DictationOutcome {
     var hudMessage: String? {
         switch kind {
         case .nothingRecognized:
-            return privacy == nil && recordingKept ? "Nichts erkannt – Aufnahme im Menü gesichert" : "Nichts erkannt"
+            return privacy == nil && recordingKept ? "Nichts erkannt, Aufnahme im Menü gesichert" : "Nichts erkannt"
         case .rewriteUnavailable:
-            return guardFallbackReason == nil ? "Umschreiben braucht Apple Intelligence – Auswahl unverändert"
-                : "Umschreiben nicht sicher – Auswahl unverändert"
+            return guardFallbackReason == nil ? "Umschreiben braucht Apple Intelligence, Auswahl unverändert"
+                : "Umschreiben nicht sicher, Auswahl unverändert"
         case .sttFailed:
-            if recordingKept { return "Aufnahme gesichert – im Menü erneut umwandeln" }
-            return privacy == nil ? "Nicht erkannt – Aufnahme ließ sich nicht sichern" : "Nicht erkannt – privat, keine Aufnahme gespeichert"
-        case .secureKept: return "Passwortfeld – in Zwischenablage kopiert"
+            if recordingKept { return "Aufnahme gesichert, im Menü erneut umwandeln" }
+            return privacy == nil ? "Nicht erkannt, Aufnahme ließ sich nicht sichern" : "Nicht erkannt, privat, keine Aufnahme gespeichert"
+        case .secureKept: return "Passwortfeld: in Zwischenablage kopiert"
         case .rescued, .snippetSaved, .pasted(.notDelivered): return nil
         case .snippetInvalid(let why): return "Snippet nicht gespeichert. \(why)"
-        case .pasted(.clipboardOnly): return "In der Zwischenablage – mit ⌘V einfügen"
+        case .pasted(.clipboardOnly): return "In der Zwischenablage, mit ⌘V einfügen"
         case .pasted(.pasted):
             return nil
         }

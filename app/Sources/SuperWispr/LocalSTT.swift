@@ -1,3 +1,4 @@
+import Accelerate
 import FluidAudio
 import Foundation
 import TellCore
@@ -119,7 +120,14 @@ actor LocalSTT {
             let r = try await cohere.recognize(samples, config: config,
                                                loadTimeout: asr == nil ? Self.loadTimeout : CohereSTT.loadPatience)
             let text = r.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !text.isEmpty else { throw CohereSTT.Failure.empty }
+            if text.isEmpty {
+                // Echte Sprache ohne Text: Fehler → Parakeet übernimmt. Reine Stille (z. B. Warmup): ruhig leer zurück.
+                if SpeechGate.pre(samples) == nil { throw CohereSTT.Failure.empty }
+                cohereFallback = nil
+                var out = Output(text: "", ms: r.ms)
+                out.engine = r.backend.statusName
+                return out
+            }
             var out = Output(text: text, ms: r.ms)
             out.engine = r.backend.statusName
             let timed = CohereSTT.timedPieces(text: text, words: r.words)
@@ -268,6 +276,10 @@ actor LocalSTT {
             // Vokabel-Boosting rechnet mit Parakeets Wortzeiten, bei Cohere greift nur das Wörterbuch danach
             if !boostTerms.isEmpty { out.boostSkipped = "Cohere" }
             return out
+        }
+        // Cohere-First-Start: Parakeet erst bei echtem Cohere-Rückfall lokal nachladen (kein Netz, kein verlorenes Diktat)
+        if useCohere, asr == nil {
+            try? await loadOrDownload(allowDownload: false)
         }
         guard let asr else { throw STTError.notReady }
         var state = TdtDecoderState.make(decoderLayers: await asr.decoderLayerCount)
@@ -487,15 +499,32 @@ actor LocalSTT {
 
     private func setCtcDownloadError(_ e: String) { ctcDownloadError = e }
 
-    /// Hält die Neural-Engine-Pipeline warm (alle paar Minuten 0,5 s Stille).
+    var isParakeetLoaded: Bool { asr != nil }
+
+    /// Hält die aktive Erkennungs-Pipeline warm (alle paar Minuten 0,5 s Stille). Läuft Cohere, weckt Tell Parakeet nicht mit auf.
     func keepWarm() async {
-        if engineConfig().engine == .cohereNano { await cohere.warmUp() }
+        if engineConfig().engine == .cohereNano {
+            await cohere.warmUp()
+            if await cohere.loadedBackend != nil { return }
+        }
         guard let asr else { return }
         var state = TdtDecoderState.make(decoderLayers: await asr.decoderLayerCount)
         _ = try? await asr.transcribe([Float](repeating: 0, count: 8_000), decoderState: &state, language: .german)
     }
 
-    static func floats(_ pcm: [Int16]) -> [Float] { pcm.map { Float($0) / 32768 } }
+    /// SIMD-Umrechnung Int16 → Float32 via Accelerate (bitidentisch zu `Float($0) / 32768`, da 32768 = 2^15 exakt).
+    static func floats(_ pcm: [Int16]) -> [Float] {
+        guard !pcm.isEmpty else { return [] }
+        var out = [Float](repeating: 0, count: pcm.count)
+        var scale: Float = 1.0 / 32768.0
+        pcm.withUnsafeBufferPointer { src in
+            out.withUnsafeMutableBufferPointer { dst in
+                vDSP_vflt16(src.baseAddress!, 1, dst.baseAddress!, 1, vDSP_Length(pcm.count))
+                vDSP_vsmul(dst.baseAddress!, 1, &scale, dst.baseAddress!, 1, vDSP_Length(pcm.count))
+            }
+        }
+        return out
+    }
 
     /// Eine Zeile für Logs und Beweise: woher das Modell kam.
     func describe() -> String {

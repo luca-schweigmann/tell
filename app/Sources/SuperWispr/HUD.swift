@@ -566,7 +566,8 @@ struct PillContent: View {
         case .processing:
             // Erscheint erst, wenn Umwandeln ≥ 250 ms dauert (`PillPhaseGate`); das Wort folgt ab 1 s
             TellStateMark(state: .processing, size: 16)
-            DelayedPillText(text: badge == .selection ? "Schreibe um" : "Wandle um", font: label, delay: 0.75)
+            DelayedPillText(text: badge == .selection ? "Schreibe um" : "Wandle um", font: label,
+                            color: badge == .selection ? DS.rewriteIndigo : .white.opacity(0.85), delay: 0.75)
         case .working(let text):
             TellStateMark(state: .processing, size: 16)
             Text(text).font(label).foregroundStyle(.white.opacity(0.92)).lineLimit(1).truncationMode(.middle)
@@ -586,6 +587,7 @@ struct PillContent: View {
             PillActionButton(title: action, hovering: hovering, action: onAction)
         case .sent:
             TellHitDone(label: "Gesendet", font: label, spacing: style.spacing)
+            PillKeyCap(text: "↵")
         case .learned(let text):
             TellStateMark(state: .ready, size: 16)
             Text(text).font(label).foregroundStyle(.white).lineLimit(1).truncationMode(.middle)
@@ -710,11 +712,12 @@ struct PillKeyCap: View {
 struct DelayedPillText: View {
     var text: String
     var font: Font = DS.pillFont
+    var color: Color = .white.opacity(0.85)
     var delay: Double = 0.75
     @State private var visible = false
     @Environment(\.pillClock) private var clock
     var body: some View {
-        Text(text).font(font).foregroundStyle(.white.opacity(0.85)).lineLimit(1).fixedSize()
+        Text(text).font(font).foregroundStyle(color).lineLimit(1).fixedSize()
             .opacity(visible || clock != nil ? 1 : 0)
             .onAppear {
                 guard clock == nil else { return }
@@ -747,7 +750,7 @@ struct T3CameraButton: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .help(permissionMissing ? "Bildschirmaufnahme nicht erlaubt – Text geht ohne Bild" : "S oder Klick: Bildschirmfoto an/aus")
+        .help(permissionMissing ? "Bildschirmaufnahme nicht erlaubt, Text geht ohne Bild" : "S oder Klick: Bildschirmfoto an/aus")
         .accessibilityLabel(armed ? "Bildschirmfoto an" : "Bildschirmfoto aus")
     }
 }

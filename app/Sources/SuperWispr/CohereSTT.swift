@@ -1,4 +1,5 @@
 import CohereMetal
+import CryptoKit
 import FluidAudio
 import Foundation
 import TellCore
@@ -48,13 +49,26 @@ struct CohereConfig: Equatable, Sendable {
     /// Standard von `LocalSTT`: Benches und Selftest rechnen immer mit Parakeet, nur App und Probe folgen den Einstellungen
     static let parakeet = CohereConfig(engine: .parakeet)
 
-    /// Rein, testbar. Nie gewählt (bestehende Installation): Cohere nur, wenn ein Cohere-Modell auf der Platte liegt.
-    static func engine(stored: String?, cohereInstalled: Bool) -> ASREngine {
-        stored.flatMap(ASREngine.init(rawValue:)) ?? (cohereInstalled ? .cohereNano : .parakeet)
+    /// Rein, testbar.
+    /// 1. Explizit gespeichert (`stored`): immer respektieren.
+    /// 2. Cohere liegt auf der Platte: Cohere nutzen.
+    /// 3. Frischer Erststart auf macOS 26+ (kein Parakeet lokal): Cohere Metal 4 als Standard.
+    /// 4. Bestehende Installation mit Parakeet (oder macOS 14–25): Parakeet bleibt aktiv.
+    static func engine(stored: String?, cohereInstalled: Bool,
+                       metal4Available: Bool = false, parakeetInstalled: Bool = true) -> ASREngine {
+        if let explicit = stored.flatMap(ASREngine.init(rawValue:)) { return explicit }
+        if cohereInstalled { return .cohereNano }
+        if metal4Available && !parakeetInstalled { return .cohereNano }
+        return .parakeet
     }
 
-    static func current(_ defaults: UserDefaults = .standard, paths: CohereModelPaths = .standard) -> CohereConfig {
-        CohereConfig(engine: engine(stored: defaults.string(forKey: ASREngine.defaultsKey), cohereInstalled: paths.installed),
+    static func current(_ defaults: UserDefaults = .standard, paths: CohereModelPaths = .standard,
+                        metal4Available: Bool = CohereSTT.metal4Available,
+                        parakeetInstalled: Bool = !LocalSTT.usableCandidates(SuperWisprHome.asrModelCandidates, target: LocalSTT.downloadTarget).isEmpty) -> CohereConfig {
+        CohereConfig(engine: engine(stored: defaults.string(forKey: ASREngine.defaultsKey),
+                                    cohereInstalled: paths.installed,
+                                    metal4Available: metal4Available,
+                                    parakeetInstalled: parakeetInstalled),
                      mode: defaults.string(forKey: CohereTranscriptMode.defaultsKey).flatMap(CohereTranscriptMode.init(rawValue:)) ?? .clean,
                      language: defaults.string(forKey: CohereLanguage.defaultsKey).flatMap(CohereLanguage.init(rawValue:)) ?? .auto)
     }
@@ -342,9 +356,160 @@ actor CohereSTT: CohereRecognizing {
         return (pieces, times)
     }
 
-    // MARK: CoreML-Modell laden (1 Klick in Einstellungen › Sprache)
+    // MARK: Modell laden (Metal 4 ab macOS 26, CoreML ANE als Rückfall & für macOS 14–25)
 
+    static let metalDownloadSizeMB = 463
     static let downloadSizeMB = 530
+    static var preferredDownloadSizeMB: Int { metal4Available ? metalDownloadSizeMB : downloadSizeMB }
+
+    struct MetalModelFile: Sendable, Equatable {
+        let name: String
+        let bytes: Int64
+        let sha256: String
+    }
+
+    static let metalDefaultBaseURL = URL(string: "https://downloads.usetell.app/models/cohere-transcribe-2.0-nano-metal-q8q4-v1/")!
+
+    static let metalManifest: [MetalModelFile] = [
+        MetalModelFile(name: "index.json", bytes: 93_690,
+                       sha256: "de8e0889760a76b8f28f29ce78341ef1bde7f123b2ca338f1ef4935d7de87bb3"),
+        MetalModelFile(name: "vocab.json", bytes: 170_589,
+                       sha256: "71fdbd5e26b07d5310d59ab46e3dda6e2bc9f143e9ed21a4c47b14ab1604517e"),
+        MetalModelFile(name: "alignment.json", bytes: 599_106,
+                       sha256: "8d9588869cf05c4244e33fd797fafb38677d30ff9fc18f27f50a805d228551f3"),
+        MetalModelFile(name: "weights.bin", bytes: 484_884_480,
+                       sha256: "611d35c61de34ddea2b4671a5b60ee4dd01d93dd563df1a953e6f509bd55629e"),
+    ]
+
+    enum DownloadError: Error, LocalizedError {
+        case badStatus(String, Int)
+        case checksumMismatch(String)
+        var errorDescription: String? {
+            switch self {
+            case .badStatus(let name, let code): return "Download von \(name) fehlgeschlagen (HTTP \(code))"
+            case .checksumMismatch(let name): return "Prüfsumme von \(name) stimmt nicht"
+            }
+        }
+    }
+
+    /// SHA-256 einer Datei in 1-MiB-Blöcken (ohne 462 MB in den RAM zu laden).
+    static func sha256Hex(of fileURL: URL) throws -> String {
+        let handle = try FileHandle(forReadingFrom: fileURL)
+        defer { try? handle.close() }
+        var hasher = SHA256()
+        while let chunk = try handle.read(upToCount: 1_048_576), !chunk.isEmpty {
+            hasher.update(data: chunk)
+        }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Lädt das Metal-4-Paket (`q8q4`, ~463 MB) atomar in einen Nebenordner, prüft jede Datei per SHA-256
+    /// (fail-closed) und benennt erst danach in `cohere-transcribe-2.0-nano-metal` um.
+    static func downloadMetalModel(
+        paths: CohereModelPaths = .standard,
+        baseURL: URL? = nil,
+        manifest: [MetalModelFile] = metalManifest,
+        fetchFile: (@Sendable (URL, URL, @escaping @Sendable (Int64) -> Void) async throws -> Void)? = nil,
+        onProgress: (@Sendable (Double) -> Void)? = nil
+    ) async throws {
+        let fm = FileManager.default
+        let target = paths.metalDir
+        let marker = LocalSTT.downloadMarker(for: target)
+        if paths.metalComplete { return }
+        let rootURL = baseURL
+            ?? ProcessInfo.processInfo.environment["SUPERWISPR_COHERE_METAL_BASE_URL"].flatMap(URL.init(string:))
+            ?? metalDefaultBaseURL
+        let staging = paths.models.appendingPathComponent("\(CohereModelPaths.metalName).partial", isDirectory: true)
+        let meter = ProgressMeter(onProgress)
+        let totalBytes = max(1, manifest.reduce(Int64(0)) { $0 + $1.bytes })
+        meter.report(0)
+        do {
+            if fm.fileExists(atPath: staging.path) { try fm.removeItem(at: staging) }
+            try fm.createDirectory(at: staging, withIntermediateDirectories: true)
+            try Data().write(to: marker)
+            NSLog("Tell: Cohere Metal-4-Modell wird einmalig geladen nach %@", target.path)
+            var completedBytes: Int64 = 0
+            for item in manifest {
+                try Task.checkCancellation()
+                let src = rootURL.appendingPathComponent(item.name)
+                let dst = staging.appendingPathComponent(item.name)
+                let baseCompleted = completedBytes
+                try await (fetchFile ?? streamDownloadFile)(src, dst) { received in
+                    let frac = Double(min(totalBytes, baseCompleted + received)) / Double(totalBytes)
+                    meter.report(min(0.98, frac * 0.98))
+                }
+                try Task.checkCancellation()
+                let actual = try sha256Hex(of: dst)
+                guard actual == item.sha256 else { throw DownloadError.checksumMismatch(item.name) }
+                completedBytes += item.bytes
+                meter.report(min(0.99, Double(completedBytes) / Double(totalBytes) * 0.99))
+            }
+            let missing = CohereModelPaths.metalRequired.filter { !fm.fileExists(atPath: staging.appendingPathComponent($0).path) }
+            guard missing.isEmpty else {
+                throw LocalSTT.STTError.modelsMissing("\(target.path) (unvollständig: \(missing.joined(separator: ", ")))")
+            }
+            if (try? fm.attributesOfItem(atPath: target.path)) != nil { try fm.removeItem(at: target) }
+            try fm.moveItem(at: staging, to: target)
+            try fm.removeItem(at: marker)
+            meter.report(1)
+        } catch {
+            try? fm.removeItem(at: staging)
+            try? fm.removeItem(at: marker)
+            throw error
+        }
+    }
+
+    private final class DownloadProgressDelegate: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
+        let onBytes: @Sendable (Int64) -> Void
+        init(onBytes: @escaping @Sendable (Int64) -> Void) { self.onBytes = onBytes }
+        func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
+                        didWriteData bytesWritten: Int64, totalBytesWritten: Int64,
+                        totalBytesExpectedToWrite: Int64) {
+            onBytes(totalBytesWritten)
+        }
+        func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {}
+    }
+
+    private static let streamDownloadFile: @Sendable (URL, URL, @escaping @Sendable (Int64) -> Void) async throws -> Void = { src, dst, onBytes in
+        let config = URLSessionConfiguration.ephemeral
+        config.httpCookieStorage = nil
+        config.urlCache = nil
+        config.timeoutIntervalForRequest = 30
+        config.timeoutIntervalForResource = 600
+        let delegate = DownloadProgressDelegate(onBytes: onBytes)
+        let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+        defer { session.finishTasksAndInvalidate() }
+        var req = URLRequest(url: src)
+        req.httpShouldHandleCookies = false
+        let (tmpURL, response) = try await session.download(for: req, delegate: delegate)
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200..<300).contains(status) else {
+            try? FileManager.default.removeItem(at: tmpURL)
+            throw DownloadError.badStatus(src.lastPathComponent, status)
+        }
+        let fm = FileManager.default
+        if fm.fileExists(atPath: dst.path) { try fm.removeItem(at: dst) }
+        try fm.moveItem(at: tmpURL, to: dst)
+        try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: dst.path)
+    }
+
+    /// Bevorzugter Download für diesen Mac: ab macOS 26 zuerst Metal 4 (~463 MB, 10× schneller), bei Fehler oder
+    /// macOS 14–25 automatisch CoreML ANE (~530 MB von Hugging Face).
+    static func downloadPreferredModel(
+        paths: CohereModelPaths = .standard,
+        metal4: Bool = metal4Available,
+        onProgress: (@Sendable (Double) -> Void)? = nil
+    ) async throws {
+        if metal4 {
+            do {
+                try await downloadMetalModel(paths: paths, onProgress: onProgress)
+                return
+            } catch where !(error is CancellationError) {
+                NSLog("Tell: Cohere Metal-4-Download nicht verfügbar (%@), falle auf CoreML zurück", error.localizedDescription)
+            }
+        }
+        try await downloadCoreMLModel(paths: paths, onProgress: onProgress)
+    }
 
     /// `q8/cohere_encoder.mlmodelc`, `f16/cohere_decoder_cache_external_v3.mlmodelc` und `f16/vocab.json` von
     /// FluidInference. Geladen wird in einen Nebenordner, erst vollständig wird er zum Modellordner (Umbenennen).

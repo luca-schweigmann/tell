@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 /// Glossar als Wert für Oberfläche und Pipeline: Begriffe (exakte Schreibweise, auch für das Vokabel-Boosting auf der
 /// Neural Engine) und gelernte Aliase („gehört“ klein → richtige Schreibweise).
@@ -43,7 +44,23 @@ public final class LocalGlossaryStore: Sendable {
         }
     }
 
+    private struct StatStamp: Equatable, Sendable {
+        let path: String
+        let exists: Bool
+        let dev: Int32
+        let ino: UInt64
+        let mSec: Int
+        let mNsec: Int
+        let size: Int64
+    }
+
+    private struct CacheEntry: Sendable {
+        var stamp: StatStamp
+        var data: LocalGlossaryData
+    }
+
     private let fixedURL: URL?
+    private let cache = OSAllocatedUnfairLock<CacheEntry?>(initialState: nil)
 
     /// `url` nil: immer `TellHome.url/data/glossary.json` (zur Laufzeit gelesen, Selftests mit `SUPERWISPR_HOME`
     /// bleiben dadurch isoliert).
@@ -51,10 +68,39 @@ public final class LocalGlossaryStore: Sendable {
 
     public var url: URL { fixedURL ?? TellHome.url.appendingPathComponent("data/glossary.json") }
 
+    private static func statStamp(for url: URL) -> StatStamp {
+        let path = url.path
+        var st = stat()
+        guard stat(path, &st) == 0 else {
+            return StatStamp(path: path, exists: false, dev: 0, ino: 0, mSec: 0, mNsec: 0, size: 0)
+        }
+        return StatStamp(
+            path: path,
+            exists: true,
+            dev: st.st_dev,
+            ino: st.st_ino,
+            mSec: st.st_mtimespec.tv_sec,
+            mNsec: st.st_mtimespec.tv_nsec,
+            size: st.st_size
+        )
+    }
+
     // MARK: Lesen
 
+    /// Liest aus dem `stat()`-validierten Speicher-Cache, solange Datei (Pfad, Inode, mtime, Größe) unverändert ist.
+    /// Externe Änderungen (CLI, Sync, Tests mit `SUPERWISPR_HOME`) werden sofort erkannt.
     public func load() -> LocalGlossaryData {
-        Self.data(from: readObject(at: url))
+        let dataURL = url
+        let stamp = Self.statStamp(for: dataURL)
+        if let hit = cache.withLock({ entry in entry?.stamp == stamp ? entry?.data : nil }) {
+            return hit
+        }
+        let fresh = stamp.exists ? Self.data(from: readObject(at: dataURL)) : LocalGlossaryData()
+        let afterStamp = Self.statStamp(for: dataURL)
+        if afterStamp == stamp {
+            cache.withLock { $0 = CacheEntry(stamp: stamp, data: fresh) }
+        }
+        return fresh
     }
 
     // MARK: Ändern
@@ -387,6 +433,7 @@ public final class LocalGlossaryStore: Sendable {
             guard fm.createFile(atPath: tmp.path, contents: data, attributes: [.posixPermissions: 0o600]) else { return false }
             guard rename(tmp.path, url.path) == 0 else { try? fm.removeItem(at: tmp); return false }
             chmod(url.path, 0o600)
+            cache.withLock { $0 = nil }
             return true
         } catch {
             NSLog("Tell: Glossar nicht geschrieben: %@", error.localizedDescription)

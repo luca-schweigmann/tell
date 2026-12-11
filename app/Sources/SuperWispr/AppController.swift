@@ -288,7 +288,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if Settings.consumeQuietLaunch() { return }
         let loginLaunch = Self.launchedAsLoginItem()
         if !rescued.isEmpty {
-            hud.show(.info("Aufnahme von vorhin gesichert – im Menü umwandeln"), hideAfter: 5)
+            hud.show(.info("Aufnahme von vorhin gesichert, im Menü umwandeln"), hideAfter: 5)
         }
         // Onboarding verlangt nur Mikrofon + Bedienungshilfen (aktiver Tap); Bildschirmaufnahme erst beim ersten App-Shot
         let allGranted = PermissionsModel.allGranted(mic: AVCaptureDevice.authorizationStatus(for: .audio) == .authorized,
@@ -549,7 +549,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func menuToggleIncognito(_ sender: Any?) {
         settings.incognitoMode.toggle()
         state.objectWillChange.send()
-        hud.show(.info(settings.incognitoMode ? "Inkognito an – nichts wird gespeichert" : "Inkognito aus"), hideAfter: 1.6)
+        hud.show(.info(settings.incognitoMode ? "Inkognito an, nichts wird gespeichert" : "Inkognito aus"), hideAfter: 1.6)
     }
     @objc private func menuRetranscribe(_ sender: NSMenuItem) { retranscribe(sender.representedObject as? URL) }
     @objc private func menuShowPermissions(_ sender: Any?) { showPermissionsWindow() }
@@ -965,15 +965,17 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             stream.start()
             s.stream = stream
         }
-        // 4) Vor-Erkennung am Sprechende: bei 250 ms Stille schon den normalen Einzeldurchgang rechnen
+        // 4) Vor-Erkennung am Sprechende: bei Parakeet ab 250 ms Stille, bei Cohere Metal 4 engeres Stille-Fenster
         if SpeculativeASR.enabled, !t3, let gen = capture.recordingGeneration {
             let cap = capture
+            let specProfile = SpeculationProfile.forBackend(state.cohereBackend)
             let spec = SpeculativeASR(read: { cap.snapshotSamples(from: $0, generation: gen) },
                                       ready: { await LocalSTT.shared.isReady },
                                       transcribe: { pcm, terms in
                                           try await LocalSTT.shared.transcribe(samples: LocalSTT.floats(pcm), boostTerms: terms,
                                                                                gate: SpeechGate.enabled ? .postOnly : .off)
-                                      })
+                                      },
+                                      profile: specProfile)
             spec.boostTerms = s.boostTerms
             spec.start()
             s.speculation = spec
@@ -1247,6 +1249,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         Task {
             // Nachlauf nur bei Sprache am Ende (Hebel 3); lange Diktate mit Streaming-Turbo ebenso
             let (samples, tailMs) = await capture.endAdaptive(streaming: s.stream?.usesSilenceCut ?? false,
+                                                              profile: s.speculation?.profile ?? .standard,
                                                               generation: s.captureGeneration)
             clock.mark(.audioStop)
             afterCapture()
@@ -1674,7 +1677,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// Ohne Freigabe bleibt der App-Shot beim Text. Die Pille bietet danach „Bildschirm freigeben“ an.
     private func armT3Screenshot() {
         guard t3Run != nil, t3Run?.frameCaptureInFlight == false else { return }
-        guard !appShotBlocked(t3Run) else { flashT3Hint("Ausgeschlossene App – kein Bild"); return }
+        guard !appShotBlocked(t3Run) else { flashT3Hint("Ausgeschlossene App, kein Bild"); return }
         guard CGPreflightScreenCaptureAccess() else {
             t3Run?.permMissing = true
             t3Run?.shotArmed = false
@@ -1690,7 +1693,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard let run = t3Run else { return }
         guard !appShotBlocked(run) else {   // letzte Sperre vor jedem Bildschirmfoto
             if drawOverlay.isActive { drawOverlay.setHiddenTemporarily(false) }
-            flashT3Hint("Ausgeschlossene App – kein Bild")
+            flashT3Hint("Ausgeschlossene App, kein Bild")
             return
         }
         let front = FrontApp.current()
@@ -1733,10 +1736,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 return
             case .screenRecordingDenied:
                 self.t3Run?.permMissing = true
-                self.flashT3Hint("Bildschirmaufnahme fehlt – ohne Bild")
+                self.flashT3Hint("Bildschirmaufnahme fehlt, ohne Bild")
             case .failed(let e):
                 NSLog("Tell: Bildschirmfoto fehlgeschlagen: %@", e)
-                self.flashT3Hint("Bildschirmfoto fehlgeschlagen – ohne Bild")
+                self.flashT3Hint("Bildschirmfoto fehlgeschlagen, ohne Bild")
             }
             self.t3Run?.shotArmed = false
             self.t3Run?.shotTask = nil
@@ -1748,8 +1751,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func captureT3Frame() {
         guard t3Recording, let run = t3Run, let s = session, !run.frameCaptureInFlight else { return }
         // frisch prüfen: nach dem Durchklicken kann jetzt ein Passwortfeld vorne sein
-        guard !s.ctx.secure, !ContextCapture.secureNow() else { flashT3Hint("Passwortfeld – kein Bild"); return }
-        guard !appShotBlocked(run) else { flashT3Hint("Ausgeschlossene App – kein Bild"); return }
+        guard !s.ctx.secure, !ContextCapture.secureNow() else { flashT3Hint("Passwortfeld, kein Bild"); return }
+        guard !appShotBlocked(run) else { flashT3Hint("Ausgeschlossene App, kein Bild"); return }
         guard run.completedFrames.count < AppShotPipeline.maxFrames - 1 else {
             flashT3Hint("Höchstens \(AppShotPipeline.maxFrames) Frames")
             return
@@ -1764,7 +1767,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let number = (t3Run?.completedFrames.count ?? 0) + 1
         let next = drawOverlay.isActive ? "Weiter zeichnen oder Enter" : "Weiter oder Enter"
         snapT3Shot { [weak self] in
-            self?.flashT3Hint("Frame \(number) geknipst · \(next)")
+            self?.flashT3Hint("Frame \(number) geknipst, \(next)")
             self?.showT3Recording()
         }
     }
@@ -1792,7 +1795,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard t3Recording, let run = t3Run, let s = session, !run.frameCaptureInFlight else { return }
         guard drawOverlay.isActive else { captureT3Frame(); return }
         if !drawOverlay.drawPaused {
-            guard !s.ctx.secure, !ContextCapture.secureNow() else { flashT3Hint("Passwortfeld – kein Bild"); return }
+            guard !s.ctx.secure, !ContextCapture.secureNow() else { flashT3Hint("Passwortfeld, kein Bild"); return }
             if let current = run.shotTask, run.completedFrames.count < AppShotPipeline.maxFrames {
                 t3Run?.completedFrames.append(FrameCapture(
                     shotTask: current, bounds: run.windowBounds ?? run.displayRect, fallbackBounds: run.displayRect,
@@ -1805,8 +1808,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             hud.model.t3Hint = nil
             showT3Recording()
         } else {
-            guard !s.ctx.secure, !ContextCapture.secureNow() else { flashT3Hint("Passwortfeld – kein Bild"); return }
-            guard !appShotBlocked(run) else { flashT3Hint("Ausgeschlossene App – kein Bild"); return }
+            guard !s.ctx.secure, !ContextCapture.secureNow() else { flashT3Hint("Passwortfeld, kein Bild"); return }
+            guard !appShotBlocked(run) else { flashT3Hint("Ausgeschlossene App, kein Bild"); return }
             guard run.completedFrames.count < AppShotPipeline.maxFrames else {
                 flashT3Hint("Höchstens \(AppShotPipeline.maxFrames) Bilder")
                 return
@@ -1989,11 +1992,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case .pasted(.clipboardOnly):
             if box.composer == .openedClipboardOnly {
                 UserDefaults.standard.set(target.id, forKey: T3Bridge.lastThreadKey)
-                hud.show(.message("In T3 geöffnet · zu lang für Link – ⌘V"), hideAfter: 4)
+                hud.show(.message("In T3 geöffnet, zu lang für Link. ⌘V"), hideAfter: 4)
             } else {
                 if case .error(let e) = box.result { NSLog("SuperWispr: T3 senden fehlgeschlagen: %@", e) }
                 if case .error(let e) = box.composer { NSLog("SuperWispr: T3 Composer fehlgeschlagen: %@", e) }
-                hud.show(.message("T3 nicht erreichbar – Text in Zwischenablage"), hideAfter: 4)
+                hud.show(.message("T3 nicht erreichbar, Text in Zwischenablage"), hideAfter: 4)
             }
         case .nothingRecognized:
             AppShotPipeline.discard(images)
@@ -2001,7 +2004,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         default:
             // Passwortfeld/Secure Input: Text liegt nur im flüchtigen Rettungs-Puffer, Bilder bleiben nie liegen
             if out.privacy == .secure { AppShotPipeline.discard(images) }
-            hud.show(.message(out.hudMessage ?? (out.recordingKept ? "Aufnahme gesichert – im Menü erneut umwandeln" : "Nicht eingefügt")), hideAfter: 4)
+            hud.show(.message(out.hudMessage ?? (out.recordingKept ? "Aufnahme gesichert, im Menü erneut umwandeln" : "Nicht eingefügt")), hideAfter: 4)
         }
         if case .pasted = out.kind {
             LatencyLog.append(LatencyLog.Trace(
@@ -2091,14 +2094,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private var lastSTTAttempt = Date.distantPast
 
-    /// Lädt die Neural-Engine-Erkennung (beim allerersten Start auf einem fremden Mac inklusive Download).
-    /// Scheitert das (offline, fehlende Freigabe), versucht `refreshStatus` es jede Minute erneut; Aufnahmen bleiben
-    /// gesichert und lassen sich danach erneut verarbeiten.
+    /// Lädt die aktive lokale Erkennung (beim allerersten Start auf einem fremden Mac inklusive Download).
+    /// Ist Cohere 2.0 Nano gewählt und lokal installiert, startet Cohere zuerst (sofort bereit, ohne Parakeet im RAM);
+    /// Parakeet lädt dann erst bei Rückfall oder Wechsel auf Standard nach.
     private func loadLocalSTT() async {
         guard !state.sttLoading else { return }   // ein Lauf zur Zeit (der Download kann Minuten dauern)
         state.sttLoading = true
-        state.sttFirstPrepare = LocalSTT.needsFirstPrepare(stored: UserDefaults.standard.string(forKey: LocalSTT.preparedStampKey),
-                                                           current: LocalSTT.currentPrepareStamp)
         lastSTTAttempt = Date()
         defer {
             state.sttLoading = false
@@ -2106,6 +2107,35 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             state.modelDownloadProgress = nil
             lastSTTAttempt = Date()
         }
+        // Cohere-First: ab macOS 26 lädt ein frischer Erststart direkt Cohere Metal 4 (~463 MB, 10× schneller);
+        // bei Fehler fällt Tell nahtlos auf Parakeet zurück, sodass das Onboarding nie hängt.
+        if settings.asrEngine == .cohereNano {
+            if !AppState.cohereUsableNow {
+                let parakeetOnDisk = !LocalSTT.usableCandidates(SuperWisprHome.asrModelCandidates, target: LocalSTT.downloadTarget).isEmpty
+                if !parakeetOnDisk {
+                    let appState = state
+                    do {
+                        try await CohereSTT.downloadPreferredModel(onProgress: { value in
+                            Task { @MainActor in
+                                guard appState.sttLoading else { return }
+                                appState.modelDownloadProgress = max(appState.modelDownloadProgress ?? 0, value)
+                            }
+                        })
+                    } catch {
+                        NSLog("Tell: Cohere-Erststart-Download fehlgeschlagen (%@), falle auf Parakeet zurück", error.localizedDescription)
+                    }
+                }
+            }
+            if AppState.cohereUsableNow {
+                await applyASREngine()
+                if state.cohereBackend != nil {
+                    state.modelsInternal = SuperWisprHome.isInternal(CohereModelPaths.standard.models)
+                    return
+                }
+            }
+        }
+        state.sttFirstPrepare = LocalSTT.needsFirstPrepare(stored: UserDefaults.standard.string(forKey: LocalSTT.preparedStampKey),
+                                                           current: LocalSTT.currentPrepareStamp)
         let appState = state
         do {
             try await LocalSTT.shared.loadOrDownload(allowDownload: true, onProgress: { value in
@@ -2155,6 +2185,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             state.sttReady = true
             state.statusNote = nil
         } else {
+            if settings.asrEngine == .parakeet, !(await LocalSTT.shared.isParakeetLoaded), !state.sttLoading {
+                Task { @MainActor [weak self] in await self?.loadLocalSTT() }
+            }
             state.sttReady = await LocalSTT.shared.isReady
         }
         writeAppStatus()
@@ -2214,7 +2247,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    /// Einstellungen › Sprache: CoreML-Modell laden, dann gleich Cohere verwenden
+    /// Einstellungen › Sprache: bevorzugtes Cohere-Modell (Metal 4 ab macOS 26, sonst CoreML) laden und aktivieren
     private func downloadCohere() {
         guard cohereDownload == nil else { return }
         state.cohereDownloadProgress = 0
@@ -2222,7 +2255,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let appState = state
         cohereDownload = Task { [weak self] in
             do {
-                try await CohereSTT.downloadCoreMLModel(onProgress: { v in
+                try await CohereSTT.downloadPreferredModel(onProgress: { v in
                     Task { @MainActor in if appState.cohereDownloadProgress != nil { appState.cohereDownloadProgress = max(appState.cohereDownloadProgress ?? 0, v) } }
                 })
                 appState.cohereInstalled = AppState.cohereUsableNow

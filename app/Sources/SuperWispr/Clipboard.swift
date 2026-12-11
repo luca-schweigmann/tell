@@ -3,12 +3,19 @@ import ApplicationServices
 import TellCore
 
 /// Voller Schnappschuss eines Pasteboards: jedes Item mit jedem Typ.
+/// Enthält ein Item bereits verlustfreies `public.png`, entfällt das redundante unkomprimierte `public.tiff`
+/// (bei Retina-Screenshots 10–50× größer; macOS synthetisiert TIFF bei Bedarf verlustfrei aus PNG).
 struct PasteboardSnapshot {
     let items: [[(type: NSPasteboard.PasteboardType, data: Data)]]
 
     init(_ pb: NSPasteboard) {
         items = (pb.pasteboardItems ?? []).map { item in
-            item.types.compactMap { t in item.data(forType: t).map { (t, $0) } }
+            let types = item.types
+            let skipRedundantTIFF = types.contains(.png)
+            return types.compactMap { t in
+                if skipRedundantTIFF && t == .tiff { return nil }
+                return item.data(forType: t).map { (t, $0) }
+            }
         }
     }
 

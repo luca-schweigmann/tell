@@ -25,7 +25,7 @@ We aim to acknowledge reports within 48 hours and coordinate a fix before public
 
 ## Code signing policy
 
-Free code signing provided by [SignPath.io](https://signpath.io), certificate by [SignPath Foundation](https://signpath.org).
+macOS releases are signed with Apple Developer ID and notarized by Apple. Windows preview releases are currently unsigned and published with verified `SHA256SUMS.txt` checksums until commercial Windows code signing is enabled.
 
 - **Committers and reviewers:** Luca Schweigmann (`@luca-schweigmann`)
 - **Approvers:** Luca Schweigmann (`@luca-schweigmann`)

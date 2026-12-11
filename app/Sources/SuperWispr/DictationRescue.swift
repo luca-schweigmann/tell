@@ -195,11 +195,24 @@ struct DeliveryProbe {
         return DeliveryProbe(element: el, before: v)
     }
 
+    /// Adaptiver Poll-Takt (2 → 4 → 8 → 15 ms): native Apps verarbeiten ⌘V in 1–3 ms, statt blind 15 ms zu warten.
+    static func pollDelayMs(attempt: Int) -> Int {
+        switch attempt {
+        case 0: return 2
+        case 1: return 4
+        case 2: return 8
+        default: return 15
+        }
+    }
+
     /// true = Feld hat sich geändert, false = nach `timeoutMs` unverändert
     func changed(timeoutMs: Int = 350) async -> Bool {
         let deadline = Date().addingTimeInterval(Double(timeoutMs) / 1000)
+        var attempt = 0
         while Date() < deadline {
-            try? await Task.sleep(for: .milliseconds(15))
+            let wait = Self.pollDelayMs(attempt: attempt)
+            attempt += 1
+            try? await Task.sleep(for: .milliseconds(wait))
             if let now = ContextCapture.value(of: element, timeout: 0.1), now != before { return true }
         }
         // unlesbar geworden = nicht sicher gescheitert

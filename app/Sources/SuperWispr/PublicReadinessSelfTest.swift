@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import Sparkle
 import TellCore
@@ -40,20 +41,25 @@ enum PublicReadinessSelfTest {
                           "maxmuster darf nicht", "Datei ~/Desktop/a.m4a fehlt", "Supabase lädt nicht", "Mail an a@b.de"]
         let built = leakyNotes.map {
             FeedbackDiagnostics.build(info: info, os: os, architecture: "arm64", memoryBytes: 32 * 1_073_741_824, sttReady: true,
-                                      sttLoading: false, micAuthorized: true, accessibility: false, statusNote: $0, privateTerms: privateTerms)
+                                      sttLoading: false, micAuthorized: true, accessibility: false, screenCapture: true,
+                                      speechEngine: "cohere-nano-metal", runningFromDiskImage: false,
+                                      statusNote: $0, privateTerms: privateTerms)
         }
         let banned = ["/Users/", "~/", "maxmuster", "Max Muster", "Kunde Nord", "Supabase", ".wav", ".m4a", "@"]
         let leaks = built.flatMap { d in banned.filter { d.text.contains($0) } }
         let calm = FeedbackDiagnostics.build(info: info, os: os, architecture: "arm64", memoryBytes: 16 * 1_073_741_824, sttReady: false,
-                                             sttLoading: true, micAuthorized: false, accessibility: true,
+                                             sttLoading: true, micAuthorized: false, accessibility: true, screenCapture: false,
+                                             speechEngine: "/Users/maxmuster/evil.mlmodelc", runningFromDiskImage: true,
                                              statusNote: "Sprachmodell nicht geladen \u{2013} neuer Versuch in einer Minute", privateTerms: privateTerms)
         let first = built[0]
         let diagOK = leaks.isEmpty && built.allSatisfy { $0.note == nil }
-            && first.lines == ["Tell 5.5.1 (Build 38)", "macOS 26.1", "Mac: arm64, 32 GB RAM", "Spracherkennung: Bereit",
-                               "Mikrofon: erlaubt", "Bedienungshilfen: fehlt"]
+            && first.lines == ["Tell 5.5.1 (Build 38)", "macOS 26.1", "Mac: arm64, 32 GB RAM", "Spracherkennung: Bereit (cohere-nano-metal)",
+                               "Mikrofon: erlaubt", "Bedienungshilfen: fehlt", "Bildschirmaufnahme: erlaubt"]
             && calm.note == "Sprachmodell nicht geladen, neuer Versuch in einer Minute" && calm.speech == "Lädt"
+            && calm.speechEngine == "unbekannt" && calm.screenCapture == "fehlt"
+            && calm.lines.contains("Startort: Disk-Image") && !calm.text.contains("maxmuster")
             && calm.microphone == "fehlt" && calm.memoryGB == 16
-        report("Feedback: Diagnose nur Technik (Version, macOS, arm64, RAM, Erkennung, Freigaben), 0 Pfade, Namen, Adressen oder eigene Begriffe",
+        report("Feedback: Diagnose nur Technik (Version, macOS, arm64, RAM, Erkennung+Engine, Freigaben inkl. Bildschirmaufnahme, Disk-Image), 0 Pfade, Namen, Adressen oder eigene Begriffe",
                diagOK, "Lecks \(leaks) · \(first.lines) · Hinweis \(calm.note ?? "nil")")
 
         // JSON wie im Worker, Schalter aus = keine Technik
@@ -380,6 +386,25 @@ enum PublicReadinessSelfTest {
         report("Fußzeile: Version mit Build, ohne Bundle ehrlich beschriftet",
                AboutFooter.versionLine(info: ["CFBundleShortVersionString": "3.9.0", "CFBundleVersion": "19"]) == "Tell 3.9.0 (Build 19)"
                && AboutFooter.versionLine(info: nil) == "Tell (Entwicklungs-Build)", "")
+
+        // Hot-Path-Speed-Verträge: vDSP Int16→Float bitidentisch, verlustfreier PNG-statt-TIFF-Snapshot, adaptiver DeliveryProbe-Takt
+        let edgePCM: [Int16] = [.min, -12345, -1, 0, 1, 12345, .max]
+        let floatsOK = LocalSTT.floats(edgePCM) == edgePCM.map { Float($0) / 32768 } && LocalSTT.floats([]).isEmpty
+        let pb = NSPasteboard.withUniqueName()
+        let imgItem = NSPasteboardItem()
+        imgItem.setData(Data([0x89, 0x50, 0x4E, 0x47]), forType: .png)
+        imgItem.setData(Data(repeating: 0xAA, count: 1024), forType: .tiff)
+        pb.clearContents(); pb.writeObjects([imgItem])
+        let snapPNG = PasteboardSnapshot(pb)
+        let tiffOnlyItem = NSPasteboardItem()
+        tiffOnlyItem.setData(Data([0x49, 0x49, 0x2A, 0x00]), forType: .tiff)
+        pb.clearContents(); pb.writeObjects([tiffOnlyItem])
+        let snapTIFFOnly = PasteboardSnapshot(pb)
+        let pbOK = snapPNG.items.first?.map(\.type) == [.png] && snapTIFFOnly.items.first?.map(\.type) == [.tiff]
+        let pollOK = (0..<5).map(DeliveryProbe.pollDelayMs(attempt:)) == [2, 4, 8, 15, 15]
+        report("Hot-Path-Speed: vDSP bitidentisch, Pasteboard überspringt redundantes TIFF neben PNG, DeliveryProbe adaptiv (2→4→8→15 ms)",
+               floatsOK && pbOK && pollOK,
+               "floats \(floatsOK), pb \(pbOK), poll \(pollOK)")
     }
 }
 

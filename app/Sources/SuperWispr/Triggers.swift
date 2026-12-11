@@ -34,7 +34,9 @@ enum Trigger: Codable, Hashable, Sendable {
         switch self {
         case .modifierOnly(let k): return Self.modifierKeys[k]?.name ?? "Modifier \(k)"
         case .key(let k, let m): return Self.modString(m) + Self.keyName(k)
-        case .mouse(let b, let m): return Self.modString(m) + "Maustaste \(b)"   // CG-Nummer wie in LinearMouse (2 = Mitte, 3/4 = Seite)
+        case .mouse(let b, let m):
+            let mod = Self.modString(m)
+            return mod.isEmpty ? "Maustaste \(b)" : "\(mod) Maustaste \(b)"   // CG-Nummer wie in LinearMouse (2 = Mitte, 3/4 = Seite)
         }
     }
 

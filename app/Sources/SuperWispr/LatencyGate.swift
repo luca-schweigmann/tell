@@ -29,10 +29,11 @@ enum LatencyGate {
         ?? SelfTestRepoRoot.find()?.appendingPathComponent("bench/real").path ?? "bench/real"
 
     static func run(args all: [String]) async -> Int32 {
-        var args = all, prefix: String?, limit = Int.max, boost = false
+        var args = all, prefix: String?, limit = Int.max, boost = false, useCohere = false
         if let i = args.firstIndex(of: "--out"), i + 1 < args.count { prefix = args[i + 1]; args.removeSubrange(i...(i + 1)) }
         if let i = args.firstIndex(of: "--limit"), i + 1 < args.count { limit = Int(args[i + 1]) ?? limit; args.removeSubrange(i...(i + 1)) }
         if let i = args.firstIndex(of: "--boost") { boost = true; args.remove(at: i) }
+        if let i = args.firstIndex(of: "--cohere") { useCohere = true; args.remove(at: i) }
         let clips = resolve(args).prefix(limit)
         guard !clips.isEmpty else { print("keine Clips"); return 2 }
         let terms = boost ? LocalPostprocess.loadGlossary().terms : []
@@ -41,15 +42,35 @@ enum LatencyGate {
         let tmp = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("tell-latency-gate-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: tmp) }
         do {
-            try await LocalSTT.shared.loadPreferred()
-            print("Modell: \(await LocalSTT.shared.describe())")
-            print("Clips: \(clips.count) · Boost-Begriffe: \(terms.count) · Nachlauf \(AudioCapture.tailMs) ms")
+            var profile: SpeculationProfile = .standard
+            if useCohere {
+                await LocalSTT.shared.configure(engine: { CohereConfig(engine: .cohereNano) })
+                guard let backend = await LocalSTT.shared.prepareEngine() else {
+                    print("FEHLER: Cohere-Modell nicht geladen (\(await CohereSTT.shared.lastError ?? "fehlt"))")
+                    return 1
+                }
+                profile = SpeculationProfile.forBackend(backend)
+                print("Modell: \(backend.statusName) (geladen in \(Int(await CohereSTT.shared.loadMs)) ms)")
+            } else {
+                try await LocalSTT.shared.loadPreferred()
+                print("Modell: \(await LocalSTT.shared.describe())")
+            }
+            if let envPause = ProcessInfo.processInfo.environment["SUPERWISPR_SPEC_PAUSE_MS"].flatMap(Int.init), envPause >= 50 {
+                profile.pauseFrames = envPause / 10
+            }
+            if let envPoll = ProcessInfo.processInfo.environment["SUPERWISPR_SPEC_POLL_MS"].flatMap(Int.init), envPoll >= 20 {
+                profile.pollMs = envPoll
+            }
+            if let envInt = ProcessInfo.processInfo.environment["SUPERWISPR_SPEC_MIN_INTERVAL_MS"].flatMap(Double.init), envInt >= 100 {
+                profile.minInterval = envInt / 1000.0
+            }
+            print("Clips: \(clips.count), Boost-Begriffe: \(terms.count), Nachlauf \(AudioCapture.tailMs) ms, Profil pause=\(profile.pauseFrames * 10)ms interval=\(Int(profile.minInterval * 1000))ms poll=\(profile.pollMs)ms")
             _ = try await stt([Int16](repeating: 0, count: 16_000), terms)   // warm
             var rows: [Row] = [], beforeRows: [String] = [], afterRows: [String] = []
             for (id, path) in clips {
                 let pcm = try WavReader.read16kMono(path)
                 guard pcm.count > 16_000 / 2 else { continue }
-                let r = try await measure(id: id, pcm: pcm, terms: terms, polisher: polisher, tmp: tmp)
+                let r = try await measure(id: id, pcm: pcm, terms: terms, polisher: polisher, tmp: tmp, profile: profile)
                 rows.append(r.row)
                 beforeRows.append(json(["id": id, "hyp": r.beforeText, "keyup_ms": r.row.before]))
                 afterRows.append(json(["id": id, "hyp": r.afterText, "keyup_ms": r.row.after, "spec_hit": r.row.hit, "kind": r.row.kind,
@@ -95,7 +116,8 @@ enum LatencyGate {
 
     struct Measured { var row: Row; var beforeText: String; var afterText: String }
 
-    static func measure(id: String, pcm: [Int16], terms: [String], polisher: LocalPolisher, tmp: URL) async throws -> Measured {
+    static func measure(id: String, pcm: [Int16], terms: [String], polisher: LocalPolisher, tmp: URL,
+                        profile: SpeculationProfile = .standard) async throws -> Measured {
         let m = pcm.count
         let tail = AudioCapture.tailMs * 16
         let k = max(16_000 / 4, m - tail)          // Loslassen
@@ -115,27 +137,28 @@ enum LatencyGate {
         let (beforeText, pMs) = await polish(full.text, polisher)
         let before = Date().timeIntervalSince(b0) * 1000
 
-        // nachher: Aufnahme in 100-ms-Schritten, Vor-Erkennung nach SpeculationPolicy (gleiche Regeln wie die App)
+        // nachher: Aufnahme in `profile.pollMs`-Schritten, Vor-Erkennung nach SpeculationPolicy (gleiche Regeln wie die App)
+        let stepSamples = max(160, profile.pollMs * 16)
         var act = SpeechActivity()
         var fed = 0, runs = 0
         var lastStart: Double?
         var busyUntil = 0.0
         var result: (cut: Int, out: LocalSTT.Output, readyAt: Double)?
         while fed < k {
-            let next = min(k, fed + 1600)
+            let next = min(k, fed + stepSamples)
             act.append(pcm[fed..<next]); fed = next
             let now = Double(fed) / 16_000
-            if let r = result, act.cut() != r.cut { result = nil }
-            if now >= busyUntil, result == nil, let c = SpeculationPolicy.start(act, now: now, lastStart: lastStart) {
+            if let r = result, act.cut(margin: profile.pauseFrames) != r.cut { result = nil }
+            if now >= busyUntil, result == nil, let c = SpeculationPolicy.start(act, now: now, lastStart: lastStart, profile: profile) {
                 let t0 = Date()
                 let o = try await stt(Array(pcm[..<c]), terms)
                 let d = Date().timeIntervalSince(t0)
                 lastStart = now; runs += 1; busyUntil = now + d
-                if act.cut() == c { result = (c, o, now + d) }
+                if act.cut(margin: profile.pauseFrames) == c { result = (c, o, now + d) }
             }
         }
         let trailingMs = act.trailingSilenceFrames(strict: true) * 10
-        let finalCut = SpeculationPolicy.finalCut(act)
+        let finalCut = SpeculationPolicy.finalCut(act, profile: profile)
         var afterText: String, after: Double, kind: String, tailMs = 0, wait = 0.0, afterStt = 0.0, identical: Bool?
         if let r = result, let finalCut, r.cut == finalCut, !r.out.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             kind = "treffer"
@@ -147,12 +170,12 @@ enum LatencyGate {
             // Beweis „derselbe Aufruf“: regulärer Einzeldurchgang auf demselben Schnitt (nicht gemessen)
             identical = try await stt(Array(pcm[..<finalCut]), terms).text == r.out.text
         } else {
-            wait = max(0, busyUntil - tUp) * 1000   // Neural Engine noch belegt
+            wait = max(0, busyUntil - tUp) * 1000   // Erkennung noch belegt
             let a0 = Date()
             var audio: [Int16]
             if let finalCut {
                 kind = "schnitt"; audio = Array(pcm[..<finalCut])
-            } else if !SpeechActivity.adaptiveTailEnabled || SpeechActivity.needsTail(pcm[..<k]) {
+            } else if !SpeechActivity.adaptiveTailEnabled || SpeechActivity.needsTail(pcm[..<k], profile: profile) {
                 kind = "nachlauf"; tailMs = AudioCapture.tailMs; audio = pcm
                 try? await Task.sleep(for: .milliseconds(tailMs))
             } else {

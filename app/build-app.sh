@@ -99,8 +99,8 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
     <key>CFBundleIconFile</key><string>AppIcon</string>
     <key>CFBundleIconName</key><string>AppIcon</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>5.7.0</string>
-    <key>CFBundleVersion</key><string>45</string>
+    <key>CFBundleShortVersionString</key><string>5.8.0</string>
+    <key>CFBundleVersion</key><string>46</string>
     <key>CFBundleURLTypes</key>
     <array>
         <dict>

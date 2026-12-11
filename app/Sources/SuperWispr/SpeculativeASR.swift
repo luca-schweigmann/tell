@@ -83,40 +83,57 @@ struct SpeechActivity: Sendable {
 
     /// Hebel 3: Nachlauf nur, wenn er etwas ändern kann. Gemessen auf test400: Bei 100–250 ms Stille am Ende ändern schon
     /// die fehlenden 35 ms Parakeets Ausgabe (+0,025 pp WER). Deshalb entfällt der Nachlauf nur, wenn der reguläre
-    /// Einzeldurchgang ohnehin am festen Schnitt (Sprechende + 250 ms) erkennt: Die Nachlauf-Samples lägen hinter dem
-    /// Schnitt und würden nie erkannt. Sonst bleibt alles wie bisher (35 ms, bitgleich zu vorher).
-    static func needsTail(_ samples: ArraySlice<Int16>) -> Bool {
+    /// Einzeldurchgang ohnehin am festen Schnitt (Sprechende + `profile.pauseFrames * 10 ms`) erkennt: Die Nachlauf-Samples
+    /// lägen hinter dem Schnitt und würden nie erkannt. Sonst bleibt alles wie bisher (35 ms, bitgleich zu vorher).
+    static func needsTail(_ samples: ArraySlice<Int16>, profile: SpeculationProfile = .standard) -> Bool {
         guard samples.count <= SpeculationPolicy.maxSamples else { return true }
-        return SpeculationPolicy.finalCut(SpeechActivity(samples)) == nil
+        return SpeculationPolicy.finalCut(SpeechActivity(samples), profile: profile) == nil
     }
 
     /// Umgebung: SUPERWISPR_ADAPTIVE_TAIL=0 schaltet den adaptiven Nachlauf ab (immer 35 ms, für A/B-Messungen)
     static var adaptiveTailEnabled: Bool { ProcessInfo.processInfo.environment["SUPERWISPR_ADAPTIVE_TAIL"] != "0" }
 }
 
+/// Abstimmung der Vor-Erkennung auf das aktive Sprachmodell.
+/// Parakeet (ANE, p50 360 ms) bleibt unverändert bei 250 ms / 1,5 s / 100 ms; Cohere Metal 4 (GPU, Ø 34 ms)
+/// verträgt ein engeres Stille-Fenster und schnelleren Takt für > 50 % Treffer unter 10 ms nach Key-Up.
+struct SpeculationProfile: Equatable, Sendable {
+    var pauseFrames: Int
+    var minInterval: TimeInterval
+    var pollMs: Int
+
+    static let standard = SpeculationProfile(pauseFrames: 25, minInterval: 1.5, pollMs: 100)
+    static let cohereMetal = SpeculationProfile(pauseFrames: 10, minInterval: 0.45, pollMs: 40)
+
+    static func forBackend(_ backend: CohereBackend?) -> SpeculationProfile {
+        backend == .metal ? .cohereMetal : .standard
+    }
+}
+
 /// Wann ein Vorab-Lauf startet (rein, von App und `--latency-gate` gleich benutzt).
 enum SpeculationPolicy {
-    /// 250 ms Stille nach Sprache (wie `StreamCut.pauseFrames`)
+    /// Standard-Stille hinter Sprache (250 ms, wie `StreamCut.pauseFrames`)
     static let pauseFrames = 25
     /// keiner unter 0,5 s Audio
     static let minSamples = SpeechActivity.rate / 2
     /// ab hier übernimmt das Streaming (`StreamCut.startAfter`), ein Einzeldurchgang wäre zu teuer
     static var maxSamples: Int { StreamCut.startAfter }
-    /// höchstens ein Lauf je 1,5 s
+    /// höchstens ein Lauf je 1,5 s (Standard für Parakeet)
     static let minInterval: TimeInterval = 1.5
 
     /// Schnitt für einen Vorab-Lauf jetzt, oder nil
-    static func start(_ a: SpeechActivity, now: TimeInterval, lastStart: TimeInterval?) -> Int? {
+    static func start(_ a: SpeechActivity, now: TimeInterval, lastStart: TimeInterval?,
+                      profile: SpeculationProfile = .standard) -> Int? {
         guard a.samples >= minSamples, a.samples <= maxSamples else { return nil }
-        if let lastStart, now - lastStart < minInterval { return nil }
-        guard let c = a.cut(), c >= minSamples else { return nil }
+        if let lastStart, now - lastStart < profile.minInterval { return nil }
+        guard let c = a.cut(margin: profile.pauseFrames), c >= minSamples else { return nil }
         return c
     }
 
     /// Schnitt für den regulären Einzeldurchgang nach dem Loslassen (nil = ganzes Audio, wie bisher):
     /// nur für Alltagsdiktate bis 25 s, darüber übernimmt das Streaming bzw. der Einzeldurchgang auf allem.
-    static func finalCut(_ a: SpeechActivity) -> Int? {
-        guard enabled, a.samples <= maxSamples, let c = a.cut(), c >= minSamples else { return nil }
+    static func finalCut(_ a: SpeechActivity, profile: SpeculationProfile = .standard) -> Int? {
+        guard enabled, a.samples <= maxSamples, let c = a.cut(margin: profile.pauseFrames), c >= minSamples else { return nil }
         return c
     }
 
@@ -145,9 +162,10 @@ final class SpeculativeASR {
     private let ready: @Sendable () async -> Bool
     private let transcribe: Transcribe
     private let clock: () -> TimeInterval
+    let profile: SpeculationProfile
     /// Begriffe der Sitzung (ändern sich, sobald der Kontext gelesen ist); jedes Ergebnis trägt die eigenen
     var boostTerms: [String] = []
-    var poll: Duration = .milliseconds(100)
+    var poll: Duration
     /// Frist beim Loslassen für einen noch laufenden Lauf
     var takeBudgetMs: Double = 400
 
@@ -165,10 +183,13 @@ final class SpeculativeASR {
     private(set) var discarded = 0
 
     init(read: @escaping (Int) -> [Int16], ready: @escaping @Sendable () async -> Bool, transcribe: @escaping Transcribe,
+         profile: SpeculationProfile = .standard,
          clock: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) {
         self.read = read
         self.ready = ready
         self.transcribe = transcribe
+        self.profile = profile
+        self.poll = .milliseconds(profile.pollMs)
         self.clock = clock
         pcm.reserveCapacity(SpeculationPolicy.maxSamples)
     }
@@ -199,7 +220,7 @@ final class SpeculativeASR {
 
     /// Ergebnis verwerfen, sobald sich der Schnitt ändert (wieder gesprochen)
     private func invalidateIfSpoken() {
-        if let r = result, activity.cut() != r.cut { result = nil; discarded += 1 }
+        if let r = result, activity.cut(margin: profile.pauseFrames) != r.cut { result = nil; discarded += 1 }
     }
 
     /// Ein Durchgang der Schleife (im Test direkt aufrufbar). Startet höchstens einen Lauf, wartet ihn nicht ab.
@@ -208,11 +229,12 @@ final class SpeculativeASR {
         feed(read(fed))
         invalidateIfSpoken()
         guard inFlight == nil, result == nil,
-              let cut = SpeculationPolicy.start(activity, now: clock(), lastStart: lastStart), cut <= pcm.count else { return }
+              let cut = SpeculationPolicy.start(activity, now: clock(), lastStart: lastStart, profile: profile), cut <= pcm.count else { return }
         guard await ready(), !stopped, inFlight == nil, result == nil else { return }
         let window = Array(pcm[..<cut])
         let terms = boostTerms
         let transcribe = self.transcribe
+        let pauseFrames = profile.pauseFrames
         lastStart = clock()
         runs += 1
         inFlightCut = cut
@@ -220,7 +242,7 @@ final class SpeculativeASR {
             let out = try? await transcribe(window, terms)
             guard let self else { return }
             self.inFlight = nil
-            if let out, self.activity.cut() == cut { self.result = (cut, terms, out) } else { self.discarded += 1 }
+            if let out, self.activity.cut(margin: pauseFrames) == cut { self.result = (cut, terms, out) } else { self.discarded += 1 }
         }
     }
 
@@ -230,7 +252,7 @@ final class SpeculativeASR {
         stop()
         if fed < samples.count { feed(Array(samples[fed...])) }
         invalidateIfSpoken()
-        let finalCut = SpeculationPolicy.finalCut(activity)
+        let finalCut = SpeculationPolicy.finalCut(activity, profile: profile)
         // laufender Lauf: nur abwarten, wenn er noch ein Treffer werden kann (sonst gleich der reguläre Weg)
         if let t = inFlight, finalCut == inFlightCut {
             if case .timedOut = await LocalSTT.withBudget(ms: takeBudgetMs, { await t.value }) { return nil }
@@ -242,7 +264,7 @@ final class SpeculativeASR {
     }
 
     /// Schnitt des regulären Einzeldurchgangs auf dem schon gelesenen Audio (nach `take`)
-    var finalCut: Int? { SpeculationPolicy.finalCut(activity) }
+    var finalCut: Int? { SpeculationPolicy.finalCut(activity, profile: profile) }
 
     /// Schleife ohne Ergebnis beenden (Abbruch)
     func cancel() { stop(); result = nil }

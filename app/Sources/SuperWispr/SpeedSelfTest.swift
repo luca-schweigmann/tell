@@ -82,6 +82,17 @@ enum SpeedSelfTest {
         let c2 = SpeechActivity(audio([(300, false), (900, true), (900, false)])).cut()
         report("Stille-Schnitt: fest bei Sprechende + 250 ms, unabhängig von der Stille danach", c1 != nil && c1 == c2
                && abs((c1 ?? 0) - 1450 * 16) <= 2 * 160, "\(c1 ?? -1) / \(c2 ?? -1)")
+
+        // Cohere Metal 4 Profil: engeres Stille-Fenster (100 ms) & schnellerer Takt (40 ms), Parakeet bleibt 250 ms / 100 ms
+        let metalProfile = SpeculationProfile.forBackend(.metal)
+        let stdProfile = SpeculationProfile.forBackend(nil)
+        let coherePause = SpeechActivity(audio([(300, false), (900, true), (120, false)]))
+        report("Cohere-Vor-Erkennung: Metal 4 greift ab \(metalProfile.pauseFrames * 10) ms (Takt \(metalProfile.pollMs) ms), Parakeet unverändert bei 250 ms",
+               metalProfile == .cohereMetal && stdProfile == .standard
+               && SpeculationPolicy.start(coherePause, now: 2, lastStart: nil, profile: metalProfile) != nil
+               && SpeculationPolicy.start(coherePause, now: 2, lastStart: nil, profile: stdProfile) == nil
+               && SpeculationPolicy.start(coherePause, now: 2, lastStart: 1.5, profile: metalProfile) != nil
+               && SpeculationPolicy.start(coherePause, now: 2, lastStart: 1.8, profile: metalProfile) == nil, "")
     }
 
     /// Fake-Erkennung: zählt Aufrufe, liefert die Länge als Text, optional verzögert

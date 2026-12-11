@@ -162,4 +162,29 @@ struct TellDatabaseTests {
         // fehlende Dateien sind kein Fehler
         #expect(try TellDatabaseImporter.importDictations(from: dir.appendingPathComponent("fehlt.jsonl"), into: db) == .init())
     }
+
+    @Test("LocalGlossaryStore: stat-Cache erkennt externe Änderung und Löschung sofort")
+    func glossaryStatCacheInvalidatesOnExternalWrite() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("tell-gcache-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = dir.appendingPathComponent("glossary.json")
+        let store = LocalGlossaryStore(url: file)
+
+        #expect(store.load().isEmpty)
+        #expect(store.addTerm("TellCore"))
+        #expect(store.load().terms == ["TellCore"])
+        #expect(store.load().terms == ["TellCore"]) // Cache-Treffer
+
+        // Externe Änderung (wie CLI/Sync) über atomares Ersetzen → neuer Inode & Größe → sofort sichtbar
+        let tmp = dir.appendingPathComponent("ext.tmp")
+        try Data(#"{"terms":["TellCore","Cohere"],"aliases":{"kohere":"Cohere"}}"#.utf8).write(to: tmp)
+        #expect(rename(tmp.path, file.path) == 0)
+        let afterExt = store.load()
+        #expect(afterExt.terms == ["TellCore", "Cohere"] && afterExt.aliases == ["kohere": "Cohere"])
+
+        // Datei gelöscht → sofort leer
+        try FileManager.default.removeItem(at: file)
+        #expect(store.load().isEmpty)
+    }
 }

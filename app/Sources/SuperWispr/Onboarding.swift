@@ -197,7 +197,9 @@ enum OnboardingKey: String, CaseIterable, Identifiable, Sendable {
         case .modifierOnly(61): return "Rechte ⌥"
         case .modifierOnly(let k): return Trigger.modifierKeys[k]?.name ?? t.title
         case .key(let k, let m): return Trigger.modString(m) + (Trigger.layoutCharacter(k)?.uppercased() ?? Trigger.keyName(k))
-        case .mouse(let b, let m): return Trigger.modString(m) + "Maustaste \(b)"
+        case .mouse(let b, let m):
+            let mod = Trigger.modString(m)
+            return mod.isEmpty ? "Maustaste \(b)" : "\(mod) Maustaste \(b)"
         }
     }
 
