@@ -468,9 +468,12 @@ struct SpeechPane: View {
                         .foregroundStyle(state.statusIsHealthy ? Color.secondary : DS.warning)
                 }
                 TellDivider()
+                CohereRows(state: state, settings: settings)
+                TellDivider()
                 ToggleRow(title: "Eigene Wörter genauer erkennen",
                           subtitle: state.ctcDownloadProgress.map { "Zusatzmodell lädt, \(AppState.percent($0))" }
-                              ?? "Nutzt dein Wörterbuch direkt beim Erkennen.",
+                              ?? (settings.asrEngine == .cohereNano ? "Wirkt nur mit der Standard-Erkennung."
+                                  : "Nutzt dein Wörterbuch direkt beim Erkennen."),
                           isOn: $settings.vocabularyBoost)
             }
 
@@ -496,6 +499,73 @@ struct SpeechPane: View {
                 TellDivider()
                 ToggleRow(title: "Still aus Korrekturen lernen", subtitle: "Nachgebessertes landet im Wörterbuch.",
                           isOn: $settings.autoLearn)
+            }
+        }
+    }
+}
+
+/// Wahl der Erkennung. Ohne Cohere-Modell steht hier der 1-Klick-Download, mit Cohere Schreibweise und Sprache.
+struct CohereRows: View {
+    @ObservedObject var state: AppState
+    @ObservedObject var settings: Settings
+
+    private var selected: Bool { settings.asrEngine == .cohereNano }
+
+    /// Eine Zeile unter der Wahl: was gerade wirklich erkennt
+    static func engineLine(selected: Bool, installed: Bool, backend: CohereBackend?, error: String?) -> String? {
+        guard selected else { return nil }
+        if !installed { return "Modell fehlt, bis dahin erkennt der Standard." }
+        if let error { return "Lädt nicht, der Standard erkennt: \(error)" }
+        switch backend {
+        case .metal: return "Läuft auf der Grafikeinheit (Metal)."
+        case .coreML: return "Läuft auf dem KI-Chip."
+        case nil: return "Wird geladen, bis dahin erkennt der Standard."
+        }
+    }
+
+    private var downloadLine: String {
+        if let p = state.cohereDownloadProgress { return "Lädt, \(AppState.percent(p))" }
+        return state.cohereDownloadError.map { "Nicht geladen: \($0)" }
+            ?? "Genauer als der Standard, \(CohereSTT.downloadSizeMB) MB einmalig, danach offline."
+    }
+
+    var body: some View {
+        let line = Self.engineLine(selected: selected, installed: state.cohereInstalled, backend: state.cohereBackend,
+                                   error: state.cohereLoadError)
+        TellRow(title: "Modell", subtitle: line,
+                subtitleColor: selected && (!state.cohereInstalled || state.cohereLoadError != nil) ? DS.warning : .secondary) {
+            Picker("Modell", selection: $settings.asrEngine) {
+                ForEach(ASREngine.allCases) { Text($0.title).tag($0) }
+            }
+            .labelsHidden()
+            .fixedSize()
+        }
+        if !state.cohereInstalled {
+            TellDivider()
+            TellRow(title: "Cohere 2.0 Nano laden", subtitle: downloadLine,
+                    subtitleColor: state.cohereDownloadError == nil ? .secondary : DS.warning) {
+                if state.cohereDownloadProgress == nil {
+                    Button("Laden") { state.onDownloadCohere() }
+                } else {
+                    Button("Abbrechen") { state.onCancelCohereDownload() }
+                }
+            }
+        } else if selected {
+            TellDivider()
+            TellRow(title: "Schreibweise", subtitle: settings.cohereMode == .clean ? "Ohne Füllwörter und Wiederholungen." : "Wie gesprochen.") {
+                Picker("Schreibweise", selection: $settings.cohereMode) {
+                    ForEach(CohereTranscriptMode.allCases) { Text($0.title).tag($0) }
+                }
+                .labelsHidden()
+                .fixedSize()
+            }
+            TellDivider()
+            TellRow(title: "Sprache") {
+                Picker("Sprache", selection: $settings.cohereLanguage) {
+                    ForEach(CohereLanguage.allCases) { Text($0.title).tag($0) }
+                }
+                .labelsHidden()
+                .fixedSize()
             }
         }
     }

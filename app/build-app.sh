@@ -73,6 +73,9 @@ ditto "$SPARKLE" "$APP/Contents/Frameworks/Sparkle.framework"
 cp "$SCRATCH/checkouts/Sparkle/LICENSE" "$APP/Contents/Resources/Licenses/Sparkle-LICENSE.txt"
 cp "$SCRATCH/checkouts/FluidAudio/LICENSE" "$APP/Contents/Resources/Licenses/FluidAudio-LICENSE.txt"
 ditto "$SCRATCH/checkouts/FluidAudio/ThirdPartyLicenses" "$APP/Contents/Resources/Licenses/FluidAudio-ThirdPartyLicenses"
+cp "$PWD/Resources/Licenses/CohereMetal-LICENSE.txt" "$PWD/Resources/Licenses/CohereTranscribe-LICENSE.txt" "$APP/Contents/Resources/Licenses/"
+# Metal-Kernel von CohereMetal (`KernelSource` sucht sie in Contents/Resources)
+ditto "$BIN_DIR/SuperWispr_CohereMetal.bundle" "$APP/Contents/Resources/SuperWispr_CohereMetal.bundle"
 # SwiftPM linkt @rpath/Sparkle.framework, kennt aber den Bundle-Ordner nicht
 has_rpath() {
     local commands
@@ -96,8 +99,8 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
     <key>CFBundleIconFile</key><string>AppIcon</string>
     <key>CFBundleIconName</key><string>AppIcon</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>5.6.0</string>
-    <key>CFBundleVersion</key><string>44</string>
+    <key>CFBundleShortVersionString</key><string>5.7.0</string>
+    <key>CFBundleVersion</key><string>45</string>
     <key>CFBundleURLTypes</key>
     <array>
         <dict>

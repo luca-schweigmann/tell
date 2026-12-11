@@ -14,6 +14,53 @@ Tell macOS auf der Neural Engine (6,67 % auf denselben 10 Clips). Der Rust-Kern 
 (identischer Text wie die Python-Messung), seine Nachbearbeitung trifft alle 375 Paritätsfälle von Tell macOS, und
 `cargo test` ist auf macOS und Linux grün (96 Tests); Windows x64/ARM64 kompiliert (`cargo check`).
 
+## Zweite Erkennung: Cohere Transcribe 2.0 Nano (optional, Stand 10.12.2026)
+
+`tell-core-rs` kann neben Parakeet (Standard) **Cohere Transcribe 2.0 Nano** als ONNX rechnen, Feature `cohere-onnx`, ohne
+Python und ohne PyTorch. Default-Features und bestehende Builds bleiben unverändert.
+
+```sh
+cargo build --release --manifest-path tell-core-rs/Cargo.toml --features sherpa,cohere-onnx
+tell config set asr-engine cohere-nano     # zurück: parakeet
+tell config set cohere-mode clean          # oder verbatim
+tell config set cohere-language auto       # oder de, en, …
+tell doctor                                # sagt, was für Cohere noch fehlt
+```
+
+Zwei Dinge liegen im Datenordner (Linux `~/.local/share/tell`, Windows `%APPDATA%\Tell`):
+
+1. **ONNX Runtime** (getestet mit 1.32.0, offizielles Release von `microsoft/onnxruntime`): `runtime/libonnxruntime.so` bzw.
+   `runtime\onnxruntime.dll`. Alternativ neben `tell`, über `ORT_DYLIB_PATH` oder (nur Linux) die Runtime der Distribution.
+2. **Modell:** `models/cohere-transcribe-2.0-nano-onnx/`, das **entpackte** Bundle von
+   `whisperian/cohere-transcribe-2.0-nano-onnx` (`config.json`, `frontend.f32`, `tokenizer.json`, `encoder/`, `cache_init/`,
+   `decoder/` jeweils mit `model.onnx` und `model.onnx.data`). Das Repo liefert die Gewichte gepackt; das Entpacken ist ein
+   einmaliger Einrichtungsschritt mit dessen `unpack.py` (braucht Python und numpy). Tell selbst lädt und entpackt nichts.
+
+**Gemessen** (Boat `large`, AMD EPYC, 4 Threads, Ubuntu 24.04, ONNX Runtime 1.32.0, Median aus 3 Läufen, ein Prozess je Clip;
+Audio: 4 FLEURS-Testclips DE/EN von Cohere, die 3–90-s-Clips daraus zusammengesetzt):
+
+| Clip | Cohere ms (DE / EN) | Cohere Peak-RSS | Parakeet INT8 ms (DE / EN) | Parakeet Peak-RSS |
+|---|---:|---:|---:|---:|
+| 3 s | 113 / 96 | 498 MB | 124 / 127 | 837 MB |
+| 10 s | 286 / 240 | 529 MB | 368 / 294 | 895 MB |
+| 25 s | 578 / 520 | 528 MB | 723 / 714 | 1052 MB |
+| 30 s | 679 / 610 | 569 MB | 888 / 840 | 1128 MB |
+| 90 s | 1942 / 1802 | 773 MB | 2575 / 2552 | 1162 MB |
+
+Modell laden: 0,33–0,44 s warm, 1,0–2,7 s mit geleertem Seiten-Cache (Parakeet warm 1,2 s). 20 min am Stück: 26,6 s,
+883 MB, keine Lücke an den Stückgrenzen. Dienst mit geladenem Modell: 490 MB im Leerlauf, 552–575 MB nach Diktaten,
+0 CPU-Ticks in 10 s. Der Rust-Text war auf allen 14 Clips zeichengleich mit `transcribe.py` (Python-Referenz). WER gegen die
+FLEURS-Referenz auf diesen nur 4 Clips: Cohere 4,3 % DE / 7,9 % EN, Parakeet INT8 19,1 % / 12,7 %. Das ist **kein**
+Ersatz für den Vergleich auf dem Real-Voice-Testset; Standard bleibt deshalb Parakeet.
+
+Fehlt etwas, ist die Binärdatei ohne `cohere-onnx` gebaut oder lädt ein Graph nicht, nimmt Tell **Parakeet** und nennt den
+Grund (`tell doctor`, `status --json`, Feld `fallback` bei `transcribe`).
+
+**Lizenz:** Cohere Transcribe 2.0 Nano © Cohere Labs, [Apache 2.0](https://www.apache.org/licenses/LICENSE-2.0)
+(`CohereLabs/cohere-transcribe-2.0-nano`). ONNX-Konvertierung: `whisperian/cohere-transcribe-2.0-nano-onnx`, INT8-Decoder aus
+`Masterx/cohere-transcribe-2.0-nano-ONNX`, beide Apache 2.0. Wer das Modell weitergibt, legt `LICENSE` und `NOTICE.md` aus
+dem Bundle bei.
+
 ## Messaufbau
 
 - **Modell:** Parakeet TDT 0.6B v3 als sherpa-onnx-Export (`csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8`,

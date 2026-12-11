@@ -22,7 +22,7 @@ Mit `tell` prüfen und stellen Agents (Claude Code, Codex, Antigravity, Ben, Her
 
 | Befehl | Wirkung |
 |---|---|
-| `tell status [--json]` | Laufende App (PID, Version/Build), Rechte (`microphone`, `accessibility`, `inputMonitoring`, `screenRecording`, `hotkeyActive`), Sprachmodell (vorhanden, Name, geladen), Mikrofon (Name, UID, Transporttyp, Bluetooth gemieden), Auslöser, Anzahl Begriffe/Korrekturen/Snippets |
+| `tell status [--json]` | Laufende App (PID, Version/Build), Rechte (`microphone`, `accessibility`, `inputMonitoring`, `screenRecording`, `hotkeyActive`), Sprachmodell (vorhanden, Name, geladen), Erkennung (`asr.engine` = `parakeet`, `cohere-nano-metal` oder `cohere-nano-coreml`, dazu `selected`, `mode`, `language`; `source: expected`, wenn keine laufende App meldet), Mikrofon (Name, UID, Transporttyp, Bluetooth gemieden), Auslöser, Anzahl Begriffe/Korrekturen/Snippets |
 | `tell doctor [--json]` | Alle Voraussetzungen als Liste `checks[]` mit `status` (`ok`/`warn`/`error`), `fix` und, wo möglich, `command`. Exit 1, wenn ein `error` offen ist |
 | `tell config list\|get <key>\|set <key> <value> [--json]` | Typ-sichere Einstellungen (bool, int mit Grenzen, enum mit festen Werten) |
 | `tell trigger list\|set <role> <spec> [--mode auto\|hold\|toggle] [--json]` | Auslöser setzen. `role` ∈ `primary`, `secondary`, `appshot`, `send`. Ohne `<spec>`, nur `--mode`, ändert sich nur der Modus |
@@ -34,7 +34,7 @@ Mit `tell` prüfen und stellen Agents (Claude Code, Codex, Antigravity, Ben, Her
 
 ### Einstellungen (`tell config list`)
 
-`avoid-bluetooth-mic` (Standard `true`: „Automatisch“ nimmt statt eines Bluetooth-Headsets das eingebaute, sonst ein USB-Mikrofon; ein ausdrücklich gewähltes bleibt), `pre-roll` (`off|warm|always`), `auto-learn`, `context-enabled`, `keep-in-clipboard`, `paste-enabled`, `restore-delay-ms` (0 bis 5000), `show-menubar-icon`, `hud-anchor` (`top-left|top-center|top-right|bottom-left|bottom-center|bottom-right`), `model-polish` (`auto|fast-only|apple-intelligence`), `expressive-voice`, `vocabulary-boost`, `incognito`, `direct-insert`, `shift-sends`, `enter-sends`, `t3-draw`, `t3-cursor-marker`, `t3-rich-context`, `t3-screenshot`, `t3-shot-scope` (`window|display`), `t3-delivery-mode` (`clipboard|composer|direct-send`), `t3-send-directly`, `t3-auto-zoom`, `appshot-to-last-agent`.
+`avoid-bluetooth-mic` (Standard `true`: „Automatisch“ nimmt statt eines Bluetooth-Headsets das eingebaute, sonst ein USB-Mikrofon; ein ausdrücklich gewähltes bleibt), `pre-roll` (`off|warm|always`), `auto-learn`, `context-enabled`, `keep-in-clipboard`, `paste-enabled`, `restore-delay-ms` (0 bis 5000), `show-menubar-icon`, `hud-anchor` (`top-left|top-center|top-right|bottom-left|bottom-center|bottom-right`), `model-polish` (`auto|fast-only|apple-intelligence`), `asr-engine` (`parakeet|cohere-nano`; ohne Wahl Cohere, sobald ein Cohere-Modell auf der Platte liegt; fehlt es oder lädt nicht, erkennt Parakeet), `cohere-mode` (`clean|verbatim`), `cohere-language` (`auto|ar|de|el|en|es|fr|it|ja|ko|nl|pl|pt|vi|zh`), `expressive-voice`, `vocabulary-boost`, `incognito`, `direct-insert`, `shift-sends`, `enter-sends`, `t3-draw`, `t3-cursor-marker`, `t3-rich-context`, `t3-screenshot`, `t3-shot-scope` (`window|display`), `t3-delivery-mode` (`clipboard|composer|direct-send`), `t3-send-directly`, `t3-auto-zoom`, `appshot-to-last-agent`.
 
 Bool-Werte: `true/false`, `on/off`, `1/0`, `yes/no`, `ja/nein`, `an/aus`.
 

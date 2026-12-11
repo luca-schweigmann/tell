@@ -14,6 +14,8 @@ enum FirstRunProbe {
         let started = Date()
         print("Home: \(SuperWisprHome.url.path)")
         print("Vorhandene Modelle: \(SuperWisprHome.asrModelCandidates.count) · T3: \(T3Bridge.isT3Installed)")
+        // wie die App: Erkennung nach den Einstellungen (Tests: eigene Suite, dieselbe wie `tell config set`)
+        await LocalSTT.shared.useSettings(CohereConfig.headlessDefaults())
         let steps = ProbeSteps()
         do {
             try await LocalSTT.shared.loadOrDownload(onProgress: { steps.add($0) })
@@ -21,11 +23,23 @@ enum FirstRunProbe {
         print(String(format: "Modell bereit nach %.1f s, %d Fortschrittsmeldungen, zuletzt %.2f",
                      Date().timeIntervalSince(started), steps.count, steps.last))
         print("Modell: \(await LocalSTT.shared.describe())")
+        let config = await LocalSTT.shared.config
+        let t0 = Date()
+        let backend = await LocalSTT.shared.prepareEngine()
+        let reason = await LocalSTT.shared.cohereFallback
+        print("Erkennung: \(backend?.statusName ?? LocalSTT.parakeetName) (Wahl \(config.engine.rawValue), \(config.mode.rawValue), "
+              + "Sprache \(config.language.rawValue)\(reason.map { ", Rückfall: \($0)" } ?? ""))"
+              + (backend == nil ? "" : String(format: ", geladen in %.1f s", Date().timeIntervalSince(t0))))
 
         let dir = SuperWisprHome.url.appendingPathComponent("probe", isDirectory: true)
         var pasted: [String] = []
+        let heard = ProbeOutput()
         var pipeline = DictationPipeline(
-            local: { pcm, terms in try await LocalSTT.shared.transcribe(samples: LocalSTT.floats(pcm), boostTerms: terms) },
+            local: { pcm, terms in
+                let o = try await LocalSTT.shared.transcribe(samples: LocalSTT.floats(pcm), boostTerms: terms)
+                heard.set(o)
+                return o
+            },
             paste: { text in pasted.append(text); return .pasted },
             sendReturn: {})
         pipeline.glossary = LocalPostprocess.loadGlossary()
@@ -33,12 +47,24 @@ enum FirstRunProbe {
         let req = DictationRequest(mode: .default, app: "probe", ctx: DictationContext(bundleID: "probe"), terms: [],
                                    rawMode: true, rewrite: false, boostTerms: [], sendEnter: false)
         let out = await pipeline.run(samples: samples, req)
+        if let o = heard.value {
+            print(String(format: "Roh (%@, %.0f ms, %.1f s Audio): %@", o.engine, o.ms, Double(samples.count) / 16_000, o.text))
+            let words = zip(o.pieces, o.tokens).prefix(6).map { String(format: "%@ %.2f–%.2f", $0.0.trimmingCharacters(in: .whitespaces), $0.1.start, $0.1.end) }
+            print("Wortzeiten: \(o.tokens.count)\(words.isEmpty ? "" : ", " + words.joined(separator: " | "))")
+        }
         print("Erkannt: \(pasted.first ?? "–") (\(Int(out.sttMs)) ms Erkennung, \(String(format: "%.2f", out.polishMs ?? -1)) ms nativ)")
         let ok = pasted.count == 1 && !pasted[0].isEmpty && out.hudMessage == nil
         print("Warnung: \(out.hudMessage ?? "keine")")
         print(ok ? "ERGEBNIS: OK" : "ERGEBNIS: FAIL")
         return ok ? 0 : 1
     }
+}
+
+private final class ProbeOutput: @unchecked Sendable {
+    private let lock = NSLock()
+    private var output: LocalSTT.Output?
+    var value: LocalSTT.Output? { lock.withLock { output } }
+    func set(_ o: LocalSTT.Output) { lock.withLock { output = o } }
 }
 
 private final class ProbeSteps: @unchecked Sendable {

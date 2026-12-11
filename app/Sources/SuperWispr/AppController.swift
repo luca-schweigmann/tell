@@ -242,7 +242,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         RecordingStore.prune()
         refreshRecordings()
         repaste.register { [weak self] in MainActor.assumeIsolated { self?.repasteLast() } }
-        Task { await loadLocalSTT() }
+        state.onDownloadCohere = { [weak self] in self?.downloadCohere() }
+        state.onCancelCohereDownload = { [weak self] in self?.cohereDownload?.cancel() }
+        Task {
+            await LocalSTT.shared.useSettings()
+            await loadLocalSTT()
+        }
+        observeASREngine()
         reloadGlossaryCache()
         setupMeetings()
         // Vokabel-Boosting: CTC-Modell bei Bedarf einmalig laden (offline: still ohne Boosting weiter)
@@ -391,7 +397,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                       microphone: TellAppStatus.micString(AVCaptureDevice.authorizationStatus(for: .audio)),
                       accessibility: AXIsProcessTrusted(), inputMonitoring: CGPreflightListenEventAccess(),
                       screenRecording: CGPreflightScreenCaptureAccess(), hotkeyActive: monitor.isRunning,
-                      tapActive: monitor.mode == .active, modelLoaded: state.sttReady, micInUse: state.inputInUse)
+                      tapActive: monitor.mode == .active, modelLoaded: state.sttReady, micInUse: state.inputInUse,
+                      asrEngine: state.activeASRName)
             .write(home: SuperWisprHome.url)
     }
 
@@ -583,6 +590,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return LocalPostprocess.process(o.text, terms: g.terms, aliases: g.aliases)
         }
         m.recognitionReady = { [weak self] in self?.state.sttReady == true }
+        m.onWillStartCapture = { [weak self] in self?.stopEngineIfIdle() }
         m.onOpenWindow = { [weak self] in self?.openMainWindow(section: .meetings) }
         // erst abgebrochene `.wav.part` heilen, dann Fristen anwenden (die sonst auch Teildateien löschen) und Meetings holen
         MeetingsController.recoverAudioOrphans()
@@ -951,7 +959,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if StreamingASR.enabled, let gen = capture.recordingGeneration {
             let cap = capture
             let stream = StreamingASR(read: { cap.snapshotSamples(from: $0, generation: gen) },
-                                      ready: { await LocalSTT.shared.isReady },
+                                      ready: { await LocalSTT.shared.streamingReady },
                                       transcribe: { try await LocalSTT.shared.pieces(samples: $0) })
             stream.enabled = s.boostTerms.isEmpty
             stream.start()
@@ -1465,7 +1473,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         default: break
         }
-        if let msg = out.hudMessage {
+        if case .sttFailed = out.kind, !state.sttReady, out.privacy == nil, out.recordingKept, let rec = req.recording {
+            pendingWhileLoading.enqueue(url: rec, app: req.app, mode: req.mode.rawValue)
+            hud.show(.message("Sprachmodell lädt noch. Aufnahme gesichert, wird automatisch nachgeholt."), hideAfter: 4)
+        } else if let msg = out.hudMessage {
             hud.show(.message(msg), hideAfter: out.kind == .nothingRecognized ? 2.5 : 4)
         } else if out.kind == .pasted(.pasted), !out.sent, let decision = decision(for: out) {
             hud.model.onAction = { [weak self] in self?.revert(out, to: decision.replacement, done: decision.doneText) }
@@ -2113,6 +2124,120 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             state.statusNote = "Sprachmodell nicht geladen – Internetverbindung prüfen, neuer Versuch in einer Minute: \(error.localizedDescription)"
             NSLog("SuperWispr: LocalSTT fehlgeschlagen: %@", error.localizedDescription)
             state.modelsInternal = SuperWisprHome.isInternal(SuperWisprHome.asrModelDir)
+        }
+        await applyASREngine()
+    }
+
+    // MARK: Cohere Transcribe 2.0 Nano
+
+    private var asrObservation: Any?
+    private var cohereDownload: Task<Void, Never>?
+    private var pendingWhileLoading = PendingModelCatchup()
+    private var catchupTask: Task<Void, Never>?
+
+    /// Wahl geändert (Einstellungen oder `tell config set`): Cohere laden oder freigeben
+    private func observeASREngine() {
+        asrObservation = settings.$asrEngine.dropFirst().removeDuplicates().sink { [weak self] _ in
+            Task { @MainActor in await self?.applyASREngine() }   // erst nach dem Speichern (didSet)
+        }
+    }
+
+    /// Cohere gewählt: laden (Parakeet bleibt als Rückfall geladen), sonst freigeben. Auch wenn Parakeet fehlt, macht
+    /// ein geladenes Cohere die App diktierbereit.
+    private func applyASREngine() async {
+        await LocalSTT.shared.useSettings()   // vor jedem Lauf, auch beim ersten Start vor `loadOrDownload`
+        state.cohereInstalled = AppState.cohereUsableNow
+        let backend = await LocalSTT.shared.prepareEngine()
+        state.cohereBackend = backend
+        let error = await CohereSTT.shared.lastError
+        state.cohereLoadError = settings.asrEngine == .cohereNano && backend == nil ? error : nil
+        if backend != nil {
+            state.sttReady = true
+            state.statusNote = nil
+        } else {
+            state.sttReady = await LocalSTT.shared.isReady
+        }
+        writeAppStatus()
+        if state.sttReady { schedulePendingCatchup() }
+    }
+
+    /// Holen wartende Diktate automatisch nach, sobald das Sprachmodell nach dem Start bereit ist.
+    /// Nie ungefragt in ein inzwischen gewechseltes Fenster einfügen: Text landet im Verlauf + Rettungs-Puffer (1 Klick / ⌃⌥V).
+    private func schedulePendingCatchup() {
+        guard !pendingWhileLoading.isEmpty, catchupTask == nil, state.sttReady else { return }
+        catchupTask = Task { [weak self] in
+            await self?.drainPendingWhileLoading()
+        }
+    }
+
+    private func drainPendingWhileLoading() async {
+        defer { catchupTask = nil }
+        guard state.sttReady, !settings.incognitoMode else { return }
+        let items = pendingWhileLoading.takeEligible()
+        guard !items.isEmpty else { return }
+        var recoveredText: String?
+        let glossary = LocalGlossaryStore.shared.load()
+        for item in items {
+            guard !settings.incognitoMode, !settings.isExcluded(item.app) else { continue }
+            guard let pcm = try? WavReader.read16kMono(item.url.path), !pcm.isEmpty else { continue }
+            let floats = LocalSTT.floats(pcm)
+            if SpeechGate.enabled, SpeechGate.pre(floats) != nil {
+                RecordingStore.markDone(item.url)
+                continue
+            }
+            guard let output = try? await LocalSTT.shared.transcribe(samples: floats) else { continue }
+            let raw = StreamCut.collapseRepetitionLoops(output.text).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !raw.isEmpty else {
+                RecordingStore.markDone(item.url)
+                continue
+            }
+            let polished = LocalPostprocess.process(raw, terms: glossary.terms, aliases: glossary.aliases)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !polished.isEmpty else { continue }
+            let entry = DictationStore.Entry(ts: Date().timeIntervalSince1970, raw: raw, text: polished, app: item.app,
+                                             mode: item.mode, stt: STTRoute.neuralEngine.rawValue,
+                                             recording: item.url.lastPathComponent, status: "rescued")
+            store.append(entry)
+            if let id = DictationHistory.shared.record(app: item.app, mode: item.mode, raw: raw, text: polished,
+                                                       sttMs: output.ms, polishMs: 0) {
+                WebhookService.shared.emitDictation(id: id)
+            }
+            RecordingStore.markDone(item.url)
+            recoveredText = polished
+        }
+        RecordingStore.prune()
+        refreshRecordings()
+        if let text = recoveredText {
+            lastPasted = text
+            rescueBuffer.keep(text, isPrivate: false, reason: .modelWasLoading)
+            if !recordingActive { showRescued(.modelWasLoading) }
+        }
+    }
+
+    /// Einstellungen › Sprache: CoreML-Modell laden, dann gleich Cohere verwenden
+    private func downloadCohere() {
+        guard cohereDownload == nil else { return }
+        state.cohereDownloadProgress = 0
+        state.cohereDownloadError = nil
+        let appState = state
+        cohereDownload = Task { [weak self] in
+            do {
+                try await CohereSTT.downloadCoreMLModel(onProgress: { v in
+                    Task { @MainActor in if appState.cohereDownloadProgress != nil { appState.cohereDownloadProgress = max(appState.cohereDownloadProgress ?? 0, v) } }
+                })
+                appState.cohereInstalled = AppState.cohereUsableNow
+                appState.cohereDownloadProgress = nil
+                self?.cohereDownload = nil
+                self?.settings.asrEngine = .cohereNano
+                await self?.applyASREngine()
+            } catch {
+                appState.cohereDownloadProgress = nil
+                self?.cohereDownload = nil
+                if !Task.isCancelled {
+                    appState.cohereDownloadError = error.localizedDescription
+                    NSLog("Tell: Cohere-Modell nicht geladen: %@", error.localizedDescription)
+                }
+            }
         }
     }
 

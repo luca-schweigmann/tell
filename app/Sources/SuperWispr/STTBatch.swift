@@ -19,8 +19,21 @@ enum STTBatch {
         let gateOn = !CommandLine.arguments.contains("--no-speech-gate") && SpeechGate.enabled
         do {
             let boostTerms = try SuperWisprHome.arg("--boost-terms").map(SuperWisprHome.readTerms) ?? []
-            try await LocalSTT.shared.load(modelDir: modelDir)
-            print("SuperWispr STT: Modell \(await LocalSTT.shared.describe()), Sprach-Gate \(gateOn ? "an" : "aus")")
+            // Benches rechnen mit Parakeet; nur mit `TELL_DEFAULTS_SUITE` folgt der Lauf der Wahl dieser Suite
+            var cohereReady = false
+            if ProcessInfo.processInfo.environment["TELL_DEFAULTS_SUITE"]?.isEmpty == false {
+                await LocalSTT.shared.useSettings(CohereConfig.headlessDefaults())
+                let backend = await LocalSTT.shared.prepareEngine()
+                cohereReady = backend != nil
+                let config = await LocalSTT.shared.config
+                print("SuperWispr STT: Erkennung \(backend?.statusName ?? LocalSTT.parakeetName), \(config.mode.rawValue), Sprache \(config.language.rawValue)")
+            }
+            if cohereReady {
+                try? await LocalSTT.shared.load(modelDir: modelDir)
+            } else {
+                try await LocalSTT.shared.load(modelDir: modelDir)
+                print("SuperWispr STT: Modell \(await LocalSTT.shared.describe()), Sprach-Gate \(gateOn ? "an" : "aus")")
+            }
             if !boostTerms.isEmpty {
                 await LocalSTT.shared.prepareBoost(terms: boostTerms)   // CTC-Modell + Sitzung vorab, nicht im ersten Clip
                 print("SuperWispr STT: Boosting an, \(boostTerms.count) Begriffe (\(LocalSTT.boostProfile))")
@@ -50,12 +63,15 @@ enum STTBatch {
                     let pcm = try WavReader.read16kMono(wav)
                     let r = try await LocalSTT.shared.transcribe(samples: LocalSTT.floats(pcm), boostTerms: boostTerms,
                                                                  gate: gateOn ? .full : .off)
-                    var row: [String: Any] = ["clip": clip, "stt": r.text, "stt_ms": num(r.ms, 1),
+                    var row: [String: Any] = ["clip": clip, "stt": r.text, "stt_ms": num(r.ms, 1), "engine": r.engine,
                                               "audio_s": num(Double(pcm.count) / 16_000, 3)]
                     if let b = r.boostMs { row["boost_ms"] = num(b, 1) }
                     if !r.replacements.isEmpty { row["boost_replaced"] = r.replacements }
                     if let sk = r.boostSkipped { row["boost_skipped"] = sk }
                     if r.boostRejected > 0 { row["boost_rejected"] = r.boostRejected }
+                    if r.engine != LocalSTT.parakeetName, !r.tokens.isEmpty {
+                        row["words"] = zip(r.pieces, r.tokens).map { [$0.0.trimmingCharacters(in: .whitespaces), num($0.1.start, 2), num($0.1.end, 2)] }
+                    }
                     if let g = r.gated { row["gated"] = g; if let t = r.gatedText { row["gated_text"] = t } }
                     if features {
                         let f = SpeechGate.features(LocalSTT.floats(pcm))

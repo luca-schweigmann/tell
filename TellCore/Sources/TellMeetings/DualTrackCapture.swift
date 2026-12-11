@@ -325,6 +325,9 @@ public final class MicrophoneTrack: @unchecked Sendable {
     private var boundDevice: AudioDeviceID?
     private let recoverQueue = DispatchQueue(label: "tell.meetings.mic.recover")
     public let voiceProcessing: Bool
+    /// true, wenn Voice Processing auf dem aktuellen Gerät nicht initialisierbar war (z. B. macOS 26 Error -10875)
+    /// und automatisch auf reines Mikrofon-Capture ohne VP ausgewichen wurde.
+    public private(set) var usedVoiceProcessingFallback = false
     /// Hot-Swap (P0 #2): Eingang weg oder gewechselt; neue Engine auf dem neuen Standardgerät, gleiche Sitzung
     public var onInterrupted: (@Sendable () -> Void)?
     public var onRetry: (@Sendable (String) -> Void)?
@@ -337,6 +340,7 @@ public final class MicrophoneTrack: @unchecked Sendable {
     public func start(onSamples: @escaping @Sendable ([Int16], UInt64) -> Void) throws {
         lock.lock(); defer { lock.unlock() }
         guard !running else { throw CaptureError.alreadyRunning }
+        usedVoiceProcessingFallback = false
         try startEngineLocked(onSamples)
         handler = onSamples
         running = true
@@ -346,19 +350,34 @@ public final class MicrophoneTrack: @unchecked Sendable {
     }
 
     /// Frische Engine: Nach einem Gerätewechsel ist die alte an das verschwundene Gerät gebunden.
+    /// Fällt automatisch auf `voiceProcessing = false` zurück, wenn VoiceProcessingIO auf dem Gerät nicht startet
+    /// (z. B. AVAudioEngine -10875 `kAUInitialize` auf macOS 26 bei mehrkanaligen/divergenten Ein-/Ausgängen).
     private func startEngineLocked(_ onSamples: @escaping @Sendable ([Int16], UInt64) -> Void) throws {
+        if voiceProcessing {
+            do {
+                try startEngineOnceLocked(useVoiceProcessing: true, onSamples: onSamples)
+                return
+            } catch {
+                // VP-Graph komplett verwerfen und sofort sauber ohne VP starten (TurnMerger erkennt Echo zusätzlich in Software)
+                usedVoiceProcessingFallback = true
+            }
+        }
+        try startEngineOnceLocked(useVoiceProcessing: false, onSamples: onSamples)
+    }
+
+    private func startEngineOnceLocked(useVoiceProcessing: Bool, onSamples: @escaping @Sendable ([Int16], UInt64) -> Void) throws {
         let engine = AVAudioEngine()
         let input = engine.inputNode
-        if voiceProcessing {
+        if useVoiceProcessing {
             try input.setVoiceProcessingEnabled(true)
             input.voiceProcessingOtherAudioDuckingConfiguration = .init(enableAdvancedDucking: false, duckingLevel: .min)
+            // Voice Processing braucht einen laufenden Ausgabegraphen; stumm, damit nichts hörbar wird
+            engine.mainMixerNode.outputVolume = 0
         }
-        // Voice Processing braucht einen laufenden Ausgabegraphen; stumm, damit nichts hörbar wird
-        engine.mainMixerNode.outputVolume = 0
         let fmt = input.outputFormat(forBus: 0)
         guard fmt.sampleRate > 0, fmt.channelCount > 0 else { throw CaptureError.unsupportedFormat("kein Eingangsgerät") }
         let rate = fmt.sampleRate
-        let firstChannelOnly = voiceProcessing   // mit VP trägt Kanal 0 die bearbeitete Stimme, die übrigen sind Referenz/leer
+        let firstChannelOnly = useVoiceProcessing   // mit VP trägt Kanal 0 die bearbeitete Stimme, die übrigen sind Referenz/leer
         input.installTap(onBus: 0, bufferSize: 4096, format: fmt) { buffer, time in
             guard let ch = buffer.floatChannelData else { return }
             let frames = Int(buffer.frameLength)
@@ -369,12 +388,13 @@ public final class MicrophoneTrack: @unchecked Sendable {
             onSamples(AudioConvert.int16(AudioConvert.resample(mono, from: rate)), host)
         }
         engine.prepare()
-        do { try engine.start() } catch { input.removeTap(onBus: 0); throw error }
+        do { try engine.start() } catch { input.removeTap(onBus: 0); engine.stop(); throw error }
         self.engine = engine
         boundDevice = CoreAudioProcesses.defaultDevice(input: true)
         // Gerät verschwindet oder Format wechselt: AVAudioEngine stoppt sich selbst und meldet das hier
         observer = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: nil) { [weak self] _ in
-            self?.recoverQueue.async { self?.recover() }
+            guard let owner = self else { return }
+            owner.recoverQueue.async { [weak owner] in owner?.recover() }
         }
     }
 
@@ -438,6 +458,9 @@ public final class DualTrackCapture: @unchecked Sendable {
     public private(set) var markers: [TimelineMarker] = []
     public private(set) var micSamples = 0
     public private(set) var systemSamples = 0
+    /// Gesetzt, wenn der Systemaudio-Tap beim Start fehlgeschlagen ist (z. B. fehlende Freigabe „Systemaudio aufnehmen“),
+    /// das Meeting aber dennoch sauber über das Mikrofon gestartet werden konnte.
+    public private(set) var systemUnavailableReason: String?
     /// Hot-Swap-Ereignisse je Spur (beliebiger Thread). Die gesunde Spur läuft dabei unverändert weiter.
     public var onRouteEvent: (@Sendable (CaptureRouteEvent) -> Void)?
     /// Ende des letzten Audios je Spur (Meeting-Sekunde) und ob nach einem Wechsel noch das erste neue Audio fehlt
@@ -452,16 +475,25 @@ public final class DualTrackCapture: @unchecked Sendable {
     }
 
     /// `session` muss vorher per Klick in `.recording` gewechselt sein.
+    /// Schlägt der Systemaudio-Tap fehl (z. B. fehlende Freigabe oder kein Ausgabegerät), startet das Meeting
+    /// dennoch sofort mit dem Mikrofon und meldet `systemUnavailableReason`, statt den Start komplett zu blockieren.
     public func start(session: MeetingSessionState) throws {
         guard session.isRecording else { throw MeetingSessionState.StartError.consentMissing }
         let clock = clock
+        systemUnavailableReason = nil
         wire(.system, interrupted: &system.onInterrupted, retry: &system.onRetry, reconnected: &system.onReconnected)
         wire(.microphone, interrupted: &mic.onInterrupted, retry: &mic.onRetry, reconnected: &mic.onReconnected)
-        try system.start { [weak self] s, host in
-            guard let self else { return }
-            let t = clock.seconds(hostTime: host)
-            self.systemSink.append(s, t: t)
-            self.arrived(.system, t: t, count: s.count)
+        var systemError: Error?
+        do {
+            try system.start { [weak self] s, host in
+                guard let self else { return }
+                let t = clock.seconds(hostTime: host)
+                self.systemSink.append(s, t: t)
+                self.arrived(.system, t: t, count: s.count)
+            }
+        } catch {
+            systemError = error
+            systemUnavailableReason = "\(error)"
         }
         do {
             try mic.start { [weak self] s, host in
@@ -475,7 +507,11 @@ public final class DualTrackCapture: @unchecked Sendable {
             throw error
         }
         lock.withLock {
-            markers.append(TimelineMarker(kind: .trackStarted, t: 0, detail: "Mikrofon + Systemaudio (Process Tap)"))
+            let micDetail = mic.usedVoiceProcessingFallback ? "Mikrofon (ohne Voice-Processing)" : "Mikrofon"
+            let detail = systemError == nil
+                ? "\(micDetail) + Systemaudio (Process Tap)"
+                : "\(micDetail) (Systemaudio nicht verfügbar)"
+            markers.append(TimelineMarker(kind: .trackStarted, t: 0, detail: detail))
         }
     }
 

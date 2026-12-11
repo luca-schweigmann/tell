@@ -1,13 +1,23 @@
 //! Spracherkennung hinter einem Trait. Die Standard-Engine ist `SherpaOnnxEngine` (Parakeet TDT 0.6B v3 INT8, Feature
-//! `sherpa`); `MockAsr` ersetzt sie in Tests, ohne native Bibliotheken.
+//! `sherpa`); wahlweise `CohereOnnxEngine` (Cohere Transcribe 2.0 Nano, Feature `cohere-onnx`, Auswahl in `select`).
+//! `MockAsr` ersetzt beide in Tests, ohne native Bibliotheken.
 
+#[cfg(feature = "cohere-onnx")]
+mod cohere;
 mod mock;
+mod select;
 #[cfg(feature = "sherpa")]
 mod sherpa;
 pub mod streaming;
 mod threads;
 
+#[cfg(feature = "cohere-onnx")]
+pub use cohere::{probe_runtime, runtime_candidates, runtime_file_name, CohereOnnxConfig, CohereOnnxEngine};
 pub use mock::MockAsr;
+pub use select::{
+    cohere_complete, cohere_files, load_engine, CohereMode, EngineSpec, Loaded, COHERE_BUILT, COHERE_FILES, COHERE_LANGUAGES, COHERE_MODEL_NAME, ENGINE_BUILT,
+    ENGINE_COHERE, ENGINE_PARAKEET,
+};
 pub use streaming::{stuck_decoders, Continued, DecodeGate, Early, Gated, SharedEngine, Watchdog};
 pub use threads::{auto_threads, physical_cores_from_cpuinfo, resolve_threads, MAX_AUTO_THREADS};
 #[cfg(feature = "sherpa")]

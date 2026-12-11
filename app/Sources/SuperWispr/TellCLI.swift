@@ -185,6 +185,7 @@ enum TellCLI {
         let instances = env.instances()
         let app = env.appStatus(!instances.isEmpty)
         let model = modelReport(env: env, loaded: app?.status.modelLoaded)
+        let asr = asrReport(env: env, settings: settings, app: app)
         let mic = micReport(env: env, settings: settings)
         let g = glossary(env).load()
         let snippets = snippetStore(env).active
@@ -204,6 +205,7 @@ enum TellCLI {
                     "defaultsDomain": env.domain],
             "permissions": perms,
             "model": model,
+            "asr": asr,
             "microphone": mic,
             "triggers": triggersJSON(t),
             "dictionary": ["terms": g.terms.count, "aliases": g.aliases.count],
@@ -225,6 +227,8 @@ enum TellCLI {
         }
         let modelName = model["name"] as? String
         lines.append("Sprachmodell: \(modelName ?? String("fehlt"))\((model["loaded"] as? Bool) == true ? ", geladen" : "")")
+        lines.append("Erkennung: \(asr["engine"] as? String ?? "?")\((asr["source"] as? String) == "app" ? "" : " (erwartet)")"
+                     + (settings.asrEngine == .cohereNano ? ", \(settings.cohereMode.rawValue), Sprache \(settings.cohereLanguage.rawValue)" : ""))
         let active = mic["active"] as? [String: Any]
         lines.append("Mikrofon: \(active?["name"] as? String ?? "keins") (\(active?["transport"] as? String ?? "?")), Auswahl \(mic["selection"] as? String ?? "auto")"
                      + ((mic["avoidedBluetooth"] as? Bool) == true ? ", Bluetooth gemieden" : ""))
@@ -258,6 +262,21 @@ enum TellCLI {
         let ctc = LocalSTT.ctcModelAvailable(at: models.appendingPathComponent(SuperWisprHome.ctcModelName, isDirectory: true))
         return ["available": complete != nil, "name": nul(complete?.lastPathComponent), "loaded": nul(loaded),
                 "vocabularyModel": ctc, "candidates": dirs.map(\.lastPathComponent)]
+    }
+
+    /// Aktive Erkennung: meldet die laufende App; sonst die nach Wahl, Modellen und macOS erwartete
+    @MainActor
+    static func asrReport(env: Env, settings: Settings, app: (status: TellAppStatus, fresh: Bool)?) -> [String: Any] {
+        let paths = CohereModelPaths(models: env.home.appendingPathComponent("models", isDirectory: true))
+        let expected = settings.asrEngine == .cohereNano
+            ? CohereSTT.backends(metal: paths.metalComplete, coreML: paths.coreMLComplete, metal4: CohereSTT.metal4Available).first?.statusName
+                ?? LocalSTT.parakeetName
+            : LocalSTT.parakeetName
+        let reported = app.flatMap { $0.fresh ? $0.status.asrEngine : nil }
+        return ["engine": reported ?? expected, "source": reported == nil ? "expected" : "app",
+                "selected": kebab(settings.asrEngine.rawValue), "mode": settings.cohereMode.rawValue,
+                "language": settings.cohereLanguage.rawValue,
+                "cohereModels": ["metal": paths.metalComplete, "coreml": paths.coreMLComplete]]
     }
 
     // MARK: doctor
@@ -329,6 +348,12 @@ enum TellCLI {
                                 fix: "Tell öffnen, das Modell lädt einmalig (danach offline)", command: openApp))
         }
 
+        if settings.asrEngine == .cohereNano, asrReport(env: env, settings: settings, app: app)["engine"] as? String == LocalSTT.parakeetName {
+            checks.append(Check(id: "asr.cohere", level: .warn, title: "Cohere gewählt, aber nicht aktiv: Parakeet erkennt",
+                                fix: "In Tell unter Einstellungen > Sprache das Cohere-Modell laden oder Parakeet wählen",
+                                command: "tell config set asr-engine parakeet"))
+        }
+
         let mic = micReport(env: env, settings: settings)
         let active = mic["active"] as? [String: Any]
         if active == nil {
@@ -390,6 +415,8 @@ enum TellCLI {
         var get: (Settings) -> Any
         /// Wert ist schon geprüft (Bool, Int oder einer der `choice`-Werte)
         var set: (Settings, Any) -> Void
+        /// auch speichern, wenn der Wert schon gilt (Standard hängt von der Umgebung ab, die Wahl soll bleiben)
+        var persistAlways = false
 
         var typeName: String {
             switch kind { case .bool: return "bool"; case .int: return "int"; case .choice: return "enum" }
@@ -419,6 +446,12 @@ enum TellCLI {
                          })
     }
 
+    static func persisting(_ key: ConfigKey) -> ConfigKey {
+        var k = key
+        k.persistAlways = true
+        return k
+    }
+
     @MainActor
     static var configKeys: [ConfigKey] {
         [
@@ -435,6 +468,9 @@ enum TellCLI {
             boolKey("show-menubar-icon", "Symbol in der Menüleiste", \.showMenuBarIcon),
             choiceKey("hud-anchor", "Position der Aufnahme-Pille", \.hudAnchor),
             choiceKey("model-polish", "Wer den Text poliert", \.polishEngine),
+            persisting(choiceKey("asr-engine", "Wer erkennt (Cohere fällt ohne Modell auf Parakeet zurück)", \.asrEngine)),
+            choiceKey("cohere-mode", "Cohere: bereinigt oder wörtlich", \.cohereMode),
+            choiceKey("cohere-language", "Cohere: Sprache, auto erkennt sie selbst", \.cohereLanguage),
             boolKey("expressive-voice", "Energie und Dehnung aus der Stimme übernehmen", \.expressiveVoice),
             boolKey("vocabulary-boost", "Fachbegriffe genauer erkennen", \.vocabularyBoost),
             boolKey("incognito", "Kein Verlauf, keine Audio-Dateien", \.incognitoMode),
@@ -514,10 +550,8 @@ enum TellCLI {
             let value = try validate(k, args[2])
             let before = k.get(settings)
             let changed = describe(before) != describe(value)
-            if changed {
-                k.set(settings, value)
-                env.notify(["config"])
-            }
+            if changed || k.persistAlways { k.set(settings, value) }
+            if changed { env.notify(["config"]) }
             let after = k.get(settings)
             return Output(json: ["key": k.name, "value": after, "previous": before, "changed": changed],
                           text: changed ? "\(k.name) = \(describe(after)) (vorher \(describe(before)))" : "\(k.name) = \(describe(after)) (unverändert)")
@@ -1044,6 +1078,8 @@ struct TellAppStatus: Codable, Equatable, Sendable {
     var tapActive: Bool
     var modelLoaded: Bool
     var micInUse: String?
+    /// wer gerade erkennt (`parakeet`, `cohere-nano-metal`, `cohere-nano-coreml`); fehlt bei älteren Versionen
+    var asrEngine: String? = nil
 
     static func url(home: URL) -> URL { home.appendingPathComponent("data/app-status.json") }
 

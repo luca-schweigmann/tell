@@ -240,7 +240,7 @@ struct MeetingsEmptyState: View {
                 .foregroundStyle(.tertiary)
                 .padding(.bottom, 4)
             Text("Noch keine Meetings").font(.system(size: 14, weight: .semibold))
-            Text("Tell schreibt erst mit, wenn du auf Starten klickst.")
+            Text("Klicke oben auf Neues Meeting. Tell schreibt erst mit, wenn du dort Starten klickst.")
                 .font(.system(size: 12.5))
                 .foregroundStyle(.secondary)
         }

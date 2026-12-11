@@ -51,6 +51,12 @@ enum LongBench {
         do {
             try await LocalSTT.shared.loadPreferred()
             print("Modell: \(await LocalSTT.shared.describe())")
+            // wie `--stt-batch`: nur mit `TELL_DEFAULTS_SUITE` folgt der Lauf der Erkennungs-Wahl dieser Suite
+            if ProcessInfo.processInfo.environment["TELL_DEFAULTS_SUITE"]?.isEmpty == false {
+                await LocalSTT.shared.useSettings(CohereConfig.headlessDefaults())
+                let backend = await LocalSTT.shared.prepareEngine()
+                print("Erkennung: \(backend?.statusName ?? LocalSTT.parakeetName)")
+            }
             print("Clips: \(clips.count), Varianten: \(variants.joined(separator: ", ")), Streaming ab \(StreamCut.startAfter / 16_000) s")
             _ = try await LatencyGate.stt([Int16](repeating: 0, count: 16_000), [])
             var rows: [String: [String]] = [:]
@@ -110,7 +116,7 @@ enum LongBench {
         let spec = SpeculativeASR(read: read, ready: { true },
                                   transcribe: { p, terms in try await LatencyGate.stt(p, terms) },
                                   clock: { virtualNow })
-        let stream = StreamingASR(read: read, ready: { true },
+        let stream = StreamingASR(read: read, ready: { await LocalSTT.shared.streamingReady },
                                   transcribe: { try await LocalSTT.shared.pieces(samples: $0) }, clock: { virtualNow })
         var run = Run()
         let cpu0 = cpuSeconds()

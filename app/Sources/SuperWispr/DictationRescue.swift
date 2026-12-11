@@ -10,6 +10,8 @@ enum RescueReason: String, Sendable, Equatable {
     case secureField
     /// ⌘V kam nachweislich nicht an (Feldwert unverändert)
     case notDelivered
+    /// Während des ersten Modell-Downloads diktiert und nach dem Laden automatisch nachgeholt
+    case modelWasLoading
 
     /// Bedienungshilfen und Verlauf (die Pille zeigt nur „Diktat gesichert“)
     var detail: String {
@@ -17,8 +19,50 @@ enum RescueReason: String, Sendable, Equatable {
         case .appSwitched: return "App gewechselt"
         case .secureField: return "Passwortfeld"
         case .notDelivered: return "Einfügen kam nicht an"
+        case .modelWasLoading: return "Nach Modellstart nachgeholt"
         }
     }
+}
+
+/// Merkt sich nicht-private Aufnahmen, die diktiert wurden, während das Sprachmodell beim Start noch lud.
+/// Sobald das Modell bereit ist, holt `AppController` sie automatisch nach (ohne in ein fremdes Fenster einzufügen).
+struct PendingModelCatchup: Sendable {
+    struct Item: Equatable, Sendable {
+        var url: URL
+        var app: String?
+        var mode: String
+        var queuedAt: Date
+    }
+
+    static let maxItems = 5
+    static let maxAge: TimeInterval = 600
+    private(set) var items: [Item] = []
+
+    var isEmpty: Bool { items.isEmpty }
+
+    mutating func enqueue(url: URL, app: String?, mode: String, now: Date = Date()) {
+        let key = url.standardizedFileURL
+        items.removeAll { $0.url.standardizedFileURL == key || now.timeIntervalSince($0.queuedAt) > Self.maxAge }
+        items.append(Item(url: key, app: app, mode: mode, queuedAt: now))
+        if items.count > Self.maxItems {
+            items.removeFirst(items.count - Self.maxItems)
+        }
+    }
+
+    mutating func takeEligible(now: Date = Date(),
+                               exists: (URL) -> Bool = { FileManager.default.fileExists(atPath: $0.path) },
+                               isDone: (URL) -> Bool = {
+                                   $0.lastPathComponent.hasSuffix(".done.wav")
+                                       || FileManager.default.fileExists(atPath: $0.deletingPathExtension().appendingPathExtension("done.wav").path)
+                               }) -> [Item] {
+        let all = items
+        items.removeAll()
+        return all.filter { item in
+            now.timeIntervalSince(item.queuedAt) <= Self.maxAge && exists(item.url) && !isDone(item.url)
+        }
+    }
+
+    mutating func clear() { items.removeAll() }
 }
 
 /// Geschützter Rettungs-Puffer für genau ein Diktat: nur im Speicher, nie in der Zwischenablage, bis der Nutzer es

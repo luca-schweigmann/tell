@@ -72,6 +72,12 @@ final class Settings: ObservableObject {
     /// Mikrofon warm halten, damit die erste Silbe nie fehlt (Bluetooth nie)
     @Published var preRoll: AudioCapture.PreRoll { didSet { if !isReloading { d.set(preRoll.rawValue, forKey: "preRoll") } } }
     @Published var vocabularyBoost: Bool { didSet { if !isReloading { d.set(vocabularyBoost, forKey: "vocabularyBoost") } } }
+    /// Erkennung: Parakeet oder Cohere 2.0 Nano. Nie gewählt: Cohere, sobald ein Cohere-Modell auf der Platte liegt.
+    @Published var asrEngine: ASREngine { didSet { if !isReloading { d.set(asrEngine.rawValue, forKey: ASREngine.defaultsKey) } } }
+    /// Nur Cohere: bereinigt (Standard) oder wörtlich
+    @Published var cohereMode: CohereTranscriptMode { didSet { if !isReloading { d.set(cohereMode.rawValue, forKey: CohereTranscriptMode.defaultsKey) } } }
+    /// Nur Cohere: automatisch (Standard) oder feste Sprache
+    @Published var cohereLanguage: CohereLanguage { didSet { if !isReloading { d.set(cohereLanguage.rawValue, forKey: CohereLanguage.defaultsKey) } } }
     /// Gewähltes Mikrofon als stabile CoreAudio-UID ("" = Systemstandard) + Name für „nicht angeschlossen“
     @Published var inputDeviceUID: String { didSet { if !isReloading { d.set(inputDeviceUID, forKey: AudioDevices.defaultsKey) } } }
     @Published var inputDeviceName: String { didSet { if !isReloading { d.set(inputDeviceName, forKey: "inputDeviceName") } } }
@@ -187,6 +193,10 @@ final class Settings: ObservableObject {
         autoLearn = d.object(forKey: "autoLearn") as? Bool ?? true
         expressiveVoice = d.object(forKey: "expressiveVoice") as? Bool ?? true
         vocabularyBoost = d.object(forKey: "vocabularyBoost") as? Bool ?? false
+        let cohere = CohereConfig.current(d)
+        asrEngine = cohere.engine
+        cohereMode = cohere.mode
+        cohereLanguage = cohere.language
         inputDeviceUID = d.string(forKey: AudioDevices.defaultsKey) ?? ""
         inputDeviceName = d.string(forKey: "inputDeviceName") ?? ""
         avoidBluetoothMic = d.object(forKey: AudioDevices.avoidBluetoothKey) as? Bool ?? true
@@ -242,6 +252,9 @@ final class Settings: ObservableObject {
         take("expressiveVoice", \.expressiveVoice)
         take("preRoll", \.preRoll)
         take("vocabularyBoost", \.vocabularyBoost)
+        take("asrEngine", \.asrEngine)
+        take("cohereMode", \.cohereMode)
+        take("cohereLanguage", \.cohereLanguage)
         take("inputDeviceUID", \.inputDeviceUID)
         take("inputDeviceName", \.inputDeviceName)
         take("avoidBluetoothMic", \.avoidBluetoothMic)

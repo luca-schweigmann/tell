@@ -18,6 +18,8 @@ default = []
 # Spracherkennung (Parakeet über sherpa-onnx). Die statischen Bibliotheken gibt es nur für MSVC: Release-Builds laufen
 # mit `--target x86_64-pc-windows-msvc --features sherpa`, der GNU-Target dient nur der Kompilier-Prüfung unter Linux.
 sherpa = ["tell-core/sherpa"]
+# Cohere Transcribe 2.0 Nano als wählbare Erkennung (`asr-engine`); braucht zur Laufzeit `onnxruntime.dll` neben `tell.exe`
+cohere-onnx = ["tell-core/cohere-onnx"]
 # Nur für Prüfbauten (package-smoke, zero-admin-e2e): erlaubt `TELL_UPDATE_URL` und `win-update --feed`. Release-Fassungen
 # laden ausschließlich von der festen Adresse.
 test-update-feed = []

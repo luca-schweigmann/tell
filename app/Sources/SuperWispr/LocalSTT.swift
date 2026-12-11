@@ -2,7 +2,8 @@ import FluidAudio
 import Foundation
 import TellCore
 
-/// Spracherkennung direkt in der App: Parakeet TDT v3 (25 Sprachen) auf der Neural Engine via FluidAudio.
+/// Spracherkennung direkt in der App: Parakeet TDT v3 (25 Sprachen) auf der Neural Engine via FluidAudio, auf Wunsch
+/// Cohere Transcribe 2.0 Nano (`CohereSTT`). Parakeet bleibt immer der Rückfall.
 /// Modelle liegen auf der internen SSD unter `<home>/models/<name>` und werden mit `AsrModels.loadLocal`
 /// genau aus diesem Ordner geladen: kein FluidAudio-Cache, keine externe Platte. Nur wenn dort noch gar kein
 /// Modell liegt (erster Start auf einem fremden Mac), lädt `loadOrDownload` Parakeet v3 einmalig dorthin.
@@ -45,7 +46,11 @@ actor LocalSTT {
         /// Sprach-Gate hat zugemacht: Grund + verworfener Text (nur Diagnose)
         var gated: String?
         var gatedText: String?
+        /// wer erkannt hat: `parakeet`, `cohere-nano-metal` oder `cohere-nano-coreml`
+        var engine = LocalSTT.parakeetName
     }
+
+    static let parakeetName = "parakeet"
 
     private var asr: AsrManager?
     /// Geladenes Modell aus dem Ladetor (abseits des Actors geladen)
@@ -60,7 +65,74 @@ actor LocalSTT {
     private(set) var modelDir: URL?
     private(set) var loadMs: Double = 0
 
-    var isReady: Bool { asr != nil }
+    /// Parakeet geladen, oder Cohere gewählt und geladen
+    var isReady: Bool {
+        get async {
+            if asr != nil { return true }
+            guard engineConfig().engine == .cohereNano else { return false }
+            return await cohere.loadedBackend != nil
+        }
+    }
+
+    // MARK: Wahl der Erkennung
+
+    /// Woher die Wahl kommt. Standard: Parakeet (Benches, Selftest); App und Probe rufen `useSettings`.
+    private var engineConfig: @Sendable () -> CohereConfig = { .parakeet }
+    private var cohere: any CohereRecognizing = CohereSTT.shared
+    /// Warum das letzte Cohere-Diktat bei Parakeet landete (nil = keins)
+    private(set) var cohereFallback: String?
+
+    func configure(engine: @escaping @Sendable () -> CohereConfig, cohere recognizer: any CohereRecognizing = CohereSTT.shared) {
+        engineConfig = engine
+        cohere = recognizer
+    }
+
+    /// App und Headless-Probe: Erkennung nach den Einstellungen (`UserDefaults` ist threadsicher)
+    func useSettings(_ defaults: UserDefaults = .standard) {
+        nonisolated(unsafe) let d = defaults
+        configure(engine: { CohereConfig.current(d) })
+    }
+
+    var config: CohereConfig { engineConfig() }
+
+    /// Gewählte Erkennung bereitmachen (Cohere laden bzw. freigeben). nil = Parakeet arbeitet.
+    @discardableResult
+    func prepareEngine() async -> CohereBackend? {
+        let shared = cohere as? CohereSTT
+        guard engineConfig().engine == .cohereNano else { await shared?.unload(); return nil }
+        do { _ = try await shared?.prepare() } catch { cohereFallback = error.localizedDescription }
+        return await cohere.loadedBackend
+    }
+
+    /// Streaming langer Diktate braucht Wortzeiten: Parakeet immer, Cohere nur auf Metal mit `alignment.json`
+    var streamingReady: Bool {
+        get async {
+            if engineConfig().engine == .cohereNano, await cohere.loadedBackend != nil { return await cohere.hasWordTimes }
+            return asr != nil
+        }
+    }
+
+    /// Cohere-Durchgang; nil = Parakeet übernimmt (kein Modell, Ladefehler, Frist, Fehler, leer)
+    private func cohereOutput(_ samples: [Float], _ config: CohereConfig) async -> Output? {
+        guard !samples.isEmpty else { return nil }
+        do {
+            let r = try await cohere.recognize(samples, config: config,
+                                               loadTimeout: asr == nil ? Self.loadTimeout : CohereSTT.loadPatience)
+            let text = r.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { throw CohereSTT.Failure.empty }
+            var out = Output(text: text, ms: r.ms)
+            out.engine = r.backend.statusName
+            let timed = CohereSTT.timedPieces(text: text, words: r.words)
+            out.pieces = timed.pieces
+            out.tokens = timed.times.map { (start: $0.start, end: $0.end, conf: Float(0)) }
+            cohereFallback = nil
+            return out
+        } catch {
+            cohereFallback = error.localizedDescription
+            NSLog("Tell: %@, Parakeet übernimmt", error.localizedDescription)
+            return nil
+        }
+    }
 
     /// Pflichtdateien eines Parakeet-v3-Ordners (Ultra hat denselben Vertrag).
     static let requiredFiles = ["Preprocessor.mlmodelc", "Encoder.mlmodelc", "Decoder.mlmodelc",
@@ -166,7 +238,8 @@ actor LocalSTT {
             if asr == nil {
                 asr = loaded.asr
                 modelDir = loaded.dir
-                _ = try? await transcribe(samples: [Float](repeating: 0, count: 16_000), gate: .off)  // ANE-Pipeline anwärmen
+                var state = TdtDecoderState.make(decoderLayers: await loaded.asr.decoderLayerCount)
+                _ = try? await loaded.asr.transcribe([Float](repeating: 0, count: 16_000), decoderState: &state, language: .german)  // ANE-Pipeline anwärmen
                 loadMs = Date().timeIntervalSince(loaded.started) * 1000
             }
             lastError = nil
@@ -185,10 +258,18 @@ actor LocalSTT {
     enum Gate: Sendable { case off, full, postOnly }
 
     func transcribe(samples: [Float], boostTerms: [String] = [], gate: Gate = SpeechGate.enabled ? .full : .off) async throws -> Output {
-        guard let asr else { throw STTError.notReady }
+        let config = engineConfig()
+        let useCohere = config.engine == .cohereNano
+        if !useCohere, asr == nil { throw STTError.notReady }
         if gate == .full, let reason = SpeechGate.pre(samples) {
             var o = Output(text: "", ms: 0); o.gated = reason; return o
         }
+        if useCohere, var out = await cohereOutput(samples, config) {
+            // Vokabel-Boosting rechnet mit Parakeets Wortzeiten, bei Cohere greift nur das Wörterbuch danach
+            if !boostTerms.isEmpty { out.boostSkipped = "Cohere" }
+            return out
+        }
+        guard let asr else { throw STTError.notReady }
         var state = TdtDecoderState.make(decoderLayers: await asr.decoderLayerCount)
         let t = Date()
         let r = try await asr.transcribe(samples, decoderState: &state, language: .german)
@@ -230,11 +311,16 @@ actor LocalSTT {
             out.boostSkipped = "zu lang"
         }
         out.text = out.text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if gate != .off, let reason = SpeechGate.post(text: out.text, confidence: r.confidence) {
+        if gate != .off, let reason = Self.postGate(out) {
             out.gatedText = out.text; out.text = ""; out.gated = reason
         }
         out.ms = Date().timeIntervalSince(t) * 1000
         return out
+    }
+
+    /// Nachprüfung des Sprach-Gates über Parakeets Konfidenz. Cohere liefert keine (0): dort zählt nur die Pegelprüfung.
+    static func postGate(_ out: Output) -> String? {
+        out.engine == parakeetName ? SpeechGate.post(text: out.text, confidence: out.confidence) : nil
     }
 
     // MARK: Vokabel-Boosting
@@ -403,8 +489,10 @@ actor LocalSTT {
 
     /// Hält die Neural-Engine-Pipeline warm (alle paar Minuten 0,5 s Stille).
     func keepWarm() async {
-        guard asr != nil else { return }
-        _ = try? await transcribe(samples: [Float](repeating: 0, count: 8_000), gate: .off)
+        if engineConfig().engine == .cohereNano { await cohere.warmUp() }
+        guard let asr else { return }
+        var state = TdtDecoderState.make(decoderLayers: await asr.decoderLayerCount)
+        _ = try? await asr.transcribe([Float](repeating: 0, count: 8_000), decoderState: &state, language: .german)
     }
 
     static func floats(_ pcm: [Int16]) -> [Float] { pcm.map { Float($0) / 32768 } }

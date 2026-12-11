@@ -184,6 +184,18 @@ Skripte senden keine Tasten in echte Programme und hören kein Mikrofon ab. Das 
 10. Pille bei 100 % und 150 % Skalierung und auf zwei Monitoren: scharf, nimmt nie den Fokus, ziehen und werfen dockt an
     einer Ecke bzw. Mitte an, × bei Hover bricht ab. Taskleiste hell/dunkel umstellen: Tray-Symbol wechselt die Farbe.
 
+## Cohere Transcribe 2.0 Nano (optional)
+
+Ein Build mit `--features sherpa,cohere-onnx` kann statt Parakeet **Cohere Transcribe 2.0 Nano** rechnen
+(`tell.exe config set asr-engine cohere-nano`, danach Tell neu starten). Dafür braucht es `onnxruntime.dll` (x64, offizielles
+Release von `microsoft/onnxruntime`) neben `tell.exe` oder in `<Datenordner>\runtime\` und das entpackte Modell in
+`<Datenordner>\models\cohere-transcribe-2.0-nano-onnx\` (Einrichtung: `../README.md`). Fehlt etwas, erkennt Tell weiter mit
+Parakeet; `tell.exe win-selftest` und `tell.exe doctor` nennen den Grund. Die ausgelieferten Pakete enthalten Cohere
+**noch nicht**, und unter echtem Windows ist es noch nicht gelaufen (nur Kompilier-Prüfung `x86_64-pc-windows-gnu`).
+
+**Lizenz:** Cohere Transcribe 2.0 Nano © Cohere Labs, Apache 2.0; ONNX-Konvertierung von `whisperian` und `Masterx`
+(Apache 2.0). Wer das Modell mitliefert, legt `LICENSE` und `NOTICE.md` aus dem Bundle bei.
+
 ## Bekannte Grenzen
 
 - Die Deinstallation lässt `%LocalAppData%\TellData` (Verlauf, Glossar, Modell) stehen; wer alles entfernen will, löscht

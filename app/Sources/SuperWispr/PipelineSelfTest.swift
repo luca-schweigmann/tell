@@ -123,6 +123,32 @@ enum PipelineSelfTest {
                    out.kind == .sttFailed(LocalSTT.STTError.notReady.localizedDescription) && r.pasted.isEmpty && r.audioKept
                    && out.hudMessage == "Aufnahme gesichert – im Menü erneut umwandeln", "\(out.kind)")
         }
+        // 2c) Warteschlange für Diktate während des Erststarts (Nachholen nach Modellstart, Dedup, Limit 5, Verfall 10 min)
+        do {
+            var q = PendingModelCatchup()
+            let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+            for i in 0..<7 {
+                q.enqueue(url: URL(fileURLWithPath: "/tmp/rec-\(i).wav"), app: "com.apple.Notes", mode: "notes",
+                          now: t0.addingTimeInterval(Double(i)))
+            }
+            q.enqueue(url: URL(fileURLWithPath: "/tmp/rec-6.wav"), app: "com.apple.Notes", mode: "notes",
+                      now: t0.addingTimeInterval(10))
+            let capped = q.items.map(\.url.lastPathComponent)
+            let taken = q.takeEligible(
+                now: t0.addingTimeInterval(20),
+                exists: { $0.lastPathComponent != "rec-3.wav" },
+                isDone: { $0.lastPathComponent == "rec-4.wav" }
+            ).map(\.url.lastPathComponent)
+            q.enqueue(url: URL(fileURLWithPath: "/tmp/old.wav"), app: nil, mode: "standard", now: t0)
+            let expired = q.takeEligible(now: t0.addingTimeInterval(PendingModelCatchup.maxAge + 1),
+                                         exists: { _ in true }, isDone: { _ in false })
+            report("Erststart-Warteschlange: Dedup, max. 5, überspringt fehlende/erledigte und abgelaufene Dateien",
+                   capped == ["rec-2.wav", "rec-3.wav", "rec-4.wav", "rec-5.wav", "rec-6.wav"]
+                   && taken == ["rec-2.wav", "rec-5.wav", "rec-6.wav"]
+                   && expired.isEmpty
+                   && RescueReason.modelWasLoading.detail == "Nach Modellstart nachgeholt",
+                   "capped=\(capped) taken=\(taken)")
+        }
         // 3) Neural Engine hängt über die Frist: Abbruch statt ewig warten, Aufnahme bleibt
         do {
             let r = Rig()

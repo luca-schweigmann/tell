@@ -158,18 +158,13 @@ impl AsrEngine for MissingEngine {
     }
 }
 
-#[cfg(feature = "sherpa")]
+/// Erkennung nach Einstellung `asr-engine`; fehlt für Cohere etwas, übernimmt Parakeet (`tell_core::asr::load_engine`)
 fn load_engine(layout: &Layout, config: &Config) -> Result<SharedEngine, String> {
-    use tell_core::asr::{SherpaConfig, SherpaOnnxEngine};
-    let dir = paths::model_dir(layout, &config.string("model-dir"), &config.string("model"), &|p| p.exists());
-    let mut sc = SherpaConfig::new(&dir);
-    sc.num_threads = tell_core::asr::auto_threads(config.int("num-threads"));
-    SherpaOnnxEngine::new(&sc).map(|e| Arc::new(e) as SharedEngine).map_err(|e| e.to_string())
-}
-
-#[cfg(not(feature = "sherpa"))]
-fn load_engine(_layout: &Layout, _config: &Config) -> Result<SharedEngine, String> {
-    Err("dieser Build enthält keine Spracherkennung".into())
+    let loaded = tell_core::asr::load_engine(&selftest::engine_spec(layout, config)).map_err(|e| e.to_string())?;
+    if let Some(note) = &loaded.fallback {
+        log(&layout.home, note);
+    }
+    Ok(loaded.engine)
 }
 
 /// Die geladene Erkennung, auch für die Vorab-Erkennung im Tasten-Thread (`None`, solange sie lädt)

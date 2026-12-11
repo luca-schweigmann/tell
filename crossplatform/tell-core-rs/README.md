@@ -14,6 +14,7 @@ Crate ist der Rust-Port der Nachbearbeitung plus alles, was auf Linux/Windows pl
 | `pipeline` | Nachbearbeitung + Snippet-Ersetzung auf dem fertigen Text |
 | `recorder`, `wav` | `SafeRecorder` und `RecordingStore`: Audio sofort auf Platte, Kopf nach jedem Block gültig, Text vor dem Einfügen gespeichert, `recover()` |
 | `asr` | Trait `AsrEngine`, `MockAsr`, `transcribe_long` (stückweise bei langen Aufnahmen), `SherpaOnnxEngine` hinter Feature `sherpa` (Parakeet TDT 0.6B v3, INT8 oder FP32 je nach Ordnerinhalt, `nemo_transducer`, greedy, `num_threads` Standard 6, Stücke ≤ 30 s mit Schnitt im leisesten 100-ms-Fenster der letzten 5 s) |
+| `asr` (Feature `cohere-onnx`) | `CohereOnnxEngine`: Cohere Transcribe 2.0 Nano, wählbar über `asr-engine`, mit Rückfall auf Parakeet (`../README.md`) |
 | `platform` | Traits `TextInjector`, `GlobalHotkey`, `MicSource`; Linux: `WtypeInjector` (wl-copy + wtype, Zwischenablage-Guard), `XdotoolInjector`, Backend-Erkennung (Hyprland / Wayland-Portal / X11), `HyprlandHotkey` (`hyprctl keyword bind/bindr`) + Trigger-Socket, `PactlMicSource`; Windows: `WindowsHotkey` (`WH_KEYBOARD_LL`) und `WindowsInjector` (`SendInput`, `KEYEVENTF_UNICODE`) unter `cfg(windows)`; alle Befehle laufen über den injizierbaren `CommandRunner` |
 | `config`, `home`, `cli` | Konfiguration (`config.json`), Datenordner, Agent-CLI |
 
@@ -36,7 +37,7 @@ tell mic list | set <id|auto>
 tell dictionary list | add <term> [--heard <phrase>] | remove <term> [--alias]
 tell snippet list | add <trigger> <text> | remove <id|trigger>
 tell postprocess --text "…" [--no-glossary] [--no-snippets]
-tell transcribe <wav> [--threads N]                             (nur mit --features sherpa)
+tell transcribe <wav> [--threads N]                             (nur mit --features sherpa oder cohere-onnx)
 ```
 
 **`tell history`** (Parität zu Tell macOS `tell history` und MCP `tell_search_dictations`, Kern in `src/history.rs`): liest nur lesend die
@@ -57,7 +58,8 @@ Erfolg und Fehler:
 
 Konfigurationsschlüssel (Standard): `avoid-bluetooth-mic` (`true`), `pre-roll` (ms, `300`), `auto-learn` (`true`),
 `hud-anchor` (`topCenter`; `topLeft|topCenter|topRight|bottomLeft|bottomCenter|bottomRight`), `model`, `model-dir`,
-`num-threads` (`0` = physische Kerne, höchstens 8), `mic`, `paste-chord`, `restore-clipboard`, `paste-restore-delay` (ms, `650`), `trigger.primary` (`rightalt`), `trigger.secondary`, `trigger.appshot`.
+`num-threads` (`0` = physische Kerne, höchstens 8), `asr-engine` (`parakeet|cohere-nano`), `cohere-mode` (`clean|verbatim`),
+`cohere-language` (`auto` oder ISO-Code), `mic`, `paste-chord`, `restore-clipboard`, `paste-restore-delay` (ms, `650`), `trigger.primary` (`rightalt`), `trigger.secondary`, `trigger.appshot`.
 Tastenkombinationen: `rightalt`, `ctrl+alt+space`, `super+shift+d` …; `none` schaltet secondary/appshot ab.
 
 `doctor --json` liefert: `ok`, `os`, `arch`, `backend` (`kind`: `hyprland|wayland_portal|x11|windows|unsupported`), `model`
@@ -77,6 +79,9 @@ TC=$(rustup +stable which rustc | xargs dirname); PATH="$TC:$PATH" "$TC/cargo" c
 # echter Build mit Spracherkennung (lädt die sherpa-onnx-Bibliothek beim Build von GitHub, statisch gelinkt, ~41 MB)
 cargo build --release --features sherpa
 TELL_HOME=/pfad tell config set model v3-fp32 && tell transcribe clip.wav --json
+# zusätzlich wählbar: Cohere Transcribe 2.0 Nano (ONNX Runtime wird zur Laufzeit geladen)
+cargo build --release --features sherpa,cohere-onnx
+cargo test --features cohere-onnx --lib
 # Feature sherpa nur typprüfen, ohne die native Bibliothek zu laden:
 SHERPA_ONNX_LIB_DIR=$(mktemp -d) cargo check --features sherpa
 ```

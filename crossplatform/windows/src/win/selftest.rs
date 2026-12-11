@@ -49,6 +49,22 @@ fn add(checks: &mut Vec<Check>, name: &'static str, required: bool, result: Resu
     push(checks, name, required, result.into());
 }
 
+/// Erkennung nach den Einstellungen: Modellordner wie in der App, Cohere unter `models/`, ONNX Runtime neben `tell.exe`
+/// oder in `<home>/runtime`
+pub(super) fn engine_spec(layout: &Layout, config: &Config) -> tell_core::asr::EngineSpec {
+    use tell_core::asr::{CohereMode, EngineSpec, COHERE_MODEL_NAME};
+    let exists = |p: &std::path::Path| p.exists();
+    EngineSpec {
+        engine: config.string("asr-engine"),
+        parakeet_dir: paths::model_dir(layout, &config.string("model-dir"), &config.string("model"), &exists),
+        cohere_dir: paths::model_dir(layout, "", COHERE_MODEL_NAME, &exists),
+        runtime: layout.home.join("runtime").join("onnxruntime.dll"),
+        threads: tell_core::asr::auto_threads(config.int("num-threads")),
+        language: config.string("cohere-language"),
+        mode: CohereMode::parse(&config.string("cohere-mode")),
+    }
+}
+
 fn home_writable(layout: &Layout) -> Result<String, String> {
     std::fs::create_dir_all(&layout.home).map_err(|e| format!("{}: {e}", layout.home.display()))?;
     let probe = layout.home.join(".tell-selftest");
@@ -159,6 +175,10 @@ pub fn run(layout: &Layout, json_out: bool) -> (i32, String) {
         if tell_core::asr::model_complete(&model_dir) { Ok(model_dir.display().to_string()) } else { Err(format!("fehlt oder unvollständig: {}", model_dir.display())) },
     );
     add(&mut checks, "speech_engine", false, if cfg!(feature = "sherpa") { Ok("sherpa-onnx".into()) } else { Err("dieser Build enthält keine Spracherkennung (Feature sherpa)".into()) });
+    let spec = engine_spec(layout, &config);
+    if spec.wants_cohere() {
+        add(&mut checks, "cohere", false, spec.cohere_problem().map_or_else(|| Ok(spec.cohere_dir.display().to_string()), |why| Err(format!("Rückfall auf Parakeet: {why}"))));
+    }
     add(&mut checks, "package", false, update::installed_version().map(|v| format!("Velopack-Paket {v}")).ok_or_else(|| "läuft nicht aus einem Velopack-Paket".into()));
 
     // Eine übersprungene nötige Prüfung ist nicht bestanden: der Selbsttest ist dann nicht grün.

@@ -392,7 +392,11 @@ struct MeetingNoticeArea: View {
                 if n.role == .me { state.mainSection = .general } else { Self.openSoundSettings() }
             }
         } else if let p = meetings.problem {
-            MeetingNoticeLine(icon: "exclamationmark.circle", text: p, urgent: true)
+            let settingsAction = Self.settingsAction(for: p)
+            MeetingNoticeLine(icon: "exclamationmark.circle", text: p, urgent: true,
+                              action: settingsAction?.title, perform: settingsAction?.open ?? {})
+        } else if !meetings.isRecording && !meetings.isFinished && !state.sttReady && !state.previewMeetings {
+            MeetingNoticeLine(icon: "waveform", text: "Sprachmodell wird geladen … gleich kannst du starten.", urgent: false)
         } else if let d = meetings.diskNotice {
             MeetingNoticeLine(icon: "internaldrive", text: d.text, urgent: d.urgent)
         } else if case .failed(let e) = meetings.exportState {
@@ -402,6 +406,24 @@ struct MeetingNoticeArea: View {
 
     static func openSoundSettings() {
         if let u = URL(string: "x-apple.systempreferences:com.apple.Sound-Settings.extension") { NSWorkspace.shared.open(u) }
+    }
+
+    private static func settingsAction(for problem: String) -> (title: String, open: () -> Void)? {
+        if problem.contains("Systemaudio") {
+            return ("Systemeinstellungen", {
+                if let u = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
+                    NSWorkspace.shared.open(u)
+                }
+            })
+        }
+        if problem.contains("Mikrofon") {
+            return ("Systemeinstellungen", {
+                if let u = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone") {
+                    NSWorkspace.shared.open(u)
+                }
+            })
+        }
+        return nil
     }
 }
 

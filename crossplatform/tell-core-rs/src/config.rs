@@ -52,6 +52,9 @@ pub fn defs() -> Vec<KeyDef> {
         KeyDef { key: "pill-style", ty: ValueType::Enum { values: PILL_STYLES.to_vec() }, default: json!("compact"), description: "Form der Aufnahme-Pille (compact 32 pt, sculpted 38 pt, ambient 40 pt mit Unterlicht)" },
         KeyDef { key: "model", ty: ValueType::String, default: json!(crate::asr::PARAKEET_MODEL_NAME), description: "Spracherkennungs-Modell (Ordnername unter models/)" },
         KeyDef { key: "model-dir", ty: ValueType::String, default: json!(""), description: "Modellordner (leer = <home>/models/<model>)" },
+        KeyDef { key: "asr-engine", ty: ValueType::Enum { values: vec![crate::asr::ENGINE_PARAKEET, crate::asr::ENGINE_COHERE] }, default: json!(crate::asr::ENGINE_PARAKEET), description: "Erkennung: parakeet oder cohere-nano (fehlt Cohere, übernimmt Parakeet)" },
+        KeyDef { key: "cohere-mode", ty: ValueType::Enum { values: vec!["clean", "verbatim"] }, default: json!("clean"), description: "Cohere: clean (ohne Versprecher) oder verbatim (wie gesprochen)" },
+        KeyDef { key: "cohere-language", ty: ValueType::Enum { values: crate::asr::COHERE_LANGUAGES.to_vec() }, default: json!("auto"), description: "Cohere: Sprache (auto oder ISO-Code)" },
         KeyDef { key: "num-threads", ty: ValueType::Int { min: 0, max: 64 }, default: json!(0), description: "CPU-Threads der Erkennung (0 = automatisch: physische Kerne, höchstens 8)" },
         KeyDef { key: "mic", ty: ValueType::String, default: json!(""), description: "Gewähltes Mikrofon (leer = automatisch)" },
         KeyDef { key: "paste-chord", ty: ValueType::Enum { values: vec!["ctrl-v", "ctrl-shift-v", "shift-insert"] }, default: json!("ctrl-v"), description: "Einfügen-Taste (Linux/Wayland)" },
@@ -229,6 +232,22 @@ mod tests {
         assert!(!again.bool("avoid-bluetooth-mic"));
         assert_eq!(again.string("trigger.secondary"), "ctrl+alt+space");
         assert!(!again.get("num-threads").unwrap().is_default);
+    }
+
+    #[test]
+    fn asr_engine_keys_are_optional_in_old_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("config.json");
+        std::fs::write(&p, r#"{"num-threads": 4}"#).unwrap();
+        let mut c = Config::load(&p);
+        assert_eq!((c.string("asr-engine").as_str(), c.string("cohere-mode").as_str(), c.string("cohere-language").as_str()), ("parakeet", "clean", "auto"));
+        c.set("asr-engine", "cohere-nano").unwrap();
+        c.set("cohere-mode", "verbatim").unwrap();
+        c.set("cohere-language", "de").unwrap();
+        assert!(c.set("cohere-language", "xx").is_err());
+        assert!(c.set("asr-engine", "whisper").is_err());
+        let again = Config::load(&p);
+        assert_eq!((again.string("asr-engine").as_str(), again.int("num-threads")), ("cohere-nano", 4));
     }
 
     #[test]

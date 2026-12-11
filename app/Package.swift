@@ -6,16 +6,29 @@ let package = Package(
     platforms: [.macOS(.v14)],
     dependencies: [
         // Parakeet TDT v3 auf der Neural Engine (CoreML), ~55 MB RAM statt 1,6 GB in MLX
-        .package(url: "https://github.com/FluidInference/FluidAudio.git", exact: "0.18.3"),
+        .package(url: "https://github.com/FluidInference/FluidAudio.git", exact: "0.18.6"),
         // Auto-Update; startet nur im öffentlichen Build mit Feed und EdDSA-Schlüssel (Updater.swift)
         .package(url: "https://github.com/sparkle-project/Sparkle.git", exact: "2.10.1"),
         // AppKit-freier Kern (auch für Tell iOS und Tell Meetings)
         .package(path: "../TellCore"),
     ],
     targets: [
+        // Cohere Transcribe 2.0 Nano auf Metal, vendored (MIT, Resources/Licenses/CohereMetal-LICENSE.txt) aus
+        // github.com/bradleyfarquharson/cohere-metal, Commit 03ee5b8c0597c8bd414875944ddacbac96985d58 (nur das
+        // Bibliotheks-Target ohne die Bench-/Kalibrier-Dateien Probe, Engine+Calibrate und Audio). Änderungen:
+        // Kernel-Quellen über `KernelSource` statt `Bundle.module`, macOS-15-Guard in `NeuralEncoder`,
+        // zwei Fehlertexte sagen „ANE“ (Design-Lint).
+        // Die Metal-4-Kernel laufen ab macOS 26 (`GPU.init` prüft), das Paket baut weiter für macOS 14.
+        .target(
+            name: "CohereMetal",
+            path: "Sources/CohereMetal",
+            resources: [.copy("Kernels.metal"), .copy("Alignment.metal"), .copy("Compact.metal")],
+            swiftSettings: [.swiftLanguageMode(.v5)]
+        ),
         .executableTarget(
             name: "SuperWispr",
             dependencies: [
+                "CohereMetal",
                 .product(name: "FluidAudio", package: "FluidAudio"),
                 .product(name: "Sparkle", package: "Sparkle"),
                 .product(name: "TellCore", package: "TellCore"),

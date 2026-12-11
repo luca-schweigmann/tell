@@ -13,6 +13,12 @@ protocol MeetingCapture: AnyObject {
     var markers: [TimelineMarker] { get }
     /// Gerätewechsel je Spur (P0 #2), beliebiger Thread
     var onRouteEvent: (@Sendable (CaptureRouteEvent) -> Void)? { get set }
+    /// Optionaler Grund, falls Systemaudio beim Start fehlte und das Meeting nur mit Mikrofon läuft.
+    var systemUnavailableReason: String? { get }
+}
+
+extension MeetingCapture {
+    var systemUnavailableReason: String? { nil }
 }
 
 @available(macOS 14.2, *)
@@ -156,6 +162,8 @@ final class MeetingsController: ObservableObject {
 
     // MARK: Abhängigkeiten (im Selftest und Render ersetzt)
     var transcribe: Transcribe = { _ in "" }
+    /// Wird direkt vor `makeCapture` aufgerufen (z. B. um den ruhenden Diktat-Vorpuffer kurz zu schließen).
+    var onWillStartCapture: (() -> Void)?
     var makeCapture: MakeCapture = MeetingsController.liveCapture
     var now: () -> Date = Date.init
     var archiveStore = MeetingArchive()
@@ -660,6 +668,7 @@ final class MeetingsController: ObservableObject {
         systemSink = MeteredSink(MeetingLevelTap(systemSink, level: systemLevel, clock: monotonic), meter: sMeter, clock: monotonic)
         let cap: any MeetingCapture
         do {
+            onWillStartCapture?()
             cap = try makeCapture(micSink, systemSink)
             cap.onRouteEvent = { [weak self] e in Task { @MainActor in self?.handleRoute(e) } }
             try cap.start(session: s)
@@ -682,7 +691,7 @@ final class MeetingsController: ObservableObject {
         micHealth = .ok; systemHealth = .ok
         liveSignal = false
         callSilent = false
-        problem = nil
+        problem = cap.systemUnavailableReason.map { Self.describeSystemUnavailable($0) }
         videoInfo = nil
         videoState = .off
         videoChoices = []
@@ -1717,7 +1726,15 @@ final class MeetingsController: ObservableObject {
         let text = "\(error)"
         if text.contains("Process Tap") { return "Systemaudio fehlt. Erlaube Tell die Systemaudioaufnahme in den Datenschutz-Einstellungen." }
         if text.contains("561017449") || text.lowercased().contains("microphone") { return "Mikrofon ist nicht freigegeben." }
+        if text.contains("-10875") { return "Mikrofon konnte nicht geöffnet werden. Prüfe dein Eingangsgerät in den Einstellungen." }
         return "Aufnahme ging nicht: \(error.localizedDescription)"
+    }
+
+    static func describeSystemUnavailable(_ raw: String) -> String {
+        if raw.contains("Process Tap") {
+            return "Nur Mikrofon aktiv. Systemaudio ist noch nicht erlaubt."
+        }
+        return "Nur Mikrofon aktiv. Systemaudio konnte nicht geöffnet werden."
     }
 }
 

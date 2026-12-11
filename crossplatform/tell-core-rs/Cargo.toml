@@ -17,6 +17,8 @@ path = "src/main.rs"
 default = []
 # Parakeet TDT 0.6B v3 INT8 über sherpa-onnx (k2-fsa). Braucht die native Bibliothek; Default-Build/Tests nicht.
 sherpa = ["dep:sherpa-onnx"]
+# Cohere Transcribe 2.0 Nano (ONNX). Die ONNX Runtime wird zur Laufzeit geladen (nichts zu linken, verträgt sich mit `sherpa`).
+cohere-onnx = ["dep:ort", "dep:rustfft", "dep:tokenizers"]
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
@@ -27,6 +29,10 @@ fancy-regex = "0.16"
 regex = "1"
 sha2 = "0.10"
 sherpa-onnx = { version = "2.0.3", optional = true }
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic"], optional = true }
+rustfft = { version = "6", optional = true }
+# reines Rust: `fancy-regex` statt der C-Bibliothek Oniguruma
+tokenizers = { version = "0.23", default-features = false, features = ["fancy-regex"], optional = true }
 
 [target.'cfg(unix)'.dependencies]
 base64 = "0.22"

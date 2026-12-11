@@ -45,6 +45,7 @@ enum SelfTest {
         testNativeOnly()
         EarnedInvitationSelfTest.run(report: report)
         await TellCLISelfTest.run(report: report)
+        await CohereSelfTest.run(report: report)
         await OnboardingSelfTest.run(report: report)
         await ClipsSelfTest.run(report: report)
         await Wave1SelfTest.run(report: report)

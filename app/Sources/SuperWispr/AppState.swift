@@ -223,6 +223,29 @@ final class AppState: ObservableObject {
     var onDownloadCtcModel: () -> Void = {}
     var onGlossaryChanged: () -> Void = {}
 
+    // MARK: Cohere Transcribe 2.0 Nano
+
+    /// Ein Cohere-Modell liegt auf der Platte (Metal ab macOS 26 oder CoreML)
+    @Published var cohereInstalled = AppState.cohereUsableNow
+    /// Geladener Cohere-Weg (nil = Parakeet arbeitet)
+    @Published var cohereBackend: CohereBackend?
+    /// 0…1 während des Downloads (sonst nil)
+    @Published var cohereDownloadProgress: Double? = nil
+    @Published var cohereDownloadError: String?
+    /// Ladefehler der gewählten Cohere-Erkennung
+    @Published var cohereLoadError: String?
+    var onDownloadCohere: () -> Void = {}
+    var onCancelCohereDownload: () -> Void = {}
+
+    /// Mindestens ein Cohere-Weg läuft auf diesem macOS
+    static var cohereUsableNow: Bool {
+        let p = CohereModelPaths.standard
+        return !CohereSTT.backends(metal: p.metalComplete, coreML: p.coreMLComplete, metal4: CohereSTT.metal4Available).isEmpty
+    }
+
+    /// Was gerade erkennt (für `tell status`)
+    var activeASRName: String { settings.asrEngine == .cohereNano ? cohereBackend?.statusName ?? LocalSTT.parakeetName : LocalSTT.parakeetName }
+
     /// Bequeme Bindungen für die Oberfläche (Quelle bleibt `settings`, dort auch `$settings.…` binden)
     var incognitoMode: Bool {
         get { settings.incognitoMode }

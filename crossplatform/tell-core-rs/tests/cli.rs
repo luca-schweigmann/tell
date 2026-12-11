@@ -570,7 +570,24 @@ fn status_schema() {
     let v = ok_json(&ctx, &["status", "--json"]);
     assert_eq!(
         keys(&v),
-        vec!["arch", "backend", "glossary", "home", "listener", "mic", "model", "ok", "os", "pending_sessions", "snippets", "triggers", "version"]
+        vec![
+            "active_engine",
+            "arch",
+            "asr_engine",
+            "backend",
+            "cohere",
+            "glossary",
+            "home",
+            "listener",
+            "mic",
+            "model",
+            "ok",
+            "os",
+            "pending_sessions",
+            "snippets",
+            "triggers",
+            "version",
+        ]
     );
     assert_eq!(v["backend"]["kind"], "hyprland");
     assert_eq!(v["model"]["present"], false);

@@ -223,7 +223,7 @@ enum Cmd {
         #[arg(long)]
         no_snippets: bool,
     },
-    /// WAV-Datei erkennen (16 kHz mono; nur mit Feature `sherpa`)
+    /// WAV-Datei erkennen (16 kHz mono; nur mit Feature `sherpa` oder `cohere-onnx`)
     Transcribe {
         /// Pfad der WAV-Datei
         wav: String,
@@ -527,6 +527,47 @@ fn model_dir(ctx: &Ctx, cfg: &Config, paths: &Paths) -> std::path::PathBuf {
     }
 }
 
+/// `<home>/models/cohere-…`, sonst das mitgelieferte neben der Binärdatei
+fn cohere_dir(ctx: &Ctx, paths: &Paths) -> std::path::PathBuf {
+    let in_home = paths.models().join(crate::asr::COHERE_MODEL_NAME);
+    match &ctx.bundle_dir {
+        Some(b) if !in_home.is_dir() && b.join("models").join(crate::asr::COHERE_MODEL_NAME).is_dir() => b.join("models").join(crate::asr::COHERE_MODEL_NAME),
+        _ => in_home,
+    }
+}
+
+/// Ort der ONNX Runtime im Datenordner
+fn runtime_path(ctx: &Ctx, paths: &Paths) -> std::path::PathBuf {
+    let (prefix, suffix) = match ctx.os.as_str() {
+        "windows" => ("", ".dll"),
+        "macos" => ("lib", ".dylib"),
+        _ => ("lib", ".so"),
+    };
+    paths.home.join("runtime").join(format!("{prefix}onnxruntime{suffix}"))
+}
+
+fn engine_spec(ctx: &Ctx, cfg: &Config, paths: &Paths) -> crate::asr::EngineSpec {
+    crate::asr::EngineSpec {
+        engine: cfg.string("asr-engine"),
+        parakeet_dir: model_dir(ctx, cfg, paths),
+        cohere_dir: cohere_dir(ctx, paths),
+        runtime: runtime_path(ctx, paths),
+        threads: crate::asr::auto_threads(cfg.int("num-threads")),
+        language: cfg.string("cohere-language"),
+        mode: crate::asr::CohereMode::parse(&cfg.string("cohere-mode")),
+    }
+}
+
+/// Zustand von Cohere für `status --json` und `doctor --json`
+fn cohere_json(spec: &crate::asr::EngineSpec, problem: Option<&str>) -> Value {
+    json!({
+        "selected": spec.wants_cohere(), "ready": problem.is_none(), "problem": problem,
+        "engine_built": crate::asr::COHERE_BUILT, "dir": spec.cohere_dir.display().to_string(),
+        "present": crate::asr::cohere_complete(&spec.cohere_dir), "language": spec.language, "mode": spec.mode.as_str(),
+        "license": "Apache-2.0 (Cohere Labs)",
+    })
+}
+
 fn triggers_json(cfg: &Config) -> Value {
     let mut m = Map::new();
     for t in TriggerId::ALL {
@@ -544,6 +585,9 @@ fn status(ctx: &Ctx, out: &mut Out) {
     let backend = ctx.backend();
     let dir = model_dir(ctx, &cfg, &paths);
     let present = crate::asr::model_complete(&dir);
+    let spec = engine_spec(ctx, &cfg, &paths);
+    let cohere_problem = spec.cohere_problem();
+    let active = if spec.wants_cohere() && cohere_problem.is_none() { crate::asr::ENGINE_COHERE } else { crate::asr::ENGINE_PARAKEET };
     let pending = RecordingStore::new(paths.recordings()).pending();
     let glossary = GlossaryStore::at_home(&paths.home).load();
     let snippet_count = SnippetStore::at_home(&paths.home).active().len();
@@ -554,6 +598,7 @@ fn status(ctx: &Ctx, out: &mut Out) {
             "backend": {"kind": backend.backend, "session_type": backend.session_type, "compositor": backend.compositor},
             "model": {"name": cfg.string("model"), "dir": dir.display().to_string(), "present": present, "num_threads": cfg.int("num-threads"),
                       "threads": crate::asr::auto_threads(cfg.int("num-threads")), "engine_built": cfg!(feature = "sherpa")},
+            "asr_engine": spec.engine, "active_engine": active, "cohere": cohere_json(&spec, cohere_problem.as_deref()),
             "mic": {"selected": if cfg.string("mic").is_empty() { Value::Null } else { Value::String(cfg.string("mic")) }, "avoid_bluetooth": cfg.bool("avoid-bluetooth-mic")},
             "triggers": triggers_json(&cfg),
             "listener": {"socket": ctx.socket_path().display().to_string(), "alive": listening},
@@ -562,9 +607,10 @@ fn status(ctx: &Ctx, out: &mut Out) {
             "snippets": snippet_count,
         }),
         || {
+            let (name, present) = if active == crate::asr::ENGINE_COHERE { (crate::asr::COHERE_MODEL_NAME.to_string(), true) } else { (cfg.string("model"), present) };
             format!(
                 "Tell {VERSION} auf {}/{} ({})\nDatenordner: {}\nModell: {} ({})\nOffene Aufnahmen: {}\nGlossar: {} Begriffe, {} Aliase · Snippets: {}",
-                ctx.os, ctx.arch, backend.backend.as_str(), paths.home.display(), cfg.string("model"),
+                ctx.os, ctx.arch, backend.backend.as_str(), paths.home.display(), name,
                 if present { "da" } else { "fehlt" }, pending.len(), glossary.terms.len(), glossary.aliases.len(), snippet_count
             )
         },
@@ -666,12 +712,32 @@ fn doctor(ctx: &Ctx, out: &mut Out) {
     let dir = model_dir(ctx, &cfg, &paths);
     let files: Vec<Value> = crate::asr::model_files(&dir).into_iter().map(|(p, ok)| json!({"file": p.file_name().map(|n| n.to_string_lossy().to_string()), "present": ok})).collect();
     let present = crate::asr::model_complete(&dir);
-    checks.push(Check { id: "model", ok: present, required: true, detail: format!("{} ({})", dir.display(), if present { "vollständig" } else { "unvollständig oder fehlt" }) });
+    let spec = engine_spec(ctx, &cfg, &paths);
+    let cohere_problem = spec.cohere_problem();
+    let cohere_active = spec.wants_cohere() && cohere_problem.is_none();
+    // nötig ist das Modell, das wirklich läuft: Cohere, sonst (auch als Rückfall) Parakeet
+    checks.push(if cohere_active {
+        Check { id: "model", ok: true, required: true, detail: format!("{} (vollständig)", spec.cohere_dir.display()) }
+    } else {
+        Check { id: "model", ok: present, required: true, detail: format!("{} ({})", dir.display(), if present { "vollständig" } else { "unvollständig oder fehlt" }) }
+    });
+    if spec.wants_cohere() {
+        checks.push(Check {
+            id: "cohere",
+            ok: cohere_problem.is_none(),
+            required: false,
+            detail: match &cohere_problem {
+                None => format!("bereit ({}, {})", spec.language, spec.mode.as_str()),
+                Some(why) => format!("nicht nutzbar, Rückfall auf Parakeet: {why}"),
+            },
+        });
+    }
+    let built: Vec<&str> = [(cfg!(feature = "sherpa"), "sherpa-onnx"), (crate::asr::COHERE_BUILT, "Cohere ONNX")].iter().filter(|(on, _)| *on).map(|(_, n)| *n).collect();
     checks.push(Check {
         id: "engine",
-        ok: cfg!(feature = "sherpa"),
+        ok: crate::asr::ENGINE_BUILT,
         required: false,
-        detail: if cfg!(feature = "sherpa") { "sherpa-onnx eingebaut".into() } else { "ohne Feature `sherpa` gebaut: keine Erkennung in dieser Binärdatei".into() },
+        detail: if built.is_empty() { "ohne Feature `sherpa` gebaut: keine Erkennung in dieser Binärdatei".into() } else { format!("{} eingebaut", built.join(" und ")) },
     });
 
     // Mikrofon
@@ -719,7 +785,7 @@ fn doctor(ctx: &Ctx, out: &mut Out) {
     let json_body = json!({
         "ok": all_ok, "version": VERSION, "os": ctx.os, "arch": ctx.arch, "home": paths.home.display().to_string(),
         "backend": {"kind": backend.backend, "session_type": backend.session_type, "compositor": backend.compositor, "reason": backend.reason},
-        "model": model_json, "mic": mic, "triggers": triggers_json(&cfg),
+        "model": model_json, "asr_engine": spec.engine, "cohere": cohere_json(&spec, cohere_problem.as_deref()), "mic": mic, "triggers": triggers_json(&cfg),
         "listener": {"socket": socket.display().to_string(), "alive": ctx.probe.socket_alive(&socket)},
         "tools": Value::Object(tools), "uinput": uinput,
         "injector": {"kind": inj_kind, "missing": inj_missing},
@@ -773,6 +839,7 @@ fn check_label(id: &str) -> &'static str {
         "hotkey" => "Diktat-Taste",
         "model" => "Modell",
         "engine" => "Erkennung",
+        "cohere" => "Cohere Transcribe 2.0 Nano",
         "mic" => "Mikrofon",
         "uinput" => "uinput",
         "portal" => "GlobalShortcuts-Portal",
@@ -1437,13 +1504,12 @@ fn postprocess_cmd(text: &str, no_glossary: bool, no_snippets: bool, ctx: &Ctx, 
     );
 }
 
-#[cfg(feature = "sherpa")]
+#[cfg(any(feature = "sherpa", feature = "cohere-onnx"))]
 fn transcribe_cmd(wav_path: &str, threads: Option<i32>, ctx: &Ctx, out: &mut Out) {
-    use crate::asr::{transcribe_long, AsrEngine, SherpaConfig, SherpaOnnxEngine};
+    use crate::asr::transcribe_long;
     let cfg = load_config(ctx);
-    let dir = model_dir(ctx, &cfg, &ctx.paths());
-    let mut sc = SherpaConfig::new(&dir);
-    sc.num_threads = threads.unwrap_or_else(|| crate::asr::auto_threads(cfg.int("num-threads")));
+    let mut spec = engine_spec(ctx, &cfg, &ctx.paths());
+    spec.threads = threads.unwrap_or(spec.threads);
     let pcm = match crate::wav::read_pcm16(Path::new(wav_path)) {
         Ok(p) => p,
         Err(e) => return out.fail("bad_wav", e.to_string(), 2),
@@ -1451,23 +1517,26 @@ fn transcribe_cmd(wav_path: &str, threads: Option<i32>, ctx: &Ctx, out: &mut Out
     if pcm.channels != 1 || pcm.sample_rate != 16_000 {
         return out.fail("bad_wav", format!("{} Hz / {} Kanäle statt 16 kHz mono", pcm.sample_rate, pcm.channels), 2);
     }
-    let engine = match SherpaOnnxEngine::new(&sc) {
-        Ok(e) => e,
+    let t_load = std::time::Instant::now();
+    let loaded = match crate::asr::load_engine(&spec) {
+        Ok(l) => l,
         Err(e) => return out.fail("model_unavailable", e.to_string(), 1),
     };
+    let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
+    let (engine, fallback) = (loaded.engine, loaded.fallback);
     let samples = crate::wav::to_f32(&pcm.samples);
     let t0 = std::time::Instant::now();
-    match transcribe_long(&engine, &samples, 16_000) {
+    match transcribe_long(&*engine, &samples, 16_000) {
         Ok(text) => {
             let ms = t0.elapsed().as_secs_f64() * 1000.0;
             let seconds = samples.len() as f64 / 16_000.0;
-            out.ok(json!({"text": text, "seconds": seconds, "elapsed_ms": ms, "rtf": if seconds > 0.0 { ms / 1000.0 / seconds } else { 0.0 }, "threads": sc.num_threads, "engine": engine.name()}), || text.clone());
+            out.ok(json!({"text": text, "seconds": seconds, "load_ms": load_ms, "elapsed_ms": ms, "rtf": if seconds > 0.0 { ms / 1000.0 / seconds } else { 0.0 }, "threads": spec.threads, "engine": engine.name(), "fallback": fallback}), || text.clone());
         }
         Err(e) => out.fail("transcribe_failed", e.to_string(), 1),
     }
 }
 
-#[cfg(not(feature = "sherpa"))]
+#[cfg(not(any(feature = "sherpa", feature = "cohere-onnx")))]
 fn transcribe_cmd(_wav: &str, _threads: Option<i32>, _ctx: &Ctx, out: &mut Out) {
     out.fail("feature_disabled", "Diese Binärdatei hat keine Spracherkennung. Mit `cargo build --release --features sherpa` bauen.", 1);
 }
@@ -1634,15 +1703,13 @@ fn post_text(home: &Path, raw: &str) -> String {
     pipeline::finish(raw, &GlossaryStore::at_home(home).load(), &SnippetStore::at_home(home).active(), &[], &fill).text
 }
 
-#[cfg(feature = "sherpa")]
-fn local_engine(cfg: &Config, ctx: &Ctx) -> Result<Box<dyn crate::asr::AsrEngine>, String> {
-    let mut sc = crate::asr::SherpaConfig::new(model_dir(ctx, cfg, &ctx.paths()));
-    sc.num_threads = crate::asr::auto_threads(cfg.int("num-threads"));
-    Ok(Box::new(crate::asr::SherpaOnnxEngine::new(&sc).map_err(|e| e.to_string())?))
+#[cfg(any(feature = "sherpa", feature = "cohere-onnx"))]
+fn local_engine(cfg: &Config, ctx: &Ctx) -> Result<crate::asr::SharedEngine, String> {
+    crate::asr::load_engine(&engine_spec(ctx, cfg, &ctx.paths())).map(|l| l.engine).map_err(|e| e.to_string())
 }
 
-#[cfg(not(feature = "sherpa"))]
-fn local_engine(_cfg: &Config, _ctx: &Ctx) -> Result<Box<dyn crate::asr::AsrEngine>, String> {
+#[cfg(not(any(feature = "sherpa", feature = "cohere-onnx")))]
+fn local_engine(_cfg: &Config, _ctx: &Ctx) -> Result<crate::asr::SharedEngine, String> {
     Err("Diese Binärdatei hat keine Spracherkennung und der Dienst läuft nicht".into())
 }
 
@@ -1687,8 +1754,9 @@ fn selfcheck(ctx: &Ctx, out: &mut Out) {
         let _ = std::fs::remove_file(&probe);
         ok
     };
-    let model = crate::asr::model_complete(&model_dir(ctx, &cfg, &paths));
-    let engine = cfg!(feature = "sherpa");
+    let spec = engine_spec(ctx, &cfg, &paths);
+    let model = crate::asr::model_complete(&spec.parakeet_dir) || (spec.wants_cohere() && crate::asr::cohere_complete(&spec.cohere_dir));
+    let engine = crate::asr::ENGINE_BUILT;
     let ok = writable && (engine || cfg!(debug_assertions));
     let body = json!({"ok": ok, "version": VERSION, "engine_built": engine, "recordings_writable": writable, "model_present": model});
     if ok {
@@ -1725,16 +1793,8 @@ mod linux {
         daemon::socket_path((ctx.env)("XDG_RUNTIME_DIR").as_deref(), &ctx.home())
     }
 
-    #[cfg(feature = "sherpa")]
-    fn load_engine(dir: std::path::PathBuf, threads: i32) -> Result<Engine, crate::asr::AsrError> {
-        let mut c = crate::asr::SherpaConfig::new(dir);
-        c.num_threads = threads;
-        Ok(Arc::new(crate::asr::SherpaOnnxEngine::new(&c)?))
-    }
-
-    #[cfg(not(feature = "sherpa"))]
-    fn load_engine(_dir: std::path::PathBuf, _threads: i32) -> Result<Engine, crate::asr::AsrError> {
-        Err(crate::asr::AsrError::Unavailable("ohne Feature `sherpa` gebaut".into()))
+    fn load_engine(spec: crate::asr::EngineSpec) -> Result<Engine, crate::asr::AsrError> {
+        crate::asr::load_engine(&spec).map(|l| l.engine)
     }
 
     /// Mikrofon wie in `tell mic`: ausdrückliche Wahl, sonst automatisch ohne Bluetooth. Ohne `pactl` ist unbekannt, ob das
@@ -1820,7 +1880,8 @@ mod linux {
 
     pub(super) fn daemon(ctx: &Ctx, out: &mut Out) {
         let (paths, cfg) = (ctx.paths(), load_config(ctx));
-        let (dir, threads) = (model_dir(ctx, &cfg, &paths), crate::asr::auto_threads(cfg.int("num-threads")));
+        let spec = engine_spec(ctx, &cfg, &paths);
+        let threads = spec.threads;
         let (home, notify_runner) = (paths.home.clone(), ctx.runner.clone());
         // Gerät und Aufnahmeprogramm einmal beim Start prüfen, nicht bei jedem Tastendruck
         let mic = Arc::new(warm_mic(ctx.runner.clone(), paths.config()));
@@ -1829,7 +1890,7 @@ mod linux {
         eprintln!("tell: Erkennung mit {threads} Threads");
         let services = Services {
             recordings: paths.recordings(),
-            load_engine: Box::new(move || load_engine(dir, threads)),
+            load_engine: Box::new(move || load_engine(spec)),
             capture: Box::new(move |on_block| mic.start(on_block).map(|(stop, pre_roll)| Started { stop, pre_roll })),
             post: Box::new(move |raw| post_text(&home, raw)),
             injector: injector(ctx, &cfg),
@@ -1951,7 +2012,7 @@ mod linux {
             public_key: updater::PUBLIC_KEY.trim().into(),
             current: VERSION.into(),
             runner: ctx.runner.clone(),
-            require_engine: cfg!(feature = "sherpa"),
+            require_engine: crate::asr::ENGINE_BUILT,
         };
         match updater.run() {
             Ok(None) => out.ok(json!({"version": VERSION, "updated": false}), || format!("Tell {VERSION} ist aktuell.")),
