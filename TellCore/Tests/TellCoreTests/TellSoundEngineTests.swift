@@ -18,6 +18,19 @@ final class TellSoundEngineTests: XCTestCase {
         }
     }
 
+    /// Schnelleres Rechnen darf keinen Ton verändern: FNV-1a über alle Samples, Stand vor der Zeiger-Schleife.
+    func testSamplesStayBitIdentical() {
+        var hash: UInt64 = 0xcbf2_9ce4_8422_2325
+        for t in TellTheme.allCases {
+            for s in TellSound.allCases {
+                for timecode in [false, true] {
+                    for v in TellDSP.render(s, t, timecode: timecode) { hash = (hash ^ UInt64(v.bitPattern)) &* 0x100_0000_01b3 }
+                }
+            }
+        }
+        XCTAssertEqual(hash, 0x6361e72fae3d6d6)
+    }
+
     func testPrerenderTime() {
         var best = Double.infinity
         for _ in 0..<20 {
@@ -43,6 +56,18 @@ final class TellSoundEngineTests: XCTestCase {
         engine.isMuted = true
         engine.play(.pasteTick)
         XCTAssertTrue(try engine.renderOffline(1024).allSatisfy { $0 == 0 })
+    }
+
+    /// AirPods wechseln beim Öffnen des Mikrofons das Profil, also genau beim Startton.
+    func testDeviceChangeDuringToneKeepsIt() throws {
+        let engine = try TellSoundEngine(offline: true)
+        engine.play(.recordStart)
+        engine.postConfigurationChangeForTesting()
+        let frames = UInt32(TellDSP.lengths[TellSound.recordStart.rawValue])
+        XCTAssertTrue(try engine.renderOffline(frames).contains { abs($0) > 0.01 }, "Ton nach Gerätewechsel verloren")
+        Thread.sleep(forTimeInterval: 0.2)
+        engine.postConfigurationChangeForTesting()
+        XCTAssertTrue(try engine.renderOffline(frames).allSatisfy { $0 == 0 }, "Beendeter Ton darf nicht noch einmal kommen")
     }
 
     private func waitForIdle(_ engine: TellSoundEngine) throws {

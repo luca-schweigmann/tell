@@ -59,13 +59,27 @@ public enum TellDSP {
         let g = amp * (1.0 - c * c).squareRoot()
         let r = ex(-lnT60 / (t60 * sampleRate))
         let a1 = 2.0 * r * c, a2 = r * r
-        var y1 = 0.0, y2 = 0.0
-        for n in off..<buf.count {
-            let k = n - off
-            let y = (k < exc.count ? exc[k] * g : 0.0) + a1 * y1 - a2 * y2
-            y2 = y1; y1 = y
-            buf[n] += y
-            if k >= exc.count && abs(y1) + abs(y2) < 1e-9 { break }
+        // Heißeste Schleife: Zeiger statt Array-Zugriff, Anregung und Ausklang getrennt. Rechenfolge und Ergebnis bleiben
+        // bitgleich (Prüfsummen in TellSoundEngineTests).
+        exc.withUnsafeBufferPointer { e in
+            buf.withUnsafeMutableBufferPointer { b in
+                guard let exc = e.baseAddress, let buf = b.baseAddress else { return }
+                let end = b.count, driven = min(end, off + e.count)
+                var y1 = 0.0, y2 = 0.0, n = off
+                while n < driven {
+                    let y = exc[n - off] * g + a1 * y1 - a2 * y2
+                    y2 = y1; y1 = y
+                    buf[n] += y
+                    n += 1
+                }
+                while n < end {
+                    let y = a1 * y1 - a2 * y2
+                    y2 = y1; y1 = y
+                    buf[n] += y
+                    if y1.magnitude + y2.magnitude < 1e-9 { break }
+                    n += 1
+                }
+            }
         }
     }
 
@@ -157,6 +171,8 @@ public final class TellSoundEngine: @unchecked Sendable {
     private var idleWork: DispatchWorkItem?
     private var idleGeneration: UInt64 = 0
     private var active = false
+    /// Zuletzt gestarteter Ton, damit ein Gerätewechsel ihn nicht verschluckt
+    private var latest: (buffer: AVAudioPCMBuffer, start: TimeInterval)?
     private var retryAfter: Date = .distantPast
 
     public init(theme: TellTheme = .studio, timecode: Bool = false, voices: Int = 4, idleStopDelay: TimeInterval = 1.5, offline: Bool = false) throws {
@@ -203,17 +219,25 @@ public final class TellSoundEngine: @unchecked Sendable {
         if !players.isEmpty { engine.stop() }
     }
 
+    /// Ein Gerätewechsel hält die Engine an und verwirft ihre Puffer (AirPods schalten genau beim Startton um).
+    /// Ein Ton, der noch liefe, beginnt auf dem neuen Gerät von vorn.
     private func configurationChanged() {
-        if active {
-            do { try startPlayback() } catch { stopPlayback() }
-        } else {
-            stopPlayback()
-        }
+        guard active else { return stopPlayback() }
+        do {
+            if !engine.isRunning { try engine.start() }
+            if let latest, ProcessInfo.processInfo.systemUptime - latest.start < Double(latest.buffer.frameLength) / TellDSP.sampleRate {
+                start(latest.buffer)
+            }
+        } catch { stopPlayback() }
     }
 
-    private func startPlayback() throws {
-        if !engine.isRunning { try engine.start() }
-        for p in players where !p.isPlaying { p.play() }
+    /// Erst den Puffer setzen, dann starten: Ein schon laufender Player übernimmt ihn versetzt, der Anfang bliebe stumm.
+    private func start(_ buffer: AVAudioPCMBuffer) {
+        let p = players[next]
+        next = (next + 1) % players.count
+        p.stop()
+        p.scheduleBuffer(buffer, at: nil)
+        p.play()
     }
 
     private func stopPlayback() {
@@ -255,11 +279,10 @@ public final class TellSoundEngine: @unchecked Sendable {
                 if cache[selectedTheme] == nil { cache[selectedTheme] = buffers(selectedTheme) }
                 guard let buffer = cache[selectedTheme]?[s.rawValue] else { return }
                 engine.mainMixerNode.outputVolume = level
-                do { try startPlayback() } catch { stopPlayback(); return }
+                do { if !engine.isRunning { try engine.start() } } catch { stopPlayback(); return }
                 active = true
-                let p = players[next]
-                next = (next + 1) % players.count
-                p.scheduleBuffer(buffer, at: nil, options: .interrupts)
+                latest = (buffer, ProcessInfo.processInfo.systemUptime)
+                start(buffer)
                 scheduleIdleStop()
             }
         }
@@ -288,9 +311,13 @@ public final class TellSoundEngine: @unchecked Sendable {
         }
     }
 
+    /// Wie ein echter Gerätewechsel: Das System hält die Engine an und meldet es danach.
     public func postConfigurationChangeForTesting() {
         playback.sync {
-            if observer != nil { NotificationCenter.default.post(name: .AVAudioEngineConfigurationChange, object: engine) }
+            if observer != nil {
+                engine.stop()
+                NotificationCenter.default.post(name: .AVAudioEngineConfigurationChange, object: engine)
+            }
         }
         playback.sync {}
     }
