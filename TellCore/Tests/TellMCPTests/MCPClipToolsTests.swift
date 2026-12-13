@@ -53,7 +53,8 @@ enum ClipMCPFixture {
     static func server(_ f: Clips, protected: Bool = false, clips: (@Sendable () -> [ClipPackage])? = nil) -> MCPServer {
         let store = f.store
         return MCPServer(config: .init(includeProtected: protected, meetings: { [] }, glossary: { LocalGlossaryData(terms: [], aliases: [:]) },
-                                       shares: MCPServerTests.tempShares(), clips: clips ?? { store.list() }))
+                                       shares: MCPServerTests.tempShares(), clips: clips ?? { store.list() },
+                                       privacy: { var p = AgentPrivacy(); p.clips = [f.privat.id, f.point.id, f.kunde.id]; return p }))
     }
 }
 
@@ -85,6 +86,30 @@ struct MCPClipToolsTests {
         #expect(tools.allSatisfy { ($0["annotations"] as? [String: Any])?["readOnlyHint"] as? Bool == true })
     }
 
+    @Test("Clip-Freigabe gilt für alle Tools, Widerruf auch für Bild und gemeinsame Suche")
+    func clipGrant() async throws {
+        let f = try await ClipMCPFixture.make()
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = AgentPrivacyStore(home: root)
+        var config = ClipMCPFixture.server(f, protected: true).config
+        config.privacy = { store.load() }
+        let server = MCPServer(config: config)
+        let id = f.privat.id.uuidString
+        let args = ["type": "clip", "query": "Preis"]
+        #expect(try await Self.structured(server, "tell_search", args)["count"] as? Int == 0)
+        try store.update { $0.clips.insert(f.privat.id) }
+        let result = try await Self.structured(server, "tell_search", args)
+        let hits = try #require(result["hits"] as? [[String: Any]])
+        #expect(hits.count == 1 && hits.first?["at_unix"] as? Double == f.privat.manifest.createdAt.timeIntervalSince1970 + 1)
+        #expect((hits.first?["id"] as? String)?.hasPrefix("clip/\(id)/segment/") == true)
+        try store.update { $0.clips.remove(f.privat.id) }
+        #expect(try await Self.structured(server, "tell_search", args)["count"] as? Int == 0)
+        #expect(try await Self.structured(server, "tell_list_clips")["total"] as? Int == 0)
+        #expect(try await MCPServerTests.callError(server, "tell_get_clip", ["clip_id": id])["error"] as? String == "not_found")
+        #expect(try await MCPServerTests.callError(server, "tell_get_clip_frame", ["clip_id": id, "timestamp_s": 1])["error"] as? String == "not_found")
+    }
+
     @Test("list_clips: privat mit Titel, Dauer, Markern und Zitat; POINT/Kunde fehlen ganz (kein Zähler, keine ID)")
     func listDefault() async throws {
         let f = try await ClipMCPFixture.make()
@@ -105,20 +130,17 @@ struct MCPClipToolsTests {
         }
     }
 
-    @Test("list_clips mit --include-protected: POINT/Kunde nur als Metadaten, ohne Titel, Marker, Zitat")
-    func listProtectedMetadataOnly() async throws {
+    @Test("list_clips mit --include-protected: auch keine Metadaten lokaler Clips")
+    func listProtectedStillHidden() async throws {
         let f = try await ClipMCPFixture.make()
         let (reply, r) = try await Self.raw(ClipMCPFixture.server(f, protected: true), "tell_list_clips", [:])
         let d = try #require(r["structuredContent"] as? [String: Any])
         let clips = try #require(d["clips"] as? [[String: Any]])
-        #expect(clips.count == 3)
-        for c in clips where c["profile"] as? String != "privat" {
-            #expect(c["withheld"] as? Bool == true && c["title"] is NSNull && c["markers"] == nil && c["playback"] == nil)
-            #expect(c["marker_count"] as? Int == 1)
-        }
+        #expect(clips.count == 1)
+        #expect(!reply.contains(f.point.id.uuidString) && !reply.contains(f.kunde.id.uuidString))
         for secret in ["Standort Nord", "Kunde Nord", "Gehalt", "vertraulich"] { #expect(!reply.contains(secret), "\(secret)") }
         let only = try await Self.structured(ClipMCPFixture.server(f, protected: true), "tell_list_clips", ["profile": "point"])
-        #expect((only["clips"] as? [[String: Any]])?.count == 1)
+        #expect((only["clips"] as? [[String: Any]])?.count == 0)
     }
 
     @Test("search_clips: findet Transkript, Titel und Marker-Zitat im privaten Clip; POINT/Kunde nie, auch nicht mit Startflag")
@@ -170,7 +192,7 @@ struct MCPClipToolsTests {
     @Test("get_clip_frame POINT/Kunde: hart abgelehnt (not_found bzw. local_only), 0 Byte Bilddaten, auch bei umgebautem Paket")
     func frameLocked() async throws {
         let f = try await ClipMCPFixture.make()
-        for (protected, code) in [(false, "not_found"), (true, "local_only")] {
+        for (protected, code) in [(false, "not_found"), (true, "not_found")] {
             let s = ClipMCPFixture.server(f, protected: protected)
             for p in [f.point, f.kunde] {
                 let (reply, r) = try await Self.raw(s, "tell_get_clip_frame", ["clip_id": p.id.uuidString, "timestamp_s": 1.4])
@@ -206,16 +228,12 @@ struct MCPClipToolsTests {
             let (listReply, list) = try await Self.raw(s, "tell_list_clips", [:])
             let clips = try #require((list["structuredContent"] as? [String: Any])?["clips"] as? [[String: Any]])
             let row = clips.first { $0["id"] as? String == victim.id.uuidString }
-            if protected {
-                #expect(row?["withheld"] as? Bool == true && row?["title"] is NSNull, "nur Metadaten")
-            } else {
-                #expect(row == nil, "ohne Startflag unsichtbar")
-            }
+            #expect(row == nil)
             #expect(!listReply.contains(victim.manifest.displayTitle) && !listReply.contains(secret))
             let hits = try await Self.structured(s, "tell_search_clips", ["query": secret])
             #expect(hits["count"] as? Int == 0)
             let (reply, r) = try await Self.raw(s, "tell_get_clip_frame", ["clip_id": victim.id.uuidString, "timestamp_s": 1.4])
-            #expect((r["structuredContent"] as? [String: Any])?["error"] as? String == (protected ? "local_only" : "not_found"))
+            #expect((r["structuredContent"] as? [String: Any])?["error"] as? String == "not_found")
             #expect(!reply.contains("/9j/") && !reply.contains("iVBOR"))
         }
         // privat bleibt voll sichtbar: die Sperre trifft nur das manipulierte Paket

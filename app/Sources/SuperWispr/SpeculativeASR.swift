@@ -76,6 +76,9 @@ struct SpeechActivity: Sendable {
     /// Parakeet normiert die Merkmale über die Länge, schon 35 ms mehr Stille ändern sonst Groß-/Kleinschreibung oder
     /// Getrennt-/Zusammenschreibung. Mit demselben Schnitt ist der Treffer Bit für Bit derselbe Lauf.
     func cut(margin: Int = SpeculationPolicy.pauseFrames) -> Int? {
+        // Die dB-Liste kennt nur volle 10-ms-Rahmen. Auch ein gerade
+        // beginnender Laut muss Nachlauf UND finalen Schnitt verhindern.
+        guard AudioStop.partialIsQuiet(carry, thresholdDB: SpeechGate.absMin - Self.strictBonus) else { return nil }
         let t = trailingSilenceFrames(strict: true)
         guard t >= margin, t < db.count else { return nil }
         return (db.count - t + margin) * Self.frame
@@ -170,6 +173,11 @@ final class SpeculativeASR {
     var takeBudgetMs: Double = 400
 
     private var activity = SpeechActivity()
+    /// Nach stop() unveränderlicher Stand inklusive angebrochenem 10-ms-Rahmen.
+    /// Beim Loslassen fehlen dann nur die Samples seit dem letzten Poll.
+    var stopActivity: (activity: SpeechActivity, fed: Int)? {
+        stopped && fed > 0 && fed <= SpeculationPolicy.maxSamples ? (activity, fed) : nil
+    }
     private var pcm: [Int16] = []
     private var fed = 0
     private var lastStart: TimeInterval?
@@ -258,7 +266,9 @@ final class SpeculativeASR {
             if case .timedOut = await LocalSTT.withBudget(ms: takeBudgetMs, { await t.value }) { return nil }
             invalidateIfSpoken()
         }
-        guard let r = result, let finalCut, r.cut == finalCut, r.terms == terms, r.cut <= samples.count,
+        guard let r = result, let finalCut, r.cut == finalCut, r.cut <= samples.count,
+              // Entscheidend ist das tatsächliche Ergebnis, auch bei Parakeet-Rückfall unter Cohere.
+              r.terms == terms || r.output.engine == CohereBackend.metal.statusName || r.output.engine == CohereBackend.coreML.statusName,
               !r.output.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
         return Hit(output: r.output, samples: r.cut)
     }

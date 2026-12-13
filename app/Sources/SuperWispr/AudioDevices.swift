@@ -77,12 +77,57 @@ enum AudioDevices {
     static var avoidBluetooth: Bool { UserDefaults.standard.object(forKey: avoidBluetoothKey) as? Bool ?? true }
 
     static func current() -> Choice {
-        resolve(preferredUID: preferredUID, devices: inputs(), systemDefault: systemDefaultInput(), avoidBluetooth: avoidBluetooth)
+        let snapshot = hardware()
+        return resolve(preferredUID: preferredUID, devices: snapshot.inputs, systemDefault: snapshot.systemDefault,
+                       avoidBluetooth: avoidBluetooth)
     }
 
     // MARK: CoreAudio
 
-    static func inputs() -> [Device] {
+    struct Snapshot: Sendable {
+        var inputs: [Device]
+        var systemDefault: Device?
+    }
+
+    /// CoreAudio nie unter dem Lock aufrufen. Ein Gerätewechsel während des
+    /// Lesens entwertet auch den noch unterwegs befindlichen Stand.
+    final class InputCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value: Snapshot?
+        private var generation = 0
+
+        func invalidate() {
+            lock.withLock { generation &+= 1; value = nil }
+        }
+
+        func read(_ load: () -> Snapshot) -> Snapshot {
+            while true {
+                let (cached, version) = lock.withLock { (value, generation) }
+                if let cached { return cached }
+                let fresh = load()
+                if lock.withLock({
+                    guard version == generation else { return false }
+                    // Bei einem kurzzeitig ausgefallenen Audiodienst erneut versuchen.
+                    if !fresh.inputs.isEmpty, fresh.systemDefault != nil { value = fresh }
+                    return true
+                }) { return fresh }
+            }
+        }
+    }
+
+    private static let cache = InputCache()
+    private static let observing = listen(queue: DispatchQueue(label: "tell.mic.devices")) { cache.invalidate() }
+
+    private static func hardware() -> Snapshot {
+        func load() -> Snapshot { Snapshot(inputs: readInputs(), systemDefault: readDefault()) }
+        return observing ? cache.read(load) : load()
+    }
+
+    static func inputs() -> [Device] { hardware().inputs }
+    static func systemDefaultInput() -> Device? { hardware().systemDefault }
+    static func invalidate() { cache.invalidate() }
+
+    private static func readInputs() -> [Device] {
         var addr = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDevices,
                                               mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
         var size: UInt32 = 0
@@ -92,7 +137,7 @@ enum AudioDevices {
         return ids.filter(hasInput).compactMap(device)
     }
 
-    static func systemDefaultInput() -> Device? {
+    private static func readDefault() -> Device? {
         var dev = AudioDeviceID(0)
         var size = UInt32(MemoryLayout<AudioDeviceID>.size)
         var addr = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultInputDevice,
@@ -136,9 +181,20 @@ enum AudioDevices {
 
     /// Geräteliste oder Systemstandard ändert sich (Anstecken, Abziehen, AirPods): `onChange` auf einer eigenen Queue.
     static func observe(queue: DispatchQueue, _ onChange: @escaping @Sendable () -> Void) {
+        _ = listen(queue: queue) {
+            // Der Capture-Listener kann vor dem Cache-Listener eintreffen.
+            invalidate()
+            onChange()
+        }
+    }
+
+    private static func listen(queue: DispatchQueue, _ onChange: @escaping @Sendable () -> Void) -> Bool {
+        var installed = true
         for sel in [kAudioHardwarePropertyDevices, kAudioHardwarePropertyDefaultInputDevice] {
             var addr = AudioObjectPropertyAddress(mSelector: sel, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
-            AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &addr, queue) { _, _ in onChange() }
+            let status = AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &addr, queue) { _, _ in onChange() }
+            if status != noErr { installed = false }
         }
+        return installed
     }
 }

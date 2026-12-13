@@ -6,7 +6,7 @@
 #   --out-dir <ordner>                        Ziel (Standard: externe Platte …/e24/dist-dmg, sonst app/dist)
 #   --no-sparkle                              ohne Update-Feed bauen (die App prüft dann nie auf Updates)
 #
-# Umgebung: NOTARY_PROFILE (Standard tell-notary), TELL_BUNDLE_ID (Standard app.usetell.Tell),
+# Umgebung: NOTARY_PROFILE (Standard tell-notary), TELL_BUNDLE_ID (Standard app.usetell.Tell, Testlauf app.usetell.Tell.test),
 # TELL_SPARKLE_PUBLIC_KEY (öffentlicher EdDSA-Schlüssel) oder als Datei TELL_SPARKLE_PUBLIC_KEY_FILE
 # (Standard app/sparkle-public-key.txt). Pflicht bei --notarize, außer mit --no-sparkle.
 # Fasst /Applications und LaunchAgents nie an. Runbook: docs/public-release.md
@@ -14,7 +14,6 @@ set -euo pipefail
 
 APP_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 NOTARY_PROFILE="${NOTARY_PROFILE:-tell-notary}"
-BUNDLE_ID="${TELL_BUNDLE_ID:-app.usetell.Tell}"
 MODE=""
 OUT_DIR=""
 NO_SPARKLE=0
@@ -36,6 +35,14 @@ while [ $# -gt 0 ]; do
     shift
 done
 [ -n "$MODE" ] || { usage >&2; die "--dry-run oder --notarize angeben"; }
+# macOS bindet Freigaben an ID und Signatur: Die öffentliche ID gibt es nur mit Developer ID
+if [ "$MODE" = notarize ]; then
+    BUNDLE_ID="${TELL_BUNDLE_ID:-app.usetell.Tell}" APP_NAME=Tell
+else
+    BUNDLE_ID="${TELL_BUNDLE_ID:-app.usetell.Tell.test}" APP_NAME="Tell Test"
+    [ "$BUNDLE_ID" != app.usetell.Tell ] || die "Testbuild mit der öffentlichen ID app.usetell.Tell ist gesperrt, er macht installierte Freigaben wirkungslos." \
+        "  Fix: TELL_BUNDLE_ID weglassen (Standard app.usetell.Tell.test) oder --notarize nutzen"
+fi
 
 if [ -z "$OUT_DIR" ]; then
     # Anderer Zielordner (z. B. externe Platte) über TELL_RELEASE_DIR.
@@ -124,6 +131,9 @@ trap cleanup_work EXIT
 # hdiutil attach jeden Mountpunkt mit „Zugriff verweigert“
 MNT_DIR="$(cd "$(mktemp -d "${TMPDIR:-/tmp}/tell-dmg.XXXXXX")" && pwd -P)"   # physisch: mount zeigt /private/var/…
 
+step "SwiftPM-Tests und isolierte Diktate"
+"$APP_DIR/scripts/test-release.sh"
+
 step "Release-Build"
 "$APP_DIR/build-app.sh" --out "$WORK/build"
 APP="$WORK/dmg/Tell.app"
@@ -132,6 +142,8 @@ ditto "$WORK/build/Tell.app" "$APP"
 
 plist() { /usr/libexec/PlistBuddy -c "$1" "$APP/Contents/Info.plist"; }
 plist "Set :CFBundleIdentifier $BUNDLE_ID"
+plist "Set :CFBundleName $APP_NAME"
+plist "Set :CFBundleDisplayName $APP_NAME"
 if [ -n "$SPARKLE_KEY" ]; then
     plist "Add :SUFeedURL string $SPARKLE_FEED_URL"
     plist "Add :SUPublicEDKey string $SPARKLE_KEY"
@@ -145,10 +157,6 @@ VERSION="$(plist 'Print :CFBundleShortVersionString')"
 BUILD="$(plist 'Print :CFBundleVersion')"
 ARCHS="$(lipo -archs "$APP/Contents/MacOS/Tell")"
 [ "$ARCHS" = arm64 ] || die "erwartet arm64, gebaut: $ARCHS"
-# nur Debug- und lokale Symbole; Swift-Metadaten bleiben. Der MCP-Helfer genauso: sonst stehen in seinen OSO-Einträgen
-# die privaten Build- und Quellpfade des bauenden Macs
-strip -S -x "$APP/Contents/MacOS/Tell" 2>/dev/null || die "strip fehlgeschlagen"
-strip -S -x "$APP/Contents/Helpers/tell-mcp" 2>/dev/null || die "strip tell-mcp fehlgeschlagen"
 # Zero-Leak-Gate: kein Pfad des bauenden Macs (Home, Repo, externe Build-Platte) in einem ausgelieferten Binary
 for bin in "$APP/Contents/MacOS/Tell" "$APP/Contents/Helpers/tell-mcp"; do
     for private_path in "$HOME/" "$(dirname "$APP_DIR")/" "/Volumes/"; do
@@ -249,6 +257,9 @@ for part in "$SPARKLE_DIR"/Versions/B/XPCServices/*.xpc "$SPARKLE_DIR/Versions/B
     [ "$(team "$part")" = "$APP_TEAM" ] || die "anderes Signatur-Team: ${part#"$APP/"}"
 done
 echo "Sparkle signiert wie die App (Team: $APP_TEAM)"
+
+step "Start der signierten App"
+python3 -I "$APP_DIR/scripts/smoke-app.py" "$APP"
 
 # Notarisierung via asc (bevorzugt, nutzt bestehenden ASC-API-Key) oder xcrun notarytool
 notarize() {

@@ -23,6 +23,32 @@ public struct CaptureRouteEvent: Sendable, Equatable {
     }
 }
 
+/// Unter dem Capture-Lock. Die erste Lieferung kann vor dem Gerätenamen eintreffen.
+/// Weder ein fehlender Name noch ein später Callback darf eine zweite Lücke öffnen.
+struct CaptureRoutes {
+    typealias Track = CaptureRouteEvent.Track
+    private var end: [Track: Double] = [:]
+    private var waiting: Set<Track> = []
+    private var devices: [Track: String] = [:]
+
+    mutating func interrupt(_ track: Track) -> CaptureRouteEvent {
+        waiting.insert(track)
+        devices[track] = nil
+        return CaptureRouteEvent(track: track, phase: .lost, t: end[track] ?? 0)
+    }
+
+    mutating func connected(_ track: Track, device: String?) {
+        if waiting.contains(track) { devices[track] = device }
+    }
+
+    mutating func arrived(_ track: Track, t: Double, count: Int) -> CaptureRouteEvent? {
+        guard count > 0 else { return nil }
+        end[track] = t + Double(count) / AudioTimeline.rate
+        guard waiting.remove(track) != nil else { return nil }
+        return CaptureRouteEvent(track: track, phase: .restored, t: t, device: devices.removeValue(forKey: track))
+    }
+}
+
 /// Macht aus Geräteereignissen Zeitachsen-Marker: genau eine Lücke von „letztes Audio alt“ bis „erstes Audio neu“
 /// und einen Routenwechsel mit altem und neuem Gerät. Die andere Spur ist davon nie betroffen.
 public struct HotSwapTracker: Sendable {
@@ -37,6 +63,44 @@ public struct HotSwapTracker: Sendable {
     public func isInterrupted(_ track: CaptureRouteEvent.Track) -> Bool { open[track] != nil }
 
     public static func name(_ t: CaptureRouteEvent.Track) -> String { t == .microphone ? "Mikrofon" : "Systemton" }
+
+    /// Der Watchdog und ein Gerätewechsel können denselben Ausfall melden.
+    /// Im Journal steht ab dem Ausfall eine offene Marke, danach genau eine mit Ende.
+    public static func recordGap(_ track: CaptureRouteEvent.Track, start: Double, end: Double?,
+                                 in markers: inout [TimelineMarker]) {
+        let prefix = name(track) + " fehlt "
+        if let end, end - start < 0.05 {
+            if let i = gapIndex(track, start: start, in: markers), markers[i].detail.hasPrefix(prefix + "ab ") {
+                markers.remove(at: i)
+            }
+            return
+        }
+        let detail = end.map { "von \(MeetingTime.label(start)) bis \(MeetingTime.label($0)) (keine Audiodaten)" }
+            ?? "ab \(MeetingTime.label(start)) (keine Audiodaten)"
+        let marker = TimelineMarker(kind: .gap, t: start, detail: prefix + detail)
+        if let i = gapIndex(track, start: start, in: markers) {
+            if end != nil && markers[i].detail.hasPrefix(prefix + "ab ") { markers[i] = marker }
+        } else {
+            markers.append(marker)
+        }
+    }
+
+    private static func gapIndex(_ track: CaptureRouteEvent.Track, start: Double, in markers: [TimelineMarker]) -> Int? {
+        markers.lastIndex { $0.kind == .gap && $0.t == start && $0.detail.hasPrefix(name(track) + " fehlt ") }
+    }
+
+    public mutating func record(_ event: CaptureRouteEvent, in markers: inout [TimelineMarker]) {
+        let start = open[event.track]?.t
+        let new = handle(event)
+        switch event.phase {
+        case .lost:
+            if start == nil { Self.recordGap(event.track, start: event.t, end: nil, in: &markers) }
+        case .restored:
+            if let start, let i = Self.gapIndex(event.track, start: start, in: markers) { markers.remove(at: i) }
+            markers += new
+        case .retrying: break
+        }
+    }
 
     /// Gerät der Spur beim Start (für „alt → neu“)
     public mutating func started(_ track: CaptureRouteEvent.Track, device: String?) { if let device { devices[track] = device } }
@@ -57,8 +121,9 @@ public struct HotSwapTracker: Sendable {
             let from = old?.device ?? devices[e.track]
             if let d = e.device { devices[e.track] = d }
             if let old, e.t - old.t >= minGap {
-                out.append(TimelineMarker(kind: .gap, t: old.t,
-                                          detail: "\(name) fehlt von \(MeetingTime.label(old.t)) bis \(MeetingTime.label(e.t)) (Gerätewechsel)"))
+                let start = MeetingTime.label(old.t), end = MeetingTime.label(e.t)
+                let span = start == end ? "bei \(start) für \(Int(((e.t - old.t) * 1000).rounded())) ms" : "von \(start) bis \(end)"
+                out.append(TimelineMarker(kind: .gap, t: old.t, detail: "\(name) fehlt \(span) (Gerätewechsel)"))
             }
             let to = e.device ?? "Standardgerät"
             out.append(TimelineMarker(kind: .routeChange, t: e.t, detail: from.map { "\(name): \($0) → \(to)" } ?? "\(name): \(to)"))

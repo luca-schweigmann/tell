@@ -26,7 +26,7 @@ struct AgentAPIRow: View {
 /// kurz „Kopiert“ als Rückmeldung. Darunter ein Satz, was Agents lesen und was gesperrt bleibt.
 struct MCPConfigRow: View {
     static let title = "tell-mcp für deine Agents"
-    static let subtitle = "Agents lesen Meetings, Clips, Wörter und freigegebene Diktate. Lokal und ausgeschlossene Apps bleiben gesperrt."
+    static let subtitle = "Agents lesen Wörter und freigegebene Einträge. Lokale Meetings erlauben nur bestätigte Ausschnitte, ausgeschlossene Apps bleiben gesperrt."
     static let copyLabel = "MCP-Konfiguration kopieren"
     static let copiedLabel = "Kopiert"
     static let missing = "tell-mcp fehlt in diesem Build."

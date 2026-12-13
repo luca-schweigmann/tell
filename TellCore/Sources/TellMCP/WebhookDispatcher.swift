@@ -125,6 +125,7 @@ public final class WebhookDispatcher: Sendable {
     private let transport: WebhookHTTPTransport
     private let resolver: WebhookHostResolver
     private let access: @Sendable () -> MCPAccessSettings
+    private let privacy: @Sendable () -> AgentPrivacy
     private let now: @Sendable () -> Date
     public let outbox: WebhookOutbox
     private let busy = Busy()
@@ -140,10 +141,11 @@ public final class WebhookDispatcher: Sendable {
                 transport: WebhookHTTPTransport = URLSessionWebhookTransport(),
                 config: @escaping @Sendable () -> WebhookConfig = { WebhookConfig.load() },
                 access: @escaping @Sendable () -> MCPAccessSettings = { MCPAccessSettings.load() },
+                privacy: @escaping @Sendable () -> AgentPrivacy = { AgentPrivacyStore().load() },
                 resolver: @escaping WebhookHostResolver = systemWebhookResolve,
                 now: @escaping @Sendable () -> Date = { Date() }) {
         self.outbox = outbox; self.secrets = secrets; self.transport = transport; self.config = config
-        self.access = access; self.resolver = resolver; self.now = now
+        self.access = access; self.privacy = privacy; self.resolver = resolver; self.now = now
     }
 
     // MARK: Einreihen
@@ -152,6 +154,12 @@ public final class WebhookDispatcher: Sendable {
     @discardableResult
     public func emit(_ permit: WebhookPermit) -> Int {
         let cfg = config()
+        let policy = privacy()
+        if permit.resource == .dictation {
+            let blocked = permit.privacyKey.map { !policy.permitsHistory($0) }
+                ?? (policy.selectedDictations != nil || !policy.hiddenDictations.isEmpty)
+            if blocked { return 0 }
+        }
         let targets = cfg.activeEndpoints(secrets: secrets).filter { $0.subscribes(to: permit.event) }
         guard !targets.isEmpty else { return 0 }
         let eventID = UUID().uuidString.lowercased()
@@ -164,7 +172,8 @@ public final class WebhookDispatcher: Sendable {
                                            data: data)
             guard let body = try? envelope.body() else { continue }
             if outbox.enqueue(id: UUID().uuidString.lowercased(), endpointID: ep.id, event: permit.event.rawValue,
-                              resource: permit.resource.rawValue, eventID: eventID, body: body, at: now()) { queued += 1 }
+                              resource: permit.resource.rawValue, eventID: eventID, body: body,
+                              privacyKey: permit.privacyKey, at: now()) { queued += 1 }
         }
         return queued
     }
@@ -179,6 +188,9 @@ public final class WebhookDispatcher: Sendable {
         guard busy.acquire() else { return summary }
         defer { busy.release() }
         let cfg = config()
+        let policy = privacy()
+        // Im Modus „Nur auf diesem Gerät“ bleiben ausstehende Zustellungen zurückgestellt ohne Fehlversuch.
+        guard !policy.deviceOnly else { return summary }
         let dictationsAllowed = access().dictations
         var work: [(WebhookOutbox.Due, WebhookEndpoint, WebhookEvent)] = []
         for due in outbox.due(at: now()) {
@@ -188,8 +200,13 @@ public final class WebhookDispatcher: Sendable {
                   ep.subscribes(to: event) else {
                 outbox.cancel(id: e.id, reason: "endpoint_changed", at: now()); summary.cancelled += 1; continue
             }
-            if e.resource == WebhookPermit.Resource.dictation.rawValue, !dictationsAllowed {
-                outbox.cancel(id: e.id, reason: "access_revoked", at: now()); summary.cancelled += 1; continue
+            if e.resource == WebhookPermit.Resource.dictation.rawValue {
+                let revoked = !dictationsAllowed
+                    || (e.privacyKey.map { !policy.permitsHistory($0) }
+                        ?? (policy.selectedDictations != nil || !policy.hiddenDictations.isEmpty))
+                if revoked {
+                    outbox.cancel(id: e.id, reason: "access_revoked", at: now()); summary.cancelled += 1; continue
+                }
             }
             work.append((due, ep, event))
         }
@@ -228,6 +245,7 @@ public final class WebhookDispatcher: Sendable {
     /// Ein Sendeversuch: Ziel prüfen, DNS gegen die Sperrliste prüfen, Secret holen (fail-closed), signieren, senden
     func attempt(_ ep: WebhookEndpoint, deliveryID: String, event: WebhookEvent, body: Data) async -> WebhookDeliveryResult {
         func fail(_ code: String, _ http: Int? = nil) -> WebhookDeliveryResult { WebhookDeliveryResult(ok: false, httpCode: http, error: code) }
+        guard !privacy().deviceOnly else { return fail("device_only") }
         guard case .success(let target) = WebhookTargetValidator.validate(ep.url) else { return fail("target_rejected") }
         guard let secret = secrets.usableSecret(for: ep.secretRef) else { return fail("secret_missing") }
         if target.needsResolution {
@@ -242,6 +260,7 @@ public final class WebhookDispatcher: Sendable {
             "X-Tell-Signature-256": WebhookSigner.signature(secret: secret, timestamp: ts, body: body),
         ], body: body)
         do {
+            guard !privacy().deviceOnly else { return fail("device_only") }
             let code = try await transport.send(request).statusCode
             switch code {
             case 200..<300: return WebhookDeliveryResult(ok: true, httpCode: code)

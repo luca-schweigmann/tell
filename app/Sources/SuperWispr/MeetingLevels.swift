@@ -34,6 +34,8 @@ final class MeetingLevelTap: TrackSink, @unchecked Sendable {
         self.inner = inner; self.level = level; self.clock = clock
     }
 
+    func routeChanged() { inner.routeChanged() }
+
     func append(_ samples: [Int16], t: Double) {
         if !samples.isEmpty {
             var acc: Float = 0
@@ -96,7 +98,7 @@ struct MeetingLevelMeter: View {
             }
             Text(label)
                 .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(warn ? DS.warning : Color.secondary)
+                .foregroundStyle(warn ? DS.warning : DS.detail)
                 .fixedSize()
         }
         .accessibilityElement(children: .ignore)

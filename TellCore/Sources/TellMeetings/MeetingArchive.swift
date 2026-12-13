@@ -25,16 +25,30 @@ public struct MeetingArchive: Sendable {
     public func url(_ id: String) -> URL { dir.appendingPathComponent("\(id).\(Self.sealedExtension)") }
     public func legacyURL(_ id: String) -> URL { dir.appendingPathComponent("\(id).json") }
 
-    /// Atomar, dauerhaft und verschlüsselt. true = gesichert. Ohne Schlüssel wird nichts geschrieben (nie Klartext).
-    @discardableResult
-    public func save(_ m: Meeting) -> Bool {
-        guard MeetingID.isSafe(m.id), let plain = try? Self.encoder.encode(m), let data = try? cipher.seal(plain, id: m.id) else { return false }
+    private func prepareDirectory() -> Bool {
         let fm = FileManager.default
         if !fm.fileExists(atPath: dir.path) {
             guard (try? fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])) != nil else { return false }
             // nie in ein Backup (POINT/Kunde bleiben auf diesem Gerät)
             var d = dir; var v = URLResourceValues(); v.isExcludedFromBackup = true; try? d.setResourceValues(v)
         }
+        return true
+    }
+
+    /// Vor dem Öffnen der Quellen. Bei einer Kollision darf auch ein Startabbruch
+    /// kein bestehendes Meeting ersetzen oder löschen.
+    public func begin(_ m: Meeting) -> Bool {
+        guard MeetingID.isSafe(m.id), m.endedAt == nil, m.consent.isValid,
+              prepareDirectory(), (try? Self.exists(legacyURL(m.id))) == false else { return false }
+        return createSealed(m)
+    }
+
+    /// Atomar, dauerhaft und verschlüsselt. true = gesichert. Ohne Schlüssel wird nichts geschrieben (nie Klartext).
+    @discardableResult
+    public func save(_ m: Meeting) -> Bool {
+        guard MeetingID.isSafe(m.id), let plain = try? Self.encoder.encode(m), let data = try? cipher.seal(plain, id: m.id),
+              prepareDirectory() else { return false }
+        let fm = FileManager.default
         let u = url(m.id), tmp = dir.appendingPathComponent(".\(m.id).tmp")
         guard fm.createFile(atPath: tmp.path, contents: data, attributes: [.posixPermissions: 0o600]),
               let h = try? FileHandle(forWritingTo: tmp) else { return false }
@@ -149,7 +163,11 @@ public struct MeetingArchive: Sendable {
         var out: [Meeting] = []
         for var m in load() where m.endedAt == nil && m.id != running {
             let last = max(m.segments.map(\.t1).max() ?? 0, m.notes.map { $0.editedAtOffset ?? $0.typedAtOffset }.max() ?? 0)
-            m.endedAt = m.startedAt.addingTimeInterval(last)
+            // Die Dauer umfasst auch bereits gerettete WAVs. Die Marke bleibt am letzten
+            // Journalstand, sonst würde das Audio selbst den fehlenden Text verdecken.
+            let audio = MeetingAudioRecovery.summary(m, audioRoot: dir.appendingPathComponent("audio", isDirectory: true))
+            let end = max(last, audio.end, m.markers.map(\.t).max() ?? 0)
+            m.endedAt = m.startedAt.addingTimeInterval(end)
             m.markers.append(TimelineMarker(kind: .gap, t: last, detail: Self.recoveredMarker))
             if save(m) { out.append(m) }
         }

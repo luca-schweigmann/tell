@@ -98,11 +98,11 @@ struct DeviceSyncSection: View {
                 VStack(spacing: DS.Sync.innerGap) {
                     Image(systemName: "laptopcomputer.and.iphone")
                         .font(DS.Sync.heroGlyph)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(DS.detail)
                         .accessibilityHidden(true)
                     Text(Self.intro)
                         .font(DS.Sync.heroText)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(DS.detail)
                         .multilineTextAlignment(.center)
                         .fixedSize(horizontal: false, vertical: true)
                     if sync.needsRepairing {
@@ -131,7 +131,7 @@ struct DeviceSyncSection: View {
                     TellDivider()
                     VStack(alignment: .leading, spacing: DS.Sync.innerGap) {
                         Text("Kopplungs-Link oder die 12 Wiederherstellungs-Wörter von deinem anderen Gerät.")
-                            .font(DS.Typo.rowSubtitle).foregroundStyle(.secondary)
+                            .font(DS.Typo.rowSubtitle).foregroundStyle(DS.detail)
                             .fixedSize(horizontal: false, vertical: true)
                         TextField("12 Wörter oder Link", text: $words, prompt: Text("tell-sync://… oder 12 Wörter"))
                             .tellField()
@@ -162,7 +162,7 @@ struct DeviceSyncSection: View {
         VStack(alignment: .leading, spacing: DS.Sheet.gap) {
             TellCard {
                 TellRow(title: "Geräte-Sync aktiv", subtitle: statusOverride ?? sync.statusLine,
-                        subtitleColor: failed ? DS.warning : .secondary) {
+                        subtitleColor: failed ? DS.warning : DS.detail) {
                     Button(sync.phase == .syncing ? "Gleicht ab …" : "Jetzt abgleichen") { Task { await sync.syncNow() } }
                         .buttonStyle(TellSecondaryButtonStyle())
                         .disabled(sync.phase == .syncing || busy)
@@ -177,7 +177,7 @@ struct DeviceSyncSection: View {
                             .font(DS.Typo.rowTitle)
                             .fixedSize(horizontal: false, vertical: true)
                         Text("Oder den Link auf dem anderen Gerät einfügen.")
-                            .font(DS.Typo.rowSubtitle).foregroundStyle(.secondary)
+                            .font(DS.Typo.rowSubtitle).foregroundStyle(DS.detail)
                             .fixedSize(horizontal: false, vertical: true)
                         Button(copied == .link ? "Kopiert" : "Link kopieren") {
                             copy(sync.pairingURI, as: .link)
@@ -333,7 +333,7 @@ struct RecoveryWordsGrid: View {
                 GridRow {
                     ForEach(row, id: \.self) { i in
                         HStack(alignment: .firstTextBaseline, spacing: DS.Clip.tight) {
-                            Text("\(i + 1)").font(DS.Sync.wordIndexFont).foregroundStyle(.tertiary)
+                            Text("\(i + 1)").font(DS.Sync.wordIndexFont).foregroundStyle(DS.detail)
                                 .frame(width: DS.Sync.wordIndexWidth, alignment: .trailing)
                             Text(words[i]).font(DS.Sync.wordFont)
                         }
@@ -367,7 +367,7 @@ struct SyncQRCode: View {
                     .frame(width: DS.Sync.qrSize, height: DS.Sync.qrSize)
                     .clipped()
             } else {
-                Image(systemName: "qrcode").font(DS.Sync.heroGlyph).foregroundStyle(.tertiary)
+                Image(systemName: "qrcode").font(DS.Sync.heroGlyph).foregroundStyle(DS.detail)
                     .frame(width: DS.Sync.qrSize, height: DS.Sync.qrSize)
             }
         }

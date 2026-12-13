@@ -1,33 +1,30 @@
 #!/bin/bash
-# Baut Tell.app (signiert; früher SuperWispr) nach app/dist/ und installiert nach /Applications.
-# --no-install: nur bauen und signieren (app/dist), /Applications bleibt unberührt.
-# --out <ordner>: Tell.app dorthin bauen (schließt --no-install ein; für scripts/package-dmg.sh).
-# --force-dev-install: den privaten Build trotzdem nach /Applications legen, auch über ein öffentliches Tell.
-#   Ohne das Flag verweigert das Script /Applications, sobald dort Tell mit app.usetell.Tell liegt: ein privater
-#   Build (de.lucaschweigmann.superwispr, Apple Development) darüber kostet alle TCC-Freigaben.
+# Baut den privaten Testbuild „Tell Dev“ (de.lucaschweigmann.superwispr, Apple Development) nach app/dist/Tell.app.
+# --dev: optimierte Entwicklerwerkzeuge in dist/dev.
+# --out <ordner>: Tell.app dorthin bauen (für scripts/package-dmg.sh).
+# Installiert nie: macOS bindet Freigaben an ID und Signatur. Nach /Applications kommt nur das Developer-ID-DMG.
 # Build-Artefakte liegen auf der externen Platte, ohne sie im Standard-Ordner `.build`.
 set -euo pipefail
 cd "$(dirname "$0")"
-INSTALL=1
-FORCE_DEV_INSTALL=0
+export TELL_DEV_TOOLS=0
 OUT="$PWD/dist"
+refuse_applications() {
+    echo "FEHLER: $1 nach /Applications ist gesperrt: Ein Testbuild (Apple Development) macht dort die Bildschirm- und" >&2
+    echo "  Bedienungshilfen-Freigaben wirkungslos. Fix: ohne diese Option bauen (app/dist) oder für /Applications" >&2
+    echo "  scripts/package-dmg.sh --notarize nutzen (Developer ID)." >&2
+    exit 2
+}
 while [ $# -gt 0 ]; do
     case "$1" in
-        --no-install) INSTALL=0 ;;
-        --force-dev-install) FORCE_DEV_INSTALL=1 ;;
+        --dev) TELL_DEV_TOOLS=1 ;;
+        --no-install) ;;   # Standard, für ältere Aufrufe
+        --install|--force-dev-install) refuse_applications "$1" ;;
         --out) [ $# -ge 2 ] || { echo "--out braucht einen Ordner" >&2; exit 2; }
-               OUT="$2"; INSTALL=0; shift ;;
-        *) echo "Unbekannte Option: $1 (erlaubt: --no-install, --out <ordner>, --force-dev-install)" >&2; exit 2 ;;
+               OUT="$2"; shift ;;
+        *) echo "Unbekannte Option: $1 (erlaubt: --dev, --out <ordner>)" >&2; exit 2 ;;
     esac
     shift
 done
-# Schutz vor Signaturwechsel: /Applications/Tell.app trägt die öffentliche Bundle-ID und Developer ID, TCC hängt daran
-refuse_applications() {
-    echo "FEHLER: $1" >&2
-    echo "  /Applications/Tell.app muss app.usetell.Tell mit Developer ID behalten, sonst gehen Mikrofon-, Bedienungshilfen- und" >&2
-    echo "  Bildschirm-Freigaben verloren. Öffentlichen Build mit scripts/package-dmg.sh bauen. Bewusst überschreiben: --force-dev-install" >&2
-    exit 2
-}
 # physischer Pfad, ohne etwas anzulegen: Symlinks und ../ führen nicht an der Prüfung vorbei
 physical() {
     local d="$1" rest=""
@@ -35,22 +32,19 @@ physical() {
     while [ ! -d "$d" ]; do rest="/$(basename "$d")$rest"; d="$(dirname "$d")"; done
     printf '%s%s\n' "$(cd "$d" && pwd -P)" "$rest"
 }
-OUT_REAL="$(physical "$OUT")"
-if [ "$FORCE_DEV_INSTALL" = 0 ]; then
-    case "$OUT_REAL/" in
-        /Applications/*) refuse_applications "--out zeigt nach $OUT_REAL, dorthin baut der private Build nie." ;;
-    esac
-    PUBLIC_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' /Applications/Tell.app/Contents/Info.plist 2>/dev/null || true)"
-    if [ "$INSTALL" = 1 ] && [ -n "$PUBLIC_ID" ] && [ "$PUBLIC_ID" != de.lucaschweigmann.superwispr ]; then
-        refuse_applications "in /Applications liegt Tell mit $PUBLIC_ID, ein Install ersetzte es durch den privaten Build. Nur bauen: --no-install"
-    fi
-fi
+if [ "$TELL_DEV_TOOLS" = 1 ] && [ "$OUT" = "$PWD/dist" ]; then OUT="$OUT/dev"; fi
+case "$(physical "$OUT")/" in /Applications/*) refuse_applications "--out" ;; esac
 # Ein externer Scratch-Pfad (z. B. andere Platte) kommt über TELL_BUILD_SCRATCH.
 SCRATCH="${TELL_BUILD_SCRATCH:-$PWD/.build}"
 
 swift build -c release --scratch-path "$SCRATCH"
 BIN_DIR="$(swift build -c release --scratch-path "$SCRATCH" --show-bin-path)"
 BIN="$BIN_DIR/SuperWispr"
+if [ "$TELL_DEV_TOOLS" = 0 ]; then
+    scripts/check-release-binary.sh "$BIN"
+else
+    strings -a "$BIN" | grep -F -- --latency-gate >/dev/null || { echo "Dev-Werkzeuge fehlen" >&2; exit 1; }
+fi
 SPARKLE="$BIN_DIR/Sparkle.framework"
 [ -d "$SPARKLE" ] || SPARKLE="$SCRATCH/artifacts/sparkle/Sparkle/Sparkle.xcframework/macos-arm64_x86_64/Sparkle.framework"
 [ -d "$SPARKLE" ] || { echo "Sparkle.framework nicht gefunden (weder $BIN_DIR noch artifacts)" >&2; exit 1; }
@@ -68,7 +62,10 @@ cp "$(cd ../TellCore && swift build -c release --scratch-path "$MCP_SCRATCH" --s
 # ist das dieselbe Datei wie `Tell`. `~/.local/bin/tell` zeigt hierher (Einstellungen > Datenschutz > tell-CLI).
 ln -s ../MacOS/Tell "$APP/Contents/Helpers/tell"
 [ "$(readlink "$APP/Contents/Helpers/tell")" = ../MacOS/Tell ] || { echo "Symlink Contents/Helpers/tell fehlt" >&2; exit 1; }
-ditto "$SPARKLE" "$APP/Contents/Frameworks/Sparkle.framework"
+# Sparkle ships universal executables. Copy only the architectures used by the app.
+arch_flags=()
+for arch in $(lipo -archs "$BIN"); do arch_flags+=(--arch "$arch"); done
+ditto "${arch_flags[@]}" "$SPARKLE" "$APP/Contents/Frameworks/Sparkle.framework"
 # Lizenztexte reisen mit jeder Kopie mit
 cp "$SCRATCH/checkouts/Sparkle/LICENSE" "$APP/Contents/Resources/Licenses/Sparkle-LICENSE.txt"
 cp "$SCRATCH/checkouts/FluidAudio/LICENSE" "$APP/Contents/Resources/Licenses/FluidAudio-LICENSE.txt"
@@ -84,6 +81,10 @@ has_rpath() {
 }
 has_rpath || install_name_tool -add_rpath @executable_path/../Frameworks "$APP/Contents/MacOS/Tell"
 has_rpath || { echo "rpath @executable_path/../Frameworks fehlt" >&2; exit 1; }
+# Keep SwiftPM's original and dSYM for crash analysis. Strip only copies before signing.
+if [ "$TELL_DEV_TOOLS" = 0 ]; then
+    strip -S -x "$APP/Contents/MacOS/Tell" "$APP/Contents/Helpers/tell-mcp"
+fi
 # App-Icon: Assets.car (macOS 26, Full-Bleed) + AppIcon.icns (Rückfall); neu erzeugen mit scripts/build-icon.sh
 cp "$PWD/Resources/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
 cp "$PWD/Resources/Assets.car" "$APP/Contents/Resources/Assets.car"
@@ -93,14 +94,14 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 <plist version="1.0">
 <dict>
     <key>CFBundleIdentifier</key><string>de.lucaschweigmann.superwispr</string>
-    <key>CFBundleName</key><string>Tell</string>
-    <key>CFBundleDisplayName</key><string>Tell</string>
+    <key>CFBundleName</key><string>Tell Dev</string>
+    <key>CFBundleDisplayName</key><string>Tell Dev</string>
     <key>CFBundleExecutable</key><string>Tell</string>
     <key>CFBundleIconFile</key><string>AppIcon</string>
     <key>CFBundleIconName</key><string>AppIcon</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>5.8.0</string>
-    <key>CFBundleVersion</key><string>46</string>
+    <key>CFBundleShortVersionString</key><string>5.9.0</string>
+    <key>CFBundleVersion</key><string>47</string>
     <key>CFBundleURLTypes</key>
     <array>
         <dict>
@@ -129,17 +130,4 @@ source "$PWD/scripts/sign-inside-out.sh"
 sign_inside_out "$APP" "${SIGN_ID:--}" --timestamp=none
 codesign --verify --deep --strict "$APP"
 [ -L "$APP/Contents/Helpers/tell" ] && [ -x "$APP/Contents/Helpers/tell" ] || { echo "tell-CLI im Bundle nicht ausführbar" >&2; exit 1; }
-if [ "$INSTALL" = 0 ]; then
-    echo "$APP"
-    exit 0
-fi
-# Bundle-ID bleibt de.lucaschweigmann.superwispr (TCC-Freigaben und Daten bleiben erhalten); alte SuperWispr.app wird ersetzt.
-LSREG=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
-if [ -d "/Applications/SuperWispr.app" ]; then
-    "$LSREG" -u "/Applications/SuperWispr.app" || true
-    rm -rf "/Applications/SuperWispr.app"
-fi
-rm -rf "/Applications/Tell.app"
-ditto "$APP" "/Applications/Tell.app"
-"$LSREG" -f "/Applications/Tell.app"
-echo "/Applications/Tell.app"
+echo "$APP"

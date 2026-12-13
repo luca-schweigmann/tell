@@ -1,22 +1,9 @@
 import AppKit
 import SwiftUI
-import TellClips
 import TellCore
+import TellMCP
 
 // MARK: - Verlauf (T10: dichte Liste wie Raycast Clipboard History und Things)
-
-/// Ruhiger Filter im Verlauf-Kopf (U4): sichtbar sobald Clips da sind, damit Clips den Diktat-Strom nicht überlagern.
-enum HistoryFilter: String, CaseIterable, Identifiable {
-    case all, dictations, clips
-    var id: String { rawValue }
-    var title: String {
-        switch self {
-        case .all: "Alle"
-        case .dictations: "Diktate"
-        case .clips: "Clips"
-        }
-    }
-}
 
 /// Verlauf: Tageskopf, darunter rahmenlose Zeilen (App-Icon, Text in höchstens 2 Zeilen, Uhrzeit).
 /// Gesucht wird über ⌘K, nicht im Kopf. Banner nur bei fehlenden Rechten oder Rückfall-Mikrofon.
@@ -28,35 +15,51 @@ struct HistoryPane: View {
     @State private var loaded = false
     @State private var loadTask: Task<Void, Never>?
     @State private var flash: Int?
-    @State private var clips: [ClipPackage] = []
-    @State private var expandedClip: UUID?
 
     /// so viele Diktate lädt die Liste (neueste zuerst)
     static let limit = 400
 
     var body: some View {
         VStack(spacing: 0) {
-            PageHeader(title: MainSection.history.title) {
-                HStack(spacing: DS.Clip.gap) {
-                    if !clips.isEmpty || state.historyFilter != .all {
-                        Picker("Verlauf filtern", selection: $state.historyFilter) {
-                            ForEach(HistoryFilter.allCases) { Text($0.title).tag($0) }
-                        }
-                        .pickerStyle(.segmented)
-                        .labelsHidden()
-                        .fixedSize()
-                        .accessibilityLabel("Verlauf filtern")
-                    }
-                    HistoryMoreMenu(state: state)
-                }
+            PageHeader(title: MainSection.history.title, subtitle: { status }) {
+                HistoryMoreMenu(state: state)
             }
             banners
             content
             invitation
         }
-        .task { reload(); reloadClips() }
+        .task { reload() }
         .onChange(of: state.historyRevision) { _, _ in reload() }
-        .onChange(of: state.clipsRevision) { _, _ in reloadClips() }
+    }
+
+    @ViewBuilder private var status: some View {
+        if !state.needsPermission && !state.inputFellBack {
+            if state.dictating, let hud = HUDController.liveModel {
+                HistoryRecordingStatus(hud: hud)
+            } else {
+                if state.sttReady {
+                    Text(instruction)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    Text("Sprachmodell \(state.recognitionText)").lineLimit(1)
+                }
+            }
+        }
+    }
+
+    private var instruction: String {
+        let binding = settings.triggers.primary
+        let key = binding.trigger == .rightOption ? "Rechte Optionstaste" : binding.trigger.title
+        switch binding.mode {
+        case .hold: return "\(key) zum Diktieren halten"
+        case .toggle: return "\(key) zum Starten und Stoppen drücken"
+        case .auto: return "\(key) zum Diktieren drücken oder halten"
+        }
+    }
+
+    private var emptyHint: String {
+        state.needsPermission ? "Gib Tell zuerst die fehlenden Rechte." : "Dein Text erscheint am Cursor und hier im Verlauf."
     }
 
     @ViewBuilder private var banners: some View {
@@ -112,18 +115,18 @@ struct HistoryPane: View {
     @ViewBuilder private var content: some View {
         if let preview = state.previewHistory {
             list(preview)
-        } else if unavailable && items.isEmpty && clips.isEmpty {
+        } else if unavailable && items.isEmpty {
             ContentUnavailableView {
                 Label("Verlauf lädt …", systemImage: "clock")
             } description: {
                 Text("Der Dienst startet gerade. Deine Diktate sind sicher gespeichert.")
             }
             .frame(maxHeight: .infinity)
-        } else if items.isEmpty && clips.isEmpty && loaded {
+        } else if items.isEmpty && loaded {
             ContentUnavailableView {
                 Label("Noch keine Diktate", systemImage: "waveform")
             } description: {
-                Text("Drück \(settings.triggers.primary.trigger.title) und sprich. Der Text landet am Cursor.")
+                Text(emptyHint)
             }
             .frame(maxHeight: .infinity)
         } else {
@@ -132,18 +135,13 @@ struct HistoryPane: View {
     }
 
     private func list(_ items: [HistoryItem]) -> some View {
-        let shownItems = state.historyFilter == .clips ? [] : items
-        let shownClips = state.historyFilter == .dictations ? [] : clips
-        let days = HistoryTimelineDay.days(items: shownItems, clips: shownClips)
+        let days = HistoryDay.group(items)
         return Group {
             if days.isEmpty {
                 ContentUnavailableView {
-                    Label(state.historyFilter == .clips ? "Noch keine Clips" : "Noch keine Diktate",
-                          systemImage: state.historyFilter == .clips ? "video" : "waveform")
+                    Label("Noch keine Diktate", systemImage: "waveform")
                 } description: {
-                    Text(state.historyFilter == .clips
-                         ? "Wechsle in der App-Shot-Pille auf Video oder drück V."
-                         : "Drück \(settings.triggers.primary.trigger.title) und sprich. Der Text landet am Cursor.")
+                    Text(emptyHint)
                 }
                 .frame(maxHeight: .infinity)
             } else {
@@ -153,20 +151,14 @@ struct HistoryPane: View {
                             ForEach(Array(days.enumerated()), id: \.element.id) { index, day in
                                 Text(day.title)
                                     .font(DS.Typo.dayHeader)
-                                    .foregroundStyle(.secondary)
+                                    .foregroundStyle(DS.detail)
                                     .padding(.leading, 8)
-                                    .padding(.top, index == 0 ? 0 : 14)
-                                    .padding(.bottom, 3)
+                                    .padding(.top, index == 0 ? 6 : 14)
+                                    .padding(.bottom, 5)
                                     .accessibilityAddTraits(.isHeader)
-                                ForEach(day.entries) { entry in
-                                    switch entry {
-                                    case .dictation(let item):
-                                        HistoryRow(item: item, state: state, highlighted: flash == item.id)
-                                            .id(item.id)
-                                    case .clip(let clip):
-                                        ClipRow(clip: clip, expanded: expandedClip == clip.id,
-                                                onToggle: { toggleClip(clip.id) }, onChanged: reloadClips)
-                                    }
+                                ForEach(day.items) { item in
+                                    HistoryRow(item: item, state: state, highlighted: flash == item.id)
+                                        .id(item.id)
                                 }
                             }
                         }
@@ -186,7 +178,6 @@ struct HistoryPane: View {
     /// Sprung aus der Suche: Eintrag mittig zeigen und kurz hinterlegen
     private func reveal(_ id: Int?, _ proxy: ScrollViewProxy) {
         guard let id else { return }
-        if state.historyFilter == .clips { state.historyFilter = .all }
         proxy.scrollTo(id, anchor: .center)
         flash = id
         state.historyHighlight = nil
@@ -196,26 +187,35 @@ struct HistoryPane: View {
         }
     }
 
-    /// Clips liegen lokal als Pakete (TellHome/Clips), unabhängig vom Diktat-Dienst
-    private func reloadClips() {
-        if let preview = state.previewClips { clips = preview; expandedClip = state.previewExpandedClip; return }
-        guard state.previewHistory == nil else { clips = []; return }
-        clips = ClipStore.standard.list()
-    }
-
-    private func toggleClip(_ id: UUID) {
-        withAnimation(DS.Motion.respecting(DS.Clip.bubbleMotion)) { expandedClip = expandedClip == id ? nil : id }
-    }
-
     private func reload() {
         guard state.previewHistory == nil else { return }
         loadTask?.cancel()
         loadTask = Task {
             let limit = Self.limit
-            let rows = await Task.detached(priority: .userInitiated) { DictationHistory.shared.search(limit: limit) }.value
+            let rows = await Task.detached(priority: .userInitiated) { DeviceHistory.timeline(limit: limit) }.value
             guard !Task.isCancelled else { return }
             items = rows.map(HistoryItem.init); unavailable = false; loaded = true
         }
+    }
+}
+
+/// Nur die Statuszeile beobachtet den Pegel, die Liste bleibt beim Sprechen in Ruhe.
+private struct HistoryRecordingStatus: View {
+    @ObservedObject var hud: HUDModel
+
+    var body: some View {
+        HStack(spacing: DS.inlineGap) {
+            TellStateMark(state: PillContent.markState(hud.audio), level: Float(HUDPill.glow(hud.phase, hud.levels)),
+                          size: 14, onDark: false)
+                .accessibilityHidden(true)
+            if let fault = hud.audio.message {
+                Text(fault).foregroundStyle(DS.warning)
+            } else {
+                Text(hud.audio == .live ? "Aufnahme läuft" : "Mikrofon startet …")
+            }
+        }
+        .lineLimit(1)
+        .accessibilityElement(children: .combine)
     }
 }
 
@@ -261,6 +261,7 @@ struct HistoryRow: View {
     @State private var hover = false
     @State private var expanded = false
     @State private var correcting = false
+    @State private var permissionError = false
     @State private var draft = ""
     @State private var learnedText: String?
     @State private var sending = false
@@ -268,7 +269,7 @@ struct HistoryRow: View {
 
     private var text: String { item.corrected ?? item.text ?? "" }
     /// Korrigieren lernt ins Glossar (nicht in Render-Beispieldaten)
-    private var canCorrect: Bool { state.previewHistory == nil }
+    private var canCorrect: Bool { state.previewHistory == nil && item.id > 0 }
     /// Aktionen bleiben sichtbar, solange die Korrektur offen ist oder „Kopiert“ bestätigt
     private var showsActions: Bool { hover || correcting || copied }
 
@@ -278,6 +279,7 @@ struct HistoryRow: View {
                 AppIconView(bundleID: item.app)
                     .padding(.top, 1)
                     .help(AppNames.name(for: item.app) ?? "Unbekannte App")
+                if item.id < 0 { Image(systemName: "lock.fill").help(PrivacyMode.local.title) }
                 Text(text.isEmpty ? "–" : text)
                     .font(DS.Typo.historyText)
                     .lineSpacing(1.5)
@@ -288,7 +290,7 @@ struct HistoryRow: View {
                     Text(Self.time(item))
                         .font(DS.Typo.rowSubtitle)
                         .monospacedDigit()
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(DS.detail)
                         .padding(.top, 1.5)
                         .opacity(showsActions ? 0 : 1)
                     actions
@@ -298,7 +300,7 @@ struct HistoryRow: View {
                 .frame(minWidth: 44, alignment: .topTrailing)
             }
             if let learnedText {
-                Text(learnedText).font(DS.Typo.rowSubtitle).foregroundStyle(.secondary).lineLimit(1)
+                Text(learnedText).font(DS.Typo.rowSubtitle).foregroundStyle(DS.detail).lineLimit(1)
                     .padding(.leading, 26)
             }
             if correcting { editor.padding(.leading, 26) }
@@ -314,7 +316,28 @@ struct HistoryRow: View {
         .contextMenu {
             Button("Kopieren", action: copy)
             if canCorrect { Button("Korrigieren …") { startCorrecting() } }
+            if canCorrect, let ts = item.ts, AgentDictationAccess.isEnabled {
+                let key = AgentPrivacy.historyID(item.id, ts)
+                let policy = AgentPrivacyStore().load()
+                let permitted = policy.permitsHistory(key)
+                Button(permitted ? "Agent-Zugriff widerrufen" : "Für Agents freigeben") {
+                    do {
+                        try AgentPrivacyStore().update {
+                            if permitted {
+                                $0.hiddenDictations.insert(key)
+                                $0.selectedDictations?.remove(key)
+                            } else {
+                                $0.hiddenDictations.remove(key)
+                                $0.selectedDictations?.insert(key)
+                            }
+                        }
+                        state.historyRevision += 1
+                    } catch { permissionError = true }
+                }
+                .disabled(policy.deviceOnly)
+            }
         }
+        .alert("Agent-Zugriff konnte nicht geändert werden", isPresented: $permissionError) { Button("OK") {} }
         .accessibilityElement(children: .combine)
         .accessibilityAction(named: "Kopieren", copy)
         .accessibilityAction(named: "Korrigieren") { if canCorrect { startCorrecting() } }
@@ -401,7 +424,7 @@ struct HistoryMoreMenu: View {
     var body: some View {
         MoreMenuButton(help: "Einfügen und gesicherte Aufnahmen") {
             var items: [MoreMenuButton.Item] = [
-                .init(title: "Letztes Diktat einfügen (⌃⌥V)") { state.onRepaste() },
+                .init(title: state.repasteTitle() + " (⌃⌥V)") { state.onRepaste() },
                 .separator,
                 .init(title: "Letzte Aufnahme erneut umwandeln", enabled: !state.recordings.isEmpty) { state.onRetranscribe(nil) },
             ]
@@ -504,10 +527,20 @@ enum RecordingsMenu {
 /// Bundle-ID → Anzeigename der App (zwischengespeichert)
 @MainActor
 enum AppNames {
+    // Finder kann auch bei deutscher Systemsprache den englischen Dateinamen liefern.
+    // Deutsche Anzeigenamen aus den InfoPlist-Ressourcen, auch unter macOS 14 und ohne Bundle-I/O.
+    private static let systemNames = [
+        "com.apple.notes": "Notizen", "com.apple.mobilesms": "Nachrichten",
+        "com.apple.reminders": "Erinnerungen", "com.apple.ical": "Kalender",
+        "com.apple.addressbook": "Kontakte", "com.apple.preview": "Vorschau",
+        "com.apple.photos": "Fotos", "com.apple.maps": "Karten", "com.apple.music": "Musik",
+        "com.apple.voicememos": "Sprachmemos", "com.apple.dictionary": "Lexikon",
+        "com.apple.passwords": "Passwörter", "com.apple.systempreferences": "Systemeinstellungen",
+    ]
     private static var cache: [String: String] = [:]
     static func name(for bundleID: String?) -> String? {
         guard let id = bundleID, !id.isEmpty else { return nil }
-        if let n = cache[id] { return n }
+        if let n = cache[id] ?? systemNames[id.lowercased()] { return n }
         var n = id.split(separator: ".").last.map(String.init) ?? id
         if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) {
             n = FileManager.default.displayName(atPath: url.path).replacingOccurrences(of: ".app", with: "")
@@ -542,7 +575,7 @@ struct AppIconView: View {
                     .frame(width: size, height: size)
                     .clipped()
             } else {
-                Image(systemName: "app").font(.system(size: size * 0.8)).foregroundStyle(.tertiary)
+                Image(systemName: "app").font(.system(size: size * 0.8)).foregroundStyle(DS.detail)
             }
         }
         .frame(width: size, height: size)

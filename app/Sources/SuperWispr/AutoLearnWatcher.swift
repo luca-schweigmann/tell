@@ -263,30 +263,4 @@ final class AutoLearnWatcher {
             w.dropFirst().contains { $0.isUppercase }
         }
     }
-
-    // MARK: Selbsttest
-
-    /// Liefert Fehlermeldungen; leer = alles ok.
-    static func selfCheck() -> [String] {
-        var fails: [String] = []
-        func expect(_ name: String, _ got: [(heard: String, fixed: String)]?, _ want: [(String, String)]?) {
-            let g = got.map { $0.map { "\($0.heard)->\($0.fixed)" } }
-            let w = want.map { $0.map { "\($0.0)->\($0.1)" } }
-            if g != w { fails.append("\(name): erwartet \(w.map { "\($0)" } ?? "nil"), bekam \(g.map { "\($0)" } ?? "nil")") }
-        }
-        expect("Superbase", learnablePairs(pasted: "Ich nutze Superbase heute", current: "Ich nutze Supabase heute"), [("Superbase", "Supabase")])
-        expect("Lena", learnablePairs(pasted: "ruf Lena an", current: "ruf Lea an"), [("Lena", "Lea")])
-        expect("Umschreiben", learnablePairs(pasted: "Ich nutze Superbase heute fuer das Projekt", current: "Morgen starten wir ein voellig anderes Vorhaben mit neuem Team"), nil)
-        expect("Angehaengt", learnablePairs(pasted: "Ich nutze Superbase heute", current: "Ich nutze Superbase heute und morgen auch"), nil)
-        expect("Brand", learnablePairs(pasted: "die graphql zahlen", current: "die GraphQL zahlen"), [("graphql", "GraphQL")])
-        expect("Nur Gross", learnablePairs(pasted: "ruf lena an", current: "ruf Lena an"), nil)
-        expect("Nur Satzzeichen", learnablePairs(pasted: "ruf Lena an, bitte", current: "ruf Lena an bitte"), nil)
-        expect("Loeschung", learnablePairs(pasted: "ruf Lena heute an", current: "ruf Lena an"), nil)
-        expect("Einfuegung mitten", learnablePairs(pasted: "ruf Lena an", current: "ruf doch Lena an"), nil)
-        expect("Unveraendert", learnablePairs(pasted: "ruf Lena an", current: "ruf Lena an"), nil)
-        expect("Zwei Spans", learnablePairs(pasted: "Superbase und Versel sind gut fuer mein neues Projekt hier", current: "Supabase und Vercel sind gut fuer mein neues Projekt hier"), [("Superbase", "Supabase"), ("Versel", "Vercel")])
-        expect("Satzzeichen am Rand", learnablePairs(pasted: "Ich nutze Superbase, heute", current: "Ich nutze Supabase, heute"), [("Superbase", "Supabase")])
-        expect("Weiter getippt", learnablePairs(pasted: "Ich nutze Superbase heute", current: "Ich nutze Supabase heute und morgen"), [("Superbase", "Supabase")])
-        return fails
-    }
 }

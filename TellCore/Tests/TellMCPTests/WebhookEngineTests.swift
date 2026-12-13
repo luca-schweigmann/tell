@@ -49,6 +49,7 @@ private struct Rig {
     let secrets: InMemoryWebhookSecretStore
 
     init(endpoints: [WebhookEndpoint], steps: [ScriptedTransport.Step] = [], access: MCPAccessSettings = MCPAccessSettings(dictations: true),
+         privacy: @escaping @Sendable () -> AgentPrivacy = { AgentPrivacy() },
          secrets: [String: Data]? = nil, resolver: @escaping WebhookHostResolver = { _ in ["93.184.216.34"] }) {
         home = FileManager.default.temporaryDirectory.appendingPathComponent("tell-webhooks-\(UUID().uuidString)", isDirectory: true)
         try? FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
@@ -59,7 +60,7 @@ private struct Rig {
         let cfg = WebhookConfig(sourceDevice: "tell-test", endpoints: endpoints)
         let clock = clock
         dispatcher = WebhookDispatcher(outbox: outbox, secrets: store, transport: transport, config: { cfg }, access: { access },
-                                       resolver: resolver, now: { clock.now })
+                                       privacy: privacy, resolver: resolver, now: { clock.now })
     }
 
     var homeIsEmpty: Bool { ((try? FileManager.default.contentsOfDirectory(atPath: home.path)) ?? []).isEmpty }
@@ -479,9 +480,65 @@ struct WebhookDeliveryTests {
         rig.dispatcher.emit(permit)
         let off = WebhookDispatcher(outbox: rig.outbox, secrets: rig.secrets, transport: rig.transport,
                                     config: { WebhookConfig(endpoints: [endpoint(mode: .inline, enabled: false)]) },
-                                    access: { MCPAccessSettings(dictations: true) }, now: { rig.clock.now })
+                                    access: { MCPAccessSettings(dictations: true) }, privacy: { AgentPrivacy() }, now: { rig.clock.now })
         #expect(await off.deliverDue() == WebhookRunSummary(cancelled: 1))
         #expect(rig.transport.requests.isEmpty && rig.outbox.log().first?.lastError == "endpoint_changed")
+    }
+
+    @Test("Einzelwiderruf eines Diktats bricht eingereihte Zustellung vor dem Versand ab und löscht Body")
+    func individualDictationRevocation() async throws {
+        let ep = endpoint(mode: .inline)
+        let r1 = row(4711, text: "Geheimwort Alpha")
+        let r2 = row(4712, text: "Harmlos Beta")
+        let p1 = try #require(WebhookPermit.dictation(r1, access: MCPAccessSettings(dictations: true)))
+        let p2 = try #require(WebhookPermit.dictation(r2, access: MCPAccessSettings(dictations: true)))
+        let box = PrivacyBox()
+        let rig = Rig(endpoints: [ep], privacy: { box.get() })
+        #expect(rig.dispatcher.emit(p1) == 1)
+        #expect(rig.dispatcher.emit(p2) == 1)
+        // Einzelwiderruf für r1 vor deliverDue()
+        var policy = AgentPrivacy()
+        policy.hiddenDictations.insert(AgentPrivacy.historyID(r1.id, r1.ts))
+        box.set(policy)
+        let summary = await rig.dispatcher.deliverDue()
+        #expect(summary == WebhookRunSummary(delivered: 1, cancelled: 1))
+        #expect(rig.transport.requests.count == 1)
+        #expect(json(rig.transport.requests[0].body)["resource_id"] as? String == "4712")
+        #expect(!rig.onDisk("Geheimwort Alpha"))
+        #expect(rig.outbox.log().first(where: { $0.lastError == "access_revoked" })?.status == .cancelled)
+        // Bereits widerrufenes Diktat wird gar nicht erst eingereiht
+        #expect(rig.dispatcher.emit(p1) == 0)
+
+        // Auch Positivliste (selectedDictations) sperrt nicht enthaltene eingereihte Diktate
+        let r3 = row(4713, text: "Nicht gewählt Gamma")
+        let p3 = try #require(WebhookPermit.dictation(r3, access: MCPAccessSettings(dictations: true)))
+        box.set(AgentPrivacy())
+        #expect(rig.dispatcher.emit(p3) == 1)
+        var allowOnlyOther = AgentPrivacy()
+        allowOnlyOther.selectedDictations = [AgentPrivacy.historyID(r2.id, r2.ts)]
+        box.set(allowOnlyOther)
+        let summary2 = await rig.dispatcher.deliverDue()
+        #expect(summary2 == WebhookRunSummary(cancelled: 1))
+        #expect(rig.transport.requests.count == 1 && !rig.onDisk("Nicht gewählt Gamma"))
+    }
+
+    @Test("Nur auf diesem Gerät pausiert fällige Zustellungen ohne Fehlversuch und sperrt Test-Events")
+    func deviceOnlyDefersOutbox() async throws {
+        let ep = endpoint(mode: .inline)
+        let box = PrivacyBox()
+        let rig = Rig(endpoints: [ep], privacy: { box.get() })
+        #expect(rig.dispatcher.emit(permit) == 1)
+        var locked = AgentPrivacy()
+        locked.deviceOnly = true
+        box.set(locked)
+        #expect(await rig.dispatcher.deliverDue() == WebhookRunSummary())
+        #expect(await rig.dispatcher.deliverDue() == WebhookRunSummary())
+        #expect(rig.transport.requests.isEmpty)
+        #expect(rig.outbox.log().first?.status == .pending && rig.outbox.log().first?.attempts == 0)
+        #expect(await rig.dispatcher.sendTestEvent(to: "ep-1") == WebhookDeliveryResult(ok: false, error: "device_only"))
+        box.set(AgentPrivacy())
+        #expect(await rig.dispatcher.deliverDue() == WebhookRunSummary(delivered: 1))
+        #expect(rig.transport.requests.count == 1)
     }
 
     @Test("Meeting und Clip laufen über denselben Weg, POINT/Kunde erreichen die Outbox nie")
@@ -596,7 +653,7 @@ struct WebhookURLSessionTests {
         let rig = Rig(endpoints: [endpoint(url: "http://127.0.0.1:\(redirecting.port)/hook")])
         let live = WebhookDispatcher(outbox: rig.outbox, secrets: rig.secrets, transport: transport,
                                      config: { WebhookConfig(endpoints: [endpoint(url: "http://127.0.0.1:\(redirecting.port)/hook")]) },
-                                     access: { MCPAccessSettings(dictations: true) }, now: { rig.clock.now })
+                                     access: { MCPAccessSettings(dictations: true) }, privacy: { AgentPrivacy() }, now: { rig.clock.now })
         live.emit(WebhookPermit.dictation(row(), access: MCPAccessSettings(dictations: true))!)
         _ = await live.deliverDue()
         #expect(rig.outbox.log().first?.lastError == "redirect_blocked" && target.hits.isEmpty)
@@ -612,7 +669,7 @@ struct WebhookURLSessionTests {
         let rig = Rig(endpoints: [endpoint(url: url)])
         let live = WebhookDispatcher(outbox: rig.outbox, secrets: rig.secrets, transport: URLSessionWebhookTransport(),
                                      config: { WebhookConfig(sourceDevice: "tell-e2e", endpoints: [endpoint(url: url)]) },
-                                     access: { MCPAccessSettings() }, now: { Date() })
+                                     access: { MCPAccessSettings() }, privacy: { AgentPrivacy() }, now: { Date() })
         let result = await live.sendTestEvent(to: "ep-1")
         #expect(result == WebhookDeliveryResult(ok: true, httpCode: 204))
         let req = try #require(received.get())
@@ -632,4 +689,11 @@ private final class ReceivedBox: @unchecked Sendable {
     private var req: LoopServer.Req?
     func set(_ r: LoopServer.Req) { lock.withLock { req = r } }
     func get() -> LoopServer.Req? { lock.withLock { req } }
+}
+
+private final class PrivacyBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = AgentPrivacy()
+    func set(_ p: AgentPrivacy) { lock.withLock { value = p } }
+    func get() -> AgentPrivacy { lock.withLock { value } }
 }

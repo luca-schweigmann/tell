@@ -1,5 +1,6 @@
 // swift-tools-version: 6.0
 import PackageDescription
+import Foundation
 
 let package = Package(
     name: "SuperWispr",
@@ -38,8 +39,10 @@ let package = Package(
                 .product(name: "TellSync", package: "TellCore"),
                 .product(name: "TellClips", package: "TellCore"),
             ],
-            path: "Sources/SuperWispr"
-        )
+            path: "Sources/SuperWispr",
+            swiftSettings: ProcessInfo.processInfo.environment["TELL_DEV_TOOLS"] == "1" ? [.define("TELL_DEV")] : []
+        ),
+        .testTarget(name: "SuperWisprTests", dependencies: ["SuperWispr"])
     ],
     swiftLanguageModes: [.v6]
 )

@@ -10,6 +10,12 @@ import TellCore
 /// Modell liegt (erster Start auf einem fremden Mac), lädt `loadOrDownload` Parakeet v3 einmalig dorthin.
 actor LocalSTT {
     static let shared = LocalSTT()
+    @TaskLocal static var streamTimings: DictationTimings?
+    private let fallbackCandidates: @Sendable () -> [URL]
+
+    init(fallbackCandidates: @escaping @Sendable () -> [URL] = { SuperWisprHome.asrModelCandidates }) {
+        self.fallbackCandidates = fallbackCandidates
+    }
 
     enum STTError: Error, LocalizedError {
         case notReady
@@ -53,7 +59,12 @@ actor LocalSTT {
 
     static let parakeetName = "parakeet"
 
-    private var asr: AsrManager?
+    private var readinessChanged: (@Sendable () -> Void)?
+    func observeReadiness(_ notify: @escaping @Sendable () -> Void) { readinessChanged = notify }
+
+    private var asr: AsrManager? {
+        didSet { if (oldValue == nil) != (asr == nil) { readinessChanged?() } }
+    }
     /// Geladenes Modell aus dem Ladetor (abseits des Actors geladen)
     struct Loaded: @unchecked Sendable {
         let asr: AsrManager
@@ -66,12 +77,69 @@ actor LocalSTT {
     private(set) var modelDir: URL?
     private(set) var loadMs: Double = 0
 
+    struct Readiness: Sendable, Equatable {
+        var backend: CohereBackend?
+        var parakeet: Bool
+        var sleeping = false
+    }
+
+    /// Auch ein einzelnes Diktat kann Cohere laden oder nach einer Frist entladen.
+    /// Diese Abfrage startet weder eine Erkennung noch einen Download.
+    func readiness() async -> Readiness {
+        let backend = await cohere.loadedBackend
+        let sleeping = await (cohere as? any CohereResidency)?.sleeping == true
+        return Readiness(backend: backend, parakeet: asr != nil, sleeping: sleeping)
+    }
+
     /// Parakeet geladen, oder Cohere gewählt und geladen
     var isReady: Bool {
         get async {
             if asr != nil { return true }
             guard engineConfig().engine == .cohereNano else { return false }
-            return await cohere.loadedBackend != nil
+            if await cohere.loadedBackend != nil { return true }
+            return await (cohere as? any CohereResidency)?.sleeping == true
+        }
+    }
+
+    // Actor-Reentranz: auch nach einer äußeren Frist kann der Auftrag noch laufen.
+    private var jobs = 0
+    private var hasModelWork: Bool { jobs > 0 || provisioning != nil || ctcProvisioning != nil }
+    private var lastUse = ContinuousClock.now
+    private func endJob() {
+        jobs -= 1
+        lastUse = .now
+    }
+
+    /// Der Aufrufer prüft Aufnahmen, Meetings und wartende Übergaben. Hier
+    /// zusätzlich alle Modellnutzer prüfen, auch nach jedem Actor-Wechsel.
+    @discardableResult
+    func releaseFallbackIfIdle() async -> Bool {
+        guard await cohere.loadedBackend != nil, !Task.isCancelled, !hasModelWork,
+              engineConfig().engine == .cohereNano, cohereFallback == nil else { return false }
+        asr = nil
+        modelDir = nil
+        cachedSession = nil
+        ctcLoading = nil
+        ctc = nil
+        await loadGate.invalidate()
+        return true
+    }
+
+    static let idleDelay: Duration = .seconds(15 * 60)
+
+    func unloadIfIdle(after delay: Duration = LocalSTT.idleDelay) async -> Bool {
+        guard !Task.isCancelled, !hasModelWork, lastUse.duration(to: .now) >= delay,
+              engineConfig().engine == .cohereNano, let model = cohere as? any CohereResidency else { return false }
+        return await model.sleepIfIdle()
+    }
+
+    func resumeOnIntent(warm: Bool) async {
+        jobs += 1
+        defer { endJob() }
+        if engineConfig().engine == .cohereNano, let model = cohere as? any CohereResidency, await model.sleeping {
+            await model.resumeIfNeeded()
+        } else if warm {
+            await keepWarm()
         }
     }
 
@@ -99,6 +167,8 @@ actor LocalSTT {
     /// Gewählte Erkennung bereitmachen (Cohere laden bzw. freigeben). nil = Parakeet arbeitet.
     @discardableResult
     func prepareEngine() async -> CohereBackend? {
+        jobs += 1
+        defer { endJob() }
         let shared = cohere as? CohereSTT
         guard engineConfig().engine == .cohereNano else { await shared?.unload(); return nil }
         do { _ = try await shared?.prepare() } catch { cohereFallback = error.localizedDescription }
@@ -229,6 +299,8 @@ actor LocalSTT {
     static let loadTimeout: TimeInterval = 180
 
     func load(modelDir dir: URL = SuperWisprHome.asrModelDir) async throws {
+        jobs += 1
+        defer { endJob() }
         if asr != nil { return }
         do {
             // `AsrModels.loadLocal` blockiert synchron (CoreML übersetzt): läuft im Ladetor abseits dieses Actors,
@@ -266,6 +338,8 @@ actor LocalSTT {
     enum Gate: Sendable { case off, full, postOnly }
 
     func transcribe(samples: [Float], boostTerms: [String] = [], gate: Gate = SpeechGate.enabled ? .full : .off) async throws -> Output {
+        jobs += 1
+        defer { endJob() }
         let config = engineConfig()
         let useCohere = config.engine == .cohereNano
         if !useCohere, asr == nil { throw STTError.notReady }
@@ -274,17 +348,19 @@ actor LocalSTT {
         }
         if useCohere, var out = await cohereOutput(samples, config) {
             // Vokabel-Boosting rechnet mit Parakeets Wortzeiten, bei Cohere greift nur das Wörterbuch danach
+            Self.streamTimings?.noteStreamEngine(out.engine)
             if !boostTerms.isEmpty { out.boostSkipped = "Cohere" }
             return out
         }
         // Cohere-First-Start: Parakeet erst bei echtem Cohere-Rückfall lokal nachladen (kein Netz, kein verlorenes Diktat)
         if useCohere, asr == nil {
-            try? await loadOrDownload(allowDownload: false)
+            try? await loadOrDownload(candidates: fallbackCandidates(), allowDownload: false)
         }
         guard let asr else { throw STTError.notReady }
         var state = TdtDecoderState.make(decoderLayers: await asr.decoderLayerCount)
         let t = Date()
         let r = try await asr.transcribe(samples, decoderState: &state, language: .german)
+        Self.streamTimings?.noteStreamEngine(Self.parakeetName)
         var out = Output(text: r.text, ms: 0)
         out.confidence = r.confidence
         out.tokens = (r.tokenTimings ?? []).map { (start: $0.startTime, end: $0.endTime, conf: $0.confidence) }
@@ -377,7 +453,11 @@ actor LocalSTT {
             return try await CtcModels.loadDirect(from: dir, variant: .ctc110m)
         }
         ctcLoading = t
-        do { let m = try await t.value; ctc = m; boostError = nil; return m } catch { ctcLoading = nil; throw error }
+        defer { ctcLoading = nil }
+        let m = try await t.value
+        ctc = m
+        boostError = nil
+        return m
     }
 
     /// Diktat-Profil: die akustische „Rettung“ (ersetzt Wörter ohne Schreibähnlichkeit, z. B. „kannst“ → „Edge Functions“)
@@ -447,6 +527,9 @@ actor LocalSTT {
 
     /// Beim Tastendruck: CTC-Modell und Sitzung schon bauen, während gesprochen wird.
     func prepareBoost(terms: [String]) async {
+        jobs += 1
+        defer { endJob() }
+        if engineConfig().engine == .cohereNano, await cohere.loadedBackend != nil { return }
         do { _ = try await boostSession(for: terms) } catch { boostError = error.localizedDescription }
     }
 
@@ -503,6 +586,8 @@ actor LocalSTT {
 
     /// Hält die aktive Erkennungs-Pipeline warm (alle paar Minuten 0,5 s Stille). Läuft Cohere, weckt Tell Parakeet nicht mit auf.
     func keepWarm() async {
+        jobs += 1
+        defer { endJob() }
         if engineConfig().engine == .cohereNano {
             await cohere.warmUp()
             if await cohere.loadedBackend != nil { return }

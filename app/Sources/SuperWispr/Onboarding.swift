@@ -191,7 +191,7 @@ enum OnboardingKey: String, CaseIterable, Identifiable, Sendable {
         return c
     }
 
-    /// Kurzform einer Taste für Keycaps (ohne „(Taste 10)“-Zusatz)
+    /// Kurzform einer Taste für Keycaps
     static func capTitle(_ t: Trigger) -> String {
         switch t {
         case .modifierOnly(61): return "Rechte ⌥"
@@ -259,13 +259,52 @@ enum OnboardingWord {
     }
 }
 
+/// Nur das Ergebnis dieser Aufnahme im eigenen Probefeld bestätigen. Der Zeitpunkt des letzten
+/// Diktats in einer beliebigen App und manuelle Eingaben sind kein Beleg.
+struct OnboardingTestField {
+    var text = "" { didSet { ms = nil } }
+    private(set) var ms: Int?
+    private var start: (id: Int, text: String)?
+
+    mutating func begin(_ id: Int) {
+        ms = nil
+        start = (id, text)
+    }
+
+    mutating func confirm(_ id: Int, inserted: String, latency: Int) {
+        guard let start, start.id == id else { return }
+        self.start = nil
+        guard !inserted.isEmpty, text == start.text + inserted else { return }
+        ms = latency
+    }
+}
+
 /// Alle Sätze des Onboardings an einer Stelle (Selftest: 0 Gedankenstriche, 0 Textwände).
 enum OnboardingCopy {
     static let welcomeTitle = "Sprich einfach."
-    static let welcomeSubtitle = "Tell tippt, was du sagst, in jede App auf deinem Mac."
+    static let welcomeSubtitle = "Diktiere direkt am Cursor. Deine Stimme bleibt auf deinem Mac."
     static let micTitle = "Mikrofon"
-    static let micBefore = "Bleibt auf diesem Mac."
-    static let micHint = "Sag kurz Hallo."
+    static let micBefore = "Für deinen ersten Satz."
+    static let micHint = "Sag diesen Satz oder deinen eigenen."
+    static let sampleSpoken = "Ich bringe ähm die Unterlagen morgen mit."
+    static let sampleLabel = "Aus deinem Satz wird Text."
+    static let trialStart = "Probe starten"
+    static let trialSkip = "Überspringen"
+    static let trialContinue = "Für andere Apps einrichten"
+    static let trialStop = "Probe beenden"
+    static let trialAgain = "Neue Probe starten"
+    static let trialListening = "Sprich jetzt."
+    static let trialLocal = "Ohne Verlauf. Beim Fensterwechsel endet die Probe."
+    static let trialQueued = "Dein Satz wartet auf das Sprachmodell. Bleib in diesem Fenster."
+    static let trialOffline = "Das Sprachmodell fehlt. Lade es erneut oder verwirf deine Probe."
+    static let trialWorking = "Tell schreibt deinen Satz."
+    static let trialResult = "Dein Probesatz"
+    static let trialDiscard = "Verwerfen"
+    static let trialRetry = "Erneut versuchen"
+    static let trialSilent = "Ich habe keine Sprache erkannt."
+    static let trialNoMic = "Das Mikrofon ist gerade nicht verfügbar."
+    static let trialFailed = "Erkennung fehlgeschlagen. Dein Satz ist noch im Speicher."
+    static let trialDone = "Nur bis zum Fensterwechsel."
     static let micAllow = "Mikrofon erlauben"
     static let micChange = "Ändern"
 
@@ -276,9 +315,8 @@ enum OnboardingCopy {
     static let accessibilityGranted = "Bedienungshilfen erlaubt"
     static let appName = "Tell"
     static let notListed = "Tell nicht in der Liste?"
-    static let notListedDetail = "Zieh Tell direkt in die Bedienungshilfen oder wähl es per Plus aus."
+    static let notListedDetail = "Zieh Tell direkt in die Bedienungshilfen."
     static let dragBadge = "Tell hier greifen und rüberziehen"
-    static let staleToggleHint = "Schalter schon an? Entferne Tell mit Minus und zieh es neu hinein."
     static let diskImageWarning = "Zieh Tell zuerst in Programme, damit macOS die Freigabe dauerhaft merkt."
     static let recheck = "Erneut prüfen"
     static let revealInFinder = "Tell im Finder zeigen"
@@ -305,8 +343,13 @@ enum OnboardingCopy {
     static let wordSaved = "Gemerkt. Sag es gleich im Probefeld, weitere Begriffe pflegst du jederzeit unter Wörter."
     static let wordFailed = "Ließ sich nicht merken. Unter Wörter klappt es jederzeit."
     static let restartTitle = "Einmal kurz neu starten"
-    static let restartDetail = "macOS schaltet deine Taste erst danach frei."
+    static let restartDetail = "Starte Tell neu, damit macOS deine Taste freischaltet."
 
+    static let notReadyTitle = "Noch nicht bereit"
+    static let grantMissing = "Gehe zurück und prüfe die Freigaben."
+    static let retryLoad = "Modell neu laden"
+    static let modelMissing = "Lade das Sprachmodell erneut, um zu diktieren."
+    static let close = "Schließen"
     static let doneTitle = "Alles bereit"
     static let doneSubtitle = "Tell wartet leise oben in der Menüleiste auf deine Taste."
     /// Zusammenfassung in einer Zeile: Taste oben, Mikrofon darunter
@@ -316,7 +359,7 @@ enum OnboardingCopy {
     static let features: [(symbol: String, title: String, detail: String)] = [
         ("waveform", "Überall diktieren", "Taste halten, lokal & privat"),
         ("character.book.closed", "Wörter & Snippets", "Namen, Fachbegriffe & Textbausteine"),
-        ("person.2.wave.2", "Meetings & Clips", "Gespräche mitschreiben, Bildschirmfotos mit Notiz"),
+        ("person.2.wave.2", "Meetings & Videos", "Gespräche mitschreiben, Bildschirm aufnehmen"),
         ("arrow.triangle.2.circlepath", "Geräte-Sync", "Ende-zu-Ende per QR-Code\nmit iPhone, Windows & Linux"),
     ]
     static let syncSetup = "Sync einrichten"
@@ -352,7 +395,10 @@ enum OnboardingCopy {
     /// Jeder sichtbare Satz (für den Selftest)
     static var all: [String] {
         [welcomeTitle, welcomeSubtitle, micTitle, micBefore, micHint, micAllow, micChange, permissionsTitle, permissionsSubtitle,
-         accessibilityTitle, accessibilityAllow, accessibilityGranted, notListed, notListedDetail, dragBadge, staleToggleHint, diskImageWarning, recheck, revealInFinder, openSettings, granted,
+         accessibilityTitle, accessibilityAllow, accessibilityGranted, notListed, notListedDetail, dragBadge, diskImageWarning, recheck, revealInFinder, openSettings, granted,
+         sampleSpoken, sampleLabel, trialSkip, trialContinue, trialStart, trialStop, trialAgain, trialListening, trialLocal, trialQueued, trialWorking,
+         trialOffline, notReadyTitle, grantMissing, retryLoad, modelMissing, close,
+         trialResult, trialDiscard, trialRetry, trialSilent, trialNoMic, trialFailed, trialDone,
          keyTitle, keySubtitle, keyMouseWaiting, keyPressNow, cursorHint, systemDefault, tryPrompt, tryPlaceholder, restartTitle, restartDetail, doneTitle, doneSubtitle,
          finish, next, back, later, relaunch, keyHoldHint,
          wordTitle, wordPlaceholder, heardPlaceholder, wordSave, wordSaved, wordFailed,

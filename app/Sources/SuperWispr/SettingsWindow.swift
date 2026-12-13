@@ -97,7 +97,7 @@ final class SettingsToolbar: NSObject, NSToolbarDelegate {
     /// Leiser Melden-Knopf rechts in der Titelleiste: aus jedem Reiter mit 1 Klick, nie ein fünfter Reiter
     /// (im `.preference`-Stil stehen Toolbar-Elemente immer mittig, daher als Titelleisten-Zubehör)
     static let feedbackLabel = "Problem oder Idee melden"
-    static let feedbackSymbol = "ladybug"
+    static let feedbackSymbol = "bubble.left"
 
     private(set) lazy var feedbackButton: NSButton = {
         let image = NSImage(systemSymbolName: Self.feedbackSymbol, accessibilityDescription: Self.feedbackLabel) ?? NSImage()

@@ -9,19 +9,6 @@ import TellCore
 // Messung und Entscheidung: `bench/real/cohere-transcribe-2-nano.md`. Jeder Fehler hier endet bei Parakeet
 // (`LocalSTT.transcribe`), nie in einem verlorenen Diktat.
 
-/// Welche Erkennung arbeitet
-enum ASREngine: String, CaseIterable, Identifiable, Sendable {
-    case parakeet, cohereNano
-    var id: String { rawValue }
-    var title: String {
-        switch self {
-        case .parakeet: return "Standard"
-        case .cohereNano: return "Cohere 2.0 Nano"
-        }
-    }
-    static let defaultsKey = "asrEngine"
-}
-
 /// `clean` lässt Füllwörter und Wiederholungen weg, `verbatim` schreibt wie gesprochen
 enum CohereTranscriptMode: String, CaseIterable, Identifiable, Sendable {
     case clean, verbatim
@@ -49,11 +36,11 @@ struct CohereConfig: Equatable, Sendable {
     /// Standard von `LocalSTT`: Benches und Selftest rechnen immer mit Parakeet, nur App und Probe folgen den Einstellungen
     static let parakeet = CohereConfig(engine: .parakeet)
 
-    /// Rein, testbar.
+    /// Ausgangswahl vor der einmaligen Migration beim App-Start.
     /// 1. Explizit gespeichert (`stored`): immer respektieren.
     /// 2. Cohere liegt auf der Platte: Cohere nutzen.
     /// 3. Frischer Erststart auf macOS 26+ (kein Parakeet lokal): Cohere Metal 4 als Standard.
-    /// 4. Bestehende Installation mit Parakeet (oder macOS 14–25): Parakeet bleibt aktiv.
+    /// 4. Vor dem App-Start behält die CLI sonst die bisherige Wahl.
     static func engine(stored: String?, cohereInstalled: Bool,
                        metal4Available: Bool = false, parakeetInstalled: Bool = true) -> ASREngine {
         if let explicit = stored.flatMap(ASREngine.init(rawValue:)) { return explicit }
@@ -65,8 +52,9 @@ struct CohereConfig: Equatable, Sendable {
     static func current(_ defaults: UserDefaults = .standard, paths: CohereModelPaths = .standard,
                         metal4Available: Bool = CohereSTT.metal4Available,
                         parakeetInstalled: Bool = !LocalSTT.usableCandidates(SuperWisprHome.asrModelCandidates, target: LocalSTT.downloadTarget).isEmpty) -> CohereConfig {
-        CohereConfig(engine: engine(stored: defaults.string(forKey: ASREngine.defaultsKey),
-                                    cohereInstalled: paths.installed,
+        let automatic = CohereUpgrade.usesDefault(defaults, supported: CohereUpgrade.supported)
+        return CohereConfig(engine: automatic ? .cohereNano : engine(stored: defaults.string(forKey: ASREngine.defaultsKey),
+                                    cohereInstalled: paths.coreMLComplete || (metal4Available && paths.metalComplete),
                                     metal4Available: metal4Available,
                                     parakeetInstalled: parakeetInstalled),
                      mode: defaults.string(forKey: CohereTranscriptMode.defaultsKey).flatMap(CohereTranscriptMode.init(rawValue:)) ?? .clean,
@@ -77,12 +65,6 @@ struct CohereConfig: Equatable, Sendable {
     static func headlessDefaults(environment: [String: String] = ProcessInfo.processInfo.environment) -> UserDefaults {
         environment["TELL_DEFAULTS_SUITE"].flatMap { $0.isEmpty ? nil : UserDefaults(suiteName: $0) } ?? .standard
     }
-}
-
-enum CohereBackend: String, Sendable {
-    case metal, coreML
-    /// Name in `tell status` und in `LocalSTT.Output.engine`
-    var statusName: String { self == .metal ? "cohere-nano-metal" : "cohere-nano-coreml" }
 }
 
 /// Wo die beiden Modellpakete liegen (`<home>/models/…`)
@@ -135,7 +117,14 @@ protocol CohereRecognizing: Sendable {
     func warmUp() async
 }
 
-actor CohereSTT: CohereRecognizing {
+/// Ein absichtlich entladenes Modell ist lokal verfügbar. Ein Ladefehler ist das nicht.
+protocol CohereResidency: CohereRecognizing {
+    var sleeping: Bool { get async }
+    func sleepIfIdle() async -> Bool
+    func resumeIfNeeded() async
+}
+
+actor CohereSTT: CohereResidency {
     static let shared = CohereSTT()
 
     enum Failure: Error, LocalizedError {
@@ -153,8 +142,8 @@ actor CohereSTT: CohereRecognizing {
         }
     }
 
-    /// Ist Parakeet geladen, wartet ein Diktat höchstens so lange auf Cohere (das Laden läuft danach weiter)
-    static let loadPatience: TimeInterval = 5
+    /// Bei bereitem Parakeet lädt Cohere nebenläufig. Kein Diktat wartet auf den Modellwechsel.
+    static let loadPatience: TimeInterval = 0
     /// Nach einem Ladefehler frühestens so spät neu versuchen (sonst kostet jedes Diktat einen Ladeversuch)
     static let retryAfter: TimeInterval = 60
 
@@ -191,9 +180,16 @@ actor CohereSTT: CohereRecognizing {
 
     private let paths: @Sendable () -> CohereModelPaths
     private var gate = ModelLoadGate<Loaded>()
-    private var loaded: Loaded?
+    private var readinessChanged: (@Sendable () -> Void)?
+    func observeReadiness(_ notify: @escaping @Sendable () -> Void) { readinessChanged = notify }
+
+    private var loaded: Loaded? {
+        didSet { if oldValue?.backend != loaded?.backend { readinessChanged?() } }
+    }
     private var failure: (message: String, at: Date)?
-    private(set) var lastError: String?
+    private(set) var lastError: String? {
+        didSet { if loaded == nil && oldValue != lastError { readinessChanged?() } }
+    }
     private(set) var loadMs: Double = 0
 
     init(paths: @escaping @Sendable () -> CohereModelPaths = { .standard }) { self.paths = paths }
@@ -201,8 +197,27 @@ actor CohereSTT: CohereRecognizing {
     var loadedBackend: CohereBackend? { loaded?.backend }
     var hasWordTimes: Bool { loaded?.wordTimes ?? false }
 
-    /// Geladenes Modell freigeben (andere Erkennung gewählt) und Fehler vergessen
-    func unload() async {
+    private var users = 0
+    private(set) var sleeping = false
+
+    func sleepIfIdle() async -> Bool {
+        guard !Task.isCancelled, users == 0, loaded != nil else { return false }
+        await unload(forIdle: true)
+        return true
+    }
+
+    func resumeIfNeeded() async {
+        guard sleeping else { return }
+        do { try await prepare() }
+        catch {
+            if sleeping { sleeping = false; readinessChanged?() }
+        }
+    }
+
+    /// Die neue Generation ist vor dem ersten await sichtbar. Ein gleichzeitiger
+    /// Tastendruck kann sofort laden und wartet nicht auf die alte GPU.
+    func unload(forIdle: Bool = false) async {
+        sleeping = forIdle
         let old = loaded
         loaded = nil
         failure = nil
@@ -217,6 +232,8 @@ actor CohereSTT: CohereRecognizing {
     /// Laden (oder den laufenden Lauf abwarten). `timeout` abgelaufen: das Laden geht weiter, der nächste Aufruf nimmt es.
     @discardableResult
     func prepare(timeout: TimeInterval = LocalSTT.loadTimeout) async throws -> CohereBackend {
+        users += 1
+        defer { users -= 1 }
         if let loaded { return loaded.backend }
         if let failure, Date().timeIntervalSince(failure.at) < Self.retryAfter { throw Failure.loadFailed(failure.message) }
         let paths = paths()
@@ -224,12 +241,20 @@ actor CohereSTT: CohereRecognizing {
                                   forced: Self.forcedBackend)
         guard !order.isEmpty else { throw Failure.noModel }
         let current = gate
+        if timeout == 0 {
+            Task {
+                guard current === gate else { return }
+                _ = try? await prepare()
+            }
+            throw Failure.loading
+        }
         do {
             let t0 = Date()
             let result = try await current.load(timeout: timeout) { try await Self.load(order, paths: paths) }
             // währenddessen entladen: das Ergebnis zählt nicht mehr
             guard current === gate else { throw Failure.loading }
             if loaded == nil {
+                sleeping = false
                 loaded = result
                 loadMs = Date().timeIntervalSince(t0) * 1000
                 NSLog("Tell: Cohere 2.0 Nano geladen (%@) in %.0f ms", result.backend.statusName, loadMs)
@@ -246,6 +271,26 @@ actor CohereSTT: CohereRecognizing {
             lastError = error.localizedDescription
             throw Failure.loadFailed(error.localizedDescription)
         }
+    }
+
+    /// Nach einem System-Upgrade kann CoreML bereits laufen. Es bleibt bis zum
+    /// erfolgreichen Aufwärmen von Metal verfügbar. Eine spätere Abwahl gewinnt.
+    func promoteMetalIfAvailable() async {
+        users += 1
+        defer { users -= 1 }
+        let paths = paths()
+        guard loaded?.backend == .coreML, Self.metal4Available, paths.metalComplete,
+              Self.forcedBackend != .coreML else { return }
+        let current = gate
+        let candidate = ModelLoadGate<Loaded>()
+        let start = Date()
+        guard let model = try? await candidate.load(timeout: LocalSTT.loadTimeout, {
+            try await Self.load([.metal], paths: paths)
+        }), current === gate else { return }
+        gate = candidate
+        loaded = model
+        loadMs = Date().timeIntervalSince(start) * 1000
+        lastError = nil
     }
 
     /// Wege der Reihe nach; scheitert Metal (Datei kaputt, GPU), kommt CoreML dran
@@ -282,7 +327,13 @@ actor CohereSTT: CohereRecognizing {
     static func deadline(audioSeconds: Double) -> TimeInterval { 10 + 0.1 * audioSeconds }
 
     func recognize(_ samples: [Float], config: CohereConfig, loadTimeout: TimeInterval) async throws -> CohereResult {
-        _ = try await prepare(timeout: loadTimeout)
+        users += 1
+        defer { users -= 1 }
+        do { _ = try await prepare(timeout: loadTimeout) }
+        catch {
+            if sleeping { sleeping = false; readinessChanged?() }
+            throw error
+        }
         guard let model = loaded else { throw Failure.loading }
         let t0 = Date()
         let seconds = Double(samples.count) / 16_000
@@ -328,6 +379,8 @@ actor CohereSTT: CohereRecognizing {
 
     /// Beim Tastendruck nach längerer Pause: GPU bzw. Neural Engine einmal anstoßen
     func warmUp() async {
+        users += 1
+        defer { users -= 1 }
         guard let model = loaded else { return }
         if let metal = model.metal { try? await metal.keepWarm() }
         else if let models = model.coreML, let pipeline = model.pipeline {
@@ -505,6 +558,7 @@ actor CohereSTT: CohereRecognizing {
                 try await downloadMetalModel(paths: paths, onProgress: onProgress)
                 return
             } catch where !(error is CancellationError) {
+                try Task.checkCancellation()
                 NSLog("Tell: Cohere Metal-4-Download nicht verfügbar (%@), falle auf CoreML zurück", error.localizedDescription)
             }
         }

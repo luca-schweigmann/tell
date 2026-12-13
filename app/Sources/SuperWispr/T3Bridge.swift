@@ -455,14 +455,17 @@ enum T3Bridge {
         // Kurz setzen lassen, damit React/TipTap den Thread geladen & den Composer fokussiert hat
         try? await Task.sleep(for: .milliseconds(280))
         let pb = NSPasteboard.general
-        let snap = restoreText == nil ? PasteboardSnapshot(pb) : nil
+        let initial = pb.changeCount
+        let snap = restoreText == nil ? Paster.originalSnapshot(pb, count: initial) : nil
+        guard isT3App(NSWorkspace.shared.frontmostApplication?.bundleIdentifier), pb.changeCount == initial else { return false }
         let ours = Paster.writeImage(png, to: pb, transient: true)
+        guard ours >= 0, pb.changeCount == ours else { return false }
         Paster.sendCommandV()
-        try? await Task.sleep(for: .milliseconds(240))
         if let restoreText {
-            _ = Paster.write(restoreText, to: pb, transient: false)
-        } else if let snap, pb.changeCount == ours {
-            snap.restore(to: pb)
+            try? await Task.sleep(for: .milliseconds(240))
+            if pb.changeCount == ours { _ = Paster.write(restoreText, to: pb, transient: false) }
+        } else if let snap {
+            _ = await Paster.scheduleRestore(snap, to: pb, ours: ours, delayMs: 240).value
         }
         return true
     }

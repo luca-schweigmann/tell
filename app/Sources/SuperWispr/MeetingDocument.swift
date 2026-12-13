@@ -2,6 +2,7 @@ import AppKit
 import SwiftUI
 import TellCore
 import TellMeetings
+import TellMCP
 
 // Meeting-Dokument (T4): eine zentrierte Spalte (höchstens 600 pt), oben genau eine Kopfzeile und eine Metazeile,
 // unten der zuletzt gehörte Satz. Das Transkript liegt auf Abruf in der rechten Schublade (300 pt). Derselbe Kopf
@@ -35,8 +36,7 @@ enum MeetingLayout {
 extension DS {
     /// Schrift und Rhythmus im Meeting-Dokument
     enum MeetingText {
-        static let title = Font.system(size: 22, weight: .semibold)
-        static let meta = Font.system(size: 12)
+            static let meta = Font.system(size: 12)
         static var noteNS: NSFont { NSFont.systemFont(ofSize: 15, weight: .medium) }
         static var claimNS: NSFont { NSFont.systemFont(ofSize: 14) }
         static var stampNS: NSFont { NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular) }
@@ -61,16 +61,23 @@ struct MeetingDocumentView: View {
 
     var body: some View {
         GeometryReader { geo in
-            let drawerOpen = meetings.drawer != nil
-            let available = geo.size.width - (drawerOpen ? MeetingLayout.drawerWidth + 1 : 0)
-            let column = MeetingLayout.columnWidth(available: available)
-            HStack(spacing: 0) {
-                document(column: column).frame(width: max(0, available))
+            // In der Hauptansicht kostet die Seitenleiste bereits 200 pt. Beide Dokumente
+            // brauchen Platz, und Stoppen muss auch bei offenem Transkript erreichbar bleiben.
+            let sideBySide = geo.size.width >= MeetingLayout.drawerWidth + MainWindowController.minSize.width - DS.sidebarWidth
+            let reserved = sideBySide && meetings.drawer != nil ? MeetingLayout.drawerWidth + 1 : 0
+            let available = geo.size.width - reserved
+            let layout = sideBySide ? AnyLayout(HStackLayout(spacing: 0)) : AnyLayout(VStackLayout(spacing: 0))
+            layout {
+                document(column: MeetingLayout.columnWidth(available: available))
+                    .frame(width: available)
+                    .frame(maxHeight: .infinity)
                 if let kind = meetings.drawer {
-                    Rectangle().fill(DS.hairline).frame(width: 1).ignoresSafeArea()
-                    MeetingDrawerView(meetings: meetings, kind: kind)
-                        .frame(width: MeetingLayout.drawerWidth)
-                        .transition(.move(edge: .trailing).combined(with: .opacity))
+                    Rectangle().fill(DS.hairline)
+                        .frame(width: sideBySide ? 1 : nil, height: sideBySide ? nil : 1)
+                    MeetingDrawerView(meetings: meetings, kind: kind, below: !sideBySide)
+                        .frame(width: sideBySide ? MeetingLayout.drawerWidth : nil,
+                               height: sideBySide ? nil : geo.size.height * 0.43)
+                        .transition(DS.reducedMotion ? .opacity : .move(edge: sideBySide ? .trailing : .bottom).combined(with: .opacity))
                 }
             }
         }
@@ -124,6 +131,7 @@ struct MeetingHeaderView: View {
     @ObservedObject var state: AppState
     @ObservedObject var meetings: MeetingsController
     @Binding var askConsent: Bool
+    @FocusState private var editingTitle: Bool
 
     static let rowGap: CGFloat = 2
     static let bottom: CGFloat = 16
@@ -140,15 +148,28 @@ struct MeetingHeaderView: View {
     }
 
     private var titleRow: some View {
-        HStack(spacing: 14) {
-            TextField("", text: Binding(get: { meetings.meeting?.title ?? "" }, set: meetings.setTitle),
-                      prompt: Text("Ohne Titel").foregroundStyle(.tertiary))
+        let title = meetings.meeting?.title ?? ""
+        return HStack(spacing: DS.searchInset) {
+            // NSTextField schneidet sonst mitten im Buchstaben ab. Zum Bearbeiten bleibt
+            // das native Feld mit unverändertem Fokus, Auswahl und vollem Text erhalten.
+            TextField("", text: Binding(get: { meetings.meeting?.title ?? "" }, set: meetings.setTitle))
                 .textFieldStyle(.plain)
-                .font(DS.MeetingText.title)
-                .tracking(-0.3)
+                .labelsHidden()
+                .focused($editingTitle)
+                .foregroundStyle(editingTitle ? Color.primary : Color.clear)
+                .overlay(alignment: .leading) {
+                    if !editingTitle {
+                        Text(title.isEmpty ? "Ohne Titel" : title)
+                            .foregroundStyle(title.isEmpty ? DS.detail : Color.primary)
+                            .allowsHitTesting(false)
+                            .accessibilityHidden(true)
+                    }
+                }
+                .font(DS.Typo.pageTitle)
+                .tracking(-0.2)
                 .lineLimit(1)
+                .help(title.isEmpty ? "Meeting benennen" : title)
                 .accessibilityLabel("Meeting-Titel")
-            Spacer(minLength: 8)
             if meetings.isRecording { live }
             primary
         }
@@ -181,8 +202,8 @@ struct MeetingHeaderView: View {
                         .font(.system(size: 12.5, weight: .medium))
                         .monospacedDigit()
                         .fixedSize()
-                        .foregroundStyle(.secondary)
-                        .contentTransition(.numericText())
+                        .foregroundStyle(DS.detail)
+                        .contentTransition(DS.reducedMotion ? .identity : .numericText())
                         .accessibilityLabel("Aufnahme läuft, \(MeetingTime.label(meetings.elapsed))")
                 }
             }
@@ -230,6 +251,7 @@ struct MeetingMetaRow: View {
     @State private var copied = false
     @State private var marked = false
     @State private var askReleaseToStandard = false
+    @State private var showExcerpts = false
 
     var body: some View {
         TimelineView(.periodic(from: .now, by: 1)) { _ in
@@ -239,14 +261,17 @@ struct MeetingMetaRow: View {
                 profileMenu(meta.profile)
                 if let s = meta.status {
                     Text(", ")
-                    Text(s).foregroundStyle(meta.warns ? DS.warning : Color.secondary)
+                    Text(s).foregroundStyle(meta.warns ? DS.warning : DS.detail)
                 }
                 Spacer(minLength: 16)
                 trailing
             }
             .font(DS.MeetingText.meta)
-            .foregroundStyle(.secondary)
+            .foregroundStyle(DS.detail)
             .lineLimit(1)
+        }
+        .sheet(isPresented: $showExcerpts) {
+            if let meeting = meetings.meeting { AgentExcerptSheet(meeting: meeting) }
         }
         .confirmationDialog("Auf Standard (Sync) umstellen?", isPresented: $askReleaseToStandard, titleVisibility: .visible) {
             Button("In Sync übernehmen") { meetings.releaseToStandard() }
@@ -284,6 +309,9 @@ struct MeetingMetaRow: View {
                 .disabled(!meetings.isRecording && !meetings.isFinished)
             } else {
                 Text(meetings.shareMenuTitle)
+                if meetings.isFinished {
+                    Button("Ausschnitte für Agents …") { showExcerpts = true }
+                }
             }
         } label: {
             HStack(spacing: DS.Clip.tight) {
@@ -293,7 +321,7 @@ struct MeetingMetaRow: View {
                 Text(words)
                 Image(systemName: "chevron.down").font(DS.Clip.smallGlyph)
             }
-            .foregroundStyle(.secondary)
+            .foregroundStyle(DS.detail)
             .contentShape(Rectangle())
         }
         .menuStyle(.button)
@@ -366,7 +394,7 @@ struct MeetingQuietButtonStyle: ButtonStyle {
         var body: some View {
             configuration.label
                 .font(.system(size: size, weight: .medium))
-                .foregroundStyle(hover || configuration.isPressed ? Color.primary : Color.secondary)
+                .foregroundStyle(hover || configuration.isPressed ? Color.primary : DS.detail)
                 .padding(.horizontal, 6)
                 .frame(height: 22)
                 .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(hover ? DS.rowHover : .clear))
@@ -443,7 +471,7 @@ struct MeetingNoticeLine: View {
             }
             Spacer(minLength: 0)
         }
-        .foregroundStyle(urgent ? DS.warning : Color.secondary)
+        .foregroundStyle(urgent ? DS.warning : DS.detail)
         .padding(.leading, MeetingLayout.gutter)
         .frame(height: 26)
         .padding(.bottom, 4)
@@ -463,39 +491,84 @@ struct MeetingFooter: View {
                 if let s = meetings.lastHeard {
                     Text(MeetingFormat.role(of: s.attribution.speakerId))
                         .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(DS.detail)
                     Text("„\(s.text)“")
                         .font(.system(size: 12.5))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(DS.detail)
                         .lineLimit(1)
                         .truncationMode(.head)
                         .contentTransition(.opacity)
                 } else {
-                    Text("Tell hört zu").font(.system(size: 12.5)).foregroundStyle(.tertiary)
+                    Text("Tell hört zu").font(.system(size: 12.5)).foregroundStyle(DS.detail)
                 }
             } else if meetings.isFinished, let n = meetings.summary?.unsure.count, n > 0 {
                 Text(n == 1 ? "1 Aussage ohne sicheren Beleg weggelassen" : "\(n) Aussagen ohne sicheren Beleg weggelassen")
                     .font(.system(size: 11.5))
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(DS.detail)
             } else if !meetings.isRecording && !meetings.isFinished {
                 Text(meetings.mode == .memoryOnlyTranscript ? "Standard: Nur Text, kein Audio auf Platte"
                      : meetings.mode.recordsVideo ? "Mit Bild und Ton, nur nach Zustimmung aller" : "Mit Audio, nur nach Zustimmung aller")
                     .font(.system(size: 11.5))
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(DS.detail)
             }
             Spacer(minLength: 12)
             if meetings.isRecording || meetings.isFinished {
                 Button { meetings.toggleTranscript() } label: {
                     Label("Transkript", systemImage: "sidebar.right")
-                        .foregroundStyle(meetings.drawer == .transcript ? Color.primary : Color.secondary)
+                        .foregroundStyle(meetings.drawer == .transcript ? Color.primary : DS.detail)
                 }
                 .buttonStyle(MeetingQuietButtonStyle(size: 12))
-                .help(meetings.drawer == .transcript ? "Transkript schließen" : "Transkript rechts öffnen")
+                .help(meetings.drawer == .transcript ? "Transkript schließen" : "Transkript öffnen")
             }
         }
         .padding(.leading, MeetingLayout.gutter)
         .frame(height: MeetingLayout.footerHeight)
         .padding(.bottom, 12)
         .animation(DS.Motion.respecting(.easeOut(duration: 0.18)), value: meetings.lastHeard?.id)
+    }
+}
+
+/// Freigabe nur nach dem Stopp. Der Agent erhält weder Nachbarsegmente noch Titel oder Teilnehmer.
+private struct AgentExcerptSheet: View {
+    let meeting: Meeting
+    @Environment(\.dismiss) private var dismiss
+    @State private var policy = AgentPrivacyStore().load()
+    @State private var failed = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: DS.Sheet.gap) {
+            Text("Ausschnitte für Agents").font(.headline)
+            Text("Nur der gewählte Wortlaut und seine Zeitmarke werden für CLI und MCP lesbar. Ein Agent kann den Text weitergeben. Widerrufen stoppt künftige Abrufe. Sync bleibt gesperrt.")
+            List(meeting.segments) { segment in
+                HStack {
+                    Text(MeetingTime.label(segment.t0)).monospacedDigit()
+                    Text(segment.text).textSelection(.enabled)
+                    Spacer()
+                    if policy.permits(meeting, segment) {
+                        Button("Widerrufen") { change { $0.revoke(meeting, segment) } }
+                            .buttonStyle(.bordered)
+                    } else {
+                        Button("Freigeben") { change { try $0.grant(meeting, segment) } }
+                            .buttonStyle(.bordered)
+                    }
+                }
+            }
+            if failed { Text("Freigabe konnte nicht geändert werden.").foregroundStyle(DS.warning) }
+            HStack {
+                Button("Alle Ausschnitte widerrufen") { change { $0.revokeExcerpts(meeting.id) } }
+                Spacer()
+                Button("Fertig") { dismiss() }
+            }
+        }
+        .padding()
+        .frame(width: 560, height: 440)
+    }
+
+    private func change(_ update: (inout AgentPrivacy) throws -> Void) {
+        do {
+            try AgentPrivacyStore().update(update)
+            policy = AgentPrivacyStore().load()
+            failed = false
+        } catch { failed = true }
     }
 }

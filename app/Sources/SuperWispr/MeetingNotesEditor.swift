@@ -221,7 +221,7 @@ final class NotesTextView: NSTextView {
         let ns = storage.string as NSString
         let only = typing ? hoverLocation.map { ns.paragraphRange(for: NSRange(location: min($0, max(0, ns.length - 1)), length: 0)) } : nil
         if typing && only == nil { return }
-        let stampAttrs: [NSAttributedString.Key: Any] = [.font: MeetingNotesEditor.stampFont, .foregroundColor: NSColor.tertiaryLabelColor]
+        let stampAttrs: [NSAttributedString.Key: Any] = [.font: MeetingNotesEditor.stampFont, .foregroundColor: DS.detailNS]
         var loc = 0
         while loc < ns.length {
             let r = ns.paragraphRange(for: NSRange(location: loc, length: 0))

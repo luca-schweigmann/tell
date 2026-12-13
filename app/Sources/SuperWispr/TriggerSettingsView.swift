@@ -21,12 +21,15 @@ struct TriggerRecorder: View {
     }
 
     var body: some View {
-        TellRow(title: label, subtitle: note, subtitleColor: rejection != nil ? DS.warning : .secondary) {
+        TellRow(title: label, subtitle: note, subtitleColor: rejection != nil ? DS.warning : DS.detail) {
             HStack(spacing: 2) {
-                KeycapButton(title: recording ? "Taste drücken …" : (trigger?.title ?? "Keine"),
-                             recording: recording, empty: trigger == nil) { toggle() }
+                Button(recording ? "Taste drücken …" : (trigger?.title ?? "Festlegen …"), action: toggle)
+                    .buttonStyle(TellSecondaryButtonStyle())
+                    .accessibilityLabel(label)
+                    .accessibilityValue(recording ? "Wartet auf Eingabe" : (trigger?.title ?? "Nicht belegt"))
+                    .accessibilityHint("Danach die gewünschte Taste oder Maustaste drücken")
                 if let onClear, trigger != nil, !recording {
-                    IconButton(systemImage: "xmark.circle.fill", label: "\(label) entfernen", tint: Color.secondary.opacity(0.5),
+                    IconButton(systemImage: "xmark.circle.fill", label: "\(label) entfernen", tint: DS.detail,
                                action: onClear)
                         .padding(.vertical, -4)
                         .padding(.trailing, -6)
@@ -44,34 +47,6 @@ struct TriggerRecorder: View {
             arrived = t.title
             rejection = onRecord(t)
         }
-    }
-}
-
-/// Taste als Keycap: eingelassene Fläche mit feiner Unterkante, beim Aufnehmen in Akzentfarbe.
-struct KeycapButton: View {
-    let title: String
-    var recording: Bool
-    var empty: Bool
-    let action: () -> Void
-    @State private var hover = false
-
-    var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 6, style: .continuous)
-        Button(action: action) {
-            Text(title)
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(recording ? Color.accentColor : (empty ? Color.secondary : Color.primary))
-                .lineLimit(1)
-                .padding(.horizontal, 10)
-                .frame(minWidth: 72, minHeight: 26)
-                .background(shape.fill(recording ? Color.accentColor.opacity(0.12) : (hover ? DS.sidebarSelection : DS.inset)))
-                .overlay(shape.strokeBorder(recording ? Color.accentColor.opacity(0.55) : DS.hairline, lineWidth: 1))
-                .background(shape.fill(Color.black.opacity(recording ? 0 : 0.06)).offset(y: 1))
-                .contentShape(shape)
-        }
-        .buttonStyle(.plain)
-        .onHover { h in withAnimation(DS.Motion.respecting(.easeOut(duration: 0.1))) { hover = h } }
-        .accessibilityHint("Danach die gewünschte Taste oder Maustaste drücken")
     }
 }
 
@@ -152,16 +127,16 @@ struct DisclosureRow: View {
             withAnimation(DS.Motion.respecting(DS.Motion.gentle)) { isExpanded.toggle() }
         } label: {
             HStack(alignment: .center, spacing: DS.cardGap) {
-                VStack(alignment: .leading, spacing: DS.Onboard.gapHair) {
+                VStack(alignment: .leading, spacing: DS.Clip.tight) {
                     Text(title).font(DS.Typo.rowTitle)
                     if let summary {
-                        Text(summary).font(DS.Typo.rowSubtitle).foregroundStyle(.secondary).lineLimit(1).truncationMode(.tail)
+                        Text(summary).font(DS.Typo.rowSubtitle).foregroundStyle(DS.detail).lineLimit(1).truncationMode(.tail)
                     }
                 }
                 Spacer(minLength: DS.Clip.gap)
                 Image(systemName: "chevron.right")
                     .font(DS.Typo.disclosureChevron)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(DS.detail)
                     .rotationEffect(.degrees(isExpanded ? 90 : 0))
             }
             .padding(.horizontal, DS.rowInset)
@@ -279,6 +254,7 @@ enum TriggerAssign {
         case .secondary: settings.triggers.secondary = DictationBinding(trigger: t, mode: t.defaultMode)
         case .send: settings.triggers.send = t
         case .t3Quick: settings.triggers.t3Quick = DictationBinding(trigger: t, mode: t.isModifierOnly ? .hold : .toggle)
+        case .video: settings.triggers.video = t
         }
         return nil
     }

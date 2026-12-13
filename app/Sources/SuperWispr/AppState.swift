@@ -68,20 +68,26 @@ final class AppState: ObservableObject {
     /// Tell beenden und neu öffnen (z. B. nachdem die Bildschirmaufnahme erlaubt wurde)
     var onRelaunch: () -> Void = {}
     var onRepaste: () -> Void = {}
+    var repasteTitle: () -> String = { "Letztes Diktat einfügen" }
     var onRetranscribe: (URL?) -> Void = { _ in }
     /// Einstellungen: nächstes Ereignis als Auslöser aufnehmen (nil = abbrechen)
     var onRecordTrigger: (((Trigger) -> Void)?) -> Void = { _ in }
     /// Zählt nach jedem verarbeiteten Diktat hoch; der lokale Verlauf (Standalone) lädt dann neu
     @Published var historyRevision = 0
-    /// Tell Clips: neuer oder geänderter Clip im Verlauf
+    /// Videos: neue oder geänderte Aufnahme
     @Published var clipsRevision = 0
+    /// Videos: Stand der Aufnahme und der eine Knopf (aufnehmen oder stoppen)
+    @Published var videoActivity = VideoActivity.idle
+    var onVideo: () -> Void = {}
+    /// Videos: diese Aufnahme aufgeklappt zeigen (frisch fertig, `tell://clip/<id>`)
+    @Published var videoHighlight: UUID?
     /// neueste gesicherte Aufnahmen (für „erneut umwandeln“)
     @Published var recordings: [RecordingStore.Recording] = []
     @Published var sttReady = false
 
     /// Mikrofon-Freigabe (nil = noch nicht gefragt)
     @Published var micAuthorized: Bool?
-    /// Hauptfenster: gewählter Sidebar-Bereich (genau drei: Verlauf, Meetings, Wörter)
+    /// Hauptfenster: gewählter Sidebar-Bereich (genau vier: Verlauf, Meetings, Videos, Wörter)
     @Published var section: MainSection = .history
     /// Deep-Link-Ziel (auch alte Namen wie `.general`, `.dictionary`): Bereiche wechseln die Sidebar,
     /// Einstellungs-Ziele öffnen das ⌘,-Fenster. Lesen liefert immer den aktuellen Sidebar-Bereich.
@@ -95,7 +101,7 @@ final class AppState: ObservableObject {
     }
     /// Render und Selftest: Reiterwahl nie in die echten Einstellungen schreiben
     var persistsSettingsTab = true
-    /// Einstellungsfenster: Feedback-Sheet „Problem oder Idee melden“ offen (Toolbar, Allgemein, Datenschutz)
+    /// Einstellungsfenster: Feedback-Sheet „Problem oder Idee melden“ offen (Titelleiste)
     @Published var feedbackPresented = false
     /// vom AppController gesetzt: Einstellungsfenster zeigen (Reiter steht schon in `settingsTab`)
     var onOpenSettings: () -> Void = {}
@@ -122,8 +128,6 @@ final class AppState: ObservableObject {
     let search = CommandSearchModel()
     /// Verlauf: Eintrag, zu dem die Suche gesprungen ist (kurz hervorgehoben)
     @Published var historyHighlight: Int?
-    /// Verlauf: ruhiger Filter (Alle, Diktate, Clips), sichtbar ab Clip #1
-    @Published var historyFilter: HistoryFilter = .all
     /// Wörter: gewähltes Segment und Eintrag, zu dem die Suche gesprungen ist (`WordEntry.id` bzw. Snippet-ID)
     @Published var wordsSegment: WordsSegment = .dictionary
     @Published var wordsHighlight: String?
@@ -139,14 +143,14 @@ final class AppState: ObservableObject {
     }
     /// Live-Pegel für den Mikrofon-Test (eigenes Objekt: schnelle Updates zeichnen nicht das ganze Fenster neu)
     let micMeter = MicMeter()
+    let firstSentence = FirstSentence()
     var onMicTest: () -> Void = {}
-    /// Onboarding: Pegel live zeigen (an, solange Schritt 1 sichtbar ist; aus beim Weitergehen)
-    var onMicLive: (Bool) -> Void = { _ in }
     /// Onboarding: Sprachmodell jetzt vorbereiten (still im Hintergrund, mehrfach aufrufbar)
     var onWarmModel: () -> Void = {}
     /// Onboarding: Bedienungshilfen wurden gerade erkannt (Event-Tap sofort aktivieren, statt auf den 1-s-Takt zu warten)
     var onPermissionsChanged: () -> Void = {}
     var onPreviewHUD: () -> Void = {}
+    var onPreviewArrow: () -> Void = {}
     var onOpenMain: () -> Void = {}
     /// Offscreen-Renders: feste Beispieldaten statt echter Daten
     var previewHistory: [HistoryItem]?
@@ -154,12 +158,12 @@ final class AppState: ObservableObject {
     var previewEarnedInviteMinutes: Int?
     /// Offscreen-Renders: feste Clip-Pakete statt `ClipStore.standard`
     var previewClips: [ClipPackage]?
-    /// Offscreen-Renders: dieser Clip ist im Verlauf aufgeklappt
+    /// Offscreen-Renders: dieses Video ist aufgeklappt
     var previewExpandedClip: UUID?
     /// Offscreen-Render: Oberfläche wie auf einem Mac mit/ohne T3 Code (nil = echte Prüfung)
     var previewT3Installed: Bool?
-    /// Offscreen-Render: Bildschirmaufnahme fest erlaubt/fehlt statt `CGPreflightScreenCaptureAccess` (nil = echte Prüfung)
-    var previewScreenCaptureGranted: Bool?
+    /// Offscreen-Render: fester Stand der Bildschirmaufnahme (nil = echte Prüfung)
+    var previewScreenCapture: ScreenCaptureStatus?
     /// Offscreen-Render: Zustand der tell-CLI-Zeile fest statt aus `~/.local/bin`
     var previewCLIState: CLIInstaller.State?
     /// T3-spezifische Oberfläche nur, wenn T3 Code wirklich installiert ist
@@ -227,7 +231,10 @@ final class AppState: ObservableObject {
 
     /// Ein Cohere-Modell liegt auf der Platte (Metal ab macOS 26 oder CoreML)
     @Published var cohereInstalled = AppState.cohereUsableNow
-    /// Geladener Cohere-Weg (nil = Parakeet arbeitet)
+    /// Einzeln geladene Modelle. Ein fehlendes Cohere sagt nichts über Parakeet aus.
+    @Published var parakeetReady = false
+    /// Nur im Arbeitsspeicher, ohne Text oder Verweis auf ein Diktat.
+    @Published var lastDictationEngine: String?
     @Published var cohereBackend: CohereBackend?
     /// 0…1 während des Downloads (sonst nil)
     @Published var cohereDownloadProgress: Double? = nil
@@ -244,7 +251,14 @@ final class AppState: ObservableObject {
     }
 
     /// Was gerade erkennt (für `tell status`)
-    var activeASRName: String { settings.asrEngine == .cohereNano ? cohereBackend?.statusName ?? LocalSTT.parakeetName : LocalSTT.parakeetName }
+    var activeASRName: String? {
+        Self.activeEngine(selected: settings.asrEngine, backend: cohereBackend, parakeetReady: parakeetReady)
+    }
+
+    static func activeEngine(selected: ASREngine, backend: CohereBackend?, parakeetReady: Bool) -> String? {
+        if selected == .cohereNano, let backend { return backend.statusName }
+        return parakeetReady ? LocalSTT.parakeetName : nil
+    }
 
     /// Bequeme Bindungen für die Oberfläche (Quelle bleibt `settings`, dort auch `$settings.…` binden)
     var incognitoMode: Bool {

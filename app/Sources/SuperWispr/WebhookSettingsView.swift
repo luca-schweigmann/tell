@@ -10,7 +10,7 @@ extension WebhookEvent {
         case .meetingStarted: return "Meeting gestartet"
         case .meetingCompleted: return "Meeting beendet"
         case .transcriptReady: return "Transkript fertig"
-        case .clipCreated: return "Clip aufgenommen"
+        case .clipCreated: return "Video aufgenommen"
         case .test: return "Test"
         }
     }
@@ -21,7 +21,7 @@ extension WebhookEvent {
         case .meetingStarted: return "Meeting-Start"
         case .meetingCompleted: return "Meeting-Ende"
         case .transcriptReady: return "Transkript"
-        case .clipCreated: return "Clip"
+        case .clipCreated: return "Video"
         case .test: return "Test"
         }
     }
@@ -51,7 +51,7 @@ extension WebhookTargetError {
 /// Schalter, Test und Entfernen. Standard leer, dann sendet Tell nichts.
 struct WebhooksSection: View {
     static let title = "Webhooks"
-    static let footer = "POINT, Kunde, Lokal-Etiketten und ausgeschlossene Apps werden nie gesendet. Diktate gehen nur mit dem "
+    static let footer = "„Nur auf diesem Gerät“ pausiert Webhooks. Lokale Profile, geschützte Etiketten und ausgeschlossene Apps bleiben gesperrt. Diktate gehen nur mit dem "
         + "Schalter „Diktatverlauf für Agents“ raus."
 
     @ObservedObject var service: WebhookService
@@ -67,7 +67,7 @@ struct WebhooksSection: View {
                 TellDivider()
             }
             TellRow(title: service.endpoints.isEmpty ? "Ereignisse an eine Adresse senden" : "Weitere Adresse",
-                    subtitle: service.endpoints.isEmpty ? "Tell meldet Diktate und Clips signiert an deinen Server. Ohne Eintrag sendet Tell nichts." : nil) {
+                    subtitle: service.endpoints.isEmpty ? "Tell meldet Diktate und Videos signiert an deinen Server. Ohne Eintrag sendet Tell nichts." : nil) {
                 Button("Hinzufügen …") { showAdd = true }
                     .buttonStyle(TellSecondaryButtonStyle())
             }
@@ -213,7 +213,7 @@ struct WebhookAddSheet: View {
             }
             TellDivider()
             TellRow(title: "Inhalt", subtitle: mode == .idOnly ? "Nur IDs, den Text holt der Empfänger selbst."
-                                                              : "Diktat- und Clip-Titel stehen im Ereignis.") {
+                                                              : "Diktat- und Video-Titel stehen im Ereignis.") {
                 Picker("Inhalt", selection: $mode) {
                     ForEach([WebhookPayloadMode.idOnly, .inline], id: \.self) { Text($0.title).tag($0) }
                 }

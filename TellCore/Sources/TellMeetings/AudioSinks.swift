@@ -5,6 +5,12 @@ import TellCore
 public protocol TrackSink: AnyObject, Sendable {
     /// Vom Audio-Thread: nur anhängen. `t` = Meeting-Sekunde des ersten Samples (monotone Uhr).
     func append(_ samples: [Int16], t: Double)
+    /// Die nächste Lieferung stammt von einer neuen Route, auch bei kurzem Abstand.
+    func routeChanged()
+}
+
+public extension TrackSink {
+    func routeChanged() {}
 }
 
 /// „Nur Text“-Modus: Audio liegt ausschließlich im RAM, in Blöcken von höchstens `blockSeconds`. `takeBlock()` gibt einen
@@ -15,6 +21,8 @@ public final class MemoryOnlyAudioBuffer: TrackSink, @unchecked Sendable {
     private let lock = NSLock()
     private var samples: [Int16] = []
     private var startT: Double?
+    private var newRoute = false
+    public func routeChanged() { lock.withLock { newRoute = true } }
     /// Gesamtzahl je verworfener Samples (zum Prüfen, dass nichts liegen bleibt)
     public private(set) var discardedSamples = 0
 
@@ -35,15 +43,24 @@ public final class MemoryOnlyAudioBuffer: TrackSink, @unchecked Sendable {
 
     public func append(_ s: [Int16], t: Double) {
         lock.lock(); defer { lock.unlock() }
-        if startT == nil { startT = t } else if let e = endT, t - e > Self.breakThreshold { breaks.append((samples.count, t)) }
+        guard !s.isEmpty else { return }
+        if startT == nil { startT = t }
+        else if let e = endT, newRoute || t - e > Self.breakThreshold { breaks.append((samples.count, t)) }
+        newRoute = false
         samples.append(contentsOf: s)
         // Harte Obergrenze: nie mehr als zwei Blöcke im RAM, falls die Erkennung hängt (ältester Block verfällt)
         let cap = Int(blockSeconds * Double(Self.rate)) * 2
         if samples.count > cap {
             let drop = samples.count - cap
-            let from = startT ?? t
+            // Nur tatsächlich verdrängtes Audio melden, keine Ausfallzeit zwischen Geräten.
+            var from = startT ?? t, index = 0
+            for b in breaks.prefix(while: { $0.index < drop }) {
+                if b.index > index { evictions.append((from, from + Double(b.index - index) / Double(Self.rate))) }
+                from = b.t
+                index = b.index
+            }
+            evictions.append((from, from + Double(drop - index) / Double(Self.rate)))
             removeFront(drop)
-            evictions.append((from, from + Double(drop) / Double(Self.rate)))
         }
     }
 
@@ -148,6 +165,8 @@ public final class ConsentAudioSink: TrackSink, @unchecked Sendable {
 
     private let lock = NSLock()
     private var halted = false
+    private var newRoute = false
+    public func routeChanged() { lock.withLock { newRoute = true } }
     /// an den Spool übergebene Samples (minus vom RAM-Deckel verworfene = Position in der Datei)
     private var appended = 0
     private var timeline = AudioTimeline(sections: [])
@@ -157,8 +176,7 @@ public final class ConsentAudioSink: TrackSink, @unchecked Sendable {
     /// Speicher fast voll (P0 #8): Audio ab jetzt verwerfen, bisherige Datei sauber abschließen. Text läuft weiter.
     public func haltWriting() {
         lock.withLock { halted = true }
-        spool.finalize()
-        io.sync { writeTimeline() }
+        finalize()
     }
     public var isHalted: Bool { lock.withLock { halted } }
 
@@ -167,7 +185,8 @@ public final class ConsentAudioSink: TrackSink, @unchecked Sendable {
         let changed: Bool = lock.withLock {
             guard !halted else { return false }
             let position = appended - spool.droppedSamples
-            let isNew = timeline.begin(sample: position, t: t)
+            let isNew = timeline.begin(sample: position, t: t, newRoute: newRoute)
+            newRoute = false
             spool.append(samples)
             appended += samples.count
             return isNew
@@ -177,10 +196,13 @@ public final class ConsentAudioSink: TrackSink, @unchecked Sendable {
 
     /// Datei abschließen und die Zeitachse synchron sichern (Stopp)
     @discardableResult
-    public func finalize() -> URL? {
-        let url = spool.finalize()
+    public func finalize() -> URL? { finish().url }
+
+    /// Auch ein nur teilweise geschriebenes WAV hat eine URL. Der Stopp braucht das ganze Ergebnis.
+    public func finish() -> RecordingSpool.Finalized {
+        let result = spool.finish()
         io.sync { writeTimeline() }
-        return url
+        return result
     }
 
     /// Verwerfen (Start gescheitert): Datei und Zeitachse weg
@@ -216,10 +238,10 @@ public struct AudioTimeline: Codable, Sendable, Equatable {
 
     /// Block bei `sample` mit Meeting-Sekunde `t` eintragen. true = neuer Abschnitt.
     @discardableResult
-    public mutating func begin(sample: Int, t: Double) -> Bool {
+    public mutating func begin(sample: Int, t: Double, newRoute: Bool = false) -> Bool {
         if let last = sections.last {
             let expected = last.t + Double(sample - last.sample) / Self.rate
-            if abs(expected - t) <= Self.tolerance { return false }
+            if !newRoute && abs(expected - t) <= Self.tolerance { return false }
             // verworfener Block (RAM-Deckel): gleiche Position, neuer Zeitpunkt ersetzt den alten
             if last.sample == sample { sections[sections.count - 1].t = t; return true }
         }
@@ -247,6 +269,7 @@ public final class TeeSink: TrackSink, @unchecked Sendable {
     public let first: any TrackSink
     public let second: any TrackSink
     public init(_ first: any TrackSink, _ second: any TrackSink) { self.first = first; self.second = second }
+    public func routeChanged() { first.routeChanged(); second.routeChanged() }
     public func append(_ samples: [Int16], t: Double) {
         first.append(samples, t: t)
         second.append(samples, t: t)

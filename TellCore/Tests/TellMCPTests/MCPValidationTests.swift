@@ -24,7 +24,7 @@ struct MCPValidationTests {
             ("tell_get_meeting", [:], ["id", "include_transcript"]),
             ("tell_quote", ["meeting_id": secret], ["meeting_id", "segment_id", "s02"]),
             ("tell_search_meetings", ["query": secret, "fields": secret], ["query", "title", "note", "transcript", "highlight"]),
-            ("tell_list_meetings", ["profile": secret], ["profile", "point", "kunde", "privat", "genai"]),
+            ("tell_list_meetings", ["profile": secret], ["profile", "device_only", "privat", "genai"]),
             ("tell_list_clips", ["until": secret], ["until", "YYYY-MM-DD", "YYYY-MM-DDTHH:MM:SSZ"]),
             ("tell_get_clip_frame", ["clip_id": secret, "timestamp_s": 1, "format": secret], ["clip_id", "timestamp_s", "jpeg", "png", "warmStone"]),
             ("tell_get_clip_frame", ["clip_id": secret, "timestamp_s": 1, "style": secret], ["style", "original", "obsidian", "warmStone"]),

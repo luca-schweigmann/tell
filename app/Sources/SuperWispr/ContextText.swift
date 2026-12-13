@@ -1,25 +1,72 @@
 import Foundation
+import TellCore
 
 /// Reine Textfunktionen rund um den Seitenkontext (testbar, ohne AX).
 enum ContextText {
-    /// Markenförmige Begriffe aus dem Bildschirm-Umfeld (CamelCase, Akronyme, Ziffern, Bindestrich-/Versionsnamen,
-    /// mehrteilige Eigennamen wie „Generation AI“). Reihenfolge: Text am Cursor, Fenstertitel, dann sichtbare Texte –
-    /// so zählen Projekt- und Markennamen auch bei leerem Eingabefeld. Gehen als Zusatz-Wörterbuch an den Polisher.
+    /// Starke Cursor-Marken zuerst (auch bei sehr kleinen Limits), danach direkte
+    /// Anreden und Chatpartner vor Begriffen aus dem übrigen Fenster.
     static func terms(from ctx: DictationContext, limit: Int = 18) -> [String] {
-        guard !ctx.secure else { return [] }
-        let sources: [(text: String?, cursor: Bool)] = [
-            ([ctx.before, ctx.after].compactMap { $0 }.joined(separator: " "), true),
-            (ctx.windowTitle, false), (ctx.screenSnippet, false),
-        ]
+        guard !ctx.secure, limit > 0 else { return [] }
+        let cursor = [ctx.before, ctx.after].compactMap { $0 }.joined(separator: "\n")
+        let title = ctx.windowTitle ?? ""
+        // AX liefert dieselben Zeilen oft aus mehreren überlappenden Elementen.
+        var lines = Set<Substring>()
+        let snippet = (ctx.screenSnippet ?? "").split(whereSeparator: \.isNewline)
+            .filter { lines.insert($0).inserted }.joined(separator: "\n")
         var seen = Set<String>(), out: [String] = []
-        for src in sources {
-            guard let text = src.text, !text.isEmpty else { continue }
-            for t in candidates(in: text, cursor: src.cursor) where seen.insert(t.lowercased()).inserted {
-                out.append(t)
-                if out.count >= limit { return out }
+        func add(_ terms: @autoclosure () -> [String]) {
+            guard out.count < limit else { return }
+            for term in terms() where seen.insert(term.lowercased()).inserted {
+                out.append(term)
+                if out.count == limit { break }
             }
         }
+        let cursorTerms = candidates(in: cursor, cursor: true)
+        add(Array(cursorTerms.prefix(4)))
+        add(addressed(in: cursor))
+        add(addressed(in: title, title: true))
+        add(addressed(in: snippet))
+        add(properNames(in: cursor))
+        add(cursorTerms)
+        add(candidates(in: title, cursor: false))
+        add(properNames(in: title))
+        add(properNames(in: snippet))
+        add(candidates(in: snippet, cursor: false))
         return out
+    }
+
+    private static let name = #"(\p{Lu}\p{Ll}{2,23})(?![\w@/\\-]|\.\w)"#
+    private static let address = try! NSRegularExpression(pattern:
+        #"(?im:\b(?:hallo|hey|hi|liebe|lieber|herr|frau|chat mit)|^[ \t]*(?:von|an|from|to|cc):)[ \t]+"# + name)
+    private static let chatTitle = try! NSRegularExpression(pattern:
+        #"^(?:(?:Slack|WhatsApp|Telegram|Signal|Teams)\s+[-–—|]\s+)?"# + name
+        + #"(?: \p{Lu}\p{Ll}{2,23})?(?:\s+[-–—|]\s+(?:Slack|WhatsApp|Telegram|Signal|Teams))?$"#)
+    private static let proper = try! NSRegularExpression(pattern:
+        #"(?<![\w@./\\-])(?:"# + ContextEntities.givenNames.union(tech).sorted().joined(separator: "|")
+        + #")(?![\w@/\\-]|\.\w)"#)
+    private static let tech: Set<String> = [
+        "Claude", "Codex", "Supabase", "Vercel", "Anthropic", "Gemini", "Kubernetes", "Docker", "Stripe"
+    ]
+
+    private static func addressed(in text: String, title: Bool = false) -> [String] {
+        let ns = text as NSString
+        let all = NSRange(location: 0, length: ns.length)
+        var matches = address.matches(in: text, range: all)
+        if title, let match = chatTitle.firstMatch(in: text, range: all) { matches.append(match) }
+        return matches.compactMap { match in
+            let word = ns.substring(with: match.range(at: 1))
+            guard !multiStop.contains(word.lowercased()), ContextEntities.acceptsAddressedName(word) else { return nil }
+            return word
+        }
+    }
+
+    private static func properNames(in text: String) -> [String] {
+        let ns = text as NSString
+        return proper.matches(in: text, range: NSRange(location: 0, length: ns.length)).compactMap { match in
+            let word = ns.substring(with: match.range)
+            if tech.contains(word) { return word }
+            return atSentenceStart(ns, match.range.location) ? nil : word
+        }
     }
 
     private static let single = try! NSRegularExpression(pattern:
@@ -32,18 +79,20 @@ enum ContextText {
     private static func candidates(in text: String, cursor: Bool) -> [String] {
         let ns = text as NSString
         let all = NSRange(location: 0, length: ns.length)
-        var found: [(Int, String)] = []
+        var found: [(Int, String)] = [], seen = Set<String>()
         for m in single.matches(in: text, range: all) {
             let t = ns.substring(with: m.range).trimmingCharacters(in: CharacterSet(charactersIn: ".-@"))
-            guard t.count >= 3 || t == t.uppercased(), t.count >= 2, t.count <= 32, !stop.contains(t.uppercased()) else { continue }
+            guard seen.insert(t).inserted, (2...32).contains(t.count),
+                  t.count >= 3 || t == t.uppercased(), !stop.contains(t.uppercased()) else { continue }
             found.append((m.range.location, t))
         }
         for m in multi.matches(in: text, range: all) {
             let t = ns.substring(with: m.range)
+            if cursor, atSentenceStart(ns, m.range.location) { continue }
+            guard seen.insert(t).inserted else { continue }
             let words = t.split(separator: " ").map(String.init)
             guard t.count <= 40, words.contains(where: { $0.dropFirst().contains(where: \.isLowercase) }),
                   !multiStop.contains(words[0].lowercased()), !words.allSatisfy({ multiStop.contains($0.lowercased()) }) else { continue }
-            if cursor, atSentenceStart(ns, m.range.location) { continue }
             found.append((m.range.location, t))
         }
         return found.sorted { $0.0 < $1.0 }.map(\.1)
@@ -52,7 +101,7 @@ enum ContextText {
     /// Steht vor `loc` nur Leerraum bis zum Textanfang oder einem Satzende?
     private static func atSentenceStart(_ ns: NSString, _ loc: Int) -> Bool {
         var i = loc - 1
-        while i >= 0, let u = UnicodeScalar(ns.character(at: i)), CharacterSet.whitespacesAndNewlines.contains(u) { i -= 1 }
+        while i >= 0, let u = UnicodeScalar(ns.character(at: i)), CharacterSet.whitespaces.contains(u) { i -= 1 }
         guard i >= 0, let u = UnicodeScalar(ns.character(at: i)) else { return true }
         return ".!?:\n\"„“»«".unicodeScalars.contains(u)
     }

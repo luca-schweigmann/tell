@@ -155,7 +155,7 @@ struct WordsPane: View {
         if let note {
             Text(note)
                 .font(DS.Typo.rowSubtitle)
-                .foregroundStyle(noteIsWarning ? DS.warning : .secondary)
+                .foregroundStyle(noteIsWarning ? DS.warning : DS.detail)
                 .frame(maxWidth: DS.contentMaxWidth, alignment: .leading)
                 .padding(.horizontal, DS.pageHorizontal + 4)
                 .padding(.top, 6)
@@ -297,11 +297,12 @@ struct WordsMoreMenu: View {
             [
                 .init(title: "Importieren …", action: `import`),
                 .init(title: "Exportieren …", enabled: !(state.localGlossary.isEmpty && state.snippets.isEmpty), action: export),
+            ] + (settings.asrEngine == .parakeet ? [   // ohne Wirkung bei Cohere
                 .separator,
                 .init(title: WordsPane.precisionTitle(downloading: state.ctcDownloadProgress), checked: settings.vocabularyBoost) {
                     settings.vocabularyBoost.toggle()
                 },
-            ]
+            ] : [])
         }
     }
 }
@@ -315,7 +316,7 @@ struct WordsInputBar<Fields: View>: View {
 
     var body: some View {
         HStack(spacing: 10) {
-            Image(systemName: "plus").font(.system(size: 12, weight: .medium)).foregroundStyle(.tertiary)
+            Image(systemName: "plus").font(.system(size: 12, weight: .medium)).foregroundStyle(DS.detail)
             fields
                 .textFieldStyle(.plain)
                 .font(DS.Typo.rowTitle)
@@ -325,7 +326,7 @@ struct WordsInputBar<Fields: View>: View {
                     .frame(width: 24, height: 24).contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .foregroundStyle(canAdd ? Color.primary.opacity(0.7) : Color.secondary.opacity(0.35))
+            .foregroundStyle(canAdd ? Color.primary.opacity(0.7) : DS.detail.opacity(0.35))
             .disabled(!canAdd)
             .help(addLabel)
             .accessibilityLabel(addLabel)
@@ -398,7 +399,7 @@ struct WordsRow: View {
             VStack(alignment: .leading, spacing: 1) {
                 Text(title).font(DS.Typo.rowTitle.weight(.medium)).lineLimit(1).truncationMode(.middle)
                 if let subtitle {
-                    Text(subtitle).font(DS.Typo.rowSubtitle).foregroundStyle(.secondary).lineLimit(1).truncationMode(.tail)
+                    Text(subtitle).font(DS.Typo.rowSubtitle).foregroundStyle(DS.detail).lineLimit(1).truncationMode(.tail)
                         .help(subtitleHelp ?? subtitle)
                 }
             }
@@ -428,9 +429,9 @@ struct WordsEmpty: View {
 
     var body: some View {
         VStack(spacing: 6) {
-            Image(systemName: symbol).font(.system(size: 22)).foregroundStyle(.tertiary)
+            Image(systemName: symbol).font(.system(size: 22)).foregroundStyle(DS.detail)
             Text(title).font(.system(size: 13, weight: .medium))
-            Text(text).font(DS.Typo.rowSubtitle).foregroundStyle(.secondary).multilineTextAlignment(.center)
+            Text(text).font(DS.Typo.rowSubtitle).foregroundStyle(DS.detail).multilineTextAlignment(.center)
         }
         .frame(maxWidth: .infinity)
         .padding(.top, 60)

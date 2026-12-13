@@ -1,8 +1,28 @@
 import Foundation
 import Metal
 
+/// Exclusive owner of the benchmark engine. No suspension between state
+/// initialization, encoding and rescoring, including concurrent callers.
+public actor CohereBeamDecoder {
+    private let engine: Engine
+
+    public init(folder: URL) throws {
+        engine = try Engine(folder: folder)
+    }
+
+    public func transcribe(_ audio: [Float], config: CohereBeamConfig, mode: Engine.Mode = .clean,
+                           language: String = "auto") throws -> Engine.BeamResult {
+        guard config.enabled else {
+            let r = try engine.transcribe(audio, mode: mode, language: language)
+            return Engine.BeamResult(text: r.text, greedyText: r.text, minMargin: .infinity, didBeam: false, timing: r.timing)
+        }
+        return try engine.transcribeBeam(audio, mode: mode, language: language, beamWidth: config.width,
+                                         marginTau: config.margin, lengthAlpha: config.alpha)
+    }
+}
+
 extension Engine {
-    public struct BeamResult {
+    public struct BeamResult: Sendable {
         public let text: String
         public let greedyText: String
         public let minMargin: Float
@@ -40,17 +60,10 @@ extension Engine {
             decNextMargin = try gpu.pipeline("dec_next_margin")
             copyKVBeam = try gpu.pipeline("copy_kv_beam")
 
-            // Build word-only token mask from vocab.json (ignore punctuation/whitespace-only tokens in margin gate)
-            var isWord = [UInt8](repeating: 1, count: dc.vocab)
             let vocabURL = engine.model.folder.appendingPathComponent("vocab.json")
-            if let data = try? Data(contentsOf: vocabURL),
-               let pieces = try? JSONDecoder().decode([String].self, from: data) {
-                for (i, s) in pieces.enumerated() where i < dc.vocab {
-                    if i == engine.cfg.eos { isWord[i] = 1; continue }
-                    let hasAlnum = s.unicodeScalars.contains { CharacterSet.alphanumerics.contains($0) }
-                    isWord[i] = hasAlnum ? 1 : 0
-                }
-            }
+            let vocab = try JSONDecoder().decode(BeamVocabulary.self, from: Data(contentsOf: vocabURL))
+            let isWord = vocab.wordMask(eos: engine.cfg.eos)
+            guard isWord.count == dc.vocab else { throw EngineError.badModel("beam vocabulary size mismatch") }
             let dev = gpu.device
             isWordBuf = dev.makeBuffer(bytes: isWord, length: dc.vocab, options: .storageModeShared)!
             logitsShared = dev.makeBuffer(length: dc.vocab * 4, options: .storageModeShared)!
@@ -64,11 +77,13 @@ extension Engine {
         }
     }
 
-    /// Word-Only Uncertainty-Gated Length-Normalized Micro-Beam Search (opt-in via `--beam`, OFF by default).
-    /// Confident clips (word min_margin >= marginTau, ~90% of clips) pay ~0 extra compute; uncertain clips
-    /// run Beam-4 directly from the already-computed `crossKV` with Wu et al. length normalization (`alpha = 0.8`).
+    /// Single-owner API like Engine.transcribe. Use CohereBeamDecoder across tasks.
+    /// The second decoder pass reuses crossKV only for low-margin words.
     public func transcribeBeam(_ audio: [Float], mode: Mode = .clean, language: String = "en",
                                beamWidth: Int = 4, marginTau: Float = 0.5, lengthAlpha: Double = 0.8) throws -> BeamResult {
+        guard marginTau.isFinite, marginTau >= 0, marginTau < 1e9, (0...2).contains(lengthAlpha) else {
+            throw EngineError.badModel("invalid beam thresholds")
+        }
         if beamState == nil { beamState = try BeamState(engine: self) }
         let limit = Int((cfg.mel.max_clip_s - cfg.mel.overlap_s) * 16000)
         let chunks = audio.count <= limit ? [audio[...]] : Engine.split(audio, config: cfg.mel)
@@ -289,21 +304,22 @@ extension Engine {
         let maxSteps = maxLen - prompt.count
         initIndirectArgs(idle: false)
         var encodedSteps = 0
-        var inflight: [MTLCommandBuffer] = [cb]
-        while encodedSteps < maxSteps && st[1] == 0 {
-            while inflight.count >= 2 { inflight.removeFirst().waitUntilCompleted() }
-            if st[1] != 0 { break }
+        // The float head has its own grid even for a custom greedy row count.
+        indirectArgs.contents().assumingMemoryBound(to: UInt32.self)[8 * 3] =
+            UInt32((cfg.decoder.vocab + bs.headFloat.perGroup - 1) / bs.headFloat.perGroup)
+        while encodedSteps < maxSteps {
             let n = min(8, maxSteps - encodedSteps)
             let cbStep = gpu.queue.makeCommandBuffer()!
             let sp = Pass(cbStep, profiler: profiler)
             encodeGreedyMarginSteps(sp, bs: bs, count: n, S: T3, firstRows: encodedSteps == 0 ? prompt.count : 1)
             sp.end()
             cbStep.commit()
-            inflight.append(cbStep)
+            // Read shared state only after the GPU completed all writes.
+            cbStep.waitUntilCompleted()
+            if let err = cb.error ?? cbStep.error { throw err }
             encodedSteps += n
+            if st[1] != 0 { break }
         }
-        for c in inflight { c.waitUntilCompleted() }
-        if let err = cb.error ?? inflight.compactMap(\.error).first { throw err }
 
         let count = Int(st[0]) + 2
         let greedyIds = (prompt.count..<min(count, maxLen)).map { Int(tok[$0]) }
@@ -313,7 +329,12 @@ extension Engine {
         timing.tokens = greedyIds.count
         timing.steps = encodedSteps
 
-        if minMargin >= marginTau || B <= 1 {
+        if greedyIds.last != cfg.eos || Self.hasLoop(greedyText) {
+            let recovered = try transcribe(Array(audio), mode: mode, language: language)
+            timing.decoder = Date().timeIntervalSince(t1) - timing.encoder
+            return BeamResult(text: recovered.text, greedyText: recovered.text, minMargin: minMargin, didBeam: false, timing: timing)
+        }
+        if !CohereBeamConfig.shouldRescore(minMargin, threshold: marginTau, width: B) {
             timing.decoder = Date().timeIntervalSince(t1) - timing.encoder
             return BeamResult(text: greedyText, greedyText: greedyText, minMargin: minMargin, didBeam: false, timing: timing)
         }
@@ -419,13 +440,14 @@ extension Engine {
             active = nextActive
             step += 1
         }
-        for b in active { finished.append((b.tokens, b.logP)) }
+        // Unfinished prefixes must never win over a complete transcript.
 
         func normScore(_ f: (tokens: [Int], logP: Double)) -> Double {
             f.logP / pow(Double(max(f.tokens.count, 1)), lengthAlpha)
         }
         let best = finished.max { normScore($0) < normScore($1) }
-        let winner = best.map { detok.decode($0.tokens) } ?? greedyText
+        let decoded = best.map { detok.decode($0.tokens) } ?? greedyText
+        let winner = decoded.isEmpty || Self.hasLoop(decoded) ? greedyText : decoded
         timing.decoder = Date().timeIntervalSince(t1) - timing.encoder
         return BeamResult(text: winner, greedyText: greedyText, minMargin: minMargin, didBeam: true, timing: timing)
     }

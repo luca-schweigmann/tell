@@ -3,6 +3,7 @@ import AVFoundation
 import Combine
 import SwiftUI
 import TellClips
+import TellMCP
 import TellCore
 
 /// Lokale Erkennung der Sprecher-Spur in 15-s-Abschnitten mit Zeitbereich (Parakeet über `LocalSTT`).
@@ -30,7 +31,7 @@ struct LocalClipTranscriber: ClipTranscriber {
     }
 }
 
-/// Tell Clips (D-012): vom `Video`-Schalter der App-Shot-Pille über Setup, Bereichswahl und Aufnahme bis ins Clip-Paket.
+/// Tell Clips (D-012): eigenes Feature (Bereich Videos, Menüleiste, Video-Taste) von der Aufnahme-Leiste über Bereichswahl und Aufnahme bis ins Paket.
 /// Diktat und App-Shot bleiben unberührt: dieser Controller lebt nur, solange ein Clip vorbereitet oder aufgenommen wird.
 @MainActor
 final class ClipsController: ObservableObject {
@@ -45,8 +46,10 @@ final class ClipsController: ObservableObject {
     let options = ClipOptions()
     let store = ClipStore.standard
 
-    /// Clip fertig im Verlauf
-    var onFinished: ((ClipPackage) -> Void)?
+    /// Video gesichert: `fresh` direkt nach dem Ende, später noch einmal mit fertigem Transkript
+    var onFinished: ((_ clip: ClipPackage, _ fresh: Bool) -> Void)?
+    /// Aufnahme-Leiste zu oder Aufnahme verworfen, ohne dass ein Video entstand
+    var onDismissed: (() -> Void)?
     /// ruhige Zeile in der Pille (Fehler, Hinweise)
     var onMessage: ((String) -> Void)?
     /// Name des Diktat-Mikrofons für die Setup-Karte
@@ -86,7 +89,7 @@ final class ClipsController: ObservableObject {
 
     // MARK: Setup
 
-    /// Aus der App-Shot-Pille (`Video`) oder per Menü: Setup-Karte zeigen, das vordere Fenster vorwählen
+    /// Aufnahme-Leiste zeigen, das vordere Fenster vorwählen
     func presentSetup(preferWindow: CGWindowID?) {
         guard phase == .idle else { return }
         phase = .setup
@@ -103,12 +106,7 @@ final class ClipsController: ObservableObject {
             start: { [weak self] in Task { await self?.start() } },
             cancel: { [weak self] in self?.cancelSetup() },
             pickRegion: { [weak self] in self?.pickRegion() },
-            openScreenSettings: {
-                _ = CGRequestScreenCaptureAccess()
-                if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
-                    NSWorkspace.shared.open(url)
-                }
-            },
+            openScreenSettings: { ScreenCaptureAccess.requestAndOpenSettings() },
             layoutChanged: { [weak self] in
                 Task { @MainActor in
                     guard let self, let panel = self.setupPanel else { return }
@@ -136,6 +134,7 @@ final class ClipsController: ObservableObject {
         regionPicker.end()
         stopCameraFeed()
         phase = .idle
+        onDismissed?()
     }
 
     func pickRegion() {
@@ -170,7 +169,7 @@ final class ClipsController: ObservableObject {
             return
         default:
             options.camera = false
-            onMessage?("Kamera nicht erlaubt, Clip ohne Kamera")
+            onMessage?("Kamera nicht erlaubt, Video ohne Kamera")
             return
         }
         guard let device = ClipRecorder.cameraDevice(), let input = try? AVCaptureDeviceInput(device: device) else { return }
@@ -227,7 +226,7 @@ final class ClipsController: ObservableObject {
         return ClipRecorder.Plan(source: source, captureRect: rect, width: size.width, height: size.height,
                                  pointScale: CGFloat(size.width) / max(1, rect.width),
                                  audio: ClipAudio(microphone: o.microphone, systemAudio: o.systemAudio && o.kind != .camera),
-                                 camera: camera, profile: o.profile, autoZoom: o.autoZoom && o.kind != .camera, title: nil)
+                                 camera: camera, profile: AgentPrivacyStore().load().deviceOnly && !o.profile.isLocalOnly ? .kunde : o.profile, autoZoom: o.autoZoom && o.kind != .camera, title: nil)
     }
 
     func start() async {
@@ -259,7 +258,7 @@ final class ClipsController: ObservableObject {
             stopCameraFeed()
             phase = .idle
             setupPanel = nil
-            onMessage?("Clip startet nicht: \(error)")
+            onMessage?("Video startet nicht: \(error)")
         }
     }
 
@@ -472,7 +471,7 @@ final class ClipsController: ObservableObject {
             self.recorder = nil
             plan = nil
             phase = .idle
-            onFinished?(pkg)
+            onFinished?(pkg, true)
             WebhookService.shared.emitClip(pkg.manifest)   // `clip.created`: nie Pfad, nie Lokal-Profil (WebhookPermit)
             if let interruption { onMessage?(interruption.notice) }
             transcribe(pkg)
@@ -482,9 +481,9 @@ final class ClipsController: ObservableObject {
             phase = .idle
             // was auf der Platte angekommen ist, sofort als Teilaufnahme in den Verlauf statt still zu verschwinden
             let recovered = store.recoverPartials()
-            recovered.forEach { onFinished?($0) }
-            onMessage?(recovered.isEmpty ? "Clip konnte nicht abgeschlossen werden: \(error)"
-                                         : "Clip als Teilaufnahme im Verlauf gesichert (\(error)).")
+            recovered.forEach { onFinished?($0, true) }
+            onMessage?(recovered.isEmpty ? "Video konnte nicht abgeschlossen werden: \(error)"
+                                         : "Video als Teilaufnahme gesichert (\(error)).")
         }
     }
 
@@ -495,6 +494,7 @@ final class ClipsController: ObservableObject {
         self.recorder = nil
         plan = nil
         phase = .idle
+        onDismissed?()
     }
 
     /// Lokales Transkript nachgelagert; Marker bekommen ihr Zitat. Ohne Modell bleibt der Clip sofort nutzbar.
@@ -503,7 +503,7 @@ final class ClipsController: ObservableObject {
         let store = store
         Task { [weak self] in
             let final = await Self.transcribed(pkg, store: store)
-            self?.onFinished?(final)
+            self?.onFinished?(final, false)
         }
     }
 

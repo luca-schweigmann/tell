@@ -4,7 +4,8 @@ import Testing
 
 /// Parität der nativen Nachbearbeitung mit dem früheren Python-Daemon (Tell ≤ 5.0): jeder Fall aus `tests/daemon`
 /// (snap_terms, disambiguate_context, collapse_repetition_loops, Roh-Modus Ende-zu-Ende, glossary_learn.extract),
-/// eingefroren aus dem Python-Original (Tell ≤ 5.0, git-Historie bis `71d0cb3`). Erwartet wird Zeichen für Zeichen dasselbe Ergebnis.
+/// eingefroren aus dem Python-Original (Tell ≤ 5.0). Die Rust-Suite liest dieselbe Datei.
+/// Beim korrigierten Bildschirmbeleg gilt in Swift die neue Erwartung und ohne Beleg weiterhin die alte.
 @Suite("Parität mit dem Python-Daemon")
 struct PostprocessParityTests {
     struct Case: @unchecked Sendable {
@@ -14,6 +15,7 @@ struct PostprocessParityTests {
         var screen: [String] = []
         var aliases: [String: String] = [:]
         var expected: Any
+        var expectedWithEvidence: String?
         var raw = ""
         var corrected = ""
     }
@@ -26,7 +28,8 @@ struct PostprocessParityTests {
         return rows.map { o in
             Case(fn: o["fn"] as? String ?? "", text: o["text"] as? String ?? "", terms: o["terms"] as? [String] ?? [],
                  screen: o["screen"] as? [String] ?? [], aliases: o["aliases"] as? [String: String] ?? [:],
-                 expected: o["expected"] ?? "", raw: o["raw"] as? String ?? "", corrected: o["corrected"] as? String ?? "")
+                 expected: o["expected"] ?? "", expectedWithEvidence: o["expectedWithEvidence"] as? String,
+                 raw: o["raw"] as? String ?? "", corrected: o["corrected"] as? String ?? "")
         }
     }()
 
@@ -79,7 +82,13 @@ struct PostprocessParityTests {
         var bad: [String] = []
         for c in Self.cases where c.fn == "full" {
             let got = LocalPostprocess.process(c.text, terms: c.terms, aliases: c.aliases, screenTerms: c.screen)
-            if got != c.expected as? String { bad.append("„\(c.text)“ → „\(got)“ statt „\(c.expected)“") }
+            if let expected = c.expectedWithEvidence {
+                #expect(got == expected)
+                let withoutEvidence = LocalPostprocess.process(c.text, terms: c.terms, aliases: c.aliases)
+                #expect(withoutEvidence == (c.expected as? String))
+            } else if got != c.expected as? String {
+                bad.append("„\(c.text)“ → „\(got)“ statt „\(c.expected)“")
+            }
         }
         #expect(bad.isEmpty, "\(bad.count) Abweichungen: \(bad.joined(separator: " · "))")
     }

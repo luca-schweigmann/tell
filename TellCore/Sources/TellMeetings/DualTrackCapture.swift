@@ -353,16 +353,17 @@ public final class MicrophoneTrack: @unchecked Sendable {
     /// Fällt automatisch auf `voiceProcessing = false` zurück, wenn VoiceProcessingIO auf dem Gerät nicht startet
     /// (z. B. AVAudioEngine -10875 `kAUInitialize` auf macOS 26 bei mehrkanaligen/divergenten Ein-/Ausgängen).
     private func startEngineLocked(_ onSamples: @escaping @Sendable ([Int16], UInt64) -> Void) throws {
-        if voiceProcessing {
-            do {
-                try startEngineOnceLocked(useVoiceProcessing: true, onSamples: onSamples)
-                return
-            } catch {
-                // VP-Graph komplett verwerfen und sofort sauber ohne VP starten (TurnMerger erkennt Echo zusätzlich in Software)
-                usedVoiceProcessingFallback = true
-            }
+        try Self.startEngine(voiceProcessing: voiceProcessing, fallback: { usedVoiceProcessingFallback = true }) {
+            try startEngineOnceLocked(useVoiceProcessing: $0, onSamples: onSamples)
         }
-        try startEngineOnceLocked(useVoiceProcessing: false, onSamples: onSamples)
+    }
+
+    static func startEngine(voiceProcessing: Bool, fallback: () -> Void, start: (Bool) throws -> Void) throws {
+        if voiceProcessing {
+            do { try start(true); return }
+            catch { fallback() }
+        }
+        try start(false)
     }
 
     private func startEngineOnceLocked(useVoiceProcessing: Bool, onSamples: @escaping @Sendable ([Int16], UInt64) -> Void) throws {
@@ -464,8 +465,7 @@ public final class DualTrackCapture: @unchecked Sendable {
     /// Hot-Swap-Ereignisse je Spur (beliebiger Thread). Die gesunde Spur läuft dabei unverändert weiter.
     public var onRouteEvent: (@Sendable (CaptureRouteEvent) -> Void)?
     /// Ende des letzten Audios je Spur (Meeting-Sekunde) und ob nach einem Wechsel noch das erste neue Audio fehlt
-    private var trackEnd: [CaptureRouteEvent.Track: Double] = [:]
-    private var awaiting: [CaptureRouteEvent.Track: String?] = [:]
+    private var routes = CaptureRoutes()
 
     public init(micSink: any TrackSink, systemSink: any TrackSink, target: SystemAudioTap.Target = .global,
                 voiceProcessing: Bool = true, clock: MeetingClock = MeetingClock()) {
@@ -519,29 +519,27 @@ public final class DualTrackCapture: @unchecked Sendable {
                       retry: inout (@Sendable (String) -> Void)?, reconnected: inout (@Sendable (String?) -> Void)?) {
         interrupted = { [weak self] in
             guard let self else { return }
-            let t = self.lock.withLock { () -> Double in
-                self.awaiting[track] = .some(nil)
-                return self.trackEnd[track] ?? 0
-            }
-            self.onRouteEvent?(CaptureRouteEvent(track: track, phase: .lost, t: t))
+            let event = self.lock.withLock { self.routes.interrupt(track) }
+            (track == .microphone ? self.micSink : self.systemSink).routeChanged()
+            self.onRouteEvent?(event)
         }
         retry = { [weak self] why in
             guard let self else { return }
             self.onRouteEvent?(CaptureRouteEvent(track: track, phase: .retrying(why), t: self.clock.seconds(hostTime: mach_absolute_time())))
         }
         // „wieder da“ erst mit dem ersten echten Audio vom neuen Gerät melden: dort endet die Lücke
-        reconnected = { [weak self] name in self?.lock.withLock { self?.awaiting[track] = .some(name) } }
+        reconnected = { [weak self] name in
+            guard let self else { return }
+            self.lock.withLock { self.routes.connected(track, device: name) }
+        }
     }
 
     private func arrived(_ track: CaptureRouteEvent.Track, t: Double, count: Int) {
-        let restored: String?? = lock.withLock {
+        let event = lock.withLock {
             if track == .microphone { micSamples += count } else { systemSamples += count }
-            trackEnd[track] = t + Double(count) / 16_000
-            guard let w = awaiting[track], let name = w else { return nil }
-            awaiting[track] = nil
-            return .some(name)
+            return routes.arrived(track, t: t, count: count)
         }
-        if let r = restored { onRouteEvent?(CaptureRouteEvent(track: track, phase: .restored, t: t, device: r)) }
+        if let event { onRouteEvent?(event) }
     }
 
     public func stop() {

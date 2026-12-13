@@ -12,10 +12,27 @@ enum ScreenCaptureAccess {
 
     static var granted: Bool { CGPreflightScreenCaptureAccess() }
 
-    /// 1 Klick: `CGRequestScreenCaptureAccess` (Vor-Registrierung, Tell steht danach in der Liste), dann Einstellungen.
+    private static var requested = false
+    /// Stand beim Start: macOS lässt die Bildschirmaufnahme erst nach einem Neustart der App greifen.
+    static let grantedAtLaunch = granted
+
+    static var status: ScreenCaptureStatus { .init(granted: granted, grantedAtLaunch: grantedAtLaunch, requested: requested) }
+
+    /// Klick auf „Erlauben“: eigenen Eintrag zurücksetzen und frisch fragen. Apples Dialog führt dann zum Schalter.
+    /// Ein zweiter Klick öffnet nur noch die Liste: Den Schalter könnte der Nutzer gerade umgelegt haben.
     static func requestAndOpenSettings() {
+        guard !granted else { return }
+        if !requested, AppPermission.screen.reset() {
+            request()
+        } else {
+            request()
+            NSWorkspace.shared.open(settingsURL)
+        }
+    }
+
+    static func request() {
+        requested = true
         _ = CGRequestScreenCaptureAccess()
-        NSWorkspace.shared.open(settingsURL)
     }
 
     /// Verzögerung zwischen TCC-Registrierung und Systemeinstellungen (damit `tccd` Tell vor dem Laden der Liste einträgt)
@@ -39,10 +56,15 @@ enum ScreenCaptureAccess {
     /// Bedienungshilfen: `AXIsProcessTrustedWithOptions` mit Prompt trägt Tell.app in die Liste ein, dann kurz danach
     /// genau diese Seite öffnen, damit `tccd` den Eintrag fertig geschrieben hat.
     static func requestAccessibilityAndOpenSettings() {
-        _ = AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary)
+        AppPermission.accessibility.reset()
+        promptAccessibility()
         DispatchQueue.main.asyncAfter(deadline: .now() + settingsOpenDelay) {
             NSWorkspace.shared.open(accessibilityURL)
         }
+    }
+
+    static func promptAccessibility() {
+        _ = AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary)
     }
 
     /// Öffnet die Bedienungshilfen direkt ohne erneuten System-Prompt
@@ -50,73 +72,138 @@ enum ScreenCaptureAccess {
         NSWorkspace.shared.open(accessibilityURL)
     }
 
-    /// Notfall, falls Tell nicht in der Liste steht: das laufende App-Paket im Finder zeigen (zum Hinzufügen per Plus)
+    /// Notfall, falls Tell nicht in der Liste steht: das laufende App-Paket im Finder zeigen
     static func revealAppInFinder() {
         NSWorkspace.shared.activateFileViewerSelecting([Bundle.main.bundleURL])
     }
 }
 
-/// Live-Status einer Freigabe, solange die Karte sichtbar ist (1-s-Takt, beim Verschwinden aus).
-/// `grantedAfterOpen`: Recht kam erst während die Karte offen war, Bildschirmaufnahme greift dann erst nach Neustart.
+/// Freigaben, die macOS an die Signatur bindet. Wechselt sie, bleibt der Schalter an, wirkt aber nicht mehr, und erneutes
+/// Fragen bleibt stumm. Dann setzt Tell nur seinen eigenen Eintrag zurück und fragt neu. Das Mikrofon braucht das nicht
+/// (macOS meldet „noch nicht gefragt“), Eingabeüberwachung fragt Tell nie an.
 @MainActor
-final class PermissionPoller: ObservableObject {
-    @Published private(set) var granted: Bool
-    @Published private(set) var grantedAfterOpen = false
-    private let check: () -> Bool
-    private var timer: Timer?
+enum AppPermission: String, CaseIterable {
+    case accessibility = "Accessibility", screen = "ScreenCapture"
 
-    init(check: @escaping () -> Bool) {
-        self.check = check
-        granted = check()
+    var granted: Bool { self == .screen ? CGPreflightScreenCaptureAccess() : AXIsProcessTrusted() }
+
+    /// Ohne Bundle-ID träfe der Befehl alle Apps, darum nil.
+    nonisolated func resetArguments(bundleID: String?) -> [String]? {
+        guard let bundleID, !bundleID.isEmpty else { return nil }
+        return ["reset", rawValue, bundleID]
     }
 
-    func start() {
-        refresh()
-        timer?.invalidate()
-        timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.refresh() }
+    /// Fasst eine gültige Freigabe nie an (Prüfung direkt davor). true = Eintrag ist weg.
+    @discardableResult func reset() -> Bool {
+        guard !granted, let arguments = resetArguments(bundleID: Bundle.main.bundleIdentifier) else { return false }
+        let tool = Process()
+        tool.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
+        tool.arguments = arguments
+        tool.standardOutput = FileHandle.nullDevice
+        tool.standardError = FileHandle.nullDevice
+        do { try tool.run() } catch { return false }
+        tool.waitUntilExit()
+        return tool.terminationStatus == 0
+    }
+
+    /// Signatur, unter der die Freigabe zuletzt galt
+    private var signatureKey: String { "permissionSignature.\(rawValue)" }
+
+    static func rememberGranted() {
+        for p in allCases where p.granted && UserDefaults.standard.string(forKey: p.signatureKey) != signature {
+            UserDefaults.standard.set(signature, forKey: p.signatureKey)
         }
     }
 
-    func stop() { timer?.invalidate(); timer = nil }
-
-    func refresh() {
-        let now = check()
-        if now, !granted { grantedAfterOpen = true }
-        granted = now
+    /// Beim Start: Galt die Freigabe unter einer anderen Signatur, einmal zurücksetzen und neu fragen. Danach gilt die
+    /// neue Signatur als gefragt, also keine Schleife. Wer unter derselben Signatur abgelehnt hat, wird nicht gefragt.
+    static func repairStale() {
+        rememberGranted()
+        for p in allCases where needsRepair(granted: p.granted, grantedUnder: UserDefaults.standard.string(forKey: p.signatureKey),
+                                            signature: signature) {
+            UserDefaults.standard.set(signature, forKey: p.signatureKey)
+            guard p.reset() else { continue }
+            switch p {
+            case .screen: ScreenCaptureAccess.request()
+            case .accessibility: ScreenCaptureAccess.promptAccessibility()
+            }
+        }
     }
 
-    /// Rein, testbar: Übergang fehlt → erlaubt heißt „erlaubt, einmal neu öffnen“
-    nonisolated static func needsReopen(before: Bool, after: Bool) -> Bool { !before && after }
+    nonisolated static func needsRepair(granted: Bool, grantedUnder: String?, signature: String?) -> Bool {
+        guard !granted, let grantedUnder, let signature else { return false }
+        return grantedUnder != signature
+    }
+
+    /// Designated Requirement der laufenden App, genau das vergleicht macOS
+    static let signature: String? = {
+        var code: SecCode?, file: SecStaticCode?, requirement: SecRequirement?, text: CFString?
+        guard SecCodeCopySelf([], &code) == errSecSuccess, let code,
+              SecCodeCopyStaticCode(code, [], &file) == errSecSuccess, let file,
+              SecCodeCopyDesignatedRequirement(file, [], &requirement) == errSecSuccess, let requirement,
+              SecRequirementCopyString(requirement, [], &text) == errSecSuccess else { return nil }
+        return text as String?
+    }()
 }
 
-/// Einstellungen › App-Shots: Bildschirmaufnahme fehlt (eine Zeile, ein Knopf) oder kam gerade dazu (einmal neu öffnen).
-struct ScreenCaptureAccessRows: View {
-    @ObservedObject var state: AppState
-    @StateObject private var poller: PermissionPoller
+/// Was für die Bildschirmaufnahme noch zu tun ist
+enum ScreenCaptureStatus: String, CaseIterable, Sendable {
+    case allowed, missing, requested, needsRelaunch
 
-    init(state: AppState) {
-        self.state = state
-        let fixed = state.previewScreenCaptureGranted
-        _poller = StateObject(wrappedValue: PermissionPoller(check: { fixed ?? ScreenCaptureAccess.granted }))
+    init(granted: Bool, grantedAtLaunch: Bool, requested: Bool) {
+        if granted { self = grantedAtLaunch ? .allowed : .needsRelaunch }
+        else { self = requested ? .requested : .missing }
     }
 
+    var title: String {
+        switch self {
+        case .missing: return "Bildschirmaufnahme fehlt"
+        case .requested: return "Bildschirmaufnahme einschalten"
+        case .needsRelaunch, .allowed: return "Bildschirmaufnahme erlaubt"
+        }
+    }
+
+    var hint: String {
+        switch self {
+        case .missing: return "Für Bildschirmfotos bei App-Shots."
+        case .requested: return "Schalte Tell in der Liste ein und wähle „Beenden & erneut öffnen“."
+        case .needsRelaunch, .allowed: return "Tell einmal neu öffnen, dann greift es."
+        }
+    }
+
+    var action: String {
+        switch self {
+        case .missing: return "Erlauben"
+        case .requested: return "Liste öffnen"
+        case .needsRelaunch, .allowed: return "Neu öffnen"
+        }
+    }
+}
+
+/// Einstellungen › App-Shots: eine Zeile, ein Knopf, solange die Bildschirmaufnahme nicht greift (1-s-Takt, live).
+struct ScreenCaptureAccessRows: View {
+    @ObservedObject var state: AppState
+    @State private var live = ScreenCaptureAccess.status
+
     var body: some View {
+        let status = state.previewScreenCapture ?? live
         Group {
-            if !poller.granted {
+            if status != .allowed {
                 TellDivider()
-                TellRow(title: "Bildschirmaufnahme fehlt", subtitle: "Für Bildschirmfotos bei App-Shots.",
-                        subtitleColor: DS.warning) {
-                    Button("Erlauben") { ScreenCaptureAccess.requestAndOpenSettings() }
-                }
-            } else if poller.grantedAfterOpen {
-                TellDivider()
-                TellRow(title: "Bildschirmaufnahme erlaubt", subtitle: "Tell einmal beenden und neu öffnen, dann greift es.") {
-                    Button("Neu öffnen") { state.onRelaunch() }
+                TellRow(title: status.title, subtitle: status.hint,
+                        subtitleColor: status == .needsRelaunch ? DS.detail : DS.warning) {
+                    Button(status.action) {
+                        if status == .needsRelaunch { state.onRelaunch() } else { ScreenCaptureAccess.requestAndOpenSettings() }
+                    }
+                    .buttonStyle(TellSecondaryButtonStyle())
                 }
             }
         }
-        .onAppear { if state.previewScreenCaptureGranted == nil { poller.start() } }
-        .onDisappear { poller.stop() }
+        .task {
+            while !Task.isCancelled {
+                live = ScreenCaptureAccess.status
+                try? await Task.sleep(for: .seconds(1))
+            }
+        }
     }
 }

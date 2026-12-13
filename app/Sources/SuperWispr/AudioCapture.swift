@@ -36,9 +36,11 @@ final class AudioCapture: NSObject, @unchecked Sendable {
     private var converter: AVAudioConverter?
     /// Roh-Ring (Leerlauf und Aufnahme): mono Float32 in Hardware-Rate, 1 s, neu nur bei Ratenwechsel
     private var raw = RawRing()
+    #if DEBUG
     /// Selftest: AVAudioConverter-Läufe im Aufnahme-Pfad bzw. für den Vorpuffer-Schnitt (im Leerlauf bleiben beide 0)
     private var liveConversions = 0
     private var preRollConversions = 0
+    #endif
     private var recording = false
     private var samples: [Int16] = []
     private var spool: RecordingSpool?
@@ -46,10 +48,12 @@ final class AudioCapture: NSObject, @unchecked Sendable {
     /// jede Aufnahme hat eine Generation; startet eine neue während des Nachlaufs der alten, wird die alte geparkt
     private var generation = 0
     private var parked: [Int: [Int16]] = [:]
+    #if DEBUG
     /// nur Selftest: so tun, als liefe die Engine schon (Vorpuffer ohne Mikrofon prüfen)
     var simulateRunning = false
     /// nur Selftest: statt einer echten Engine (zählt Neuaufbauten)
     var buildOverride: (() throws -> Void)?
+    #endif
     /// Gerät, auf dem die laufende Engine aufnimmt (nil = keine Engine)
     private var _activeDevice: AudioDevices.Device?
     var activeDevice: AudioDevices.Device? { lock.withLock { _activeDevice } }
@@ -58,9 +62,12 @@ final class AudioCapture: NSObject, @unchecked Sendable {
     /// Gerät gewechselt (für die Statuszeile)
     var onDeviceChange: (@Sendable () -> Void)?
 
-    override init() {
+    override convenience init() { self.init(observeDevices: true) }
+
+    /// Synthetische Puffer ohne Beobachter für echte Geräte prüfen.
+    init(observeDevices: Bool) {
         super.init()
-        AudioDevices.observe(queue: controlQueue) { [weak self] in self?.devicesChanged() }
+        if observeDevices { AudioDevices.observe(queue: controlQueue) { [weak self] in self?.devicesChanged() } }
     }
 
     deinit { teardown() }
@@ -78,12 +85,20 @@ final class AudioCapture: NSObject, @unchecked Sendable {
 
     var isRunning: Bool { lock.withLock { unit != nil } }
     /// Liefert der Eingang Puffer (echte Engine oder Selftest-Simulation)? Entscheidet über Nachlauf und Vorpuffer.
-    private var engineLive: Bool { lock.withLock { simulateRunning || unit != nil } }
+    private var engineRunningLocked: Bool {
+        #if DEBUG
+        if simulateRunning { return true }
+        #endif
+        return unit != nil
+    }
+    private var engineLive: Bool { lock.withLock { engineRunningLocked } }
     var isRecording: Bool { lock.withLock { recording } }
     /// Wie viel Vorpuffer gerade bereitliegt (ms)
     var availablePreRollMs: Int { lock.withLock { raw.milliseconds } }
+    #if DEBUG
     /// Selftest: wie oft AVAudioConverter lief (Aufnahme-Puffer, Vorpuffer-Schnitte beim Start)
     var conversionCounts: (live: Int, preRoll: Int) { lock.withLock { (liveConversions, preRollConversions) } }
+    #endif
 
     enum CaptureError: Error, LocalizedError {
         case noInput
@@ -113,16 +128,18 @@ final class AudioCapture: NSObject, @unchecked Sendable {
         self.spool = spool
         recording = true
         var pre = 0
-        let running = simulateRunning || (unit != nil)
+        let running = engineRunningLocked
         if running && usePreRoll {
             let p = preRollSlice()
             samples.append(contentsOf: p)
             spool?.append(p)
             pre = p.count
         } else if !running {
-            raw.clear()
             coldStartAt = keyDown
         }
+        // Der Vorlauf gehört genau einer Aufnahme. Auch den Filtervorlauf (20 ms)
+        // nie beim nächsten Tastendruck wiederverwenden, selbst nach Abbruch.
+        raw.clear()
         lock.unlock()
         if startEngine {
             // auch wenn die Engine eben noch lief: ein Gerätewechsel im Leerlauf kann sie gerade abgebaut haben
@@ -149,7 +166,9 @@ final class AudioCapture: NSObject, @unchecked Sendable {
     /// (Sprechende + 250 ms), der Nachlauf läge dahinter (`StreamTurbo.needsTail`).
     func endAdaptive(tailMs: Int = AudioCapture.tailMs, streaming: Bool = false,
                      profile: SpeculationProfile = .standard,
-                     generation explicitGen: Int? = nil) async -> (samples: [Int16], tailMs: Int) {
+                     generation explicitGen: Int? = nil,
+                     observed: (activity: SpeechActivity, fed: Int)? = nil,
+                     keyUp: TimeInterval = ProcessInfo.processInfo.systemUptime) async -> (samples: [Int16], tailMs: Int) {
         let gen = explicitGen ?? lock.withLock { generation }
         var tail = tailMs
         if tail > 0, SpeechActivity.adaptiveTailEnabled {
@@ -161,14 +180,21 @@ final class AudioCapture: NSObject, @unchecked Sendable {
                 guard streaming else { return ([], samples.count) }
                 return (Array(samples[StreamTurbo.alignedSuffixStart(count: samples.count)...]), samples.count)
             }
-            if !recent.isEmpty {
-                let needs = total <= SpeculationPolicy.maxSamples ? SpeechActivity.needsTail(recent[...], profile: profile)
-                    : SpeechActivity(recent).cut(margin: profile.pauseFrames) == nil
-                if !needs { tail = 0 }
+            if !recent.isEmpty, total <= SpeculationPolicy.maxSamples {
+                var activity = observed?.activity ?? SpeechActivity()
+                let fed = observed?.fed ?? 0
+                if fed <= total {
+                    activity.append(recent[fed...])
+                    if SpeculationPolicy.finalCut(activity, profile: profile) != nil { tail = 0 }
+                }
+            } else if !recent.isEmpty, SpeechActivity(recent).cut() != nil {
+                tail = 0 // Streaming verwendet unabhängig vom Backend 250 ms.
             }
         }
         // enge Toleranz: der Standard-Timer schlägt 5–10 ms zu spät an (gemessen 41–45 ms statt 35 ms)
-        if tail > 0, engineLive { try? await Task.sleep(for: .milliseconds(tail), tolerance: StreamTurbo.tailTolerance) } else { tail = 0 }
+        let live = lock.withLock { generation == gen && recording && (engineRunningLocked) }
+        tail = live ? AudioStop.remainingMilliseconds(tail: tail, keyUp: keyUp, now: ProcessInfo.processInfo.systemUptime) : 0
+        if tail > 0 { try? await Task.sleep(for: .milliseconds(tail), tolerance: StreamTurbo.tailTolerance) }
         return (take(gen), tail)
     }
 
@@ -181,6 +207,20 @@ final class AudioCapture: NSObject, @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         guard recording, gen == nil || gen == generation, offset < samples.count else { return [] }
         return Array(samples[max(0, offset)...])
+    }
+
+    /// Grenze der freiwilligen Sprachprobe im laufenden Mikrofontest. Kein Vorlauf, kein Rest des
+    /// Konverters vom Pegeltest. Weder eine neue Aufnahme noch einen SSD-Spool anfassen.
+    func meterBoundary(generation id: Int, discard: Bool) -> [Int16]? {
+        lock.withLock {
+            guard recording, generation == id, spool == nil else { return nil }
+            if !discard, let converter { samples.append(contentsOf: Self.drain(converter)) }
+            converter = nil
+            raw.clear()
+            let audio = discard ? [] : samples
+            samples = []
+            return audio
+        }
     }
 
     /// Sofort beenden (Esc, Abbruch).
@@ -220,8 +260,13 @@ final class AudioCapture: NSObject, @unchecked Sendable {
 
     func ingest(_ buffer: AVAudioPCMBuffer) {
         lock.lock()
-        raw.append(buffer)   // Vorpuffer: nur kopieren (keine Allokation, kein Konverter)
-        guard recording else { lock.unlock(); return }   // Leerlauf: nichts weiter
+        guard recording else {
+            // Nur Ton aus dem Leerlauf gehört zum nächsten Satz. Während der Aufnahme
+            // reicht der Live-Konverter, auch wenn eine neue Aufnahme den Nachlauf ablöst.
+            raw.append(buffer)
+            lock.unlock()
+            return
+        }
         var level: Float = -1
         var peak: Int16 = -1
         var cold: Double?
@@ -256,7 +301,9 @@ final class AudioCapture: NSObject, @unchecked Sendable {
         }
         if converter == nil { converter = AVAudioConverter(from: buffer.format, to: Self.targetFormat) }
         guard let converter else { return out }
+    #if DEBUG
         liveConversions += 1
+    #endif
         let ratio = Self.targetFormat.sampleRate / buffer.format.sampleRate
         let capacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 64
         guard let dst = AVAudioPCMBuffer(pcmFormat: Self.targetFormat, frameCapacity: capacity) else { return out }
@@ -288,7 +335,9 @@ final class AudioCapture: NSObject, @unchecked Sendable {
               let conv = AVAudioConverter(from: fmt, to: Self.targetFormat) else { return [] }
         src.frameLength = AVAudioFrameCount(slice.count)
         slice.withUnsafeBufferPointer { src.floatChannelData![0].update(from: $0.baseAddress!, count: slice.count) }
+    #if DEBUG
         preRollConversions += 1
+    #endif
         var out: [Int16] = []
         nonisolated(unsafe) var given = false
         nonisolated(unsafe) let input = src
@@ -338,12 +387,23 @@ final class AudioCapture: NSObject, @unchecked Sendable {
     }
 
     private func build() throws {
+    #if DEBUG
         if let buildOverride { try buildOverride(); return }
+    #endif
         try buildEngine()
     }
 
     func stopEngine() {
         controlQueue.sync { teardown() }
+    }
+
+    /// AUHAL darf beim Schließen auf seinen Callback warten, ohne die Übergabe
+    /// zu blockieren. Ein neuer Start benutzt dieselbe serielle controlQueue.
+    func stopEngineWhenIdle() {
+        controlQueue.async { [weak self] in
+            guard let self, !self.isRecording else { return }
+            self.teardown()
+        }
     }
 
     /// Reiner CoreAudio-Eingang (AUHAL, nur Input): fasst ausschließlich das gewählte Mikrofon an.
@@ -520,6 +580,7 @@ final class AudioCapture: NSObject, @unchecked Sendable {
 
     /// Gerät oder Format geändert (auch mitten im Diktat): neue Engine, Samples bleiben; ohne Eingang stoppen.
     private func configurationChanged() {
+        AudioDevices.invalidate()
         controlQueue.async { [weak self] in
             guard let self else { return }
             let wasRecording = self.isRecording
@@ -563,6 +624,7 @@ final class AudioCapture: NSObject, @unchecked Sendable {
 
     /// Vor dem Ruhezustand stoppen, danach (falls gewünscht) neu bauen.
     func rebuildAfterWake() {
+        AudioDevices.invalidate()
         controlQueue.async { [weak self] in try? self?.buildEngine() }
     }
 
@@ -577,19 +639,7 @@ final class AudioCapture: NSObject, @unchecked Sendable {
     /// Zählt das Gerät, das wirklich benutzt wird (gewähltes oder Rückfall auf den Systemstandard).
     static func activeInputIsBluetooth() -> Bool { AudioDevices.current().device?.bluetooth ?? false }
 
-    static func defaultInputIsBluetooth() -> Bool {
-        var dev = AudioDeviceID(0)
-        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
-        var addr = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultInputDevice,
-                                              mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
-        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &dev) == noErr,
-              dev != 0 else { return false }
-        var transport: UInt32 = 0
-        size = UInt32(MemoryLayout<UInt32>.size)
-        addr.mSelector = kAudioDevicePropertyTransportType
-        guard AudioObjectGetPropertyData(dev, &addr, 0, nil, &size, &transport) == noErr else { return false }
-        return transport == kAudioDeviceTransportTypeBluetooth || transport == kAudioDeviceTransportTypeBluetoothLE
-    }
+    static func defaultInputIsBluetooth() -> Bool { AudioDevices.systemDefaultInput()?.bluetooth ?? false }
 }
 
 /// Fester Roh-Ringpuffer: mono Float32 in Hardware-Rate, 1 s. Mehrkanal wird gemittelt. Bei Ratenwechsel neu

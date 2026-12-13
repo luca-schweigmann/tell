@@ -63,7 +63,7 @@ struct MeetingVideoRow: View {
             }
             Spacer(minLength: 0)
         }
-        .foregroundStyle(meetings.canRecordVideo ? Color.primary : Color.secondary)
+        .foregroundStyle(meetings.canRecordVideo ? Color.primary : DS.detail)
         .padding(.leading, MeetingLayout.gutter)
         .frame(height: 26)
         .padding(.bottom, DS.Clip.tight)
@@ -73,9 +73,9 @@ struct MeetingVideoRow: View {
         HStack(spacing: DS.Clip.gap) {
             switch meetings.videoState {
             case .off:
-                Text("Video wird nicht aufgenommen").foregroundStyle(.secondary)
+                Text("Video wird nicht aufgenommen").foregroundStyle(DS.detail)
             case .starting:
-                Text("Video startet …").foregroundStyle(.secondary)
+                Text("Video startet …").foregroundStyle(DS.detail)
             case .needsWindow:
                 Image(systemName: "macwindow").font(DS.Clip.smallGlyph)
                 Text("Welches Fenster soll aufgenommen werden?")
@@ -97,7 +97,7 @@ struct MeetingVideoRow: View {
             Spacer(minLength: 0)
         }
         .font(DS.MeetingText.meta)
-        .foregroundStyle(isFailed ? DS.warning : Color.secondary)
+        .foregroundStyle(isFailed ? DS.warning : DS.detail)
         .padding(.leading, MeetingLayout.gutter)
         .frame(height: 26)
         .padding(.bottom, DS.Clip.tight)
@@ -106,7 +106,7 @@ struct MeetingVideoRow: View {
     private var isFailed: Bool { if case .failed = meetings.videoState { true } else { false } }
 }
 
-/// Karte im fertigen Meeting, wenn `video.mp4` lokal liegt: Größe, Löschfrist, In TellClips öffnen, jetzt löschen.
+/// Karte im fertigen Meeting, wenn `video.mp4` lokal liegt: Größe, Löschfrist, In Videos öffnen, jetzt löschen.
 struct MeetingVideoCard: View {
     @ObservedObject var state: AppState
     @ObservedObject var meetings: MeetingsController
@@ -116,23 +116,24 @@ struct MeetingVideoCard: View {
     var body: some View {
         if let info = meetings.videoInfo, meetings.isFinished {
             HStack(spacing: DS.Clip.section) {
-                Image(systemName: "video.fill").font(.body).foregroundStyle(.secondary).frame(width: 20)
+                Image(systemName: "video.fill").font(.body).foregroundStyle(DS.detail).frame(width: 20)
                 TellRowLabel(title: "Video lokal gespeichert", subtitle: Self.subtitle(info))
                 Spacer(minLength: 8)
-                Button(opening ? "Öffnet …" : "In TellClips öffnen") {
+                Button(opening ? "Öffnet …" : "In Videos öffnen") {
                     guard let id = meetings.meeting?.id else { return }
                     opening = true
                     Task {
-                        if await meetings.openMeetingVideoInClips(meetingID: id) != nil {
+                        if let clip = await meetings.openMeetingVideoInClips(meetingID: id) {
                             state.clipsRevision += 1
-                            state.mainSection = .history
+                            state.videoHighlight = clip.id
+                            state.mainSection = .videos
                         }
                         opening = false
                     }
                 }
                 .buttonStyle(TellSecondaryButtonStyle())
                 .disabled(!info.canExportToClips || opening)
-                .help(info.lockReason ?? "Legt eine Kopie als Clip im Verlauf ab, dort kannst du schneiden")
+                .help(info.lockReason ?? "Legt eine Kopie unter Videos ab, dort kannst du schneiden")
                 Button("Video jetzt löschen") { askDelete = true }
                     .buttonStyle(MeetingQuietButtonStyle(size: 12))
             }
@@ -145,7 +146,7 @@ struct MeetingVideoCard: View {
                 Button("Video löschen", role: .destructive) { meetings.deleteVideo() }
                 Button("Abbrechen", role: .cancel) {}
             } message: {
-                Text("Transkript, Notizen und Audio bleiben. Ein schon geöffneter Clip im Verlauf bleibt ebenfalls.")
+                Text("Transkript, Notizen und Audio bleiben. Eine Kopie unter Videos bleibt ebenfalls.")
             }
         }
     }

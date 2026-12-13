@@ -19,7 +19,7 @@ public enum SyncDatabaseBridge {
             let snippets = try db.snippets().map { SyncSnippet(id: $0.id, trigger: $0.trigger, text: $0.text, updated: $0.updated) }
             let docs = try db.items(kind: "document", limit: 100_000).compactMap { i -> SyncTextDocument? in
                 let p = i.profile.flatMap(MeetingPrivacyProfile.init(rawValue:))
-                guard SyncReplica.isSyncable(p) else { return nil }
+                guard i.profile == nil || p != nil, SyncReplica.isSyncable(p) else { return nil }
                 return SyncTextDocument(id: i.id, title: i.title, text: i.body, profile: p)
             }
             let m = try meetings(of: db)

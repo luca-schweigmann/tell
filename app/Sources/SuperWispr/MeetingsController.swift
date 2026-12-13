@@ -4,6 +4,7 @@ import Foundation
 import TellClips
 import TellCore
 import TellMeetings
+import TellMCP
 
 /// Aufnahme-Schicht hinter der Meetings-Ansicht. Echt: `DualTrackCapture` (Mikrofon + Process Tap); im Selftest und
 /// beim Rendern eine Attrappe. Gestartet wird nur aus `MeetingsController.start`, also nach einem Klick.
@@ -237,7 +238,7 @@ final class MeetingsController: ObservableObject {
     private var journalTicket = 0
     private var segmentCounter = 0
     private var noteCounter = 0
-    private var dismissedCall: String?
+    private var dismissedCall: MeetingSuggestion?
     /// Call-Erkennung und Kalender liefern getrennt, `suggestion` ist ihre Vereinigung
     private var callSuggestion: MeetingSuggestion?
     private var upcomingEvent: CalendarEventCandidate?
@@ -364,7 +365,7 @@ final class MeetingsController: ObservableObject {
     func newMeeting() {
         guard !isRecording else { screen = .document; return }
         cancelRetranscribe()
-        let p = profile
+        let p = AgentPrivacyStore().load().deviceOnly && !profile.isLocalOnly ? MeetingPrivacyProfile.kunde : profile
         let owner = Attendee(name: ownerName)
         meeting = Meeting(id: Self.makeID(), title: "", startedAt: now(), profile: p, consent: .memoryOnly,
                           owner: owner, attendees: [owner])
@@ -529,6 +530,7 @@ final class MeetingsController: ObservableObject {
     /// Sync verteilt das Löschen), Audio in den Ordner des Profils (läuft die Aufnahme noch: nach dem Stopp).
     /// Scheitert ein Schritt, bleibt er als Aufgabe und die Metazeile sagt, dass der Schutz noch nicht steht.
     func setProfile(_ p: MeetingPrivacyProfile) {
+        guard p.isLocalOnly || !AgentPrivacyStore().load().deviceOnly else { return }
         guard var m = meeting else { return }
         let from = m.profile
         if isRecording || isFinished {
@@ -567,18 +569,19 @@ final class MeetingsController: ObservableObject {
     }
 
     func canChoose(_ p: MeetingPrivacyProfile) -> Bool {
+        if !p.isLocalOnly, AgentPrivacyStore().load().deviceOnly { return false }
         guard let m = meeting, isRecording || isFinished else { return true }
         return m.profile.canChange(to: p)
     }
 
     var canReleaseToStandard: Bool {
-        guard let m = meeting, isFinished else { return false }
+        guard let m = meeting, isFinished, !AgentPrivacyStore().load().deviceOnly else { return false }
         return m.profile.isLocalOnly
     }
 
     /// Bewusste Nutzer-Freigabe eines fertigen lokalen Meetings für den verschlüsselten Geräte-Sync.
     func releaseToStandard() {
-        guard var m = meeting, isFinished, m.releaseToStandard() else { return }
+        guard !AgentPrivacyStore().load().deviceOnly, var m = meeting, isFinished, m.releaseToStandard() else { return }
         meeting = m
         let o = journalWriter.exclusive { cleanup.releaseToStandard(m, now: now()) }
         if !o.ok {
@@ -612,6 +615,10 @@ final class MeetingsController: ObservableObject {
         cancelRetranscribe()
         if meeting == nil || isFinished { newMeeting() }
         guard var m = meeting, !isRecording else { return false }
+        if AgentPrivacyStore().load().deviceOnly, !m.profile.isLocalOnly {
+            m.profile = .kunde
+            meeting = m
+        }
         let consent: ConsentRecord
         switch mode {
         case .memoryOnlyTranscript:
@@ -653,12 +660,14 @@ final class MeetingsController: ObservableObject {
             do {
                 let dir = Self.audioDirectory(profile: m.profile, meetingID: m.id)
                 let a = try ConsentAudioSink(directory: dir.appendingPathComponent("mic", isDirectory: true), consent: consent)
+                spools = [a]
                 let b = try ConsentAudioSink(directory: dir.appendingPathComponent("system", isDirectory: true), consent: consent)
-                spools = [a, b]
+                spools.append(b)
                 micSink = TeeSink(mic, a); systemSink = TeeSink(system, b)
                 // Zweig für das Video: tut nichts, bis ein Video läuft
                 if consent.mode.recordsVideo { micSink = TeeSink(micSink, videoTapMic); systemSink = TeeSink(systemSink, videoTapSystem) }
             } catch {
+                discardSpools()
                 problem = "Audio-Ordner ließ sich nicht anlegen."
                 return false
             }
@@ -666,23 +675,40 @@ final class MeetingsController: ObservableObject {
         micLevel.reset(); systemLevel.reset()
         micSink = MeteredSink(MeetingLevelTap(micSink, level: micLevel, clock: monotonic), meter: mMeter, clock: monotonic)
         systemSink = MeteredSink(MeetingLevelTap(systemSink, level: systemLevel, clock: monotonic), meter: sMeter, clock: monotonic)
+        m.consent = consent
+        m.startedAt = now()
+        m.endedAt = nil
+        m.notes = notes
+        m.clearVideo()
+        m.videoRetentionDays = consent.mode.recordsVideo ? MeetingVideo.defaultRetentionDays : nil
+        // Ohne gesicherte ID, Einwilligung und Profil ließen sich verwaiste Dateien nicht zuordnen.
+        guard journalWriter.exclusive({ !journalWriter.isFenced(m.id) && archiveStore.begin(m) }) else {
+            discardSpools()
+            problem = "Aufnahme nicht gestartet. Tell konnte das Meeting nicht sichern."
+            return false
+        }
         let cap: any MeetingCapture
         do {
             onWillStartCapture?()
             cap = try makeCapture(micSink, systemSink)
-            cap.onRouteEvent = { [weak self] e in Task { @MainActor in self?.handleRoute(e) } }
+            let meetingID = m.id
+            cap.onRouteEvent = { [weak self] e in
+                Task { @MainActor in
+                    guard self?.meeting?.id == meetingID else { return }
+                    self?.handleRoute(e)
+                }
+            }
             try cap.start(session: s)
         } catch {
-            spools.forEach { $0.discard() }
-            spools = []
+            discardSpools()
             problem = Self.describe(error)
+            do { try journalWriter.exclusive { try archiveStore.remove(m.id) } }
+            catch {
+                problem = "Start fehlgeschlagen. Der leere Eintrag ließ sich nicht entfernen."
+                if meeting?.id == m.id { meeting = nil }
+            }
             return false
         }
-        m.consent = consent
-        m.startedAt = now()
-        m.endedAt = nil
-        m.clearVideo()
-        m.videoRetentionDays = consent.mode.recordsVideo ? MeetingVideo.defaultRetentionDays : nil
         meeting = m
         session = s
         capture = cap
@@ -710,9 +736,9 @@ final class MeetingsController: ObservableObject {
         lastMoment = nil
         watchdogTicks = 0
         tab = .notes
-        // Profil, Modus und Start sind ab der ersten Sekunde dauerhaft gebunden (Recovery behält sie)
-        savedThrough = nil; saveFailed = false
-        commit()
+        savedThrough = 0; saveFailed = false
+        dirtySince = nil; inFlightSince = nil
+        journalTicket += 1
         pump = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(500))
@@ -756,6 +782,57 @@ final class MeetingsController: ObservableObject {
         onOpenWindow()
     }
 
+    private func discardSpools() {
+        spools.forEach { $0.discard() }
+        spools = []
+    }
+
+    /// Nach dem Ende der Quellen, vor dem letzten Journal. Der Text kann vollständig sein,
+    /// obwohl nur der Anfang einer Tonspur auf der Platte steht.
+    private func finishSpools() {
+        let sinks = spools
+        spools = []
+        guard !sinks.isEmpty, var m = meeting else { return }
+        var warnings: [TimelineMarker] = []
+        for (index, sink) in sinks.enumerated() {
+            let result = sink.finish()
+            guard !result.complete else { continue }
+            let label = HotSwapTracker.name(index == 0 ? .microphone : .system)
+            let detail: String
+            var t = 0.0
+            if result.url == nil {
+                detail = "\(label) nicht sicher gespeichert"
+            } else if sink.spool.droppedSamples > 0 {
+                detail = "\(label) nur teilweise gespeichert"
+            } else {
+                let count = sink.spool.writtenSamples
+                if let section = sink.currentTimeline.sections.last(where: { $0.sample <= count }) {
+                    t = section.t + Double(count - section.sample) / AudioTimeline.rate
+                }
+                detail = "\(label) ab \(MeetingTime.label(t)) nicht gespeichert"
+            }
+            warnings.append(TimelineMarker(kind: .gap, t: t, detail: detail))
+        }
+        if let micMeter, let systemMeter, micMeter.frames == 0 && systemMeter.frames == 0 {
+            warnings.append(TimelineMarker(kind: .gap, t: 0, detail: "Keine Audiodaten empfangen"))
+        }
+        guard !warnings.isEmpty else { return }
+        m.markers += warnings
+        meeting = m
+        markDirty()
+    }
+
+    private var recordingWarning: String? {
+        guard isFinished, let meeting else { return nil }
+        let warnings = meeting.markers.filter {
+            $0.kind == .gap && ($0.detail.hasPrefix("Systemton fehlt ") || $0.detail.hasPrefix("Mikrofon fehlt ")
+                || $0.detail == "Keine Audiodaten empfangen" || $0.detail.hasPrefix("Audio angehalten ab ")
+                || (($0.detail.hasPrefix("Mikrofon ") || $0.detail.hasPrefix("Systemton ")) && $0.detail.hasSuffix("gespeichert")))
+        }
+        if warnings.count > 1 { return "Audio unvollständig. Details im Transkript." }
+        return warnings.first?.detail
+    }
+
     /// `drainLimit`: höchstens so lange auf Erkennung und RAM-Puffer warten (⌘Q), nil = bis alles erkannt ist
     func stop(summarize: Bool = true, drainLimit: Double? = nil) async {
         guard isRecording, var m = meeting else { return }
@@ -766,12 +843,12 @@ final class MeetingsController: ObservableObject {
         journal?.cancel(); journal = nil
         watchdog?.cancel(); watchdog = nil
         capture?.stop()
+        collectInterruptions(now: monotonic())
         await finishVideo(reason: nil)
         await finishRecognition(after: running, limit: drainLimit)
         micBuffer?.purge(); systemBuffer?.purge()
         micBuffer = nil; systemBuffer = nil
-        for s in spools { s.finalize() }   // WAV abschließen, Zeitachse daneben sichern
-        spools = []
+        finishSpools()
         // während der Aufnahme strenger geworden: Audio jetzt (Dateien sind geschlossen) in den Ordner des Profils
         if let r = journalWriter.exclusive({ cleanup.retryPending(only: m.id, kinds: [.protect]) }).first?.value {
             if r.standardChanged { onSyncableChange() }
@@ -1016,8 +1093,7 @@ final class MeetingsController: ObservableObject {
             // laufender Stopp-Drain hängt über die Frist hinaus: offene Stücke und Pufferrest als Lücken sichern
             markUnfinishedRecognitionAsGaps()
             capture?.stop()
-            for s in spools { s.finalize() }
-            spools = []
+            finishSpools()
             if let id = meeting?.id,
                let r = journalWriter.exclusive({ cleanup.retryPending(only: id, kinds: [.protect]) }).first?.value {
                 if r.standardChanged { onSyncableChange() }
@@ -1053,7 +1129,8 @@ final class MeetingsController: ObservableObject {
         var ok = true
         if isRecording {
             capture?.stop()
-            for s in spools { s.finalize() }
+            collectInterruptions(now: monotonic())
+            finishSpools()
         }
         if meeting != nil, isRecording || finishing || dirtySince != nil || inFlightSince != nil || saveFailed { ok = commit() }
         journalWriter.flush()
@@ -1083,6 +1160,7 @@ final class MeetingsController: ObservableObject {
         watchdogTicks += 1
         if let m = micMeter { let h = m.evaluate(now: now); if h != micHealth { micHealth = h; announce(trackWarning(.me, h)) } }
         if let s = systemMeter { let h = s.evaluate(now: now); if h != systemHealth { systemHealth = h; announce(trackWarning(.them, h)) } }
+        collectInterruptions(now: now)
         backlog = max(micBuffer?.bufferedSeconds ?? 0, systemBuffer?.bufferedSeconds ?? 0)
         let heard = (micMeter?.heardSignal ?? false) || (systemMeter?.heardSignal ?? false)
         if heard != liveSignal { liveSignal = heard }
@@ -1117,6 +1195,17 @@ final class MeetingsController: ObservableObject {
 
     // MARK: Hot-Swap (P0 #2)
 
+    private func collectInterruptions(now: Double) {
+        guard var m = meeting else { return }
+        let tracks: [(CaptureRouteEvent.Track, TrackMeter?)] = [(.microphone, micMeter), (.system, systemMeter)]
+        for (track, meter) in tracks {
+            for gap in meter?.takeInterruptions(now: now) ?? [] {
+                HotSwapTracker.recordGap(track, start: gap.start, end: gap.end, in: &m.markers)
+            }
+        }
+        if m.markers != meeting?.markers { meeting = m; markDirty() }
+    }
+
     /// Gerät einer Spur weg oder gewechselt: die andere Spur läuft weiter, die Lücke steht exakt im Transkript.
     func handleRoute(_ e: CaptureRouteEvent) {
         guard isRecording else { return }
@@ -1129,9 +1218,9 @@ final class MeetingsController: ObservableObject {
             announce("\(HotSwapTracker.name(e.track)) wieder verbunden")
         case .retrying: break
         }
-        let new = swaps.handle(e)
-        guard !new.isEmpty, var m = meeting else { return }
-        m.markers.append(contentsOf: new)
+        guard var m = meeting else { return }
+        swaps.record(e, in: &m.markers)
+        guard m.markers != meeting?.markers else { return }
         meeting = m
         markDirty()
     }
@@ -1205,6 +1294,9 @@ final class MeetingsController: ObservableObject {
         if reconnecting.contains(.microphone) { return ("Mikrofon getrennt, Tell verbindet das neue Gerät", true, .me) }
         if reconnecting.contains(.system) { return ("Tonausgabe gewechselt, Tell verbindet neu", true, .them) }
         if let t = trackWarning(.me, micHealth) { return (t, true, .me) }
+        if !callSilent, case .noFrames = systemHealth, systemMeter?.heardSignal == true {
+            return ("Systemton liefert keine Daten", true, .them)
+        }
         return nil
     }
 
@@ -1323,6 +1415,7 @@ final class MeetingsController: ObservableObject {
     /// Profil in Worten (einheitliche Datenschutz-Sprache: Standard vs. Lokal)
     var profileWords: String {
         var w = profile.unifiedTitle
+        if isFinished && !audioAvailable { return w }
         if mode.recordsVideo { w += ", Bild und Ton werden behalten" } else if mode == .consentAudio { w += ", Audio wird behalten" }
         return w
     }
@@ -1337,6 +1430,8 @@ final class MeetingsController: ObservableObject {
             else if unsavedAge > Self.saveLagNotice, let t = savedThrough { m.status = "Gesichert bis \(MeetingTime.label(t))" }
         } else if saveFailed {
             m.status = "Nicht gesichert"; m.warns = true
+        } else if let warning = recordingWarning {
+            m.status = warning; m.warns = true
         }
         if m.status == nil, isSharedWithAgent { m.status = "für deinen Agenten freigegeben" }
         return m
@@ -1353,7 +1448,7 @@ final class MeetingsController: ObservableObject {
 
     /// Text im Freigabe-Menü
     var shareMenuTitle: String {
-        guard canShareWithAgent else { return "\(profile.shortTitle): nur auf diesem Mac" }
+        guard canShareWithAgent else { return "Kein Zugriff auf das ganze Meeting" }
         return isSharedWithAgent ? "Zugriff widerrufen" : "Für meinen Agenten freigeben"
     }
 
@@ -1568,10 +1663,7 @@ final class MeetingsController: ObservableObject {
     /// erste fertige WAV-Datei der Spur unter `data/meetings/audio/<profil>/<id>/<spur>`
     static func consentAudioFile(_ m: Meeting, _ source: AudioSource) -> URL? {
         let track = source == .microphone || source == .room ? "mic" : "system"
-        let dir = audioDirectory(profile: m.profile, meetingID: m.id).appendingPathComponent(track, isDirectory: true)
-        let files = ((try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? [])
-            .filter { $0.pathExtension == "wav" }.sorted { $0.lastPathComponent < $1.lastPathComponent }
-        return files.first
+        return MeetingAudioRecovery.locate(m, track: track, at: 0, audioRoot: audioRoot)?.url
     }
 
     // MARK: Deep-Link (`tell://meeting/<id>/<seg>?rev=<n>`)
@@ -1607,18 +1699,22 @@ final class MeetingsController: ObservableObject {
     // MARK: Call-Erkennung (nur Vorschlag)
 
     /// Prozessliste auswerten. Darf `suggestion` setzen, nie eine Aufnahme starten.
-    func observe(processes: [(bundleID: String, runningInput: Bool)], selfBundleID: String? = Bundle.main.bundleIdentifier) {
-        if let d = dismissedCall, !processes.contains(where: { $0.bundleID == d && $0.runningInput }) { dismissedCall = nil }
-        let s = CallDetectionPolicy.suggestion(processes: processes.filter { $0.bundleID != dismissedCall }, selfBundleID: selfBundleID)
-        // Call läuft während der Aufnahme: nach dem Stoppen nicht noch einmal fragen
+    func observe(processes: [(bundleID: String, runningInput: Bool)], selfBundleID: String? = Bundle.main.bundleIdentifier,
+                 window: CallDetectionPolicy.Window? = nil) {
+        if let d = dismissedCall, !processes.contains(where: {
+            $0.runningInput && CallDetectionPolicy.applicationID($0.bundleID) == d.bundleID
+        }) { dismissedCall = nil }
+        let call = CallDetectionPolicy.suggestion(processes: processes, selfBundleID: selfBundleID,
+                                                  window: window, dismissed: isRecording ? nil : dismissedCall)
+        // Ein weggeklickter Meet-Tab unterdrückt keinen Zoom-Call im selben Browser.
         guard !isRecording else {
-            callAppActive = CallDetectionPolicy.suggestion(processes: processes, selfBundleID: selfBundleID) != nil
-            if let s { dismissedCall = s.bundleID }
+            callAppActive = call != nil
+            if let call { dismissedCall = call }
             callSuggestion = nil
             if suggestion != nil { suggestion = nil }
             return
         }
-        callSuggestion = s
+        callSuggestion = call
         updateSuggestion()
     }
 
@@ -1638,7 +1734,7 @@ final class MeetingsController: ObservableObject {
     }
 
     func dismissSuggestion() {
-        if let id = suggestion?.bundleID, !id.isEmpty { dismissedCall = id }
+        if let callSuggestion { dismissedCall = callSuggestion }
         if let e = suggestion?.event { dismissedEvents.insert(e.id) }
         callSuggestion = nil
         upcomingEvent = nil
@@ -1656,16 +1752,13 @@ final class MeetingsController: ObservableObject {
     private func pollProcesses() {
         guard !detecting else { return }
         detecting = true
-        Task.detached(priority: .utility) {
-            #if os(macOS)
+        let front = MeetingDetector.frontmost()
+        Task.detached(priority: .utility) { [weak self] in
             let usage = CoreAudioProcesses.inputUsage()
-            #else
-            let usage: [(bundleID: String, runningInput: Bool)] = []
-            #endif
-            let list = usage.map { ($0.bundleID, $0.runningInput) }
+            let evidence = front?.window(using: usage)
             await MainActor.run { [weak self] in
                 self?.detecting = false
-                self?.observe(processes: list.map { (bundleID: $0.0, runningInput: $0.1) })
+                self?.observe(processes: usage, window: front == MeetingDetector.frontmost() ? evidence : nil)
             }
         }
     }
@@ -1891,7 +1984,7 @@ extension MeetingsController {
         }
         guard m.hasVideo else { problem = "Zu diesem Meeting liegt kein Video."; return nil }
         guard m.profile.canExportVideoToClips else {
-            problem = ClipSharePolicy(profile: m.profile).lockReason ?? "Dieses Profil lässt kein Video in Clips zu."
+            problem = ClipSharePolicy(profile: m.profile).lockReason ?? "Dieses Profil lässt keine Kopie unter Videos zu."
             return nil
         }
         guard let url = cleanup.videoURL(profile: m.profile, meetingID: m.id), FileManager.default.fileExists(atPath: url.path) else {
@@ -1903,7 +1996,7 @@ extension MeetingsController {
                                                              createdAt: m.startedAt, store: clipStore)
             problem = nil
             onClipImported(pkg)
-            announce("Video ist in TellClips")
+            announce("Kopie liegt unter Videos")
             return pkg
         } catch {
             problem = (error as? ClipVideoImport.ImportError)?.description ?? "Video ließ sich nicht öffnen: \(error.localizedDescription)"

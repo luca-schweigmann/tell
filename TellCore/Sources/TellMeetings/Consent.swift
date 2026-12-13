@@ -108,25 +108,6 @@ public enum CalendarDetectionPolicy {
     }
 }
 
-public enum CallDetectionPolicy {
-    /// Bekannte Call-Apps; Browser zählen nur, wenn sie gerade das Mikrofon nutzen.
-    public static let callApps: [String: String] = [
-        "us.zoom.xos": "Zoom", "com.microsoft.teams2": "Teams", "com.microsoft.teams": "Teams",
-        "com.apple.FaceTime": "FaceTime", "net.whatsapp.WhatsApp": "WhatsApp", "desktop.WhatsApp": "WhatsApp",
-        "com.hnc.Discord": "Discord", "com.tinyspeck.slackmacgap": "Slack",
-        "com.google.Chrome": "Chrome (Meet)", "com.apple.Safari": "Safari", "company.thebrowser.Browser": "Arc",
-        "org.mozilla.firefox": "Firefox",
-    ]
-
-    /// Aus der Prozessliste (Bundle-ID, nutzt gerade Eingabe) einen Vorschlag machen. Eigene Prozesse (`selfBundleID`) zählen nie.
-    public static func suggestion(processes: [(bundleID: String, runningInput: Bool)], selfBundleID: String?) -> MeetingSuggestion? {
-        for p in processes where p.runningInput && p.bundleID != selfBundleID {
-            if let name = callApps[p.bundleID] { return MeetingSuggestion(bundleID: p.bundleID, appName: name) }
-        }
-        return nil
-    }
-}
-
 /// Lebenszyklus einer Meeting-Sitzung. Hart: Kein Weg führt ohne ausdrücklichen Start durch den Menschen zu `.recording`.
 public struct MeetingSessionState: Sendable, Equatable {
     public enum Phase: Sendable, Equatable {

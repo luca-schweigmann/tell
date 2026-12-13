@@ -69,7 +69,7 @@ final class WebhookService: ObservableObject {
 
     /// Gibt es überhaupt eine Konfiguration? Ein Dateitest, ohne Datei endet jede `emit…` hier.
     private var configured: Bool {
-        !isPreview && FileManager.default.fileExists(atPath: WebhookConfig.defaultURL.path)
+        !isPreview && FileManager.default.fileExists(atPath: WebhookConfig.defaultURL.path) && !AgentPrivacyStore().load().deviceOnly
     }
 
     var outbox: WebhookOutbox { dispatcher.outbox }
@@ -79,7 +79,8 @@ final class WebhookService: ObservableObject {
     /// Nach dem Speichern eines Diktats im Verlauf. Das Permit gibt es nur mit Opt-in (`MCPAccessSettings.dictations`),
     /// nie für ausgeschlossene Apps, Kunde oder Lokal-Etiketten.
     func emitDictation(id: Int, history: DictationHistory = .shared) {
-        guard configured, let row = history.row(id: id) else { return }
+        guard configured, let row = history.row(id: id),
+              AgentPrivacyStore().load().permitsHistory(AgentPrivacy.historyID(row.id, row.ts)) else { return }
         emit(WebhookPermit.dictation(row, access: MCPAccessSettings.load()))
     }
 
@@ -121,6 +122,7 @@ final class WebhookService: ObservableObject {
     private func pump() async {
         repeat {
             again = false
+            guard configured else { break }
             await dispatcher.deliverDue()
             refreshDelivery()
             if again { continue }
@@ -206,7 +208,7 @@ final class WebhookService: ObservableObject {
     /// „Test senden“: direkt an den Endpunkt, ohne Outbox und ohne Inhalt
     @discardableResult
     func sendTest(id: String) async -> WebhookDeliveryResult? {
-        guard !isPreview else { return nil }
+        guard !isPreview, !AgentPrivacyStore().load().deviceOnly else { return nil }
         testing.insert(id)
         let result = await dispatcher.sendTestEvent(to: id)
         tests[id] = (result, Date())

@@ -44,12 +44,12 @@ public struct KeychainJournalKey: JournalKeyStore {
     public func key() -> SymmetricKey? {
         let id = "\(service)|\(account)"
         if let k = Self.cache.lock.withLock({ Self.cache.keys[id] }) { return k }
-        guard let k = loadOrCreate() else { return nil }
+        guard let k = loadOrCreate(read: read, add: { SecItemAdd($0 as CFDictionary, nil) }) else { return nil }
         Self.cache.lock.withLock { Self.cache.keys[id] = k }
         return k
     }
 
-    private func loadOrCreate() -> SymmetricKey? {
+    func loadOrCreate(read: () -> SymmetricKey?, add insert: ([String: Any]) -> OSStatus) -> SymmetricKey? {
         if let k = read() { return k }
         let fresh = SymmetricKey(size: .bits256)
         var add = query
@@ -57,7 +57,7 @@ public struct KeychainJournalKey: JournalKeyStore {
         add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
         add[kSecAttrSynchronizable as String] = false
         add[kSecAttrLabel as String] = "Tell Meetings Journal"
-        let status = SecItemAdd(add as CFDictionary, nil)
+        let status = insert(add)
         if status == errSecDuplicateItem { return read() }   // anderer Prozess war schneller
         return status == errSecSuccess ? fresh : nil
     }
@@ -69,13 +69,6 @@ public struct KeychainJournalKey: JournalKeyStore {
         var out: CFTypeRef?
         guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess, let d = out as? Data, d.count == 32 else { return nil }
         return SymmetricKey(data: d)
-    }
-
-    /// Nur für Tests: Eintrag entfernen
-    @discardableResult
-    public func remove() -> Bool {
-        Self.cache.lock.withLock { Self.cache.keys["\(service)|\(account)"] = nil }
-        return SecItemDelete(query as CFDictionary) == errSecSuccess
     }
 }
 

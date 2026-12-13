@@ -1,12 +1,13 @@
 #!/bin/bash
 # Echter Webhook-E2E-Beleg am gebauten Tell.app (kein Install, keine Tasten, keine Fenster, kein Schlüsselbund-Dialog).
-# Nutzung: app/scripts/webhook-e2e.sh [Tell.app]   (Standard: app/dist/Tell.app, vorher: app/build-app.sh --no-install)
+# Nutzung: app/scripts/webhook-e2e.sh [Tell.app]   (Standard: app/dist/dev/Tell.app, vorher: app/build-app.sh --dev)
 # Ein Python-Empfänger auf 127.0.0.1 nimmt die echten POSTs des Tell-Binarys an und prüft HMAC, Header und Schema selbst.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-APP="${1:-$PWD/dist/Tell.app}"
+APP="${1:-$PWD/dist/dev/Tell.app}"
 BIN="$APP/Contents/MacOS/Tell"
-[ -x "$BIN" ] || { echo "Tell-Binary fehlt: $BIN (erst app/build-app.sh --no-install)" >&2; exit 2; }
+[ -x "$BIN" ] || { echo "Tell-Binary fehlt: $BIN (erst app/build-app.sh --dev)" >&2; exit 2; }
+strings -a "$BIN" | grep -F -- --webhook-e2e-probe >/dev/null || { echo "Dev-Build erforderlich" >&2; exit 2; }
 W="$(mktemp -d /tmp/tell-webhook-e2e.XXXXXX)"
 trap 'kill "${SRV:-0}" 2>/dev/null || true' EXIT
 python3 -I scripts/webhook_e2e_receiver.py "$W/secrets.json" "$W/requests.jsonl" "$W/port" &

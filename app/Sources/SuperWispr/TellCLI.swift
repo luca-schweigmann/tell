@@ -8,13 +8,13 @@ import TellMCP
 /// ab), liest und schreibt dieselben UserDefaults und Dateien wie die App und meldet jede Änderung per
 /// `DistributedNotificationCenter`, damit die laufende App sofort neu lädt (ohne Neustart, ohne `defaults write`).
 ///
-/// Privacy-Invariante: die CLI liest und schreibt nie Meetings, Aufnahmen oder Transkripte und geht nie ins Netz.
-/// Sie kennt Einstellungen, Auslöser, Mikrofonwahl, Wörterbuch und Snippets. Den Diktatverlauf liest nur `tell history`,
+/// Nur der gemeinsame Agent-Kern liest freigegebene Inhalte. Keine Audio-/Bilddaten, kein Netz.
+/// Sie kennt Einstellungen, Auslöser, Mikrofonwahl, Wörterbuch und Snippets. Diktatverlauf über `tell history` und `tell search`,
 /// ausschließlich lesend, nur mit dem Opt-in aus Tell und mit denselben Filtern wie `tell_search_dictations` (`AgentDictations`).
 enum TellCLI {
     static let changedNotification = Notification.Name("app.usetell.Tell.cliConfigChanged")
     static let statusRequestNotification = Notification.Name("app.usetell.Tell.cliStatusRequest")
-    static let commands = ["status", "doctor", "config", "trigger", "mic", "dictionary", "snippet", "history", "help", "version"]
+    static let commands = ["status", "doctor", "config", "trigger", "mic", "dictionary", "snippet", "search", "history", "help", "version"]
     /// lokaler Build (`build-app.sh`) und öffentlicher Build (`package-dmg.sh`)
     static let knownBundleIDs = ["de.lucaschweigmann.superwispr", "app.usetell.Tell"]
     /// Diktier-Apps, die denselben Auslöser oder das Mikrofon belegen könnten (nur Namen, nie Inhalte)
@@ -118,7 +118,7 @@ enum TellCLI {
         var options: [String: String] = [:]
     }
 
-    static let valueOptions: Set<String> = ["--mode", "--alias", "--query", "--since", "--until", "--limit"]
+    static let valueOptions: Set<String> = ["--mode", "--alias", "--type", "--app", "--query", "--since", "--until", "--limit"]
 
     static func parse(_ argv: [String]) throws -> Parsed {
         var p = Parsed()
@@ -159,6 +159,9 @@ enum TellCLI {
             return try help(topic)
         }
         let settings = Settings(defaults: env.defaults)
+        if cmd == "snippet" || cmd == "dictionary", AgentPrivacyStore(home: env.home).load().deviceOnly {
+            throw Failure(code: "device_only", message: "Nur auf diesem Gerät ist aktiv.", exit: 1)
+        }
         switch cmd! {
         case "status": try noExtra(rest, "status"); return status(env: env, settings: settings)
         case "doctor": try noExtra(rest, "doctor"); return doctor(env: env, settings: settings)
@@ -168,6 +171,19 @@ enum TellCLI {
         case "mic": return try mic(rest, env: env, settings: settings)
         case "dictionary": return try dictionary(rest, options: p.options, env: env)
         case "snippet": return try snippet(rest, env: env)
+        case "search":
+            try noExtra(rest, "search")
+            let filters = Dictionary(uniqueKeysWithValues: p.options.map { (String($0.key.dropFirst(2)), $0.value) })
+            do {
+                let response = try MCPServer.searchItems(home: env.home, filters: filters)
+                let hits = response["hits"] as? [[String: Any]] ?? []
+                let text = hits.map { hit in
+                    "\(hit["id"] as? String ?? "")  \(hit["at_unix"] as? Double ?? 0)\n\(hit["text"] as? String ?? "")"
+                }.joined(separator: "\n\n")
+                return Output(json: response, text: hits.isEmpty ? "Keine Treffer" : text)
+            } catch {
+                throw Failure(code: "invalid_filter", message: "Ungültiger Suchfilter.", hint: "tell search --help zeigt die Optionen.")
+            }
         case "history": return try history(rest, options: p.options, env: env)
         default:
             throw Failure(code: "unknown_command", message: "Unbekannter Befehl \(cmd!).", hint: "Befehle: \(commands.joined(separator: ", "))")
@@ -184,8 +200,8 @@ enum TellCLI {
     static func status(env: Env, settings: Settings) -> Output {
         let instances = env.instances()
         let app = env.appStatus(!instances.isEmpty)
-        let model = modelReport(env: env, loaded: app?.status.modelLoaded)
         let asr = asrReport(env: env, settings: settings, app: app)
+        let model = modelReport(env: env, asr: asr)
         let mic = micReport(env: env, settings: settings)
         let g = glossary(env).load()
         let snippets = snippetStore(env).active
@@ -199,11 +215,14 @@ enum TellCLI {
             appJSON["bundleId"] = nul(first.bundleID)
         }
         let perms = permissionsJSON(app)
+        let privacy = AgentPrivacyStore(home: env.home).load()
         let json: [String: Any] = [
             "app": appJSON,
             "cli": ["version": nul(env.version), "build": nul(env.build), "path": env.executable,
                     "defaultsDomain": env.domain],
             "permissions": perms,
+            "privacy": ["device_only": privacy.deviceOnly, "recognition": privacy.recognition,
+                        "sync": privacy.sync, "agent_access": privacy.agentAccess],
             "model": model,
             "asr": asr,
             "microphone": mic,
@@ -227,8 +246,8 @@ enum TellCLI {
         }
         let modelName = model["name"] as? String
         lines.append("Sprachmodell: \(modelName ?? String("fehlt"))\((model["loaded"] as? Bool) == true ? ", geladen" : "")")
-        lines.append("Erkennung: \(asr["engine"] as? String ?? "?")\((asr["source"] as? String) == "app" ? "" : " (erwartet)")"
-                     + (settings.asrEngine == .cohereNano ? ", \(settings.cohereMode.rawValue), Sprache \(settings.cohereLanguage.rawValue)" : ""))
+        lines.append("Erkennung: \(asr["engine"] as? String ?? "nicht bereit")\((asr["source"] as? String) == "app" ? "" : " (erwartet)")"
+                     + ((asr["engine"] as? String)?.hasPrefix("cohere-") == true ? ", \(settings.cohereMode.rawValue), Sprache \(settings.cohereLanguage.rawValue)" : ""))
         let active = mic["active"] as? [String: Any]
         lines.append("Mikrofon: \(active?["name"] as? String ?? "keins") (\(active?["transport"] as? String ?? "?")), Auswahl \(mic["selection"] as? String ?? "auto")"
                      + ((mic["avoidedBluetooth"] as? Bool) == true ? ", Bluetooth gemieden" : ""))
@@ -254,14 +273,23 @@ enum TellCLI {
          "build": nul(i.build)]
     }
 
-    static func modelReport(env: Env, loaded: Bool?) -> [String: Any] {
+    static func modelReport(env: Env, asr: [String: Any]) -> [String: Any] {
         let models = env.home.appendingPathComponent("models", isDirectory: true)
         let override = ProcessInfo.processInfo.environment["SUPERWISPR_ASR_MODEL"].flatMap { $0.isEmpty ? nil : [$0] } ?? []
         let dirs = (override + SuperWisprHome.asrModelPreference).map { models.appendingPathComponent($0, isDirectory: true) }
-        let complete = dirs.first { LocalSTT.missingFiles(in: $0).isEmpty }
+        let paths = CohereModelPaths(models: models)
+        let engine = asr["engine"] as? String ?? asr["expected"] as? String
+        let complete: URL?
+        switch engine {
+        case CohereBackend.coreML.statusName: complete = paths.coreMLComplete ? paths.coreMLDir : nil
+        case CohereBackend.metal.statusName: complete = paths.metalComplete ? paths.metalDir : nil
+        default:
+            complete = dirs.first { LocalSTT.missingFiles(in: $0).isEmpty
+                && !FileManager.default.fileExists(atPath: LocalSTT.downloadMarker(for: $0).path) }
+        }
         let ctc = LocalSTT.ctcModelAvailable(at: models.appendingPathComponent(SuperWisprHome.ctcModelName, isDirectory: true))
-        return ["available": complete != nil, "name": nul(complete?.lastPathComponent), "loaded": nul(loaded),
-                "vocabularyModel": ctc, "candidates": dirs.map(\.lastPathComponent)]
+        return ["available": complete != nil, "name": nul(complete?.lastPathComponent), "loaded": asr["ready"] ?? NSNull(),
+                "vocabularyModel": ctc, "candidates": (dirs + [paths.metalDir, paths.coreMLDir]).map(\.lastPathComponent)]
     }
 
     /// Aktive Erkennung: meldet die laufende App; sonst die nach Wahl, Modellen und macOS erwartete
@@ -272,8 +300,12 @@ enum TellCLI {
             ? CohereSTT.backends(metal: paths.metalComplete, coreML: paths.coreMLComplete, metal4: CohereSTT.metal4Available).first?.statusName
                 ?? LocalSTT.parakeetName
             : LocalSTT.parakeetName
-        let reported = app.flatMap { $0.fresh ? $0.status.asrEngine : nil }
-        return ["engine": reported ?? expected, "source": reported == nil ? "expected" : "app",
+        let live = app.flatMap { $0.fresh ? $0.status : nil }
+        let reported = live?.asrEngine
+        // Alte Apps meldeten teils auch vor dem Laden schon Parakeet.
+        let engine: String? = live?.modelLoaded == false ? nil : (reported ?? expected)
+        return ["engine": nul(engine), "expected": expected, "ready": nul(live?.modelLoaded),
+                "source": reported != nil || live?.modelLoaded == false ? "app" : "expected",
                 "selected": kebab(settings.asrEngine.rawValue), "mode": settings.cohereMode.rawValue,
                 "language": settings.cohereLanguage.rawValue,
                 "cohereModels": ["metal": paths.metalComplete, "coreml": paths.coreMLComplete]]
@@ -328,7 +360,7 @@ enum TellCLI {
             checks.append(s.screenRecording
                 ? Check(id: "permission.screenRecording", level: .ok, title: "Bildschirmaufnahme erlaubt\(stale)")
                 : Check(id: "permission.screenRecording", level: .warn, title: "Bildschirmaufnahme fehlt, App-Shots ohne Bild\(stale)",
-                        fix: "Systemeinstellungen > Datenschutz > Bildschirmaufnahme: Tell erlauben", command: pane + "ScreenCapture\""))
+                        fix: "Tell > Einstellungen > Aufnahme & Pille: bei „Bildschirmaufnahme“ auf „Erlauben“ klicken", command: pane + "ScreenCapture\""))
             checks.append(s.hotkeyActive && s.tapActive
                 ? Check(id: "hotkey.tap", level: .ok, title: "Auslöser aktiv")
                 : Check(id: "hotkey.tap", level: .error, title: s.hotkeyActive ? "Auslöser hört nur mit (Bedienungshilfen fehlen)" : "Auslöser aus",
@@ -338,18 +370,23 @@ enum TellCLI {
                                 fix: "Tell auf die aktuelle Version bringen und neu starten"))
         }
 
-        let model = modelReport(env: env, loaded: app?.status.modelLoaded)
+        let asr = asrReport(env: env, settings: settings, app: app)
+        let model = modelReport(env: env, asr: asr)
         if model["available"] as? Bool == true {
             let loaded = model["loaded"] as? Bool
             checks.append(Check(id: "model", level: loaded == false ? .warn : .ok,
-                                title: "Sprachmodell \(model["name"] as? String ?? "?")\(loaded == false ? " lädt noch" : " vorhanden")"))
+                                title: "Sprachmodell \(model["name"] as? String ?? "?")\(loaded == false ? " ist nicht bereit" : " vorhanden")"))
+        } else if model["loaded"] as? Bool == true, asr["source"] as? String == "app" {
+            checks.append(Check(id: "model", level: .warn, title: "Modell im Speicher, lokale Dateien unvollständig",
+                                fix: "Vor dem nächsten Start die Modelldateien prüfen"))
         } else {
             checks.append(Check(id: "model", level: .error, title: "Kein vollständiges Sprachmodell",
                                 fix: "Tell öffnen, das Modell lädt einmalig (danach offline)", command: openApp))
         }
 
-        if settings.asrEngine == .cohereNano, asrReport(env: env, settings: settings, app: app)["engine"] as? String == LocalSTT.parakeetName {
-            checks.append(Check(id: "asr.cohere", level: .warn, title: "Cohere gewählt, aber nicht aktiv: Parakeet erkennt",
+        if settings.asrEngine == .cohereNano, asr["engine"] as? String == LocalSTT.parakeetName {
+            let fallback = asr["source"] as? String == "app" ? "Parakeet ist bereit" : "Parakeet als Ersatz vorgesehen"
+            checks.append(Check(id: "asr.cohere", level: .warn, title: "Cohere gewählt, \(fallback)",
                                 fix: "In Tell unter Einstellungen > Sprache das Cohere-Modell laden oder Parakeet wählen",
                                 command: "tell config set asr-engine parakeet"))
         }
@@ -475,6 +512,7 @@ enum TellCLI {
             boolKey("vocabulary-boost", "Fachbegriffe genauer erkennen", \.vocabularyBoost),
             boolKey("incognito", "Kein Verlauf, keine Audio-Dateien", \.incognitoMode),
             boolKey("direct-insert", "Direkt ins Textfeld statt Zwischenablage", \.directAXInsert),
+            boolKey("arrow-shot", "Experiment: Pfeil schießt an die Einfügestelle", \.arrowShot),
             boolKey("shift-sends", "Shift beim Stoppen fügt ein und drückt Enter", \.triggers.shiftSends),
             boolKey("enter-sends", "Return während der Aufnahme stoppt und sendet", \.triggers.enterSends),
             boolKey("t3-draw", "Live-Stift beim App-Shot", \.t3DrawEnabled),
@@ -831,7 +869,9 @@ enum TellCLI {
     // MARK: dictionary
 
     /// Folgt `SUPERWISPR_HOME` zur Laufzeit wie die App (gleiche Datei, 0600, atomar per rename)
-    static func glossary(_ env: Env) -> LocalGlossaryStore { LocalGlossaryStore() }
+    static func glossary(_ env: Env) -> LocalGlossaryStore {
+        LocalGlossaryStore(url: LocalGlossaryStore.url(in: env.home))
+    }
 
     static func dictionary(_ args: [String], options: [String: String], env: Env) throws -> Output {
         let store = glossary(env)
@@ -954,7 +994,7 @@ enum TellCLI {
     /// `AgentDictations`, also dieselben wie bei `tell_search_dictations`: ohne Opt-in `enabled: false` (Exit 0) mit Hinweis.
     static func history(_ args: [String], options: [String: String], env: Env) throws -> Output {
         try noExtra(args, "history")
-        for key in options.keys.sorted() where !["--query", "--since", "--until", "--limit"].contains(key) {
+        for key in options.keys.sorted() where !["--app", "--query", "--since", "--until", "--limit"].contains(key) {
             throw Failure(code: "unknown_option", message: "Unbekannte Option \(key).", hint: "tell history --help zeigt die Optionen.")
         }
         var limit = 10
@@ -976,7 +1016,10 @@ enum TellCLI {
             throw Failure(code: "invalid_date", message: "--\(e.param) ist kein gültiges Datum.",
                           hint: "ISO 8601 (2026-12-09 oder 2026-12-09T08:00:00Z) oder relativ wie 30m, 24h, 7d, 2w.")
         }
-        let result = AgentDictations.search(home: env.home, query: query, range: range, limit: limit)
+        if let app = options["--app"], app.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            throw Failure(code: "invalid_app", message: "--app braucht eine Bundle-ID.")
+        }
+        let result = AgentDictations.search(home: env.home, query: query, range: range, limit: limit, app: options["--app"])
         guard result["enabled"] as? Bool == true else {
             return Output(json: result, text: AgentDictations.offHint)
         }
@@ -1003,7 +1046,8 @@ enum TellCLI {
         "mic": "tell mic list [--json]\ntell mic set <uid|name|auto|builtin> [--json]\n  auto = Systemstandard (ohne Bluetooth, solange avoid-bluetooth-mic an ist).",
         "dictionary": "tell dictionary list [--json]\ntell dictionary add <term> [--alias <gehört>] [--json]\ntell dictionary remove <term> [--json]\ntell dictionary remove --alias <gehört> [--json]",
         "snippet": "tell snippet list [--json]\ntell snippet add <auslöser> <text> [--json]\ntell snippet remove <auslöser> [--json]",
-        "history": "tell history [--query <text>] [--since <iso|24h|7d>] [--until <iso|24h|7d>] [--limit <1..50>] [--json]\n  Eigene Diktate lesen, neueste zuerst, nur lesend. Nur mit Opt-in in Tell unter Datenschutz & Geräte, Geräte & Verbindungen, sonst enabled=false und Exit 0.\n  Geschützte Apps, Kunde und eigene Lokal-Labels fehlen immer. Zeit: ISO 8601 oder relativ (30m, 24h, 7d, 2w); ein Datum ohne Uhrzeit gilt in UTC.",
+        "search": "tell search [--type dictation|appshot|meeting|note|clip] [--app <bundle-id>] [--query <text>] [--since <iso|24h>] [--until <iso|7d>] [--limit <1..50>] [--json]\n  Nur freigegebene Texte. Treffer mit stabiler id und at_unix in Sekunden. Zeitfilter gelten für die Fundstelle.",
+        "history": "tell history [--app <bundle-id>] [--query <text>] [--since <iso|24h|7d>] [--until <iso|24h|7d>] [--limit <1..50>] [--json]\n  Eigene Diktate lesen, neueste zuerst, nur lesend. Nur mit Opt-in in Tell unter Datenschutz & Geräte, Geräte & Verbindungen, sonst enabled=false und Exit 0.\n  Geschützte Apps, Kunde und eigene Lokal-Labels fehlen immer. Zeit: ISO 8601 oder relativ (30m, 24h, 7d, 2w); ein Datum ohne Uhrzeit gilt in UTC.",
         "version": "tell version [--json]",
     ]
 
@@ -1014,14 +1058,14 @@ enum TellCLI {
             }
             return Output(json: ["command": topic, "usage": t.components(separatedBy: "\n")], text: t)
         }
-        let order = ["status", "doctor", "config", "trigger", "mic", "dictionary", "snippet", "history", "version"]
+        let order = ["status", "doctor", "config", "trigger", "mic", "dictionary", "snippet", "search", "history", "version"]
         let text = """
         tell: Tell vom Terminal aus prüfen und live einstellen (für Agents und Menschen)
 
         \(order.compactMap { helpTopics[$0] }.joined(separator: "\n\n"))
 
         Überall: --json (maschinenlesbar, Feld ok), --help. Exit 0 = Erfolg, 1 = nicht gefunden oder Fehler offen, 2 = ungültige Eingabe.
-        Änderungen gelten sofort in der laufenden App, ohne Neustart. Meetings und Aufnahmen liest die CLI nie, den Diktatverlauf nur mit tell history und Opt-in.
+        Änderungen gelten sofort in der laufenden App, ohne Neustart. tell search zeigt freigegebene Texte. Der Diktatverlauf braucht ein Opt-in.
         """
         return Output(json: ["commands": order.map { ["command": $0, "usage": (helpTopics[$0] ?? "").components(separatedBy: "\n")] },
                              "flags": ["--json", "--help"], "exitCodes": ["0": "ok", "1": "nicht gefunden oder Fehler offen", "2": "ungültige Eingabe"]],
@@ -1235,36 +1279,6 @@ enum TellCLIBridge {
 
     static func stop(_ observers: [NSObjectProtocol]) {
         observers.forEach { DistributedNotificationCenter.default().removeObserver($0) }
-    }
-
-    /// `--cli-listen <sekunden> <anzahl>` (Selftest-Beweis): hört wie die App auf die CLI, lädt `Settings` der Suite
-    /// `TELL_DEFAULTS_SUITE` neu und druckt je Meldung eine JSON-Zeile mit den geänderten Feldnamen (keine Werte).
-    /// Braucht den echten Main-Run-Loop, den der Selftest unter `dispatchMain` nicht hat.
-    @MainActor
-    static func listenProbe(seconds: Double, expected: Int) -> Int32 {
-        guard let suite = ProcessInfo.processInfo.environment["TELL_DEFAULTS_SUITE"], !suite.isEmpty,
-              let defaults = UserDefaults(suiteName: suite) else {
-            print("TELL_DEFAULTS_SUITE fehlt (nie gegen echte Einstellungen lauschen)")
-            return 2
-        }
-        let settings = Settings(defaults: defaults)
-        final class Count: @unchecked Sendable { var n = 0 }
-        let count = Count()
-        let observers = observe(queue: nil, onChange: { scope in
-            MainActor.assumeIsolated {
-                let changed = settings.reloadFromDefaults()
-                count.n += 1
-                print(TellCLI.jsonString(["scope": scope, "reloaded": changed]).replacingOccurrences(of: "\n", with: ""))
-                fflush(stdout)
-            }
-        }, onStatusRequest: {})
-        _ = CFRunLoopRunInMode(.defaultMode, 0.2, false)   // Anmeldung bei distnoted abschließen
-        print("ready")
-        fflush(stdout)
-        let end = Date().addingTimeInterval(seconds)
-        while count.n < expected && Date() < end { _ = CFRunLoopRunInMode(.defaultMode, 0.05, false) }
-        stop(observers)
-        return count.n >= expected ? 0 : 1
     }
 }
 

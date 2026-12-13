@@ -159,7 +159,7 @@ struct DictationTimeFilterTests {
         let tool = try #require(MCPServer.agentTools.first { $0["name"] as? String == "tell_search_dictations" })
         let schema = try #require(tool["inputSchema"] as? [String: Any])
         let props = try #require(schema["properties"] as? [String: Any])
-        #expect(Set(props.keys) == ["query", "since", "until", "limit"] && schema["additionalProperties"] as? Bool == false)
+        #expect(Set(props.keys) == ["query", "since", "until", "limit", "app"] && schema["additionalProperties"] as? Bool == false)
         #expect(!(tool["description"] as? String ?? "").contains("—"))
     }
 

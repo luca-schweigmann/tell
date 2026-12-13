@@ -54,7 +54,7 @@ enum MCPValidation {
             let values = (p["enum"] as? [String]) ?? (p["items"] as? [String: Any])?["enum"] as? [String]
             if let values { return "\(key) (\(values.joined(separator: ", ")))" }
             if key == "since" || key == "until" {
-                return "\(key) (ISO 8601: YYYY-MM-DD oder YYYY-MM-DDTHH:MM:SSZ" + (tool == "tell_search_dictations" ? ", oder relativ wie 24h, 7d" : "") + ")"
+                return "\(key) (ISO 8601: YYYY-MM-DD oder YYYY-MM-DDTHH:MM:SSZ" + (["tell_search_dictations", "tell_search"].contains(tool) ? ", oder relativ wie 24h, 7d" : "") + ")"
             }
             if key == "include_transcript" { return "\(key) (true, false)" }
             if key == "timestamp_s" { return "\(key) (Sekunden ab Ausschnitt-Beginn, ≥ 0)" }
@@ -100,6 +100,10 @@ enum MCPValidation {
     static func normalize(_ tool: String, _ supplied: [String: Any]) throws -> [String: Any] {
         guard let schema = schema(tool) else { throw failure(tool, "unknown_tool") }
         let props = properties(tool)
+        if tool == "tell_search", supplied.keys.contains(where: { props[$0] == nil }) {
+            throw failure(tool, "unknown_param")
+        }
+        let now = Date()
         var args = supplied.filter { props[$0.key] != nil }
         for (key, names) in aliases[tool] ?? [:] where args[key] == nil {
             args[key] = names.compactMap { supplied[$0] }.first
@@ -113,7 +117,7 @@ enum MCPValidation {
             guard let value = args[key] else { continue }
             let invalid = failure(tool, "invalid_type", key)
             switch key {
-            case "id", "meeting_id", "segment_id", "clip_id", "query":
+            case "id", "meeting_id", "segment_id", "clip_id", "query", "app":
                 guard let s = value as? String else { throw invalid }
                 guard !trim(s).isEmpty else { throw failure(tool, "missing_param", key) }
             case "include_transcript":
@@ -124,6 +128,7 @@ enum MCPValidation {
                 } else { throw invalid }
             case "limit", "max_width":
                 guard let n = integer(value) else { throw invalid }
+                if tool == "tell_search", !(1...50).contains(n) { throw invalid }
                 args[key] = n
             case "timestamp_s":
                 guard let n = seconds(value), n.isFinite, n >= 0 else { throw invalid }
@@ -131,15 +136,17 @@ enum MCPValidation {
             case "since", "until":
                 guard let s = value as? String else { throw invalid }
                 // Diktate nehmen zusätzlich relative Angaben (24h, 7d); jede ungültige Angabe wird abgelehnt, nie ignoriert
-                let parsed = tool == "tell_search_dictations" ? AgentDictations.bound(s, isUntil: key == "until")
+                let parsed = ["tell_search_dictations", "tell_search"].contains(tool) ? AgentDictations.bound(s, isUntil: key == "until", now: now)
                     : dateBound(s, endOfDay: key == "until")
                 guard let bound = parsed else { throw failure(tool, "invalid_date", key) }
                 args[key] = bound.date
                 if key == "until", bound.exclusive { args["_until_exclusive"] = true }
-            case "profile", "format", "style":
+            case "profile", "format", "style", "type":
                 guard let s = value as? String else { throw invalid }
                 let values = (props[key] as? [String: Any])?["enum"] as? [String] ?? []
                 var input = trim(s)
+                if key == "profile", let legacy = MeetingPrivacyProfile(rawValue: input.lowercased()),
+                   legacy.capabilities.networkAllowlist.isEmpty { input = "device_only" }
                 if key == "format", input.lowercased() == "jpg" { input = "jpeg" }
                 func comparable(_ value: String) -> String {
                     let lower = value.lowercased()
@@ -172,6 +179,8 @@ enum MCPValidation {
             default: break
             }
         }
+        if tool == "tell_search", let a = args["since"] as? Date, let b = args["until"] as? Date,
+           a > b || (a == b && args["_until_exclusive"] as? Bool == true) { throw failure(tool, "invalid_date", "until") }
         return args
     }
 

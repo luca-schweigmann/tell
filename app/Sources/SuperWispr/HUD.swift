@@ -5,10 +5,12 @@ import TellCore
 
 enum ContextBadge: Equatable { case none, context, selection, raw }
 
+enum RescueChoice { case recover, alreadyThere }
+
 enum HUDPhase: Equatable {
     case hidden
     case recording(mode: Mode, locked: Bool)
-    case processing(mode: Mode)
+    case processing(mode: Mode, duration: String? = nil)
     case working(String)          // lange Arbeit oder Warten: bleibt stehen, bis das Ergebnis da ist
     case done(ms: Int)            // ms bleibt intern (Verlauf/Log), die Pille zeigt nur „Eingefügt“
     case sent(ms: Int)            // eingefügt + Enter (Shift beim Loslassen)
@@ -24,8 +26,8 @@ enum HUDPhase: Equatable {
     case copiedAppShot(withScreenshot: Bool)
     /// Eingefügt, Tell hat etwas entschieden (Snippet, Form): Zeile + 1-Klick-Rücknahme (`Wörtlich`, `Original`)
     case decided(label: String, action: String)
-    /// Diktat nicht eingefügt, im Rettungs-Puffer: „Diktat gesichert“ + `Einfügen`
-    case rescued(RescueReason)
+    /// Diktat im Rettungs-Puffer. Bei unbestätigter Übergabe zuerst das Feld prüfen.
+    case rescued(RescueReason, id: UUID? = nil, privateUntil: String? = nil)
     /// ruhige Bestätigung mit Rücknahme („Snippet gespeichert: X“ + `Rückgängig`)
     case confirm(text: String, action: String)
 
@@ -65,6 +67,18 @@ enum HUDAnchor: String, CaseIterable, Codable, Identifiable, Sendable {
         case .bottomLeft: return "Unten links"
         case .bottomCenter: return "Unten mittig"
         case .bottomRight: return "Unten rechts"
+        }
+    }
+
+    /// Nachbar in Pfeilrichtung, am Rand bleibt es beim Anker (Tastaturbedienung des Positionsrasters).
+    func moved(_ direction: MoveCommandDirection) -> HUDAnchor {
+        let i = Self.allCases.firstIndex(of: self)!
+        switch direction {
+        case .left: return isLeft ? self : Self.allCases[i - 1]
+        case .right: return isRight ? self : Self.allCases[i + 1]
+        case .up: return isTop ? self : Self.allCases[i - 3]
+        case .down: return isTop ? Self.allCases[i + 3] : self
+        @unknown default: return self
         }
     }
 
@@ -125,14 +139,14 @@ final class HUDModel: ObservableObject {
     var onCancel: (() -> Void)?
     /// Knopf in `.decided` / `.rescued` / `.confirm`
     var onAction: (() -> Void)?
+    var onRescue: ((UUID, RescueChoice) -> Void)?
+    var onCloseRescue: ((UUID) -> Void)?
     /// Audio-Wahrheit der laufenden Aufnahme: Signet lebt erst ab echtem PCM, Störung als orange Zeile
     @Published var audio: AudioWatchdog.State = .live
     /// T3-Pille: Klick auf den Ziel-Chip (= Tab) und auf die Kamera (= S)
     var onT3Cycle: (() -> Void)?
     var onT3Camera: (() -> Void)?
-    /// App-Shot-Pille: `Foto | Video` → Tell Clips (D-012)
-    var onAppShotVideo: (() -> Void)?
-    /// kurzer oranger Hinweis in der T3-Pille (z. B. „Bildschirmaufnahme fehlt – ohne Bild“)
+    /// kurzer oranger Hinweis in der T3-Pille (z. B. „Ohne Bild, Freigabe fehlt“)
     @Published var t3Hint: String?
     /// Tasten-Legende unter der App-Shot-Pille (nur die ersten drei App-Shots, s. `Settings.consumeAppShotHint`)
     @Published var appShotLegend = false
@@ -236,7 +250,8 @@ enum PillStyle: String, CaseIterable, Sendable {
     var barMax: CGFloat { switch self { case .sculpted: 20; case .compact: 15; case .ambient: 21 } }
     var padding: CGFloat { switch self { case .sculpted: 14; case .compact: 11; case .ambient: 15 } }
     var spacing: CGFloat { self == .compact ? 8 : 10 }
-    var font: Font { self == .compact ? .system(size: 11.5, weight: .medium) : .system(size: 12, weight: .medium) }
+    var timerSpace: CGFloat { 42 }
+    var font: Font { self == .compact ? DS.Typo.pillLabel : DS.Typo.pillLabelLarge }
     /// Vermilion-Kernglühen hinter den mittleren Balken (max. Deckkraft bei voller Stimme)
     var coreGlow: Double { switch self { case .sculpted: 0.30; case .compact: 0; case .ambient: 0.42 } }
     /// Unterlicht außerhalb der Kapsel (nur C)
@@ -272,9 +287,10 @@ struct HUDView: View {
                     onUndo: { model.onUndo?() },
                     onCancel: { model.onCancel?() },
                     onAction: { model.onAction?() },
+                    onRescue: { model.onRescue?($0, $1) },
+                    onCloseRescue: { model.onCloseRescue?($0) },
                     onT3Cycle: { model.onT3Cycle?() },
-                    onT3Camera: { model.onT3Camera?() },
-                    onAppShotVideo: { model.onAppShotVideo?() })
+                    onT3Camera: { model.onT3Camera?() })
                 .background(GeometryReader { g in
                     Color.clear
                         .onAppear { model.pillSize = g.size }
@@ -312,9 +328,10 @@ struct HUDPill: View {
     var onUndo: () -> Void = {}
     var onCancel: () -> Void = {}
     var onAction: () -> Void = {}
+    var onRescue: (UUID, RescueChoice) -> Void = { _, _ in }
+    var onCloseRescue: (UUID) -> Void = { _ in }
     var onT3Cycle: () -> Void = {}
     var onT3Camera: () -> Void = {}
-    var onAppShotVideo: () -> Void = {}
 
     private var showsLegend: Bool {
         if case .recordingT3 = phase { return appShotLegend }
@@ -322,10 +339,10 @@ struct HUDPill: View {
     }
 
     var body: some View {
-        let glow = Self.glow(phase, levels)
+        let glow = audio == .live ? Self.glow(phase, levels) : 0
         PillContent(phase: phase, levels: levels, badge: badge, elapsed: elapsed, recordingKey: recordingKey, hovering: hovering, style: style,
-                    t3Hint: t3Hint, audio: audio, onUndo: onUndo, onCancel: onCancel, onAction: onAction,
-                    onT3Cycle: onT3Cycle, onT3Camera: onT3Camera, onAppShotVideo: onAppShotVideo)
+                    t3Hint: t3Hint, audio: audio, onUndo: onUndo, onCancel: onCancel, onAction: onAction, onRescue: onRescue,
+                    onCloseRescue: onCloseRescue, onT3Cycle: onT3Cycle, onT3Camera: onT3Camera)
             .background { PillChrome(style: style, vibrancy: vibrancy, glow: glow) }
             .modifier(PillDepth(style: style, glow: glow))
             // Legende hängt außerhalb der Pille: Größe, Andocken und Hover der Pille bleiben unverändert
@@ -341,7 +358,7 @@ struct HUDPill: View {
 
     /// Stimmstärke für das Kernglühen: Mittel der mittleren Balken, nur beim Sprechen
     static func glow(_ phase: HUDPhase, _ levels: [Float]) -> CGFloat {
-        guard phase.isRecording || phase == .preview, levels.count >= 4 else { return 0 }
+        guard phase.isRecording, levels.count >= 4 else { return 0 }
         // (bei Störung liefert der Pegel ohnehin nichts: kein Glühen ohne echtes Signal)
         let m = levels.count / 2
         return CGFloat(levels[(m - 2)..<(m + 2)].reduce(0, +) / 4)
@@ -373,7 +390,7 @@ struct AppShotLegend: View {
                 .padding(.trailing, 4)
             }
         }
-        .font(.system(size: 10, weight: .medium))
+        .font(DS.Typo.pillMicro)
         .lineLimit(1)
         .fixedSize()
         .padding(.horizontal, 9)
@@ -414,7 +431,18 @@ struct PillChrome: View {
         }
         .clipShape(Capsule())
         .overlay(Capsule().strokeBorder(DS.pillRim, lineWidth: DS.pillRimWidth))
-        .overlay(Capsule().inset(by: -0.5).strokeBorder(DS.pillHairline, lineWidth: 0.5))
+        .overlay(CapsuleHairline().fill(DS.pillHairline))
+    }
+}
+
+/// 0,5-pt-Haarlinie direkt außerhalb der Kapsel. Bewusst kein `Capsule()`: dessen Kontur lässt nachgemessen
+/// 1 px breite, 21 pt hohe Striche an beiden Enden stehen (Render auf 1×-Monitor), der Kreisbogen nicht.
+private struct CapsuleHairline: Shape {
+    func path(in rect: CGRect) -> Path {
+        let r = rect.insetBy(dx: -0.25, dy: -0.25)
+        let radius = min(r.width, r.height) / 2
+        return Path(CGPath(roundedRect: r, cornerWidth: radius, cornerHeight: radius, transform: nil))
+            .strokedPath(StrokeStyle(lineWidth: 0.5))
     }
 }
 
@@ -456,9 +484,10 @@ struct PillContent: View {
     var onUndo: () -> Void = {}
     var onCancel: () -> Void = {}
     var onAction: () -> Void = {}
+    var onRescue: (UUID, RescueChoice) -> Void = { _, _ in }
+    var onCloseRescue: (UUID) -> Void = { _ in }
     var onT3Cycle: () -> Void = {}
     var onT3Camera: () -> Void = {}
-    var onAppShotVideo: () -> Void = {}
 
     var body: some View {
         HStack(spacing: style.spacing) {
@@ -466,41 +495,51 @@ struct PillContent: View {
         }
         .padding(.horizontal, style.padding)
         .frame(height: style.height)
+        .animation(DS.reducedMotion ? DS.Motion.fade : DS.Motion.snappy, value: hovering)
     }
 
     private var label: Font { style.font }
 
-    /// Tell-Logo-Slot links (nie ein roter Punkt, D-008): Das Signet ruht, bis der erste echte PCM-Block ankommt, dann
-    /// schießt der Pfeil einmal durch den Apfel. Bei Daueraufnahme mit kleinem Schloss-Badge, bei Hover ×.
-    private func recordSlot(locked: Bool) -> some View {
-        ZStack {
-            if hovering {
-                Button(action: onCancel) {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 8.5, weight: .bold))
-                        .foregroundStyle(.white.opacity(0.8))
-                        .frame(width: 18, height: 18)
-                        .background(Color.white.opacity(0.14), in: Circle())
-                        .contentShape(Circle())
+    private func mark(_ state: TellMarkState, level: Float = 0, warning: Bool = false) -> some View {
+        TellStateMark(state: state, level: level, size: 16)
+            .overlay {
+                if warning {
+                    Circle().strokeBorder(DS.warning.opacity(0.75), lineWidth: 1)
+                        .frame(width: 21, height: 21)
+                        .accessibilityHidden(true)
                 }
-                .buttonStyle(.plain)
-                .help("Aufnahme abbrechen")
-                .accessibilityLabel("Aufnahme abbrechen")
-            } else {
-                TellStateMark(state: Self.markState(audio), level: Float(HUDPill.glow(phase, levels)), size: 16)
-                    .overlay(alignment: .bottomTrailing) {
-                        if locked {
-                            Image(systemName: "lock.fill")
-                                .font(.system(size: 6.5, weight: .bold))
-                                .foregroundStyle(.white)
-                                .shadow(color: .black.opacity(0.9), radius: 1)
-                                .offset(x: 2.5, y: 2.5)
-                                .accessibilityLabel("Daueraufnahme")
-                        }
-                    }
             }
-        }
-        .frame(width: 18, height: 18)
+    }
+
+    /// Der Apfel bleibt beim Abbrechen sichtbar. Nur das kleine Abzeichen wechselt.
+    private func recordSlot(locked: Bool, warning: Bool = false) -> some View {
+        mark(Self.markState(audio), level: Float(HUDPill.glow(phase, levels)), warning: warning || audio.isFault)
+            .overlay(alignment: .bottomTrailing) {
+                if locked && !hovering {
+                    Image(systemName: "lock.fill")
+                        .font(DS.Typo.pillBadge)
+                        .foregroundStyle(.white)
+                        .shadow(color: .black.opacity(0.9), radius: 1)
+                        .offset(x: 2.5, y: 2.5)
+                        .accessibilityLabel("Daueraufnahme")
+                }
+            }
+            .frame(width: 18, height: 18)
+            .overlay {
+                if hovering {
+                    Button(action: onCancel) {
+                        Image(systemName: "xmark")
+                            .font(DS.Typo.pillCancel).foregroundStyle(.white)
+                            .frame(width: 13, height: 13)
+                            .background(DS.pillTop, in: Circle())
+                            .frame(width: 24, height: 24, alignment: .bottomTrailing)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Aufnahme abbrechen")
+                    .accessibilityLabel("Aufnahme abbrechen")
+                }
+            }
     }
 
     /// T1: Taste unten ohne Audio = gespannt (Elfenbein), echtes Audio = Vermilion mit Atem, Störung = Umriss
@@ -513,10 +552,60 @@ struct PillContent: View {
     }
 
     private var timerText: some View {
-        Text(HUDPill.timer(elapsed)).font(label.monospacedDigit()).foregroundStyle(.white.opacity(0.62))
+        Text(HUDPill.timer(elapsed))
+            .font(label.monospacedDigit())
+            .foregroundStyle(.white.opacity(0.78))
             .lineLimit(1).fixedSize()
-            .contentTransition(.numericText())
-            .animation(DS.Motion.respecting(.smooth(duration: 0.25)), value: Int(elapsed))
+            .contentTransition(DS.reducedMotion ? .identity : .numericText())
+            .animation(DS.Motion.respecting(DS.Motion.snappy), value: Int(elapsed))
+    }
+
+    /// Die Welle und die Zeit teilen sich eine Spur. Die Kapsel bleibt selbst bei 9:59 → 10:00 stabil.
+    private var recordingMeter: some View {
+        let timed = elapsed >= 5
+        let track = CGFloat(style.bars) * (style.barWidth + style.barSpacing) - style.barSpacing + style.timerSpace
+        return Waveform(levels: levels, style: style, active: audio == .live, expanded: !timed)
+            .frame(width: track, alignment: .leading)
+            .overlay(alignment: .trailing) {
+                if timed { timerText.transition(.opacity.animation(DS.Motion.respecting(DS.Motion.fade.delay(0.10)))) }
+            }
+            .animation(DS.Motion.respecting(DS.Motion.gentle), value: timed)
+    }
+
+    @ViewBuilder private func rescue(_ reason: RescueReason, id: UUID?, privateUntil: String?) -> some View {
+        let message = reason.message(privateUntil: privateUntil)
+        let secondary = reason.mayAlreadyBeInserted ? "Steht schon da" : "Schließen"
+        let close: () -> Void = {
+            guard let id else { return }
+            if reason.mayAlreadyBeInserted { onRescue(id, .alreadyThere) }
+            else { onCloseRescue(id) }
+        }
+        mark(.ready, warning: true).accessibilityHidden(true)
+        Text(message).font(label).foregroundStyle(.white).lineLimit(1)
+            .accessibilityLabel("\(message), \(reason.detail)")
+            .accessibilityActions {
+                if !hovering { Button(secondary, action: close) }
+            }
+        if hovering {
+            Button(action: close) {
+                if reason.mayAlreadyBeInserted {
+                    Text(secondary).font(DS.Typo.pillCaption)
+                        .frame(height: 24).contentShape(Rectangle())
+                } else {
+                    Image(systemName: "xmark").font(DS.Typo.pillMicro)
+                        .frame(width: 20, height: 24).contentShape(Rectangle())
+                }
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(.white.opacity(0.78))
+            .fixedSize()
+            .accessibilityLabel(secondary)
+            .help(secondary)
+            .transition(.opacity)
+        }
+        PillActionButton(title: reason.actionTitle, hovering: hovering) {
+            if let id { onRescue(id, .recover) }
+        }
     }
 
     @ViewBuilder private var content: some View {
@@ -528,24 +617,23 @@ struct PillContent: View {
             if let fault = audio.message {
                 // Stille Audio-Fehler: eine ruhige orange Zeile statt Balken, die Aufnahme läuft weiter
                 MicFaultLine(text: fault, font: label)
+                if elapsed >= 5 { timerText }
             } else {
-                Waveform(levels: audio == .live ? levels : levels.map { _ in 0 }, style: style)
+                recordingMeter
             }
-            if elapsed >= 5 { timerText }
             if badge == .selection {
-                Text("Umschreiben").font(.system(size: 12, weight: .semibold)).foregroundStyle(DS.rewriteIndigo)
+                Text("Umschreiben").font(DS.Typo.sectionLabel).foregroundStyle(DS.rewriteIndigo)
             }
         case .recordingT3(let target, let shot, let permMissing):
-            recordSlot(locked: false)
+            recordSlot(locked: false, warning: t3Hint != nil || permMissing)
             T3TargetChip(target: target, action: onT3Cycle)
             if let t3Hint {
-                Text(t3Hint).font(DS.Clip.caption).foregroundStyle(DS.warning).lineLimit(1)
+                Text(t3Hint).font(DS.Typo.pillCaption).foregroundStyle(DS.warning).lineLimit(1)
                     .fixedSize().transition(.opacity)
             } else {
-                Waveform(levels: levels, style: style)
+                Waveform(levels: levels, style: style, active: audio == .live)
             }
-            ClipMediaSwitch(armed: shot, permissionMissing: permMissing, video: false,
-                            onPhoto: onT3Camera, onVideo: onAppShotVideo)
+            AppShotPhotoToggle(armed: shot, permissionMissing: permMissing, action: onT3Camera)
         case .sendingT3(let target, let inComposer):
             TellStateMark(state: .processing, size: 16)
             Text(inComposer ? "In \(target)" : "An \(target)").font(label).foregroundStyle(.white.opacity(0.88)).lineLimit(1).truncationMode(.middle)
@@ -553,21 +641,25 @@ struct PillContent: View {
             // Der Treffer bestätigt allein (T1): kein grünes Häkchen
             TellHitDone(label: inComposer ? "In \(target)" : "→ \(target)", font: label, spacing: style.spacing)
             if shot {
-                Image(systemName: "camera.fill").font(.system(size: 9.5, weight: .medium)).foregroundStyle(.white.opacity(0.7))
+                Image(systemName: "camera.fill").font(DS.Typo.pillMicro).foregroundStyle(.white.opacity(0.7))
                     .accessibilityLabel("mit Bildschirmfoto")
             }
         case .copiedAppShot(let shot):
             TellHitDone(label: "App-Shot kopiert", font: label, spacing: style.spacing)
             PillKeyCap(text: "⌘V")
             if shot {
-                Image(systemName: "camera.fill").font(.system(size: 9.5, weight: .medium)).foregroundStyle(.white.opacity(0.7))
+                Image(systemName: "camera.fill").font(DS.Typo.pillMicro).foregroundStyle(.white.opacity(0.7))
                     .accessibilityLabel("mit Bildschirmfoto")
             }
-        case .processing:
-            // Erscheint erst, wenn Umwandeln ≥ 250 ms dauert (`PillPhaseGate`); das Wort folgt ab 1 s
-            TellStateMark(state: .processing, size: 16)
-            DelayedPillText(text: badge == .selection ? "Schreibe um" : "Wandle um", font: label,
-                            color: badge == .selection ? DS.rewriteIndigo : .white.opacity(0.85), delay: 0.75)
+        case .processing(_, let duration):
+            // Die 250-ms-Schwelle liegt vor der ganzen Zeile, nie ein leeres Textfeld zeigen.
+            TellStateMark(state: .processing, size: 16).accessibilityHidden(true)
+            Text(badge == .selection ? "Umschreiben …" : "Wandle um …")
+                .font(label).foregroundStyle(badge == .selection ? DS.rewriteIndigo : .white)
+                .lineLimit(1).fixedSize()
+            if let duration {
+                Text(duration).font(label.monospacedDigit()).foregroundStyle(.white.opacity(0.78))
+            }
         case .working(let text):
             TellStateMark(state: .processing, size: 16)
             Text(text).font(label).foregroundStyle(.white.opacity(0.92)).lineLimit(1).truncationMode(.middle)
@@ -576,11 +668,8 @@ struct PillContent: View {
         case .decided(let text, let action):
             TellHitDone(label: text, font: label, spacing: style.spacing)
             PillActionButton(title: action, hovering: hovering, action: onAction)
-        case .rescued(let reason):
-            Image(systemName: "tray.and.arrow.down.fill").font(.system(size: 11, weight: .medium)).foregroundStyle(.white.opacity(0.9))
-            Text("Diktat gesichert").font(label).foregroundStyle(.white).lineLimit(1)
-                .accessibilityLabel("Diktat gesichert, \(reason.detail)")
-            PillActionButton(title: "Einfügen", hovering: hovering, action: onAction)
+        case .rescued(let reason, let id, let privateUntil):
+            rescue(reason, id: id, privateUntil: privateUntil)
         case .confirm(let text, let action):
             // z. B. „Snippet gespeichert“: der Apfel-Treffer bestätigt, kein grünes Häkchen
             TellHitDone(label: text, font: label, spacing: style.spacing)
@@ -592,7 +681,7 @@ struct PillContent: View {
             TellStateMark(state: .ready, size: 16)
             Text(text).font(label).foregroundStyle(.white).lineLimit(1).truncationMode(.middle)
             Button(action: onUndo) {
-                Text("Rückgängig").font(.system(size: 11, weight: .semibold)).foregroundStyle(.white)
+                Text("Rückgängig").font(DS.Typo.pillCaption.weight(.semibold)).foregroundStyle(.white)
                     .padding(.horizontal, 9).padding(.vertical, 3)
                     .background(Capsule().fill(Color.white.opacity(hovering ? 0.24 : 0.16)))
                     .contentShape(Capsule())
@@ -600,17 +689,17 @@ struct PillContent: View {
             .buttonStyle(.plain)
             .accessibilityLabel("Gelerntes rückgängig machen")
         case .clipboard:
-            Image(systemName: "doc.on.clipboard").font(.system(size: 11, weight: .medium)).foregroundStyle(.white.opacity(0.9))
+            mark(.ready).accessibilityHidden(true)
             Text("In Zwischenablage").font(label).foregroundStyle(.white)
         case .message(let text):
-            Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 11)).foregroundStyle(DS.warning)
+            mark(.ready, warning: true).accessibilityHidden(true)
             Text(text).font(label).foregroundStyle(.white).lineLimit(1).truncationMode(.middle)
         case .info(let text):
             TellStateMark(state: .ready, size: 16)
             Text(text).font(label).foregroundStyle(.white).lineLimit(1).truncationMode(.middle)
         case .preview:
-            Image(systemName: "hand.draw").font(.system(size: 11, weight: .medium)).foregroundStyle(.white.opacity(0.75))
-            Waveform(levels: levels, style: style)
+            mark(.ready).accessibilityHidden(true)
+            Waveform(levels: levels, style: style, peaks: false)
             Text("Ziehen zum Andocken").font(label).foregroundStyle(.white.opacity(0.85))
         }
     }
@@ -678,10 +767,10 @@ struct T3TargetChip: View {
         Button(action: action) {
             HStack(spacing: 4) {
                 if let glyph = parsed.mode.glyph {
-                    Image(systemName: glyph).font(.system(size: 9.5, weight: .semibold)).foregroundStyle(.white.opacity(0.9))
+                    Image(systemName: glyph).font(DS.Typo.pillMicro.weight(.semibold)).foregroundStyle(.white.opacity(0.9))
                 }
                 Text(displayText)
-                    .font(.system(size: 11, weight: .semibold))
+                    .font(DS.Typo.pillCaption.weight(.semibold))
                     .foregroundStyle(.white)
                     .lineLimit(1)
             }
@@ -701,31 +790,10 @@ struct T3TargetChip: View {
 struct PillKeyCap: View {
     var text: String
     var body: some View {
-        Text(text).font(.system(size: 10.5, weight: .semibold)).foregroundStyle(.white.opacity(0.82))
+        Text(text).font(DS.Typo.pillMicro.weight(.semibold)).foregroundStyle(.white.opacity(0.82))
             .padding(.horizontal, 5).frame(height: 16)
             .background(RoundedRectangle(cornerRadius: 4, style: .continuous).fill(Color.white.opacity(0.12)))
             .fixedSize()
-    }
-}
-
-/// Wort, das erst nach `delay` eingeblendet wird (Verarbeiten: Text erst ab 1 s). Offscreen-Render: sofort sichtbar.
-struct DelayedPillText: View {
-    var text: String
-    var font: Font = DS.pillFont
-    var color: Color = .white.opacity(0.85)
-    var delay: Double = 0.75
-    @State private var visible = false
-    @Environment(\.pillClock) private var clock
-    var body: some View {
-        Text(text).font(font).foregroundStyle(color).lineLimit(1).fixedSize()
-            .opacity(visible || clock != nil ? 1 : 0)
-            .onAppear {
-                guard clock == nil else { return }
-                Task { @MainActor in
-                    try? await Task.sleep(for: .seconds(delay))
-                    withAnimation(DS.Motion.respecting(.easeOut(duration: 0.16))) { visible = true }
-                }
-            }
     }
 }
 
@@ -737,11 +805,11 @@ struct T3CameraButton: View {
     var body: some View {
         Button(action: action) {
             Image(systemName: armed ? "camera.fill" : "camera")
-                .font(.system(size: 10.5, weight: .medium))
+                .font(DS.Typo.pillMicro)
                 .foregroundStyle(permissionMissing ? DS.warning : (armed ? DS.vermilionBright : Color.white.opacity(0.40)))
                 .overlay(alignment: .bottomTrailing) {
                     if permissionMissing {
-                        Image(systemName: "exclamationmark.circle.fill").font(.system(size: 6.5, weight: .bold))
+                        Image(systemName: "exclamationmark.circle.fill").font(DS.Typo.pillBadge)
                             .foregroundStyle(DS.warning).background(Circle().inset(by: 1).fill(Color.black))
                             .offset(x: 3, y: 2)
                     }
@@ -758,10 +826,10 @@ struct T3CameraButton: View {
 /// Stille Audio-Fehler in der Pille: `mic.slash` + kurze Zeile in Warnorange (DESIGN.md › Warnung), nie ein Dialog, nie ein Ton.
 struct MicFaultLine: View {
     var text: String
-    var font: Font = DS.pillFont
+    var font: Font = DS.Typo.pillLabel
     var body: some View {
         HStack(spacing: 5) {
-            Image(systemName: "mic.slash.fill").font(.system(size: 10, weight: .semibold))
+            Image(systemName: "mic.slash.fill").font(DS.Typo.pillMicro.weight(.semibold))
             Text(text).font(font)
         }
         .foregroundStyle(DS.warning)
@@ -780,7 +848,7 @@ struct PillActionButton: View {
     var action: () -> Void
     var body: some View {
         Button(action: action) {
-            Text(title).font(.system(size: 11, weight: .semibold)).foregroundStyle(.white)
+            Text(title).font(DS.Typo.pillCaption.weight(.semibold)).foregroundStyle(.white)
                 .padding(.horizontal, 9).padding(.vertical, 3)
                 .background(Capsule().fill(Color.white.opacity(hovering ? 0.24 : 0.16)))
                 .contentShape(Capsule())
@@ -796,6 +864,10 @@ struct Waveform: View {
     var levels: [Float]
     var style: PillStyle = .compact
 
+    var active = true
+    var peaks = true
+    var expanded = false
+
     /// Mittlere `n` Balken (kompakte Pille zeigt weniger, die Mitte bleibt die neueste)
     static func center(_ levels: [Float], _ n: Int) -> [Float] {
         guard levels.count > n else { return levels }
@@ -804,16 +876,20 @@ struct Waveform: View {
 
     var body: some View {
         let bars = Self.center(levels, style.bars)
-        HStack(spacing: style.barSpacing) {
-            ForEach(Array(bars.enumerated()), id: \.offset) { _, raw in
-                let l = CGFloat(min(1, max(0, raw)))
-                let peak = Double(max(0, (l - 0.55) * 1.8))
+        // Gleichbleibende Identitäten halten die aktuelle Silbe beim Einblenden der Zeit in der Mitte.
+        let extra: CGFloat = expanded ? style.timerSpace : 0
+        let grow = extra / (3 * CGFloat(style.bars))
+        let gap = style.barSpacing + (extra - grow * CGFloat(style.bars)) / CGFloat(style.bars - 1)
+        HStack(spacing: gap) {
+            ForEach(bars.indices, id: \.self) { i in
+                let l = active ? CGFloat(min(1, max(0, bars[i]))) : 0
+                let peak = peaks ? Double(max(0, (l - 0.55) * 1.8)) : 0
                 Capsule()
                     .fill(DS.platinum)
                     .opacity(0.55 + 0.42 * l)
                     .overlay(Capsule().fill(DS.vermilionBright.opacity(peak)))
                     .shadow(color: DS.vermilion.opacity(peak * 0.7), radius: 2.5)
-                    .frame(width: style.barWidth, height: 3 + (style.barMax - 3) * l)
+                    .frame(width: style.barWidth + grow, height: 3 + (style.barMax - 3) * l)
             }
         }
         .frame(height: style.barMax)
@@ -974,6 +1050,10 @@ final class HUDController {
     /// Abstand der Pille vom sichtbaren Bildschirmrand
     static let margin: CGFloat = 14
 
+    /// Der Verlauf liest das laufende HUD nur während eines Diktats. Kein zweiter Pegel oder Taktgeber.
+    private(set) static weak var liveModel: HUDModel?
+    /// Abschuss für `ArrowShot`: das Signet links in der Pille
+    var arrowOrigin: NSPoint { NSPoint(x: pillScreenRect.minX + 20, y: pillScreenRect.midY) }
     let model = HUDModel()
     private let panel = HUDPanel(size: HUDController.panelSize)
     private let guide = SnapGuidePanel()
@@ -986,6 +1066,12 @@ final class HUDController {
     private var placedScreenName: String?
 
     init() {
+        Self.liveModel = model
+        // Schließen blendet nur die Pille aus. Das Diktat bleibt im Rettungs-Puffer.
+        model.onCloseRescue = { [weak self] id in
+            guard let self, case .rescued(_, let current, _) = self.model.phase, current == id else { return }
+            self.hide()
+        }
         let host = HUDHostingView(rootView: HUDView(model: model))
         host.frame = NSRect(origin: .zero, size: Self.panelSize)
         panel.contentView = host
@@ -1014,6 +1100,8 @@ final class HUDController {
         hideTask?.cancel()
         orderOutTask?.cancel()
         guard let now = gate.request(phase, at: ProcessInfo.processInfo.systemUptime) else {
+            // Das Mikrofon ist bereits aus. Während der kurzen Wartezeit das Signal zurücknehmen.
+            if model.phase.isRecording { model.audio = .waiting }
             gateTask = Task { [weak self] in
                 try? await Task.sleep(for: .seconds(PillPhaseGate.delay))
                 guard !Task.isCancelled, let self, let due = self.gate.fire(at: ProcessInfo.processInfo.systemUptime) else { return }

@@ -234,17 +234,28 @@ public enum LocalPostprocess {
 
     // MARK: Ganzer Weg
 
-    /// Glossar-Begriffe plus höchstens 12 gültige, neue Bildschirm-Begriffe (wie `server.context_terms`).
-    /// `screen`: die Bildschirm-Begriffe, die nicht schon im Glossar stehen (weniger vertraut als das Glossar).
+    /// Die App begrenzt Rücknahmen auf das aktuelle Prosa-Diktat. Headless
+    /// für den A/B-Lauf auf test400 mit SUPERWISPR_BACKTRACK=1 einschalten.
+    @TaskLocal public static var backtrackEnabled = ProcessInfo.processInfo.environment["SUPERWISPR_BACKTRACK"] == "1"
+
+
+    /// Das Glossar bestimmt die Schreibweise, nur der aktuelle Kontext liefert Belege.
+    /// Überschneidungen bleiben auch nach Ausschöpfen des Zusatzbudgets sichtbar.
     public static func knownTerms(glossary: [String], screen: [String]) -> (known: [String], screen: [String]) {
-        let low = Set(glossary.map { $0.lowercased() })
-        var seen = Set<String>(), extra: [String] = []
-        for t in screen where seen.insert(t).inserted {
-            guard LocalGlossaryStore.validTerm(t), !low.contains(t.lowercased()) else { continue }
-            extra.append(t)
-            if extra.count == 12 { break }
+        guard !screen.isEmpty else { return (glossary, []) }
+        let canonical = Dictionary(glossary.map { ($0.lowercased(), $0) }, uniquingKeysWith: { first, _ in first })
+        var seen = Set<String>(), extra: [String] = [], evidence: [String] = []
+        for term in screen where LocalGlossaryStore.validTerm(term) {
+            let key = term.lowercased()
+            guard seen.insert(key).inserted else { continue }
+            if let known = canonical[key] {
+                evidence.append(known)
+            } else if extra.count < 18 {
+                extra.append(term)
+                evidence.append(term)
+            }
         }
-        return (glossary + extra, extra)
+        return (glossary + extra, evidence)
     }
 
     public struct Result: Sendable, Equatable {
@@ -260,11 +271,14 @@ public enum LocalPostprocess {
     /// → Begriffe einrasten (Glossar + Bildschirm). Läuft in deutlich unter 1 ms je Diktat, jede Länge vollständig.
     public static func run(_ text: String, terms: [String] = [], aliases: [String: String] = [:], screenTerms: [String] = []) -> Result {
         let (known, screen) = knownTerms(glossary: terms, screen: screenTerms)
-        var t = stripFillers(applyAliases(text, aliases: aliases))
+        let source = backtrackEnabled
+            ? Backtrack.resolve(text, protectedTerms: known + Array(aliases.keys) + Array(aliases.values))
+            : text
+        var t = stripFillers(applyAliases(source, aliases: aliases))
         let (collapsed, loops) = collapseLoops(t)
         t = collapsed
         let d = ContextDisambiguator.apply(t, screenTerms: screen)
-        let s = TermSnapper.snap(d.text, terms: known, screen: screen)
+        let s = TermSnapper.snap(d.text, terms: known, screen: screen, aliases: aliases)
         t = s.text
         // Begriffe mit Punkt („Next.js“) kann das Wort-Snapping nicht treffen: exakte Schreibweise wie bisher
         let dotted = known.filter { $0.contains(".") }

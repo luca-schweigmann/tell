@@ -1,6 +1,6 @@
 {
   "tokenFiles": ["Sources/SuperWispr/DesignTokens.swift"],
-  "excludeGlobs": ["Sources/SuperWispr/Render*.swift", "Sources/SuperWispr/DesignLint.swift"],
+  "excludeGlobs": ["Sources/SuperWispr/Dev/Render*.swift"],
   "baseline": "lint/design-system-baseline.json",
   "rules": [
     { "id": "no-raw-color", "pattern": "\\b(Color|UIColor|NSColor)\\((red|hue|white|\\.sRGB|hex|displayP3|srgbRed)", "message": "Hardcodierte Farbe. Fix: Rolle aus DS nehmen (DS.vermilion, DS.markIvory, DS.warning, DS.canvas …) oder neu in DesignTokens.swift anlegen." },

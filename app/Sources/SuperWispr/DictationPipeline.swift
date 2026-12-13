@@ -1,6 +1,65 @@
 import Foundation
 import TellCore
 
+/// Dauern ab Loslassen. WAV und Erkennung überlappen sich. Die vorhandenen
+/// PhaseClock-Marken bleiben absolute Abstände zum Tastenevent.
+final class DictationTimings: @unchecked Sendable {
+    enum Phase: String, CodingKey, CaseIterable, Sendable { case wav_ms, spec_ms, post_ms, persist_ms, paste_ms }
+    private let lock = NSLock()
+    private var durations: [Phase: Int] = [:]
+    private var streamEngines = Set<String>()
+
+    static var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
+
+    func finish(_ phase: Phase, since start: TimeInterval) {
+        let ms = Int(((Self.now - start) * 1000).rounded())
+        lock.withLock { durations[phase] = ms }
+    }
+
+    func noteStreamEngine(_ engine: String) {
+        lock.withLock { _ = streamEngines.insert(engine) }
+    }
+
+    private struct Event: Encodable {
+        let trace: LatencyLog.Trace
+        let times: [Phase: Int]
+        let appShot: Bool
+
+        enum Flag: String, CodingKey { case app_shot }
+        func encode(to encoder: Encoder) throws {
+            try trace.encode(to: encoder)
+            var flags = encoder.container(keyedBy: Flag.self)
+            try flags.encode(appShot, forKey: .app_shot)
+            var phases = encoder.container(keyedBy: Phase.self)
+            for phase in Phase.allCases { try phases.encode(times[phase] ?? 0, forKey: phase) }
+        }
+    }
+
+    /// Beide Wege schreiben dasselbe flache JSONL-Schema, ohne Gerätenamen oder freie Textfelder.
+    func line(_ base: LatencyLog.Trace, engine: String?, appShot: Bool) -> String? {
+        var trace = base
+        trace.mic = nil
+        let (times, engines) = lock.withLock { (durations, streamEngines) }
+        let source = engine ?? (engines.count == 1 ? engines.first : nil)
+        switch source {
+        case LocalSTT.parakeetName, CohereBackend.metal.statusName, CohereBackend.coreML.statusName:
+            trace.stt = source ?? "unknown"
+        default: trace.stt = engines.count > 1 ? "mixed" : "unknown"
+        }
+        // Die Modellzeit eines Vorab-Treffers liegt vor Key-Up. Ab hier zählt
+        // nur das Abholen (spec_ms), beim Streaming der noch offene Rest.
+        if trace.spec_hit == true { trace.stt_ms = 0 }
+        else if !trace.streaming, let start = trace.stt_start_ms, let end = trace.stt_done_ms {
+            trace.stt_ms = max(0, end - start)
+        }
+        let event = Event(trace: trace, times: times, appShot: appShot)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        guard let encoded = try? encoder.encode(event) else { return nil }
+        return String(decoding: encoded, as: UTF8.self)
+    }
+}
+
 /// Alles, was beim Tastendruck über das Diktat feststeht.
 struct DictationRequest: Sendable {
     var mode: Mode
@@ -19,6 +78,7 @@ struct DictationRequest: Sendable {
     var incognito: Bool = false
     /// Phasen-Zeitpunkte ab Loslassen (nil = nicht messen)
     var clock: PhaseClock? = nil
+    var timings: DictationTimings? = nil
     /// App vorne beim Loslassen (nil = unbekannt). Wechsel danach = Diktat wird gerettet statt am falschen Ziel eingefügt.
     var appAtKeyUp: String? = nil
     /// „Erneut umwandeln“ auf einer geretteten Aufnahme: die Datei bleibt in jedem Ausgang liegen, auch wenn gerade
@@ -42,7 +102,7 @@ struct DictationOutcome: Sendable {
         case rewriteUnavailable
         /// keine Erkennung erreichbar: Aufnahme bleibt gesichert
         case sttFailed(String)
-        /// nicht eingefügt, im Rettungs-Puffer (1-Klick „Einfügen“, ⌃⌥V); nie ungefragt in der Zwischenablage
+        /// Im Rettungs-Puffer. Bei unklarer Übergabe nur Kopieren anbieten.
         case rescued(RescueReason)
         /// „Speicher das als Snippet …“ bei markiertem Text: Snippet angelegt, Auswahl unverändert
         case snippetSaved(trigger: String, id: String)
@@ -51,6 +111,8 @@ struct DictationOutcome: Sendable {
     var kind: Kind
     var text: String = ""
     var id: Int?
+    /// Nur bei einem eindeutig zugeordneten Modell. Streaming kann mehrere Durchgänge verwenden.
+    var recognitionEngine: String?
     var sttMs: Double = 0
     var route: STTRoute = .neuralEngine
     var sent = false
@@ -90,7 +152,7 @@ extension DictationOutcome {
             if recordingKept { return "Aufnahme gesichert, im Menü erneut umwandeln" }
             return privacy == nil ? "Nicht erkannt, Aufnahme ließ sich nicht sichern" : "Nicht erkannt, privat, keine Aufnahme gespeichert"
         case .secureKept: return "Passwortfeld: in Zwischenablage kopiert"
-        case .rescued, .snippetSaved, .pasted(.notDelivered): return nil
+        case .rescued, .snippetSaved, .pasted(.clipboardChanged), .pasted(.notDelivered), .pasted(.privateCopyRequired): return nil
         case .snippetInvalid(let why): return "Snippet nicht gespeichert. \(why)"
         case .pasted(.clipboardOnly): return "In der Zwischenablage, mit ⌘V einfügen"
         case .pasted(.pasted):
@@ -125,6 +187,13 @@ struct DictationPipeline {
     var waitForLocal: @Sendable (TimeInterval) async -> LocalTranscribe? = { _ in nil }
     var paste: @MainActor (String) async -> PasteResult
     var sendReturn: @MainActor () -> Void
+    var returnTarget: ReturnTarget?
+    /// Nur bei überlappenden Aufnahmen mit freigegebenem Kontext.
+    var followsPending = false
+    /// Erst bei einer weiteren Aufnahme zusätzlich das alte Ziel und eine neue Markierung prüfen.
+    var originalFieldFocused: (@MainActor () -> Bool)?
+    /// Sobald die nächste Aufnahme begonnen hat, gehört Return nicht mehr zum alten Diktat.
+    var stillCurrent: @MainActor () -> Bool = { true }
     /// Zwischenstand für das HUD („Erkennung lädt … Aufnahme ist gesichert“)
     var onStatus: @MainActor (String) -> Void = { _ in }
     /// Textspeicher, wird vor dem Einfügen geschrieben
@@ -155,11 +224,18 @@ struct DictationPipeline {
     nonisolated static func localDeadline(audioSeconds s: Double) -> TimeInterval { 20 + 0.25 * s }
 
     /// `recordingIntact` für ein frisches Diktat: gesichert nur, wenn der Spool vollständig auf die Platte kam und die
-    /// Datei genau diese ist (Platte voll → unvollständig, das HUD sagt dann nie „gesichert“).
+    /// Datei genau diese ist (oder während „Nur auf diesem Gerät“ mit gleichem Dateinamen in den Geräteschutz verschoben wurde).
     nonisolated static func spoolIntact(_ finalizing: Task<RecordingSpool.Finalized, Never>) -> @Sendable (URL) async -> Bool {
         { url in
             let f = await finalizing.value
-            return f.complete && f.url?.standardizedFileURL == url.standardizedFileURL && FileManager.default.fileExists(atPath: url.path)
+            let movedProtected: Bool = {
+                guard let src = f.url, DeviceHistory.protected(url), src.pathExtension == url.pathExtension else { return false }
+                let srcStem = src.deletingPathExtension().lastPathComponent
+                let dstStem = url.deletingPathExtension().lastPathComponent
+                return dstStem == srcStem || dstStem.hasPrefix(srcStem + "-")
+            }()
+            let sameFile = f.url?.standardizedFileURL == url.standardizedFileURL || movedProtected
+            return f.complete && sameFile && FileManager.default.fileExists(atPath: url.path)
         }
     }
 
@@ -168,7 +244,24 @@ struct DictationPipeline {
 
     /// Volle Erkennung der Neural Engine mit Wortzeiten. Lädt das Modell noch, wird bis `localWait` gewartet; hängt es
     /// über die Frist oder wirft es, kommt der Fehler zurück und die Aufnahme bleibt gesichert (nie ein zweiter Prozess).
-    func recognize(_ samples: [Int16], _ req: DictationRequest) async throws -> (text: String, ms: Double, route: STTRoute, output: LocalSTT.Output?) {
+    typealias Recognition = (text: String, ms: Double, route: STTRoute, output: LocalSTT.Output?)
+    private(set) var prepared: (clock: PhaseClock, task: Task<Recognition, Error>)?
+
+    /// Nach dem Konverter-Drain ist das PCM vollständig. Nur der lokale Lauf
+    /// darf die WAV überholen, auch ein Fehler wird genau einmal verarbeitet.
+    /// Bei App-Shots können die Bilder währenddessen fertig werden.
+    mutating func preRecognize(_ samples: [Int16], terms: [String], clock: PhaseClock) {
+        guard local != nil else { return }
+        let pipeline = self
+        let task = Task {
+            clock.mark(.sttStart)
+            defer { clock.mark(.sttDone) }
+            return try await pipeline.recognize(samples, terms: terms)
+        }
+        prepared = (clock, task)
+    }
+
+    private func recognize(_ samples: [Int16], terms: [String]) async throws -> Recognition {
         if speechGate, SpeechGate.pre(LocalSTT.floats(samples)) != nil { return ("", 0, .neuralEngine, nil) }
         var local = self.local
         if local == nil {
@@ -176,13 +269,19 @@ struct DictationPipeline {
             local = await waitForLocal(localWait)
         }
         guard let local else { throw LocalSTT.STTError.notReady }
+        let output = try await Self.recognizeLocal(samples, terms: terms, budget: localBudget, local: local)
+        return (output.text, output.ms, .neuralEngine, output)
+    }
+
+    /// Gemeinsame lokale Erkennung für Diktat und Sprachprobe. Kein Fokus, Verlauf oder Einfügen.
+    static func recognizeLocal(_ samples: [Int16], terms: [String], budget localBudget: @Sendable (Double) -> TimeInterval,
+                               local: @escaping LocalTranscribe) async throws -> LocalSTT.Output {
         let seconds = Double(samples.count) / 16_000
-        let terms = req.boostTerms
         let res = await LocalSTT.withBudget(ms: localBudget(seconds) * 1000) { () async -> Result<LocalSTT.Output, Error> in
             do { return .success(try await local(samples, terms)) } catch { return .failure(error) }
         }
         switch res {
-        case .done(.success(let o)): return (o.text, o.ms, .neuralEngine, o)
+        case .done(.success(let o)): return o
         case .done(.failure(let e)): throw e
         case .timedOut: throw LocalSTT.STTError.timedOut
         }
@@ -204,6 +303,7 @@ struct DictationPipeline {
              speculated: LocalSTT.Output? = nil) async -> DictationOutcome {
         var out = await process(samples: samples, req, recognized: recognized, speculated: speculated)
         if out.privacy == nil { out.privacy = self.privacy(for: req) }
+        if out.privacy != nil { out.recognitionEngine = nil }
         if out.privacy != nil, !req.keepRecording, let rec = req.recording {
             await recordingFinalized()
             try? FileManager.default.removeItem(at: rec)
@@ -219,8 +319,8 @@ struct DictationPipeline {
 
     private func process(samples: [Int16], _ req: DictationRequest, recognized: (text: String, ms: Double)?,
                          speculated: LocalSTT.Output?) async -> DictationOutcome {
-        var stt: (text: String, ms: Double, route: STTRoute, output: LocalSTT.Output?)
-        req.clock?.mark(.sttStart)
+        var stt: Recognition
+        if prepared?.clock !== req.clock { req.clock?.mark(.sttStart) }
         if let o = speculated, !o.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             // gleiche Pegelprüfung wie die volle Erkennung, auf dem ganzen Clip
             if speechGate, SpeechGate.pre(LocalSTT.floats(samples)) != nil {
@@ -233,20 +333,28 @@ struct DictationPipeline {
             }
             stt = (r.text.trimmingCharacters(in: .whitespacesAndNewlines), r.ms, .neuralEngine, nil)
         } else {
-            do { stt = try await recognize(samples, req) } catch {
+            do {
+                if let prepared, prepared.clock === req.clock { stt = try await prepared.task.value }
+                else { stt = try await recognize(samples, terms: req.boostTerms) }
+            } catch {
                 return DictationOutcome(kind: .sttFailed(error.localizedDescription))
             }
         }
         req.clock?.mark(.sttDone)
+        await recordingFinalized()
+        let postStart = DictationTimings.now
         // seltene TDT-Schleife am Äußerungsende („Bitte. Bitte. Bitte.“) auch im Einzeldurchgang abfangen
         stt.text = StreamCut.collapseRepetitionLoops(stt.text)
         var out = DictationOutcome(kind: .nothingRecognized, sttMs: stt.ms, route: stt.route)
         guard !stt.text.isEmpty else { return out }
+        out.recognitionEngine = stt.output?.engine
 
         var privacy = self.privacy(for: req)
         /// Textspeicher und Verlauf nur für normale Diktate; die Verlaufs-ID gehört zum Ergebnis (Auto-Lernen)
         func save(_ e: DictationStore.Entry, polishMs: Double? = nil) {
             guard privacy == nil else { return }
+            let start = DictationTimings.now
+            defer { req.timings?.finish(.persist_ms, since: start) }
             store?.append(e)
             if let history, let id = history.record(app: e.app, mode: e.mode, raw: e.raw, text: e.text, sttMs: stt.ms, polishMs: polishMs) {
                 out.id = id
@@ -295,6 +403,23 @@ struct DictationPipeline {
         out.appSwitched = appSwitched
         if privacy == nil, Settings.isExcluded(currentApp, in: excludedApps) { privacy = .excludedApp }
 
+        // Bei B konnte der Cursor noch vor A stehen. Nur die Umgebung der Einfügemarke
+        // auffrischen, weder Glossar noch Umschreibauftrag aus einem späteren Feld ableiten.
+        var cursor = req.ctx
+        var newSelection = false
+        if followsPending, privacy == nil, !appSwitched, !req.rewrite, !req.ctx.hasSelection,
+           req.mode != .code, req.appAtKeyUp == nil || req.appAtKeyUp == currentApp,
+           let target = returnTarget, target.focused() {
+            let state = target.state()
+            if let range = state.range, range.length > 0 {
+                newSelection = true
+            } else if let value = state.value, let range = state.range, range.length == 0,
+                      range.location >= 0, range.location <= value.utf16.count,
+                      let point = Range(NSRange(location: range.location, length: 0), in: value)?.lowerBound {
+                cursor.before = point == value.startIndex ? nil : String(value[..<point].suffix(300))
+                cursor.after = point == value.endIndex ? nil : String(value[point...].prefix(120))
+            }
+        }
         final = final.trimmingCharacters(in: .whitespacesAndNewlines)
         if !req.rewrite {
             // Kontext-Chamäleon + Voice-Snippets: Form je Ziel, Auslöser → Text; danach die Satzanpassung an den Cursor.
@@ -302,7 +427,7 @@ struct DictationPipeline {
             let mode = appSwitched ? ModeTable.mode(for: currentApp) : req.mode
             let profile = ContextChameleon.profile(mode: mode, bundleID: appSwitched ? currentApp : (currentApp ?? req.app),
                                                    singleLineField: appSwitched ? nil : req.ctx.singleLineField)
-            let midText = !appSwitched && req.ctx.before != nil
+            let midText = !appSwitched && cursor.before != nil
             let polished = final
             func shape(form: Bool, expand: Bool) -> (text: String, hits: [SnippetEngine.Hit]) {
                 var t = form ? ContextChameleon.apply(polished, (midText && (profile == .mail || profile == .notes)) ? .standard : profile) : polished
@@ -312,9 +437,9 @@ struct DictationPipeline {
                     t = e.text; hits = e.hits
                 }
                 if hits.count == 1, hits[0].alone {
-                    if !appSwitched, req.ctx.needsLeadingSpace { t = " " + t }   // ein Snippet allein bleibt wörtlich, wie angelegt
+                    if !appSwitched, cursor.needsLeadingSpace { t = " " + t }   // ein Snippet allein bleibt wörtlich, wie angelegt
                 } else if !appSwitched {
-                    t = ContextText.adapt(t, to: req.ctx)
+                    t = ContextText.adapt(t, to: cursor)
                 }
                 return (t, hits)
             }
@@ -332,11 +457,12 @@ struct DictationPipeline {
         let voiceMode = ExpressiveVoice.mode(appSwitched ? ModeTable.mode(for: currentApp) : req.mode,
                                              bundleID: appSwitched ? currentApp : (currentApp ?? req.app ?? req.ctx.bundleID))
         if !req.rewrite, req.expressiveVoice, voiceMode != .code, out.snippetHits.isEmpty, let o = stt.output {
-            let next = appSwitched ? nil : req.ctx.after?.trimmingCharacters(in: .whitespaces).first
+            let next = appSwitched ? nil : cursor.after?.trimmingCharacters(in: .whitespaces).first
             final = ExpressiveVoice.apply(text: final, tokens: o.tokens, pieces: o.pieces, samples: samples, mode: voiceMode,
                                           allowExclamation: !(next.map { $0.isLowercase || $0.isNumber } ?? false))
         }
         out.text = final
+        req.timings?.finish(.post_ms, since: postStart)
 
         // Einfüge-Sperre 1: echtes Passwortfeld oder Secure Input. Nie einfügen, nie auf die Platte und nie ungefragt
         // in die System-Zwischenablage: der Text liegt im flüchtigen Rettungs-Puffer, „Einfügen“ holt ihn bewusst.
@@ -357,17 +483,31 @@ struct DictationPipeline {
         }
         save(entry(req, raw: stt.text, text: final, route: stt.route, status: "pending", app: currentApp ?? req.app), polishMs: out.polishMs)
         out.insertedApp = currentApp ?? req.app
+        let lostOriginal = !stillCurrent() && originalFieldFocused?() == false
+        if lostOriginal || newSelection || returnTarget?.focused() == false || (privacy != nil && req.appAtKeyUp != nil && currentApp == nil) {
+            rescue(final, privacy != nil, .focusChanged)
+            out.kind = .rescued(.focusChanged)
+            return out
+        }
+        let confirmed = req.sendEnter && stillCurrent() ? returnTarget?.confirmation(for: final) : nil
+        let pasteStart = DictationTimings.now
         let result = privacy != nil ? await (pastePrivately ?? paste)(final) : await paste(final)
         req.clock?.mark(.inserted)
-        if result == .notDelivered {
-            // ⌘V kam nachweislich nicht an: retten, kein zweiter Versuch, kein Return
-            rescue(final, privacy != nil, .notDelivered)
-            out.kind = .rescued(.notDelivered)
+        req.timings?.finish(.paste_ms, since: pasteStart)
+        if let reason = result.rescueReason {
+            rescue(final, privacy != nil, reason)
+            out.kind = .rescued(reason)
             return out
         }
         out.kind = .pasted(result)
         if req.sendEnter, result == .pasted {
-            try? await Task.sleep(for: .milliseconds(60))
+            // Den bisherigen Abstand nur für bestätigbare Ziele einhalten. Nach dem Warten erneut prüfen.
+            if confirmed != nil, stillCurrent() { try? await Task.sleep(for: .milliseconds(60)) }
+            guard !Task.isCancelled, stillCurrent(), confirmed?() == true, stillCurrent() else {
+                rescue(final, privacy != nil, .sendUnconfirmed)
+                out.kind = .rescued(.sendUnconfirmed)
+                return out
+            }
             sendReturn()
             out.sent = true
         }
@@ -381,18 +521,30 @@ struct DictationPipeline {
     }
 }
 
-/// Arbeit strikt nacheinander (FIFO) auf dem Main-Actor: jeder Auftrag wartet, bis der vorige fertig ist.
+/// Reihenfolge beim Loslassen reservieren. Ton, Datei, Kontext und Streaming dürfen unabhängig
+/// fertig werden. Erst die Übergabe wartet auf den Vorgänger, auch bei einer übersprungenen Aufnahme.
 @MainActor
 final class SerialQueue {
+    typealias Delivery = @MainActor () async -> Void
     private var tail: Task<Void, Never>?
+    private var outstanding = 0
+    var hasPending: Bool { outstanding > 0 }
 
-    func run(_ work: @escaping @MainActor () async -> Void) async {
-        let prev = tail
-        let t = Task { @MainActor in
-            await prev?.value
-            await work()
+    @discardableResult
+    func enqueue(_ prepare: @escaping @MainActor () async -> Delivery?) -> Task<Void, Never> {
+        let previous = tail
+        outstanding += 1
+        let job = Task {
+            defer { outstanding -= 1 }
+            let delivery = await prepare()
+            await previous?.value
+            await delivery?()
         }
-        tail = t
-        await t.value
+        tail = job
+        return job
+    }
+
+    func run(_ work: @escaping Delivery) async {
+        await enqueue { work }.value
     }
 }

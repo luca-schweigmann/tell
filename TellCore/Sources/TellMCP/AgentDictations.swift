@@ -1,4 +1,5 @@
 import Foundation
+import SQLite3
 import TellCore
 import TellMeetings
 
@@ -6,7 +7,7 @@ import TellMeetings
 /// Freigabe und dieselben Filter durchsetzen. Standard aus: erst `"dictations": true` in `mcp-access.json` gibt ihn frei.
 /// Dann fallen Diktate aus geschützten Apps und solche, die Kunde oder ein eigenes Lokal-Label nennen, immer heraus.
 public enum AgentDictations {
-    public static let offHint = "Diktatverlauf für Agents ist aus. Einschalten in Tell unter Datenschutz & Geräte, Geräte & Verbindungen. Diktate tragen kein eigenes Datenschutzprofil, gefiltert wird nur nach ausgeschlossenen Apps, dem Wort Kunde und eigenen Lokal-Labels."
+    public static let offHint = "Diktatverlauf für Agents ist aus. Einschalten in Tell unter Datenschutz & Geräte, Geräte & Verbindungen. Im Modus „Nur auf diesem Gerät“ bleibt der Verlauf für Agents gesperrt. Diktate haben kein eigenes Datenschutzprofil."
 
     public typealias TimeRange = DictationHistory.TimeRange
 
@@ -19,7 +20,7 @@ public enum AgentDictations {
     /// Ein Datum ohne Uhrzeit gilt in UTC; als `until` schließt es den ganzen Tag ein. Alles andere: nil.
     static func bound(_ raw: String, isUntil: Bool, now: Date = Date()) -> MCPValidation.DateBound? {
         let s = MCPValidation.trim(raw)
-        if let m = s.wholeMatch(of: /^(\d{1,5})([mhdwMHDW])$/), let n = Double(m.1), n >= 1 {
+        if let m = s.wholeMatch(of: #/^(\d{1,5})([mhdwMHDW])$/#), let n = Double(m.1), n >= 1 {
             let unit: Double = switch m.2.lowercased() { case "m": 60; case "h": 3600; case "d": 86_400; default: 604_800 }
             return MCPValidation.DateBound(date: now.addingTimeInterval(-n * unit), exclusive: false)
         }
@@ -54,8 +55,11 @@ public enum AgentDictations {
         }
 
         func blocks(_ row: DictationHistory.Row) -> Bool {
-            if apps.contains((row.app ?? "").lowercased()) { return true }
-            return [row.raw, row.text, row.corrected].compactMap { $0 }.contains(where: isProtected)
+            blocks(app: row.app, variants: [row.raw, row.text, row.corrected])
+        }
+
+        func blocks(app: String?, variants: [String?]) -> Bool {
+            apps.contains((app ?? "").lowercased()) || variants.compactMap { $0 }.contains(where: isProtected)
         }
 
         func isProtected(_ text: String) -> Bool {
@@ -67,8 +71,9 @@ public enum AgentDictations {
     /// Antwort für `tell_search_dictations` und `tell history --json` (ohne `ok`). `fetch` wird nur bei erteilter Freigabe
     /// aufgerufen, ohne sie bleibt die Datenbank ungelesen.
     public static func search(access: MCPAccessSettings, query rawQuery: String, range: DictationHistory.TimeRange, limit rawLimit: Int,
-                              fetch: (String, DictationHistory.TimeRange, Int) -> [DictationHistory.Row]) -> [String: Any] {
-        guard access.dictations else {
+                              privacy: AgentPrivacy = AgentPrivacy(), app: String? = nil, type: String? = nil,
+                              historyURL: URL? = nil, fetch: (String, DictationHistory.TimeRange, Int) -> [DictationHistory.Row]) -> [String: Any] {
+        guard access.dictations, !privacy.deviceOnly else {
             return ["enabled": false, "count": 0, "dictations": [[String: Any]](), "hint": offHint]
         }
         let query = MCPValidation.trim(rawQuery)
@@ -77,20 +82,35 @@ public enum AgentDictations {
         let shield = ProtectionFilter(access: access)
         let iso = ISO8601DateFormatter()
         var out: [[String: Any]] = []
-        // SQL grob über das erste Wort und den Zeitraum, danach streng filtern (alle Wörter ohne Akzente, keine geschützten
-        // Einträge, Zeitraum erneut, falls eine Quelle ihn nicht selbst anwendet)
-        let first = query.split(whereSeparator: \.isWhitespace).first.map(String.init) ?? ""
-        for row in fetch(first, range, 2000) {
-            guard range.contains(row.ts) else { continue }
-            let text = (row.corrected ?? row.text ?? row.raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !text.isEmpty, !shield.blocks(row) else { continue }
-            let folded = MeetingSearch.fold(text)
-            guard words.allSatisfy(folded.contains) else { continue }
-            var d: [String: Any] = ["id": row.id, "at": iso.string(from: Date(timeIntervalSince1970: row.ts)), "text": text]
-            if let app = row.app { d["app"] = app }
-            if let mode = row.mode { d["mode"] = mode }
+        func consider(_ item: Candidate) {
+            let id = AgentPrivacy.historyID(item.id, item.ts)
+            let kind = privacy.appShots[item.id] == item.ts || item.mode == "appshot" ? "appshot" : "dictation"
+            guard item.ts.isFinite, range.contains(item.ts), privacy.permitsHistory(id),
+                  app == nil || app?.lowercased() == item.app?.lowercased(), type == nil || type == kind else { return }
+            let text = (item.corrected ?? item.text ?? item.raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty, !shield.blocks(app: item.app, variants: [item.raw, item.text, item.corrected]) else { return }
+            if !words.isEmpty {
+                let folded = MeetingSearch.fold(text)
+                guard words.allSatisfy(folded.contains) else { return }
+            }
+            var d: [String: Any] = ["id": item.id, "item_id": "\(kind)/\(id)", "type": kind, "at_unix": item.ts,
+                                    "at": iso.string(from: Date(timeIntervalSince1970: item.ts)), "text": text]
+            if let app = item.app { d["app"] = app }
+            if let mode = item.mode { d["mode"] = mode }
             out.append(d)
-            if out.count >= limit { break }
+        }
+        if let historyURL {
+            scan(historyURL, range: range, app: app) { row in
+                consider(row)
+                return out.count < limit
+            }
+        } else {
+            // Injizierte Verlaufslieferanten (z. B. In-Memory-Tests).
+            for row in fetch("", range, Int.max).sorted(by: { $0.ts == $1.ts ? $0.id > $1.id : $0.ts > $1.ts }) {
+                consider(Candidate(id: row.id, ts: row.ts, app: row.app, mode: row.mode,
+                                   raw: row.raw, text: row.text, corrected: row.corrected))
+                if out.count == limit { break }
+            }
         }
         var result: [String: Any] = ["enabled": true, "count": out.count, "dictations": out]
         if !query.isEmpty { result["query"] = query }
@@ -101,11 +121,50 @@ public enum AgentDictations {
 
     /// CLI: nur lesen. Gleiche Freigabe (`<home>/mcp-access.json`) wie der MCP-Server, ohne vorhandenen Verlauf wird nie eine
     /// Datenbank angelegt.
-    public static func search(home: URL, query: String, range: DictationHistory.TimeRange, limit: Int) -> [String: Any] {
+    public static func search(home: URL, query: String, range: DictationHistory.TimeRange, limit: Int, app: String? = nil) -> [String: Any] {
         let access = MCPAccessSettings.load(from: home.appendingPathComponent(MCPAccessSettings.fileName))
-        let history = DictationHistory(url: home.appendingPathComponent("data/history.db"))
-        return search(access: access, query: query, range: range, limit: limit) { q, r, n in
-            FileManager.default.fileExists(atPath: history.url.path) ? history.search(q, range: r, limit: n) : []
+        return search(access: access, query: query, range: range, limit: limit,
+                      privacy: AgentPrivacyStore(home: home).load(), app: app,
+                      historyURL: home.appendingPathComponent("data/history.db")) { _, _, _ in [] }
+    }
+
+    private struct Candidate {
+        let id: Int
+        let ts: Double
+        let app, mode, raw, text, corrected: String?
+    }
+
+    /// Die normale History öffnet schreibbar und legt Tabellen an. Agenten bekommen
+    /// einen reinen Lesecursor. Erst Zeitraum/App in SQL, dann Akzente und Schutz je
+    /// Zeile prüfen, bis das Limit erreicht ist. Keine feste Grenze für ältere Treffer.
+    private static func scan(_ url: URL, range: TimeRange, app: String?, visit: (Candidate) -> Bool) {
+        var db: OpaquePointer?
+        defer { if let db { sqlite3_close_v2(db) } }
+        guard sqlite3_open_v2(url.path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK else { return }
+        let until = range.untilExclusive ? "<" : "<="
+        let sql = """
+            SELECT id,ts,app,mode,raw,text,corrected FROM dictations
+            WHERE (?1 IS NULL OR ts >= ?1) AND (?2 IS NULL OR ts \(until) ?2)
+              AND (?3 IS NULL OR app = ?3 COLLATE NOCASE)
+            ORDER BY ts DESC, id DESC
+            """
+        var statement: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else { return }
+        defer { sqlite3_finalize(statement) }
+        if let since = range.since { sqlite3_bind_double(statement, 1, since.timeIntervalSince1970) }
+        if let until = range.until { sqlite3_bind_double(statement, 2, until.timeIntervalSince1970) }
+        if let app {
+            guard sqlite3_bind_text(statement, 3, app, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self)) == SQLITE_OK else { return }
+        }
+        func string(_ i: Int32) -> String? {
+            guard let p = sqlite3_column_text(statement, i) else { return nil }
+            let bytes = UnsafeBufferPointer(start: p, count: Int(sqlite3_column_bytes(statement, i)))
+            return String(decoding: bytes, as: UTF8.self)
+        }
+        while sqlite3_step(statement) == SQLITE_ROW {
+            let item = Candidate(id: Int(sqlite3_column_int64(statement, 0)), ts: sqlite3_column_double(statement, 1),
+                                 app: string(2), mode: string(3), raw: string(4), text: string(5), corrected: string(6))
+            if !visit(item) { break }
         }
     }
 }

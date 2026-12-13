@@ -1,6 +1,7 @@
 import Foundation
 import TellCore
 import TellSync
+import TellMCP
 
 /// Geräte-Sync für Wörterbuch, Snippets und Standard-Meetings (opt-in, Standard aus). Ende-zu-Ende verschlüsselt über
 /// `TellSync` (D-017). Meetings kommen aus `<home>/data/tell.db` (nur Standard); `tell-protected.db` daneben (POINT,
@@ -38,6 +39,21 @@ final class DeviceSync: ObservableObject {
     nonisolated static let relayOverrideKey = "TELL_RELAY_URL"
 
     let store: TellSyncStore
+    let privacy: AgentPrivacyStore
+    @Published private(set) var deviceOnly: Bool
+
+    func setDeviceOnly(_ on: Bool) throws {
+        try privacy.update { $0.deviceOnly = on }
+        deviceOnly = on
+        if on {
+            cancelSync()
+            stopListener()
+            phase = .off
+        } else {
+            phase = isEnabled ? .idle : .off
+            start()
+        }
+    }
     /// eigener Sync-Ordner (BYO). nil = keiner. Selftests setzen einen Temp-Ordner.
     let folderURL: URL?
     private let defaults: UserDefaults
@@ -73,7 +89,11 @@ final class DeviceSync: ObservableObject {
     init(home: URL = SuperWisprHome.url, folder: URL?? = nil, relay: URL?? = nil,
          relayClient: any SyncHTTPClient = URLSessionHTTPClient(), device: String = SnippetStore.localDevice,
          defaults: UserDefaults = .standard, glossary: LocalGlossaryStore = .shared, snippets: SnippetStore = .shared) {
-        store = TellSyncStore(dir: home.appendingPathComponent("sync", isDirectory: true), device: device)
+        let policy = AgentPrivacyStore(home: home)
+        privacy = policy
+        deviceOnly = policy.load().deviceOnly
+        store = TellSyncStore(dir: home.appendingPathComponent("sync", isDirectory: true), device: device,
+                              deviceOnly: { policy.load().deviceOnly })
         databaseDir = home.appendingPathComponent("data", isDirectory: true)
         self.defaults = defaults
         folderURL = folder ?? Self.defaultFolder(defaults: defaults)
@@ -82,7 +102,7 @@ final class DeviceSync: ObservableObject {
         self.glossary = glossary
         self.snippets = snippets
         lanEnabled = defaults.bool(forKey: Self.lanKey)
-        phase = store.isEnabled ? .idle : .off
+        phase = !deviceOnly && store.isEnabled ? .idle : .off
     }
 
     /// eigener Ordner: `SUPERWISPR_SYNC_FOLDER` (Tests) oder Einstellung. Nie automatisch iCloud Drive.
@@ -158,6 +178,7 @@ final class DeviceSync: ObservableObject {
     }
 
     private func enable(key: SyncKey, relay: URL?) async -> EnableError? {
+        guard !deviceOnly else { return .failed("Nur auf diesem Gerät") }
         guard !isEnabled else { return nil }
         do { try store.enable(key: key) } catch { return .failed(error.localizedDescription) }
         if let relay { setRelay(relay) }
@@ -177,12 +198,13 @@ final class DeviceSync: ObservableObject {
     /// „Sync-Key wechseln“ (Gerät entfernen): neuer Tresor mit allen Einträgen, alter Tresor wird auf allen Transporten
     /// geleert. Andere Geräte koppeln danach mit den neuen Wörtern. Rückgabe: die neuen 12 Wörter.
     func rotateKey() async -> String? {
-        guard isEnabled else { return nil }
+        guard !deviceOnly, isEnabled else { return nil }
         cancelSync()
         stopListener()
         let old: SyncKey
         do { old = try store.rotateKey() } catch { phase = .failed(error.localizedDescription); return nil }
-        for r in remotes(for: old) { _ = try? await SyncReplicator.wipe(r.transport) }
+        for r in remotes(for: old) { try? await store.wipeAfterRotation(r.transport) }
+        guard !deviceOnly else { return phrase }
         phase = .idle
         updateListener()
         await syncNow()
@@ -209,7 +231,7 @@ final class DeviceSync: ObservableObject {
 
     /// App-Start: nur wenn eingeschaltet (sonst passiert nichts, auch kein Listener)
     func start() {
-        guard isEnabled else { return }
+        guard !deviceOnly, isEnabled else { return }
         updateListener()
         scheduleSync(after: 2)
     }
@@ -217,7 +239,7 @@ final class DeviceSync: ObservableObject {
     /// Mac aufgewacht: einmal holen, was die anderen Geräte in der Zwischenzeit geändert haben (WLAN braucht ein paar
     /// Sekunden nach dem Aufwachen)
     func syncAfterWake() {
-        guard isEnabled else { return }
+        guard !deviceOnly, isEnabled else { return }
         scheduleSync(after: 5)
     }
 
@@ -229,6 +251,7 @@ final class DeviceSync: ObservableObject {
     }
 
     func remotes(for key: SyncKey) -> [(id: String, transport: any SyncTransport)] {
+        guard !deviceOnly else { return [] }
         var out: [(id: String, transport: any SyncTransport)] = []
         if let relayURL { out.append(("relay", TellRelayTransport(baseURL: relayURL, key: key, client: relayClient))) }
         if let folderURL { out.append(("folder", BYOStorageTransport(.folder(Self.folderTransportURL(folderURL, key: key))))) }
@@ -239,7 +262,7 @@ final class DeviceSync: ObservableObject {
 
     /// nach lokalen Änderungen gebündelt abgleichen
     func scheduleSync(after seconds: Double = 3) {
-        guard isEnabled else { return }
+        guard !deviceOnly, isEnabled else { return }
         pending?.cancel()
         pending = Task { [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
@@ -269,7 +292,7 @@ final class DeviceSync: ObservableObject {
     /// Ein voller Durchgang: lokalen Stand buchen, Relay/Ordner und (falls an) WLAN-Peers, Ergebnis lokal anwenden.
     @discardableResult
     func syncNow(beforeTransfer: (@Sendable () async -> Void)? = nil) async -> Outcome? {
-        guard let key = store.key(), inFlight == nil else { return nil }
+        guard !deviceOnly, let key = store.key(), inFlight == nil else { return nil }
         phase = .syncing
         let local: SyncSnapshot
         let staged: TellSyncStore.Round
@@ -404,6 +427,7 @@ final class DeviceSync: ObservableObject {
     }
 
     var statusLine: String {
+        if deviceOnly { return "Nur auf diesem Gerät. Sync pausiert." }
         switch phase {
         case .off:
             if needsRepairing { return "Neu koppeln: Tell Sync nutzt jetzt 12 Wörter statt Passphrase und iCloud." }
@@ -419,7 +443,7 @@ final class DeviceSync: ObservableObject {
     // MARK: WLAN-Listener (nur wenn eingeschaltet und gewünscht)
 
     private func updateListener() {
-        guard isEnabled, lanEnabled, let key = store.key() else { stopListener(); return }
+        guard !deviceOnly, isEnabled, lanEnabled, let key = store.key() else { stopListener(); return }
         guard server == nil else { return }
         let s = BonjourSyncServer(key: key, mirror: store.blobs)
         server = s

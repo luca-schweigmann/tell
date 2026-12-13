@@ -19,9 +19,13 @@ enum TellAppIconSource {
     @MainActor static var bundleIcon: NSImage? { inBundle ? NSApplication.shared.applicationIconImage : nil }
 
     /// Master-PNG aus dem Checkout (einmal geladen)
-    @MainActor static let master: NSImage? = SelfTestRepoRoot.app.flatMap {
+    #if DEBUG || TELL_DEV
+    @MainActor static let master: NSImage? = DevCheckout.app.flatMap {
         NSImage(contentsOf: $0.appendingPathComponent(masterPath))
     }
+    #else
+    @MainActor static let master: NSImage? = nil
+    #endif
 }
 
 /// Anzeige des echten App-Icons in einer quadratischen Rasterfläche `size` (wie Finder und Dock). Jeder Pfad skaliert

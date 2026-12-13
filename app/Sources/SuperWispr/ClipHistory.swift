@@ -3,72 +3,11 @@ import AVKit
 import SwiftUI
 import TellClips
 import TellCore
-
-// MARK: - Verlauf mit Clips (D-012): Clips stehen zwischen den Diktaten ihres Tages, neueste zuerst
-
-/// Ein Eintrag im Verlauf: Diktat oder Clip
-enum HistoryEntry: Identifiable, Equatable {
-    case dictation(HistoryItem)
-    case clip(ClipPackage)
-
-    var id: String {
-        switch self {
-        case .dictation(let item): "d\(item.id)"
-        case .clip(let clip): "c\(clip.id.uuidString)"
-        }
-    }
-
-    var ts: TimeInterval? {
-        switch self {
-        case .dictation(let item): item.ts
-        case .clip(let clip): clip.manifest.createdAt.timeIntervalSince1970
-        }
-    }
-
-    static func == (a: HistoryEntry, b: HistoryEntry) -> Bool {
-        switch (a, b) {
-        case (.dictation(let x), .dictation(let y)): x.id == y.id && x.ts == y.ts && x.text == y.text && x.corrected == y.corrected
-        case (.clip(let x), .clip(let y)): x == y
-        default: false
-        }
-    }
-}
-
-struct HistoryTimelineDay: Identifiable, Equatable {
-    var id: String
-    var title: String
-    var entries: [HistoryEntry]
-
-    /// Diktate behalten die Reihenfolge der Quelle; Clips sortieren sich nach Zeit dazwischen, eigene Tage entstehen bei Bedarf
-    static func days(items: [HistoryItem], clips: [ClipPackage], now: Date = Date(), calendar: Calendar = .current) -> [HistoryTimelineDay] {
-        let all = (items.map(HistoryEntry.dictation) + clips.map(HistoryEntry.clip)).enumerated().sorted { a, b in
-            switch (a.element.ts, b.element.ts) {
-            case (let x?, let y?) where x != y: x > y
-            case (nil, _?): false
-            case (_?, nil): true
-            default: a.offset < b.offset
-            }
-        }.map(\.element)
-        var days: [HistoryTimelineDay] = []
-        for entry in all {
-            let key: String, title: String
-            if let ts = entry.ts {
-                let d = Date(timeIntervalSince1970: ts)
-                key = "\(Int(calendar.startOfDay(for: d).timeIntervalSince1970))"
-                title = HistoryDay.title(for: d, now: now, calendar: calendar)
-            } else {
-                key = "ohne-zeit"; title = "Früher"
-            }
-            if let i = days.firstIndex(where: { $0.id == key }) { days[i].entries.append(entry) }
-            else { days.append(HistoryTimelineDay(id: key, title: title, entries: [entry])) }
-        }
-        return days
-    }
-}
+import TellMCP
 
 // MARK: Zeile
 
-/// Clip-Zeile: Vorschaubild, Titel, Länge und Quelle, rechts die Uhrzeit. POINT und Kunde tragen ein Schloss.
+/// Video-Zeile: Vorschaubild, Titel, Länge und Quelle, rechts die Uhrzeit. POINT und Kunde tragen ein Schloss.
 struct ClipRow: View {
     let clip: ClipPackage
     var expanded: Bool
@@ -121,7 +60,7 @@ struct ClipRow: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("\(m.displayTitle), Clip, \(ClipManifest.durationText(m.trim.length))")
+            .accessibilityLabel("\(m.displayTitle), Video, \(ClipManifest.durationText(m.trim.length))")
             .accessibilityHint(expanded ? "Zuklappen" : "Vorschau und Schnitt öffnen")
             if expanded {
                 ClipDetail(clip: clip, store: store, onChanged: onChanged)
@@ -139,7 +78,7 @@ struct ClipRow: View {
             Button("Im Finder zeigen") { NSWorkspace.shared.activateFileViewerSelecting([clip.videoURL]) }
             Button("Löschen", role: .destructive) { deleteClip() }
         }
-        .alert("Clip nicht gelöscht", isPresented: Binding(get: { deleteError != nil }, set: { if !$0 { deleteError = nil } })) {
+        .alert("Video nicht gelöscht", isPresented: Binding(get: { deleteError != nil }, set: { if !$0 { deleteError = nil } })) {
             Button("OK", role: .cancel) {}
         } message: {
             Text(deleteError ?? "")
@@ -161,7 +100,7 @@ struct ClipRow: View {
     }
 
     static func deleteFailure(_ error: Error) -> String {
-        "Der öffentliche Link ließ sich nicht widerrufen, deshalb bleibt der Clip samt Link erhalten. \(error) "
+        "Der öffentliche Link ließ sich nicht widerrufen, deshalb bleibt das Video samt Link erhalten. \(error) "
             + "Später erneut löschen."
     }
 
@@ -204,6 +143,7 @@ struct ClipDetail: View {
     @State private var studioStyle: ClipStudioStyle
     @State private var player: AVPlayer?
     @State private var handingOff = false
+    @State private var granted = false
     /// Ergebnis von „An Coding-Agent“ (ruhige Zeile unter den Aktionen)
     @State private var agentStatus: String?
     @State private var sharing = false
@@ -300,11 +240,6 @@ struct ClipDetail: View {
 
     private var actions: some View {
         HStack(spacing: DS.Clip.gap) {
-            Button {
-                NSWorkspace.shared.activateFileViewerSelecting([clip.videoURL])
-            } label: {
-                Label("Im Finder zeigen", systemImage: "folder")
-            }
             if clip.allows(.shareSheet) {
                 Button(action: share) {
                     Label(sharing ? "Bereite vor …" : "Teilen", systemImage: "square.and.arrow.up")
@@ -327,8 +262,9 @@ struct ClipDetail: View {
                     Label(handingOff ? "Bereite vor …" : "An Coding-Agent", systemImage: "arrow.up.forward.app")
                 }
                 .disabled(handingOff)
-                .help("Schlüsselbild mit Markierung, wörtliches Zitat und Clip-Adresse in die Zwischenablage und in den zuletzt aktiven Coding-Agent")
+                .help("Schlüsselbild mit Markierung, wörtliches Zitat und Adresse des Videos in die Zwischenablage und in den zuletzt aktiven Coding-Agent")
             }
+            moreMenu
             if !clip.allows(.shareSheet) {
                 Label("\(m.profile.unifiedTitle), bleibt auf diesem Mac", systemImage: "lock.fill")
                     .font(DS.Typo.rowSubtitle)
@@ -338,6 +274,32 @@ struct ClipDetail: View {
             Spacer(minLength: DS.Clip.gap)
         }
         .controlSize(.small)
+        .lineLimit(1)
+    }
+
+    /// Selteneres hinter „Mehr“, damit die Aktionszeile auch im schmalen Fenster ganz lesbar bleibt
+    private var moreMenu: some View {
+        Menu {
+            Button("Im Finder zeigen") { NSWorkspace.shared.activateFileViewerSelecting([clip.videoURL]) }
+            if clip.allows(.mcp) {
+                Button(granted ? "Agent-Zugriff widerrufen" : "Für Agents freigeben") {
+                    do {
+                        try AgentPrivacyStore().update {
+                            if granted { $0.clips.remove(clip.id) } else { $0.clips.insert(clip.id) }
+                        }
+                        granted.toggle()
+                    } catch { shareError = "Agent-Zugriff konnte nicht geändert werden." }
+                }
+            }
+        } label: {
+            Label("Mehr", systemImage: "ellipsis")
+                .labelStyle(.iconOnly)
+        }
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help("Mehr Aktionen")
+        .accessibilityLabel("Mehr Aktionen")
+        .onAppear { granted = clip.allows(.mcp) && AgentPrivacyStore().load().clips.contains(clip.id) }
     }
 
     /// Wie geteilt wird: Look (Original oder Studio-Fläche) und Auto-Zoom. Das Original bleibt immer unverändert.
@@ -360,12 +322,12 @@ struct ClipDetail: View {
                 }
                 Spacer(minLength: DS.Clip.gap)
                 if m.source.includesScreen {
-                    Toggle("Auto-Zoom auf Klicks", isOn: $autoZoom)
+                    Toggle("Auto-Zoom", isOn: $autoZoom)
                         .toggleStyle(.switch)
                         .controlSize(.mini)
                         .font(DS.Typo.rowSubtitle)
                         .disabled(m.clicks.isEmpty)
-                        .help(m.clicks.isEmpty ? "Keine Klicks im Clip" : "Beim Teilen sanft auf jeden Klick zoomen")
+                        .help(m.clicks.isEmpty ? "Keine Klicks im Video" : "Beim Teilen sanft auf jeden Klick zoomen")
                         .onChange(of: autoZoom) { _, on in save { $0.manifest.autoZoomOnClick = on } }
                 }
             }
@@ -377,6 +339,7 @@ struct ClipDetail: View {
     /// wenn eingeschaltet, per ⌘V in den zuletzt aktiven Coding-Agent. POINT/Kunde erreichen das nie (Knopf fehlt,
     /// `ClipAgentHandoff` prüft Speicher und Platte).
     private func handOff() {
+        guard !AgentPrivacyStore().load().deviceOnly else { shareError = "Nur auf diesem Gerät ist aktiv."; return }
         guard clip.allows(.agentComposer), !handingOff else { return }
         handingOff = true
         agentStatus = nil
@@ -401,6 +364,7 @@ struct ClipDetail: View {
 
     /// Link aus dem aktuellen Ausschnitt (Trim, Auto-Zoom) erstellen; gesperrte Profile erreichen das nie
     private func createLink() {
+        guard !AgentPrivacyStore().load().deviceOnly else { shareError = "Nur auf diesem Gerät ist aktiv."; return }
         var pkg = clip
         pkg.manifest.trim = trim
         pkg.manifest.autoZoomOnClick = autoZoom
@@ -462,6 +426,7 @@ struct ClipDetail: View {
 
     /// Teilen: share.mp4 aus Trim (und Auto-Zoom) erzeugen, dann das System-Teilen-Menü. Gesperrte Profile erreichen das nie.
     private func share() {
+        guard !AgentPrivacyStore().load().deviceOnly else { shareError = "Nur auf diesem Gerät ist aktiv."; return }
         guard clip.allows(.shareSheet) else { return }
         sharing = true
         shareError = nil

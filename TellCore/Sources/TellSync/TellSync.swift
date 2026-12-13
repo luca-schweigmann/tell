@@ -280,7 +280,7 @@ public struct SyncReplica: Codable, Sendable {
     /// Profile, deren Inhalte nie einen Transport betreten
     public static func isSyncable(_ p: MeetingPrivacyProfile?) -> Bool {
         guard let p else { return true }
-        return p.capabilities.cloudLLM != .never
+        return !p.capabilities.networkAllowlist.isEmpty && p.capabilities.cloudLLM != .never
     }
 
     public enum Refusal: Error, Equatable { case protectedProfile, clockExhausted }

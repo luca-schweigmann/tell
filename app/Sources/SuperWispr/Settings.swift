@@ -73,7 +73,13 @@ final class Settings: ObservableObject {
     @Published var preRoll: AudioCapture.PreRoll { didSet { if !isReloading { d.set(preRoll.rawValue, forKey: "preRoll") } } }
     @Published var vocabularyBoost: Bool { didSet { if !isReloading { d.set(vocabularyBoost, forKey: "vocabularyBoost") } } }
     /// Erkennung: Parakeet oder Cohere 2.0 Nano. Nie gewählt: Cohere, sobald ein Cohere-Modell auf der Platte liegt.
-    @Published var asrEngine: ASREngine { didSet { if !isReloading { d.set(asrEngine.rawValue, forKey: ASREngine.defaultsKey) } } }
+    private(set) var asrChoiceID = UUID()
+    @Published var asrEngine: ASREngine {
+        didSet {
+            asrChoiceID = UUID()
+            if !isReloading { d.set(asrEngine.rawValue, forKey: ASREngine.defaultsKey) }
+        }
+    }
     /// Nur Cohere: bereinigt (Standard) oder wörtlich
     @Published var cohereMode: CohereTranscriptMode { didSet { if !isReloading { d.set(cohereMode.rawValue, forKey: CohereTranscriptMode.defaultsKey) } } }
     /// Nur Cohere: automatisch (Standard) oder feste Sprache
@@ -119,6 +125,8 @@ final class Settings: ObservableObject {
     /// Text direkt per Bedienungshilfen (`AXSelectedText`) einsetzen statt Zwischenablage + ⌘V (nur native Felder mit
     /// Rücklese-Prüfung, sonst ⌘V). Standard aus: Lucas Raycast-Verlauf (`keepInClipboard`) bleibt unberührt.
     @Published var directAXInsert: Bool { didSet { if !isReloading { d.set(directAXInsert, forKey: "directAXInsert") } } }
+    /// Experiment: Pfeil schießt an die Einfügestelle (`ArrowShot`), Standard aus
+    @Published var arrowShot: Bool { didSet { if !isReloading { d.set(arrowShot, forKey: "arrowShot") } } }
     /// Inkognito: kein Verlauf, keine gesicherte Aufnahme, kein Auto-Lernen, kein Daemon, Einfügen ohne Spur in der
     /// Zwischenablage (Direct AX, sonst Transient + Concealed und Wiederherstellen)
     @Published var incognitoMode: Bool { didSet { if !isReloading { d.set(incognitoMode, forKey: "incognitoMode") } } }
@@ -218,6 +226,7 @@ final class Settings: ObservableObject {
         // Neue Schlüssel: fehlen sie (bestehende Installation), gilt der Standard; nichts Bestehendes wird überschrieben
         polishEngine = PolishEngine(rawValue: d.string(forKey: "polishEngine") ?? "") ?? .auto
         directAXInsert = d.object(forKey: "directAXInsert") as? Bool ?? false
+        arrowShot = d.object(forKey: "arrowShot") as? Bool ?? false
         incognitoMode = d.object(forKey: "incognitoMode") as? Bool ?? false
         excludedApps = (d.array(forKey: "excludedApps") as? [String]) ?? Settings.defaultExcludedApps
         customLocalLabels = (d.array(forKey: "customLocalLabels") as? [String]) ?? []
@@ -274,6 +283,7 @@ final class Settings: ObservableObject {
         take("t3SendDirectly", \.t3SendDirectly)
         take("polishEngine", \.polishEngine)
         take("directAXInsert", \.directAXInsert)
+        take("arrowShot", \.arrowShot)
         take("incognitoMode", \.incognitoMode)
         take("excludedApps", \.excludedApps)
         take("customLocalLabels", \.customLocalLabels)

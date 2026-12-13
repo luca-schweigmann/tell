@@ -64,8 +64,10 @@ struct TellSyncStoreTests {
         try mac.enable(key: key)
         // zweites Gerät koppelt mit den 12 Wörtern; ein vertauschtes Wort scheitert an der Prüfsumme
         try phone.enable(key: try SyncKey(phrase: key.phrase))
-        var swapped = key.words; swapped.swapAt(0, 11)
-        if swapped != key.words { #expect(throws: SyncKey.Failure.self) { try SyncKey(words: swapped) } }
+        // Vier Prüfbits erkennen nicht jeden Tausch. Dieser feste BIP39-Vektor scheitert sicher.
+        var swapped = try SyncKey(rootData: Data(count: SyncKey.rootBytes)).words
+        swapped.swapAt(0, 11)
+        #expect(throws: SyncKey.Failure.checksum) { try SyncKey(words: swapped) }
 
         let (m1, c1) = try await roundTrip(mac, sample(), cloud)
         #expect(m1.staged.refused == 2 && c1.pushed == 1)

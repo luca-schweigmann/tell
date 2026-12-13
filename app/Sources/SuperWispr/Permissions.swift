@@ -132,12 +132,14 @@ final class PermissionsModel: ObservableObject {
 /// Tell-Marke (Apfel mit Pfeil) für helle und dunkle Flächen: Pfeil in Textfarbe, Apfel in Signal Vermilion.
 struct TellLogo: View {
     var size: CGFloat = 32
+    /// false = Apfel in Schriftfarbe: Vermilion bleibt dem Zuhören vorbehalten
+    var accent = true
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {
         let ink = (scheme == .dark ? NSColor.white : NSColor.black).withAlphaComponent(0.88).cgColor
         Canvas { ctx, _ in
-            ctx.withCGContext { cg in TellMark.draw(in: cg, unit: size / 18, ink: ink, apple: DS.vermilionNS.cgColor) }
+            ctx.withCGContext { cg in TellMark.draw(in: cg, unit: size / 18, ink: ink, apple: accent ? DS.vermilionNS.cgColor : ink) }
         }
         .frame(width: size, height: size)
         .accessibilityHidden(true)
@@ -237,7 +239,6 @@ final class PermissionsWindowController: NSObject, NSWindowDelegate {
         if window?.isVisible != true {
             let start = OnboardingStep.start(mic: model.mic == .authorized, accessibility: model.accessibility)
             flow.flow.go(to: start)
-            state.onMicLive(start == .welcome && model.mic == .authorized)
         }
         model.startPolling()
         NSApp.activate()
@@ -249,13 +250,28 @@ final class PermissionsWindowController: NSObject, NSWindowDelegate {
         window?.close()
     }
 
+    func beginTestField(_ id: Int) {
+        guard window?.isKeyWindow == true, flow.flow.step == .key else { return }
+        flow.testField.begin(id)
+    }
+
+    func confirmTestField(_ id: Int, inserted: String, latency: Int) {
+        guard window?.isKeyWindow == true, flow.flow.step == .key else { return }
+        flow.testField.confirm(id, inserted: inserted, latency: latency)
+    }
+
+    func windowDidResignKey(_ notification: Notification) {
+        boundState?.firstSentence.reset()
+    }
+
     func windowWillClose(_ notification: Notification) {
         stopActiveTasks()
     }
 
     private func stopActiveTasks() {
         model.stopPolling()
-        boundState?.onMicLive(false)
+        flow.testField = OnboardingTestField()
+        boundState?.firstSentence.reset()
         flow.mouseRecordID = nil
         if flow.recordingMouse {
             flow.recordingMouse = false

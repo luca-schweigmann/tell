@@ -198,6 +198,10 @@ public final class TrackMeter: @unchecked Sendable {
     private let lock = NSLock()
     private let started: Double
     private var lastFrame: Double?
+    // Meeting-Uhr der Samples, unabhängig von der Ankunftszeit des Callbacks.
+    private var sampleEnd: Double?
+    private var interruptionReported = false
+    private var interruptions: [(start: Double, end: Double)] = []
     private var lastAudible: Double?
     private var runStart: Double?
     private var lastWindowZeros = true
@@ -209,7 +213,7 @@ public final class TrackMeter: @unchecked Sendable {
     public init(startedAt: Double) { started = startedAt }
 
     /// Vom Audio-Thread: `now` = monotone Sekunde beim Eintreffen.
-    public func record(_ s: [Int16], now: Double) {
+    public func record(_ s: [Int16], now: Double, t: Double? = nil) {
         guard !s.isEmpty else { return }
         let win = 1_600   // 100 ms @ 16 kHz
         var audible = false, zeros = true, pk: Float = 0, audibleCount = 0
@@ -227,6 +231,13 @@ public final class TrackMeter: @unchecked Sendable {
             i = e
         }
         lock.lock(); defer { lock.unlock() }
+        if let t {
+            if let end = sampleEnd, interruptionReported || t - end >= Self.failAfter {
+                interruptions.append((end, max(t, end)))
+            }
+            interruptionReported = false
+            sampleEnd = t + Double(s.count) / AudioTimeline.rate
+        }
         frames += s.count
         audibleFrames += audibleCount
         peak = max(peak, pk)
@@ -258,6 +269,20 @@ public final class TrackMeter: @unchecked Sendable {
         return next
     }
 
+    /// Ein Tap kann ohne Gerätemeldung einfrieren. Auch bei verzögertem Watchdog
+    /// bleiben die Grenzen der fehlenden Frames erhalten. Digitale Stille zählt als Audio.
+    public func takeInterruptions(now: Double) -> [(start: Double, end: Double?)] {
+        lock.withLock {
+            var out: [(start: Double, end: Double?)] = interruptions.map { ($0.start, $0.end) }
+            interruptions.removeAll(keepingCapacity: true)
+            if !interruptionReported, let end = sampleEnd, let lastFrame, now - lastFrame >= Self.failAfter {
+                interruptionReported = true
+                out.append((end, nil))
+            }
+            return out
+        }
+    }
+
     /// Hörbares Signal angekommen (nicht nur Samples). Für `capture-probe` und Tests.
     public var heardSignal: Bool { lock.withLock { audibleFrames > 0 } }
 }
@@ -270,8 +295,9 @@ public final class MeteredSink: TrackSink, @unchecked Sendable {
     public init(_ inner: any TrackSink, meter: TrackMeter, clock: @escaping @Sendable () -> Double) {
         self.inner = inner; self.meter = meter; self.clock = clock
     }
+    public func routeChanged() { inner.routeChanged() }
     public func append(_ samples: [Int16], t: Double) {
-        meter.record(samples, now: clock())
+        meter.record(samples, now: clock(), t: t)
         inner.append(samples, t: t)
     }
 }

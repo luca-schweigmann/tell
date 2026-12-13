@@ -62,33 +62,36 @@ public enum MCPLauncher {
         return options
     }
 
-    public static func makeConfig(from options: Options) -> MCPServer.Config {
+    public static func makeConfig(from options: Options, home: URL = TellHome.url) -> MCPServer.Config {
         let archive = options.dir.map { MeetingArchive(dir: URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath, isDirectory: true)) }
-            ?? MeetingArchive()
+            ?? MeetingArchive(dir: home.appendingPathComponent("data/meetings"))
         // langlebiger Prozess: unveränderte `.sealed`-Dateien werden nur einmal entschlüsselt (nur im Speicher)
         let index = MeetingIndex(archive: archive)
-        let history = DictationHistory()
+        let privacy = AgentPrivacyStore(home: home)
         let glossary = LocalGlossaryStore(url: options.glossary.map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath) })
         let shares = options.shares.map { AgentShareStore(url: URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath)) }
-            ?? AgentShareStore()
+            ?? AgentShareStore(url: home.appendingPathComponent("data/meetings/agent-shares.json"))
         let clips = options.clips.map { ClipStore(root: URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath, isDirectory: true), keys: KeychainJournalKey()) }
-            ?? ClipStore.standard
+            ?? ClipStore(root: home.appendingPathComponent("Clips"), keys: KeychainJournalKey())
         let logURL = options.validationLog.map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath) }
             ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/SuperWispr/mcp-validation.jsonl")
-        return MCPServer.Config(includeProtected: options.includeProtected,
-                                meetings: sharedMeetings(index, shares: shares), glossary: { glossary.load() }, shares: shares, clips: { clips.list() },
-                                snippets: { MCPSnippet.load() }, access: { MCPAccessSettings.load() },
-                                dictations: { query, range, limit in
-                                    // nur lesen: ohne vorhandenen Verlauf legt der Server keine Datenbank an
-                                    FileManager.default.fileExists(atPath: history.url.path) ? history.search(query, range: range, limit: limit) : []
-                                },
+        var config = MCPServer.Config(includeProtected: options.includeProtected,
+                                meetings: sharedMeetings(index, shares: shares, privacy: privacy), glossary: { glossary.load() }, shares: shares, clips: { clips.list() },
+                                snippets: { MCPSnippet.load() }, access: { MCPAccessSettings.load(from: home.appendingPathComponent(MCPAccessSettings.fileName)) }, privacy: { privacy.load() },
                                 validationLog: MCPValidationLog(url: logURL))
+        config.historyURL = home.appendingPathComponent("data/history.db")
+        return config
     }
 
-    /// Nur Meetings der Freigabeliste (geteilt oder widerrufen, für `access_revoked`) öffnen: ungeteilte Journale und
-    /// POINT/Kunde (in Tell nie freigebbar) werden gar nicht erst entschlüsselt. Freigabeliste unlesbar: nichts.
-    static func sharedMeetings(_ index: MeetingIndex, shares: AgentShareStore) -> @Sendable () -> [Meeting] {
-        { index.load(only: Set(shares.all().map(\.meetingID))) }
+    /// Nur freigegebene IDs und Widerrufe laden. Im Geräteschutz nur die Journale
+    /// mit Ausschnittfreigabe. Der Index selbst erteilt keine Berechtigung.
+    static func sharedMeetings(_ index: MeetingIndex, shares: AgentShareStore, privacy: AgentPrivacyStore? = nil) -> @Sendable () -> [Meeting] {
+        {
+            let state = privacy?.load() ?? AgentPrivacy()
+            var ids = state.excerptMeetings
+            if !state.deviceOnly { ids.formUnion(shares.all().map(\.meetingID)) }
+            return ids.isEmpty ? [] : index.load(only: ids)
+        }
     }
 
     public static func config(_ args: [String]) -> MCPServer.Config {
@@ -105,11 +108,11 @@ public enum MCPLauncher {
             exit(2)
         }
         if options.showHelp {
-            print("Nutzung: tell-mcp [--include-protected] [--dir <journal>] [--glossary <glossary.json>] [--shares <agent-shares.json>] [--clips <clips-ordner>] [--validation-log <datei>]  (MCP über stdio, nur freigegebene Meetings, Clips ohne Lokal-Profile)")
+            print("Nutzung: tell-mcp [--dir <journal>] [--glossary <glossary.json>] [--shares <agent-shares.json>] [--clips <clips-ordner>] [--validation-log <datei>]  (MCP über stdio, nur freigegebene Einträge und Ausschnitte)")
             return
         }
         let server = MCPServer(config: makeConfig(from: options))
-        FileHandle.standardError.write(Data("tell-mcp \(MCPServer.version) bereit (stdio, nur lesend, nur freigegebene Meetings\(options.includeProtected ? ", Lokal-Profile zugelassen" : ""))\n".utf8))
+        FileHandle.standardError.write(Data("tell-mcp \(MCPServer.version) bereit (stdio, nur lesend, nur freigegebene Meetings)\n".utf8))
         await server.serve()
     }
 }

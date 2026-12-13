@@ -66,7 +66,8 @@ public final class LocalGlossaryStore: Sendable {
     /// bleiben dadurch isoliert).
     public init(url: URL? = nil) { fixedURL = url }
 
-    public var url: URL { fixedURL ?? TellHome.url.appendingPathComponent("data/glossary.json") }
+    public static func url(in home: URL) -> URL { home.appendingPathComponent("data/glossary.json") }
+    public var url: URL { fixedURL ?? Self.url(in: TellHome.url) }
 
     private static func statStamp(for url: URL) -> StatStamp {
         let path = url.path

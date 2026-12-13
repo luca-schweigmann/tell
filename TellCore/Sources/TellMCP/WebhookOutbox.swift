@@ -24,6 +24,7 @@ public final class WebhookOutbox: @unchecked Sendable {
         public var lastError: String?
         public var createdAt: Double
         public var updatedAt: Double
+        public var privacyKey: String? = nil
     }
 
     /// Fällige Zustellung samt Body
@@ -55,16 +56,17 @@ public final class WebhookOutbox: @unchecked Sendable {
     /// Endpunkt existiert (`WebhookDispatcher.emit`).
     @discardableResult
     public func enqueue(id: String, endpointID: String, event: String, resource: String, eventID: String, body: Data,
-                        at now: Date = Date()) -> Bool {
+                        privacyKey: String? = nil, at now: Date = Date()) -> Bool {
         withDB(create: true) { db in
             let sql = "insert or ignore into deliveries (id, endpoint_id, event, resource, event_id, status, attempts, next_attempt_at, "
-                + "created_at, updated_at, body) values (?,?,?,?,?, 'pending', 0, ?, ?, ?, ?)"
+                + "created_at, updated_at, privacy_key, body) values (?,?,?,?,?, 'pending', 0, ?, ?, ?, ?, ?)"
             guard let st = Self.prepare(db, sql) else { return false }
             defer { sqlite3_finalize(st) }
             let t = now.timeIntervalSince1970
             Self.bind(st, 1, id); Self.bind(st, 2, endpointID); Self.bind(st, 3, event); Self.bind(st, 4, resource); Self.bind(st, 5, eventID)
             sqlite3_bind_double(st, 6, t); sqlite3_bind_double(st, 7, t); sqlite3_bind_double(st, 8, t)
-            _ = body.withUnsafeBytes { sqlite3_bind_blob(st, 9, $0.baseAddress, Int32(body.count), Self.transient) }
+            Self.bind(st, 9, privacyKey)
+            _ = body.withUnsafeBytes { sqlite3_bind_blob(st, 10, $0.baseAddress, Int32(body.count), Self.transient) }
             return sqlite3_step(st) == SQLITE_DONE && sqlite3_changes(db) == 1
         } ?? false
     }
@@ -122,8 +124,8 @@ public final class WebhookOutbox: @unchecked Sendable {
             sqlite3_bind_double(st, 1, now.timeIntervalSince1970); sqlite3_bind_int(st, 2, Int32(limit))
             var out: [Due] = []
             while sqlite3_step(st) == SQLITE_ROW {
-                let n = Int(sqlite3_column_bytes(st, 12))
-                let body = n > 0 ? sqlite3_column_blob(st, 12).map { Data(bytes: $0, count: n) } ?? Data() : Data()
+                let n = Int(sqlite3_column_bytes(st, 13))
+                let body = n > 0 ? sqlite3_column_blob(st, 13).map { Data(bytes: $0, count: n) } ?? Data() : Data()
                 out.append(Due(entry: Self.read(st), body: body))
             }
             return out
@@ -165,7 +167,7 @@ public final class WebhookOutbox: @unchecked Sendable {
 
     // MARK: SQLite
 
-    private static let columns = "id, endpoint_id, event, resource, event_id, status, attempts, next_attempt_at, http_code, last_error, created_at, updated_at"
+    private static let columns = "id, endpoint_id, event, resource, event_id, status, attempts, next_attempt_at, http_code, last_error, created_at, updated_at, privacy_key"
     private static let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
     /// `set` ist das SET-Fragment; `bind` bindet dessen `?` ab Index 1, danach kommen `updated_at` und `id`
@@ -203,10 +205,12 @@ public final class WebhookOutbox: @unchecked Sendable {
                 create table if not exists deliveries (
                     id text primary key, endpoint_id text not null, event text not null, resource text not null, event_id text not null,
                     status text not null, attempts integer not null default 0, next_attempt_at real not null, http_code integer,
-                    last_error text, created_at real not null, updated_at real not null, body blob);
+                    last_error text, created_at real not null, updated_at real not null, privacy_key text, body blob);
                 create index if not exists deliveries_due on deliveries (status, next_attempt_at);
                 """
             guard sqlite3_exec(handle, schema, nil, nil, nil) == SQLITE_OK else { sqlite3_close_v2(handle); return nil }
+            // Idempotente Migration bestehender Outbox-Datenbanken ohne privacy_key-Spalte
+            _ = sqlite3_exec(handle, "alter table deliveries add column privacy_key text;", nil, nil, nil)
             if fresh { chmod(path, 0o600) }
             db = handle
             openedPath = path
@@ -237,6 +241,7 @@ public final class WebhookOutbox: @unchecked Sendable {
               eventID: text(st, 4) ?? "", status: Status(rawValue: text(st, 5) ?? "") ?? .dead, attempts: Int(sqlite3_column_int64(st, 6)),
               nextAttemptAt: sqlite3_column_double(st, 7),
               httpCode: sqlite3_column_type(st, 8) == SQLITE_NULL ? nil : Int(sqlite3_column_int64(st, 8)),
-              lastError: text(st, 9), createdAt: sqlite3_column_double(st, 10), updatedAt: sqlite3_column_double(st, 11))
+              lastError: text(st, 9), createdAt: sqlite3_column_double(st, 10), updatedAt: sqlite3_column_double(st, 11),
+              privacyKey: text(st, 12))
     }
 }

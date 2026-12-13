@@ -14,7 +14,7 @@ public enum ContextDisambiguator {
     // 1. Claude / Cloud
     private static let cloudProtected = rx(
         #"(?:\b(?:iCloud|Nextcloud|OwnCloud|SoundCloud|Cloudflare|Schwarz[-\s]?cloud)\b"#
-        + #"|\b(?:Google|AWS|Azure|Oracle|IBM|Alibaba|Lidl|Schwarz)\s+Cloud(?:\s+\w+)?"#
+        + #"|\b(?:Google|Point|AWS|Azure|Oracle|IBM|Alibaba|Lidl|Schwarz)\s+Cloud(?:\s+\w+)?"#
         + #"|\bCloud[-\s]?(?:Speicher\w*|Backup\w*|Sync\w*|Server\w*|Dienst\w*|Anbieter\w*|Daten\w*|Lösung\w*|"#
         + #"Modell\w*|LLM\w*|Computing|Hosting|Infrastruktur\w*|Plattform\w*|Storage|Drive|Infra\w*)\b"#
         + #"|\b(?:in\s+(?:der|die)|aus\s+der|über\s+die|auf\s+der|per)\s+Cloud\b)"#, true)
@@ -31,6 +31,7 @@ public enum ContextDisambiguator {
     private static let peer = #"(?:Codex|Gemini|ChatGPT|OpenAI|Anthropic|Opus|Sonnet|Haiku)"#
     private static let cloudAfterPeer = rx(#"\b("# + peer + #"\s+(?:und|oder|vs\.?|statt|wie|über)\s+)Cloud\b"#)
     private static let cloudBeforePeer = rx(#"\bCloud(\s+(?:und|oder|vs\.?|statt|wie)\s+"# + peer + #")\b"#)
+    private static let claudeEvidence = rx(#"\bClaude(?:Code)?\b"#, true)
     private static let bareCloud = rx(#"\bCloud\b"#)
     private static let sentenceGap = rx(#"(?<=[.!?…\n])\s+"#)
 
@@ -72,7 +73,7 @@ public enum ContextDisambiguator {
                 text = sub(r, t, text, protectedBy: cloudProtected, &rec, label)
             }
             // nacktes „Cloud“ → „Claude“ nur mit KI-Kontext (Text oder Bildschirm) und nie in einem Infrastruktur-Satz
-            let screenHasClaude = screenTerms.contains { $0.lowercased().contains("claude") }
+            let screenHasClaude = screenTerms.contains { first(claudeEvidence, $0) }
             if text.contains("Cloud"), screenHasClaude || first(claudeContext, text) {
                 let ns = text as NSString
                 let gaps = sentenceGap.matches(in: text, range: NSRange(location: 0, length: ns.length)).map(\.range)

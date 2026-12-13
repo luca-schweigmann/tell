@@ -89,6 +89,9 @@ final class ClipOptions: ObservableObject {
 
     /// Displays und Fenster frisch lesen (ScreenCaptureKit). Ohne Freigabe bleibt die Liste leer.
     func refresh() async {
+        // Standard-Schutz und Auto-Zoom aus den Einstellungen gelten sofort, nicht erst nach einem Neustart
+        profile = (MeetingPrivacyProfile(rawValue: defaults.string(forKey: "clips.profile") ?? "") ?? profile).publicNormalized
+        autoZoom = defaults.object(forKey: "clips.autoZoom") as? Bool ?? autoZoom
         screenPermission = CGPreflightScreenCaptureAccess()
         guard screenPermission else { return }
         guard let content = try? await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true) else { return }
@@ -111,7 +114,7 @@ final class ClipOptions: ObservableObject {
         if windowID == nil || !windows.contains(where: { $0.id == windowID }) { windowID = windows.first?.id }
     }
 
-    /// Fenster bevorzugen, das beim Wechsel aus App-Shot vorne war
+    /// Fenster bevorzugen, das beim Aufruf vorne war
     func prefer(windowID id: CGWindowID?) {
         guard let id, windows.contains(where: { $0.id == id }) else { return }
         windowID = id

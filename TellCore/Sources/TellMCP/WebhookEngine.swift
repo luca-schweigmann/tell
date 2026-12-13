@@ -99,11 +99,14 @@ public struct WebhookPermit: Sendable, Equatable {
     public let resource: Resource
     public let resourceID: String
     public let occurredAt: Date
+    public let privacyKey: String?
     /// Felder für `payload_mode: inline`. Liegen erst im Permit, damit sie nie an einer Freigabe vorbei entstehen.
     let inline: [String: WebhookJSON]
 
-    private init(event: WebhookEvent, resource: Resource, resourceID: String, occurredAt: Date, inline: [String: WebhookJSON]) {
-        self.event = event; self.resource = resource; self.resourceID = resourceID; self.occurredAt = occurredAt; self.inline = inline
+    private init(event: WebhookEvent, resource: Resource, resourceID: String, occurredAt: Date,
+                 privacyKey: String? = nil, inline: [String: WebhookJSON]) {
+        self.event = event; self.resource = resource; self.resourceID = resourceID; self.occurredAt = occurredAt
+        self.privacyKey = privacyKey; self.inline = inline
     }
 
     /// `dictation.created`: nur bei `access.dictations == true`, nie aus geschützten Apps, nie mit Kunde oder Lokal-Label
@@ -116,7 +119,8 @@ public struct WebhookPermit: Sendable, Equatable {
         if let app = row.app { inline["app"] = .string(app) }
         if let mode = row.mode { inline["mode"] = .string(mode) }
         return WebhookPermit(event: .dictationCreated, resource: .dictation, resourceID: String(row.id),
-                             occurredAt: Date(timeIntervalSince1970: row.ts), inline: inline)
+                             occurredAt: Date(timeIntervalSince1970: row.ts),
+                             privacyKey: AgentPrivacy.historyID(row.id, row.ts), inline: inline)
     }
 
     /// `meeting.started`, `meeting.completed`, `transcript.ready`. POINT und Kunde: immer `nil`.

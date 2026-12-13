@@ -100,8 +100,8 @@ struct FeedbackDiagnostics: Equatable {
         let home = FileManager.default.homeDirectoryForCurrentUser.lastPathComponent
         let privateTerms = [NSUserName(), NSFullUserName(), home] + state.settings.customLocalLabels
             + state.localGlossary.terms + Array(state.localGlossary.aliases.keys)
-        let engine = state.settings.asrEngine == .cohereNano && state.cohereBackend == nil
-            ? "cohere-nano-fallback" : state.activeASRName
+        let engine = state.settings.asrEngine == .cohereNano && state.activeASRName == LocalSTT.parakeetName
+            ? "cohere-nano-fallback" : (state.activeASRName ?? "unbekannt")
         return build(info: Bundle.main.infoDictionary, os: ProcessInfo.processInfo.operatingSystemVersion,
                      architecture: currentArchitecture, memoryBytes: ProcessInfo.processInfo.physicalMemory,
                      sttReady: state.sttReady, sttLoading: state.sttLoading, micAuthorized: state.micAuthorized,
@@ -317,7 +317,7 @@ struct FeedbackSheet: View {
                     if model.details.isEmpty {
                         Text(model.kind.detailsPrompt)
                             .font(DS.Typo.rowTitle)
-                            .foregroundStyle(.tertiary)
+                            .foregroundStyle(DS.detail)
                             .padding(.horizontal, DS.Feedback.editorPlaceholderInset)
                             .padding(.vertical, DS.Feedback.editorPlaceholderInset)
                             .allowsHitTesting(false)
@@ -337,7 +337,7 @@ struct FeedbackSheet: View {
                         Text(model.diagnostics.text)
                             .font(DS.Feedback.diagnosticsFont)
                             .lineSpacing(DS.Feedback.diagnosticsLineSpacing)
-                            .foregroundStyle(model.includeDiagnostics ? Color.secondary : Color.secondary.opacity(0.5))
+                            .foregroundStyle(DS.detail)
                             .strikethrough(!model.includeDiagnostics)
                             .textSelection(.enabled)
                             .fixedSize(horizontal: false, vertical: true)
@@ -394,11 +394,11 @@ struct FeedbackConfirmation: View {
             HStack(alignment: .center, spacing: DS.Feedback.gap) {
                 Image(systemName: "checkmark.circle")
                     .font(DS.Feedback.confirmGlyph)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(DS.detail)
                 TellRowLabel(title: "Danke, ist angekommen.", subtitle: "Ich melde mich, falls ich Rückfragen habe.")
             }
             HStack(spacing: DS.Clip.gap) {
-                Text("Ticket").font(DS.Typo.rowSubtitle).foregroundStyle(.secondary)
+                Text("Ticket").font(DS.Typo.rowSubtitle).foregroundStyle(DS.detail)
                 Text(id).font(DS.Feedback.ticketFont).textSelection(.enabled)
             }
             HStack {
@@ -409,21 +409,5 @@ struct FeedbackConfirmation: View {
             }
         }
         .transition(.opacity)
-    }
-}
-
-/// Zeile „Problem oder Idee melden“ (Allgemein › Hilfe & Feedback, Datenschutz › System)
-struct FeedbackRow: View {
-    @ObservedObject var state: AppState
-    /// kurze Fassung ohne Unterzeile (System-Karte)
-    var compact = false
-
-    var body: some View {
-        TellRow(title: SettingsToolbar.feedbackLabel, subtitle: compact ? nil : "Bug oder Wunsch direkt senden, ohne Tracking.") {
-            Button { state.feedbackPresented = true } label: {
-                Label("Melden …", systemImage: "ladybug")
-            }
-            .buttonStyle(TellSecondaryButtonStyle())
-        }
     }
 }

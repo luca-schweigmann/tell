@@ -5,8 +5,8 @@ import TellMeetings
 
 // MARK: - ⌘K: reine Trefferliste über Verlauf, Meetings und Wörter (T9, D-006)
 //
-// Ein Feld, darunter gruppierte Treffer. Kein Chat, keine generierten Antworten: jeder Treffer ist ein wörtlicher
-// Ausschnitt aus Diktat, Meeting oder Wörterbuch und springt mit Return an seine Stelle.
+// Unter dem Suchfeld stehen die letzten Diktate und Sprungziele oder gruppierte, wörtliche Treffer.
+// Return öffnet den gewählten Eintrag an seiner Stelle.
 
 /// Ein Treffer: wörtlicher Ausschnitt (Suchwort fett), Ort und Zeit, Sprungziel.
 struct CommandHit: Identifiable, Equatable {
@@ -162,9 +162,32 @@ struct CommandSearchIndex {
 final class CommandSearchModel: ObservableObject {
     static let placeholder = "Verlauf, Meetings und Wörter durchsuchen"
 
+    struct Jump: Identifiable {
+        let id: String
+        let title: String
+        let symbol: String
+        let shortcut: String
+        let route: MainRoute
+    }
+
+    private static let destinations = MainSection.primary.map {
+        Jump(id: "jump-\($0.id)", title: $0.title, symbol: $0.symbol, shortcut: "⌘\($0.shortcut)", route: .section($0))
+    } + [Jump(id: "jump-settings", title: "Einstellungen", symbol: "gearshape", shortcut: "⌘,", route: .settings)]
+
+    var showsSuggestions: Bool { query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    var jumps: [Jump] { isPresented && showsSuggestions ? Self.destinations : [] }
+    private var rowIDs: [String] { hits.map(\.id) + jumps.map(\.id) }
+
     weak var state: AppState?
     @Published private(set) var isPresented = false
-    @Published var query = "" { didSet { if query != oldValue { refresh() } } }
+    @Published private(set) var loadingHistory = false
+    @Published var query = "" {
+        didSet {
+            guard query != oldValue else { return }
+            selection = nil
+            refresh()
+        }
+    }
     @Published private(set) var hits: [CommandHit] = []
     @Published var selection: String?
     private var index = CommandSearchIndex.empty
@@ -172,10 +195,11 @@ final class CommandSearchModel: ObservableObject {
 
     /// Öffnen (⌘K, Sidebar-Feld): Stand einmal einsammeln, dann sucht jeder Tastendruck lokal
     func present() {
+        guard !isPresented, let state else { return }
         isPresented = true
+        loadingHistory = state.previewHistory == nil
         rebuild()
-        guard let state, state.previewHistory == nil else { return }
-        loadTask?.cancel()
+        guard loadingHistory else { return }
         loadTask = Task { [weak self] in
             await state.reloadLocalGlossary()
             state.reloadSnippets()
@@ -183,15 +207,19 @@ final class CommandSearchModel: ObservableObject {
                 DictationHistory.shared.search(limit: 1_000).map(HistoryItem.init)
             }.value
             guard !Task.isCancelled else { return }
+            self?.loadingHistory = false
             self?.rebuild(history: history)
         }
     }
 
     func dismiss() {
         loadTask?.cancel()
+        loadTask = nil
         isPresented = false
+        loadingHistory = false
         query = ""
         hits = []
+        index = .empty
         selection = nil
     }
 
@@ -205,19 +233,43 @@ final class CommandSearchModel: ObservableObject {
     }
 
     private func refresh() {
-        hits = index.search(query)
-        if selection == nil || !hits.contains(where: { $0.id == selection }) { selection = hits.first?.id }
+        guard isPresented else { return }
+        if showsSuggestions {
+            // Der Verlauf kommt bereits in absteigender Reihenfolge. Nur kurze Vorschauen aufbauen.
+            hits = index.docs.prefix(5).filter { $0.group == .history }.map { doc in
+                let prefix = doc.text.prefix(110)
+                let line = prefix.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+                return CommandHit(id: doc.id, group: .history, text: line + (prefix.endIndex == doc.text.endIndex ? "" : "…"),
+                                  match: nil, place: doc.place, date: doc.date, bundleID: doc.bundleID,
+                                  symbol: doc.symbol, target: doc.target)
+            }
+        } else {
+            hits = index.search(query)
+        }
+        let ids = rowIDs
+        if let selection, ids.contains(selection) { return }
+        // Beim Nachladen kein Sprungziel vorwählen, das gleich unter die Diktate rutscht.
+        selection = loadingHistory && showsSuggestions ? nil : ids.first
     }
 
     func move(_ delta: Int) {
-        guard !hits.isEmpty else { return }
-        let i = hits.firstIndex { $0.id == selection } ?? 0
-        selection = hits[max(0, min(hits.count - 1, i + delta))].id
+        let ids = rowIDs
+        guard !ids.isEmpty else { return }
+        let i = ids.firstIndex { $0 == selection } ?? -1
+        selection = ids[max(0, min(ids.count - 1, i + delta))]
     }
 
     func activateSelection() {
-        guard let hit = hits.first(where: { $0.id == selection }) ?? hits.first else { return }
-        activate(hit)
+        if let jump = jumps.first(where: { $0.id == selection }) {
+            activate(jump)
+        } else if let hit = hits.first(where: { $0.id == selection }) ?? hits.first {
+            activate(hit)
+        }
+    }
+
+    func activate(_ jump: Jump) {
+        dismiss()
+        state?.open(jump.route)
     }
 
     /// Return: an die Stelle springen (Verlauf hervorheben, Meeting öffnen, Wort zeigen)
@@ -243,14 +295,13 @@ final class CommandSearchModel: ObservableObject {
     }
 }
 
-/// Liegt über dem ganzen Hauptfenster; ohne offene Suche unsichtbar. Erscheint ohne Animation (Tastatur-Aktion).
+/// Der Tastaturweg ist sofort bereit, auch bei raschem Öffnen und Schließen.
 struct CommandSearchHost: View {
-    @ObservedObject var state: AppState
     @ObservedObject var model: CommandSearchModel
 
     var body: some View {
-        if model.isPresented {
-            ZStack(alignment: .top) {
+        ZStack(alignment: .top) {
+            if model.isPresented {
                 DS.scrim
                     .ignoresSafeArea()
                     .contentShape(Rectangle())
@@ -258,121 +309,167 @@ struct CommandSearchHost: View {
                     .accessibilityHidden(true)
                 CommandSearchPanel(model: model)
                     .padding(.top, 64)
+                    .padding(.bottom, DS.cardGap)
+                    .zIndex(1)
             }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .allowsHitTesting(model.isPresented)
+        .animation(nil, value: model.isPresented)
     }
 }
 
 struct CommandSearchPanel: View {
     @ObservedObject var model: CommandSearchModel
     @FocusState private var focused: Bool
+    @State private var resultsHeight: CGFloat = 392
     static let width: CGFloat = 560
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: DS.cardRadius, style: .continuous)
         VStack(spacing: 0) {
-            HStack(spacing: 10) {
-                Image(systemName: "magnifyingglass").font(.system(size: 15, weight: .medium)).foregroundStyle(.secondary)
-                TextField("Suchen", text: $model.query, prompt: Text(CommandSearchModel.placeholder))
+            HStack(spacing: DS.searchInset) {
+                Image(systemName: "magnifyingglass").font(DS.Typo.searchGlyph).foregroundStyle(DS.detail)
+                TextField("Suchen", text: $model.query, prompt: Text(CommandSearchModel.placeholder).foregroundStyle(DS.detail))
                     .textFieldStyle(.plain)
-                    .font(.system(size: 16))
+                    .font(DS.Typo.searchField)
                     .labelsHidden()
                     .focused($focused)
+                    .accessibilityLabel(CommandSearchModel.placeholder)
                     .onSubmit { model.activateSelection() }
                     .onKeyPress(.upArrow) { model.move(-1); return .handled }
                     .onKeyPress(.downArrow) { model.move(1); return .handled }
                     .onKeyPress(.escape) { model.dismiss(); return .handled }
                     .onExitCommand { model.dismiss() }
-                Text("esc").font(.system(size: 11, weight: .medium)).foregroundStyle(.tertiary)
             }
-            .padding(.horizontal, 16)
+            .padding(.horizontal, DS.cardGap)
             .frame(height: 50)
-            if !model.query.trimmingCharacters(in: .whitespaces).isEmpty {
-                Rectangle().fill(DS.hairline).frame(height: 1)
-                results
+            Rectangle().fill(DS.hairline).frame(height: 1)
+            results
+            Rectangle().fill(DS.hairline).frame(height: 1)
+            HStack(spacing: DS.cardGap) {
+                if model.selection != nil { Text("↵ Öffnen") }
+                Spacer()
+                if model.showsSuggestions || !model.hits.isEmpty { Text("↑↓ Auswählen") }
+                Text("esc Schließen")
             }
+            .font(DS.Typo.rowSubtitle)
+            .foregroundStyle(DS.detail)
+            .padding(.horizontal, DS.cardGap)
+            .frame(height: 32)
+            .accessibilityElement(children: .combine)
         }
         .frame(width: Self.width)
+        .clipShape(shape)
         .background { shape.fill(DS.popover).shadow(color: .black.opacity(0.28), radius: 28, y: 12) }
         .overlay { shape.strokeBorder(DS.popoverRim, lineWidth: 1) }
-        .clipShape(shape)
         .onAppear { focused = true }
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Suche")
     }
 
     @ViewBuilder private var results: some View {
-        if model.hits.isEmpty {
+        if model.hits.isEmpty && !model.showsSuggestions {
             Text("Keine Treffer")
-                .font(.system(size: 12.5))
-                .foregroundStyle(.secondary)
+                .font(DS.Typo.pageSubtitle)
+                .foregroundStyle(DS.detail)
                 .frame(maxWidth: .infinity, minHeight: 56)
         } else {
             ScrollViewReader { proxy in
                 ScrollView {
                     VStack(alignment: .leading, spacing: 0) {
-                        ForEach(CommandHit.Group.allCases, id: \.self) { group in
-                            let rows = model.hits.filter { $0.group == group }
-                            if !rows.isEmpty {
-                                Text(group.title)
-                                    .font(.system(size: 11.5, weight: .semibold))
-                                    .foregroundStyle(.secondary)
-                                    .padding(.horizontal, 10)
-                                    .padding(.top, 8)
-                                    .padding(.bottom, 3)
-                                    .accessibilityAddTraits(.isHeader)
-                                ForEach(rows) { hit in
-                                    CommandHitRow(hit: hit, selected: model.selection == hit.id)
-                                        .id(hit.id)
-                                        .onHover { if $0 { model.selection = hit.id } }
-                                        .onTapGesture { model.activate(hit) }
+                        if model.showsSuggestions {
+                            heading("Zuletzt")
+                            if model.hits.isEmpty {
+                                Text(model.loadingHistory ? "Verlauf lädt …" : "Noch keine Diktate")
+                                    .font(DS.Typo.pageSubtitle).foregroundStyle(DS.detail)
+                                    .padding(.horizontal, DS.searchInset)
+                                    .frame(height: 34)
+                            }
+                            hitRows(model.hits)
+                            heading("Springen zu")
+                            ForEach(model.jumps) { jump in
+                                row(id: jump.id, action: { model.activate(jump) }) {
+                                    glyph(jump.symbol)
+                                    Text(jump.title)
+                                    Spacer()
+                                    Text(jump.shortcut).font(DS.Typo.rowSubtitle).foregroundStyle(DS.detail)
+                                }
+                            }
+                        } else {
+                            ForEach(CommandHit.Group.allCases, id: \.self) { group in
+                                let rows = model.hits.filter { $0.group == group }
+                                if !rows.isEmpty {
+                                    heading(group.title)
+                                    hitRows(rows)
                                 }
                             }
                         }
                     }
-                    .padding(.horizontal, 6)
-                    .padding(.bottom, 6)
+                    .padding(.horizontal, DS.inlineGap)
+                    .padding(.bottom, DS.inlineGap)
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { resultsHeight = $0 }
                 }
-                .frame(maxHeight: 392)
-                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxHeight: min(392, resultsHeight))
+                .scrollBounceBehavior(.basedOnSize)
                 .onChange(of: model.selection) { _, id in if let id { proxy.scrollTo(id) } }
             }
         }
     }
-}
 
-/// Trefferzeile wie bei Raycast: Icon, Ausschnitt mit fettem Suchwort, rechts Ort und Zeit.
-struct CommandHitRow: View {
-    let hit: CommandHit
-    let selected: Bool
+    private func heading(_ title: String) -> some View {
+        Text(title)
+            .font(DS.Typo.rowSubtitle.weight(.semibold))
+            .foregroundStyle(DS.detail)
+            .padding(.horizontal, DS.searchInset)
+            .padding(.top, DS.searchHeadingGap)
+            .padding(.bottom, DS.textLineGap)
+            .accessibilityAddTraits(.isHeader)
+    }
 
-    var body: some View {
-        HStack(spacing: 10) {
-            Group {
-                if hit.bundleID != nil { AppIconView(bundleID: hit.bundleID) }
-                else { Image(systemName: hit.symbol).font(.system(size: 12)).foregroundStyle(.secondary).frame(width: 16, height: 16) }
-            }
-            Text(Self.styled(hit.text, match: hit.match))
-                .font(.system(size: 13))
+    private func glyph(_ symbol: String) -> some View {
+        Image(systemName: symbol).font(DS.Typo.smallGlyph).foregroundStyle(DS.detail)
+            .frame(width: 16, height: 16).accessibilityHidden(true)
+    }
+
+    private func row<Label: View>(id: String, action: @escaping () -> Void,
+                                  @ViewBuilder label: () -> Label) -> some View {
+        Button(action: action) {
+            HStack(spacing: DS.searchInset, content: label)
+                .font(DS.Typo.rowTitle)
                 .lineLimit(1)
-                .truncationMode(.tail)
-                .frame(maxWidth: .infinity, alignment: .leading)
-            if let place = hit.place {
-                Text(place).font(DS.Typo.rowSubtitle).foregroundStyle(.secondary).lineLimit(1).truncationMode(.tail)
-                    .frame(maxWidth: 150, alignment: .trailing)
-                    .fixedSize(horizontal: hit.place.map { $0.count <= 18 } ?? true, vertical: false)
-            }
-            if let date = hit.date {
-                Text(HistoryRow.when(date)).font(DS.Typo.rowSubtitle).monospacedDigit().foregroundStyle(.tertiary)
-                    .lineLimit(1).fixedSize()
+                .padding(.horizontal, DS.searchInset)
+                .frame(maxWidth: .infinity, minHeight: 34, alignment: .leading)
+                .background(RoundedRectangle(cornerRadius: DS.searchRowRadius, style: .continuous)
+                    .fill(model.selection == id ? DS.sidebarSelection : Color.clear))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .focusable(false)
+        .id(id)
+        .onHover { if $0 { model.selection = id } }
+        .accessibilityAddTraits(model.selection == id ? .isSelected : [])
+    }
+
+    private func hitRows(_ hits: [CommandHit]) -> some View {
+        ForEach(hits) { hit in
+            row(id: hit.id, action: { model.activate(hit) }) {
+                if hit.bundleID != nil { AppIconView(bundleID: hit.bundleID) }
+                else { glyph(hit.symbol) }
+                Text(Self.styled(hit.text, match: hit.match))
+                    .truncationMode(.tail)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                if let place = hit.place {
+                    Text(place).font(DS.Typo.rowSubtitle).foregroundStyle(DS.detail)
+                        .frame(maxWidth: 150, alignment: .trailing)
+                        .fixedSize(horizontal: place.count <= 18, vertical: false)
+                }
+                if let date = hit.date {
+                    Text(HistoryRow.when(date)).font(DS.Typo.rowSubtitle).monospacedDigit()
+                        .foregroundStyle(DS.detail).fixedSize()
+                }
             }
         }
-        .padding(.horizontal, 10)
-        .frame(maxWidth: .infinity, minHeight: 34, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(selected ? DS.sidebarSelection : Color.clear))
-        .contentShape(Rectangle())
-        .accessibilityElement(children: .combine)
-        .accessibilityAddTraits(selected ? [.isSelected, .isButton] : .isButton)
     }
 
     /// Ausschnitt mit fettem Suchwort
@@ -381,7 +478,7 @@ struct CommandHitRow: View {
         guard let m = match, m.lowerBound >= 0, m.upperBound <= text.count, !m.isEmpty else { return a }
         let lo = a.characters.index(a.startIndex, offsetBy: m.lowerBound)
         let hi = a.characters.index(lo, offsetBy: m.count)
-        a[lo..<hi].font = .system(size: 13, weight: .bold)
+        a[lo..<hi].font = DS.Typo.rowTitle.weight(.bold)
         return a
     }
 }

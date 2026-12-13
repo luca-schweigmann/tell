@@ -138,8 +138,9 @@ public enum SyncExport {
         // Clients ohne lokale Meetings dürfen fremde Meetings und Notizen nicht als gelöscht buchen.
         guard includesMeetings else { return Staged(changed: Int(r.clock - before), refused: refused) }
         var meetings: [String: (Data, MeetingPrivacyProfile)] = [:]
+        let blocked = Set(s.meetings.filter { !SyncReplica.isSyncable($0.profile) }.map(\.id))
         for m in s.meetings {
-            guard SyncReplica.isSyncable(m.profile) else { refused += 1; continue }
+            guard !blocked.contains(m.id), SyncReplica.isSyncable(m.profile) else { refused += 1; continue }
             if let d = encode(m) { meetings[m.id] = (d, m.profile) }
         }
         for (id, v) in meetings where r.value(.meeting, id) != v.0 { _ = try? r.put(.meeting, id, v.0, profile: v.1) }
@@ -152,7 +153,7 @@ public enum SyncExport {
 
         var notes: [String: (Data, MeetingPrivacyProfile)] = [:]
         for n in s.notes {
-            guard SyncReplica.isSyncable(n.profile) else { refused += 1; continue }
+            guard !blocked.contains(n.meetingID), SyncReplica.isSyncable(n.profile) else { refused += 1; continue }
             if let d = encode(n) { notes[n.id] = (d, n.profile) }
         }
         for (id, v) in notes where r.value(.meetingNote, id) != v.0 { _ = try? r.put(.meetingNote, id, v.0, profile: v.1) }
@@ -238,7 +239,10 @@ public final class TellSyncStore: @unchecked Sendable {
 
     static let replicaMagic = Data("TSR2".utf8)
 
-    public init(dir: URL, device: String) {
+    private let deviceOnly: @Sendable () -> Bool
+
+    public init(dir: URL, device: String, deviceOnly: @escaping @Sendable () -> Bool = { false }) {
+        self.deviceOnly = deviceOnly
         self.dir = dir
         self.device = device
         // Vor jeder Tresornutzung: ein durch Prozessabbruch unterbrochener Tresorwechsel wird aufgelöst. Gelingt das
@@ -534,10 +538,45 @@ public final class TellSyncStore: @unchecked Sendable {
         }
     }
 
+    /// Das Profil kann sich zwischen zwei Seiten oder nach dem Auflisten ändern.
+    /// Auch ein bereits gestarteter Schlüsselwechsel prüft vor jedem Zugriff erneut.
+    private struct GuardedRemote: SyncTransport {
+        let remote: any SyncTransport
+        let deviceOnly: @Sendable () -> Bool
+        var durableCursor: Bool { remote.durableCursor }
+
+        private func check() throws {
+            try Task.checkCancellation()
+            guard !deviceOnly() else { throw CancellationError() }
+        }
+
+        func list(after cursor: String?) async throws -> (items: [BlobMeta], nextCursor: String?) {
+            try check()
+            return try await remote.list(after: cursor)
+        }
+        func download(_ name: String) async throws -> Data {
+            try check()
+            return try await remote.download(name)
+        }
+        func upload(_ name: String, _ data: Data) async throws {
+            try check()
+            try await remote.upload(name, data)
+        }
+        func delete(names: [String]) async throws {
+            try check()
+            try await remote.delete(names: names)
+        }
+    }
+
+    public func wipeAfterRotation(_ remote: any SyncTransport) async throws {
+        _ = try await SyncReplicator.wipe(GuardedRemote(remote: remote, deviceOnly: deviceOnly))
+    }
+
     /// Spiegel mit einem Transport abgleichen. `id` benennt den Transport dauerhaft (z. B. `relay`, `s3`, `webdav`),
     /// damit Cursor und bekannte Namen über Durchgänge erhalten bleiben. Der vorgerückte Cursor wird erst mit dem
     /// nächsten erfolgreichen `receive` (Anwenden geklappt) gespeichert.
     public func replicate(with remote: any SyncTransport, id: String, gate: SyncTransferGate = SyncTransferGate()) async throws -> SyncReplicator.Copied {
+        guard !deviceOnly() else { throw Failure.notEnabled }
         guard Self.validRemoteID(id) else { throw Failure.invalidRemoteID }
         var state = try lock.withLock {
             try settleInterruptedVaultChangeLocked()
@@ -545,7 +584,8 @@ public final class TellSyncStore: @unchecked Sendable {
         }
         guard let key = key() else { throw Failure.notEnabled }
         let committed = state.cursor
-        let copied = try await SyncReplicator.replicate(mirror: blobs, remote: remote, state: &state, key: key, gate: gate)
+        let guarded = GuardedRemote(remote: remote, deviceOnly: deviceOnly)
+        let copied = try await SyncReplicator.replicate(mirror: blobs, remote: guarded, state: &state, key: key, gate: gate)
         let advanced = state.cursor
         state.cursor = committed
         try lock.withLock {
@@ -560,6 +600,7 @@ public final class TellSyncStore: @unchecked Sendable {
     public func sync(local: SyncSnapshot, remotes: [(id: String, transport: any SyncTransport)], includesMeetings: Bool = true,
                      includesDocuments: Bool = false, gate: SyncTransferGate = SyncTransferGate(),
                      apply: (SyncSnapshot) throws -> Void) async throws -> (round: Round, copied: [SyncReplicator.Copied]) {
+        guard !deviceOnly() else { throw Failure.notEnabled }
         let staged = try stage(local: local, includesMeetings: includesMeetings, includesDocuments: includesDocuments)
         var copied: [SyncReplicator.Copied] = []
         for r in remotes { copied.append(try await replicate(with: r.transport, id: r.id, gate: gate)) }

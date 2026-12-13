@@ -127,7 +127,7 @@ struct MeetingEnhancedView: View {
                         if let t = block.title {
                             Text(t)
                                 .font(DS.Typo.sectionLabel)
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(DS.detail)
                                 .padding(.leading, MeetingLayout.gutter)
                                 .padding(.top, i == 0 ? 0 : 30)
                                 .padding(.bottom, 10)
@@ -188,7 +188,7 @@ struct MeetingEnhancedView: View {
         HStack(spacing: DS.pillSpacing) {
             Text(Self.enricherLabel(enricher))
                 .font(DS.MeetingText.meta)
-                .foregroundStyle(.tertiary)
+                .foregroundStyle(DS.detail)
             Spacer(minLength: DS.pillSpacing)
             Button {
                 Task { await meetings.refreshSummary() }
@@ -213,8 +213,8 @@ struct MeetingEnhancedView: View {
         switch name.lowercased() {
         case let s where s.contains("foundation"):
             return "Lokal zusammengefasst (Apple Intelligence, ohne Netz)"
-        case "extractive":
-            return "Lokal zusammengefasst (Auswahl aus Transkript, ohne Netz)"
+        case let s where s == "extractive" || s.hasPrefix("extractive-"):
+            return "Lokal aus dem Transkript zusammengefasst"
         default:
             return "Lokal zusammengefasst (\(name))"
         }
@@ -234,7 +234,7 @@ struct MeetingNoteRow: View {
         HStack(alignment: .firstTextBaseline, spacing: 0) {
             Text(row.stamp.map(MeetingTime.label) ?? "")
                 .font(Font(DS.MeetingText.stampNS))
-                .foregroundStyle(.tertiary)
+                .foregroundStyle(DS.detail)
                 .frame(width: MeetingLayout.gutter - 16, alignment: .trailing)
                 .padding(.trailing, 16)
                 .accessibilityHidden(row.stamp == nil)
@@ -242,7 +242,7 @@ struct MeetingNoteRow: View {
                 Button(action: toggle) {
                     Image(systemName: done ? "checkmark.square" : "square")
                         .font(.system(size: 13.5, weight: .regular))
-                        .foregroundStyle(done ? Color.secondary : Color.primary.opacity(0.55))
+                        .foregroundStyle(done ? DS.detail : Color.primary.opacity(0.55))
                 }
                 .buttonStyle(.plain)
                 .padding(.trailing, 9)
@@ -253,7 +253,7 @@ struct MeetingNoteRow: View {
             if let trailing {
                 Text(trailing)
                     .font(Font(DS.MeetingText.stampNS))
-                    .foregroundStyle(hover || selected ? Color.secondary : Color.secondary.opacity(0.8))
+                    .foregroundStyle(hover || selected ? Color.primary : DS.detail)
                     .padding(.leading, 14)
                     .fixedSize()
             }
@@ -312,7 +312,7 @@ struct MeetingNoteRow: View {
             a[r].link = MeetingNotesModel.linkURL(row: row.id, index: k)
             a[r].underlineStyle = Text.LineStyle(pattern: .dot, color: Color.primary.opacity(0.45))
         }
-        if done { a.strikethroughStyle = Text.LineStyle(pattern: .solid, color: Color.secondary.opacity(0.6)) }
+        if done { a.strikethroughStyle = Text.LineStyle(pattern: .solid, color: DS.detail.opacity(0.6)) }
         return a
     }
 }
@@ -326,8 +326,8 @@ struct MeetingEvidenceCard: View {
         let e = focus.evidence
         VStack(alignment: .leading, spacing: 9) {
             HStack(spacing: 6) {
-                Text(MeetingFormat.role(of: e.speakerId)).font(.system(size: 11, weight: .semibold)).foregroundStyle(.secondary)
-                Text(MeetingTime.label(e.t0)).font(Font(DS.MeetingText.stampNS)).foregroundStyle(.tertiary)
+                Text(MeetingFormat.role(of: e.speakerId)).font(.system(size: 11, weight: .semibold)).foregroundStyle(DS.detail)
+                Text(MeetingTime.label(e.t0)).font(Font(DS.MeetingText.stampNS)).foregroundStyle(DS.detail)
             }
             Text(quote)
                 .font(.system(size: 13))

@@ -8,6 +8,9 @@ import TellCore
 struct PasteboardSnapshot {
     let items: [[(type: NSPasteboard.PasteboardType, data: Data)]]
 
+    /// Eine bewusst kopierte private Rettung darf nach einer weiteren Übergabe nicht wieder auftauchen.
+    init() { items = [] }
+
     init(_ pb: NSPasteboard) {
         items = (pb.pasteboardItems ?? []).map { item in
             let types = item.types
@@ -31,10 +34,45 @@ struct PasteboardSnapshot {
     }
 }
 
+/// Wenn zwei temporäre Kopien überlappen, gehört zur zweiten weiterhin das Original vor der ersten.
+/// Bei einer fremden Änderung beginnt eine neue Folge. Werte liegen nur bis zur Rückgabe im Speicher.
+struct PendingClipboard<Value> {
+    private var entries: [String: (count: Int, original: Value)] = [:]
+
+    func original(board: String, count: Int, snapshot: () -> Value) -> Value {
+        if let entry = entries[board], entry.count == count { return entry.original }
+        return snapshot()
+    }
+
+    mutating func remember(_ original: Value, board: String, ours: Int) {
+        guard ours >= 0 else { return }
+        entries[board] = (ours, original)
+    }
+
+    mutating func finish(board: String, ours: Int, current: Int) -> Value? {
+        guard let entry = entries[board], entry.count == ours else { return nil }
+        entries.removeValue(forKey: board)
+        return ClipboardRestorePolicy.shouldRestore(currentChangeCount: current, ours: ours) ? entry.original : nil
+    }
+}
+
 enum PasteResult: Sendable {
     case pasted, clipboardOnly
-    /// ⌘V nachweislich ohne Wirkung (natives Feld, Wert unverändert): Diktat geht in den Rettungs-Puffer, kein Return
+    /// Keine verlässliche eigene Kopie. Es wurde kein ⌘V ausgelöst.
+    case clipboardChanged
+    /// Schreibversuch ohne Bestätigung. Auch ein später Erfolg ist möglich.
     case notDelivered
+    /// Ohne automatisches Einfügen entscheidet der Nutzer über die private Kopie.
+    case privateCopyRequired
+
+    var rescueReason: RescueReason? {
+        switch self {
+        case .pasted, .clipboardOnly: return nil
+        case .notDelivered: return .notDelivered
+        case .clipboardChanged: return .clipboardChanged
+        case .privateCopyRequired: return .privateCopyRequired
+        }
+    }
 }
 
 @MainActor
@@ -55,9 +93,9 @@ enum Paster {
     @discardableResult
     static func write(_ text: String, to pb: NSPasteboard, transient: Bool, concealed: Bool = false) -> Int {
         let item = NSPasteboardItem()
-        item.setString(text, forType: .string)
-        if transient { item.setData(Data(), forType: transientType) }
-        if transient || concealed { item.setData(Data(), forType: concealedType) }
+        guard item.setString(text, forType: .string) else { return -1 }
+        if transient, !item.setData(Data(), forType: transientType) { return -1 }
+        if transient || concealed, !item.setData(Data(), forType: concealedType) { return -1 }
         let count = (transient || concealed) ? pb.prepareForNewContents(with: .currentHostOnly) : pb.clearContents()
         return pb.writeObjects([item]) && pb.changeCount == count ? count : -1
     }
@@ -116,29 +154,44 @@ enum Paster {
                       directAX: Bool = false, incognito: Bool = false, verify: Bool = false,
                       app: FrontApp? = FrontApp.current()) async -> PasteResult {
         let pb = NSPasteboard.general
-        guard pasteEnabled, accessibilityTrusted else {
-            write(text, to: pb, transient: false, concealed: incognito)   // muss liegen bleiben, sonst ist der Text weg
-            lastInsertMethod = .clipboard
-            return .clipboardOnly
-        }
-        if directAX || incognito, insertDirectAX(text) {
+        let insert = pasteEnabled && accessibilityTrusted
+        let keepDirect = insert && directAX && keepInClipboard && !incognito
+        let priorCopy = keepDirect ? pb.changeCount : nil
+        if insert, directAX || incognito, let result = await insertDirectAX(text, app: app) {
             lastInsertMethod = .directAX
-            if keepInClipboard && !incognito { write(text, to: pb, transient: false) }
-            return .pasted
+            if result == .pasted, let priorCopy, pb.changeCount == priorCopy { write(text, to: pb, transient: false) }
+            return result
         }
+        let probe = insert && verify ? DeliveryProbe.begin(text: text, app: app) : nil
+        let transient = insert && (!keepInClipboard || incognito)
+        let initial = pb.changeCount
+        let snapshot = transient ? originalSnapshot(pb, count: initial) : nil
+        lastInsertMethod = nil
+        let result = handoff(insert: insert, incognito: incognito, initial: initial, count: { pb.changeCount }, writeText: {
+            write(text, to: pb, transient: transient, concealed: incognito)
+        }, paste: sendCommandV, restore: { ours in
+            if let snapshot {
+                scheduleRestore(snapshot, to: pb, ours: ours, delayMs: restoreDelay(setting: restoreDelayMs, app: app))
+            }
+        })
+        if result == .clipboardOnly { lastInsertMethod = .clipboard }
+        guard result == .pasted else { return result }
         lastInsertMethod = .commandV
-        let probe = verify ? DeliveryProbe.begin() : nil
-        if keepInClipboard && !incognito {
-            write(text, to: pb, transient: false)
-            sendCommandV()
-            if let probe, !(await probe.changed()) { return .notDelivered }
-            return .pasted
-        }
-        let snapshot = PasteboardSnapshot(pb)
-        let ours = write(text, to: pb, transient: true)
-        sendCommandV()
-        scheduleRestore(snapshot, to: pb, ours: ours, delayMs: restoreDelay(setting: restoreDelayMs, app: app))
-        if let probe, !(await probe.changed()) { return .notDelivered }
+        if let probe, !(await probe.confirmed(immediate: false)) { return .notDelivered }
+        return .pasted
+    }
+
+    /// Zwischen Schnappschuss und Schreiben sowie direkt vor ⌘V prüfen. Eine fremde Kopie nie zurücksetzen.
+    static func handoff(insert: Bool, incognito: Bool, initial: Int, count: () -> Int, writeText: () -> Int,
+                        paste: () -> Void, restore: (Int) -> Void) -> PasteResult {
+        // „Concealed“ ist nur ein Hinweis an Verlaufs-Apps. Ohne ⌘V gäbe es keine Wiederherstellung.
+        guard insert || !incognito else { return .privateCopyRequired }
+        guard count() == initial else { return .clipboardChanged }
+        let ours = writeText()
+        guard ours >= 0, count() == ours else { return .clipboardChanged }
+        guard insert else { return .clipboardOnly }
+        paste()
+        restore(ours)
         return .pasted
     }
 
@@ -153,15 +206,23 @@ enum Paster {
                                        chromiumFramework: app.map(ContextCapture.isChromiumBased) ?? false)
     }
 
+    private static var pending = PendingClipboard<PasteboardSnapshot>()
+
+    static func originalSnapshot(_ pb: NSPasteboard, count: Int) -> PasteboardSnapshot {
+        pending.original(board: pb.name.rawValue, count: count) { PasteboardSnapshot(pb) }
+    }
+
     /// Alte Zwischenablage nach `delayMs` zurücklegen, aber nur, wenn sie noch Tells eigener Stand ist: hat der Nutzer
     /// inzwischen selbst kopiert (`changeCount` anders), bleibt seine Kopie. Rückgabe: zurückgelegt ja/nein.
     @discardableResult
     static func scheduleRestore(_ snapshot: PasteboardSnapshot, to pb: NSPasteboard, ours: Int, delayMs: Int) -> Task<Bool, Never> {
         lastRestoreDelayMs = delayMs
+        let board = pb.name.rawValue
+        pending.remember(snapshot, board: board, ours: ours)
         return Task { @MainActor in
             if delayMs > 0 { try? await Task.sleep(for: .milliseconds(delayMs)) }
-            guard ClipboardRestorePolicy.shouldRestore(currentChangeCount: pb.changeCount, ours: ours) else { return false }
-            snapshot.restore(to: pb)
+            guard let original = pending.finish(board: board, ours: ours, current: pb.changeCount) else { return false }
+            original.restore(to: pb)
             return true
         }
     }
@@ -170,6 +231,17 @@ enum Paster {
     static func copyOnly(_ text: String, concealed: Bool) {
         write(text, to: .general, transient: false, concealed: concealed)
         lastInsertMethod = .clipboard
+    }
+
+    /// Nur nach bewusstem Klick. Lokal, als temporär und verborgen markiert. Kein Tastendruck.
+    static func copyRescue(_ text: String, isPrivate: Bool) -> Bool {
+        let pb = NSPasteboard.general
+        let ours = write(text, to: pb, transient: true)
+        guard ours >= 0, pb.changeCount == ours else { return false }
+        if isPrivate {
+            scheduleRestore(PasteboardSnapshot(), to: pb, ours: ours, delayMs: 30_000)
+        }
+        return true
     }
 
     // MARK: Direct AX Insert
@@ -182,25 +254,29 @@ enum Paster {
         return ContextCapture.isChromiumBased(app)
     }
 
-    /// Text an der Cursor-Position einsetzen (ersetzt eine Auswahl), ganz ohne Pasteboard. true nur, wenn das Feld
-    /// den Text nachweislich hat: natives, nicht sicheres Textfeld, `AXSelectedText` setzbar, `AXValue` vorher und
-    /// nachher lesbar und verändert. Unverändert -> false (dann gefahrlos ⌘V, es wurde nichts eingefügt).
-    static func insertDirectAX(_ text: String, target: AXUIElement? = nil, app: FrontApp? = FrontApp.current()) -> Bool {
+    /// nil nur vor dem Schreibversuch. Nach einem Timeout oder verzögerten Echo könnte der Text noch
+    /// ankommen. Kein zweiter Versuch per ⌘V und kein automatisches Return.
+    static func insertDirectAX(_ text: String, target: AXUIElement? = nil, app: FrontApp? = FrontApp.current()) async -> PasteResult? {
         guard accessibilityTrusted, !text.isEmpty, !directAXUnsupported(app),
-              let el = target ?? ContextCapture.focusedElement(), !ContextCapture.isSecure(el) else { return false }
+              let el = target ?? ContextCapture.focusedElement(), !ContextCapture.isSecure(el) else { return nil }
         AXUIElementSetMessagingTimeout(el, 0.15)
         var roleRef: CFTypeRef?
         let role = AXUIElementCopyAttributeValue(el, kAXRoleAttribute as CFString, &roleRef) == .success ? roleRef as? String : nil
-        guard let role, ["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField"].contains(role) else { return false }
+        guard let role, ["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField"].contains(role) else { return nil }
         var settable: DarwinBoolean = false
         guard AXUIElementIsAttributeSettable(el, kAXSelectedTextAttribute as CFString, &settable) == .success, settable.boolValue else {
-            return false
+            return nil
         }
         // ohne lesbaren Wert keine Prüfung möglich: lieber ⌘V als ein unsicheres „hat geklappt“
-        guard let before = ContextCapture.value(of: el, timeout: 0.15), before.utf16.count <= 200_000 else { return false }
-        guard AXUIElementSetAttributeValue(el, kAXSelectedTextAttribute as CFString, text as CFTypeRef) == .success else { return false }
-        guard let after = ContextCapture.value(of: el, timeout: 0.15) else { return true }   // gesetzt, nur nicht lesbar: nie doppelt
-        return after != before
+        guard let probe = DeliveryProbe.begin(text: text, element: el, app: app) else { return nil }
+        return await attemptDirect(probe: probe) {
+            AXUIElementSetAttributeValue(el, kAXSelectedTextAttribute as CFString, text as CFTypeRef) == .success
+        }
+    }
+
+    static func attemptDirect(probe: DeliveryProbe, set: () -> Bool) async -> PasteResult {
+        guard !Task.isCancelled, set(), await probe.confirmed(immediate: true) else { return .notDelivered }
+        return .pasted
     }
 
     /// Enter senden (Shift beim Loslassen: einfügen + abschicken)

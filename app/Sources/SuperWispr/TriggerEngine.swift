@@ -31,8 +31,8 @@ struct TriggerEngine {
         case t3ToggleBlur
         case t3ToggleDrawPause
         case t3CommandTap
-        /// V = aus dem App-Shot in die Video-Aufnahme (Tell Clips)
-        case t3SwitchToVideo
+        /// Video-Taste: Aufnahme-Leiste öffnen oder die laufende Video-Aufnahme stoppen (nur aus der Ruhe)
+        case toggleVideo
         case lock
         case stop(send: Bool)
         case discard
@@ -61,10 +61,8 @@ struct TriggerEngine {
     static let spaceKey = 49
     static let bKey = 11
     static let dKey = 2
-    static let vKey = 9
     /// Einzeltasten der App-Shot-Aufnahme
-    static let t3ProKeys: [Int: Action] = [spaceKey: .t3CaptureFrame, bKey: .t3ToggleBlur, dKey: .t3ToggleDrawPause,
-                                              vKey: .t3SwitchToVideo]
+    static let t3ProKeys: [Int: Action] = [spaceKey: .t3CaptureFrame, bKey: .t3ToggleBlur, dKey: .t3ToggleDrawPause]
     /// Z auf US-QWERTY (6) und Z auf deutschem QWERTZ (16) sowie Backspace (51) -> letzten Strich/Pin rückgängig
     static let undoKeys: Set<Int> = [6, 16, 51]
     /// ⌘Z / ⇧⌘Z (US und QWERTZ). Die Zeichenfläche ist nicht aktiv, ohne Verschlucken ginge ⌘Z an die App dahinter.
@@ -239,6 +237,10 @@ struct TriggerEngine {
                 swallowedKeys.insert(keyCode)
                 return Result(swallow: true, actions: press(i, down: true, flags: flags, t: t))
             }
+            if phase == .idle, let video = config.video, matches(video, keyCode: keyCode, flags: flags, lenient: false) {
+                swallowedKeys.insert(keyCode)
+                return Result(swallow: true, actions: isRepeat ? [] : [.toggleVideo])
+            }
             if isRecording, case .hold = phase, !isRepeat {
                 return Result(actions: holdOutput(holdMachine.process(.otherKey(t))))
             }
@@ -261,6 +263,10 @@ struct TriggerEngine {
             for (i, b) in bindings.enumerated() where mouseMatches(i, b.trigger, button: button, flags: flags) {
                 swallowedButtons.insert(button)
                 return Result(swallow: true, actions: press(i, down: true, flags: flags, t: t))
+            }
+            if phase == .idle, let video = config.video, matchesMouse(video, button: button, flags: flags, lenient: false) {
+                swallowedButtons.insert(button)
+                return Result(swallow: true, actions: [.toggleVideo])
             }
             return Result()
 

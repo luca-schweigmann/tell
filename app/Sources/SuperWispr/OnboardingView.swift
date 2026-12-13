@@ -5,6 +5,7 @@ import SwiftUI
 /// Fester Zustand für Offscreen-Renders (nie echte Freigaben, Geräte oder Dateien)
 struct OnboardingPreview {
     var levels: [Float]? = nil
+    var trial: FirstSentence.Phase? = nil
     var airPods: String? = nil
     var device: String? = nil
     var dictating = false
@@ -28,6 +29,7 @@ struct OnboardingPreview {
 @MainActor
 final class OnboardingModel: ObservableObject {
     @Published var flow: OnboardingFlow
+    @Published var testField = OnboardingTestField()
     /// Gesetzt, solange der AirPods-Schutz ein Bluetooth-Headset meidet
     @Published var airPodsHeadset: String?
     @Published var recordingMouse = false
@@ -55,11 +57,22 @@ struct OnboardingView: View {
     let onDone: () -> Void
     let onRelaunch: () -> Void
 
+    @ObservedObject private var firstSentence: FirstSentence
+    private var trial: FirstSentence.Phase { preview?.trial ?? firstSentence.phase }
+
+    init(model: PermissionsModel, state: AppState, flow: OnboardingModel,
+         onDone: @escaping () -> Void, onRelaunch: @escaping () -> Void) {
+        self.model = model
+        self.state = state
+        self.flow = flow
+        self.onDone = onDone
+        self.onRelaunch = onRelaunch
+        self.firstSentence = state.firstSentence
+    }
+
     static let size = DS.Onboard.size
 
     @State private var forward = true
-    @State private var testText = ""
-    @State private var appearedAt = Date()
     @State private var needsRestart = false
     @State private var notListedOpen = false
     @State private var wordTerm = ""
@@ -90,7 +103,6 @@ struct OnboardingView: View {
         .background(DS.canvas)
         .ignoresSafeArea()
         .onAppear {
-            appearedAt = Date()
             guard preview == nil else { return }
             model.refresh()
             model.startPolling()
@@ -101,12 +113,18 @@ struct OnboardingView: View {
             if preview == nil {
                 cancelMouseRecording()
                 model.stopPolling()
-                state.onMicLive(false)
+                firstSentence.reset()
             }
         }
         .onChange(of: step) { _, s in enter(s) }
         .onChange(of: model.mic) { _, m in
-            if m == .authorized && step == .welcome { applyAirPodsGuard(); state.onMicLive(true) }
+            guard preview == nil, step == .welcome else { return }
+            if m == .authorized { applyAirPodsGuard() }
+            else { firstSentence.reset() }
+        }
+        .onChange(of: state.sttReady) { _, ready in
+            guard preview == nil, step == .welcome, ready, trial == .waiting else { return }
+            firstSentence.process()
         }
         .onChange(of: model.accessibility) { _, granted in observeAccessibility(granted) }
         .task(id: model.allGranted && !state.hotkeyActive) {
@@ -135,9 +153,9 @@ struct OnboardingView: View {
     /// Beim Betreten eines Schritts: Pegel nur in Schritt 1, Freigabe-Stand für das Auto-Weiter merken
     private func enter(_ s: OnboardingStep) {
         guard preview == nil else { return }
-        if s != .key { cancelMouseRecording() }
+        if s != .key { cancelMouseRecording(); flow.testField = OnboardingTestField() }
         if s == .welcome && micGranted { applyAirPodsGuard() }   // vor dem Öffnen: AirPods nie ins Telefonprofil
-        state.onMicLive(s == .welcome && micGranted)
+        if s != .welcome { firstSentence.reset() }
         if s == .permissions { flow.flow.observe(accessibility: model.accessibility, now: Date().timeIntervalSinceReferenceDate) }
         if s == .key { testFocused = canTry }
     }
@@ -215,7 +233,7 @@ struct OnboardingView: View {
                     .padding(.bottom, DS.Onboard.gapM)
             }
             Text(title).font(DS.Onboard.title).tracking(DS.Onboard.titleTracking)
-            Text(subtitle).font(DS.Onboard.subtitle).foregroundStyle(.secondary)
+            Text(subtitle).font(DS.Onboard.subtitle).foregroundStyle(DS.detail)
                 .multilineTextAlignment(.center)
                 .padding(.top, DS.Onboard.gapXS)
         }
@@ -226,40 +244,134 @@ struct OnboardingView: View {
 
     // MARK: Schritt 1 · Willkommen und Mikrofon
 
-    private var welcome: some View {
+    @ViewBuilder private var welcome: some View {
+        if case .result(let text) = trial {
+            // Der Satz hat Vorrang vor Logo und Mikrofonkarte. Erst bei noch längeren
+            // Aufnahmen braucht es Scrollen. Kein Abschneiden und kein zusätzlicher Klick.
+            ViewThatFits(in: .vertical) {
+                welcomeContent.fixedSize(horizontal: false, vertical: true)
+                TellCard {
+                    VStack(alignment: .leading, spacing: DS.Onboard.gapM) {
+                        Text(OnboardingCopy.trialResult).font(DS.Onboard.rowTitle)
+                        ViewThatFits(in: .vertical) {
+                            Text(text).fixedSize(horizontal: false, vertical: true)
+                            ScrollView { Text(text).frame(maxWidth: .infinity, alignment: .leading) }
+                        }
+                        .font(DS.Onboard.field)
+                        .privacySensitive()
+                        trialAction(OnboardingCopy.trialDone, button: OnboardingCopy.trialAgain)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(DS.Onboard.cardPadding)
+                }
+                .padding(.bottom, DS.Onboard.gapL)
+            }
+        } else {
+            welcomeContent
+        }
+    }
+
+    private var welcomeContent: some View {
         VStack(spacing: 0) {
-            header(OnboardingCopy.welcomeTitle, OnboardingCopy.welcomeSubtitle, tile: true)
+            header(OnboardingCopy.welcomeTitle, OnboardingCopy.welcomeSubtitle, tile: true, compact: true)
             TellCard {
                 HStack(spacing: DS.Onboard.gapM) {
                     iconTile("mic.fill")
                     VStack(alignment: .leading, spacing: DS.Onboard.gapHair) {
                         Text(OnboardingCopy.micTitle).font(DS.Onboard.rowTitle)
                         Text(micGranted ? (preview?.device ?? state.inputInUse ?? OnboardingCopy.micBefore) : OnboardingCopy.micBefore)
-                            .font(DS.Onboard.rowDetail).foregroundStyle(.secondary).lineLimit(1)
+                            .font(DS.Onboard.rowDetail).foregroundStyle(DS.detail).lineLimit(1)
                     }
                     Spacer(minLength: DS.Onboard.gapS)
                     if micGranted { grantedLabel(confirmed: false) }
                 }
                 .padding(.horizontal, DS.rowInset)
                 .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
-                TellDivider(inset: DS.rowInset)
-                OnboardingMeter(meter: state.micMeter, active: micGranted, preview: preview?.levels)
-                    .padding(.horizontal, DS.rowInset)
-                    .padding(.vertical, DS.Onboard.gapM)
+                if trial == .listening {
+                    TellDivider(inset: DS.rowInset)
+                    OnboardingMeter(meter: state.micMeter, active: true, preview: preview?.levels)
+                        .padding(.horizontal, DS.rowInset)
+                        .padding(.vertical, DS.Onboard.gapM)
+                }
             }
-            Text(micGranted ? OnboardingCopy.micHint : " ")
-                .font(DS.Onboard.rowDetail).foregroundStyle(.tertiary)
-                .padding(.top, DS.Onboard.gapS)
-            if let headset = flow.airPodsHeadset { airPodsLine(headset).padding(.top, DS.Onboard.gapM) }
+            trialPanel.padding(.top, DS.Onboard.gapM)
+            if let headset = flow.airPodsHeadset, trial == .idle || trial == .unavailable || trial == .silent {
+                airPodsLine(headset).padding(.top, DS.Onboard.gapM)
+            }
+        }
+    }
+
+    /// Die Regel arbeitet auch vor der ersten Freigabe und während der Vorbereitung.
+    private static let sampleResult = FirstSentence.clean(OnboardingCopy.sampleSpoken)
+
+    private var queuedHint: String {
+        preview == nil && !state.sttLoading && !state.sttReady ? OnboardingCopy.trialOffline : OnboardingCopy.trialQueued
+    }
+
+    private var trialPanel: some View {
+        TellCard {
+            VStack(alignment: .leading, spacing: DS.Onboard.gapS) {
+                switch trial {
+                case .idle:
+                    HStack(spacing: DS.Onboard.gapM) {
+                        VStack(alignment: .leading, spacing: DS.Onboard.gapXS) {
+                            Text(micGranted ? OnboardingCopy.micHint : OnboardingCopy.sampleLabel)
+                                .font(DS.Onboard.rowTitle)
+                            Text(OnboardingCopy.sampleSpoken).font(DS.Onboard.subtitle).foregroundStyle(DS.detail)
+                            if !micGranted {
+                                Label(Self.sampleResult, systemImage: "arrow.turn.down.right").font(DS.Onboard.field)
+                            }
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    if micGranted {
+                        Text(OnboardingCopy.trialLocal).font(DS.Onboard.rowDetail).foregroundStyle(DS.detail)
+                    }
+                case .listening:
+                    Text(OnboardingCopy.trialListening).font(DS.Onboard.rowTitle)
+                    Text(OnboardingCopy.sampleSpoken).font(DS.Onboard.field)
+                    Text(OnboardingCopy.trialLocal).font(DS.Onboard.rowDetail).foregroundStyle(DS.detail)
+                case .waiting, .recognizing, .failed:
+                    Text(trial == .failed ? OnboardingCopy.trialFailed :
+                            (trial == .waiting ? queuedHint : OnboardingCopy.trialWorking))
+                        .font(DS.Onboard.rowTitle)
+                    if trial == .failed && (state.sttReady || preview != nil) {
+                        Button(OnboardingCopy.trialRetry) {
+                            firstSentence.process()
+                        }.buttonStyle(TellSecondaryButtonStyle(height: 30))
+                    }
+                case .result(let text):
+                    Text(OnboardingCopy.trialResult).font(DS.Onboard.capText).foregroundStyle(DS.detail)
+                    Text(text).font(DS.Onboard.field)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .privacySensitive()
+                    trialAction(OnboardingCopy.trialDone, button: OnboardingCopy.trialAgain)
+                case .silent, .unavailable:
+                    trialAction(trial == .silent ? OnboardingCopy.trialSilent : OnboardingCopy.trialNoMic,
+                                button: OnboardingCopy.trialStart)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(DS.Onboard.cardPadding)
+        }
+    }
+
+    private func trialAction(_ hint: String, button: String) -> some View {
+        HStack(spacing: DS.Onboard.gapS) {
+            Text(hint).font(DS.Onboard.rowDetail).foregroundStyle(DS.detail)
+            Spacer(minLength: 0)
+            Button(button) { firstSentence.start() }
+                .buttonStyle(TellSecondaryButtonStyle(height: 30))
+                .fixedSize()
         }
     }
 
     private func airPodsLine(_ headset: String) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: DS.Onboard.gapS) {
             Image(systemName: headset == "AirPods" ? "airpodspro" : "headphones")
-                .font(DS.Onboard.rowDetail).foregroundStyle(.secondary)
+                .font(DS.Onboard.rowDetail).foregroundStyle(DS.detail)
             Text(AirPodsGuard.notice(headset: headset))
-                .font(DS.Onboard.rowDetail).foregroundStyle(.secondary)
+                .font(DS.Onboard.rowDetail).foregroundStyle(DS.detail)
                 .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 0)
             Menu {
@@ -292,7 +404,7 @@ struct OnboardingView: View {
                     Image(systemName: "externaldrive.badge.exclamationmark")
                         .font(DS.Onboard.rowDetail).foregroundStyle(DS.warning)
                     Text(OnboardingCopy.diskImageWarning)
-                        .font(DS.Onboard.footnote).foregroundStyle(.secondary)
+                        .font(DS.Onboard.footnote).foregroundStyle(DS.detail)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 .padding(.horizontal, DS.Onboard.gapM)
@@ -322,13 +434,13 @@ struct OnboardingView: View {
             Image(systemName: "checkmark.circle.fill").font(DS.Onboard.check)
             Text(OnboardingCopy.accessibilityGranted).font(DS.Onboard.capText)
         }
-        .foregroundStyle(confirming ? DS.successText : Color.secondary)
+        .foregroundStyle(confirming ? DS.successText : DS.detail)
         .frame(minHeight: DS.Onboard.footnoteRow)
         .accessibilityElement(children: .combine)
     }
 
     /// Hilfe bei fehlendem oder hängendem Eintrag: klappt bei Rückkehr ohne Freigabe von selbst auf, mit ziehbarem
-    /// Tell-App-Chip (reines SwiftUI `.onDrag`, kein NSImageView), Minus-Hinweis, Finder-Button und Sofort-Prüfung.
+    /// Tell-App-Chip (reines SwiftUI `.onDrag`, kein NSImageView), Finder-Button und Sofort-Prüfung.
     private var notListedHelp: some View {
         VStack(spacing: DS.Onboard.gapS) {
             Button {
@@ -348,7 +460,7 @@ struct OnboardingView: View {
                         .rotationEffect(.degrees(helpOpen ? 90 : 0))
                 }
                 .font(DS.Onboard.footnote)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(DS.detail)
                 .frame(minHeight: DS.Onboard.footnoteRow)
                 .contentShape(Rectangle())
             }
@@ -364,7 +476,7 @@ struct OnboardingView: View {
                         Spacer(minLength: DS.Onboard.gapS)
                         Image(systemName: "hand.draw")
                             .font(DS.Onboard.footnote)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(DS.detail)
                     }
                     .padding(.horizontal, DS.Onboard.gapM)
                     .padding(.vertical, DS.Onboard.gapS)
@@ -374,11 +486,6 @@ struct OnboardingView: View {
                     .contentShape(RoundedRectangle(cornerRadius: DS.Onboard.fieldRadius, style: .continuous))
                     .onDrag { NSItemProvider(object: ScreenCaptureAccess.appBundleURL as NSURL) }
                     .help(OnboardingCopy.notListedDetail)
-
-                    Text(OnboardingCopy.staleToggleHint)
-                        .font(DS.Onboard.footnote)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
 
                     HStack(spacing: DS.Onboard.gapM) {
                         Button(OnboardingCopy.revealInFinder) { ScreenCaptureAccess.revealAppInFinder() }
@@ -426,7 +533,7 @@ struct OnboardingView: View {
             }
             Text(flow.recordingMouse ? OnboardingCopy.keyMouseWaiting
                  : OnboardingCopy.keyHint(primary: primaryTrigger, shot: appShotTrigger))
-                .font(DS.Onboard.rowDetail).foregroundStyle(.secondary)
+                .font(DS.Onboard.rowDetail).foregroundStyle(DS.detail)
                 .padding(.top, DS.Onboard.gapM)
                 .contentTransition(.opacity)
                 .animation(DS.Motion.respecting(DS.Motion.gentle), value: flow.recordingMouse)
@@ -461,14 +568,19 @@ struct OnboardingView: View {
         testFocused = canTry
     }
 
-    private var restartShown: Bool { needsRestart && preview == nil }
-    private var shownText: String { preview?.testText ?? testText }
-    private var hasText: Bool { !shownText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-    private var canTry: Bool { preview?.testText != nil || (model.allGranted && state.hotkeyActive && state.sttReady) }
-    private var measuredMs: Int? {
-        if let preview { return preview.testMs }
-        guard let at = state.lastDictationAt, at > appearedAt else { return nil }
-        return state.lastLatencyMs
+    private var restartShown: Bool { step == .key && needsRestart && preview == nil }
+    private var measuredMs: Int? { preview?.testMs ?? flow.testField.ms }
+    private var ready: Bool {
+        if let preview { return model.allGranted && preview.warmup == .ready }
+        return model.allGranted && state.hotkeyActive && state.sttReady
+    }
+    private var canTry: Bool { preview?.testText != nil || (preview == nil && ready) }
+    private var setupHint: String {
+        if !model.allGranted { return OnboardingCopy.grantMissing }
+        if let preview { return preview.warmup?.label ?? OnboardingCopy.modelMissing }
+        if needsRestart { return OnboardingCopy.restartDetail }
+        if !state.sttReady && !state.sttLoading { return OnboardingCopy.modelMissing }
+        return OnboardingCopy.waiting(granted: model.allGranted, hotkey: state.hotkeyActive)
     }
 
     @ViewBuilder private var stage: some View {
@@ -478,7 +590,7 @@ struct OnboardingView: View {
                     iconTile("arrow.clockwise", tint: DS.warning)
                     VStack(alignment: .leading, spacing: DS.Onboard.gapHair) {
                         Text(OnboardingCopy.restartTitle).font(DS.Onboard.rowTitle)
-                        Text(OnboardingCopy.restartDetail).font(DS.Onboard.rowDetail).foregroundStyle(.secondary)
+                        Text(OnboardingCopy.restartDetail).font(DS.Onboard.rowDetail).foregroundStyle(DS.detail)
                     }
                     Spacer(minLength: 0)
                 }
@@ -492,9 +604,9 @@ struct OnboardingView: View {
     private var liveTest: some View {
         TellCard {
             VStack(alignment: .leading, spacing: DS.Onboard.gapM) {
-                Text(canTry ? OnboardingCopy.tryPrompt : OnboardingCopy.waiting(granted: model.allGranted, hotkey: state.hotkeyActive))
+                Text(canTry ? OnboardingCopy.tryPrompt : setupHint)
                     .font(DS.Onboard.rowTitle)
-                TextField("", text: preview?.testText.map { .constant($0) } ?? $testText,
+                TextField("", text: preview?.testText.map { .constant($0) } ?? $flow.testField.text,
                           prompt: Text(OnboardingCopy.tryPlaceholder(word: savedWord)), axis: .vertical)
                     .textFieldStyle(.plain)
                     .font(DS.Onboard.field)
@@ -509,22 +621,22 @@ struct OnboardingView: View {
                         .strokeBorder(testFocused ? Color.accentColor.opacity(0.65) : DS.hairline, lineWidth: 1))
                     .accessibilityLabel("Testfeld für dein erstes Diktat")
                 ZStack(alignment: .leading) {
-                    if hasText {
+                    if let measuredMs {
                         HStack(spacing: DS.Onboard.gapS) {
-                            TellLogo(size: 16)
+                            TellLogo(size: 16, accent: false)
                             Text(OnboardingCopy.confirmation(ms: measuredMs))
-                                .font(DS.Onboard.capText).monospacedDigit().foregroundStyle(.secondary)
+                                .font(DS.Onboard.capText).monospacedDigit().foregroundStyle(DS.detail)
                         }
                         .accessibilityElement(children: .combine)
                         .transition(.scale(scale: 0.85, anchor: .leading).combined(with: .opacity))
                     } else {
                         Text(OnboardingCopy.cursorHint)
-                            .font(DS.Onboard.rowDetail).foregroundStyle(.tertiary)
+                            .font(DS.Onboard.rowDetail).foregroundStyle(DS.detail)
                             .transition(.opacity)
                     }
                 }
                 .frame(height: 18, alignment: .leading)
-                .animation(DS.Motion.respecting(DS.Motion.pillIn), value: hasText)
+                .animation(DS.Motion.respecting(DS.Motion.pillIn), value: measuredMs)
             }
             .padding(DS.Onboard.cardPadding)
         }
@@ -553,7 +665,7 @@ struct OnboardingView: View {
                             Text(OnboardingCopy.wordSaved).font(DS.Onboard.rowDetail)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(DS.detail)
                         .accessibilityElement(children: .combine)
                         .transition(.opacity)
                     } else {
@@ -598,7 +710,7 @@ struct OnboardingView: View {
                 flow.wordFailed = false
                 flow.savedWord = saved
                 wordTerm = ""; wordHeard = ""
-                testText = ""
+                flow.testField = OnboardingTestField()
             }
             testFocused = canTry
         }
@@ -612,8 +724,8 @@ struct OnboardingView: View {
         VStack(spacing: 0) {
             VStack(spacing: 0) {
                 TellAppIcon(size: DS.Onboard.doneIcon).padding(.bottom, DS.Onboard.gapS)
-                Text(OnboardingCopy.doneTitle).font(DS.Onboard.title).tracking(DS.Onboard.titleTracking)
-                Text(OnboardingCopy.doneSubtitle).font(DS.Onboard.subtitle).foregroundStyle(.secondary)
+                Text(ready ? OnboardingCopy.doneTitle : OnboardingCopy.notReadyTitle).font(DS.Onboard.title).tracking(DS.Onboard.titleTracking)
+                Text(ready ? OnboardingCopy.doneSubtitle : setupHint).font(DS.Onboard.subtitle).foregroundStyle(DS.detail)
                     .multilineTextAlignment(.center)
                     .padding(.top, DS.Onboard.gapXS)
             }
@@ -625,7 +737,7 @@ struct OnboardingView: View {
                     VStack(alignment: .leading, spacing: DS.Onboard.gapHair) {
                         Text(OnboardingCopy.keyUsage(primaryTrigger)).font(DS.Onboard.rowTitle)
                         Text(OnboardingCopy.micLine(preview?.device ?? state.inputInUse ?? OnboardingCopy.systemDefault))
-                            .font(DS.Onboard.rowDetail).foregroundStyle(.secondary).lineLimit(1)
+                            .font(DS.Onboard.rowDetail).foregroundStyle(DS.detail).lineLimit(1)
                     }
                     Spacer(minLength: DS.Onboard.gapS)
                     MenuBarMini()
@@ -635,7 +747,7 @@ struct OnboardingView: View {
                 .accessibilityElement(children: .combine)
             }
             Text(OnboardingCopy.featuresTitle)
-                .font(DS.Typo.sectionLabel).foregroundStyle(.secondary)
+                .font(DS.Typo.sectionLabel).foregroundStyle(DS.detail)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.leading, DS.Onboard.gapXS)
                 .padding(.top, DS.Onboard.gapL)
@@ -647,7 +759,7 @@ struct OnboardingView: View {
                 }
             }
             Text(OnboardingCopy.developerHint)
-                .font(DS.Onboard.footnote).foregroundStyle(.tertiary)
+                .font(DS.Onboard.footnote).foregroundStyle(DS.detail)
                 .padding(.top, DS.Onboard.gapM)
         }
     }
@@ -657,7 +769,7 @@ struct OnboardingView: View {
             iconTile(f.symbol)
             VStack(alignment: .leading, spacing: DS.Onboard.gapHair) {
                 Text(f.title).font(DS.Onboard.rowTitle)
-                Text(f.detail).font(DS.Onboard.rowDetail).foregroundStyle(.secondary)
+                Text(f.detail).font(DS.Onboard.rowDetail).foregroundStyle(DS.detail)
                     .fixedSize(horizontal: false, vertical: true)
             }
             .accessibilityElement(children: .combine)
@@ -696,6 +808,12 @@ struct OnboardingView: View {
                 if restartShown {
                     Button(OnboardingCopy.later) { go(.done) }.buttonStyle(TellSecondaryButtonStyle(height: 30))
                 }
+                if step == .welcome && micGranted && trial == .idle {
+                    Button(OnboardingCopy.trialSkip) { go(.permissions) }
+                        .buttonStyle(TellSecondaryButtonStyle(height: 30)).fixedSize()
+                } else if step == .welcome && (trial == .listening || trial.hasResult) {
+                    discardTrial
+                }
                 primaryButton.fixedSize()
             }
             .padding(.horizontal, DS.pageHorizontal)
@@ -703,11 +821,26 @@ struct OnboardingView: View {
         }
     }
 
+    private var discardTrial: some View {
+        Button(OnboardingCopy.trialDiscard) { firstSentence.reset() }
+            .buttonStyle(TellSecondaryButtonStyle(height: 30))
+            .keyboardShortcut(.cancelAction)
+            .fixedSize()
+    }
+
     @ViewBuilder private var primaryButton: some View {
         switch step {
         case .welcome:
-            if micGranted {
-                Button(OnboardingCopy.next) { go(.permissions) }.buttonStyle(TellPrimaryButtonStyle()).keyboardShortcut(.defaultAction)
+            if trial == .listening {
+                Button(OnboardingCopy.trialStop) {
+                    firstSentence.finish(ready: state.sttReady)
+                }.buttonStyle(TellPrimaryButtonStyle()).keyboardShortcut(.defaultAction)
+            } else if trial == .waiting || trial == .recognizing || trial == .failed {
+                discardTrial
+            } else if micGranted && trial == .idle {
+                Button(OnboardingCopy.trialStart) { firstSentence.start() }.buttonStyle(TellPrimaryButtonStyle())
+            } else if micGranted {
+                Button(trial.hasResult ? OnboardingCopy.trialContinue : OnboardingCopy.next) { go(.permissions) }.buttonStyle(TellPrimaryButtonStyle()).keyboardShortcut(.defaultAction)
             } else {
                 Button(model.mic == .notDetermined ? OnboardingCopy.micAllow : OnboardingCopy.openSettings) { model.requestMic() }
                     .buttonStyle(TellPrimaryButtonStyle()).keyboardShortcut(.defaultAction)
@@ -726,7 +859,7 @@ struct OnboardingView: View {
                 Button(OnboardingCopy.next) { go(.done) }.buttonStyle(TellPrimaryButtonStyle()).keyboardShortcut(.defaultAction)
             }
         case .done:
-            Button(OnboardingCopy.finish, action: onDone).buttonStyle(TellPrimaryButtonStyle()).keyboardShortcut(.defaultAction)
+            Button(ready ? OnboardingCopy.finish : OnboardingCopy.close, action: onDone).buttonStyle(TellPrimaryButtonStyle()).keyboardShortcut(.defaultAction)
         }
     }
 
@@ -734,6 +867,12 @@ struct OnboardingView: View {
     @ViewBuilder private var warmupStatus: some View {
         if let fixed = preview?.warmup {
             fittedWarmup(fixed)
+        } else if !state.sttReady && !state.sttLoading {
+            Button(OnboardingCopy.retryLoad) {
+                firstSentence.retryWhenReady()
+                state.onWarmModel()
+            }
+            .buttonStyle(TellSecondaryButtonStyle(height: 30))
         } else {
             TimelineView(.periodic(from: .now, by: 0.5)) { tl in
                 fittedWarmup(OnboardingWarmup.phase(
@@ -768,9 +907,9 @@ struct OnboardingView: View {
         HStack(spacing: DS.Onboard.gapXS + DS.Onboard.gapHair) {
             Image(systemName: confirmed ? "checkmark.circle.fill" : "checkmark")
                 .font(DS.Onboard.check)
-                .foregroundStyle(confirmed ? DS.successText : Color.secondary)
+                .foregroundStyle(confirmed ? DS.successText : DS.detail)
             Text(OnboardingCopy.granted).font(DS.Onboard.capText)
-                .foregroundStyle(confirmed ? DS.successText : Color.secondary)
+                .foregroundStyle(confirmed ? DS.successText : DS.detail)
         }
         .animation(DS.Motion.respecting(DS.Motion.pillIn), value: confirmed)
     }
@@ -793,8 +932,15 @@ private struct OnboardingInputChrome: ViewModifier {
 /// Bereitschafts-Zeile im Fuß
 private struct WarmupLabel: View {
     let phase: OnboardingWarmup
-    /// nur Balken bzw. Haken, ohne Satz (wenn der Fuß eng ist)
     var compact = false
+    private var shortLabel: String {
+        switch phase {
+        case .ready: "Bereit"
+        case .waiting: "Modell startet"
+        case .preparing: "Modell lädt"
+        case .downloading(let fraction): "Lädt \(Int((fraction * 100).rounded())) %"
+        }
+    }
 
     var body: some View {
         HStack(spacing: DS.Onboard.gapS) {
@@ -802,14 +948,12 @@ private struct WarmupLabel: View {
                 InkProgressBar(value: p).frame(width: 44, height: 3)
                     .animation(DS.Motion.respecting(DS.Motion.gentle), value: p)
             } else if phase == .ready {
-                Image(systemName: "checkmark").font(DS.Onboard.check).foregroundStyle(.secondary)
+                Image(systemName: "checkmark").font(DS.Onboard.check).foregroundStyle(DS.detail)
             }
-            if !compact {
-                Text(phase.label).monospacedDigit().lineLimit(1).fixedSize()
-            }
+            Text(compact ? shortLabel : phase.label).monospacedDigit().lineLimit(1).fixedSize()
         }
         .font(DS.Onboard.footer)
-        .foregroundStyle(.secondary)
+        .foregroundStyle(DS.detail)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(phase.label)
         .help(phase.label)
@@ -884,7 +1028,7 @@ private struct Keycap: View {
             .frame(height: 32)
             Text(waiting ? OnboardingCopy.keyPressNow : key.label(mouseButton: mouseButton))
                 .font(DS.Onboard.keyLabel)
-                .foregroundStyle(selected ? ink.opacity(0.72) : Color.secondary)
+                .foregroundStyle(selected ? ink.opacity(0.72) : DS.detail)
                 .lineLimit(1)
         }
         .frame(width: DS.Onboard.keySize.width, height: DS.Onboard.keySize.height)
@@ -929,7 +1073,7 @@ private struct AccessibilityPreview: View {
     var body: some View {
         TellCard {
             HStack(spacing: DS.Onboard.gapS) {
-                Image(systemName: "chevron.left").font(DS.Onboard.rowDetail).foregroundStyle(.tertiary)
+                Image(systemName: "chevron.left").font(DS.Onboard.rowDetail).foregroundStyle(DS.detail)
                 Text(OnboardingCopy.accessibilityTitle).font(DS.Onboard.rowTitle)
                 Spacer(minLength: 0)
             }
@@ -972,7 +1116,7 @@ private struct MenuBarMini: View {
 
     var body: some View {
         HStack(spacing: DS.Onboard.gapS) {
-            Image(systemName: "wifi").font(DS.Onboard.rowDetail).foregroundStyle(.tertiary)
+            Image(systemName: "wifi").font(DS.Onboard.rowDetail).foregroundStyle(DS.detail)
             Image(nsImage: MenuBarIcon.image(recording: false))
                 .renderingMode(.template)
                 .resizable()
@@ -981,7 +1125,7 @@ private struct MenuBarMini: View {
                 .frame(width: DS.Onboard.menuBarGlyph, height: DS.Onboard.menuBarGlyph)
                 .clipped()
                 .foregroundStyle(Color.primary)
-            Image(systemName: "battery.75percent").font(DS.Onboard.rowDetail).foregroundStyle(.tertiary)
+            Image(systemName: "battery.75percent").font(DS.Onboard.rowDetail).foregroundStyle(DS.detail)
         }
         .padding(.horizontal, DS.Onboard.gapS)
         .frame(height: 24)

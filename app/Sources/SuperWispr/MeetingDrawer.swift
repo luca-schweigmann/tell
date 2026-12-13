@@ -49,6 +49,7 @@ enum MeetingTranscriptGroups {
 struct MeetingDrawerView: View {
     @ObservedObject var meetings: MeetingsController
     let kind: MeetingsController.Drawer
+    var below = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -57,10 +58,11 @@ struct MeetingDrawerView: View {
                     .font(.system(size: 13, weight: .semibold))
                 Spacer()
                 IconButton(systemImage: "xmark", label: "Schließen", help: "Schließen") { meetings.drawer = nil }
+                    .keyboardShortcut(.cancelAction)
             }
             .padding(.leading, 18)
             .padding(.trailing, 10)
-            .padding(.top, MeetingLayout.headerTop + 4)
+            .padding(.top, below ? DS.inlineGap : MeetingLayout.headerTop + 4)
             .padding(.bottom, 10)
             switch kind {
             case .transcript: MeetingTranscriptView(meetings: meetings)
@@ -103,7 +105,7 @@ struct MeetingTranscriptView: View {
                 Text("\(Int((meetings.retranscribeProgress * 100).rounded())) %")
                     .font(.caption)
                     .monospacedDigit()
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(DS.detail)
                 Button("Abbrechen") { meetings.cancelRetranscribe() }
                     .buttonStyle(TellSecondaryButtonStyle(height: 28))
             }
@@ -127,7 +129,7 @@ struct MeetingTranscriptView: View {
         if items.isEmpty {
             Text(meetings.isRecording ? "Sobald jemand spricht, steht es hier." : "Noch kein Transkript.")
                 .font(.system(size: 12.5))
-                .foregroundStyle(.tertiary)
+                .foregroundStyle(DS.detail)
                 .padding(.horizontal, 18)
             Spacer(minLength: 0)
         } else {
@@ -191,8 +193,8 @@ struct MeetingTranscriptBlock: View {
         let isFocused = focused.map(group.ids.contains) ?? false
         VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 6) {
-                Text(names[group.role] ?? group.role.label).font(.system(size: 11.5, weight: .semibold)).foregroundStyle(.secondary)
-                Text(MeetingTime.label(group.t0)).font(Font(DS.MeetingText.stampNS)).foregroundStyle(.tertiary)
+                Text(names[group.role] ?? group.role.label).font(.system(size: 11.5, weight: .semibold)).foregroundStyle(DS.detail)
+                Text(MeetingTime.label(group.t0)).font(Font(DS.MeetingText.stampNS)).foregroundStyle(DS.detail)
             }
             Text(text)
                 .font(.system(size: 12.5))
@@ -235,11 +237,11 @@ struct MeetingMarkerLine: View {
         HStack(alignment: .firstTextBaseline, spacing: 6) {
             Image(systemName: marker.kind == .highlight ? "star.fill" : "waveform.path.badge.minus")
                 .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(marker.kind == .highlight ? Color.accentColor : Color.secondary)
+                .foregroundStyle(marker.kind == .highlight ? Color.accentColor : DS.detail)
             Text(text)
                 .font(.system(size: 11.5, weight: marker.kind == .highlight ? .medium : .regular))
                 .monospacedDigit()
-                .foregroundStyle(.secondary)
+                .foregroundStyle(DS.detail)
                 .fixedSize(horizontal: false, vertical: true)
         }
         .padding(.horizontal, 8).padding(.vertical, 5)
@@ -314,8 +316,8 @@ struct MeetingFollowUpView: View {
 
     private func field(_ label: String, _ value: String, quiet: Bool = false) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
-            Text(label).font(.system(size: 11.5)).foregroundStyle(.secondary).frame(width: 50, alignment: .leading)
-            Text(value).font(.system(size: 12.5, weight: .medium)).foregroundStyle(quiet ? Color.secondary : Color.primary)
+            Text(label).font(.system(size: 11.5)).foregroundStyle(DS.detail).frame(width: 50, alignment: .leading)
+            Text(value).font(.system(size: 12.5, weight: .medium)).foregroundStyle(quiet ? DS.detail : Color.primary)
                 .lineLimit(2)
         }
     }
@@ -323,13 +325,13 @@ struct MeetingFollowUpView: View {
     /// Spiegelstrich, Text, Beleg-Zeit; Klick auf die Zeit zeigt die Stelle im Transkript
     private func line(_ l: FollowUpDraft.Line) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 7) {
-            Text("-").foregroundStyle(.secondary)
+            Text("-").foregroundStyle(DS.detail)
             Text(MeetingLayout.keepUnits(l.text)).fixedSize(horizontal: false, vertical: true).frame(maxWidth: .infinity, alignment: .leading)
             if let e = l.evidence.first {
                 Button(MeetingTime.label(e.t0)) { meetings.reveal(e.segmentId) }
                     .buttonStyle(.plain)
                     .font(Font(DS.MeetingText.stampNS))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(DS.detail)
                     .help("Beleg im Transkript zeigen")
             }
         }

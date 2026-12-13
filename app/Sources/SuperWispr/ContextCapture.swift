@@ -242,20 +242,57 @@ enum ContextCapture {
         return true
     }
 
-    private static func isSecureNow(focusedElement element: AXUIElement?, frontPID: pid_t?, frontBundleID: String?) -> Bool {
-        var role: String?
+    struct FieldAttributes {
+        var role: String
         var subrole: String?
-        if let element {
-            AXUIElementSetMessagingTimeout(element, timeout)
-            role = copy(element, kAXRoleAttribute) as? String
-            subrole = copy(element, kAXSubroleAttribute) as? String
+        var secure: Bool
+    }
+
+    /// AX meldet optionale Attribute als CFNull oder als AXValue mit Fehler.
+    /// Nur „nicht unterstützt“/„kein Wert“ sind regulär, Zeitüberschreitungen sperren.
+    private static func absent(_ value: AnyObject) -> Bool {
+        if value is NSNull { return true }
+        guard CFGetTypeID(value) == AXValueGetTypeID() else { return false }
+        let v = value as! AXValue
+        var error = AXError.success
+        return AXValueGetValue(v, .axError, &error) && (error == .attributeUnsupported || error == .noValue)
+    }
+
+    static func decodeField(_ values: [AnyObject]) -> FieldAttributes? {
+        guard values.count >= 3, let role = values[0] as? String, !role.isEmpty else { return nil }
+        let subrole = values[1] as? String
+        guard subrole != nil || absent(values[1]) else { return nil }
+        let secure = values[2] as? Bool
+        guard secure != nil || absent(values[2]) else { return nil }
+        return FieldAttributes(role: role, subrole: subrole,
+                               secure: secure == true || isSecure(role: role, subrole: subrole))
+    }
+
+    private static let fieldKeys = [kAXRoleAttribute, kAXSubroleAttribute, "AXSecure"]
+
+    private static func field(_ element: AXUIElement) -> FieldAttributes? {
+        // Träge Electron-/Chromium-Fenster antworten direkt nach AX-Aktivierung mitunter knapp über 50 ms:
+        // einmal mit 150 ms nachfragen, bevor fail-closed gesperrt wird (0 ms Zusatzkosten im Normalfall).
+        for wait in [timeout, Float(0.15)] {
+            AXUIElementSetMessagingTimeout(element, wait)
+            var raw: CFArray?
+            let err = AXUIElementCopyMultipleAttributeValues(element, fieldKeys as CFArray, AXCopyMultipleAttributeOptions(rawValue: 0), &raw)
+            if err == .success, let values = raw as? [AnyObject], values.count == fieldKeys.count {
+                return decodeField(values)
+            }
+            guard err == .cannotComplete else { return nil }
         }
+        return nil
+    }
+
+    private static func isSecureNow(field: FieldAttributes?, frontPID: pid_t?, frontBundleID: String?) -> Bool {
+        if field?.secure == true { return true }
         let enabled = IsSecureEventInputEnabled()
         let ownerPID = enabled ? secureInputOwnerPID() : nil
         let ownerBundle = ownerPID.flatMap { NSRunningApplication(processIdentifier: $0)?.bundleIdentifier }
         return evaluateSecure(
-            focusedRole: role,
-            focusedSubrole: subrole,
+            focusedRole: field?.role,
+            focusedSubrole: field?.subrole,
             secureInputEnabled: enabled,
             secureInputOwnerPID: ownerPID,
             secureInputOwnerBundleID: ownerBundle,
@@ -292,11 +329,12 @@ enum ContextCapture {
         if let app { enableAccessibilityIfNeeded(app) }
         let element = focusedElement(pid: app?.pid)
 
-        if isSecureNow(focusedElement: element, frontPID: app?.pid, frontBundleID: app?.bundleID) {
+        let attributes = element.flatMap(field)
+        if (element != nil && attributes == nil) || isSecureNow(field: attributes, frontPID: app?.pid, frontBundleID: app?.bundleID) {
             ctx.secure = true
             return (ctx, nil)
         }
-        guard let element else {
+        guard let element, let attributes else {
             if appShot, let pid = app?.pid { readWindowFallback(pid: pid, into: &ctx) }
             return (ctx, nil)
         }
@@ -306,7 +344,7 @@ enum ContextCapture {
             ctx.fullURL = u?.absoluteString
             ctx.domain = host(from: u)
         }
-        readText(of: element, into: &ctx)
+        readText(of: element, field: attributes, into: &ctx)
         if deep { readScreen(around: element, pid: app?.pid, appShot: appShot, into: &ctx) }
         return (ctx, AXRef(element: element))
     }
@@ -368,9 +406,8 @@ enum ContextCapture {
         if AXUIElementGetPid(el, &hitPID) == .success, hitPID == ownPID {
             return MouseTarget(cgPoint: cgPoint, relX: relX, relY: relY)
         }
-        if isSecure(el) { return nil }
-        AXUIElementSetMessagingTimeout(el, timeout)
-        let role = copy(el, kAXRoleAttribute) as? String
+        guard let attributes = field(el), !attributes.secure else { return nil }
+        let role = attributes.role
         let label = readableLabel(of: el)
         var parentLabel: String?
         var cur: AXUIElement? = el
@@ -469,11 +506,10 @@ enum ContextCapture {
             }
             while head < queue.count, head < blurMaxNodes, !expired() {
                 let el = queue[head]; head += 1
-                AXUIElementSetMessagingTimeout(el, timeout)
-                if isSecure(el) { continue }
+                guard let attributes = field(el), !attributes.secure else { continue }
                 let frame = axFrame(el)
                 if let frame, !touches(rect, frame) { continue }
-                let role = copy(el, kAXRoleAttribute) as? String ?? ""
+                let role = attributes.role
                 if role == kAXApplicationRole as String { continue }
                 // Titel von Fenster und Webseite stehen nicht im Inhalt: nur eine Schwärzung der Titelleiste meint sie
                 let isWindow = role == kAXWindowRole as String
@@ -604,7 +640,8 @@ enum ContextCapture {
             enableAccessibilityIfNeeded(FrontApp(pid: pid, bundleID: resolvedBundle, name: nil, bundleURL: nil))
         }
         let element = AXIsProcessTrusted() ? focusedElement(pid: pid) : nil
-        return isSecureNow(focusedElement: element, frontPID: pid, frontBundleID: resolvedBundle)
+        let attributes = element.flatMap(field)
+        return (element != nil && attributes == nil) || isSecureNow(field: attributes, frontPID: pid, frontBundleID: resolvedBundle)
     }
 
     @MainActor static func focusedElement() -> AXUIElement? {
@@ -653,9 +690,7 @@ enum ContextCapture {
     }
 
     static func isSecure(_ element: AXUIElement) -> Bool {
-        AXUIElementSetMessagingTimeout(element, timeout)
-        return isSecure(role: copy(element, kAXRoleAttribute) as? String,
-                        subrole: copy(element, kAXSubroleAttribute) as? String)
+        field(element)?.secure ?? true
     }
 
     static func isSecure(role: String?, subrole: String?) -> Bool {
@@ -716,16 +751,15 @@ enum ContextCapture {
 
     // MARK: Text
 
-    private static func readText(of element: AXUIElement, into ctx: inout DictationContext) {
+    private static func readText(of element: AXUIElement, field: FieldAttributes, into ctx: inout DictationContext) {
         AXUIElementSetMessagingTimeout(element, timeout)
-        ctx.singleLineField = singleLine(role: copy(element, kAXRoleAttribute) as? String,
-                                         subrole: copy(element, kAXSubroleAttribute) as? String)
+        ctx.singleLineField = singleLine(role: field.role, subrole: field.subrole)
 
         if let sel = copy(element, kAXSelectedTextAttribute) as? String, !sel.isEmpty, sel.utf16.count <= selectionMax {
             ctx.selectedText = sel
             var settable: DarwinBoolean = false
             let canSet = AXUIElementIsAttributeSettable(element, kAXSelectedTextAttribute as CFString, &settable) == .success && settable.boolValue
-            ctx.selectionEditable = Self.selectionEditable(role: copy(element, kAXRoleAttribute) as? String, selectedTextSettable: canSet)
+            ctx.selectionEditable = Self.selectionEditable(role: field.role, selectedTextSettable: canSet)
         }
         guard let range = selectedRange(of: element) else { return }
 
@@ -766,7 +800,7 @@ enum ContextCapture {
         return ns.substring(with: NSRange(location: start, length: end - start))
     }
 
-    private static func selectedRange(of element: AXUIElement) -> CFRange? {
+    static func selectedRange(of element: AXUIElement) -> CFRange? {
         guard let raw = copy(element, kAXSelectedTextRangeAttribute),
               CFGetTypeID(raw) == AXValueGetTypeID() else { return nil }
         let v = raw as! AXValue
@@ -879,8 +913,7 @@ enum ContextCapture {
     private static let collectRoles: Set<String> = ["AXStaticText", "AXHeading", "AXLink", "AXTextArea"]
 
     private static func collectTexts(roots: [AXUIElement], skip: AXUIElement?, maxNodes: Int, maxChars: Int, remaining: () -> Float) -> String {
-        let attrs = [kAXRoleAttribute, kAXSubroleAttribute, kAXValueAttribute, kAXTitleAttribute,
-                     kAXDescriptionAttribute, kAXChildrenAttribute] as CFArray
+        let attrs = (fieldKeys + [kAXValueAttribute, kAXTitleAttribute, kAXDescriptionAttribute, kAXChildrenAttribute]) as CFArray
         var out: [String] = [], seen = Set<String>(), chars = 0, nodes = 0
         for root in roots {
             var queue: [AXUIElement] = [root], head = 0
@@ -893,14 +926,13 @@ enum ContextCapture {
                 AXUIElementSetMessagingTimeout(el, min(timeout, max(0.001, left)))
                 var raw: CFArray?
                 guard AXUIElementCopyMultipleAttributeValues(el, attrs, AXCopyMultipleAttributeOptions(rawValue: 0), &raw) == .success,
-                      let vals = raw as? [AnyObject], vals.count == 6 else { continue }
-                let role = vals[0] as? String ?? ""
-                let sub = vals[1] as? String ?? ""
-                if role == "AXSecureTextField" || sub == "AXSecureTextField" { continue }   // nie lesen, nie betreten
+                      let vals = raw as? [AnyObject], vals.count == 7,
+                      let attributes = decodeField(vals), !attributes.secure else { continue }
+                let role = attributes.role
                 if collectRoles.contains(role) {
-                    var text = (vals[2] as? String) ?? ""
-                    if text.isEmpty { text = (vals[3] as? String) ?? "" }
-                    if text.isEmpty, role != "AXStaticText" { text = (vals[4] as? String) ?? "" }
+                    var text = (vals[3] as? String) ?? ""
+                    if text.isEmpty { text = (vals[4] as? String) ?? "" }
+                    if text.isEmpty, role != "AXStaticText" { text = (vals[5] as? String) ?? "" }
                     text = text.prefix(role == "AXTextArea" ? 300 : 200).trimmingCharacters(in: .whitespacesAndNewlines)
                         .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
                     if text.count >= 2, seen.insert(text).inserted {
@@ -910,7 +942,7 @@ enum ContextCapture {
                     }
                     if role == "AXStaticText" || role == "AXTextArea" { continue }   // Blätter: Kinder bringen nichts Neues
                 }
-                if let kids = vals[5] as? [AXUIElement], queue.count < maxNodes * 4 {
+                if let kids = vals[6] as? [AXUIElement], queue.count < maxNodes * 4 {
                     queue.append(contentsOf: kids.prefix(maxNodes * 4 - queue.count))
                 }
             }

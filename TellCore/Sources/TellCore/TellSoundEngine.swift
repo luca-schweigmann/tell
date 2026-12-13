@@ -133,100 +133,108 @@ public enum TellDSP {
 }
 
 #if canImport(AVFoundation)
-/// Pre-rendered, thread-safe player. All buffers live in memory; play() only schedules.
-///
-/// Idle-Regel (Akku/Standby): Die Engine läuft nur in einem kurzen Wiedergabefenster. `init` prüft nur, ob ein
-/// Ausgabegerät da ist, startet aber nichts. `play()` startet bei Bedarf, `idleStopDelay` Sekunden nach dem letzten Ton
-/// stoppen Player und Engine. So hält `coreaudiod` im Leerlauf keine `PreventUserIdleSystemSleep`-Zusicherung.
+/// Der Aufrufer übergibt nur den Ton. Auch der erste Aufbau, Theme-Wechsel, Neustarts
+/// nach 1,5 s Ruhe und Gerätewechsel laufen seriell außerhalb des Main-Threads.
 public final class TellSoundEngine: @unchecked Sendable {
     public enum EngineError: Error { case noOutput }
 
-    private let engine = AVAudioEngine()
-    private let format = AVAudioFormat(standardFormatWithSampleRate: TellDSP.sampleRate, channels: 1)!
-    private let lock = NSLock()
+    private let playback = DispatchQueue(label: "tell.sound.playback", qos: .userInitiated)
+    private let settings = NSLock()
+    private var selectedTheme: TellTheme
+    private var muted = false
+    private var level: Float = 1
+    private let voices: Int
+    private let timecode: Bool
+    public let idleStopDelay: TimeInterval
+
+    // Ab hier nur auf playback. Hardware erst beim ersten hörbaren Auftrag anlegen.
+    private lazy var engine = AVAudioEngine()
+    private lazy var format = AVAudioFormat(standardFormatWithSampleRate: TellDSP.sampleRate, channels: 1)!
     private var players: [AVAudioPlayerNode] = []
     private var cache: [TellTheme: [AVAudioPCMBuffer]] = [:]
     private var next = 0
-    private let timecode: Bool
-    private var muted = false
     private var observer: NSObjectProtocol?
-    public private(set) var theme: TellTheme
-    /// Ruhezeit nach dem letzten `play()`, dann Stopp (Standard 1,5 s; Tests kürzer)
-    public let idleStopDelay: TimeInterval
-    private let idleQueue = DispatchQueue(label: "tell.sound.idle")
     private var idleWork: DispatchWorkItem?
-    /// monoton: jede neue Wiedergabe und jedes `stop()` entwertet einen älteren Idle-Stopp
     private var idleGeneration: UInt64 = 0
-    /// Wiedergabefenster offen (zwischen `play()` und Idle-Stopp)
     private var active = false
+    private var retryAfter: Date = .distantPast
 
-    public init(theme: TellTheme = .studio, timecode: Bool = false, voices: Int = 4, idleStopDelay: TimeInterval = 1.5) throws {
-        self.theme = theme; self.timecode = timecode; self.idleStopDelay = max(0, idleStopDelay)
-        cache[theme] = buffers(theme)
-        for _ in 0..<max(1, voices) {
-            let p = AVAudioPlayerNode()
-            engine.attach(p); engine.connect(p, to: engine.mainMixerNode, format: format)
-            players.append(p)
-        }
-        // Ausgabegerät vorhanden? (wirft wie bisher ohne Audio-Hardware), aber nichts streamen
-        let out = engine.outputNode.outputFormat(forBus: 0)
-        guard out.sampleRate > 0, out.channelCount > 0 else { throw EngineError.noOutput }
-        engine.prepare()
-        // Die Notification kommt auf AVAudioEngines interner Queue. Dort nie `lock` oder `engine` anfassen: hält
-        // `play()`/`stop()` gerade `lock` und wartet in `engine.start()`/`stop()` auf genau diese Queue, wäre das ein
-        // ABBA-Deadlock. Deshalb nur asynchron auf die serielle `idleQueue` weiterreichen.
-        let queue = idleQueue
-        observer = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: nil) { [weak self] _ in
-            queue.async { [weak self] in self?.configurationChanged() }
+    public init(theme: TellTheme = .studio, timecode: Bool = false, voices: Int = 4, idleStopDelay: TimeInterval = 1.5, offline: Bool = false) throws {
+        self.selectedTheme = theme
+        self.timecode = timecode
+        self.voices = max(1, voices)
+        self.idleStopDelay = max(0, idleStopDelay)
+        if offline {
+            try playback.sync {
+                try engine.enableManualRenderingMode(.offline, format: format,
+                    maximumFrameCount: AVAudioFrameCount(TellDSP.lengths.max()!))
+            }
         }
     }
 
-    /// Kein `idleQueue.sync` hier: der letzte Verweis kann in einem Block auf der `idleQueue` fallen.
-    /// Noch wartende Blöcke halten nur `weak self` und laufen danach ins Leere.
+    private func prepareOutput() -> Bool {
+        guard retryAfter <= Date() else { return false }
+        if players.isEmpty {
+            for _ in 0..<voices {
+                let p = AVAudioPlayerNode()
+                engine.attach(p)
+                engine.connect(p, to: engine.mainMixerNode, format: format)
+                players.append(p)
+            }
+        }
+        let out = engine.outputNode.outputFormat(forBus: 0)
+        guard out.sampleRate > 0, out.channelCount > 0 else {
+            retryAfter = Date().addingTimeInterval(30)
+            return false
+        }
+        engine.prepare()
+        // Nie AVAudioEngine auf dem Notification-Thread aufrufen (ABBA mit start/stop).
+        let queue = playback
+        observer = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: nil) { [weak self] _ in
+            queue.async { [weak self] in self?.configurationChanged() }
+        }
+        return true
+    }
+
     deinit {
         if let observer { NotificationCenter.default.removeObserver(observer) }
         idleWork?.cancel()
         for p in players { p.stop() }
-        engine.stop()
+        if !players.isEmpty { engine.stop() }
     }
 
-    /// Gerätewechsel (z. B. AirPods): im Leerlauf nie neu starten, nur sauber stoppen; der nächste Ton startet auf dem
-    /// neuen Gerät. Nur ein offenes Wiedergabefenster wird wieder aufgenommen (der Idle-Stopp beendet es).
-    /// Läuft immer auf der `idleQueue` (seriell mit dem Idle-Stopp), nie auf dem Notification-Thread der Engine.
     private func configurationChanged() {
-        lock.lock(); defer { lock.unlock() }
         if active {
-            do { try startLocked() } catch { stopLocked() }
+            do { try startPlayback() } catch { stopPlayback() }
         } else {
-            stopLocked()
+            stopPlayback()
         }
     }
 
-    private func startLocked() throws {
+    private func startPlayback() throws {
         if !engine.isRunning { try engine.start() }
         for p in players where !p.isPlaying { p.play() }
     }
 
-    private func stopLocked() {
+    private func stopPlayback() {
         active = false
         for p in players { p.stop() }
-        if engine.isRunning { engine.stop() }
+        if !players.isEmpty, engine.isRunning { engine.stop() }
     }
 
-    private func scheduleIdleStopLocked() {
+    private func scheduleIdleStop() {
         idleGeneration &+= 1
         let gen = idleGeneration
         idleWork?.cancel()
         let work = DispatchWorkItem { [weak self] in self?.idleFired(gen) }
         idleWork = work
-        idleQueue.asyncAfter(deadline: .now() + idleStopDelay, execute: work)
+        playback.asyncAfter(deadline: .now() + idleStopDelay, execute: work)
     }
 
     private func idleFired(_ gen: UInt64) {
-        lock.lock(); defer { lock.unlock() }
         guard gen == idleGeneration else { return }   // inzwischen neuer Ton oder stop()
         idleWork = nil
-        stopLocked()
+        stopPlayback()
     }
 
     private func buffers(_ t: TellTheme) -> [AVAudioPCMBuffer] {
@@ -240,51 +248,75 @@ public final class TellSoundEngine: @unchecked Sendable {
     }
 
     public func play(_ s: TellSound) {
-        lock.lock(); defer { lock.unlock() }
-        guard !muted, let b = cache[theme]?[s.rawValue] else { return }
-        do { try startLocked() } catch { stopLocked(); return }
-        active = true
-        let p = players[next]
-        next = (next + 1) % players.count
-        p.scheduleBuffer(b, at: nil, options: .interrupts)
-        scheduleIdleStopLocked()
+        settings.withLock {
+            guard !muted else { return }
+            playback.async { [self, selectedTheme, level] in
+                guard observer != nil || prepareOutput() else { return }
+                if cache[selectedTheme] == nil { cache[selectedTheme] = buffers(selectedTheme) }
+                guard let buffer = cache[selectedTheme]?[s.rawValue] else { return }
+                engine.mainMixerNode.outputVolume = level
+                do { try startPlayback() } catch { stopPlayback(); return }
+                active = true
+                let p = players[next]
+                next = (next + 1) % players.count
+                p.scheduleBuffer(buffer, at: nil, options: .interrupts)
+                scheduleIdleStop()
+            }
+        }
     }
 
-    /// Sofort stoppen (Ruhezustand, Bildschirm aus): offenen Idle-Stopp verwerfen, Player und Engine aus.
     public func stop() {
-        lock.lock(); defer { lock.unlock() }
-        idleGeneration &+= 1
-        idleWork?.cancel(); idleWork = nil
-        stopLocked()
+        playback.sync {
+            idleGeneration &+= 1
+            idleWork?.cancel()
+            idleWork = nil
+            stopPlayback()
+        }
     }
 
-    /// Läuft die Audio-Engine gerade (nur innerhalb eines Wiedergabefensters)?
-    public var isRunning: Bool {
-        lock.lock(); defer { lock.unlock() }
-        return engine.isRunning
+    public var isRunning: Bool { playback.sync { !players.isEmpty && engine.isRunning } }
+
+    var pendingIdleStop: DispatchWorkItem? { playback.sync { idleWork } }
+
+    func renderOffline(_ frames: AVAudioFrameCount) throws -> [Float] {
+        try playback.sync {
+            guard engine.isInManualRenderingMode, engine.isRunning,
+                  let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames),
+                  try engine.renderOffline(frames, to: buffer) == .success,
+                  buffer.frameLength == frames else { throw EngineError.noOutput }
+            return Array(UnsafeBufferPointer(start: buffer.floatChannelData![0], count: Int(frames)))
+        }
     }
 
-    /// Nur Tests: echte `.AVAudioEngineConfigurationChange` für diese Engine auslösen und warten, bis die Behandlung
-    /// auf der `idleQueue` durch ist (nicht von der `idleQueue` aus aufrufen).
     public func postConfigurationChangeForTesting() {
-        NotificationCenter.default.post(name: .AVAudioEngineConfigurationChange, object: engine)
-        idleQueue.sync {}
+        playback.sync {
+            if observer != nil { NotificationCenter.default.post(name: .AVAudioEngineConfigurationChange, object: engine) }
+        }
+        playback.sync {}
     }
 
-    public func setTheme(_ t: TellTheme) {
-        lock.lock(); defer { lock.unlock() }
-        if cache[t] == nil { cache[t] = buffers(t) }
-        theme = t
+    @_spi(Testing) public func enqueueForTesting(_ work: @escaping @Sendable () -> Void) {
+        playback.async(execute: work)
     }
+
+    public var theme: TellTheme { settings.withLock { selectedTheme } }
+    public func setTheme(_ t: TellTheme) { settings.withLock { selectedTheme = t } }
 
     public var isMuted: Bool {
-        get { lock.lock(); defer { lock.unlock() }; return muted }
-        set { lock.lock(); muted = newValue; lock.unlock() }
+        get { settings.withLock { muted } }
+        set { settings.withLock { muted = newValue } }
     }
 
     public var volume: Float {
-        get { engine.mainMixerNode.outputVolume }
-        set { engine.mainMixerNode.outputVolume = min(max(newValue, 0), 1) }
+        get { settings.withLock { level } }
+        set {
+            settings.withLock {
+                level = min(max(newValue, 0), 1)
+                playback.async { [self, level] in
+                    if observer != nil { engine.mainMixerNode.outputVolume = level }
+                }
+            }
+        }
     }
 }
 #endif

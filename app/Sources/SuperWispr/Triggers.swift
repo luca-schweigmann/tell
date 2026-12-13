@@ -56,7 +56,7 @@ enum Trigger: Codable, Hashable, Sendable {
                                     106: "F16", 64: "F17", 79: "F18", 80: "F19", 90: "F20",
                                     123: "←", 124: "→", 125: "↓", 126: "↑"]
         if let n = named[k] { return n }
-        if let c = layoutCharacter(k) { return "\(c.uppercased()) (Taste \(k))" }
+        if let c = layoutCharacter(k) { return c.uppercased() }
         return "Taste \(k)"
     }
 
@@ -111,6 +111,10 @@ struct TriggerConfig: Codable, Equatable, Sendable {
     /// Standard ⌘ + Maustaste 3, Drücken = an/aus. Unterscheidet sich von Maustaste 3 nur durch ⌘ (exakter Abgleich).
     var t3Quick: DictationBinding? = TriggerConfig.defaultT3Quick
 
+    /// Video aufnehmen: öffnet die Aufnahme-Leiste, während der Aufnahme stoppt sie (nil = keine Taste, ab Werk aus).
+    /// Läuft unabhängig von Diktat und App-Shot.
+    var video: Trigger?
+
     static let defaultT3Quick = DictationBinding(trigger: .mouse(button: 3, modifiers: CGEventFlags.maskCommand.rawValue), mode: .toggle)
 
     /// App-Shot wandert mit der Diktiertaste: ⌘ + Haupttaste (`^` wird `⌘^`, Maustaste 3 wird `⌘ Maustaste 3`).
@@ -152,7 +156,7 @@ struct TriggerConfig: Codable, Equatable, Sendable {
         set { t3Quick?.mode = newValue }
     }
 
-    enum Role: Equatable { case primary, secondary, send, t3Quick }
+    enum Role: Equatable { case primary, secondary, send, t3Quick, video }
 
     /// Belegt von anderen: Talk-to-Mac (rechte Command allein, ⌃⌥Leertaste) und SuperWispr selbst (⌃⌥V, Esc, Return).
     static let ctrlOpt = CGEventFlags.maskControl.rawValue | CGEventFlags.maskAlternate.rawValue
@@ -160,6 +164,7 @@ struct TriggerConfig: Codable, Equatable, Sendable {
     /// nil = erlaubt, sonst Grund auf Deutsch
     func collision(_ t: Trigger, for role: Role) -> String? {
         switch t {
+        case .modifierOnly where role == .video: return "Für Videos eine Taste mit Kürzel oder eine Maustaste wählen"
         case .modifierOnly(54): return "Rechte Command gehört Talk-to-Mac"
         case .modifierOnly(let k) where Trigger.modifierKeys[k] == nil: return "Keine Modifier-Taste"
         case .key(49, let m) where m == Self.ctrlOpt: return "⌃⌥Leertaste gehört Talk-to-Mac"
@@ -172,10 +177,11 @@ struct TriggerConfig: Codable, Equatable, Sendable {
         }
         let others: [Trigger] = {
             switch role {
-            case .primary: return [secondary?.trigger, send, t3Quick?.trigger].compactMap { $0 }
-            case .secondary: return [primary.trigger, send, t3Quick?.trigger].compactMap { $0 }
-            case .send: return dictation.map(\.trigger) + [t3Quick?.trigger].compactMap { $0 }
-            case .t3Quick: return dictation.map(\.trigger) + [send].compactMap { $0 }
+            case .primary: return [secondary?.trigger, send, t3Quick?.trigger, video].compactMap { $0 }
+            case .secondary: return [primary.trigger, send, t3Quick?.trigger, video].compactMap { $0 }
+            case .send: return dictation.map(\.trigger) + [t3Quick?.trigger, video].compactMap { $0 }
+            case .t3Quick: return dictation.map(\.trigger) + [send, video].compactMap { $0 }
+            case .video: return dictation.map(\.trigger) + [send, t3Quick?.trigger].compactMap { $0 }
             }
         }()
         if others.contains(t) { return "Schon für eine andere Aktion belegt" }
@@ -184,7 +190,7 @@ struct TriggerConfig: Codable, Equatable, Sendable {
 
     init() {}
 
-    private enum CodingKeys: String, CodingKey { case primary, secondary, send, shiftSends, enterSends, t3Quick }
+    private enum CodingKeys: String, CodingKey { case primary, secondary, send, shiftSends, enterSends, t3Quick, video }
 
     /// Abwärtskompatibel: fehlende Schlüssel bekommen den Standard. `t3Quick` fehlt (gespeichert vor 3.4) -> ⌘ + Maustaste 3;
     /// ausdrücklich `null` -> bleibt aus (der Nutzer hat es entfernt).
@@ -197,6 +203,7 @@ struct TriggerConfig: Codable, Equatable, Sendable {
         shiftSends = try c.decodeIfPresent(Bool.self, forKey: .shiftSends) ?? d.shiftSends
         enterSends = try c.decodeIfPresent(Bool.self, forKey: .enterSends) ?? d.enterSends
         t3Quick = c.contains(.t3Quick) ? try c.decodeIfPresent(DictationBinding.self, forKey: .t3Quick) : Self.defaultT3Quick
+        video = try c.decodeIfPresent(Trigger.self, forKey: .video)
     }
 
     /// `t3Quick` wird immer geschrieben (auch als `null`), damit „entfernt“ beim nächsten Laden nicht wieder zum Standard wird.
@@ -208,6 +215,7 @@ struct TriggerConfig: Codable, Equatable, Sendable {
         try c.encode(shiftSends, forKey: .shiftSends)
         try c.encode(enterSends, forKey: .enterSends)
         if let t3Quick { try c.encode(t3Quick, forKey: .t3Quick) } else { try c.encodeNil(forKey: .t3Quick) }
+        try c.encodeIfPresent(video, forKey: .video)
     }
 
     static let defaultsKey = "triggers.v1"

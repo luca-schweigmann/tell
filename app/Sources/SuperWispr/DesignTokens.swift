@@ -22,7 +22,7 @@ enum DS {
     static let tileRim = LinearGradient(colors: [Color.white.opacity(0.42), Color.white.opacity(0.08), Color.white.opacity(0.02)],
                                         startPoint: .top, endPoint: .bottom)
     /// Rewrite Indigo: ausschließlich aktiver Umschreib-Modus
-    static let rewriteIndigo = Color(red: 0x84 / 255, green: 0x74 / 255, blue: 1.0)
+    static let rewriteIndigo = Color(red: 0xB6 / 255, green: 0xAB / 255, blue: 1.0)
     /// T3-Ziel-Chip („Direkt an T3“): gleiches Indigo, 20 % Fläche – nur in der T3-Pille
     static let t3Indigo = Color(red: 0x84 / 255, green: 0x74 / 255, blue: 1.0)
     static let t3ChipOpacity: Double = 0.20
@@ -30,7 +30,15 @@ enum DS {
     static let t3SentHold: TimeInterval = 0.9
     static let success = Color(nsColor: .systemGreen)
     static let failure = Color(nsColor: .systemRed)
-    static let warning = Color(nsColor: .systemOrange)
+    static let warning = adaptive(light: NSColor(srgbRed: 0.60, green: 0.26, blue: 0, alpha: 1),
+                                  dark: NSColor(srgbRed: 1, green: 0.66, blue: 0.25, alpha: 1))
+    /// Sekundärtext auch auf der ausgewählten Zeile, Zeitmarken auch im nativen Notizfeld.
+    static let detailNS = NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+            ? NSColor(srgbRed: 0.74, green: 0.74, blue: 0.77, alpha: 1)
+            : NSColor(srgbRed: 0.35, green: 0.35, blue: 0.38, alpha: 1)
+    }
+    static let detail = Color(nsColor: detailNS)
     /// Grüner Text auf grün getönter Fläche: hell dunkler (Kontrast ≥ 4,5:1), dunkel das Systemgrün
     static let successText = Color(nsColor: NSColor(name: nil) { a in
         a.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? .systemGreen : NSColor(srgbRed: 0.07, green: 0.45, blue: 0.20, alpha: 1)
@@ -56,7 +64,7 @@ enum DS {
     static let pillHeight: CGFloat = 32
     static let pillPadding: CGFloat = 11
     static let pillSpacing: CGFloat = 8
-    static let pillFont = Font.system(size: 11.5, weight: .medium)
+    static let pillFont = Typo.pillLabel
 
     enum Motion {
         /// Snap-Andocken, Klicks in den Einstellungen
@@ -74,7 +82,7 @@ enum DS {
         static let pillIn = Animation.spring(response: pillInSpring.response, dampingFraction: pillInSpring.damping)
         /// Pille verschwindet: entschieden und sauber, kein Nachschwingen
         static let pillOut = Animation.easeOut(duration: pillOutDuration)
-        /// Zustandswechsel der Pille (Aufnahme → Wandle um → Eingefügt): Breite und Inhalt morphen
+        /// Zustandswechsel der Pille (Aufnahme → Text → Eingefügt): Breite und Inhalt morphen
         static let pillMorph = Animation.spring(response: pillMorphSpring.response, dampingFraction: pillMorphSpring.damping)
         /// Weicher, langsamer Schalterweg (Vorführ-Schalter im Onboarding)
         static let settle = Animation.spring(response: 0.45, dampingFraction: 0.9)
@@ -139,7 +147,7 @@ extension DS {
     static let sidebarSelection = adaptive(light: NSColor(white: 0, alpha: 0.08), dark: NSColor(white: 1, alpha: 0.10))
     static let sidebarHover = adaptive(light: NSColor(white: 0, alpha: 0.04), dark: NSColor(white: 1, alpha: 0.05))
     /// Schalter aus
-    static let switchOff = adaptive(light: NSColor(white: 0, alpha: 0.11), dark: NSColor(white: 1, alpha: 0.16))
+    static let switchOff = adaptive(light: NSColor(white: 0.54, alpha: 1), dark: NSColor(white: 0.49, alpha: 1))
     /// eingelassene Fläche (Testfeld, Suchfeld, Icon-Kachel)
     static let inset = adaptive(light: NSColor(white: 0, alpha: 0.035), dark: NSColor(white: 1, alpha: 0.05))
 
@@ -165,7 +173,25 @@ extension DS {
     /// Schriftgröße der ruhigen Zweit-Knöpfe (`TellSecondaryButtonStyle`, leise Text-Aktion daneben)
     static let secondaryButtonFontSize: CGFloat = 12.5
 
+    static let inlineGap: CGFloat = 6
+    static let searchInset: CGFloat = 10
+    static let searchHeadingGap: CGFloat = 8
+    static let searchRowRadius: CGFloat = 7
+
     enum Typo {
+        static let pillLabel = rowSubtitle.weight(.medium)
+        static let pillLabelLarge = Font.system(size: 12, weight: .medium)
+        static let pillCaption = Font.system(size: 11)
+        static let pillMicro = Font.system(size: 10, weight: .medium)
+        static let pillCancel = Font.system(size: 8.5, weight: .bold)
+        static let pillBadge = Font.system(size: 6.5, weight: .bold)
+
+        static let sidebarBrand = Font.system(size: 14, weight: .semibold)
+        static let searchField = Font.system(size: 16)
+        static let searchGlyph = Font.system(size: 15, weight: .medium)
+        static let smallGlyph = Font.system(size: 12)
+        static let footnote = Font.system(size: 10.5)
+        static let removeGlyph = Font.system(size: 8, weight: .bold)
         static let pageTitle = Font.system(size: 20, weight: .semibold)
         static let pageSubtitle = Font.system(size: 12.5)
         static let sectionLabel = Font.system(size: 12, weight: .semibold)
@@ -295,11 +321,11 @@ struct TellSection<Content: View>: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
             if let title {
-                Text(title).font(DS.Typo.sectionLabel).foregroundStyle(.secondary).padding(.leading, 4)
+                Text(title).font(DS.Typo.sectionLabel).foregroundStyle(DS.detail).padding(.leading, 4)
             }
             TellCard { content }
             if let footer {
-                Text(footer).font(DS.Typo.rowSubtitle).foregroundStyle(.secondary)
+                Text(footer).font(DS.Typo.rowSubtitle).foregroundStyle(DS.detail)
                     .fixedSize(horizontal: false, vertical: true).padding(.horizontal, 4)
             }
         }
@@ -310,7 +336,7 @@ struct TellSection<Content: View>: View {
 struct TellRow<Trailing: View>: View {
     let title: String
     var subtitle: String? = nil
-    var subtitleColor: Color = .secondary
+    var subtitleColor: Color = DS.detail
     @ViewBuilder var trailing: Trailing
 
     var body: some View {
@@ -327,7 +353,7 @@ struct TellRow<Trailing: View>: View {
 }
 
 extension TellRow where Trailing == EmptyView {
-    init(title: String, subtitle: String? = nil, subtitleColor: Color = .secondary) {
+    init(title: String, subtitle: String? = nil, subtitleColor: Color = DS.detail) {
         self.init(title: title, subtitle: subtitle, subtitleColor: subtitleColor) { EmptyView() }
     }
 }
@@ -335,10 +361,10 @@ extension TellRow where Trailing == EmptyView {
 struct TellRowLabel: View {
     let title: String
     var subtitle: String?
-    var subtitleColor: Color = .secondary
+    var subtitleColor: Color = DS.detail
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 2) {
+        VStack(alignment: .leading, spacing: DS.Clip.tight) {
             Text(title).font(DS.Typo.rowTitle)
             if let subtitle {
                 Text(subtitle).font(DS.Typo.rowSubtitle).foregroundStyle(subtitleColor)
@@ -516,6 +542,10 @@ extension DS {
         static let bubbleMotion = DS.Motion.pillMorph
         /// Verlauf: Zeile, Detail, Filmstreifen (hell und dunkel)
         static let rowGap: CGFloat = 10
+        /// Videoliste: Luft unter dem Tageskopf, über der ersten und unter der letzten Zeile
+        static let dayHeaderBottom: CGFloat = 5
+        static let listTop: CGFloat = 2
+        static let listBottom: CGFloat = 24
         static let detailIndent: CGFloat = 74
         static let playerMaxHeight: CGFloat = 240
         static let stripFrames = 10
@@ -690,7 +720,7 @@ struct TellSheet<Content: View>: View {
                 VStack(alignment: .leading, spacing: DS.textLineGap) {
                     Text(title).font(DS.Sheet.title)
                     if let subtitle {
-                        Text(subtitle).font(DS.Typo.rowSubtitle).foregroundStyle(.secondary)
+                        Text(subtitle).font(DS.Typo.rowSubtitle).foregroundStyle(DS.detail)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                 }

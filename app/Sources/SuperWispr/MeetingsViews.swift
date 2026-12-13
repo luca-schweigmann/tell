@@ -50,7 +50,7 @@ struct MeetingsPane: View {
     var body: some View {
         Group {
             switch meetings.screen {
-            case .list: MeetingListView(meetings: meetings, calendar: state.calendar, onSearch: { state.search.present() })
+            case .list: MeetingListView(meetings: meetings, calendar: state.calendar)
             case .document: MeetingDocumentView(state: state, meetings: meetings)
             }
         }
@@ -63,21 +63,11 @@ struct MeetingsPane: View {
 struct MeetingListView: View {
     @ObservedObject var meetings: MeetingsController
     @ObservedObject var calendar: LocalCalendarMonitor
-    var onSearch: () -> Void = {}
 
     var body: some View {
         VStack(spacing: 0) {
             PageHeader(title: MainSection.meetings.title) {
                 HStack(spacing: DS.Clip.gap) {
-                    Button(action: onSearch) {
-                        HStack(spacing: DS.Clip.tight) {
-                            Image(systemName: "magnifyingglass").font(DS.Clip.caption)
-                            Text("⌘K").font(DS.Typo.rowSubtitle)
-                        }
-                    }
-                    .buttonStyle(MeetingQuietButtonStyle())
-                    .help("Verlauf, Meetings und Wörter durchsuchen (⌘K)")
-                    .accessibilityLabel("Meetings durchsuchen")
                     // einmalig, bis entschieden: erst dieser Klick zeigt den Kalender-Dialog von macOS
                     if calendar.access == .undecided {
                         Button { Task { await calendar.requestAccess() } } label: {
@@ -131,7 +121,7 @@ struct MeetingListSection<Content: View>: View {
         VStack(alignment: .leading, spacing: 6) {
             Text(title)
                 .font(DS.Typo.sectionLabel)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(DS.detail)
                 .padding(.leading, DS.rowInset)
             // lazy: große Archive (keine 30er-Grenze mehr) bauen nur sichtbare Zeilen, auch auf einem 8-GB-Mac
             LazyVStack(spacing: 0) { content }
@@ -149,7 +139,7 @@ struct MeetingSearchResults: View {
             VStack(spacing: 6) {
                 Text("Nichts gefunden").font(.system(size: 14, weight: .semibold))
                 Text("Tell sucht in Titeln, Notizen, wichtigen Momenten und Transkripten.")
-                    .font(.system(size: 12.5)).foregroundStyle(.secondary)
+                    .font(.system(size: 12.5)).foregroundStyle(DS.detail)
             }
             .frame(maxWidth: .infinity)
             .padding(.top, 70)
@@ -180,15 +170,15 @@ struct SearchHitRow: View {
                     Text(meta)
                         .font(.system(size: 11.5))
                         .monospacedDigit()
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(DS.detail)
                         .lineLimit(1)
                 }
                 if hit.field != .title {
                     HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        Image(systemName: icon).font(.system(size: 10, weight: .semibold)).foregroundStyle(.tertiary)
+                        Image(systemName: icon).font(.system(size: 10, weight: .semibold)).foregroundStyle(DS.detail)
                         Self.highlighted(hit)
                             .font(.system(size: 12.5))
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(DS.detail)
                             .lineLimit(2)
                             .fixedSize(horizontal: false, vertical: true)
                     }
@@ -237,12 +227,12 @@ struct MeetingsEmptyState: View {
         VStack(spacing: 8) {
             Image(systemName: "person.2")
                 .font(.system(size: 26, weight: .light))
-                .foregroundStyle(.tertiary)
+                .foregroundStyle(DS.detail)
                 .padding(.bottom, 4)
             Text("Noch keine Meetings").font(.system(size: 14, weight: .semibold))
-            Text("Klicke oben auf Neues Meeting. Tell schreibt erst mit, wenn du dort Starten klickst.")
+            Text("Mit „Neues Meeting“ öffnest du deine Notizen. Du entscheidest, wann Tell mitschreibt.")
                 .font(.system(size: 12.5))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(DS.detail)
         }
         .frame(maxWidth: .infinity)
         .padding(.top, 90)
@@ -259,7 +249,7 @@ struct CallSuggestionCard: View {
         HStack(spacing: 12) {
             Image(systemName: suggestion.bundleID.isEmpty ? "calendar" : "phone")
                 .font(.system(size: 14))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(DS.detail)
                 .frame(width: 20)
             TellRowLabel(title: suggestion.headline, subtitle: "Mitschreiben startet erst mit deinem Klick.")
             Spacer(minLength: 8)
@@ -294,14 +284,14 @@ struct MeetingRow: View {
                         Text(profileSuffix)
                     }
                     .font(DS.Typo.rowSubtitle)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(DS.detail)
                     .lineLimit(1)
                 }
                 Spacer(minLength: DS.Clip.gap)
                 Text(MeetingFormat.duration((meeting.endedAt ?? meeting.startedAt).timeIntervalSince(meeting.startedAt)))
                     .font(DS.Typo.rowSubtitle)
                     .monospacedDigit()
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(DS.detail)
             }
             .padding(.horizontal, DS.rowInset)
             .padding(.vertical, 7)

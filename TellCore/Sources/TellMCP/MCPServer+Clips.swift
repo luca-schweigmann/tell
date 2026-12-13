@@ -6,11 +6,8 @@ import TellMeetings
 
 /// Clip-Tools des MCP-Servers: auflisten, durchsuchen, framegenaues Einzelbild mit Zitat.
 ///
-/// Privacy-Schloss (D-012): POINT und Kunde dürfen nie über MCP hinaus (`ClipSharePolicy.mcp`). Ohne Startflag gibt es
-/// solche Clips für den Agenten nicht (keine Liste, keine Suche, kein Zähler, `not_found`). Mit `--include-protected`
-/// erscheinen sie nur als Metadaten ohne Titel; Suche und Bild bleiben trotzdem gesperrt (`local_only`), auch für lokale
-/// Empfänger, weil Bild und Transkript eines Kunden-Clips nie in einen Agent-Kontext gehören. Maßgeblich ist das Profil-Siegel
-/// (`ClipProfileSeal`): fehlt es, passt es nicht zum Manifest oder liegt eine Sperrmarke vor, gilt der Clip als geschützt.
+/// Die Freigabe einer Clip-ID ersetzt nie das Profilsiegel. Gesperrte Clips
+/// fehlen in jedem Zähler und jeder Liste, auch beim alten Startflag.
 /// Das Bild-Tool prüft Siegel, Sperrmarke und Manifest auf der Platte noch einmal, bevor es die Videodatei öffnet.
 /// Zeiten sind Sekunden ab Ausschnitt-Beginn: Herausgeschnittenes kommt weder als Bild noch als Zitat heraus.
 extension MCPServer {
@@ -18,20 +15,26 @@ extension MCPServer {
     static let clipSchema = "tell.clips.agent/v1"
     static let localOnly = "local_only", outOfRange = "out_of_range", noFrame = "no_frame"
 
-    enum ClipAccess: Equatable { case full, metadataOnly, hidden }
+    enum ClipAccess: Equatable { case full, hidden }
 
     /// Voll nur mit belegtem Profil (Siegel passt, keine Sperrmarke) und gesiegeltem Transkript (SHA-256 im Siegel): ein auf
     /// „privat“ umgeschriebenes Manifest oder ein untergeschobenes `transcript.json` reicht nicht. Das Video prüft das Bild-Tool.
+    func authorizedClips() -> [ClipPackage] {
+        let state = config.privacy()
+        guard !state.deviceOnly, !state.clips.isEmpty else { return [] }
+        return config.clips().filter { state.clips.contains($0.id) }
+    }
+
     func clipAccess(_ p: ClipPackage) -> ClipAccess {
         if p.allows(.mcp), ClipProfileSeal.denial(p, for: .mcp, files: [ClipPackage.transcriptName]) == nil { return .full }
-        return config.includeProtected ? .metadataOnly : .hidden
+        return .hidden
     }
 
     static var clipTools: [[String: Any]] { [
         [
             "name": "tell_list_clips",
             "title": "Clips auflisten",
-            "description": "Listet die eigenen Tell-Clips (Bildschirmvideos mit Markierungen), neueste zuerst: ID, Titel, Länge des Ausschnitts, Datum, Zahl der Markierungen und Klicks, Profil, Markierungen mit Zeit und Zitat. Clips mit Lokal-Profil fehlen (mit Startflag nur als Metadaten ohne Titel, withheld = true).",
+            "description": "Listet die für Agents freigegebenen Tell-Clips (Bildschirmvideos mit Markierungen), neueste zuerst: ID, Titel, Länge des Ausschnitts, Datum, Zahl der Markierungen und Klicks, Profil, Markierungen mit Zeit und Zitat. Clips mit Lokal-Profil fehlen.",
             "inputSchema": ["type": "object", "additionalProperties": false,
                             "properties": filterProps.merging(["limit": ["type": "integer", "minimum": 1, "maximum": 200, "default": 20]]) { a, _ in a }],
             "annotations": readOnly,
@@ -95,16 +98,20 @@ extension MCPServer {
     }
 
     func filteredClips(_ args: [String: Any], access wanted: Set<ClipAccess>) throws -> [(ClipPackage, ClipAccess)] {
+        if args["profile"] as? String == "device_only" { return [] }
         let p = (args["profile"] as? String).flatMap(MeetingPrivacyProfile.init(rawValue:)), from = args["since"] as? Date, to = args["until"] as? Date
         let untilExclusive = args["_until_exclusive"] as? Bool == true
-        return config.clips().compactMap { c -> (ClipPackage, ClipAccess)? in
+        return authorizedClips().compactMap { c -> (ClipPackage, ClipAccess)? in
             let a = clipAccess(c)
             guard wanted.contains(a) else { return nil }
             let m = c.manifest
             let withinUntil = to.map { untilExclusive ? m.createdAt < $0 : m.createdAt <= $0 } ?? true
             guard p == nil || m.profile == p, from.map({ m.createdAt >= $0 }) ?? true, withinUntil else { return nil }
             return (c, a)
-        }.sorted { $0.0.manifest.createdAt > $1.0.manifest.createdAt }
+        }.sorted {
+            let a = $0.0.manifest, b = $1.0.manifest
+            return a.createdAt == b.createdAt ? a.id.uuidString < b.id.uuidString : a.createdAt > b.createdAt
+        }
     }
 
     /// `segments`: gegen das Siegel geprüftes Transkript (Pflicht für `.full`; `transcript.json` wird hier nie gelesen)
@@ -122,11 +129,6 @@ extension MCPServer {
             "click_count": shared.clicks.filter(\.isInsideCanvas).count, "source": m.source.kind.rawValue, "state": state,
             "width": m.pixelWidth, "height": m.pixelHeight, "withheld": access != .full,
         ]
-        guard access == .full else {
-            d["title"] = NSNull()
-            d["withheld_reason"] = "Profil \(m.profile.rawValue): bleibt auf diesem Mac, nur Metadaten (kein Titel, kein Bild, kein Transkript)"
-            return d
-        }
         d["title"] = m.displayTitle
         d["transcript"] = m.transcript.rawValue
         d["studio_style"] = m.studioStyle.rawValue
@@ -145,13 +147,12 @@ extension MCPServer {
     // MARK: Tools
 
     func listClips(_ args: [String: Any]) throws -> [String: Any] {
-        let all = try filteredClips(args, access: [.full, .metadataOnly])
+        let all = try filteredClips(args, access: [.full])
         let n = Self.limit(args["limit"], default: 20)
-        return ["schema": Self.clipSchema, "total": all.count, "clips": all.prefix(n).compactMap { p, a -> [String: Any]? in
-            guard a == .full else { return clipHeader(p, access: a) }
+        return ["schema": Self.clipSchema, "total": all.count, "clips": all.prefix(n).compactMap { p, _ -> [String: Any]? in
             // Zitate nur aus den einmal gelesenen, gesiegelten Bytes; passen sie inzwischen nicht mehr: wie ein geschützter Clip
             if let segments = ClipProfileSeal.sealedTranscript(p, for: .mcp) { return clipHeader(p, access: .full, segments: segments) }
-            return config.includeProtected ? clipHeader(p, access: .metadataOnly) : nil
+            return nil
         }]
     }
 
@@ -207,12 +208,11 @@ extension MCPServer {
         let format = args["format"] as? String ?? "jpeg"
         let style = (args["style"] as? String).flatMap(ClipStudioStyle.init(rawValue:)) ?? .original
         let maxWidth = min(1920, max(160, (args["max_width"] as? Int) ?? 1280))
-        guard let uuid = UUID(uuidString: id), let p = config.clips().first(where: { $0.id == uuid }) else {
+        guard let uuid = UUID(uuidString: id), let p = authorizedClips().first(where: { $0.id == uuid }) else {
             return clipError(code: Self.notFound, clip: id)
         }
         switch clipAccess(p) {
         case .hidden: return clipError(code: Self.notFound, clip: id)
-        case .metadataOnly: return clipError(code: Self.localOnly, clip: id)
         case .full: break
         }
         guard let segments = ClipProfileSeal.sealedTranscript(p, for: .mcp) else { return clipError(code: Self.localOnly, clip: id) }
@@ -227,6 +227,10 @@ extension MCPServer {
                                  frameExample: #"{"clip_id":"<uuid>","timestamp_s":0}"#)
             case .notPlayable, .noFrame: return clipError(code: Self.noFrame, clip: id, text: "Kein Bild verfügbar. Einen anderen abspielbaren Clip oder Zeitpunkt wählen.")
             }
+        }
+        let current = config.privacy()
+        guard !current.deviceOnly, current.clips.contains(uuid), clipAccess(p) == .full else {
+            return clipError(code: Self.notFound, clip: id)
         }
         let data = format == "png" ? ClipFrameGrab.pngData(image) : ClipThumbnail.jpegData(image, quality: 0.85)
         guard let data else { return clipError(code: Self.noFrame, clip: id, text: "Bild ließ sich nicht kodieren.") }

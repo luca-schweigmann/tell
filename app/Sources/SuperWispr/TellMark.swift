@@ -146,7 +146,7 @@ enum TellMarkState: Equatable, Sendable {
     case ready
     /// Vermilion, füllt sich in 120 ms von unten, atmet mit dem geglätteten Pegel (1,00 bis 1,06): Audio kommt an
     case listening
-    /// Vermilion ruhig, eine Glanzkante läuft einmal über den Apfel (nur wenn Umwandeln ≥ 250 ms dauert)
+    /// Platinfarbene Textzeilen mit einmaligem Glanz (nur wenn Umwandeln ≥ 250 ms dauert)
     case processing
     /// Pfeil trifft, Apfel federt: Text ist drin
     case hit
@@ -190,11 +190,11 @@ struct TellStateMark: View {
             case .hit:
                 if let clock { TellHitCanvas(t: clock, size: size) } else { TellHitPlayer(size: size) }
             default:
-                TellMarkCanvas(fill: state == .listening || state == .processing ? 1 : 0,
+                TellMarkCanvas(fill: state == .listening ? 1 : 0,
                                cold: state == .cold, ink: ink, size: size,
                                sheen: state == .processing ? (clock.map { min(1, $0 / TellMarkCanvas.sheenDuration) } ?? -1) : nil)
                     .animation(DS.Motion.respecting(.easeOut(duration: 0.12)), value: state)
-                    .scaleEffect(state == .listening ? Self.breath(level) : 1, anchor: .center)
+                    .scaleEffect(state == .listening && !DS.reducedMotion ? Self.breath(level) : 1, anchor: .center)
                     .animation(DS.reducedMotion ? nil : .linear(duration: 1.0 / 30), value: level)
             }
         }
@@ -279,6 +279,16 @@ struct TellMarkCanvas: View, Animatable {
 
     private func draw(_ ctx: inout GraphicsContext, sheen: Double?) {
         let u = size / 18
+        if self.sheen != nil {
+            // Lesbare Silhouette auch ohne Bewegung oder Farbe.
+            for row in 0..<3 {
+                let width: CGFloat = row == 2 ? 9 : 15
+                let rect = CGRect(x: 1.5 * u, y: CGFloat(3 + 5 * row) * u, width: width * u, height: 2 * u)
+                let light = sheen.map { max(0, 1 - abs($0 * 4 - Double(row + 1))) } ?? 0
+                ctx.fill(Path(roundedRect: rect, cornerRadius: u), with: .color(ink.opacity(0.72 + light * 0.28)))
+            }
+            return
+        }
         let apple = Path(TellMark.apple(unit: u))
         let box = apple.boundingRect
         let back = cold ? 0 : TellStateMark.drawBack
@@ -297,14 +307,6 @@ struct TellMarkCanvas: View, Animatable {
                 let h = box.height * CGFloat(min(1, fill))
                 v.clip(to: Path(CGRect(x: box.minX - u, y: box.maxY - h, width: box.width + 2 * u, height: h + u)))
                 v.fill(apple, with: .color(DS.vermilion))
-            }
-            if let sheen {
-                var g = ctx
-                g.clip(to: apple)
-                let x = box.minX - box.width * 0.6 + box.width * 2.2 * CGFloat(sheen)
-                let band = Path(CGRect(x: x, y: box.minY - u, width: box.width * 0.45, height: box.height + 2 * u))
-                g.fill(band, with: .linearGradient(Gradient(colors: [.white.opacity(0), .white.opacity(0.55), .white.opacity(0)]),
-                                                   startPoint: CGPoint(x: x, y: 0), endPoint: CGPoint(x: x + box.width * 0.45, y: 0)))
             }
         }
         ctx.stroke(Path(TellMark.stem(unit: u)), with: .color(cold ? ink.opacity(0.45) : (fill > 0.5 ? DS.markIvory : ink)),
@@ -329,7 +331,7 @@ struct TellHitDone: View {
     var body: some View {
         let still = DS.reducedMotion || clock != nil || start == nil || finished
         TimelineView(.animation(minimumInterval: 1 / 60, paused: still)) { tl in
-            let t = still ? 2 : tl.date.timeIntervalSince(start ?? tl.date)
+            let t = clock ?? (still ? 2 : tl.date.timeIntervalSince(start ?? tl.date))
             let p = min(1, max(0, (t - TellHitCanvas.impact + 0.04) / 0.22))
             let e = 1 - pow(1 - p, 3)
             HStack(spacing: spacing) {
@@ -429,7 +431,7 @@ struct TellHitCanvas: View {
         if hit > 0 && rp < 1 {
             let r = (7 + 5.5 * (1 - pow(1 - rp, 3))) * u
             ctx.stroke(Path(ellipseIn: CGRect(x: c.midX - r, y: c.midY - r, width: 2 * r, height: 2 * r)),
-                       with: .color(DS.vermilion.opacity(0.75 * (1 - rp))), lineWidth: 1.1 * u * (1 - rp) + 0.3)
+                       with: .color(DS.markIvory.opacity(0.75 * (1 - rp))), lineWidth: 1.1 * u * (1 - rp) + 0.3)
         }
         // Saftspritzer am Austritt (oben rechts)
         let dp = min(1, max(0, w / 0.42))
@@ -440,7 +442,7 @@ struct TellHitCanvas: View {
                 let x = exit.x + vx * 26 * u * tt, y = exit.y + vy * 26 * u * tt + 40 * u * tt * tt
                 let rr = r * u * CGFloat(1 - dp)
                 ctx.fill(Path(ellipseIn: CGRect(x: x - rr, y: y - rr, width: 2 * rr, height: 2 * rr)),
-                         with: .color(DS.vermilion.opacity(1 - dp * dp)))
+                         with: .color(DS.markIvory.opacity(1 - dp * dp)))
             }
         }
         // Apfel: kurzes Anwachsen beim Erscheinen, Stauchung + Nachfedern beim Treffer
@@ -452,7 +454,7 @@ struct TellHitCanvas: View {
         apple.rotate(by: .degrees(-10 * wobble))
         apple.scaleBy(x: appear * (1 + 0.12 * decay), y: appear * (1 - 0.10 * decay))
         apple.translateBy(x: -c.midX, y: -c.maxY)
-        apple.fill(applePath, with: .color(DS.vermilion))
+        apple.fill(applePath, with: .color(DS.markIvory))
         apple.stroke(Path(TellMark.stem(unit: u)), with: .color(DS.markIvory), style: StrokeStyle(lineWidth: 1.6 * u, lineCap: .round))
     }
 }

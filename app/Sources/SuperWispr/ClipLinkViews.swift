@@ -36,7 +36,7 @@ final class ClipLinkModel: ObservableObject {
     /// Laufender Export samt Upload; `cancel()` bricht ihn ab (der Uploader baut eine angelegte Sitzung zurück)
     @Published private(set) var uploadTask: Task<Void, Never>?
 
-    static let pendingMessage = "Upload wurde nicht fertig, Teile könnten noch online sein. Widerrufen räumt sie ab. Der Clip bleibt lokal."
+    static let pendingMessage = "Upload wurde nicht fertig, Teile könnten noch online sein. Widerrufen räumt sie ab. Das Video bleibt lokal."
 
     init(clip: ClipPackage, state: State? = nil) {
         if let state {
@@ -102,7 +102,7 @@ final class ClipLinkModel: ObservableObject {
                     settleCancelled(pkg)
                     return
                 }
-                state = .failed(message: "Export fehlgeschlagen: \(error). Der Clip bleibt lokal.", canRetry: true, tokenProblem: false)
+                state = .failed(message: "Export fehlgeschlagen: \(error). Das Video bleibt lokal.", canRetry: true, tokenProblem: false)
                 pendingLink = pkg.shareLink().flatMap { $0.state == .pending ? $0 : nil }
             }
         }
@@ -192,7 +192,7 @@ struct ClipLinkButton: View {
                     .foregroundStyle(.secondary)
                 if model.uploadTask != nil {
                     Button("Abbrechen", action: model.cancel)
-                        .help("Bricht das Teilen ab. Schon Hochgeladenes wird im eigenen Worker gelöscht, der Clip bleibt hier.")
+                        .help("Bricht das Teilen ab. Schon Hochgeladenes wird im eigenen Worker gelöscht, das Video bleibt hier.")
                 }
             }
         case .live:
@@ -225,7 +225,7 @@ struct ClipLinkRow: View {
                     Button(role: .destructive, action: revoke) {
                         Label("Widerrufen", systemImage: "xmark.circle")
                     }
-                    .help("Löscht Video, Vorschaubild und Metadaten im eigenen Worker. Der Link ist sofort tot, der Clip bleibt hier.")
+                    .help("Löscht Video, Vorschaubild und Metadaten im eigenen Worker. Der Link ist sofort tot, das Video bleibt hier.")
                 }
                 .padding(.horizontal, DS.Clip.gap)
                 .padding(.vertical, DS.Clip.rowPadding)
@@ -290,7 +290,7 @@ struct ClipWorkerSetupView: View {
         VStack(alignment: .leading, spacing: DS.Clip.section) {
             VStack(alignment: .leading, spacing: DS.Clip.tight) {
                 Text("Eigener Clip-Worker").font(DS.Clip.title)
-                Text("Clips liegen in deinem Cloudflare-R2-Bucket. Einrichtung in 3 Minuten: clip-worker/README.md.")
+                Text("Videos liegen in deinem Cloudflare-R2-Bucket. Einrichtung in 3 Minuten: clip-worker/README.md.")
                     .font(DS.Typo.rowSubtitle)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)

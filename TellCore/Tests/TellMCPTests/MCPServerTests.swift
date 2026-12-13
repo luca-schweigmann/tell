@@ -115,7 +115,7 @@ struct MCPServerTests {
         let tools = try #require((r["result"] as? [String: Any])?["tools"] as? [[String: Any]])
         #expect(tools.compactMap { $0["name"] as? String } == ["tell_list_meetings", "tell_get_meeting", "tell_search_meetings", "tell_quote", "tell_get_glossary",
                                                             "tell_list_clips", "tell_search_clips", "tell_get_clip_frame",
-                                                            "tell_get_clip", "tell_list_snippets", "tell_search_dictations"])
+                                                            "tell_get_clip", "tell_list_snippets", "tell_search_dictations", "tell_search"])
         for t in tools {
             let schema = try #require(t["inputSchema"] as? [String: Any])
             #expect(schema["type"] as? String == "object" && schema["additionalProperties"] as? Bool == false)
@@ -171,22 +171,23 @@ struct MCPServerTests {
         // widerrufener Handeintrag verrät ebenfalls nichts (kein access_revoked für ein geschütztes Meeting)
         shares.revoke("point-1")
         #expect(try await Self.callError(s, "tell_get_meeting", ["id": "point-1"])["error"] as? String == "not_found")
-        // mit dem vom Menschen gesetzten Startflag und aktivem Eintrag: sichtbar
+        // Auch mit altem Startflag und aktivem Eintrag bleibt das lokale Meeting gesperrt.
         try Self.forceShare(shares, point)
         let local = Self.server(protected: true, shares: shares)
-        #expect(try await Self.call(local, "tell_list_meetings")["total"] as? Int == 1)
+        #expect(try await Self.call(local, "tell_list_meetings")["total"] as? Int == 0)
         // das Flag allein genügt nicht: ohne Freigabe bleibt auch POINT unsichtbar
         let flagOnly = Self.server(protected: true, shares: Self.tempShares())
         #expect(try await Self.call(flagOnly, "tell_list_meetings")["total"] as? Int == 0)
     }
 
-    @Test("Mit --include-protected und Freigabe (lokal autorisiert): ganzes Meeting mit Hybrid-Notizen, Zitat-Belegen, Momenten, Transkript")
+    @Test("Nur Standard mit Freigabe: ganzes Meeting mit Hybrid-Notizen, Zitat-Belegen, Momenten, Transkript")
     func authorized() async throws {
         let shares = Self.tempShares()
         for m in Self.meetings() { try Self.forceShare(shares, m) }
         let s = Self.server(protected: true, shares: shares)
-        let full = try await Self.call(s, "tell_get_meeting", ["id": "point-1"])
-        #expect(full["withheld"] as? Bool == false && full["title"] as? String == "Jour fixe Trainerteam")
+        #expect(try await Self.callError(s, "tell_get_meeting", ["id": "point-1"])["error"] as? String == "not_found")
+        let full = try await Self.call(s, "tell_get_meeting", ["id": "privat-1"])
+        #expect(full["withheld"] as? Bool == false && full["title"] as? String == Self.meetings().first { $0.id == "privat-1" }?.title)
         let bullets = try #require(full["hybrid_notes"] as? [[String: Any]])
         let evidence = bullets.flatMap { ($0["claims"] as? [[String: Any]]) ?? [] }.flatMap { ($0["evidence"] as? [[String: Any]]) ?? [] }
         #expect(!evidence.isEmpty && evidence.allSatisfy { ($0["quote"] as? String)?.isEmpty == false && $0["segment_id"] is String })

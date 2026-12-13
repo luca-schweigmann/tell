@@ -6,10 +6,10 @@ import TellCore
 import TellMCP
 import TellSync
 
-/// Die drei Bereiche des Hauptfensters (Things/Linear: wenige ruhige Einträge, für immer).
-/// Ein vierter Eintrag muss einen bestehenden ersetzen. Einstellungen leben im eigenen ⌘,-Fenster (`SettingsTab`).
+/// Die vier Bereiche des Hauptfensters (Things/Linear: wenige ruhige Einträge, für immer).
+/// Ein fünfter Eintrag muss einen bestehenden ersetzen. Einstellungen leben im eigenen ⌘,-Fenster (`SettingsTab`).
 enum MainSection: String, CaseIterable, Identifiable, Hashable {
-    case history, meetings, words
+    case history, meetings, videos, words
 
     /// Alte Namen: „Wörterbuch“ und „Gelerntes“ heißen jetzt „Wörter“
     static let dictionary: MainSection = .words
@@ -20,6 +20,7 @@ enum MainSection: String, CaseIterable, Identifiable, Hashable {
         switch self {
         case .history: return "Verlauf"
         case .meetings: return "Meetings"
+        case .videos: return "Videos"
         case .words: return "Wörter"
         }
     }
@@ -27,10 +28,11 @@ enum MainSection: String, CaseIterable, Identifiable, Hashable {
         switch self {
         case .history: return "clock"
         case .meetings: return "person.2"
+        case .videos: return "video"
         case .words: return "character.book.closed"
         }
     }
-    /// ⌘1 bis ⌘3 in Sidebar-Reihenfolge
+    /// ⌘1 bis ⌘4 in Sidebar-Reihenfolge
     var shortcut: Int { (Self.allCases.firstIndex(of: self) ?? 0) + 1 }
     /// Kein Bereich ist mehr eine Einstellung (die liegen im eigenen Fenster)
     var isSettings: Bool { false }
@@ -46,6 +48,7 @@ enum MainRoute: Hashable {
 
     static let history: MainRoute = .section(.history)
     static let meetings: MainRoute = .section(.meetings)
+    static let videos: MainRoute = .section(.videos)
     static let words: MainRoute = .section(.words)
     static let dictionary: MainRoute = .section(.words)
     static let learned: MainRoute = .section(.words)
@@ -55,7 +58,7 @@ enum MainRoute: Hashable {
     static let speech: MainRoute = .settingsTab(.speech)
     static let privacy: MainRoute = .settingsTab(.privacy)
 
-    /// Pfad wie in `tell://verlauf`, `tell://meetings`, `tell://woerter`, `tell://einstellungen/datenschutz`
+    /// Pfad wie in `tell://verlauf`, `tell://meetings`, `tell://videos`, `tell://woerter`, `tell://einstellungen/datenschutz`
     /// (deutsch und englisch, Groß/Klein egal). nil = unbekannt.
     init?(path: String) {
         let parts = path.lowercased().split(separator: "/").map(String.init)
@@ -63,6 +66,7 @@ enum MainRoute: Hashable {
         switch head {
         case "verlauf", "history": self = .history
         case "meetings", "meeting": self = .meetings
+        case "videos", "video", "clips", "clip": self = .videos
         case "woerter", "wörter", "words", "dictionary", "woerterbuch", "wörterbuch", "learned", "snippets": self = .words
         case "einstellungen", "settings", "preferences":
             self = .settingsTab(parts.count > 1 ? SettingsTab(path: parts[1]) : nil)
@@ -88,7 +92,7 @@ struct MainRootView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                 .background(DS.canvas.ignoresSafeArea())
         }
-        .overlay { CommandSearchHost(state: state, model: state.search) }
+        .overlay { CommandSearchHost(model: state.search) }
         .frame(minWidth: MainWindowController.minSize.width, minHeight: MainWindowController.minSize.height)
         .environment(\.showHitboxes, state.previewHitboxes)
     }
@@ -97,6 +101,7 @@ struct MainRootView: View {
         switch state.section {
         case .history: HistoryPane(state: state, settings: settings)
         case .meetings: MeetingsPane(state: state, meetings: state.meetings)
+        case .videos: VideosPane(state: state, settings: settings)
         case .words: WordsPane(state: state, settings: settings)
         }
     }
@@ -116,7 +121,7 @@ struct SidebarMaterial: NSViewRepresentable {
     func updateNSView(_ nsView: NSVisualEffectView, context: Context) {}
 }
 
-/// Sidebar wie Things 3: Wortmarke, ein ruhiges Suchfeld (öffnet ⌘K), drei Bereiche, unten angeheftet die Einstellungen.
+/// Sidebar wie Things 3: Wortmarke, ein ruhiges Suchfeld (öffnet ⌘K), vier Bereiche, unten angeheftet die Einstellungen.
 struct MainSidebar: View {
     @ObservedObject var state: AppState
 
@@ -124,7 +129,7 @@ struct MainSidebar: View {
         VStack(alignment: .leading, spacing: 2) {
             HStack(spacing: 8) {
                 TellAppTile(size: 22, mark: 17)
-                Text("Tell").font(.system(size: 14, weight: .semibold))
+                Text("Tell").font(DS.Typo.sidebarBrand)
             }
             .padding(.leading, 10)
             .padding(.top, 12)
@@ -159,12 +164,12 @@ struct SidebarSearchButton: View {
     var body: some View {
         Button(action: action) {
             HStack(spacing: 6) {
-                Image(systemName: "magnifyingglass").font(.system(size: 11.5, weight: .medium))
-                Text("Suchen").font(.system(size: 12.5))
+                Image(systemName: "magnifyingglass").font(DS.Typo.rowSubtitle.weight(.medium))
+                Text("Suchen").font(DS.Typo.pageSubtitle)
                 Spacer(minLength: 4)
-                Text("⌘K").font(.system(size: 11.5)).foregroundStyle(.tertiary)
+                Text("⌘K").font(DS.Typo.rowSubtitle).foregroundStyle(DS.detail)
             }
-            .foregroundStyle(.secondary)
+            .foregroundStyle(DS.detail)
             .padding(.horizontal, 8)
             .frame(maxWidth: .infinity, minHeight: 28, alignment: .leading)
             .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(hover ? DS.sidebarHover : DS.inset))
@@ -186,7 +191,7 @@ struct SidebarItem: View {
     let selected: Bool
     var shortcut: KeyEquivalent? = nil
     var shortcutLabel: String? = nil
-    /// Kürzel rechts als leiser Text zeigen (nur „Einstellungen ⌘,“; die drei Bereiche nennen es im Tooltip)
+    /// Kürzel rechts als leiser Text zeigen (nur „Einstellungen ⌘,“; die Bereiche nennen es im Tooltip)
     var showsShortcut = false
     let action: () -> Void
     @State private var hover = false
@@ -195,15 +200,15 @@ struct SidebarItem: View {
         Button(action: action) {
             HStack(spacing: 9) {
                 Image(systemName: symbol)
-                    .font(.system(size: 13))
-                    .foregroundStyle(selected ? Color.primary : Color.secondary)
+                    .font(DS.Typo.rowTitle)
+                    .foregroundStyle(selected ? Color.primary : DS.detail)
                     .frame(width: 18)
                 Text(title)
-                    .font(.system(size: 13, weight: selected ? .medium : .regular))
+                    .font(DS.Typo.rowTitle.weight(selected ? .medium : .regular))
                     .foregroundStyle(Color.primary)
                 Spacer(minLength: 0)
                 if showsShortcut, let shortcutLabel {
-                    Text(shortcutLabel).font(.system(size: 11.5)).foregroundStyle(.tertiary)
+                    Text(shortcutLabel).font(DS.Typo.rowSubtitle).foregroundStyle(DS.detail)
                 }
             }
             .padding(.horizontal, 9)
@@ -232,18 +237,16 @@ private struct OptionalShortcut: ViewModifier {
 // MARK: - Seitenrahmen
 
 /// Seitenkopf: klarer Titel (20 pt), höchstens eine kurze Zeile darunter, Werkzeuge rechts.
-struct PageHeader<Accessory: View>: View {
+struct PageHeader<Subtitle: View, Accessory: View>: View {
     let title: String
-    var subtitle: String? = nil
+    @ViewBuilder var subtitle: Subtitle
     @ViewBuilder var accessory: Accessory
 
     var body: some View {
         HStack(alignment: .center, spacing: 12) {
-            VStack(alignment: .leading, spacing: 3) {
-                Text(title).font(DS.Typo.pageTitle).tracking(-0.2)
-                if let subtitle {
-                    Text(subtitle).font(DS.Typo.pageSubtitle).foregroundStyle(.secondary)
-                }
+            VStack(alignment: .leading, spacing: DS.inlineGap) {
+                Text(title).font(DS.Typo.pageTitle).tracking(-0.2).accessibilityAddTraits(.isHeader)
+                subtitle.font(DS.Typo.pageSubtitle).foregroundStyle(DS.detail)
             }
             Spacer(minLength: 12)
             accessory
@@ -253,6 +256,14 @@ struct PageHeader<Accessory: View>: View {
         .padding(.top, 16)
         .padding(.bottom, 12)
         .frame(maxWidth: .infinity)
+    }
+}
+
+extension PageHeader where Subtitle == Text? {
+    init(title: String, subtitle: String? = nil, @ViewBuilder accessory: () -> Accessory) {
+        self.title = title
+        self.subtitle = subtitle.map { Text($0) }
+        self.accessory = accessory()
     }
 }
 
@@ -292,9 +303,9 @@ struct AttentionBanner: View {
     var body: some View {
         HStack(spacing: 10) {
             Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(DS.warning)
-            Text(text).font(.system(size: 12.5)).fixedSize(horizontal: false, vertical: true)
+            Text(text).font(DS.Typo.pageSubtitle).fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 8)
-            if let button { Button(button, action: action).controlSize(.small) }
+            if let button { Button(button, action: action).buttonStyle(TellSecondaryButtonStyle()) }
         }
         .padding(.horizontal, 12).padding(.vertical, 9)
         .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(DS.warning.opacity(0.10)))
@@ -317,7 +328,7 @@ struct GeneralPane: View {
                 // „Aktiv: …“ nur, wenn der Picker das benutzte Mikrofon nicht schon zeigt (Systemstandard oder Rückfall)
                 TellRow(title: "Eingang", subtitle: Self.micSubtitle(followsSystem: settings.inputDeviceUID.isEmpty,
                                                                       fellBack: state.inputFellBack, active: state.micText),
-                        subtitleColor: state.inputFellBack ? DS.warning : .secondary) {
+                        subtitleColor: state.inputFellBack ? DS.warning : DS.detail) {
                     Picker("Eingang", selection: $settings.inputDeviceUID) {
                         Text("Systemstandard").tag("")
                         ForEach(state.inputDevices) { d in
@@ -329,7 +340,8 @@ struct GeneralPane: View {
                         }
                     }
                     .labelsHidden()
-                    .fixedSize()
+                    .frame(maxWidth: 250)
+                    .help(state.micText)
                 }
                 if settings.inputDeviceUID.isEmpty {
                     TellDivider()
@@ -361,10 +373,6 @@ struct GeneralPane: View {
                 }
             }
             .onChange(of: settings.soundTheme) { _, theme in TellSounds.shared.preview(theme, settings: settings) }
-
-            TellSection(title: "Hilfe & Feedback") {
-                FeedbackRow(state: state)
-            }
         }
     }
 
@@ -390,11 +398,12 @@ struct AppShotsPane: View {
             TellSection(title: "Aufnahme-Pille") {
                 HStack(alignment: .center, spacing: DS.cardGap) {
                     VStack(alignment: .leading, spacing: DS.Clip.rowGap + DS.Clip.tight) {
-                        TellRowLabel(title: "Position", subtitle: "\(settings.hudAnchor.title), Ziehen merkt den Bildschirm")
+                        TellRowLabel(title: "Position", subtitle: settings.hudAnchor.title)
                         HStack(spacing: DS.Clip.gap) {
                             ScreenMenu(selection: $settings.hudScreenName)
                                 .onChange(of: settings.hudScreenName) { _, _ in state.onPreviewHUD() }
                             Button("Testen") { state.onPreviewHUD() }
+                                .buttonStyle(TellSecondaryButtonStyle())
                         }
                         if ScreenMenu.isMissing(settings.hudScreenName) {
                             Text("Bildschirm nicht angeschlossen, bis dahin der aktive.")
@@ -410,9 +419,13 @@ struct AppShotsPane: View {
 
             AppShotSettingsSection(state: state, settings: settings)
 
-            TellSection(title: "Clips & Meetings") {
-                TellRow(title: "Standard-Schutz für Clips", subtitle: settings.clipsDefaultProfile.lockSummary) {
-                    Picker("Clips-Schutz", selection: $settings.clipsDefaultProfile) {
+            TellSection(title: "Videos") {
+                TriggerRecorder(label: "Video-Taste", trigger: settings.triggers.video, state: state,
+                                onRecord: { TriggerAssign.assign($0, role: .video, settings: settings) },
+                                onClear: { settings.triggers.video = nil })
+                TellDivider()
+                TellRow(title: "Standard-Schutz", subtitle: settings.clipsDefaultProfile.lockSummary) {
+                    Picker("Video-Schutz", selection: $settings.clipsDefaultProfile) {
                         ForEach(MeetingPrivacyProfile.publicCases(including: settings.clipsDefaultProfile), id: \.self) { p in
                             Text(p.unifiedTitle).tag(p)
                         }
@@ -421,10 +434,12 @@ struct AppShotsPane: View {
                     .fixedSize()
                 }
                 TellDivider()
-                ToggleRow(title: "Auto-Zoom bei Clips", subtitle: "Zoomt beim Teilen sanft auf Mausklicks.",
+                ToggleRow(title: "Auto-Zoom", subtitle: "Zoomt beim Teilen sanft auf Mausklicks.",
                           isOn: $settings.clipsDefaultAutoZoom)
-                TellDivider()
-                TellRow(title: "Standard-Schutz für Meetings", subtitle: settings.meetingsDefaultProfile.lockSummary) {
+            }
+
+            TellSection(title: "Meetings") {
+                TellRow(title: "Standard-Schutz", subtitle: settings.meetingsDefaultProfile.lockSummary) {
                     Picker("Meetings-Schutz", selection: $settings.meetingsDefaultProfile) {
                         ForEach(MeetingPrivacyProfile.publicCases(including: settings.meetingsDefaultProfile), id: \.self) { p in
                             Text(p.unifiedTitle).tag(p)
@@ -433,6 +448,14 @@ struct AppShotsPane: View {
                     .labelsHidden()
                     .fixedSize()
                 }
+            }
+
+            TellSection(title: "Experimente") {
+                ToggleRow(title: "Pfeil ins Textfeld",
+                          subtitle: DS.reducedMotion ? "Pausiert, solange „Bewegung reduzieren“ an ist."
+                              : "Nach dem Diktat schießt der Pfeil dorthin, wo dein Text erscheint.",
+                          isOn: $settings.arrowShot)
+                    .onChange(of: settings.arrowShot) { _, on in if on { state.onPreviewArrow() } }
             }
         }
     }
@@ -462,19 +485,21 @@ struct SpeechPane: View {
         TellPage(title: SettingsTab.speech.title) {
             TellSection(title: "Erkennung") {
                 TellRow(title: "Spracherkennung", subtitle: state.statusNote ?? "Lokal auf diesem Mac",
-                        subtitleColor: state.statusNote == nil ? .secondary : DS.warning) {
+                        subtitleColor: state.statusNote == nil ? DS.detail : DS.warning) {
                     Text(Self.recognitionLine(ready: state.sttReady, fallback: state.recognitionText))
                         .font(DS.Typo.rowTitle)
-                        .foregroundStyle(state.statusIsHealthy ? Color.secondary : DS.warning)
+                        .foregroundStyle(state.statusIsHealthy ? DS.detail : DS.warning)
                 }
                 TellDivider()
                 CohereRows(state: state, settings: settings)
-                TellDivider()
-                ToggleRow(title: "Eigene Wörter genauer erkennen",
-                          subtitle: state.ctcDownloadProgress.map { "Zusatzmodell lädt, \(AppState.percent($0))" }
-                              ?? (settings.asrEngine == .cohereNano ? "Wirkt nur mit der Standard-Erkennung."
-                                  : "Nutzt dein Wörterbuch direkt beim Erkennen."),
-                          isOn: $settings.vocabularyBoost)
+                // Wirkt nur bei Parakeet: bei Cohere keinen Schalter zeigen, der nichts tut
+                if settings.asrEngine == .parakeet {
+                    TellDivider()
+                    ToggleRow(title: "Eigene Wörter genauer erkennen",
+                              subtitle: state.ctcDownloadProgress.map { "Zusatzmodell lädt, \(AppState.percent($0))" }
+                                  ?? "Nutzt dein Wörterbuch direkt beim Erkennen.",
+                              isOn: $settings.vocabularyBoost)
+                }
             }
 
             TellSection(title: "Text-Politur") {
@@ -490,7 +515,7 @@ struct SpeechPane: View {
                         subtitle: needsApple ? "Bis dahin poliert Tell auf dem schnellen Weg." : nil) {
                     Text(Self.appleLine(available: state.appleIntelligenceAvailable, status: state.appleIntelligenceStatus))
                         .font(DS.Typo.rowTitle)
-                        .foregroundStyle(needsApple ? DS.warning : Color.secondary)
+                        .foregroundStyle(needsApple ? DS.warning : DS.detail)
                 }
             }
 
@@ -511,29 +536,33 @@ struct CohereRows: View {
 
     private var selected: Bool { settings.asrEngine == .cohereNano }
 
-    /// Eine Zeile unter der Wahl: was gerade wirklich erkennt
-    static func engineLine(selected: Bool, installed: Bool, backend: CohereBackend?, error: String?) -> String? {
-        guard selected else { return nil }
-        if !installed { return "Modell fehlt, bis dahin erkennt der Standard." }
-        if let error { return "Lädt nicht, der Standard erkennt: \(error)" }
-        switch backend {
-        case .metal: return "Läuft auf der Grafikeinheit (Metal)."
-        case .coreML: return "Läuft auf dem KI-Chip."
-        case nil: return "Wird geladen, bis dahin erkennt der Standard."
+    static func engineLine(selected: ASREngine, installed: Bool, active: String?, failed: Bool, last: String?) -> String {
+        if selected == .parakeet {
+            return active == LocalSTT.parakeetName ? "Parakeet ist bereit." : "Parakeet ist noch nicht bereit."
         }
+        if active == LocalSTT.parakeetName {
+            if !installed { return "Cohere fehlt. Parakeet übernimmt." }
+            return failed ? "Cohere ist nicht bereit. Parakeet übernimmt." : "Parakeet ist bereit, bis Cohere geladen ist."
+        }
+        guard let active else {
+            if failed { return "Cohere ist nicht bereit. Kein Modell bereit." }
+            return installed ? "Cohere ist noch nicht bereit." : "Cohere fehlt. Kein Modell bereit."
+        }
+        let ready = active == CohereBackend.metal.statusName ? "Cohere ist bereit (Metal)." : "Cohere ist bereit (Core ML)."
+        return last == LocalSTT.parakeetName ? ready + " Letztes Diktat mit Parakeet." : ready
     }
 
     private var downloadLine: String {
         if let p = state.cohereDownloadProgress { return "Lädt, \(AppState.percent(p))" }
         return state.cohereDownloadError.map { "Nicht geladen: \($0)" }
-            ?? "Genauer als der Standard, \(CohereSTT.preferredDownloadSizeMB) MB einmalig, danach offline."
+            ?? "Einmalig \(CohereSTT.preferredDownloadSizeMB) MB, danach offline."
     }
 
     var body: some View {
-        let line = Self.engineLine(selected: selected, installed: state.cohereInstalled, backend: state.cohereBackend,
-                                   error: state.cohereLoadError)
+        let line = Self.engineLine(selected: settings.asrEngine, installed: state.cohereInstalled, active: state.activeASRName,
+                                   failed: state.cohereLoadError != nil, last: state.lastDictationEngine)
         TellRow(title: "Modell", subtitle: line,
-                subtitleColor: selected && (!state.cohereInstalled || state.cohereLoadError != nil) ? DS.warning : .secondary) {
+                subtitleColor: selected && state.cohereBackend == nil ? .primary : DS.detail) {
             Picker("Modell", selection: $settings.asrEngine) {
                 ForEach(ASREngine.allCases) { Text($0.title).tag($0) }
             }
@@ -543,9 +572,9 @@ struct CohereRows: View {
         if !state.cohereInstalled {
             TellDivider()
             TellRow(title: "Cohere 2.0 Nano laden", subtitle: downloadLine,
-                    subtitleColor: state.cohereDownloadError == nil ? .secondary : DS.warning) {
+                    subtitleColor: state.cohereDownloadError == nil ? DS.detail : DS.warning) {
                 if state.cohereDownloadProgress == nil {
-                    Button("Laden") { state.onDownloadCohere() }
+                    Button("Laden und verwenden") { state.onDownloadCohere() }
                 } else {
                     Button("Abbrechen") { state.onCancelCohereDownload() }
                 }
@@ -625,10 +654,6 @@ struct PrivacyPane: View {
         Binding(get: { !settings.keepInClipboard }, set: { settings.keepInClipboard = !$0 })
     }
 
-    private var dictationPrivacyMode: Binding<PrivacyMode> {
-        Binding(get: { settings.incognitoMode ? .local : .standard }, set: { settings.incognitoMode = ($0 == .local) })
-    }
-
     private var permissionLine: String {
         if state.micAuthorized == false { return "Mikrofon nicht erlaubt" }
         if !state.hotkeyActive || !state.accessibility { return "Bedienungshilfen fehlen" }
@@ -647,12 +672,15 @@ struct PrivacyPane: View {
     var body: some View {
         TellPage(title: SettingsTab.privacy.title) {
             TellSection(title: "Datenschutz") {
+                DevicePrivacyRow(sync: state.deviceSync, meetings: state.meetings)
+                TellDivider()
                 TellRow(title: "Diktat-Schutz",
                         subtitle: settings.incognitoMode
-                            ? "Lokal: kein Verlauf, keine Audio-Dateien."
-                            : "Standard: Verlauf auf diesem Mac, Teilen und Sync auf Wunsch.") {
-                    Picker("Diktat-Schutz", selection: dictationPrivacyMode) {
-                        ForEach(PrivacyMode.allCases) { Text($0.title).tag($0) }
+                            ? "Inkognito speichert weder Verlauf noch Audio."
+                            : "Verlauf auf diesem Mac. Agents brauchen deine Freigabe.") {
+                    Picker("Diktat-Schutz", selection: $settings.incognitoMode) {
+                        Text("Standard").tag(false)
+                        Text("Inkognito").tag(true)
                     }
                     .pickerStyle(.segmented)
                     .labelsHidden()
@@ -679,6 +707,7 @@ struct PrivacyPane: View {
 
             TellSection(title: "Geräte & Verbindungen") {
                 DeviceSyncRow(sync: state.deviceSync) { state.deviceSyncPresented = true }
+                    .disabled(state.deviceSync.deviceOnly)
                 TellDivider()
                 AgentAPIRow(state: state)
                 TellDivider()
@@ -693,15 +722,14 @@ struct PrivacyPane: View {
 
             TellSection(title: "System") {
                 TellRow(title: "Berechtigungen", subtitle: permissionLine,
-                        subtitleColor: state.needsPermission ? DS.warning : .secondary) {
+                        subtitleColor: state.needsPermission ? DS.warning : DS.detail) {
                     Button("Prüfen …") { state.onShowPermissions() }
+                        .buttonStyle(TellSecondaryButtonStyle())
                 }
                 if let updater = state.updater, updater.isAvailable {
                     TellDivider()
                     UpdateRow(updater: updater)
                 }
-                TellDivider()
-                FeedbackRow(state: state, compact: true)
             }
 
             AboutFooter(updates: state.updater?.isAvailable == true)
@@ -725,7 +753,7 @@ struct DeviceSyncRow: View {
     private var failed: Bool { if case .failed = sync.phase { return true }; return false }
 
     var body: some View {
-        TellRow(title: DeviceSyncSection.title, subtitle: sync.statusLine, subtitleColor: failed ? DS.warning : .secondary) {
+        TellRow(title: DeviceSyncSection.title, subtitle: sync.statusLine, subtitleColor: failed ? DS.warning : DS.detail) {
             Button(sync.isEnabled ? "Verwalten …" : "Einrichten …", action: onManage)
                 .buttonStyle(TellSecondaryButtonStyle())
         }
@@ -780,7 +808,7 @@ struct LocalLabelsSheet: View {
                     FlowLayout(spacing: DS.Clip.rowPadding) {
                         ForEach(MCPAccessSettings.builtinLabels, id: \.self) { name in
                             HStack(spacing: DS.Clip.tight) {
-                                Image(systemName: "lock.fill").font(DS.Clip.smallGlyph).foregroundStyle(.secondary)
+                                Image(systemName: "lock.fill").font(DS.Clip.smallGlyph).foregroundStyle(DS.detail)
                                 Text(name).font(DS.Typo.rowSubtitle)
                             }
                             .padding(.horizontal, DS.Clip.rowGap)
@@ -830,9 +858,12 @@ struct UpdateRow: View {
     @ObservedObject var updater: AppUpdater
 
     var body: some View {
-        TellRow(title: "Updates", subtitle: AboutFooter.versionLine(info: Bundle.main.infoDictionary)) {
-            Button(updater.checkTitle) { updater.checkForUpdates() }
-                .disabled(!updater.canCheckForUpdates && updater.availableVersion == nil)
+        TellRow(title: "Updates", subtitle: updater.checkStatus ?? AboutFooter.versionLine(info: Bundle.main.infoDictionary)) {
+            VStack(alignment: .trailing) {
+                Button(updater.checkTitle) { updater.checkForUpdates() }
+                    .disabled(!updater.canCheckForUpdates && updater.availableVersion == nil)
+                if let title = updater.pendingAction { Button(title) { updater.showPendingUpdate() } }
+            }
         }
     }
 }
@@ -850,8 +881,8 @@ struct AboutFooter: View {
 
     var body: some View {
         Text("\(Self.notice), \(Self.offline)")
-            .font(.system(size: 10.5))
-            .foregroundStyle(.tertiary)
+            .font(DS.Typo.footnote)
+            .foregroundStyle(DS.detail)
             .lineLimit(1)
             .minimumScaleFactor(0.85)
             .textSelection(.enabled)
@@ -875,6 +906,7 @@ struct MicLevelRow: View {
                     .frame(width: 140, height: 5)
                     .opacity(meter.testing ? 1 : 0.6)
                 Button(meter.testing ? "Stopp" : "Testen", action: onTest)
+                    .buttonStyle(TellSecondaryButtonStyle())
             }
         }
     }
@@ -918,6 +950,7 @@ struct AnchorPicker: View {
     var onPick: () -> Void = {}
     static let size = CGSize(width: 176, height: 106)
     static let bar: CGFloat = 8
+    @FocusState private var focused: Bool
 
     var body: some View {
         ZStack(alignment: .top) {
@@ -929,10 +962,7 @@ struct AnchorPicker: View {
                 ForEach([true, false], id: \.self) { top in
                     HStack(spacing: 0) {
                         ForEach(HUDAnchor.allCases.filter { $0.isTop == top }) { a in
-                            AnchorCell(anchor: a, selected: a == selection) {
-                                selection = a
-                                onPick()
-                            }
+                            AnchorCell(anchor: a, selected: a == selection, focused: focused) { pick(a) }
                         }
                     }
                 }
@@ -944,8 +974,21 @@ struct AnchorPicker: View {
         .frame(width: Self.size.width, height: Self.size.height)
         .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         .animation(DS.Motion.respecting(DS.Motion.snappy), value: selection)
+        // Ein Tab-Halt wie bei Optionsfeldern: Der Fokus sitzt immer auf der Auswahl, Pfeiltasten verschieben sie.
+        .focusable(interactions: .activate)
+        .focused($focused)
+        .focusEffectDisabled()
+        .onMoveCommand { direction in
+            let next = selection.moved(direction)
+            if next != selection { pick(next) }
+        }
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Position der Aufnahme-Pille")
+    }
+
+    private func pick(_ anchor: HUDAnchor) {
+        selection = anchor
+        onPick()
     }
 }
 
@@ -953,6 +996,7 @@ struct AnchorPicker: View {
 struct AnchorCell: View {
     let anchor: HUDAnchor
     let selected: Bool
+    var focused = false
     let action: () -> Void
     @State private var hover = false
     @Environment(\.colorScheme) private var scheme
@@ -972,6 +1016,7 @@ struct AnchorCell: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .focusable(false)
         .onHover { h in withAnimation(DS.Motion.respecting(.easeOut(duration: 0.12))) { hover = h } }
         .help(anchor.title)
         .accessibilityLabel(anchor.title)
@@ -985,10 +1030,11 @@ struct AnchorCell: View {
             Capsule().fill(scheme == .dark ? DS.platinum : DS.pillGlass).frame(width: 34, height: 10)
                 .overlay(Capsule().strokeBorder(DS.pillRim, lineWidth: 0.5))
                 .shadow(color: .black.opacity(0.25), radius: 2, y: 1)
+                .overlay(Capsule().inset(by: -3).strokeBorder(Color.accentColor, lineWidth: 1.5).opacity(focused ? 1 : 0))
         } else if hover {
             Capsule().fill(Color.primary.opacity(0.22)).frame(width: 34, height: 10)
         } else {
-            Capsule().strokeBorder(Color.secondary.opacity(0.45), lineWidth: 1).frame(width: 22, height: 8)
+            Capsule().strokeBorder(DS.detail, lineWidth: 1).frame(width: 22, height: 8)
                 .frame(width: 34, height: 10)
         }
     }
@@ -1105,11 +1151,11 @@ struct RemovableChip: View {
 
     var body: some View {
         HStack(spacing: 0) {
-            Text(title).font(.system(size: 12.5)).lineLimit(1).truncationMode(.middle)
+            Text(title).font(DS.Typo.pageSubtitle).lineLimit(1).truncationMode(.middle)
             Button(action: onRemove) {
                 Image(systemName: "xmark")
-                    .font(.system(size: 8, weight: .bold))
-                    .foregroundStyle(hover ? Color.primary.opacity(0.8) : Color.secondary.opacity(0.8))
+                    .font(DS.Typo.removeGlyph)
+                    .foregroundStyle(hover ? Color.primary.opacity(0.8) : DS.detail)
                     .frame(width: 24, height: 26)
                     .contentShape(Rectangle())
             }
@@ -1138,7 +1184,7 @@ struct IconButton: View {
     var body: some View {
         Button(action: action) {
             Image(systemName: systemImage)
-                .font(.system(size: 13))
+                .font(DS.Typo.rowTitle)
                 .foregroundStyle(hover ? Color.primary.opacity(0.85) : tint)
                 .contentTransition(.symbolEffect(.replace))
                 .frame(width: 28, height: 28)
@@ -1166,6 +1212,7 @@ struct LaunchAtLoginRow: View {
             TellDivider()
             TellRow(title: "Anmeldeobjekte") {
                 Button("Öffnen") { SMAppService.openSystemSettingsLoginItems() }
+                    .buttonStyle(TellSecondaryButtonStyle())
             }
         }
     }
@@ -1185,7 +1232,7 @@ struct RemoveButton: View {
     var label: String
     var action: () -> Void
     var body: some View {
-        IconButton(systemImage: "xmark.circle.fill", label: label, tint: Color.secondary.opacity(0.5), action: action)
+        IconButton(systemImage: "xmark.circle.fill", label: label, tint: DS.detail, action: action)
             .padding(.vertical, -4)   // Zeilenhöhe bleibt, Trefferfläche bleibt 28 pt
             .padding(.trailing, -6)
     }

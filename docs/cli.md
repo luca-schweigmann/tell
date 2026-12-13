@@ -22,7 +22,7 @@ Mit `tell` prüfen und stellen Agents (Claude Code, Codex, Antigravity, Ben, Her
 
 | Befehl | Wirkung |
 |---|---|
-| `tell status [--json]` | Laufende App (PID, Version/Build), Rechte (`microphone`, `accessibility`, `inputMonitoring`, `screenRecording`, `hotkeyActive`), Sprachmodell (vorhanden, Name, geladen), Erkennung (`asr.engine` = `parakeet`, `cohere-nano-metal` oder `cohere-nano-coreml`, dazu `selected`, `mode`, `language`; `source: expected`, wenn keine laufende App meldet), Mikrofon (Name, UID, Transporttyp, Bluetooth gemieden), Auslöser, Anzahl Begriffe/Korrekturen/Snippets |
+| `tell status [--json]` | Laufende App (PID, Version/Build), Rechte (`microphone`, `accessibility`, `inputMonitoring`, `screenRecording`, `hotkeyActive`), Sprachmodell (vorhanden, Name, geladen), Erkennung (siehe unten), Mikrofon (Name, UID, Transporttyp, Bluetooth gemieden), Auslöser, Anzahl Begriffe/Korrekturen/Snippets |
 | `tell doctor [--json]` | Alle Voraussetzungen als Liste `checks[]` mit `status` (`ok`/`warn`/`error`), `fix` und, wo möglich, `command`. Exit 1, wenn ein `error` offen ist |
 | `tell config list\|get <key>\|set <key> <value> [--json]` | Typ-sichere Einstellungen (bool, int mit Grenzen, enum mit festen Werten) |
 | `tell trigger list\|set <role> <spec> [--mode auto\|hold\|toggle] [--json]` | Auslöser setzen. `role` ∈ `primary`, `secondary`, `appshot`, `send`. Ohne `<spec>`, nur `--mode`, ändert sich nur der Modus |
@@ -32,9 +32,16 @@ Mit `tell` prüfen und stellen Agents (Claude Code, Codex, Antigravity, Ben, Her
 | `tell history [--query <text>] [--since <iso\|24h\|7d>] [--until <iso\|24h\|7d>] [--limit <1..50>] [--json]` | Eigene Diktate, neueste zuerst, nur lesend. Zeit als ISO 8601 (`2026-12-09`, `2026-12-09T08:00:00Z`) oder relativ (`30m`, `24h`, `7d`, `2w`); ein Datum ohne Uhrzeit gilt in UTC, als `--until` mit dem ganzen Tag. Ungültige Angaben enden mit Exit 2. Ohne Opt-in in Tell (Datenschutz & Geräte, Geräte & Verbindungen) kommt `enabled: false`, `count: 0` und ein Hinweis, Exit 0 |
 | `tell version [--json]` | Version und Pfad der CLI |
 
+**Erkennung**
+
+`asr.selected` ist die Wahl in den Einstellungen. `asr.engine` nennt das bereite Modell (`parakeet`, `cohere-nano-metal` oder `cohere-nano-coreml`). Meldet die App, dass kein Modell bereit ist, steht dort `null`. Ohne aktuelle Meldung zum Modell steht unter `source` der Wert `expected`. Dann ist die Angabe eine Erwartung anhand der Einstellungen und der vorhandenen Dateien. Ohne aktuelle Bereitschaftsmeldung bleiben `asr.ready` und `model.loaded` auf `null`. Die Meldung belegt nicht, mit welchem Modell ein einzelnes Diktat erkannt wurde.
+
+Eine explizite Wahl bleibt bestehen. Sonst bevorzugt Tell ein kompatibles lokales Cohere-Modell. Ab macOS 26 beginnt auch ein frischer Mac ohne Parakeet mit Cohere. Ein vorhandenes Parakeet bleibt ohne kompatibles Cohere die Voreinstellung. Während eines Diktats kann Parakeet übernehmen, wenn es geladen oder auf dem Mac vorhanden ist. Bei der Vorbereitung oder einem erneuten Ladeversuch kann Tell fehlende Modelldateien herunterladen. Mit `tell config set asr-engine parakeet` wechselt man zurück.
+
+
 ### Einstellungen (`tell config list`)
 
-`avoid-bluetooth-mic` (Standard `true`: „Automatisch“ nimmt statt eines Bluetooth-Headsets das eingebaute, sonst ein USB-Mikrofon; ein ausdrücklich gewähltes bleibt), `pre-roll` (`off|warm|always`), `auto-learn`, `context-enabled`, `keep-in-clipboard`, `paste-enabled`, `restore-delay-ms` (0 bis 5000), `show-menubar-icon`, `hud-anchor` (`top-left|top-center|top-right|bottom-left|bottom-center|bottom-right`), `model-polish` (`auto|fast-only|apple-intelligence`), `asr-engine` (`parakeet|cohere-nano`; ohne Wahl Cohere, sobald ein Cohere-Modell auf der Platte liegt; fehlt es oder lädt nicht, erkennt Parakeet), `cohere-mode` (`clean|verbatim`), `cohere-language` (`auto|ar|de|el|en|es|fr|it|ja|ko|nl|pl|pt|vi|zh`), `expressive-voice`, `vocabulary-boost`, `incognito`, `direct-insert`, `shift-sends`, `enter-sends`, `t3-draw`, `t3-cursor-marker`, `t3-rich-context`, `t3-screenshot`, `t3-shot-scope` (`window|display`), `t3-delivery-mode` (`clipboard|composer|direct-send`), `t3-send-directly`, `t3-auto-zoom`, `appshot-to-last-agent`.
+`avoid-bluetooth-mic` (Standard `true`: „Automatisch“ nimmt statt eines Bluetooth-Headsets das eingebaute, sonst ein USB-Mikrofon; ein ausdrücklich gewähltes bleibt), `pre-roll` (`off|warm|always`), `auto-learn`, `context-enabled`, `keep-in-clipboard`, `paste-enabled`, `restore-delay-ms` (0 bis 5000), `show-menubar-icon`, `hud-anchor` (`top-left|top-center|top-right|bottom-left|bottom-center|bottom-right`), `model-polish` (`auto|fast-only|apple-intelligence`), `asr-engine` (`parakeet|cohere-nano`; Modellwahl und Rückfall siehe oben), `cohere-mode` (`clean|verbatim`), `cohere-language` (`auto|ar|de|el|en|es|fr|it|ja|ko|nl|pl|pt|vi|zh`), `expressive-voice`, `vocabulary-boost`, `incognito`, `direct-insert`, `arrow-shot`, `shift-sends`, `enter-sends`, `t3-draw`, `t3-cursor-marker`, `t3-rich-context`, `t3-screenshot`, `t3-shot-scope` (`window|display`), `t3-delivery-mode` (`clipboard|composer|direct-send`), `t3-send-directly`, `t3-auto-zoom`, `appshot-to-last-agent`.
 
 Bool-Werte: `true/false`, `on/off`, `1/0`, `yes/no`, `ja/nein`, `an/aus`.
 
@@ -86,4 +93,4 @@ tell snippet add "kalender link" "https://cal.com/luca"
 
 ## Prüfen
 
-`Tell.app/Contents/MacOS/Tell --selftest --skip-models` enthält `TellCLISelfTest`. Der Test läuft mit eigenem `SUPERWISPR_HOME` und eigener UserDefaults-Suite und prüft alle Befehle, ungültige Eingaben und den Installer. Als echten Beweis startet er das eigene Binary als CLI-Prozess (`config set`, `trigger set`) und prüft, dass ein Beobachter die Distributed Notification empfängt und `Settings` live neu lädt.
+`cd app && swift test` enthält `CLIContracts`. Der Test läuft mit eigenem `SUPERWISPR_HOME` und eigener UserDefaults-Suite und prüft alle Befehle, ungültige Eingaben und den Installer. Als echten Beweis startet er das gebaute Binary als CLI-Prozess (`config set`, `trigger set`) und prüft, dass ein Beobachter die Distributed Notification empfängt und `Settings` live neu lädt.

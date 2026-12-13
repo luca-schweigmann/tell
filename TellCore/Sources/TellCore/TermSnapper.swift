@@ -1,7 +1,7 @@
 import Foundation
 
 /// Begriffe einrasten (Glossar + Bildschirm) auf den Erkennungstext, deterministisch und ohne Modell.
-/// 1:1-Port von `daemon/postprocess.snap_terms` (Tell ≤ 5.0), gleiche Regeln, gleiche Schwellen, gleiche Ergebnisse:
+/// Basis: `daemon/postprocess.snap_terms` (Tell ≤ 5.0). Kurznamen haben einen eigenen, geschlossenen Belegpfad.
 ///
 /// - **Exakt** (Leerzeichen, Bindestriche, Groß/Klein ignoriert): CamelCase, Akronyme, Begriffe mit Ziffern/Bindestrich,
 ///   mehrteilige Eigennamen (`trail map` → `TrailMap`); schlichte Namen ab 5 Zeichen nur in der Schreibweise.
@@ -30,12 +30,14 @@ public enum TermSnapper {
         let ownWords: Set<String>
         let distinctive: Bool
         let casing: Bool
+        let fromScreen: Bool
         let label: Bool
         let fuzzy: Bool
         let phonKey: (Scalars, Scalars)
 
         init(_ term: String, fromScreen: Bool) {
             self.term = term
+            self.fromScreen = fromScreen
             termScalars = Array(term.unicodeScalars)
             let words = term.split(whereSeparator: { $0.unicodeScalars.allSatisfy(TextKit.isSpace) }).map(String.init)
             var ps: [String] = []
@@ -64,6 +66,7 @@ public enum TermSnapper {
         var exact: [Scalars: Term] = [:]
         var keyLengths = Set<Int>()
         var fuzzy: [Unicode.Scalar?: [Term]] = [:]
+        var shortNames: [String: Term] = [:]
         var window = 0
     }
 
@@ -104,6 +107,15 @@ public enum TermSnapper {
     }
     private static let terms = TermCache()
 
+    // Nur bekannte Namensvarianten zulassen. Ein allgemeiner Edit-Abstand würde
+    // schon „im“ oder „Ton“ treffen. Auch ein zweites Homophon im Glossar sperrt.
+    private static let shortVariants: [String: [String]] = [
+        "Tim": ["Timm", "Thim", "Tym"], "Tom": ["Thom", "Tomm"], "Max": ["Maks"],
+        "Lia": ["Liah", "Lya"], "Ben": ["Benn"], "Kai": ["Kay", "Cai"],
+        "Lena": ["Leena"], "Finn": ["Fynn"], "Luis": ["Luiz"], "Mia": ["Miah"],
+        "Luca": ["Luka"], "Jan": ["Jann"], "Nils": ["Niels"]
+    ]
+
     static func buildIndex(_ terms: [String], _ screen: Set<String>) -> Index {
         var idx = Index()
         var maxParts = 1
@@ -115,6 +127,15 @@ public enum TermSnapper {
             idx.keyLengths.insert(x.key.count)
             maxParts = max(maxParts, x.parts.count)
             if x.fuzzy { idx.fuzzy[x.phonKey.0.first, default: []].append(x) }
+        }
+        for name in screen {
+            guard let variants = shortVariants[name], let target = idx.exact[collapse([name])],
+                  target.term == name else { continue }
+            // Binäre Schwelle: exakt gleicher Lautschlüssel, kein weiterer Treffer.
+            guard !idx.exact.values.contains(where: { $0 !== target && $0.phonKey.0 == target.phonKey.0 }) else { continue }
+            for variant in variants where phonPair(variant).0 == target.phonKey.0 {
+                idx.shortNames[variant.lowercased()] = target
+            }
         }
         idx.window = idx.exact.isEmpty ? 0 : max(min(5, maxParts + 1), 3)
         return idx
@@ -135,7 +156,8 @@ public enum TermSnapper {
     // MARK: Einrasten
 
     /// `snapped`: kanonische Begriffe, die den Text verändert haben (Textreihenfolge, je einmal)
-    public static func snap(_ text: String, terms: [String], screen: [String] = []) -> (text: String, snapped: [String]) {
+    public static func snap(_ text: String, terms: [String], screen: [String] = [],
+                            aliases: [String: String] = [:]) -> (text: String, snapped: [String]) {
         guard !text.isEmpty, !terms.isEmpty else { return (text, []) }
         let index = cache.get(terms, Set(screen))
         let s = Array(text.unicodeScalars)
@@ -186,6 +208,16 @@ public enum TermSnapper {
                 if j - i == 1 { take(i, j, nil); break }   // das Wort ist so, wie gesagt, ein Begriff: kein Fuzzy
             }
         }
+        if !index.shortNames.isEmpty {
+            let protected = Set(aliases.values.flatMap { $0.lowercased().split { !$0.isLetter }.map(String.init) })
+            for i in atoms.indices where !used[i] {
+                let atom = atoms[i], a = atom.range.lowerBound, b = atom.range.upperBound
+                guard atom.upperStart, let target = index.shortNames[atom.low],
+                      !commonWords.contains(atom.low), !protected.contains(atom.low), s[(a + 1)..<b].allSatisfy(TextKit.isLower),
+                      !inPath(s, a, b), a == 0 || s[a - 1] != "-", b == s.count || s[b] != "-" else { continue }
+                take(i, i + 1, target)
+            }
+        }
         if !index.fuzzy.isEmpty {
             var found: [(Double, Int, Int, Int, Term)] = []
             for i in 0..<n where !used[i] {
@@ -206,6 +238,8 @@ public enum TermSnapper {
                 if l.1 != r.1 { return l.1 < r.1 }
                 if l.2 != r.2 { return l.2 < r.2 }
                 if l.3 != r.3 { return l.3 < r.3 }
+                // Ein aktueller Beleg entscheidet nur bei gleicher Punktzahl und gleichem Fenster.
+                if l.4.fromScreen != r.4.fromScreen { return l.4.fromScreen }
                 return l.4.termScalars.lexicographicallyPrecedes(r.4.termScalars) { $0.value < $1.value }
             }
             for (_, _, i, j, x) in found where !used[i..<j].contains(true) { take(i, j, x) }

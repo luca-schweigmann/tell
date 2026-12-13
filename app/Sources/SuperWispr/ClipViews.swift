@@ -3,63 +3,34 @@ import SwiftUI
 import TellClips
 import TellCore
 
-// MARK: - Foto | Video in der App-Shot-Pille (1 kompaktes Medien-Element, 0 Vermilion)
+// MARK: - Foto-Schalter der App-Shot-Pille
 
-/// Kompakte Medien-Kapsel in der App-Shot-Pille (zusammen mit Apfel, Ziel-Chip und Waveform = max. 4 Elemente):
-/// Links schaltet das Bildschirmfoto um (Taste S, zeigt Warnorange bei fehlender Freigabe), rechts wechselt in Tell Clips (Taste V).
-struct ClipMediaSwitch: View {
+/// Schaltet das Bildschirmfoto des App-Shots um (Taste S, Warnorange bei fehlender Freigabe).
+struct AppShotPhotoToggle: View {
     var armed = true
     var permissionMissing = false
-    var video = false
-    var onPhoto: () -> Void = {}
-    var onVideo: () -> Void = {}
+    var action: () -> Void = {}
 
     var body: some View {
-        HStack(spacing: 0) {
-            photoSegment
-            videoSegment
-        }
-        .padding(DS.Clip.tight / 2)
-        .background(Capsule().fill(Color.white.opacity(0.08)))
-        .fixedSize()
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel("Aufnahmeart")
-    }
-
-    private var photoSegment: some View {
-        Button(action: onPhoto) {
+        Button(action: action) {
             HStack(spacing: DS.Clip.tight - 1) {
                 Image(systemName: permissionMissing ? "exclamationmark.circle.fill" : (armed ? "camera.fill" : "camera"))
                     .font(DS.Clip.smallGlyph)
-                    .foregroundStyle(permissionMissing ? DS.warning : (armed ? Color.white : Color.white.opacity(0.45)))
+                    .foregroundStyle(permissionMissing ? DS.warning : Color.white.opacity(armed ? 1 : 0.45))
                 Text("Foto")
                     .font(DS.Clip.switchLabel)
-                    .foregroundStyle(!video && armed ? Color.white : Color.white.opacity(0.55))
+                    .foregroundStyle(Color.white.opacity(armed ? 1 : 0.55))
             }
             .padding(.horizontal, DS.Clip.rowHorizontal - 1)
-            .frame(height: 18)
-            .background(Capsule().fill(!video ? Color.white.opacity(armed ? 0.20 : 0.08) : Color.clear))
+            .frame(height: 20)
+            .background(Capsule().fill(Color.white.opacity(armed ? 0.20 : 0.08)))
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)
+        .fixedSize()
         .help(permissionMissing ? "Bildschirmaufnahme nicht erlaubt, Text geht ohne Bild" : "S oder Klick: Bildschirmfoto an/aus")
         .accessibilityLabel(armed ? "Foto an" : "Foto aus")
-        .accessibilityAddTraits(!video ? .isSelected : [])
-    }
-
-    private var videoSegment: some View {
-        Button(action: onVideo) {
-            Text("Video")
-                .font(DS.Clip.switchLabel)
-                .foregroundStyle(video ? Color.white : Color.white.opacity(0.55))
-                .padding(.horizontal, DS.Clip.rowHorizontal - 1)
-                .frame(height: 18)
-                .background(Capsule().fill(video ? Color.white.opacity(0.20) : Color.clear))
-                .contentShape(Capsule())
-        }
-        .buttonStyle(.plain)
-        .help("V oder Klick: Clip mit Bildschirm, Kamera und Ton aufnehmen")
-        .accessibilityAddTraits(video ? .isSelected : [])
+        .accessibilityAddTraits(armed ? .isSelected : [])
     }
 }
 
@@ -389,7 +360,7 @@ struct ClipSetupView: View {
         .keyboardShortcut(.defaultAction)
         .disabled(!options.canStart)
         .opacity(options.canStart ? 1 : 0.40)
-        .help("Clip starten (⏎)")
+        .help("Aufnahme starten (⏎)")
         .accessibilityLabel("Aufnahme starten")
     }
 

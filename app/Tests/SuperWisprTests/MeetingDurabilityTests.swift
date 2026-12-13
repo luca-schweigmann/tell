@@ -1,0 +1,218 @@
+#if compiler(>=6.2)
+import Foundation
+import TellCore
+import TellMeetings
+import Testing
+@testable import SuperWispr
+
+struct MeetingDurabilityTests {
+    // Eigener Prozess je Fall, damit SUPERWISPR_HOME und Webhooks nur im Test umgestellt werden.
+    private enum Scenario {
+        case frozenTap, disk, sync, syncOnExit, noFrames, textOnly, startFailure, unavailableJournal, blockedJournal, ok
+    }
+
+    @Test func frozenTap() async throws {
+        _ = try await #require(processExitsWith: .success) { try await Self.exercise(.frozenTap) }
+    }
+
+    @MainActor @Test func calendarAndTabSwitchNeverStartCapture() throws {
+        let suite = "tell.meeting.\(UUID().uuidString)"
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+        let controller = MeetingsController(defaults: try #require(UserDefaults(suiteName: suite)))
+        let base = Date(timeIntervalSince1970: 1234)
+        controller.now = { base }
+        controller.makeCapture = { _, _ in
+            Issue.record("Erkennung darf keine Aufnahme öffnen")
+            throw POSIXError(.EIO)
+        }
+        let chrome = "com.google.Chrome"
+        func tab(_ title: String) {
+            controller.observe(processes: [(chrome, true)], selfBundleID: nil, window: .init(bundleID: chrome, title: title))
+        }
+        tab("Mikrofontest")
+        #expect(controller.suggestion == nil)
+        controller.observe(events: [.init(id: "one", title: "Planung", start: base)])
+        tab("YouTube")
+        #expect(controller.suggestion?.headline == "Termin: Planung")
+        tab("Meet - abc-defg-hij")
+        #expect(controller.suggestion?.headline == "Planung in Google Meet")
+        controller.dismissSuggestion()
+        tab("Meet - abc-defg-hij")
+        #expect(controller.suggestion == nil)
+        tab("Zoom Meeting")
+        #expect(controller.suggestion?.headline == "Call in Zoom")
+        tab("Loom")
+        #expect(controller.suggestion == nil && !controller.isRecording && controller.meeting == nil)
+    }
+
+    @Test func disk() async throws {
+        _ = try await #require(processExitsWith: .success) { try await Self.exercise(.disk) }
+    }
+    @Test func sync() async throws {
+        _ = try await #require(processExitsWith: .success) { try await Self.exercise(.sync) }
+    }
+    @Test func syncOnExit() async throws {
+        _ = try await #require(processExitsWith: .success) { try await Self.exercise(.syncOnExit) }
+    }
+    @Test func noFrames() async throws {
+        _ = try await #require(processExitsWith: .success) { try await Self.exercise(.noFrames) }
+    }
+    @Test func textOnly() async throws {
+        _ = try await #require(processExitsWith: .success) { try await Self.exercise(.textOnly) }
+    }
+    @Test func startFailure() async throws {
+        _ = try await #require(processExitsWith: .success) { try await Self.exercise(.startFailure) }
+    }
+    @Test func unavailableJournal() async throws {
+        _ = try await #require(processExitsWith: .success) { try await Self.exercise(.unavailableJournal) }
+    }
+    @Test func blockedJournal() async throws {
+        _ = try await #require(processExitsWith: .success) { try await Self.exercise(.blockedJournal) }
+    }
+    @Test func ok() async throws {
+        _ = try await #require(processExitsWith: .success) { try await Self.exercise(.ok) }
+    }
+
+    @MainActor private static func exercise(_ scenario: Scenario) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("tell-stop-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        try #require(setenv("SUPERWISPR_HOME", root.path, 1) == 0)
+        try #require(TellHome.url.path == root.path)
+        WebhookService.shared = .preview(endpoints: [], delivery: [:])
+        let suite = "tell.meeting.\(UUID().uuidString)"
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+        let controller = MeetingsController(defaults: try #require(UserDefaults(suiteName: suite)))
+        let keys = InMemoryJournalKey()
+        if scenario == .unavailableJournal { keys.revoke() }
+        controller.archiveStore = MeetingArchive(keys: keys)
+        if scenario == .blockedJournal {
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            let blocked = root.appendingPathComponent("blocked")
+            try Data().write(to: blocked)
+            controller.archiveStore = MeetingArchive(dir: blocked, keys: keys)
+        }
+        controller.enricher = ExtractiveEnricher()
+        controller.diskFree = { 50_000_000_000 }
+        controller.ownerName = "Test"
+        controller.transcribe = { _ in "Gesprochen" }
+        controller.callAudioExpected = { false }
+        controller.newMeeting()
+        controller.mode = scenario == .textOnly ? .memoryOnlyTranscript : .consentAudio
+        let id = try #require(controller.meeting?.id)
+        var willStart = false
+        controller.onWillStartCapture = { willStart = true }
+        var fake: FakeMeetingCapture?
+        controller.makeCapture = { mic, system in
+            if scenario == .startFailure { throw POSIXError(.EIO) }
+            let capture = FakeMeetingCapture(mic: mic, system: system)
+            fake = capture
+            return capture
+        }
+        let clock = MeetingsContracts.Clock(0)
+        if scenario == .frozenTap {
+            controller.monotonic = { clock.now }
+            controller.now = { Date(timeIntervalSince1970: 1234 + clock.now) }
+        }
+        let started = controller.start(consentChannel: .chat)
+        if scenario == .startFailure || scenario == .unavailableJournal || scenario == .blockedJournal {
+            if started { await controller.stop(summarize: false) }
+            try #require(!started)
+            try #require(!controller.isRecording && controller.problem != nil)
+            try #require(willStart == (scenario == .startFailure))
+            try #require(fake == nil)
+            try #require(!FileManager.default.fileExists(atPath: controller.archiveStore.url(id).path))
+            let paths = FileManager.default.enumerator(atPath: root.path)?.allObjects as? [String] ?? []
+            try #require(!paths.contains { $0.contains(".wav") || $0.hasSuffix(".timeline.json") })
+            return
+        }
+        try #require(started)
+        let capture = try #require(fake)
+        let initial = try #require(controller.archiveStore.meeting(id))
+        try #require(initial.endedAt == nil && initial.consent.mode == controller.mode)
+        let pcm = (0..<64_000).map { Int16($0 % 80 < 40 ? 6000 : -6000) }
+        if scenario == .frozenTap {
+            let frame = Array(pcm.prefix(4000))
+            for tick in 0..<32 {
+                capture.mic.append(frame, t: clock.now)
+                if tick < 16 { capture.system.append(frame, t: clock.now) }
+                clock.advance(0.25)
+                controller.checkTracks()
+            }
+            try #require(controller.trackNotice?.urgent == true && controller.trackNotice?.role == .them)
+            try #require(controller.micHealth == .ok && controller.isRecording)
+            try #require(controller.commit())
+            let open = try #require(controller.archiveStore.meeting(id))
+            try #require(open.markers.filter { $0.kind == .gap }.map(\.t) == [4])
+            await controller.stop(summarize: false)
+            let saved = try #require(controller.archiveStore.meeting(id))
+            try #require(saved.markers.filter { $0.kind == .gap }.map(\.t) == [4])
+            try #require(controller.meta.warns && controller.meta.status?.hasPrefix("Systemton fehlt ab 00:04") == true)
+            try #require(controller.audioSummary.end == 8)
+            return
+        }
+        if scenario != .noFrames {
+            if scenario == .disk || scenario == .sync || scenario == .syncOnExit {
+                let level = try #require((capture.system as? MeteredSink)?.inner as? MeetingLevelTap)
+                let sink = try #require((level.inner as? TeeSink)?.second as? ConsentAudioSink)
+                if scenario == .disk {
+                    sink.spool.writeChunk = { file, data in
+                        if try file.offset() > 44 { throw POSIXError(.ENOSPC) }
+                        try file.write(contentsOf: data)
+                    }
+                } else {
+                    sink.spool.synchronizeFile = { _ in throw POSIXError(.EIO) }
+                }
+                capture.system.append(pcm, t: 0)
+                sink.spool.flushNow()
+                capture.system.append(pcm, t: 4)
+            } else {
+                capture.system.append(pcm, t: 0)
+            }
+            capture.mic.append(pcm, t: 0)
+        }
+        _ = controller.editorChanged([.init(id: nil, text: "Notiz")])
+        controller.commitInBackground()
+        controller.journalWriter.flush()
+        let journal = try #require(controller.archiveStore.load().first)
+        try #require(journal.notes.map(\.text) == ["Notiz"] && journal.endedAt == nil)
+        if scenario == .syncOnExit {
+            try #require(controller.saveBeforeExit())
+            let recovered = try #require(controller.archiveStore.recover().first)
+            try #require(recovered.markers.contains { $0.detail == "Systemton nicht sicher gespeichert" })
+            try #require(recovered.notes == journal.notes && capture.stopped == 1)
+            return
+        }
+        await controller.stop(summarize: false)
+        try #require(capture.stopped == 1)
+        let saved = try #require(controller.archiveStore.meeting(journal.id))
+        try #require(saved.endedAt != nil && saved.notes == journal.notes)
+        if scenario == .noFrames {
+            try #require(saved.segments.isEmpty && !controller.hasAudio())
+            try #require(!controller.profileWords.contains("Audio wird behalten"))
+            try #require(controller.meta.warns && controller.meta.status?.contains("Keine Audiodaten") == true)
+        } else {
+            try #require(!saved.segments.isEmpty)
+            if scenario == .disk || scenario == .sync {
+                let gaps = saved.markers.filter { $0.kind == .gap && $0.detail.contains("Systemton") }
+                try #require(gaps.count == 1)
+                if scenario == .disk {
+                    try #require(gaps[0].t == 4 && gaps[0].detail.contains("00:04"))
+                    try #require(controller.audioSummary.end == 4)
+                } else {
+                    try #require(gaps[0].detail == "Systemton nicht sicher gespeichert")
+                    try #require(MeetingsController.recoverAudioOrphans().count == 1)
+                    try #require(MeetingAudioRecovery.summary(saved, audioRoot: MeetingsController.audioRoot).end == 8)
+                }
+                try #require(controller.meta.warns && controller.meta.status == gaps[0].detail)
+                try #require(controller.hasAudio())
+            } else {
+                try #require(!controller.meta.warns)
+                try #require(controller.hasAudio() == (scenario == .ok))
+            }
+        }
+        if scenario == .textOnly {
+            try #require(!FileManager.default.fileExists(atPath: MeetingsController.audioRoot.path))
+        }
+    }
+}
+#endif

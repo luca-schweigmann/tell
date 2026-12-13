@@ -1,4 +1,5 @@
 import CryptoKit
+import Security
 import Foundation
 import Testing
 @testable import TellCore
@@ -12,6 +13,34 @@ private func tempDir() -> URL {
 
 @Suite("Verschlüsseltes Journal (AES-GCM, Schlüsselbund)")
 struct SealedJournalTests {
+    @Test("Start braucht ein neues, beschreibbares Journal und überschreibt keine bestehende ID")
+    func beginRequiresFreshJournal() throws {
+        let dir = tempDir(); defer { try? FileManager.default.removeItem(at: dir) }
+        let keys = InMemoryJournalKey()
+        let store = MeetingArchive(dir: dir, keys: keys)
+        var m = SyntheticMeeting.make()
+        m.endedAt = nil
+        m.consent = .memoryOnly
+        let blocked = dir.appendingPathComponent("blocked")
+        try Data().write(to: blocked)
+        #expect(!MeetingArchive(dir: blocked, keys: keys).begin(m))
+        try #require(store.begin(m))
+        let original = try Data(contentsOf: store.url(m.id))
+        #expect(JournalCipher.isSealed(original))
+        m.title = "Anderes Meeting"
+        #expect(!store.begin(m))
+        #expect(try Data(contentsOf: store.url(m.id)) == original)
+        m.id = "legacy-start"
+        try MeetingArchive.encoder.encode(m).write(to: store.legacyURL(m.id))
+        #expect(!store.begin(m))
+        #expect(!FileManager.default.fileExists(atPath: store.url(m.id).path))
+        #expect(store.meeting(m.id)?.title == m.title)
+        m.id = "locked-start"
+        keys.revoke()
+        #expect(!store.begin(m))
+        #expect(!FileManager.default.fileExists(atPath: store.url(m.id).path))
+    }
+
     @Test("Round-Trip: Absturz mitten im Meeting, Wiederherstellung aus der verschlüsselten Datei, kein Klartext auf der Platte")
     func roundTripRecovery() throws {
         let dir = tempDir(); defer { try? FileManager.default.removeItem(at: dir) }
@@ -75,15 +104,24 @@ struct SealedJournalTests {
         #expect(store.meeting(m.id)?.profile == .kunde)
     }
 
-    @Test("Echter Schlüsselbund: Schlüssel entsteht einmal, zweiter Zugriff liefert denselben, nur dieses Gerät")
-    func keychainRoundTrip() throws {
-        let kc = KeychainJournalKey(service: "de.lucaschweigmann.tell.journal.test", account: UUID().uuidString)
-        defer { kc.remove() }
-        guard let k1 = kc.key() else { Issue.record("Schlüsselbund nicht erreichbar"); return }
-        let k2 = try #require(kc.key())
-        #expect(k1 == k2)
-        let c = JournalCipher(keys: kc)
-        #expect(try c.open(c.seal(Data("Budget".utf8), id: "x"), id: "x") == Data("Budget".utf8))
+    @Test func journalKeyCreationAndConcurrentInsert() throws {
+        let store = KeychainJournalKey(service: "fixture", account: "journal")
+        var saved: Data?
+        let created = try #require(store.loadOrCreate(read: { nil }, add: { attributes in
+            #expect(attributes[kSecAttrAccessible as String] as? String == kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly as String)
+            #expect(attributes[kSecAttrSynchronizable as String] as? Bool == false)
+            saved = attributes[kSecValueData as String] as? Data
+            return errSecSuccess
+        }))
+        #expect(saved?.count == 32)
+        #expect(created.withUnsafeBytes { Data($0) } == saved)
+        var reads = 0
+        let winner = store.loadOrCreate(read: {
+            reads += 1
+            return reads == 1 ? nil : created
+        }, add: { _ in errSecDuplicateItem })
+        #expect(winner == created)
+        #expect(store.loadOrCreate(read: { nil }, add: { _ in errSecInteractionNotAllowed }) == nil)
     }
 }
 
@@ -187,6 +225,20 @@ struct MeetingSearchTests {
 
 @Suite("RAM-Puffer über einen Gerätewechsel")
 struct BufferDiscontinuityTests {
+    @Test("Überlauf über zwei Gerätewechsel markiert nur verdrängte Aufnahmezeit")
+    func evictionAcrossOutages() throws {
+        let b = MemoryOnlyAudioBuffer(blockSeconds: 1)
+        b.append(Self.tone(0.5), t: 1)
+        b.append(Self.tone(0.5), t: 8)
+        b.append(Self.tone(2.5), t: 15)
+        let lost = b.takeEvictions()
+        #expect(lost.map(\.t0) == [1, 8, 15])
+        #expect(lost.map(\.t1) == [1.5, 8.5, 15.5])
+        #expect(b.takeEvictions().isEmpty)
+        #expect(b.takeBlock(force: true)?.t == 15.5)
+        #expect(b.takeBlock(force: true)?.t == 16.5)
+    }
+
     static func tone(_ s: Double) -> [Int16] { (0..<Int(s * 16_000)).map { Int16(sin(Double($0) * 0.07) * 6_000) } }
 
     @Test("Audio nach einer 2,25-s-Lücke bekommt seine echte Meeting-Zeit, Stücke laufen nie über den Wechsel")
