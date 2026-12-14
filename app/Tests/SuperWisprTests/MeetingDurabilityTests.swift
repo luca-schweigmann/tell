@@ -45,6 +45,24 @@ struct MeetingDurabilityTests {
         #expect(controller.suggestion == nil && !controller.isRecording && controller.meeting == nil)
     }
 
+    @MainActor @Test func preparedNotesSurviveLeavingTheMeeting() throws {
+        let suite = "tell.meeting.\(UUID().uuidString)"
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+        let c = MeetingsController(defaults: try #require(UserDefaults(suiteName: suite)))
+        c.newMeetingOrDraft()
+        _ = c.editorChanged([.init(id: nil, text: "Preise klären")])
+        c.setTitle("Planung")
+        c.showList()
+        c.newMeetingOrDraft()
+        #expect(c.notes.map(\.text) == ["Preise klären"] && c.meeting?.title == "Planung")
+        // bewusst geleert: das nächste Meeting beginnt leer
+        _ = c.editorChanged([])
+        c.setTitle("")
+        c.showList()
+        c.newMeetingOrDraft()
+        #expect(c.notes.isEmpty && c.meeting?.title == "")
+    }
+
     @Test func disk() async throws {
         _ = try await #require(processExitsWith: .success) { try await Self.exercise(.disk) }
     }

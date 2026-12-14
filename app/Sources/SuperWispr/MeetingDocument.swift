@@ -203,7 +203,7 @@ struct MeetingHeaderView: View {
                         .monospacedDigit()
                         .fixedSize()
                         .foregroundStyle(DS.detail)
-                        .contentTransition(DS.reducedMotion ? .identity : .numericText())
+                        .contentTransition(.identity)   // s. `PillContent.timerText`
                         .accessibilityLabel("Aufnahme läuft, \(MeetingTime.label(meetings.elapsed))")
                 }
             }
@@ -301,16 +301,18 @@ struct MeetingMetaRow: View {
                 copied = true
                 Task { try? await Task.sleep(for: .seconds(1.5)); copied = false }
             }
-            Divider()
-            if meetings.canShareWithAgent {
-                Button(meetings.shareMenuTitle) {
-                    if meetings.isSharedWithAgent { meetings.revokeAgentShare() } else { meetings.shareWithAgent() }
-                }
-                .disabled(!meetings.isRecording && !meetings.isFinished)
-            } else {
-                Text(meetings.shareMenuTitle)
-                if meetings.isFinished {
-                    Button("Ausschnitte für Agents …") { showExcerpts = true }
+            if meetings.agentsOn {
+                Divider()
+                if meetings.canShareWithAgent {
+                    Button(meetings.shareMenuTitle) {
+                        if meetings.isSharedWithAgent { meetings.revokeAgentShare() } else { meetings.shareWithAgent() }
+                    }
+                    .disabled(!meetings.isRecording && !meetings.isFinished)
+                } else {
+                    Text(meetings.shareMenuTitle)
+                    if meetings.isFinished {
+                        Button("Ausschnitte für Agents …") { showExcerpts = true }
+                    }
                 }
             }
         } label: {
@@ -361,7 +363,7 @@ struct MeetingMetaRow: View {
                 }
                 .buttonStyle(MeetingQuietButtonStyle())
                 .disabled(meetings.summary == nil)
-                .help("Legt das Meeting im Vault ab (02_reference/sources/tell-meetings)")
+                .help("Legt Notizen und Transkript als Dateien in deinen Dokumenten ab")
             }
         } else {
             Button {
@@ -417,14 +419,19 @@ struct MeetingNoticeArea: View {
         if let n = meetings.trackNotice {
             MeetingNoticeLine(icon: n.role == .me ? "mic.slash" : "speaker.slash", text: n.text, urgent: n.urgent,
                               action: n.role == .me ? "Mikrofon wählen" : "Tonausgabe prüfen") {
-                if n.role == .me { state.mainSection = .general } else { Self.openSoundSettings() }
+                if n.role == .me { state.mainSection = .dictation } else { Self.openSoundSettings() }
             }
         } else if let p = meetings.problem {
             let settingsAction = Self.settingsAction(for: p)
             MeetingNoticeLine(icon: "exclamationmark.circle", text: p, urgent: true,
                               action: settingsAction?.title, perform: settingsAction?.open ?? {})
         } else if !meetings.isRecording && !meetings.isFinished && !state.sttReady && !state.previewMeetings {
-            MeetingNoticeLine(icon: "waveform", text: "Sprachmodell wird geladen … gleich kannst du starten.", urgent: false)
+            if state.sttLoading {
+                MeetingNoticeLine(icon: "waveform", text: "Sprachmodell wird geladen … gleich kannst du starten.", urgent: false)
+            } else {
+                MeetingNoticeLine(icon: "exclamationmark.circle", text: "Das Sprachmodell fehlt noch.", urgent: true,
+                                  action: OnboardingCopy.retryLoad) { state.onWarmModel() }
+            }
         } else if let d = meetings.diskNotice {
             MeetingNoticeLine(icon: "internaldrive", text: d.text, urgent: d.urgent)
         } else if case .failed(let e) = meetings.exportState {
@@ -506,7 +513,7 @@ struct MeetingFooter: View {
                     .font(.system(size: 11.5))
                     .foregroundStyle(DS.detail)
             } else if !meetings.isRecording && !meetings.isFinished {
-                Text(meetings.mode == .memoryOnlyTranscript ? "Standard: Nur Text, kein Audio auf Platte"
+                Text(meetings.mode == .memoryOnlyTranscript ? "Nur Text, kein Audio auf Platte"
                      : meetings.mode.recordsVideo ? "Mit Bild und Ton, nur nach Zustimmung aller" : "Mit Audio, nur nach Zustimmung aller")
                     .font(.system(size: 11.5))
                     .foregroundStyle(DS.detail)
@@ -548,7 +555,7 @@ private struct AgentExcerptSheet: View {
                         Button("Widerrufen") { change { $0.revoke(meeting, segment) } }
                             .buttonStyle(.bordered)
                     } else {
-                        Button("Freigeben") { change { try $0.grant(meeting, segment) } }
+                        Button("Freigeben") { change(opens: true) { try $0.grant(meeting, segment) } }
                             .buttonStyle(.bordered)
                     }
                 }
@@ -564,8 +571,9 @@ private struct AgentExcerptSheet: View {
         .frame(width: 560, height: 440)
     }
 
-    private func change(_ update: (inout AgentPrivacy) throws -> Void) {
+    private func change(opens: Bool = false, _ update: (inout AgentPrivacy) throws -> Void) {
         do {
+            if opens { try AgentSettings.openForSingle(.meetings) }
             try AgentPrivacyStore().update(update)
             policy = AgentPrivacyStore().load()
             failed = false

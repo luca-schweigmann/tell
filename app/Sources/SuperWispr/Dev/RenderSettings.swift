@@ -114,6 +114,8 @@ enum SettingsRenderer {
         // Glossar, Vokabel-Modell und Apple Intelligence als fester Beispielzustand (nie Datei oder echtes Gerät)
         s.previewLocalGlossary = true
         s.previewCLIState = .missing
+        s.previewScreenCapture = .allowed
+        s.agents = .sample(.updated)
         s.localGlossary = LocalGlossaryData(
             terms: ["GraphQL", "Supabase", "Edge Functions", "PostgreSQL", "FastAPI", "Linear", "ACME-142", "Sprint Planning", "Kunde Nord",
                     "Budgetrahmen"],
@@ -137,13 +139,27 @@ enum SettingsRenderer {
         return s
     }
 
-    /// Einstellungsfenster (⌘,) samt Toolbar-Reitern, offscreen gezeichnet
-    static func snapshotSettingsWindow(state: AppState, size: CGSize = SettingsWindowController.size, dark: Bool) -> Data? {
+    /// Einstellungsfenster (⌘,) samt Toolbar-Reitern in seiner echten Höhe: erst misst sich die Seite, dann zeichnen
+    static func snapshotSettingsWindow(state: AppState, dark: Bool) -> Data? {
         let tabs = SettingsToolbar(state: state)
         return withExtendedLifetime(tabs) {
-            snapshot(SettingsRootView(state: state, settings: state.settings), size: size, dark: dark,
+            let size = CGSize(width: SettingsWindowController.width, height: settingsHeight(state))
+            return snapshot(SettingsRootView(state: state, settings: state.settings), size: size, dark: dark,
                      styleMask: SettingsWindowController.styleMask, style: { tabs.install(in: $0) })
         }
+    }
+
+    static func settingsHeight(_ state: AppState) -> CGFloat {
+        let probe = NSHostingView(rootView: SettingsRootView(state: state, settings: state.settings))
+        let win = SnapshotWindow(contentRect: CGRect(origin: CGPoint(x: -20_000, y: -20_000), size: SettingsWindowController.size),
+                                 styleMask: [.borderless], backing: .buffered, defer: false)
+        win.contentView = probe
+        defer { win.close() }
+        for _ in 0..<3 {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.15))
+            probe.layoutSubtreeIfNeeded()
+        }
+        return max(120, state.settingsPageHeight.rounded(.up))
     }
 
     struct Job {
@@ -176,7 +192,7 @@ enum SettingsRenderer {
                 data = custom(j.dark)
             } else if let tab = j.settingsTab {
                 state.settingsTab = tab
-                data = snapshotSettingsWindow(state: state, size: j.size, dark: j.dark)
+                data = snapshotSettingsWindow(state: state, dark: j.dark)
             } else {
                 data = snapshotWindow(state: state, size: j.size, dark: j.dark)
             }
@@ -208,10 +224,7 @@ enum SettingsRenderer {
         return both("01-sidebar-verlauf", .history, nil, nil)
             + both("03-woerter-woerterbuch", .words, nil, { $0.wordsSegment = .dictionary })
             + both("04-woerter-snippets", .words, nil, { $0.wordsSegment = .snippets })
-            + both("05-settings-datenschutz-geraete", .history, .privacy, nil)
-            + both("07-settings-allgemein", .history, .general, nil)
-            + both("08-settings-aufnahme-pille", .history, .appShots, nil)
-            + both("09-settings-sprache", .history, .speech, nil)
+            + settingsJobs()
             + compactJobs()
             + appShotsPermissionJobs()
             + feedbackSheetJobs()
@@ -219,6 +232,26 @@ enum SettingsRenderer {
             + settingsSheetJobs()
             + both("06-cmd-k-suche", .history, nil, searchSetup(query: "budget"))
             + both("06b-cmd-k-leer", .history, nil, { $0.search.present() })
+    }
+
+    /// Alle fünf Seiten, dazu „KI-Agents“ in den drei Zuständen und „Allgemein“ mit fehlender Freigabe
+    static func settingsJobs() -> [Job] {
+        let cases: [(String, SettingsTab, (@MainActor (AppState) -> Void)?)] = [
+            ("settings-1-allgemein", .general, nil),
+            ("settings-1-allgemein-freigabe-fehlt", .general, { $0.accessibility = false }),
+            ("settings-2-diktieren", .dictation, nil),
+            ("settings-3-aufnehmen", .capture, { $0.previewT3Installed = false }),
+            ("settings-4-agents-neu", .agents, { $0.agents = .sample(.fresh) }),
+            ("settings-4-agents-an", .agents, { $0.agents = .sample(.open) }),
+            ("settings-4-agents-nach-update", .agents, { $0.agents = .sample(.updated) }),
+            ("settings-5-erweitert", .advanced, nil),
+        ]
+        return cases.flatMap { name, tab, setup in
+            [false, true].map { dark in
+                Job(name: "\(name)-\(dark ? "dark" : "light")", section: .history, size: SettingsWindowController.size, dark: dark,
+                    settingsTab: tab, setup: setup)
+            }
+        }
     }
 
     /// Enge Fenster, fehlende Rechte und leere Listen ohne Zugriff auf echte Daten.
@@ -233,8 +266,8 @@ enum SettingsRenderer {
                     setup: { $0.micAuthorized = false; $0.accessibility = false }),
                 Job(name: "compact-search-\(mode)", section: .history, size: size, dark: dark,
                     setup: searchSetup(query: "Kein solcher Eintrag")),
-                Job(name: "compact-settings-\(mode)", section: .history, size: SettingsWindowController.minSize,
-                    dark: dark, settingsTab: .general, setup: {
+                Job(name: "compact-settings-\(mode)", section: .history, size: SettingsWindowController.size,
+                    dark: dark, settingsTab: .dictation, setup: {
                         $0.inputInUse = "Konferenzmikrofon im großen Besprechungsraum am Ende des Flurs"
                         $0.inputDevices[0].name = $0.inputInUse ?? ""
                     }),
@@ -242,13 +275,13 @@ enum SettingsRenderer {
         }
     }
 
-    /// Einstellungen › App-Shots in jedem Stand der Bildschirmaufnahme (`settings-appshots-<stand>-hell.png`, `-dunkel.png`).
+    /// Einstellungen › Aufnehmen in jedem Stand der Bildschirmaufnahme (`settings-appshots-<stand>-hell.png`, `-dunkel.png`).
     /// Liest nie die echte Freigabe.
     static func appShotsPermissionJobs() -> [Job] {
         ScreenCaptureStatus.allCases.flatMap { status in
             [false, true].map { dark in
                 Job(name: "settings-appshots-\(status.rawValue)-\(dark ? "dunkel" : "hell")", section: .history,
-                    size: SettingsWindowController.size, dark: dark, settingsTab: .appShots,
+                    size: SettingsWindowController.size, dark: dark, settingsTab: .capture,
                     setup: { $0.previewScreenCapture = status })
             }
         }
@@ -354,16 +387,19 @@ enum SettingsRenderer {
                 return snapshotSheet(make(Settings(defaults: defaults)), width: DS.Clip.sheetWidth, dark: dark)
             }
         }
-        let cases: [(String, @MainActor (Settings) -> AnyView)] = [
-            ("16-sheet-ausgeschlossene-apps", { AnyView(ExcludedAppsSheet(settings: $0) {}) }),
-            ("17-sheet-lokale-etiketten", { AnyView(LocalLabelsSheet(settings: $0) {}) }),
-            ("18-sheet-app-shot-optionen", { AnyView(AppShotDetailsSheet(settings: $0) {}) }),
-        ]
+        let cases: [(String, @MainActor (Settings) -> AnyView)] = AdvancedTopic.allCases.enumerated().map { i, topic -> (String, @MainActor (Settings) -> AnyView) in
+            ("sheet-\(i + 1)-\(topic.rawValue)", { @MainActor s in AnyView(AdvancedSheet(topic: topic, state: sampleState(), settings: s) {}) })
+        }
         return cases.flatMap { name, make in
             [false, true].map { dark in
                 Job(name: "\(name)-\(dark ? "dark" : "light")", section: .history, size: windowSize, dark: dark, custom: sample(make))
             }
         }
+    }
+
+    /// `--render-settings-window <ordner>`: nur das Einstellungsfenster und die Fenster hinter „Erweitert“
+    static func runSettingsWindow(dir: String) -> Int32 {
+        render(settingsJobs() + settingsSheetJobs(), into: URL(fileURLWithPath: dir)) ? 0 : 1
     }
 
     /// `--render-earned-invite <ordner>`: Verlauf mit der verdienten Einladung (D-013), hell und dunkel
@@ -398,7 +434,7 @@ enum SettingsRenderer {
         return render(jobs, into: dir, prefix: "\(stem)-") ? 0 : 1
     }
 
-    // MARK: Webhooks (Einstellungen › Datenschutz & Geräte)
+    // MARK: Webhooks (Einstellungen › Erweitert › Für Entwickler)
 
     /// Beispielzustand für Renders: drei Adressen (zugestellt, fehlgeschlagen, aus), nie Dateien oder Netz
     static func webhooksPreview(empty: Bool = false) -> WebhookService {
@@ -417,8 +453,8 @@ enum SettingsRenderer {
         ])
     }
 
-    /// `--render-webhooks <ordner>`: Abschnitt (gefüllt und leer), Hinzufügen-Sheet (leer, Fehler, Secret) und die ganze
-    /// Datenschutz-Seite des Einstellungsfensters, hell und dunkel
+    /// `--render-webhooks <ordner>`: Abschnitt (gefüllt und leer), Hinzufügen-Sheet (leer, Fehler, Secret) und das ganze
+    /// Fenster „Für Entwickler“, hell und dunkel
     static func runWebhooks(dir: String) -> Int32 {
         let pageWidth = DS.contentMaxWidth + 2 * DS.pageHorizontal
         let section: (Bool) -> @MainActor (Bool) -> Data? = { empty in
@@ -437,8 +473,7 @@ enum SettingsRenderer {
             WebhookService.shared = webhooksPreview()
             defer { WebhookService.shared = saved }
             let state = sampleState()
-            state.settingsTab = .privacy
-            return snapshotSettingsWindow(state: state, size: CGSize(width: SettingsWindowController.size.width, height: 1_240), dark: dark)
+            return snapshotSheet(AdvancedSheet(topic: .developer, state: state, settings: state.settings) {}, width: DS.Clip.sheetWidth, dark: dark)
         }
         let secret = String(repeating: "9f3c1a7e", count: 8)
         let cases: [(String, @MainActor (Bool) -> Data?)] = [
@@ -446,7 +481,7 @@ enum SettingsRenderer {
             ("03-add-sheet", sheet("https://hooks.example.com/tell", .form)),
             ("04-add-sheet-error", sheet("http://example.com/tell", .form)),
             ("05-secret-sheet", sheet("", .secret(url: "https://hooks.example.com/tell", secret: secret))),
-            ("06-settings-privacy-full", full),
+            ("06-developer-sheet", full),
         ]
         let jobs = cases.flatMap { name, make in
             [true, false].map { dark in
@@ -454,6 +489,22 @@ enum SettingsRenderer {
             }
         }
         return render(jobs, into: URL(fileURLWithPath: dir)) ? 0 : 1
+    }
+}
+
+extension AgentSettings {
+    enum Sample { case fresh, open, updated }
+
+    /// Beispielzustände der Seite „KI-Agents“: neu installiert, alles gewählt, nach dem Update mit Einzelfreigaben
+    static func sample(_ s: Sample) -> AgentSettings {
+        var a = AgentAccess()
+        guard s != .fresh else { return AgentSettings(preview: a) }
+        a.enabled = true
+        a.words = .on
+        a.dictations = s == .open ? .on : .off
+        a.captures = s == .open ? .on : .selected
+        a.meetings = s == .open ? .off : .selected
+        return AgentSettings(preview: a, singles: .init(meetings: 2, appShots: 1, videos: 2), connected: ["Claude Code"], available: [.codex])
     }
 }
 #endif

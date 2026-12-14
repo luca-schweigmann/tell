@@ -125,7 +125,10 @@ struct ClipDeepsecP1Tests {
         // alte Exportdateien (auch das frühere share.mp4) räumt der nächste Export ab, frische bleiben
         let legacy = pkg.url.appendingPathComponent("share.mp4")
         try Data([1, 2, 3]).write(to: legacy)
+        let named = forSheet.url.deletingPathExtension()   // dieselbe Datei unter lesbarem Namen
+        try FileManager.default.createDirectory(at: named, withIntermediateDirectories: true)
         ClipExporter.pruneStaleShares(in: pkg.url, now: Date().addingTimeInterval(7 * 3600))
+        #expect(!FileManager.default.fileExists(atPath: named.path))
         #expect(!FileManager.default.fileExists(atPath: legacy.path) && !FileManager.default.fileExists(atPath: forSheet.url.path))
     }
 

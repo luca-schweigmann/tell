@@ -1,4 +1,5 @@
 import Accelerate
+import CoreML
 import FluidAudio
 import Foundation
 import TellCore
@@ -65,6 +66,31 @@ actor LocalSTT {
     private var asr: AsrManager? {
         didSet { if (oldValue == nil) != (asr == nil) { readinessChanged?() } }
     }
+    /// Überbrückung: Nach einem Update übersetzt CoreML das Modell neu für die Neural Engine (gemessen 8–24 s). So lange
+    /// erkennt dasselbe Modell auf der CPU (lädt in 1,4–2,5 s, sonst 80 ms; Text identisch, 82 statt 39 ms je Satz).
+    /// Immer zuerst laden: CoreML übersetzt nur ein Modell zur Zeit, ein zweiter Ladevorgang wartet hinter dem ersten.
+    private var bridge: AsrManager? {
+        didSet { if (oldValue == nil) != (bridge == nil) { readinessChanged?() } }
+    }
+    private var parakeet: AsrManager? { asr ?? bridge }
+
+    /// Scheitert auch die CPU, wartet das Diktat wie bisher auf den regulären Ladevorgang.
+    private func loadBridge(_ dir: URL) async {
+        guard asr == nil, bridge == nil, Self.missingFiles(in: dir).isEmpty else { return }
+        let loaded = try? await Task.detached(priority: .userInitiated) {
+            let cpu = MLModelConfiguration()
+            cpu.computeUnits = .cpuOnly
+            let m = AsrManager(config: .default)
+            try await m.loadModels(AsrModels.loadLocal(from: dir, version: Self.version(of: dir), configuration: cpu))
+            return m
+        }.value
+        guard asr == nil, let loaded else { return }
+        bridge = loaded
+    }
+
+    private static func version(of dir: URL) -> AsrModelVersion {
+        dir.lastPathComponent.lowercased().contains("ultra") ? .ultra : .v3
+    }
     /// Geladenes Modell aus dem Ladetor (abseits des Actors geladen)
     struct Loaded: @unchecked Sendable {
         let asr: AsrManager
@@ -88,13 +114,13 @@ actor LocalSTT {
     func readiness() async -> Readiness {
         let backend = await cohere.loadedBackend
         let sleeping = await (cohere as? any CohereResidency)?.sleeping == true
-        return Readiness(backend: backend, parakeet: asr != nil, sleeping: sleeping)
+        return Readiness(backend: backend, parakeet: parakeet != nil, sleeping: sleeping)
     }
 
     /// Parakeet geladen, oder Cohere gewählt und geladen
     var isReady: Bool {
         get async {
-            if asr != nil { return true }
+            if parakeet != nil { return true }
             guard engineConfig().engine == .cohereNano else { return false }
             if await cohere.loadedBackend != nil { return true }
             return await (cohere as? any CohereResidency)?.sleeping == true
@@ -117,6 +143,7 @@ actor LocalSTT {
         guard await cohere.loadedBackend != nil, !Task.isCancelled, !hasModelWork,
               engineConfig().engine == .cohereNano, cohereFallback == nil else { return false }
         asr = nil
+        bridge = nil
         modelDir = nil
         cachedSession = nil
         ctcLoading = nil
@@ -126,6 +153,11 @@ actor LocalSTT {
     }
 
     static let idleDelay: Duration = .seconds(15 * 60)
+
+    /// Wie lange es bis zum Entladen noch dauert. Der Wecker startet vor dem Ende eines Diktats, gezählt wird ab dessen Ende.
+    func idleRemaining(of delay: Duration = LocalSTT.idleDelay) -> Duration {
+        max(.zero, delay - lastUse.duration(to: .now))
+    }
 
     func unloadIfIdle(after delay: Duration = LocalSTT.idleDelay) async -> Bool {
         guard !Task.isCancelled, !hasModelWork, lastUse.duration(to: .now) >= delay,
@@ -179,7 +211,7 @@ actor LocalSTT {
     var streamingReady: Bool {
         get async {
             if engineConfig().engine == .cohereNano, await cohere.loadedBackend != nil { return await cohere.hasWordTimes }
-            return asr != nil
+            return parakeet != nil
         }
     }
 
@@ -302,6 +334,7 @@ actor LocalSTT {
         jobs += 1
         defer { endJob() }
         if asr != nil { return }
+        await loadBridge(dir)
         do {
             // `AsrModels.loadLocal` blockiert synchron (CoreML übersetzt): läuft im Ladetor abseits dieses Actors,
             // damit die Frist auch dann greift und Diktate nicht bis zum Neustart gesperrt bleiben
@@ -309,8 +342,7 @@ actor LocalSTT {
                 let missing = Self.missingFiles(in: dir)
                 guard missing.isEmpty else { throw STTError.modelsMissing("\(dir.path) (\(missing.joined(separator: ", ")))") }
                 let t0 = Date()
-                let version: AsrModelVersion = dir.lastPathComponent.lowercased().contains("ultra") ? .ultra : .v3
-                let models = try AsrModels.loadLocal(from: dir, version: version)
+                let models = try AsrModels.loadLocal(from: dir, version: Self.version(of: dir))
                 let m = AsrManager(config: .default)
                 try await m.loadModels(models)
                 return Loaded(asr: m, dir: dir, started: t0)
@@ -320,6 +352,7 @@ actor LocalSTT {
                 modelDir = loaded.dir
                 var state = TdtDecoderState.make(decoderLayers: await loaded.asr.decoderLayerCount)
                 _ = try? await loaded.asr.transcribe([Float](repeating: 0, count: 16_000), decoderState: &state, language: .german)  // ANE-Pipeline anwärmen
+                bridge = nil
                 loadMs = Date().timeIntervalSince(loaded.started) * 1000
             }
             lastError = nil
@@ -342,7 +375,7 @@ actor LocalSTT {
         defer { endJob() }
         let config = engineConfig()
         let useCohere = config.engine == .cohereNano
-        if !useCohere, asr == nil { throw STTError.notReady }
+        if !useCohere, parakeet == nil { throw STTError.notReady }
         if gate == .full, let reason = SpeechGate.pre(samples) {
             var o = Output(text: "", ms: 0); o.gated = reason; return o
         }
@@ -353,10 +386,14 @@ actor LocalSTT {
             return out
         }
         // Cohere-First-Start: Parakeet erst bei echtem Cohere-Rückfall lokal nachladen (kein Netz, kein verlorenes Diktat)
+        // Nach einem Update übersetzt die Neural Engine bis zu 24 s: dann erkennt schon die CPU, der Rest lädt daneben.
         if useCohere, asr == nil {
-            try? await loadOrDownload(candidates: fallbackCandidates(), allowDownload: false)
+            let candidates = fallbackCandidates()
+            if let dir = Self.usableCandidates(candidates, target: Self.downloadTarget).first { await loadBridge(dir) }
+            let load = Task { try? await self.loadOrDownload(candidates: candidates, allowDownload: false) }
+            if bridge == nil { _ = await load.value }
         }
-        guard let asr else { throw STTError.notReady }
+        guard let asr = parakeet else { throw STTError.notReady }
         var state = TdtDecoderState.make(decoderLayers: await asr.decoderLayerCount)
         let t = Date()
         let r = try await asr.transcribe(samples, decoderState: &state, language: .german)

@@ -121,6 +121,10 @@ foreach ($template in Get-ChildItem (Join-Path $PSScriptRoot 'winget') -Filter '
     Set-Content -Path (Join-Path $winget $template.Name) -Value $text -Encoding utf8 -NoNewline
 }
 
+# Installation in einem Befehl: irm https://usetell.app/install.ps1 | iex
+$install = (Get-Content (Join-Path $PSScriptRoot 'install.ps1') -Raw -Encoding UTF8).Replace('{{VERSION}}', $Version).Replace('{{SETUP_SHA256}}', $setupHash).Replace('{{SETUP_URL}}', "$DownloadBase/Tell-win-x64-Setup.exe")
+Set-Content -Path (Join-Path $OutDir 'install.ps1') -Value $install -Encoding utf8 -NoNewline
+
 Remove-Item -Recurse -Force $stage
 Write-Host "Tell $Version gepackt nach $OutDir"
 Get-ChildItem $OutDir -File | ForEach-Object { '{0,12:N0}  {1}' -f $_.Length, $_.Name } | Write-Host

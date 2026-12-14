@@ -126,6 +126,7 @@ public final class WebhookDispatcher: Sendable {
     private let resolver: WebhookHostResolver
     private let access: @Sendable () -> MCPAccessSettings
     private let privacy: @Sendable () -> AgentPrivacy
+    private let agents: (@Sendable () -> AgentAccess)?
     private let now: @Sendable () -> Date
     public let outbox: WebhookOutbox
     private let busy = Busy()
@@ -142,11 +143,15 @@ public final class WebhookDispatcher: Sendable {
                 config: @escaping @Sendable () -> WebhookConfig = { WebhookConfig.load() },
                 access: @escaping @Sendable () -> MCPAccessSettings = { MCPAccessSettings.load() },
                 privacy: @escaping @Sendable () -> AgentPrivacy = { AgentPrivacyStore().load() },
+                agents: (@Sendable () -> AgentAccess)? = nil,
                 resolver: @escaping WebhookHostResolver = systemWebhookResolve,
                 now: @escaping @Sendable () -> Date = { Date() }) {
         self.outbox = outbox; self.secrets = secrets; self.transport = transport; self.config = config
-        self.access = access; self.privacy = privacy; self.resolver = resolver; self.now = now
+        self.access = access; self.privacy = privacy; self.agents = agents; self.resolver = resolver; self.now = now
     }
+
+    /// Dieselbe Prüfstelle wie MCP und CLI
+    private func gate() -> AgentGate { AgentGate(agents: agents?(), privacy: privacy(), lists: access()) }
 
     // MARK: Einreihen
 
@@ -154,12 +159,9 @@ public final class WebhookDispatcher: Sendable {
     @discardableResult
     public func emit(_ permit: WebhookPermit) -> Int {
         let cfg = config()
-        let policy = privacy()
-        if permit.resource == .dictation {
-            let blocked = permit.privacyKey.map { !policy.permitsHistory($0) }
-                ?? (policy.selectedDictations != nil || !policy.hiddenDictations.isEmpty)
-            if blocked { return 0 }
-        }
+        // Die Sperrliste hat das Permit schon belegt, `deliverDue` prüft sie vor dem Senden noch einmal
+        let gate = AgentGate(agents: agents?(), privacy: privacy(), lists: MCPAccessSettings(dictations: true))
+        guard gate.event(permit.resource, id: permit.resourceID, key: permit.privacyKey) else { return 0 }
         let targets = cfg.activeEndpoints(secrets: secrets).filter { $0.subscribes(to: permit.event) }
         guard !targets.isEmpty else { return 0 }
         let eventID = UUID().uuidString.lowercased()
@@ -188,10 +190,9 @@ public final class WebhookDispatcher: Sendable {
         guard busy.acquire() else { return summary }
         defer { busy.release() }
         let cfg = config()
-        let policy = privacy()
+        let gate = gate()
         // Im Modus „Nur auf diesem Gerät“ bleiben ausstehende Zustellungen zurückgestellt ohne Fehlversuch.
-        guard !policy.deviceOnly else { return summary }
-        let dictationsAllowed = access().dictations
+        guard !gate.privacy.deviceOnly else { return summary }
         var work: [(WebhookOutbox.Due, WebhookEndpoint, WebhookEvent)] = []
         for due in outbox.due(at: now()) {
             let e = due.entry
@@ -200,13 +201,9 @@ public final class WebhookDispatcher: Sendable {
                   ep.subscribes(to: event) else {
                 outbox.cancel(id: e.id, reason: "endpoint_changed", at: now()); summary.cancelled += 1; continue
             }
-            if e.resource == WebhookPermit.Resource.dictation.rawValue {
-                let revoked = !dictationsAllowed
-                    || (e.privacyKey.map { !policy.permitsHistory($0) }
-                        ?? (policy.selectedDictations != nil || !policy.hiddenDictations.isEmpty))
-                if revoked {
-                    outbox.cancel(id: e.id, reason: "access_revoked", at: now()); summary.cancelled += 1; continue
-                }
+            let resourceID = (try? JSONDecoder().decode(WebhookEnvelope.self, from: due.body))?.resourceID ?? ""
+            guard let resource = WebhookPermit.Resource(rawValue: e.resource), gate.event(resource, id: resourceID, key: e.privacyKey) else {
+                outbox.cancel(id: e.id, reason: "access_revoked", at: now()); summary.cancelled += 1; continue
             }
             work.append((due, ep, event))
         }

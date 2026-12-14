@@ -5,7 +5,7 @@ Mit `tell` prüfen und stellen Agents (Claude Code, Codex, Antigravity, Ben, Her
 ## Installieren
 
 - **Im Bundle:** `Tell.app/Contents/Helpers/tell` ist ein relativer Symlink auf `../MacOS/Tell` (dasselbe Binary, headless). `Contents/MacOS/tell` geht nicht, weil APFS ohne Groß/Klein-Unterscheidung `tell` und `Tell` als dieselbe Datei sieht.
-- **In den PATH:** Tell > Einstellungen > Datenschutz > Schalter `Tell CLI (Terminal & KI-Agents)` legt `~/.local/bin/tell` atomar als Symlink auf `Contents/Helpers/tell` an; Ausschalten entfernt per `unlink` nur genau diesen eigenen Verweis. Ein fremder Eintrag (Datei oder Symlink) bleibt unberührt, die Zeile zeigt dann „schon ein anderer Befehl“. Zeigt der Link auf eine alte Tell-Kopie, muss er manuell entfernt werden.
+- **In den PATH:** Tell > Einstellungen > Erweitert > Für Entwickler > Schalter `Befehl tell im Terminal` legt `~/.local/bin/tell` atomar als Symlink auf `Contents/Helpers/tell` an; Ausschalten entfernt per `unlink` nur genau diesen eigenen Verweis. Ein fremder Eintrag (Datei oder Symlink) bleibt unberührt, die Zeile zeigt dann „schon ein anderer Befehl“. Zeigt der Link auf eine alte Tell-Kopie, muss er manuell entfernt werden.
 - **Entwickler-Build:** `app/dist/Tell.app/Contents/MacOS/Tell <befehl>` (oder `swift run --package-path app <befehl>`). Jedes Wort als erstes Argument geht in die CLI, auch ein vertippter Befehl (der endet mit Exit 2). Die App startet so nie versehentlich.
 
 ## Regeln
@@ -29,7 +29,7 @@ Mit `tell` prüfen und stellen Agents (Claude Code, Codex, Antigravity, Ben, Her
 | `tell mic list\|set <uid\|name\|auto\|builtin> [--json]` | CoreAudio-Eingänge mit `transport` (`built-in`, `usb`, `bluetooth`, `virtual`, `continuity`, …). Ein Teilname reicht, Akzente zählen nicht (`rode` findet `RØDE PodMic USB`) |
 | `tell dictionary list\|add <term> [--alias <gehört>]\|remove <term>\|remove --alias <gehört> [--json]` | Wörterbuch (`LocalGlossaryStore`) |
 | `tell snippet list\|add <auslöser> <text>\|remove <auslöser> [--json]` | Voice-Snippets (`SnippetStore`) |
-| `tell history [--query <text>] [--since <iso\|24h\|7d>] [--until <iso\|24h\|7d>] [--limit <1..50>] [--json]` | Eigene Diktate, neueste zuerst, nur lesend. Zeit als ISO 8601 (`2026-12-09`, `2026-12-09T08:00:00Z`) oder relativ (`30m`, `24h`, `7d`, `2w`); ein Datum ohne Uhrzeit gilt in UTC, als `--until` mit dem ganzen Tag. Ungültige Angaben enden mit Exit 2. Ohne Opt-in in Tell (Datenschutz & Geräte, Geräte & Verbindungen) kommt `enabled: false`, `count: 0` und ein Hinweis, Exit 0 |
+| `tell history [--query <text>] [--since <iso\|24h\|7d>] [--until <iso\|24h\|7d>] [--limit <1..50>] [--json]` | Eigene Diktate, neueste zuerst, nur lesend. Zeit als ISO 8601 (`2026-12-09`, `2026-12-09T08:00:00Z`) oder relativ (`30m`, `24h`, `7d`, `2w`); ein Datum ohne Uhrzeit gilt in UTC, als `--until` mit dem ganzen Tag. Ungültige Angaben enden mit Exit 2. Ohne Opt-in in Tell (Einstellungen › KI-Agents › Diktate) kommt `enabled: false`, `count: 0` und ein Hinweis, Exit 0 |
 | `tell version [--json]` | Version und Pfad der CLI |
 
 **Erkennung**
@@ -41,7 +41,7 @@ Eine explizite Wahl bleibt bestehen. Sonst bevorzugt Tell ein kompatibles lokale
 
 ### Einstellungen (`tell config list`)
 
-`avoid-bluetooth-mic` (Standard `true`: „Automatisch“ nimmt statt eines Bluetooth-Headsets das eingebaute, sonst ein USB-Mikrofon; ein ausdrücklich gewähltes bleibt), `pre-roll` (`off|warm|always`), `auto-learn`, `context-enabled`, `keep-in-clipboard`, `paste-enabled`, `restore-delay-ms` (0 bis 5000), `show-menubar-icon`, `hud-anchor` (`top-left|top-center|top-right|bottom-left|bottom-center|bottom-right`), `model-polish` (`auto|fast-only|apple-intelligence`), `asr-engine` (`parakeet|cohere-nano`; Modellwahl und Rückfall siehe oben), `cohere-mode` (`clean|verbatim`), `cohere-language` (`auto|ar|de|el|en|es|fr|it|ja|ko|nl|pl|pt|vi|zh`), `expressive-voice`, `vocabulary-boost`, `incognito`, `direct-insert`, `arrow-shot`, `shift-sends`, `enter-sends`, `t3-draw`, `t3-cursor-marker`, `t3-rich-context`, `t3-screenshot`, `t3-shot-scope` (`window|display`), `t3-delivery-mode` (`clipboard|composer|direct-send`), `t3-send-directly`, `t3-auto-zoom`, `appshot-to-last-agent`.
+`avoid-bluetooth-mic` (Standard `true`: „Automatisch“ nimmt statt eines Bluetooth-Headsets das eingebaute, sonst ein USB-Mikrofon; ein ausdrücklich gewähltes bleibt), `pre-roll` (`off|warm|always`), `auto-learn`, `context-enabled`, `keep-in-clipboard` („Diktate auch kopieren“, Standard `true`; `false` legt das vorher Kopierte zurück), `paste-enabled`, `restore-delay-ms` (0 bis 5000), `show-menubar-icon`, `hud-anchor` (`top-left|top-center|top-right|bottom-left|bottom-center|bottom-right`), `model-polish` (`auto|fast-only|apple-intelligence`), `asr-engine` (`parakeet|cohere-nano`; Modellwahl und Rückfall siehe oben), `cohere-mode` (`clean|verbatim`), `cohere-language` (`auto|ar|de|el|en|es|fr|it|ja|ko|nl|pl|pt|vi|zh`), `expressive-voice`, `vocabulary-boost`, `incognito`, `arrow-shot`, `shift-sends`, `enter-sends`, `t3-draw`, `t3-cursor-marker`, `t3-rich-context`, `t3-screenshot`, `t3-shot-scope` (`window|display`), `t3-delivery-mode` (`clipboard|composer|direct-send`), `t3-send-directly`, `t3-auto-zoom`, `appshot-to-last-agent`.
 
 Bool-Werte: `true/false`, `on/off`, `1/0`, `yes/no`, `ja/nein`, `an/aus`.
 

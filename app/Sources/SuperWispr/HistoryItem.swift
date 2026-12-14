@@ -42,6 +42,17 @@ struct HistoryItem: Decodable, Sendable, Identifiable, Equatable {
         polish_ms = try? c.decode(Double.self, forKey: .polish_ms)
     }
 
+    /// Text, wie ihn Verlauf und Suche zeigen. Mitten im Satz eingefügte Diktate sind für ihr Ziel klein und mit Leerzeichen
+    /// davor gespeichert (`ContextText.adapt`); für sich allein beginnt ein Eintrag groß. Befehle und Adressen bleiben.
+    var displayText: String {
+        if let corrected { return corrected.trimmingCharacters(in: .whitespacesAndNewlines) }
+        let t = (text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard mode != Mode.code.rawValue, !ModeTable.isTerminal(app) else { return t }
+        let word = (t.split(whereSeparator: \.isWhitespace).first ?? "").trimmingCharacters(in: CharacterSet(charactersIn: ",.;:!?…"))
+        guard !word.isEmpty, word.allSatisfy({ $0.isLetter && $0.isLowercase }) else { return t }
+        return t.prefix(1).uppercased() + t.dropFirst()
+    }
+
     var latencyMs: Double? {
         if stt_ms == nil && polish_ms == nil { return nil }
         return (stt_ms ?? 0) + (polish_ms ?? 0)

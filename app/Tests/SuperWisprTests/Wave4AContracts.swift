@@ -79,7 +79,7 @@ enum ClipAccessContracts {
             let settings = Settings(defaults: d)
             AgentDictationAccess.disable()
             let accepted = AgentDictationAccess.set(true, settings: settings)
-            if !accepted, !MCPAccessSettings.load().dictations, !AgentDictationsRow.failure(settings).hasPrefix("Ließ") { refused += 1 }
+            if !accepted, !MCPAccessSettings.load().dictations, !AgentDictationAccess.failure(settings).hasPrefix("Ließ") { refused += 1 }
         }
         report("Wave 4A · Diktate für Agents: Einschalten mit unlesbarer Sperrliste abgelehnt, kein leerer Ersatz gespeichert",
                refused == 2, "abgelehnt \(refused)/2")

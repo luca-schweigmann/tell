@@ -5,6 +5,8 @@ import SwiftUI
 struct TriggerRecorder: View {
     let label: String
     let trigger: Trigger?
+    /// Ruhige Unterzeile, solange nichts zu melden ist
+    var hint: String?
     @ObservedObject var state: AppState
     /// gibt einen Ablehnungsgrund zurück oder nil (übernommen)
     var onRecord: (Trigger) -> String?
@@ -17,17 +19,17 @@ struct TriggerRecorder: View {
     private var note: String? {
         if let rejection { return "\(arrived ?? ""): \(rejection)" }
         if let arrived, !recording { return "Angekommen: \(arrived)" }
-        return nil
+        return hint
     }
 
     var body: some View {
-        TellRow(title: label, subtitle: note, subtitleColor: rejection != nil ? DS.warning : DS.detail) {
+        TellRow(title: label, subtitle: note, subtitleColor: rejection != nil ? DS.warning : DS.detail, namedControl: true) {
             HStack(spacing: 2) {
                 Button(recording ? "Taste drücken …" : (trigger?.title ?? "Festlegen …"), action: toggle)
                     .buttonStyle(TellSecondaryButtonStyle())
                     .accessibilityLabel(label)
                     .accessibilityValue(recording ? "Wartet auf Eingabe" : (trigger?.title ?? "Nicht belegt"))
-                    .accessibilityHint("Danach die gewünschte Taste oder Maustaste drücken")
+                    .accessibilityHint(note ?? "Danach die gewünschte Taste oder Maustaste drücken")
                 if let onClear, trigger != nil, !recording {
                     IconButton(systemImage: "xmark.circle.fill", label: "\(label) entfernen", tint: DS.detail,
                                action: onClear)
@@ -46,71 +48,6 @@ struct TriggerRecorder: View {
             recording = false
             arrived = t.title
             rejection = onRecord(t)
-        }
-    }
-}
-
-/// Abschnitt „Auslöser“ (Einstellungen › Allgemein): drei Kernzeilen, die Sende-Kürzel ruhig eingeklappt darunter.
-struct TriggerSettingsSection: View {
-    @ObservedObject var state: AppState
-    @ObservedObject var settings: Settings
-    @State private var showSend = false
-
-    /// Eine Zeile, was beim Senden aktiv ist (nil = nichts an)
-    static func sendSummary(_ t: TriggerConfig) -> String? {
-        let parts = [t.send.map { "Senden mit \($0.title)" }, t.shiftSends ? "Shift beim Stoppen" : nil,
-                     t.enterSends ? "Enter in der Aufnahme" : nil].compactMap { $0 }
-        return parts.isEmpty ? nil : parts.joined(separator: ", ")
-    }
-
-    var body: some View {
-        TellSection(title: "Auslöser") {
-            TriggerRecorder(label: "Diktieren", trigger: settings.triggers.primary.trigger, state: state) { t in
-                TriggerAssign.assign(t, role: .primary, settings: settings)
-            }
-            TellDivider()
-            TellRow(title: "Verhalten") {
-                Picker("Verhalten", selection: $settings.triggers.primary.mode) {
-                    ForEach(ActivationMode.allCases) { Text($0.title).tag($0) }
-                }
-                .labelsHidden().fixedSize()
-            }
-            TellDivider()
-            TriggerRecorder(label: "Zweitauslöser", trigger: settings.triggers.secondary?.trigger, state: state,
-                            onRecord: { TriggerAssign.assign($0, role: .secondary, settings: settings) },
-                            onClear: { settings.triggers.secondary = nil })
-            if settings.triggers.secondary != nil {
-                TellDivider()
-                TellRow(title: "Verhalten (Zweitauslöser)") {
-                    Picker("Verhalten", selection: $settings.triggers.secondaryMode) {
-                        ForEach(ActivationMode.allCases) { Text($0.title).tag($0) }
-                    }
-                    .labelsHidden().fixedSize()
-                }
-            }
-            TellDivider()
-            DisclosureRow(title: "Senden & Tastenkürzel", summary: showSend ? nil : Self.sendSummary(settings.triggers),
-                          isExpanded: $showSend)
-            if showSend {
-                VStack(alignment: .leading, spacing: 0) {
-                    TellDivider()
-                    TriggerRecorder(label: "Senden", trigger: settings.triggers.send, state: state,
-                                    onRecord: { TriggerAssign.assign($0, role: .send, settings: settings) },
-                                    onClear: { settings.triggers.send = nil })
-                    TellDivider()
-                    ToggleRow(title: "Shift beim Stoppen sendet", isOn: $settings.triggers.shiftSends)
-                    TellDivider()
-                    ToggleRow(title: "Enter während der Aufnahme sendet", isOn: $settings.triggers.enterSends)
-                }
-                .transition(.opacity)
-            }
-            if state.hotkeyActive && !state.tapActive {
-                TellDivider()
-                Label("Ohne Bedienungshilfen hört Tell nur mit. Auslöser kommen auch in der App vorne an.",
-                      systemImage: "exclamationmark.triangle")
-                    .font(DS.Typo.rowSubtitle).foregroundStyle(DS.warning)
-                    .padding(.horizontal, DS.rowInset).padding(.vertical, DS.Clip.rowGap)
-            }
         }
     }
 }
@@ -150,97 +87,9 @@ struct DisclosureRow: View {
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(title)
         .accessibilityValue(isExpanded ? "Aufgeklappt" : "Eingeklappt")
+        .accessibilityAction { isExpanded.toggle() }
         .accessibilityHint(summary ?? "")
         .accessibilityAddTraits(.isButton)
-    }
-}
-
-/// Abschnitt „App-Shots“ (Einstellungen › Aufnahme & Pille): kompakt auf 1 Viewport, Details im ruhigen Sheet.
-struct AppShotSettingsSection: View {
-    @ObservedObject var state: AppState
-    @ObservedObject var settings: Settings
-    @State private var showDetails = false
-
-    private var detailsSummary: String {
-        var parts: [String] = []
-        if settings.t3ScreenshotDefault {
-            parts.append(settings.t3ShotScope.title)
-            if settings.t3DrawEnabled { parts.append("Live-Stift") }
-            if settings.t3AutoZoom { parts.append("Detail-Lupe") }
-        }
-        if settings.t3RichContext { parts.append("Tiefenkontext") }
-        return parts.isEmpty ? "Nur Text" : parts.joined(separator: ", ")
-    }
-
-    var body: some View {
-        TellSection(title: "App-Shots") {
-            TriggerRecorder(label: "App-Shot-Taste", trigger: settings.triggers.t3Quick?.trigger, state: state,
-                            onRecord: { TriggerAssign.assign($0, role: .t3Quick, settings: settings) },
-                            onClear: { settings.triggers.t3Quick = nil })
-            if settings.triggers.t3Quick != nil {
-                if state.t3Installed {
-                    TellDivider()
-                    TellRow(title: "Ziel") {
-                        Picker("Ziel", selection: $settings.t3DeliveryMode) {
-                            ForEach(T3DeliveryMode.allCases) { Text($0.title).tag($0) }
-                        }
-                        .labelsHidden().fixedSize()
-                    }
-                }
-                if !state.t3Installed || settings.t3DeliveryMode == .clipboard {
-                    TellDivider()
-                    ToggleRow(title: "Direkt an letzten Coding-Agent senden",
-                              subtitle: state.lastCodingAgent.map { "Zuletzt aktiv: \($0), ⌘V bleibt aktiv." }
-                                  ?? "Einfügen im letzten Coding-Agent, ⌘V bleibt aktiv.",
-                              isOn: $settings.appShotToLastAgent)
-                }
-                TellDivider()
-                ToggleRow(title: "Screenshot anhängen",
-                          subtitle: "Bild, Text und Kontext per ⌘V. S schaltet um.",
-                          isOn: $settings.t3ScreenshotDefault)
-                if settings.t3ScreenshotDefault {
-                    ScreenCaptureAccessRows(state: state)
-                }
-                TellDivider()
-                TellRow(title: "Bild & Kontext", subtitle: detailsSummary) {
-                    Button("Anpassen …") { showDetails = true }
-                        .buttonStyle(TellSecondaryButtonStyle())
-                }
-            }
-        }
-        .sheet(isPresented: $showDetails) {
-            AppShotDetailsSheet(settings: settings) { showDetails = false }
-        }
-    }
-}
-
-/// Kompaktes Sheet für sekundäre App-Shot-Optionen (Bereich, Live-Stift, Detail-Lupe, Zeiger, Tiefenkontext).
-struct AppShotDetailsSheet: View {
-    @ObservedObject var settings: Settings
-    var onClose: () -> Void
-
-    var body: some View {
-        TellSheet(title: "App-Shot-Optionen", subtitle: "Bildbereich, Zeichenwerkzeuge und Kontext.", onClose: onClose) {
-            TellCard {
-                if settings.t3ScreenshotDefault {
-                    TellRow(title: "Bereich") {
-                        Picker("Bereich", selection: $settings.t3ShotScope) {
-                            ForEach(T3ShotScope.allCases) { Text($0.title).tag($0) }
-                        }
-                        .labelsHidden().fixedSize()
-                    }
-                    TellDivider()
-                    ToggleRow(title: "Live-Stift", subtitle: AppShotLegend.text, isOn: $settings.t3DrawEnabled)
-                    TellDivider()
-                    ToggleRow(title: "Detail-Lupe (2× unter dem Bild)", isOn: $settings.t3AutoZoom)
-                    TellDivider()
-                    ToggleRow(title: "Mauszeiger markieren", isOn: $settings.t3CursorMarker)
-                    TellDivider()
-                }
-                ToggleRow(title: "Tiefenkontext", subtitle: "URL, Datei und Element unter der Maus, nie Passwortfelder.",
-                          isOn: $settings.t3RichContext)
-            }
-        }
     }
 }
 

@@ -414,6 +414,7 @@ final class AppShotDrawOverlay {
             p.hasShadow = false
             p.ignoresMouseEvents = false
             p.hidesOnDeactivate = false
+            p.canHide = false
             p.isReleasedWhenClosed = false
             let view = DrawCanvasView(frame: NSRect(origin: .zero, size: screen.frame.size), owner: self, screenFrame: screen.frame)
             p.contentView = view

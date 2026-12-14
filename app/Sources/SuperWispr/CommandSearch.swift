@@ -70,7 +70,7 @@ struct CommandSearchIndex {
         self.meetings = meetings
         docs.reserveCapacity(history.count + words.count + snippets.count)
         for h in history {
-            let text = h.corrected ?? h.text ?? ""
+            let text = h.displayText
             guard !text.isEmpty else { continue }
             docs.append(Doc(id: "h\(h.id)", group: .history, text: text, folded: MeetingSearch.fold(text),
                             place: appName(h.app), date: h.ts.map { Date(timeIntervalSince1970: $0) }, bundleID: h.app,

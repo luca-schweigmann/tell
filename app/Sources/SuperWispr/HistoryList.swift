@@ -252,22 +252,23 @@ struct HistoryDay: Identifiable, Equatable {
     }
 }
 
-/// Eine Verlaufszeile ohne Karte: echtes 16-pt-Icon der Ziel-App, Text höchstens 2 Zeilen (Klick zeigt alles),
-/// rechts die Uhrzeit. Beim Überfahren stehen dort Kopieren und Korrigieren.
+/// Eine Verlaufszeile ohne Karte: echtes 16-pt-Icon der Ziel-App, Text höchstens 2 Zeilen (Klick klappt auf,
+/// dann auswählbar; Klick neben den Text klappt zu), rechts die Uhrzeit. Beim Überfahren stehen dort Kopieren und Korrigieren.
 struct HistoryRow: View {
     let item: HistoryItem
     @ObservedObject var state: AppState
     var highlighted = false
     @State private var hover = false
-    @State private var expanded = false
+    @State private var disclosure = Disclosure()
     @State private var correcting = false
     @State private var permissionError = false
     @State private var draft = ""
+    @FocusState private var editing: Bool
     @State private var learnedText: String?
     @State private var sending = false
     @State private var copied = false
 
-    private var text: String { item.corrected ?? item.text ?? "" }
+    private var text: String { item.displayText }
     /// Korrigieren lernt ins Glossar (nicht in Render-Beispieldaten)
     private var canCorrect: Bool { state.previewHistory == nil && item.id > 0 }
     /// Aktionen bleiben sichtbar, solange die Korrektur offen ist oder „Kopiert“ bestätigt
@@ -280,11 +281,9 @@ struct HistoryRow: View {
                     .padding(.top, 1)
                     .help(AppNames.name(for: item.app) ?? "Unbekannte App")
                 if item.id < 0 { Image(systemName: "lock.fill").help(PrivacyMode.local.title) }
-                Text(text.isEmpty ? "–" : text)
+                ExpandableText(text: text.isEmpty ? "–" : text, lines: 2, expanded: disclosure.isOpen)
                     .font(DS.Typo.historyText)
                     .lineSpacing(1.5)
-                    .lineLimit(expanded ? nil : 2)
-                    .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 ZStack(alignment: .topTrailing) {
                     Text(Self.time(item))
@@ -299,6 +298,13 @@ struct HistoryRow: View {
                 }
                 .frame(minWidth: 44, alignment: .topTrailing)
             }
+            // Nur die Zeile ist ein Element: Korrekturfeld und Rückmeldung darunter bleiben für VoiceOver erreichbar
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("\(text.isEmpty ? "Leeres Diktat" : text), \(spokenDetail)")
+            .accessibilityActions {
+                if canCorrect { Button(correcting ? "Korrektur schließen" : "Korrigieren", action: startCorrecting) }
+                Button("Kopieren", action: copy)
+            }
             if let learnedText {
                 Text(learnedText).font(DS.Typo.rowSubtitle).foregroundStyle(DS.detail).lineLimit(1)
                     .padding(.leading, 26)
@@ -311,10 +317,11 @@ struct HistoryRow: View {
         .background(RoundedRectangle(cornerRadius: 7, style: .continuous)
             .fill(highlighted ? DS.sidebarSelection : (hover ? DS.rowHover : Color.clear)))
         .contentShape(Rectangle())
-        .onTapGesture { expanded.toggle() }
+        .onTapGesture { disclosure.tap() }
         .onHover { hover = $0 }
         .contextMenu {
             Button("Kopieren", action: copy)
+            if disclosure.isOpen { Button("Einklappen") { disclosure.close() } }
             if canCorrect { Button("Korrigieren …") { startCorrecting() } }
             if canCorrect, let ts = item.ts, AgentDictationAccess.isEnabled {
                 let key = AgentPrivacy.historyID(item.id, ts)
@@ -338,9 +345,12 @@ struct HistoryRow: View {
             }
         }
         .alert("Agent-Zugriff konnte nicht geändert werden", isPresented: $permissionError) { Button("OK") {} }
-        .accessibilityElement(children: .combine)
-        .accessibilityAction(named: "Kopieren", copy)
-        .accessibilityAction(named: "Korrigieren") { if canCorrect { startCorrecting() } }
+    }
+
+    /// Nach dem Text: Uhrzeit, App und ob der Eintrag nur auf diesem Mac liegt (sichtbar nur als Symbole)
+    private var spokenDetail: String {
+        [Self.time(item), AppNames.name(for: item.app) ?? "", item.id < 0 ? PrivacyMode.local.title : "", copied ? "Kopiert" : ""]
+            .filter { !$0.isEmpty }.joined(separator: ", ")
     }
 
     private var actions: some View {
@@ -357,8 +367,16 @@ struct HistoryRow: View {
 
     private var editor: some View {
         VStack(alignment: .leading, spacing: 8) {
+            // `.roundedBorder` zeigt auf dem Mac trotz `lineLimit` nur eine Zeile: lange Diktate wären blind zu korrigieren
             TextField("Richtiger Text", text: $draft, axis: .vertical)
-                .textFieldStyle(.roundedBorder).lineLimit(1...6)
+                .textFieldStyle(.plain).lineLimit(1...8)
+                .font(DS.Typo.historyText)
+                .padding(DS.editorInset)
+                .background(RoundedRectangle(cornerRadius: DS.editorRadius, style: .continuous).fill(Color(nsColor: .textBackgroundColor)))
+                .overlay(RoundedRectangle(cornerRadius: DS.editorRadius, style: .continuous).strokeBorder(Color.accentColor.opacity(editing ? 0.8 : 0.2)))
+                .focused($editing)
+                .task { await focusAtEnd() }
+                .onExitCommand { correcting = false }
             HStack {
                 Spacer()
                 Button("Abbrechen") { correcting = false }
@@ -384,6 +402,18 @@ struct HistoryRow: View {
         return "\(d.formatted(.dateTime.day().month(.abbreviated))), \(time)"
     }
 
+    /// macOS markiert beim Fokus alles: Ein Tastendruck würde das ganze Diktat ersetzen. Cursor deshalb ans Ende.
+    private func focusAtEnd() async {
+        editing = true
+        for _ in 0..<20 {
+            try? await Task.sleep(for: .milliseconds(15))
+            guard let field = NSApp.keyWindow?.firstResponder as? NSTextView, field.string == draft else { continue }
+            let end = (draft as NSString).length
+            field.setSelectedRange(NSRange(location: end, length: 0))
+            return
+        }
+    }
+
     private func startCorrecting() {
         draft = text
         correcting.toggle()
@@ -397,12 +427,13 @@ struct HistoryRow: View {
     }
 
     private func send() {
+        guard draft != text else { correcting = false; return }   // nichts geändert: nichts lernen, nichts schreiben
         sending = true
         let t = draft
         Task {
             defer { sending = false }
             let item = item
-            let l = LocalGlossaryStore.shared.learnCorrection(raw: item.raw ?? item.text ?? "", polished: item.text ?? "",
+            let l = LocalGlossaryStore.shared.learnCorrection(raw: item.raw ?? item.text ?? "", polished: item.displayText,
                                                               corrected: t, mode: item.mode ?? "default", app: item.app)
             guard DictationHistory.shared.setCorrected(id: item.id, corrected: t) else {
                 learnedText = "Gerade nicht gespeichert. Verlauf nicht beschreibbar."

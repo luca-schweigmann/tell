@@ -1,12 +1,13 @@
 import AppKit
 import SwiftUI
 
-/// Hauptfenster (820 × 600, Minimum 720 × 520). Schließen versteckt nur: Tell läuft still weiter, kein Dock-Icon.
+/// Hauptfenster (820 × 600, Minimum 720 × 520). Schließen versteckt nur: Tell läuft oben in der Menüleiste weiter (Dock-Symbol: `DockPresence`).
 @MainActor
 final class MainWindowController: NSWindowController, NSWindowDelegate {
     static let size = NSSize(width: 820, height: 600)
     static let minSize = NSSize(width: 720, height: 520)
     private let state: AppState
+    private var closesAfterFullScreen = false
 
     init(state: AppState) {
         self.state = state
@@ -47,36 +48,51 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     /// Öffnen und nach vorne holen (Menüleiste, ⌘,, erneuter Start über Spotlight/Programme)
     func showAndFocus(section: MainSection? = nil) {
         if let section { state.section = section }
-        NSApp.activate()
-        showWindow(nil)
-        window?.makeKeyAndOrderFront(nil)
+        closesAfterFullScreen = false
+        if let window { DockPresence.shared.show(window) }
     }
 
     /// Schließen (auch ⌘W) versteckt das Fenster nur und gibt den Fokus sofort an die vorige App zurück.
     func windowShouldClose(_ sender: NSWindow) -> Bool {
-        sender.orderOut(nil)
-        if NSApp.windows.allSatisfy({ !$0.isVisible || $0 is NSPanel }) {
-            NSApp.hide(nil)
+        if sender.styleMask.contains(.fullScreen) {
+            // Direkt versteckt bliebe es ein Vollbild-Fenster und käme ohne Titelleiste unter der Menüleiste zurück
+            if !closesAfterFullScreen { closesAfterFullScreen = true; sender.toggleFullScreen(nil) }
+            return false
         }
+        sender.orderOut(nil)
+        DockPresence.shared.closed(sender)
         return false
     }
+
+    func windowDidExitFullScreen(_ notification: Notification) {
+        guard closesAfterFullScreen, let window else { return }
+        closesAfterFullScreen = false
+        _ = windowShouldClose(window)
+    }
+
+    func windowDidFailToExitFullScreen(_ window: NSWindow) { closesAfterFullScreen = false }
 }
 
 /// Hauptmenü der App: als Hintergrund-App unsichtbar, aber Tastenkürzel (⌘, ⌘K ⌘W ⌘Q, Bearbeiten) laufen darüber.
 @MainActor
 enum MainMenu {
-    static func install(target: AnyObject, openSettings: Selector, openSearch: Selector) {
+    static func install(target: AnyObject, openSettings: Selector, openSearch: Selector, closeWindows: Selector) {
+        NSWindow.allowsAutomaticWindowTabbing = false   // sonst stehen sieben tote Tab-Einträge im Menü „Fenster“
         let main = NSMenu()
 
         let appItem = NSMenuItem()
         let app = NSMenu(title: "Tell")
-        app.addItem(withTitle: "Über Tell", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        app.addItem(withTitle: "Über Tell", action: #selector(AboutTell.show(_:)), keyEquivalent: "").target = AboutTell.shared
         app.addItem(.separator())
         let open = app.addItem(withTitle: "Einstellungen …", action: openSettings, keyEquivalent: ",")
         open.target = target
         app.addItem(.separator())
         app.addItem(withTitle: "Tell ausblenden", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
-        app.addItem(withTitle: "Tell beenden", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        // ⌘Q räumt nur die Fenster weg, Diktieren läuft weiter. Dock, Abmelden, Update und „Beenden“ oben beenden wirklich.
+        let close = app.addItem(withTitle: "Fenster schließen", action: closeWindows, keyEquivalent: "q")
+        close.target = target
+        let quit = app.addItem(withTitle: "Tell ganz beenden", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        quit.keyEquivalentModifierMask = [.command, .option]
         appItem.submenu = app
         main.addItem(appItem)
 
@@ -100,8 +116,9 @@ enum MainMenu {
         edit.addItem(withTitle: "Einsetzen", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
         edit.addItem(withTitle: "Alles auswählen", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
         edit.addItem(.separator())
-        let find = edit.addItem(withTitle: "Suchen", action: #selector(NSResponder.performTextFinderAction(_:)), keyEquivalent: "f")
-        find.tag = NSTextFinder.Action.showFindInterface.rawValue
+        // ⌘F ist dieselbe Suche wie ⌘K: eine Textsuche im Fenster hat Tell nirgends, der Eintrag war immer grau
+        let find = edit.addItem(withTitle: "Suchen …", action: openSearch, keyEquivalent: "f")
+        find.target = target
         editItem.submenu = edit
         main.addItem(editItem)
 

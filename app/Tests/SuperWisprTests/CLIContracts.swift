@@ -345,8 +345,8 @@ enum CLIContracts {
         let offText = call(env, cap, ["history"])
         let off = offJSON.code == 0 && offJSON.json?["ok"] as? Bool == true && offJSON.json?["enabled"] as? Bool == false
             && offJSON.json?["count"] as? Int == 0 && (offJSON.json?["dictations"] as? [Any])?.isEmpty == true
-            && (offJSON.json?["hint"] as? String)?.contains("Datenschutz & Geräte") == true
-            && offText.code == 0 && offText.text.contains("Datenschutz & Geräte, Geräte & Verbindungen") && !fm.fileExists(atPath: db.path)
+            && (offJSON.json?["hint"] as? String)?.contains("KI-Agents › Diktate") == true
+            && offText.code == 0 && offText.text.contains("Einstellungen › KI-Agents › Diktate") && !fm.fileExists(atPath: db.path)
 
         // 2. Verlauf vorhanden, Opt-in weiter aus: nichts kommt heraus
         let h = DictationHistory(url: db)

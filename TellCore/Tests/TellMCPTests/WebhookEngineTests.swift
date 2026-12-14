@@ -187,6 +187,19 @@ struct WebhookPermitTests {
         #expect(WebhookPermit.dictation(row(text: "Einkaufsliste Milch"), access: on) != nil)
     }
 
+    @Test("Passwort-Apps bleiben gesperrt, auch wenn ein alter Stand sie aus der Liste genommen hat")
+    func passwordAppsAlwaysBlocked() throws {
+        let old = try JSONDecoder().decode(MCPAccessSettings.self, from: JSONEncoder().encode(MCPAccessSettings(dictations: true, protectedApps: [])))
+        #expect(!MCPAccessSettings.passwordApps.isEmpty)
+        for id in MCPAccessSettings.passwordApps {
+            for app in [id, id.uppercased()] {
+                #expect(WebhookPermit.dictation(row(app: app), access: old) == nil, "Webhook \(app)")
+                #expect(AgentDictations.ProtectionFilter(access: old).blocks(app: app, variants: ["harmlos"]), "Agent \(app)")
+            }
+        }
+        #expect(WebhookPermit.dictation(row(app: "com.apple.Notes"), access: old) != nil)
+    }
+
     @Test("Clips: Lokal-Profile gesperrt, nie Pfad oder Fenstertitel, Aufnahme läuft noch = kein Ereignis")
     func clipProfiles() {
         #expect(WebhookPermit.clip(clip(.point), event: .clipCreated) == nil)

@@ -100,8 +100,8 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
     <key>CFBundleIconFile</key><string>AppIcon</string>
     <key>CFBundleIconName</key><string>AppIcon</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>5.9.0</string>
-    <key>CFBundleVersion</key><string>47</string>
+    <key>CFBundleShortVersionString</key><string>5.9.1</string>
+    <key>CFBundleVersion</key><string>48</string>
     <key>CFBundleURLTypes</key>
     <array>
         <dict>
@@ -109,6 +109,9 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
             <key>CFBundleURLSchemes</key><array><string>tell</string></array>
         </dict>
     </array>
+    <!-- Tell spricht nur Deutsch. Ohne diese Angabe nimmt macOS Englisch an, auch für Sparkle und Systemdialoge -->
+    <key>CFBundleDevelopmentRegion</key><string>de</string>
+    <key>CFBundleLocalizations</key><array><string>de</string></array>
     <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
     <key>LSMinimumSystemVersion</key><string>14.0</string>
     <key>LSUIElement</key><true/>
@@ -116,7 +119,7 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
     <key>NSScreenCaptureUsageDescription</key><string>Für App-Shots mit Live-Stift: ein lokales Bildschirmfoto des aktiven Fensters oder Bildschirms. Bleibt auf diesem Mac.</string>
     <key>NSCameraUsageDescription</key><string>Für Clips mit Kamera-Bubble: dein Kamerabild wird lokal ins Video gesetzt und bleibt auf diesem Mac, bis du teilst.</string>
     <key>NSMicrophoneUsageDescription</key><string>Tell nimmt deine Stimme beim Diktieren auf und verarbeitet sie lokal auf diesem Mac.</string>
-    <key>NSLocalNetworkUsageDescription</key><string>Nur wenn du den Geräte-Sync im WLAN einschaltest: Tell gleicht Wörterbuch und Snippets Ende-zu-Ende verschlüsselt direkt mit deinem iPhone oder Mac ab.</string>
+    <key>NSLocalNetworkUsageDescription</key><string>Für den Geräteabgleich: Tell gleicht Wörterbuch und Snippets Ende-zu-Ende verschlüsselt direkt mit deinem iPhone oder Mac im selben WLAN ab.</string>
     <key>NSBonjourServices</key><array><string>_tell-sync._tcp</string></array>
     <key>NSCalendarsFullAccessUsageDescription</key><string>Nur wenn du „Termine vorschlagen“ einschaltest: Tell liest Titel, Zeit und Teilnehmer deiner Termine auf diesem Mac und erinnert dich eine Minute vorher. Es startet nie von selbst und nichts verlässt den Mac.</string>
     <key>NSCalendarsUsageDescription</key><string>Nur wenn du „Termine vorschlagen“ einschaltest: Tell liest Titel, Zeit und Teilnehmer deiner Termine auf diesem Mac und erinnert dich eine Minute vorher. Es startet nie von selbst und nichts verlässt den Mac.</string>

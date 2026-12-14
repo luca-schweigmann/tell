@@ -45,14 +45,13 @@ extension WebhookTargetError {
     }
 }
 
-// MARK: - Abschnitt „Webhooks“ (Datenschutz & Geräte)
+// MARK: - Abschnitt „Webhooks“ (Erweitert › Für Entwickler)
 
-/// Abschnitt unter „Geräte & Verbindungen“, direkt neben tell-mcp: Endpunkte mit Zustand der letzten Zustellung,
+/// Abschnitt im Fenster „Für Entwickler“: Endpunkte mit Zustand der letzten Zustellung,
 /// Schalter, Test und Entfernen. Standard leer, dann sendet Tell nichts.
 struct WebhooksSection: View {
     static let title = "Webhooks"
-    static let footer = "„Nur auf diesem Gerät“ pausiert Webhooks. Lokale Profile, geschützte Etiketten und ausgeschlossene Apps bleiben gesperrt. Diktate gehen nur mit dem "
-        + "Schalter „Diktatverlauf für Agents“ raus."
+    static let footer = "Gesendet wird nur, was unter KI-Agents ganz an ist. Lokales und ausgenommene Apps nie."
 
     @ObservedObject var service: WebhookService
     @State private var showAdd = false
@@ -67,9 +66,10 @@ struct WebhooksSection: View {
                 TellDivider()
             }
             TellRow(title: service.endpoints.isEmpty ? "Ereignisse an eine Adresse senden" : "Weitere Adresse",
-                    subtitle: service.endpoints.isEmpty ? "Tell meldet Diktate und Videos signiert an deinen Server. Ohne Eintrag sendet Tell nichts." : nil) {
+                    subtitle: service.endpoints.isEmpty ? "Tell meldet neue Diktate, Meetings und Videos an deinen Server." : nil) {
                 Button("Hinzufügen …") { showAdd = true }
                     .buttonStyle(TellSecondaryButtonStyle())
+                    .accessibilityLabel("Webhook hinzufügen")
             }
         }
         .onAppear { service.refreshDelivery() }
@@ -213,7 +213,8 @@ struct WebhookAddSheet: View {
             }
             TellDivider()
             TellRow(title: "Inhalt", subtitle: mode == .idOnly ? "Nur IDs, den Text holt der Empfänger selbst."
-                                                              : "Diktat- und Video-Titel stehen im Ereignis.") {
+                                                              : "Diktat- und Video-Titel stehen im Ereignis.",
+                    namedControl: true) {
                 Picker("Inhalt", selection: $mode) {
                     ForEach([WebhookPayloadMode.idOnly, .inline], id: \.self) { Text($0.title).tag($0) }
                 }
@@ -238,7 +239,7 @@ struct WebhookAddSheet: View {
             TellCard {
                 HStack(spacing: DS.Clip.gap) {
                     Text(secret).font(DS.Typo.rowSubtitle.monospaced()).textSelection(.enabled)
-                        .lineLimit(2).frame(maxWidth: .infinity, alignment: .leading)
+                        .fixedSize(horizontal: false, vertical: true).frame(maxWidth: .infinity, alignment: .leading)
                     Button(copied ? "Kopiert" : "Kopieren") { copy(secret) }
                         .buttonStyle(TellSecondaryButtonStyle())
                         .fixedSize()

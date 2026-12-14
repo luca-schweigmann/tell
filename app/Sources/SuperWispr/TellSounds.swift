@@ -32,6 +32,8 @@ final class TellSounds {
     var live = false
     private var engine: TellSoundEngine?
     private var failedAt: Date?
+    /// Prüfungen hören hier mit: Dann entsteht keine Engine und nichts klingt.
+    var listener: ((TellSound, TellTheme) -> Void)?
 
     /// Welcher Ton nach einem erfolgreichen Einfügen kommt: Umschreiben, Modell-Politur oder das leise Häkchen.
     nonisolated static func afterPaste(rewrite: Bool, polishTier: LocalPolisher.Tier?) -> TellSound {
@@ -42,6 +44,7 @@ final class TellSounds {
 
     func play(_ sound: TellSound, settings: Settings) {
         guard live, settings.soundEffects else { return }
+        if let listener { return listener(sound, settings.soundTheme.engineTheme) }
         guard let engine = engine(for: settings.soundTheme) else { return }
         engine.play(sound)
     }
@@ -52,7 +55,9 @@ final class TellSounds {
 
     /// Vorschau beim Umschalten des Klangs (einmal `.recordStart`)
     func preview(_ theme: SoundTheme, settings: Settings) {
-        guard live, settings.soundEffects, let engine = engine(for: theme) else { return }
+        guard live, settings.soundEffects else { return }
+        if let listener { return listener(.recordStart, theme.engineTheme) }
+        guard let engine = engine(for: theme) else { return }
         engine.play(.recordStart)
     }
 

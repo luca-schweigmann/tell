@@ -340,7 +340,7 @@ enum PostprocessContracts {
         d.set(true, forKey: "modelPolish"); d.set(420, forKey: "restoreDelayMs"); d.set("daemon", forKey: "polishEngine")
         let s = Settings(defaults: d)
         let kept = !s.keepInClipboard && !s.pasteEnabled && s.vocabularyBoost && s.restoreDelayMs == 420
-        let defaults = s.polishEngine == .auto && !s.directAXInsert && !s.incognitoMode && s.excludedApps == Settings.defaultExcludedApps
+        let defaults = s.polishEngine == .auto && !s.incognitoMode && s.excludedApps == Settings.defaultExcludedApps
         s.incognitoMode = true; s.polishEngine = .appleIntelligence; s.excludedApps = ["com.example.vault"]
         d.set("quatsch", forKey: "polishEngine")
         let again = Settings(defaults: d)

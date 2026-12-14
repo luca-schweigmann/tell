@@ -6,7 +6,7 @@ import SwiftUI
 /// - `pill-variants-compare.png`: 3 Pillen-Varianten (A eingebaut, B, C) auf hellem und dunklem Hintergrund
 /// - `pill-popin-motion.mp4`: 180 Bilder @ 60 fps (3,0 s) mit denselben Springs wie die App, per ffmpeg (H.264)
 /// - `hud-sheet.png` (+ `-recording`, `-anchors`): alle Pillen-Zustände
-/// - `settings-light.png`, `settings-dark.png` (Allgemein), `settings-privacy-dark.png` (Datenschutz)
+/// - `settings-light.png`, `settings-dark.png` (Allgemein), `settings-advanced-dark.png` (Datenschutz)
 @MainActor
 enum VariantsRenderer {
     static func run(dir path: String) -> Int32 {
@@ -24,7 +24,7 @@ enum VariantsRenderer {
         ok = SettingsRenderer.render([
             .init(name: "settings-light", section: .history, size: w, dark: false, settingsTab: .general),
             .init(name: "settings-dark", section: .history, size: w, dark: true, settingsTab: .general),
-            .init(name: "settings-privacy-dark", section: .history, size: w, dark: true, settingsTab: .privacy),
+            .init(name: "settings-advanced-dark", section: .history, size: w, dark: true, settingsTab: .advanced),
         ], into: dir) && ok
         return ok ? 0 : 1
     }

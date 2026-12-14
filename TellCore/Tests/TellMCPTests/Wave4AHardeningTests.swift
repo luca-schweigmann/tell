@@ -121,7 +121,7 @@ struct Wave4AHardeningTests {
     @Test("Diktat-Copy: ehrlich ohne Profil, echter Tab-Name, keine Gedankenstriche")
     func dictationCopy() throws {
         let hint = MCPServer.dictationsOffHint
-        #expect(hint.contains("Datenschutz & Geräte, Geräte & Verbindungen"))
+        #expect(hint.contains("Einstellungen › KI-Agents › Diktate"))
         let tool = try #require(MCPServer.agentTools.first { $0["name"] as? String == "tell_search_dictations" })
         let description = try #require(tool["description"] as? String)
         for text in [hint, description] {

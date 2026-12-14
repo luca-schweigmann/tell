@@ -2,6 +2,18 @@ import AppKit
 import ApplicationServices
 import TellCore
 
+/// Was Tell von einer Zwischenablage braucht. Prüfungen nehmen eine im Speicher: Der Ablage-Dienst des Macs kann
+/// minutenlang auf ein anderes Gerät warten (Universal Clipboard).
+protocol Clipboard: AnyObject {
+    var name: NSPasteboard.Name { get }
+    var changeCount: Int { get }
+    var pasteboardItems: [NSPasteboardItem]? { get }
+    @discardableResult func clearContents() -> Int
+    @discardableResult func prepareForNewContents(with options: NSPasteboard.ContentsOptions) -> Int
+    @discardableResult func writeObjects(_ objects: [any NSPasteboardWriting]) -> Bool
+}
+extension NSPasteboard: Clipboard {}
+
 /// Voller Schnappschuss eines Pasteboards: jedes Item mit jedem Typ.
 /// Enthält ein Item bereits verlustfreies `public.png`, entfällt das redundante unkomprimierte `public.tiff`
 /// (bei Retina-Screenshots 10–50× größer; macOS synthetisiert TIFF bei Bedarf verlustfrei aus PNG).
@@ -11,7 +23,7 @@ struct PasteboardSnapshot {
     /// Eine bewusst kopierte private Rettung darf nach einer weiteren Übergabe nicht wieder auftauchen.
     init() { items = [] }
 
-    init(_ pb: NSPasteboard) {
+    init(_ pb: any Clipboard) {
         items = (pb.pasteboardItems ?? []).map { item in
             let types = item.types
             let skipRedundantTIFF = types.contains(.png)
@@ -22,7 +34,7 @@ struct PasteboardSnapshot {
         }
     }
 
-    func restore(to pb: NSPasteboard) {
+    func restore(to pb: any Clipboard) {
         pb.clearContents()
         let objs: [NSPasteboardItem] = items.compactMap { entries in
             guard !entries.isEmpty else { return nil }
@@ -83,26 +95,38 @@ enum Paster {
 
     static var accessibilityTrusted: Bool { AXIsProcessTrusted() }
 
+    /// Grenze zum System. Prüfungen setzen eine eigene Ablage und ein eigenes Feld ein: keine Tasten, nie die echte Zwischenablage.
+    @MainActor struct System {
+        var board: any Clipboard
+        var trusted: @MainActor () -> Bool = { Paster.accessibilityTrusted }
+        var direct: @MainActor (String, FrontApp?) async -> PasteResult? = { await Paster.insertDirectAX($0, app: $1) }
+        var probe: @MainActor (String, FrontApp?) -> DeliveryProbe? = { DeliveryProbe.begin(text: $0, app: $1) }
+        var commandV: @MainActor () -> Void = { Paster.sendCommandV() }
+    }
+    /// Nur Prüfungen setzen das; nil = die Zwischenablage des Macs
+    static var testSystem: System?
+    static var system: System { testSystem ?? System(board: NSPasteboard.general) }
+
     /// Wie das letzte Diktat ins Feld kam (Diagnose, Selftest)
     enum InsertMethod: String, Sendable { case directAX, commandV, clipboard }
     private(set) static var lastInsertMethod: InsertMethod?
 
     /// Schreibt `text` ins Pasteboard und gibt dessen changeCount zurueck. `transient` (gleich wieder weg) markiert
     /// immer auch `concealed`; `concealed` allein: bleibt liegen, aber kein Verlaufs-Eintrag.
-    /// Private Inhalte (`transient`/`concealed`) bleiben auf diesem Mac (`.currentHostOnly`: kein Universal Clipboard).
+    /// Private Inhalte (`transient`/`concealed`) und `hostOnly` bleiben auf diesem Mac (`.currentHostOnly`: kein Universal Clipboard).
     @discardableResult
-    static func write(_ text: String, to pb: NSPasteboard, transient: Bool, concealed: Bool = false) -> Int {
+    static func write(_ text: String, to pb: any Clipboard, transient: Bool, concealed: Bool = false, hostOnly: Bool = false) -> Int {
         let item = NSPasteboardItem()
         guard item.setString(text, forType: .string) else { return -1 }
         if transient, !item.setData(Data(), forType: transientType) { return -1 }
         if transient || concealed, !item.setData(Data(), forType: concealedType) { return -1 }
-        let count = (transient || concealed) ? pb.prepareForNewContents(with: .currentHostOnly) : pb.clearContents()
+        let count = (transient || concealed || hostOnly) ? pb.prepareForNewContents(with: .currentHostOnly) : pb.clearContents()
         return pb.writeObjects([item]) && pb.changeCount == count ? count : -1
     }
 
     /// Schreibt PNG-Bilddaten (ohne text/plain) ins Pasteboard, z. B. für echtes Bild-Attachment im T3-Composer.
     @discardableResult
-    static func writeImage(_ pngData: Data, to pb: NSPasteboard, transient: Bool) -> Int {
+    static func writeImage(_ pngData: Data, to pb: any Clipboard, transient: Bool) -> Int {
         let item = NSPasteboardItem()
         item.setData(pngData, forType: .png)
         if transient { item.setData(Data(), forType: transientType) }
@@ -114,7 +138,7 @@ enum Paster {
     /// `public.png` (echtes Bild-Attachment) + `public.utf8-plain-text` (Transkript & Kontext) + `public.html`
     /// (`<img>` + Text -> T3 Codes `onPaste` erkennt `image-and-text` und fügt Bild-Thumbnail UND Text gleichzeitig ein!).
     @discardableResult
-    static func writeAppShot(text: String, pngData: Data?, to pb: NSPasteboard, transient: Bool = false) -> Int {
+    static func writeAppShot(text: String, pngData: Data?, to pb: any Clipboard, transient: Bool = false) -> Int {
         guard let pngData, !pngData.isEmpty else {
             return write(text, to: pb, transient: transient)
         }
@@ -145,31 +169,30 @@ enum Paster {
         return "<img src=\"\(src)\" alt=\"App-Shot\" /><p>\(escaped)</p>"
     }
 
-    /// `directAX`: zuerst `insertDirectAX` (kein ⌘V); mit `keepInClipboard` liegt der Text danach trotzdem normal in der
-    /// Zwischenablage (Raycast-Verlauf bleibt Wahrheit), ohne nur per AX. `incognito`: wie Direct AX, nie im Pasteboard
-    /// liegen lassen (`keepInClipboard` gilt dann nicht), alles Transient + Concealed + nur dieser Mac.
+    /// `keepInClipboard`: normal in die Zwischenablage (Raycast-Verlauf) und ⌘V; der Text bleibt dort, auch wenn das Feld
+    /// ihn nicht bestätigt. Sonst zuerst `insertDirectAX` ohne Zwischenablage, ⌘V nur als Ausweg.
+    /// `incognito`: nie im Pasteboard liegen lassen (`keepInClipboard` gilt dann nicht), alles
+    /// Transient + Concealed + nur dieser Mac. `hostOnly`: kein Universal Clipboard, sonst wie eingestellt.
     /// `verify`: nach ⌘V prüfen, ob ein natives Feld den Text bekommen hat (`DeliveryProbe`), sonst `.notDelivered`.
     /// Die alte Zwischenablage kommt nach `restoreDelay(…)` zurück: Electron/Chromium/Browser lesen ⌘V verzögert.
     static func paste(_ text: String, restoreDelayMs: Int, pasteEnabled: Bool, keepInClipboard: Bool,
-                      directAX: Bool = false, incognito: Bool = false, verify: Bool = false,
+                      incognito: Bool = false, hostOnly: Bool = false, verify: Bool = false,
                       app: FrontApp? = FrontApp.current()) async -> PasteResult {
-        let pb = NSPasteboard.general
-        let insert = pasteEnabled && accessibilityTrusted
-        let keepDirect = insert && directAX && keepInClipboard && !incognito
-        let priorCopy = keepDirect ? pb.changeCount : nil
-        if insert, directAX || incognito, let result = await insertDirectAX(text, app: app) {
+        let system = system, pb = system.board
+        let insert = pasteEnabled && system.trusted()
+        let keep = keepInClipboard && !incognito
+        if insert, !keep, let result = await system.direct(text, app) {
             lastInsertMethod = .directAX
-            if result == .pasted, let priorCopy, pb.changeCount == priorCopy { write(text, to: pb, transient: false) }
             return result
         }
-        let probe = insert && verify ? DeliveryProbe.begin(text: text, app: app) : nil
-        let transient = insert && (!keepInClipboard || incognito)
+        let probe = insert && verify ? system.probe(text, app) : nil
+        let transient = insert && !keep
         let initial = pb.changeCount
         let snapshot = transient ? originalSnapshot(pb, count: initial) : nil
         lastInsertMethod = nil
         let result = handoff(insert: insert, incognito: incognito, initial: initial, count: { pb.changeCount }, writeText: {
-            write(text, to: pb, transient: transient, concealed: incognito)
-        }, paste: sendCommandV, restore: { ours in
+            write(text, to: pb, transient: transient, concealed: incognito, hostOnly: hostOnly)
+        }, paste: system.commandV, restore: { ours in
             if let snapshot {
                 scheduleRestore(snapshot, to: pb, ours: ours, delayMs: restoreDelay(setting: restoreDelayMs, app: app))
             }
@@ -208,14 +231,14 @@ enum Paster {
 
     private static var pending = PendingClipboard<PasteboardSnapshot>()
 
-    static func originalSnapshot(_ pb: NSPasteboard, count: Int) -> PasteboardSnapshot {
+    static func originalSnapshot(_ pb: any Clipboard, count: Int) -> PasteboardSnapshot {
         pending.original(board: pb.name.rawValue, count: count) { PasteboardSnapshot(pb) }
     }
 
     /// Alte Zwischenablage nach `delayMs` zurücklegen, aber nur, wenn sie noch Tells eigener Stand ist: hat der Nutzer
     /// inzwischen selbst kopiert (`changeCount` anders), bleibt seine Kopie. Rückgabe: zurückgelegt ja/nein.
     @discardableResult
-    static func scheduleRestore(_ snapshot: PasteboardSnapshot, to pb: NSPasteboard, ours: Int, delayMs: Int) -> Task<Bool, Never> {
+    static func scheduleRestore(_ snapshot: PasteboardSnapshot, to pb: any Clipboard, ours: Int, delayMs: Int) -> Task<Bool, Never> {
         lastRestoreDelayMs = delayMs
         let board = pb.name.rawValue
         pending.remember(snapshot, board: board, ours: ours)
@@ -229,14 +252,14 @@ enum Paster {
 
     /// Nur in die Zwischenablage (Passwortfeld, Ziel stimmt nicht mehr). `concealed`: kein Eintrag in Verlaufs-Apps.
     static func copyOnly(_ text: String, concealed: Bool) {
-        write(text, to: .general, transient: false, concealed: concealed)
+        write(text, to: system.board, transient: false, concealed: concealed)
         lastInsertMethod = .clipboard
     }
 
-    /// Nur nach bewusstem Klick. Lokal, als temporär und verborgen markiert. Kein Tastendruck.
-    static func copyRescue(_ text: String, isPrivate: Bool) -> Bool {
-        let pb = NSPasteboard.general
-        let ours = write(text, to: pb, transient: true)
+    /// Nach bewusstem Klick auf „Kopieren“. Private Texte: lokal, verborgen und nach 30 s wieder weg. Kein Tastendruck.
+    static func copyRescue(_ text: String, isPrivate: Bool, hostOnly: Bool = false) -> Bool {
+        let pb = system.board
+        let ours = write(text, to: pb, transient: isPrivate, hostOnly: hostOnly)
         guard ours >= 0, pb.changeCount == ours else { return false }
         if isPrivate {
             scheduleRestore(PasteboardSnapshot(), to: pb, ours: ours, delayMs: 30_000)

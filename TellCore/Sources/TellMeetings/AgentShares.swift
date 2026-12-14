@@ -22,7 +22,12 @@ public struct AgentShare: Codable, Sendable, Hashable {
     /// SHA-256 (gekürzt) über Titel, Notizen, Segmente und Marker der Revision
     public var fingerprint: String
 
+    /// Beendet, weil der ganze Bereich ausging, nicht weil dieses Meeting ausgenommen wurde
+    public var endedWithArea: Bool?
+
     public var isActive: Bool { revokedAt == nil }
+    /// Ausdrücklich ausgenommen: bleibt auch bei eingeschaltetem Bereich unsichtbar
+    public var isExcluded: Bool { revokedAt != nil && endedWithArea != true }
 }
 
 public enum AgentShareState: Sendable, Equatable {
@@ -75,7 +80,7 @@ public final class AgentShareStore: @unchecked Sendable {
 
     // MARK: Lesen (jedes Mal frisch von der Platte, damit ein Widerruf sofort gilt)
 
-    struct File: Codable { var schema = 1; var shares: [AgentShare] = [] }
+    public struct File: Codable { var schema = 1; public var shares: [AgentShare] = [] }
 
     /// Nur eine fehlende Datei heißt „nie freigegeben“. Lese- oder Rechtefehler und eine kaputte Datei werden geworfen:
     /// Lesende behandeln sie fail-closed (nichts sichtbar), Schreibende (`share`, `revoke`) melden Misserfolg, damit ein
@@ -106,6 +111,10 @@ public final class AgentShareStore: @unchecked Sendable {
 
     public func all() -> [AgentShare] { lock.withLock { visible().values.sorted { $0.sharedAt < $1.sharedAt } } }
 
+    /// Alle Einträge je Meeting-ID, unlesbar = keine
+    public func records() -> [String: AgentShare] { lock.withLock { visible() } }
+    public func record(_ meetingID: String) -> AgentShare? { records()[meetingID] }
+
     public func state(_ meetingID: String) -> AgentShareState {
         guard let s = lock.withLock({ visible()[meetingID] }) else { return .never }
         if let r = s.revokedAt { return .revoked(at: r) }
@@ -135,7 +144,7 @@ public final class AgentShareStore: @unchecked Sendable {
             guard var all = try? read() else { return .failure(.saveFailed) }
             let fp = Self.fingerprint(m)
             var s = all[m.id] ?? AgentShare(meetingID: m.id, sharedAt: now, revokedAt: nil, revision: 1, fingerprint: fp)
-            if s.revokedAt != nil { s.sharedAt = now; s.revokedAt = nil }
+            if s.revokedAt != nil { s.sharedAt = now; s.revokedAt = nil; s.endedWithArea = nil }
             if s.fingerprint != fp { s.revision += 1; s.fingerprint = fp }
             all[m.id] = s
             return write(all) ? .success(s) : .failure(.saveFailed)
@@ -156,15 +165,44 @@ public final class AgentShareStore: @unchecked Sendable {
         } ?? false
     }
 
+    /// Ein Meeting ausnehmen, auch wenn es nie einzeln freigegeben war (der ganze Bereich ist an)
+    @discardableResult
+    public func exclude(_ m: Meeting, at now: Date = Date()) -> Bool {
+        exclusive {
+            guard var all = try? read() else { return false }
+            var s = all[m.id] ?? AgentShare(meetingID: m.id, sharedAt: now, revokedAt: nil, revision: 1, fingerprint: Self.fingerprint(m))
+            if !s.isExcluded { s.revokedAt = now; s.endedWithArea = nil }
+            all[m.id] = s
+            return write(all)
+        } ?? false
+    }
+
+    /// Der ganze Bereich geht aus: alle Einzelfreigaben enden, Ausgenommenes bleibt ausgenommen
+    public func endAll(at now: Date = Date()) -> Bool {
+        exclusive {
+            guard var all = try? read() else { return false }
+            guard all.values.contains(where: \.isActive) else { return true }
+            for (id, s) in all where s.isActive { all[id]?.revokedAt = now; all[id]?.endedWithArea = true }
+            return write(all)
+        } ?? false
+    }
+
     /// Aktuelle Revision eines freigegebenen Meetings. Hat sich der Inhalt geändert, steigt sie (und wird gesichert).
     /// nil = nicht (mehr) freigegeben.
     /// Läuft unter derselben prozessübergreifenden Sperre wie `revoke`: ein Widerruf, der während dieses Abrufs gesichert
     /// wird, kommt entweder vorher (dann `nil`) oder bleibt nach dem Schreiben erhalten. Ohne Sperre: `nil` (fail-closed).
-    public func revision(for m: Meeting) -> Int? {
+    /// `wholeArea`: alle Meetings sind freigegeben, ein noch unbekanntes bekommt hier seinen Eintrag.
+    public func revision(for m: Meeting, wholeArea: Bool = false) -> Int? {
         exclusive { () -> Int? in
             guard var all = try? read() else { return nil }
-            guard var s = all[m.id], s.revokedAt == nil else { return nil }
             let fp = Self.fingerprint(m)
+            if wholeArea, Self.canShare(m), all[m.id]?.isExcluded != true, all[m.id]?.isActive != true {
+                var s = all[m.id] ?? AgentShare(meetingID: m.id, sharedAt: Date(), revokedAt: nil, revision: 1, fingerprint: fp)
+                s.revokedAt = nil; s.endedWithArea = nil
+                all[m.id] = s
+                guard write(all) else { return nil }
+            }
+            guard var s = all[m.id], s.revokedAt == nil else { return nil }
             if s.fingerprint != fp {
                 s.revision += 1; s.fingerprint = fp; all[m.id] = s
                 _ = write(all)

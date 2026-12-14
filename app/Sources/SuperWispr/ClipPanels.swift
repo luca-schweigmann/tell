@@ -34,6 +34,7 @@ class ClipFloatingPanel: NSPanel {
         backgroundColor = .clear
         hasShadow = false
         hidesOnDeactivate = false
+        canHide = false
         isReleasedWhenClosed = false
         sharingType = .none
     }

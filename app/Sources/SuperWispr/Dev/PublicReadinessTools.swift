@@ -103,13 +103,14 @@ enum PublicRenderer {
         }
     }
 
-    /// Dateiname je Einstellungs-Reiter (Vorschau-Export, Namen wie vor 5.0)
+    /// Dateiname je Einstellungs-Reiter (Vorschau-Export)
     static func fileName(_ t: SettingsTab) -> String {
         switch t {
         case .general: return "settings-general"
-        case .appShots: return "settings-appshot"
-        case .speech: return "settings-ai"
-        case .privacy: return "settings-privacy"
+        case .dictation: return "settings-dictation"
+        case .capture: return "settings-capture"
+        case .agents: return "settings-agents"
+        case .advanced: return "settings-advanced"
         }
     }
 

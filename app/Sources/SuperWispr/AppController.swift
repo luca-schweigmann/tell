@@ -154,8 +154,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var lastStatusCheck = Date.distantPast
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        MainMenu.install(target: self, openSettings: #selector(openSettingsAction(_:)), openSearch: #selector(openSearchAction(_:)))
+        #if DEBUG || TELL_DEV
+        VMStage.seed()
+        #endif
+        MainMenu.install(target: self, openSettings: #selector(openSettingsAction(_:)), openSearch: #selector(openSearchAction(_:)),
+                         closeWindows: #selector(closeWindowsAction(_:)))
         setupStatusItem()
+        DockPresence.shared.dictating = { [weak self] in self.map { $0.recordingActive || $0.queue.hasPending } ?? false }
         _ = ScreenCaptureAccess.grantedAtLaunch   // vor jedem Klick festhalten
         state.updater = updater   // vor jedem Fenster; ohne Update-Feed bleibt er untätig
         settings.recordFirstUseIfNeeded()   // D-013: lokal, nur der Zeitpunkt des ersten Starts
@@ -239,12 +244,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self.recoverDictation(buttonID: id)
             }
         }
-        state.onConnectAgent = { [weak self] name in
-            Task { @MainActor in
-                self?.state.agentAPIStatus = "Verbinde mit \(name) …"
-                let status = await AgentConnect.connect(name)
-                self?.state.agentAPIStatus = status
-            }
+        AgentSettings.settle()
+        state.agents.onChange = { [weak self] in
+            self?.state.meetings.refreshShare()
+            self?.state.clipsRevision += 1
+            self?.state.historyRevision += 1
+            WebhookService.shared.resumeIfNeeded()
         }
         state.onRetranscribe = { [weak self] url in self?.retranscribe(url) }
         state.onDownloadCtcModel = { [weak self] in self?.downloadCtcModel() }
@@ -366,6 +371,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         observeCLI()
         TellSounds.shared.live = true   // E34: Töne nur im laufenden GUI-Betrieb, Engine entsteht beim ersten Ton
 
+        #if DEBUG || TELL_DEV
+        VMStage.shared.start(.init(open: { [weak self] in self?.openMainWindow() },
+                                   close: { [weak self] in self?.mainWindow.window?.performClose(nil) },
+                                   pill: { [weak self] on in on ? self?.hud.show(.recording(mode: .default, locked: true)) : self?.hud.hide() }))
+        #endif
+
         // Zustand ohne Takt: beim Tastendruck (wenn älter als 60 s), beim Aufwachen und beim Öffnen des Fensters
 
         Self.migrateLoginItemToTell()
@@ -390,10 +401,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    /// Erneuter Start über Spotlight/Finder, während SuperWispr schon läuft: Hauptfenster zeigen.
+    /// Klick aufs Dock-Symbol oder erneuter Start über Spotlight/Finder: das offene Fenster (auch minimiert), sonst das Hauptfenster.
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        openMainWindow()
-        return true
+        if !DockPresence.shared.reopen() { openMainWindow() }
+        return false   // sonst holt macOS zusätzlich ein minimiertes Fenster
     }
 
     /// Umzug SuperWispr.app → Tell.app (3.7.0): das Anmeldeobjekt zeigt noch auf den alten Pfad.
@@ -426,8 +437,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// ⌘Q mit laufendem oder ungesichertem Meeting: Beenden aufschieben, bis Erkennung und RAM-Puffer abgeschlossen und
     /// der Stand gesichert ist (begrenzt durch `terminationLimit`). Scheitert das Sichern, bleibt Tell offen.
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        // Auch bei einem Aufnahmestart zwischen Installationsfreigabe und Beenden schützen.
-        if state.updater?.blocksTermination == true { return .terminateCancel }
+        // Auch bei einem Aufnahmestart zwischen Installationsfreigabe und Beenden schützen. Abmelden, Neustart und
+        // Ausschalten nennen einen Grund, „Beenden“ oben kommt vom Nutzer: beides gilt immer.
+        let reason = NSAppleEventManager.shared().currentAppleEvent?.attributeDescriptor(forKeyword: AEKeyword(kAEQuitReason))
+        if reason == nil, !quitAsked, state.updater?.blocksTermination == true { return .terminateCancel }
         let meetings = state.meetings
         guard !terminating else { return .terminateCancel }
         guard meetings.hasTerminationWork else { return .terminateNow }
@@ -443,6 +456,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// ⌘Q wartet gerade auf das Sichern des Meetings
     private var terminating = false
+    private var quitAsked = false
 
     func applicationWillTerminate(_ notification: Notification) {
         if micTestTask != nil { stopMicTest() }
@@ -647,7 +661,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             menu.addItem(update)
             if let title = updater.pendingAction { menu.addItem(item(title, #selector(menuShowPendingUpdate(_:)))) }
         }
-        menu.addItem(item("Beenden", #selector(menuQuit(_:)), key: "q"))
+        let quit = item("Beenden", #selector(menuQuit(_:)), key: "q")
+        quit.keyEquivalentModifierMask = [.command, .option]   // ⌘Q schließt nur Fenster
+        menu.addItem(quit)
     }
 
     private func item(_ title: String, _ action: Selector, key: String = "") -> NSMenuItem {
@@ -663,7 +679,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
     @objc private func menuCopySaved(_ sender: NSMenuItem) {
         guard let id = sender.representedObject as? UUID else { return }
-        handleRecovery(rescueBuffer.copySaved(id: id, copy: Paster.copyRescue))
+        handleRecovery(rescueBuffer.copySaved(id: id, copy: delivery.copy))
     }
 
     @objc private func menuRepaste(_ sender: Any?) { repasteLast() }
@@ -675,7 +691,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func menuToggleVideo(_ sender: Any?) { toggleVideo() }
     @objc private func menuRetranscribe(_ sender: NSMenuItem) { retranscribe(sender.representedObject as? URL) }
     @objc private func menuShowPermissions(_ sender: Any?) { showPermissionsWindow() }
-    @objc private func menuQuit(_ sender: Any?) { NSApp.terminate(nil) }
+    @objc private func menuQuit(_ sender: Any?) { quitAsked = true; NSApp.terminate(nil); quitAsked = false }
     @objc private func menuShowPendingUpdate(_ sender: Any?) { updater.showPendingUpdate() }
     @objc private func menuCheckForUpdates(_ sender: Any?) { updater.checkForUpdates() }
     /// `tell://…`: Meeting-Zitat (`tell://meeting/<id>/<seg>?rev=<n>`) oder Bereich (`tell://verlauf`, `tell://einstellungen/datenschutz`)
@@ -703,6 +719,16 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc func openMainWindowAction(_ sender: Any?) { openMainWindow() }
     /// „Einstellungen …“ (⌘, im App-Menü): eigenes Fenster auf dem zuletzt offenen Reiter, anfangs „Allgemein“
     @objc func openSettingsAction(_ sender: Any?) { openSettingsWindow() }
+    /// „Fenster schließen“ (⌘Q): alles zu, Tell läuft oben weiter. Beim ersten Mal sagt die Pille das einmal.
+    @objc func closeWindowsAction(_ sender: Any?) {
+        // „Über Tell“ und das Update-Fenster: wie ihr roter Knopf
+        for w in NSApp.windows where w.isVisible && w.styleMask.isSuperset(of: [.titled, .closable]) && !DockPresence.shared.open.contains(w) {
+            w.performClose(nil)
+        }
+        guard DockPresence.shared.closeAll(), !settings.keepsRunningHintShown, !DockPresence.shared.dictating() else { return }
+        settings.keepsRunningHintShown = true
+        hud.show(.info(settings.showMenuBarIcon ? "Tell läuft oben weiter." : "Tell läuft im Hintergrund weiter."), hideAfter: 3)
+    }
     /// „Suchen …“ (⌘K): Hauptfenster nach vorne, darüber die Trefferliste
     @objc func openSearchAction(_ sender: Any?) {
         openMainWindow()
@@ -913,7 +939,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 do { try await Task.sleep(for: .seconds(2)) } catch { return }
             }
             while !Task.isCancelled {
-                do { try await Task.sleep(for: LocalSTT.idleDelay) } catch { return }
+                let wait = await LocalSTT.shared.idleRemaining()
+                do { try await Task.sleep(for: max(wait, .seconds(30))) } catch { return }
                 guard let self, self.settings.asrEngine == .cohereNano, self.state.cohereBackend != nil else { return }
                 guard !self.modelBusy else { continue }
                 if await LocalSTT.shared.unloadIfIdle() { return }
@@ -1037,6 +1064,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             Task { @MainActor in self?.audioFrame(peak: peak, at: t) }
         }
         capture.onColdStart = { ms in LatencyLog.coldStart(ms: ms) }
+        capture.onUnevenBlocks = { LatencyLog.unevenBlocks($0) }
         // Inkognito / Passwort-Manager vorne: Audio nie auf die Platte (nur im Speicher)
         let excludedStart = settings.isExcluded(frontApp)
         let privateStart = settings.incognitoMode || excludedStart
@@ -1653,7 +1681,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             pipeline.history = DeviceHistory.history
             pipeline.store = DeviceHistory.backup
             pipeline.saveSnippet = nil
-            if let privatePaste = pipeline.pastePrivately { pipeline.paste = privatePaste }
+            DictationDelivery(settings, deviceOnly: true).wire(&pipeline, rescues: rescueBuffer)
         }
         pipeline.returnTarget = returnTarget
         pipeline.followsPending = s.followsPending && settings.contextEnabled && s.element != nil && !s.excludedStart
@@ -1679,20 +1707,20 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         refreshRecordings()
     }
 
+    /// Einstellungen von jetzt, nie zwischengespeichert: Ein Schalter wirkt ab dem nächsten Einfügen.
+    private var delivery: DictationDelivery { DictationDelivery(settings, deviceOnly: state.deviceSync.deviceOnly) }
+
     /// Echte Abhängigkeiten der Pipeline: Neural Engine (falls geladen), Einfügen per Cmd-V, Textspeicher, Verlauf.
     private func makePipeline() async -> DictationPipeline {
         let ready = await LocalSTT.shared.isReady
-        let delay = settings.restoreDelayMs, enabled = settings.pasteEnabled, keep = settings.keepInClipboard
-        let directAX = settings.directAXInsert
+        let delivery = delivery
         let local: DictationPipeline.LocalTranscribe = { pcm, terms in
             try await LocalSTT.shared.transcribe(samples: LocalSTT.floats(pcm), boostTerms: terms,
                                                  gate: SpeechGate.enabled ? .postOnly : .off)   // Pegel prüft die Pipeline
         }
-        let paste: @MainActor (String) async -> PasteResult = { text in
-            await Paster.paste(text, restoreDelayMs: delay, pasteEnabled: enabled, keepInClipboard: keep, directAX: directAX, verify: true)
-        }
         let enter: @MainActor () -> Void = { Paster.sendReturn() }
-        var p = DictationPipeline(local: ready ? local : nil, paste: paste, sendReturn: enter)
+        var p = DictationPipeline(local: ready ? local : nil, paste: { await delivery.paste($0) }, sendReturn: enter)
+        delivery.wire(&p, rescues: rescueBuffer)
         p.history = DictationHistory.shared
         let g = LocalGlossaryStore.shared.load()
         p.glossary = (g.terms, g.aliases)
@@ -1702,10 +1730,6 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // (warm 543–629 ms), statt bisher 2,5 s.
         p.polisher?.budgetMs = settings.polishEngine == .appleIntelligence ? LocalPolisher.chosenBudgetMs : LocalPolisher.feltBudgetMs
         p.excludedApps = settings.excludedApps
-        p.pastePrivately = { text in
-            await Paster.paste(text, restoreDelayMs: delay, pasteEnabled: enabled, keepInClipboard: false, directAX: true, incognito: true, verify: true)
-        }
-        p.rescue = { [weak self] text, isPrivate, reason in self?.rescueBuffer.keep(text, isPrivate: isPrivate, reason: reason) }
         p.snippets = SnippetStore.shared.active
         p.fillPlaceholders = { text in
             SnippetEngine.fillPlaceholders(text, clipboard: { NSPasteboard.general.string(forType: .string) })
@@ -1716,19 +1740,16 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if case .invalid = r {} else { self?.snippetUndo = prev; self?.state.reloadSnippets() }
             return r
         }
-        p.copyPrivately = { text in Paster.copyOnly(text, concealed: true) }
         p.store = store
         p.frontApp = { NSWorkspace.shared.frontmostApplication?.bundleIdentifier }
         p.secureNow = { ContextCapture.secureNow() }
-        // Passwortfeld: wie bisher mit Raycast-Verlauf, ohne „In Zwischenablage behalten“ nur ohne Verlaufs-Eintrag
-        p.copyOnly = { text in Paster.copyOnly(text, concealed: !keep) }
         p.onStatus = { [weak self] text in self?.hud.show(.working(text)) }
         p.waitForLocal = { [weak self] timeout in
             await self?.kickLocalSTTLoad()
             let deadline = Date().addingTimeInterval(timeout)
             while Date() < deadline {
                 if await LocalSTT.shared.isReady { return local }
-                try? await Task.sleep(for: .milliseconds(250))
+                try? await Task.sleep(for: .milliseconds(50))
             }
             return nil
         }
@@ -1873,7 +1894,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func recoverDictation(buttonID: UUID? = nil) {
-        handleRecovery(rescueBuffer.recover(buttonID: buttonID, copy: Paster.copyRescue))
+        handleRecovery(rescueBuffer.recover(buttonID: buttonID, copy: delivery.copy))
     }
 
     private func handleRecovery(_ action: RescueBuffer.Action) {
@@ -1899,9 +1920,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             defer { rescueInProgress = false }
             if wasActive { try? await Task.sleep(for: .milliseconds(250)) }
             guard rescueBuffer.current()?.id == item.id, !ContextCapture.secureNow() else { return }
-            let r = await Paster.paste(item.text, restoreDelayMs: settings.restoreDelayMs, pasteEnabled: settings.pasteEnabled,
-                                       keepInClipboard: item.isPrivate ? false : settings.keepInClipboard,
-                                       directAX: item.isPrivate || settings.directAXInsert, incognito: item.isPrivate, verify: true)
+            let r = await delivery.paste(item.text, isPrivate: item.isPrivate)
             guard rescueBuffer.current()?.id == item.id else { return }
             switch r {
             case .pasted:
@@ -1938,15 +1957,19 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func revert(_ out: DictationOutcome, to replacement: String, done: String) {
         hud.model.onAction = nil
         let isPrivate = out.privacy != nil
-        let delay = settings.restoreDelayMs, enabled = settings.pasteEnabled, keep = settings.keepInClipboard
-        let directAX = settings.directAXInsert
-        Task {
+        let delivery = delivery
+        var quiet = delivery
+        quiet.keepInClipboard = false   // eingefügt wird oft nur das fehlende Ende
+        Task { [quiet] in
             let ok = await TextReplacer.replaceJustInserted(out.text, with: replacement, app: out.insertedApp) { text in
-                await Paster.paste(text, restoreDelayMs: delay, pasteEnabled: enabled, keepInClipboard: isPrivate ? false : keep,
-                                   directAX: isPrivate || directAX, incognito: isPrivate)
+                await quiet.paste(text, isPrivate: isPrivate, verify: false)
             }
             if ok, !isPrivate { lastPasted = replacement }
             hud.show(ok ? .info(done) : .message("Text wurde geändert, nichts ersetzt"), hideAfter: ok ? 1.2 : 2.5)
+            guard ok, !isPrivate else { return }
+            // Electron liest ⌘V verzögert: erst danach liegt der ganze Text wie eingestellt in der Zwischenablage
+            try? await Task.sleep(for: .milliseconds(Paster.restoreDelay(setting: settings.restoreDelayMs, app: FrontApp.current()) + 50))
+            delivery.keep(replacement)
         }
     }
 
@@ -2265,7 +2288,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 // `formattedMessage` landet zusätzlich in `lastPasted` (⌃⌥V für Apps, die bei ⌘V nur das Bild nehmen).
                 let msg = T3Bridge.formatMessage(text: text, context: ctx, screenshotPath: nil, contextPacketPath: packetURL?.path)
                 box.formattedMessage = msg
-                let clipboardCount = Paster.writeAppShot(text: msg, pngData: pngData, to: .general, transient: false)
+                let clipboardCount = Paster.writeAppShot(text: msg, pngData: pngData, to: NSPasteboard.general, transient: false)
                 if toLastAgent {
                     let target = await MainActor.run { self.agentTracker.target(isAvailable: CodingAgentDelivery.isAvailable) }
                     box.agent = await CodingAgentDelivery.deliver(to: target, text: msg, pngData: pngData,
@@ -2277,10 +2300,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 let r = await T3Bridge.send(threadID: target.id, message: msg)
                 box.result = r
                 if r == .ok {
-                    if keepInClipboard { _ = Paster.writeAppShot(text: text, pngData: pngData, to: .general, transient: false) }
+                    if keepInClipboard { _ = Paster.writeAppShot(text: text, pngData: pngData, to: NSPasteboard.general, transient: false) }
                     return .pasted
                 }
-                _ = Paster.writeAppShot(text: msg, pngData: pngData, to: .general, transient: false)   // nie verlieren
+                _ = Paster.writeAppShot(text: msg, pngData: pngData, to: NSPasteboard.general, transient: false)   // nie verlieren
                 return .clipboardOnly
             case .composer:
                 let msg = T3Bridge.formatMessage(text: text, context: ctx, screenshotPath: nil, contextPacketPath: packetURL?.path)
@@ -2292,14 +2315,14 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         let pasted = await T3Bridge.pasteImageIntoT3Composer(pngURL: shotURL, restoreText: keepInClipboard ? text : nil)
                         box.imageAttached = pasted
                     } else if keepInClipboard {
-                        _ = Paster.write(text, to: .general, transient: false)
+                        _ = Paster.write(text, to: NSPasteboard.general, transient: false)
                     }
                     return .pasted
                 case .openedClipboardOnly:
-                    _ = Paster.writeAppShot(text: msg, pngData: pngData, to: .general, transient: false)
+                    _ = Paster.writeAppShot(text: msg, pngData: pngData, to: NSPasteboard.general, transient: false)
                     return .clipboardOnly
                 case .error:
-                    _ = Paster.writeAppShot(text: msg, pngData: pngData, to: .general, transient: false)
+                    _ = Paster.writeAppShot(text: msg, pngData: pngData, to: NSPasteboard.general, transient: false)
                     return .clipboardOnly
                 }
             }
@@ -2458,9 +2481,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if wasActive { NSApp.hide(nil) }   // aus dem Hauptfenster: in die App davor einfügen, nie ins eigene Fenster
         Task {
             if wasActive { try? await Task.sleep(for: .milliseconds(250)) }
-            let r = await Paster.paste(text, restoreDelayMs: settings.restoreDelayMs, pasteEnabled: settings.pasteEnabled,
-                                       keepInClipboard: settings.keepInClipboard, directAX: settings.directAXInsert,
-                                       incognito: settings.incognitoMode, verify: true)
+            let r = await delivery.paste(text, isPrivate: settings.incognitoMode)
             switch r {
             case .pasted: hud.show(.done(ms: 0), hideAfter: 1.05)
             case .clipboardOnly: hud.show(.clipboard, hideAfter: 1.2)
@@ -2575,7 +2596,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard preparationID == id, settings.asrEngine == selection else { return }
         await refreshASRStatus(writeStatus: true)
         guard preparationID == id, settings.asrEngine == selection else { return }
-        if state.sttReady { schedulePendingCatchup() }
+        if state.sttReady { schedulePendingCatchup(); clips.catchUpTranscripts() }
         if selection == .parakeet, !state.sttReady, !state.sttLoading {
             Task { @MainActor [weak self] in
                 guard let self, self.preparationID == id else { return }
@@ -2663,7 +2684,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 WebhookService.shared.emitDictation(id: id)
             }
             RecordingStore.markDone(item.url)
-            rescueBuffer.keep(polished, isPrivate: false, reason: .modelWasLoading, queuedAt: item.queuedAt)
+            DictationDelivery(settings, deviceOnly: locked)
+                .rescue(polished, isPrivate: false, reason: .modelWasLoading, queuedAt: item.queuedAt, in: rescueBuffer)
             recoveredCount += 1
         }
         RecordingStore.prune()

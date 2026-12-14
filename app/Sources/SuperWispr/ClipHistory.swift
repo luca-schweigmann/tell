@@ -14,9 +14,13 @@ struct ClipRow: View {
     var store: ClipStore = .standard
     var onToggle: () -> Void = {}
     var onChanged: () -> Void = {}
+    /// Eine Meldung ist neu erschienen: Liste so weit rollen, dass man sie sieht
+    var onNotice: () -> Void = {}
+    static let noticeID = "clip-meldung"
     @State private var hover = false
     /// Löschen abgebrochen, weil der öffentliche Link nicht widerrufen werden konnte
     @State private var deleteError: String?
+    @State private var asksDelete = false
 
     private var m: ClipManifest { clip.manifest }
 
@@ -60,10 +64,11 @@ struct ClipRow: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("\(m.displayTitle), Video, \(ClipManifest.durationText(m.trim.length))")
+            .accessibilityLabel(spoken)
+            .accessibilityValue(expanded ? "Ausgeklappt" : "Eingeklappt")
             .accessibilityHint(expanded ? "Zuklappen" : "Vorschau und Schnitt öffnen")
             if expanded {
-                ClipDetail(clip: clip, store: store, onChanged: onChanged)
+                ClipDetail(clip: clip, store: store, onChanged: onChanged, onNotice: onNotice)
                     .padding(.leading, DS.Clip.detailIndent)
                     .transition(.opacity)
             }
@@ -76,13 +81,26 @@ struct ClipRow: View {
         .onHover { hover = $0 }
         .contextMenu {
             Button("Im Finder zeigen") { NSWorkspace.shared.activateFileViewerSelecting([clip.videoURL]) }
+            Button("Löschen …", role: .destructive) { asksDelete = true }
+        }
+        .confirmationDialog("„\(m.displayTitle)“ löschen?", isPresented: $asksDelete) {
             Button("Löschen", role: .destructive) { deleteClip() }
+            Button("Abbrechen", role: .cancel) {}
+        } message: {
+            Text("Das Video ist danach weg, auch ein geteilter Link.")
         }
         .alert("Video nicht gelöscht", isPresented: Binding(get: { deleteError != nil }, set: { if !$0 { deleteError = nil } })) {
             Button("OK", role: .cancel) {}
         } message: {
             Text(deleteError ?? "")
         }
+    }
+
+    /// Titel, Dauer, Quelle, Schutz und Zeit wie in der Zeile (Schloss und Teilaufnahme sonst nur als Symbol und Tooltip)
+    private var spoken: String {
+        [m.displayTitle, "Video", ClipManifest.durationText(m.trim.length), m.source.kind.title,
+         partialReason == nil ? nil : "Teilaufnahme", m.policy.isOfflineOnly ? m.profile.unifiedTitle : nil, Self.time(m.createdAt)]
+            .compactMap { $0 }.joined(separator: ", ")
     }
 
     /// Geteilter Clip: erst den Link widerrufen, dann lokal löschen. Geht der Widerruf nicht, bleibt alles stehen.
@@ -138,12 +156,15 @@ struct ClipDetail: View {
     let clip: ClipPackage
     var store: ClipStore = .standard
     var onChanged: () -> Void = {}
+    var onNotice: () -> Void = {}
     @State private var trim: ClipTrim
     @State private var autoZoom: Bool
     @State private var studioStyle: ClipStudioStyle
     @State private var player: AVPlayer?
     @State private var handingOff = false
     @State private var granted = false
+    @State private var agentsOn = false
+    @State private var transcript = Disclosure()
     /// Ergebnis von „An Coding-Agent“ (ruhige Zeile unter den Aktionen)
     @State private var agentStatus: String?
     @State private var sharing = false
@@ -152,11 +173,12 @@ struct ClipDetail: View {
     @State private var frames: [NSImage] = []
     @StateObject private var link: ClipLinkModel
 
-    init(clip: ClipPackage, store: ClipStore = .standard, onChanged: @escaping () -> Void = {}, link: ClipLinkModel? = nil,
+    init(clip: ClipPackage, store: ClipStore = .standard, onChanged: @escaping () -> Void = {}, onNotice: @escaping () -> Void = {}, link: ClipLinkModel? = nil,
          agentStatus: String? = nil) {
         self.clip = clip
         self.store = store
         self.onChanged = onChanged
+        self.onNotice = onNotice
         _trim = State(initialValue: clip.manifest.trim)
         _autoZoom = State(initialValue: clip.manifest.autoZoomOnClick)
         _studioStyle = State(initialValue: clip.manifest.studioStyle)
@@ -187,33 +209,58 @@ struct ClipDetail: View {
                 .font(DS.Typo.rowSubtitle)
                 .monospacedDigit()
                 .foregroundStyle(.secondary)
+                .accessibilityHidden(true)   // steht als Wert an der Leiste
             }
             actions
+            notices
             exportOptions
-            if let shareError {
-                Text(shareError).font(DS.Typo.rowSubtitle).foregroundStyle(DS.warning)
-            }
-            if let agentStatus {
-                Text(agentStatus)
-                    .font(DS.Typo.rowSubtitle)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            if clip.allows(.cloudLink), link.hasRow {
-                ClipLinkRow(model: link, retry: createLink, revoke: { link.revoke(clip, store: store) })
-            }
             if let text = transcriptLine {
-                Text(text)
-                    .font(DS.Typo.rowSubtitle)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(3)
-                    .textSelection(.enabled)
+                VStack(alignment: .leading, spacing: DS.Clip.tight) {
+                    let line = ExpandableText(text: text, lines: 3, expanded: transcript.isOpen)
+                        .font(DS.Typo.rowSubtitle)
+                        .foregroundStyle(.secondary)
+                    if !transcript.isOpen {
+                        Button { transcript.tap() } label: { line.contentShape(Rectangle()) }
+                            .buttonStyle(.plain)
+                            .accessibilityHint("Aufklappen")
+                    } else {
+                        line
+                        Button("Weniger") { transcript.close() }
+                            .buttonStyle(.link)
+                            .font(DS.Typo.rowSubtitle)
+                    }
+                }
             }
         }
         .task(id: clip.id) {
             if frames.isEmpty { frames = await ClipFrameCache.shared.loadFrames(for: clip) }
         }
         .onDisappear { player?.pause() }
+        .onChange(of: [shareError != nil, agentStatus != nil, link.hasRow]) { old, new in
+            // sonst steht die Antwort auf „An Coding-Agent“ unter dem Fensterrand und der Knopf wirkt tot
+            if zip(old, new).contains(where: { !$0 && $1 }) { onNotice() }
+        }
+    }
+
+    /// Antworten auf die Knöpfe, direkt darunter
+    @ViewBuilder private var notices: some View {
+        if shareError != nil || agentStatus != nil || (clip.allows(.cloudLink) && link.hasRow) {
+            VStack(alignment: .leading, spacing: DS.Clip.gap) {
+                if let shareError {
+                    Text(shareError).font(DS.Typo.rowSubtitle).foregroundStyle(DS.warning)
+                }
+                if let agentStatus {
+                    Text(agentStatus)
+                        .font(DS.Typo.rowSubtitle)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if clip.allows(.cloudLink), link.hasRow {
+                    ClipLinkRow(model: link, retry: createLink, revoke: { link.revoke(clip, store: store) })
+                }
+            }
+            .id(ClipRow.noticeID)
+        }
     }
 
     @ViewBuilder private var stage: some View {
@@ -221,7 +268,7 @@ struct ClipDetail: View {
             if let player {
                 ClipPlayerView(player: player)
             } else {
-                ClipPoster(clip: clip)
+                ClipPoster(clip: clip).accessibilityHidden(true)
                 Button(action: play) {
                     Image(systemName: "play.fill")
                         .font(DS.Clip.playGlyph)
@@ -281,12 +328,10 @@ struct ClipDetail: View {
     private var moreMenu: some View {
         Menu {
             Button("Im Finder zeigen") { NSWorkspace.shared.activateFileViewerSelecting([clip.videoURL]) }
-            if clip.allows(.mcp) {
+            if clip.allows(.mcp), agentsOn {
                 Button(granted ? "Agent-Zugriff widerrufen" : "Für Agents freigeben") {
                     do {
-                        try AgentPrivacyStore().update {
-                            if granted { $0.clips.remove(clip.id) } else { $0.clips.insert(clip.id) }
-                        }
+                        try AgentSettings.setClip(clip.id, shared: !granted)
                         granted.toggle()
                     } catch { shareError = "Agent-Zugriff konnte nicht geändert werden." }
                 }
@@ -299,7 +344,11 @@ struct ClipDetail: View {
         .fixedSize()
         .help("Mehr Aktionen")
         .accessibilityLabel("Mehr Aktionen")
-        .onAppear { granted = clip.allows(.mcp) && AgentPrivacyStore().load().clips.contains(clip.id) }
+        .onAppear {
+            let gate = AgentGate.load()
+            agentsOn = gate.agents.enabled
+            granted = clip.allows(.mcp) && gate.clip(clip.id)
+        }
     }
 
     /// Wie geteilt wird: Look (Original oder Studio-Fläche) und Auto-Zoom. Das Original bleibt immer unverändert.
@@ -311,7 +360,8 @@ struct ClipDetail: View {
                     Text("Beim Teilen")
                         .font(DS.Typo.rowSubtitle)
                         .foregroundStyle(.secondary)
-                    Picker("Look", selection: $studioStyle) {
+                        .accessibilityHidden(true)
+                    Picker("Look beim Teilen", selection: $studioStyle) {
                         ForEach(ClipStudioStyle.allCases) { Text($0.title).tag($0) }
                     }
                     .pickerStyle(.segmented)
@@ -322,10 +372,13 @@ struct ClipDetail: View {
                 }
                 Spacer(minLength: DS.Clip.gap)
                 if m.source.includesScreen {
+                    // Der Schalter kommt sonst ohne Namen bei VoiceOver an
+                    Text("Auto-Zoom").font(DS.Typo.rowSubtitle).accessibilityHidden(true)
                     Toggle("Auto-Zoom", isOn: $autoZoom)
+                        .labelsHidden()
                         .toggleStyle(.switch)
                         .controlSize(.mini)
-                        .font(DS.Typo.rowSubtitle)
+                        .accessibilityLabel("Auto-Zoom beim Teilen")
                         .disabled(m.clicks.isEmpty)
                         .help(m.clicks.isEmpty ? "Keine Klicks im Video" : "Beim Teilen sanft auf jeden Klick zoomen")
                         .onChange(of: autoZoom) { _, on in save { $0.manifest.autoZoomOnClick = on } }
@@ -353,7 +406,7 @@ struct ClipDetail: View {
             defer { handingOff = false }
             do {
                 let h = try await ClipAgentHandoff.make(pkg, at: at)
-                let clipboardCount = Paster.writeAppShot(text: h.text, pngData: h.png, to: .general)
+                let clipboardCount = Paster.writeAppShot(text: h.text, pngData: h.png, to: NSPasteboard.general)
                 let outcome = await ClipAgentBridge.deliver(policy: pkg.manifest.policy, text: h.text, pngData: h.png, clipboardCount: clipboardCount)
                 agentStatus = ClipAgentBridge.status(outcome, moment: h.moment)
             } catch {
@@ -378,6 +431,7 @@ struct ClipDetail: View {
             let text = clip.transcript().map(\.text).joined(separator: " ")
             return text.isEmpty ? nil : text
         case .pending: return "Transkript entsteht lokal …"
+        case .unavailable: return "Noch kein Transkript. Tell holt es nach, sobald die Spracherkennung bereit ist."
         default: return nil
         }
     }
@@ -424,6 +478,20 @@ struct ClipDetail: View {
         onChanged()
     }
 
+    /// Dieselbe Exportdatei unter lesbarem Namen: Empfänger sehen „Landingpage Review.mp4“ statt `share-<uuid>.mp4`.
+    /// Harter Link im Paket, kein zweites Mal Platz; `pruneStaleShares` räumt den Ordner mit auf.
+    static func named(_ export: URL, title: String) -> URL {
+        let safe = title.components(separatedBy: CharacterSet(charactersIn: "/:\\").union(.controlCharacters).union(.whitespaces)).filter { !$0.isEmpty }.joined(separator: " ")
+            .trimmingCharacters(in: .whitespaces.union(CharacterSet(charactersIn: ".")))
+        let dir = export.deletingPathExtension()
+        let url = dir.appendingPathComponent("\(safe.isEmpty ? "Video" : String(safe.prefix(80))).mp4")
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            try FileManager.default.linkItem(at: export, to: url)
+            return url
+        } catch { return export }
+    }
+
     /// Teilen: share.mp4 aus Trim (und Auto-Zoom) erzeugen, dann das System-Teilen-Menü. Gesperrte Profile erreichen das nie.
     private func share() {
         guard !AgentPrivacyStore().load().deviceOnly else { shareError = "Nur auf diesem Gerät ist aktiv."; return }
@@ -440,7 +508,7 @@ struct ClipDetail: View {
                 // eigene Exportdatei (`share-<uuid>.mp4`): ein Link-Upload nebenher bekommt nie diesen Schnitt
                 let r = try await ClipExporter.export(pkg)
                 if let view = anchor.view {
-                    NSSharingServicePicker(items: [r.url]).show(relativeTo: view.bounds, of: view, preferredEdge: .minY)
+                    NSSharingServicePicker(items: [Self.named(r.url, title: clip.manifest.displayTitle)]).show(relativeTo: view.bounds, of: view, preferredEdge: .minY)
                 } else {
                     NSWorkspace.shared.activateFileViewerSelecting([r.url])
                 }
@@ -495,13 +563,18 @@ struct ClipTrimBar: View {
         }
         .accessibilityElement()
         .accessibilityLabel("Ausschnitt")
-        .accessibilityValue("\(Self.clock(trim.start)) bis \(Self.clock(trim.end))")
-        .accessibilityAdjustableAction { dir in
-            var t = trim
-            t.setEnd(t.end + (dir == .increment ? 0.5 : -0.5))
-            trim = t
-            onCommit()
-        }
+        .accessibilityValue("\(Self.clock(trim.start)) bis \(Self.clock(trim.end)), Länge \(ClipManifest.durationText(trim.length))")
+        .accessibilityHint("Anpassen verschiebt das Ende")
+        .accessibilityAdjustableAction { dir in adjust { $0.setEnd($0.end + (dir == .increment ? 0.5 : -0.5)) } }
+        .accessibilityAction(named: "Anfang früher") { adjust { $0.setStart($0.start - 0.5) } }
+        .accessibilityAction(named: "Anfang später") { adjust { $0.setStart($0.start + 0.5) } }
+    }
+
+    private func adjust(_ change: (inout ClipTrim) -> Void) {
+        var t = trim
+        change(&t)
+        trim = t
+        onCommit()
     }
 
     private func strip(size: CGSize) -> some View {

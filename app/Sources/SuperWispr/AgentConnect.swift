@@ -1,15 +1,43 @@
 import AppKit
 import TellMCP
 
-/// „Agent & API“ → `Verbinden`: bindet `tell-mcp` (im Bundle unter `Contents/Helpers`) an einen Agent-Client.
-/// Mit stabiler CLI (Claude Code, Codex) führt Tell den Eintrag auf Klick selbst aus; sonst liegt der fertige
-/// Konfig-Schnipsel in der Zwischenablage. Keine Token, keine Ports: der Client startet `tell-mcp` selbst über stdio.
+/// Bindet `tell-mcp` (im Bundle unter `Contents/Helpers`) an Claude Code, Codex und Cursor. Claude Code und Codex über ihre
+/// eigene CLI, Cursor durch Ergänzen von `~/.cursor/mcp.json`. Keine Token, keine Ports: der Client startet `tell-mcp` selbst.
 enum AgentConnect {
-    /// Was ein Klick tut
+    /// Was ein Klick je Client tut
     enum Plan: Equatable {
         case runCLI(executable: String, arguments: [String], setup: MCPClientSetup)
+        case mergeJSON(URL, binary: String)
         case clipboard(MCPClientSetup)
         case missingHelper
+    }
+
+    /// Per Klick einrichtbar, in dieser Reihenfolge
+    static let automatic: [MCPClient] = [.claudeCode, .codex, .cursor]
+
+    static var userHome: URL { URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true) }
+
+    /// Wo ein Client seine MCP-Server einträgt, nur zum lokalen Nachsehen
+    private static let configs: [(name: String, path: String)] = [
+        (MCPClient.claudeCode.title, ".claude.json"), (MCPClient.codex.title, ".codex/config.toml"), (MCPClient.cursor.title, ".cursor/mcp.json"),
+        (MCPClient.antigravity.title, ".gemini/config/mcp_config.json"), (MCPClient.hermes.title, ".hermes/config.yaml"),
+        ("Claude", "Library/Application Support/Claude/claude_desktop_config.json"),
+    ]
+
+    /// Programme, in deren Konfiguration `tell-mcp` schon steht
+    static func connected(home: URL = userHome) -> [String] {
+        configs.filter { (try? String(contentsOf: home.appendingPathComponent($0.path), encoding: .utf8))?.contains("tell-mcp") == true }.map(\.name)
+    }
+
+    /// Auf diesem Mac vorhandene Clients, die Tell per Klick einrichten kann
+    static func installed(home: URL = userHome, which: (String) -> String? = which) -> [MCPClient] {
+        automatic.filter { c in
+            switch c {
+            case .claudeCode: which("claude") != nil
+            case .codex: which("codex") != nil
+            default: FileManager.default.fileExists(atPath: home.appendingPathComponent(".cursor").path)
+            }
+        }
     }
 
     /// `tell-mcp` im ausgelieferten Bundle; im Entwickler-Build daneben im Build-Ordner (nil = fehlt)
@@ -24,11 +52,10 @@ enum AgentConnect {
         return nil
     }
 
-    /// Reine Entscheidung (im Selftest geprüft). `which` findet ein Programm im Login-PATH.
-    static func plan(for name: String, helper: String?, which: (String) -> String?) -> Plan? {
-        guard let client = MCPClient.allCases.first(where: { $0.title == name }) else { return nil }
+    static func plan(for client: MCPClient, helper: String?, home: URL = userHome, which: (String) -> String?) -> Plan {
         guard let helper else { return .missingHelper }
         let setup = MCPClient.setup(for: client, binary: helper)
+        if client == .cursor { return .mergeJSON(home.appendingPathComponent(".cursor/mcp.json"), binary: helper) }
         if let cmd = setup.command, let program = cmd.first, let exe = which(program) {
             return .runCLI(executable: exe, arguments: Array(cmd.dropFirst()), setup: setup)
         }
@@ -40,43 +67,65 @@ enum AgentConnect {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/bin/zsh")
         p.arguments = ["-lc", "command -v -- \(program)"]
-        let out = Pipe(); p.standardOutput = out; p.standardError = Pipe()
+        let out = Pipe(); p.standardOutput = out; p.standardError = FileHandle.nullDevice
         guard (try? p.run()) != nil else { return nil }
+        let data = out.fileHandleForReading.readDataToEndOfFile()
         p.waitUntilExit()
-        let path = String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let path = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
         return p.terminationStatus == 0 && path.hasPrefix("/") ? path : nil
     }
 
-    /// Klick ausführen; liefert die neue Unterzeile der Zeile „Agent & API“
-    @MainActor
-    static func connect(_ name: String) async -> String {
-        let helper = helperPath()
-        let plan = await Task.detached { plan(for: name, helper: helper, which: which) }.value
-        switch plan {
-        case nil: return "Unbekannter Agent"
-        case .missingHelper: return "tell-mcp fehlt in diesem Build"
-        case .clipboard(let s):
-            copy(s.clipboard)
-            return "\(s.client.title): Eintrag kopiert. \(s.hint)"
-        case .runCLI(let exe, let args, let s):
-            let status = await Task.detached { () -> Int32 in
-                let p = Process()
-                p.executableURL = URL(fileURLWithPath: exe)
-                p.arguments = args
-                p.standardOutput = Pipe(); p.standardError = Pipe()
-                guard (try? p.run()) != nil else { return -1 }
-                p.waitUntilExit()
-                return p.terminationStatus
-            }.value
-            if status == 0 { return "Mit \(s.client.title) verbunden" }
-            copy(s.clipboard)   // schon eingetragen oder CLI-Fehler: Befehl liegt zum Nachsehen bereit
-            return "\(s.client.title): Befehl kopiert, bitte im Terminal ausführen"
+    /// Tell in eine vorhandene MCP-Datei eintragen, alles andere darin bleibt. Unlesbar: nichts anfassen.
+    /// Vorher liegt eine Sicherung daneben.
+    static func merge(into url: URL, binary: String) throws {
+        let file = url.resolvingSymlinksInPath()
+        var root: [String: Any] = [:]
+        if FileManager.default.fileExists(atPath: file.path) {
+            let old = try Data(contentsOf: file)
+            guard let known = try JSONSerialization.jsonObject(with: old) as? [String: Any],
+                  known["mcpServers"] == nil || known["mcpServers"] is [String: Any] else { throw CocoaError(.fileReadCorruptFile) }
+            root = known
+            try old.write(to: file.appendingPathExtension("vor-tell"), options: .atomic)
         }
+        var servers = root["mcpServers"] as? [String: Any] ?? [:]
+        servers[MCPClient.serverName] = ["command": binary, "args": [String]()]
+        root["mcpServers"] = servers
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try JSONSerialization.data(withJSONObject: root, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]).write(to: file, options: .atomic)
     }
 
-    /// Fertiger, lesbar eingerückter `mcpServers`-Schnipsel für `tell-mcp` (Claude Code `.mcp.json`, Cursor, Antigravity
-    /// und jeder Client mit diesem Format). Quelle bleibt `MCPClient.setup` in TellMCP, hier nur hübsch formatiert.
+    /// Klick auf „Verbinden“: richtet alle übergebenen Clients ein und sagt in einem Satz, was herauskam
+    @MainActor
+    static func connect(_ clients: [MCPClient]) async -> String {
+        let helper = helperPath()
+        guard helper != nil else { return "Der Helfer für KI-Agents fehlt in diesem Build." }
+        var done: [String] = [], failed: [MCPClientSetup] = []
+        for client in clients {
+            let setup = MCPClient.setup(for: client, binary: helper!)
+            let ok = await Task.detached { () -> Bool in
+                switch plan(for: client, helper: helper, which: which) {
+                case .missingHelper, .clipboard: return false
+                case .mergeJSON(let url, let binary): return (try? merge(into: url, binary: binary)) != nil
+                case .runCLI(let exe, let args, _):
+                    let p = Process()
+                    p.executableURL = URL(fileURLWithPath: exe)
+                    p.arguments = args
+                    p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice
+                    guard (try? p.run()) != nil else { return false }
+                    p.waitUntilExit()
+                    return p.terminationStatus == 0
+                }
+            }.value
+            if ok { done.append(client.title) } else { failed.append(setup) }
+        }
+        if let first = failed.first {
+            copy(first.clipboard)
+            return "\(first.client.title) ging nicht. Der Befehl ist kopiert, füge ihn im Terminal ein."
+        }
+        return "\(done.formatted(.list(type: .and).locale(Locale(identifier: "de")))) \(done.count == 1 ? "ist" : "sind") verbunden. Einmal neu starten."
+    }
+
+    /// Fertiger, lesbar eingerückter `mcpServers`-Schnipsel für `tell-mcp` (jeder Client mit diesem Format)
     static func configJSON(helper: String) -> String {
         let compact = MCPClient.setup(for: .cursor, binary: helper).clipboard
         guard let obj = try? JSONSerialization.jsonObject(with: Data(compact.utf8)),
@@ -85,11 +134,19 @@ enum AgentConnect {
         return String(decoding: pretty, as: UTF8.self)
     }
 
-    /// 1 Klick „MCP-Konfiguration kopieren“: true = liegt in der Zwischenablage, false = `tell-mcp` fehlt im Build
+    /// „Befehl kopieren“: der Programmaufruf, den jeder MCP-Client kennt. false = `tell-mcp` fehlt im Build
     @MainActor
-    static func copyConfig() -> Bool {
+    static func copyCommand() -> Bool {
         guard let helper = helperPath() else { return false }
-        copy(configJSON(helper: helper))
+        copy(helper.contains(" ") ? "\"\(helper)\"" : helper)
+        return true
+    }
+
+    /// Für Entwickler: JSON (nil) oder der Eintrag für einen bestimmten Client
+    @MainActor
+    static func copyConfig(for client: MCPClient? = nil) -> Bool {
+        guard let helper = helperPath() else { return false }
+        copy(client.map { MCPClient.setup(for: $0, binary: helper).clipboard } ?? configJSON(helper: helper))
         return true
     }
 

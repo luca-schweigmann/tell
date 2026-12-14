@@ -1,5 +1,6 @@
 @testable import SuperWispr
 import Foundation
+import SQLite3
 import TellCore
 
 struct FakeError: Error, LocalizedError { var errorDescription: String? { "Attrappe: Fehler" } }
@@ -67,6 +68,27 @@ enum PipelineContracts {
                 && row?.raw == "git status" && row?.mode == "code" && row?.sttMs == 5
                 && out.kind == .rescued(.sendUnconfirmed) && buffer.take()?.text == "git status" && buffer.take() == nil
             report("Terminal + Shift: ein Versuch, kein Return, Text abrufbar", ok, "enter=\(r.enters) id=\(out.id ?? -1)")
+        }
+        // Fremder Zugriff sperrt den Verlauf (SQLite wartet bis zu 2 s): Der Text steht trotzdem sofort im Feld und in der Textdatei.
+        do {
+            let r = Rig()
+            _ = r.history.record(app: nil, mode: nil, raw: "a", text: "a", sttMs: nil, polishMs: nil)
+            var other: OpaquePointer?
+            let locked = sqlite3_open(r.history.url.path, &other) == SQLITE_OK
+                && sqlite3_exec(other, "BEGIN EXCLUSIVE", nil, nil, nil) == SQLITE_OK
+            var p = r.pipeline(local: text("sofort da"))
+            var pastedAfter: Duration?, savedFirst = false
+            let start = ContinuousClock.now
+            p.paste = { t in
+                pastedAfter = start.duration(to: .now)
+                savedFirst = r.store.last()?.text == t
+                return r.pasteResult
+            }
+            let out = await p.run(samples: samples, r.req(raw: true))
+            sqlite3_exec(other, "ROLLBACK", nil, nil, nil)
+            sqlite3_close(other)
+            report("Gesperrter Verlauf hält das Einfügen nicht auf", locked && savedFirst && out.id == nil
+                   && pastedAfter.map { $0 < .milliseconds(500) } == true, "\(pastedAfter.map { "\($0)" } ?? "nie")")
         }
         // Gleiche App, Auswahl nach einem Emoji. Auch bei vermeintlichem Paste-Erfolg zählt nur das richtige Feld.
         for scenario in ["bestätigt", "falscher Text", "Fokus vorher weg", "Fokus danach weg", "unlesbar", "privat"] {

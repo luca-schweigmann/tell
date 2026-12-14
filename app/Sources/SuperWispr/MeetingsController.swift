@@ -46,8 +46,14 @@ enum MeetingExportLocation {
         return docs.appendingPathComponent("Tell Meetings", isDirectory: true)
     }
 
+    /// Ordner eines früheren Exports. Ohne Export gibt es dort nichts aufzuräumen, also auch keinen Blick nach „Dokumente“:
+    /// der löst eine Systemfrage aus und hält Tell an, bis sie beantwortet ist.
+    static func known(defaults: UserDefaults = .standard) -> URL? {
+        defaults.string(forKey: defaultsKey).flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0, isDirectory: true) }
+    }
+
     static func folder(defaults: UserDefaults = .standard) -> URL {
-        if let p = defaults.string(forKey: defaultsKey), !p.isEmpty { return URL(fileURLWithPath: p, isDirectory: true) }
+        if let known = known(defaults: defaults) { return known }
         let u = detect()
         defaults.set(u.path, forKey: defaultsKey)
         return u
@@ -142,6 +148,9 @@ final class MeetingsController: ObservableObject {
     @Published private(set) var callSilent = false
     /// Freigabe für den eigenen Agenten (D-006)
     @Published private(set) var agentShare: AgentShareState = .never
+    /// Hauptschalter und „alle Meetings lesbar“ (Einstellungen › KI-Agents), gelesen in `refreshShare`
+    @Published private(set) var agentsOn = false
+    private var agentsReadAll = false, agentExcluded = false
     /// Strengeres Profil gewählt, aber noch nicht überall durchgesetzt (Freigabe, `tell.db`-Kopie, Audio-Ordner).
     /// Solange gesetzt, zeigt die Metazeile keinen bestätigten Schutz, sondern diesen Satz.
     @Published private(set) var protectionPending: String?
@@ -177,7 +186,9 @@ final class MeetingsController: ObservableObject {
     var onSyncableChange: () -> Void = {}
     /// „Enhance“: Apples On-Device-Modell, ohne Modell der deterministische Rückfall (Selftest: `ExtractiveEnricher`)
     var enricher: any NoteEnricher = FoundationModelsEnricher()
-    var exportFolder: () -> URL = { MeetingExportLocation.folder() }
+    /// Nur Prüfungen und Render-Läufe setzen einen eigenen Ordner
+    var exportFolder: (() -> URL)?
+    private var knownExportFolder: URL? { exportFolder?() ?? MeetingExportLocation.known() }
     var ownerName = NSFullUserName().isEmpty ? "Ich" : NSFullUserName()
     /// monotone Uhr für den Watchdog (Selftest: virtuelle Uhr)
     var monotonic: @Sendable () -> Double = { ProcessInfo.processInfo.systemUptime }
@@ -329,7 +340,7 @@ final class MeetingsController: ObservableObject {
 
     /// Sync-Löschen dauerhaft merken (DeviceSync ruft das in der Transaktion vor dem Commit auf)
     func recordSyncDeletes(_ ids: [String]) throws {
-        try cleanup.recordSyncDeletes(ids, exportFolder: exportFolder())
+        try cleanup.recordSyncDeletes(ids, exportFolder: knownExportFolder)
     }
 
     /// Geräte-Sync hat Standard-Meetings in `tell.db` geändert: ins Journal übernehmen. Das laufende (oder gerade
@@ -344,7 +355,7 @@ final class MeetingsController: ObservableObject {
         for id in Set(deleted + queued).sorted() where id != busy && MeetingID.isSafe(id) {
             // Schutzprüfung und Löschen ohne Hintergrund-Write dazwischen; gelöscht heißt danach gesperrt
             let (verdict, o) = journalWriter.exclusive {
-                c.applySyncDelete(id, exportFolder: exportFolder()) { if meeting?.id == id { close() } }
+                c.applySyncDelete(id, exportFolder: knownExportFolder) { if meeting?.id == id { close() } }
             }
             if verdict == .proceed { journalWriter.fence(id) }
             if o.standardChanged { onSyncableChange() }
@@ -362,9 +373,36 @@ final class MeetingsController: ObservableObject {
 
     // MARK: Meeting anlegen, öffnen, schließen
 
+    /// Vorbereitetes, nie gestartetes Meeting: Titel und Stichpunkte, die jemand schon getippt hat
+    private struct Draft {
+        var meeting: Meeting
+        var noteIDs: [String], noteStamps: [String: NoteParagraphs.Stamp], noteCounter: Int
+    }
+    private var draft: Draft?
+
+    private func keepDraft() {
+        guard let m = meeting, session.phase == .idle else { return }
+        let empty = m.title.isEmpty && notes.allSatisfy { $0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        draft = empty ? nil : Draft(meeting: m, noteIDs: noteIDs, noteStamps: noteStamps, noteCounter: noteCounter)
+    }
+
+    /// Knopf „Neues Meeting“: Eine angefangene Vorbereitung geht weiter, statt still zu verschwinden.
+    func newMeetingOrDraft() {
+        newMeeting()
+        guard !isRecording, let d = draft else { return }
+        draft = nil
+        var m = d.meeting
+        if AgentPrivacyStore().load().deviceOnly, !m.profile.isLocalOnly { m.profile = .kunde }
+        meeting = m
+        noteIDs = d.noteIDs; noteStamps = d.noteStamps; noteCounter = d.noteCounter
+        editorRevision += 1
+        refreshShare()
+    }
+
     func newMeeting() {
         guard !isRecording else { screen = .document; return }
         cancelRetranscribe()
+        keepDraft()
         let p = AgentPrivacyStore().load().deviceOnly && !profile.isLocalOnly ? MeetingPrivacyProfile.kunde : profile
         let owner = Attendee(name: ownerName)
         meeting = Meeting(id: Self.makeID(), title: "", startedAt: now(), profile: p, consent: .memoryOnly,
@@ -392,6 +430,7 @@ final class MeetingsController: ObservableObject {
     func open(_ m: Meeting) {
         guard !isRecording else { return }
         if retranscribingMeetingID != m.id { cancelRetranscribe() }
+        keepDraft()
         meeting = m
         focusedSegment = nil
         followUp = nil
@@ -463,7 +502,7 @@ final class MeetingsController: ObservableObject {
         if meeting?.id == m.id { close() }
         // ein laufender Hintergrund-Write ist danach fertig, jeder spätere für diese ID verworfen (nie wiederbelebt)
         journalWriter.fence(m.id)
-        let o = journalWriter.exclusive { cleanup.delete(m.id, exportFolder: exportFolder()) }
+        let o = journalWriter.exclusive { cleanup.delete(m.id, exportFolder: knownExportFolder) }
         if o.standardChanged { onSyncableChange() }
         reloadArchive()
         guard o.ok else {
@@ -522,6 +561,15 @@ final class MeetingsController: ObservableObject {
         meeting?.title = t
         if isRecording || isFinished { markDirty() }
         if isFinished { commit() }
+    }
+
+    /// Offenen Punkt abhaken oder wieder öffnen, sofort gesichert
+    func toggleDone(_ key: String) {
+        guard isFinished, meeting != nil else { return }
+        var done = meeting?.doneItems ?? []
+        if let i = done.firstIndex(of: key) { done.remove(at: i) } else { done.append(key) }
+        meeting?.doneItems = done.isEmpty ? nil : done
+        commit()
     }
 
     /// Vor dem Start frei wählbar, während der Aufnahme und danach nur strenger (nie POINT → Privat).
@@ -763,6 +811,7 @@ final class MeetingsController: ObservableObject {
                 self.checkTracks()
             }
         }
+        if draft?.meeting.id == meeting?.id { draft = nil }
         if let started = meeting { WebhookService.shared.emitMeeting(started, event: .meetingStarted) }
         return true
     }
@@ -1387,7 +1436,7 @@ final class MeetingsController: ObservableObject {
     func export() {
         guard let m = meeting, let s = summary, isFinished else { return }
         do {
-            let r = try GranolaBundleExporter.export(m, summary: s, to: exportFolder())
+            let r = try GranolaBundleExporter.export(m, summary: s, to: exportFolder?() ?? MeetingExportLocation.folder())
             exportState = .done(r.url)
             if journalWriter.saveNow(m, archive: archiveStore) { mirror(m) }
         } catch {
@@ -1448,7 +1497,7 @@ final class MeetingsController: ObservableObject {
 
     /// Text im Freigabe-Menü
     var shareMenuTitle: String {
-        guard canShareWithAgent else { return "Kein Zugriff auf das ganze Meeting" }
+        guard canShareWithAgent else { return "Agenten haben keinen Zugriff" }
         return isSharedWithAgent ? "Zugriff widerrufen" : "Für meinen Agenten freigeben"
     }
 
@@ -1481,15 +1530,25 @@ final class MeetingsController: ObservableObject {
 
     /// POINT und Kunde bleiben lokal, nie freigebbar
     var canShareWithAgent: Bool { meeting.map(AgentShareStore.canShare) ?? false }
-    var isSharedWithAgent: Bool { if case .shared = agentShare { true } else { false } }
+    var isSharedWithAgent: Bool {
+        if agentsReadAll { return canShareWithAgent && !agentExcluded }
+        if case .shared = agentShare { return true } else { return false }
+    }
 
-    func refreshShare() { agentShare = meeting.map { agentShares.state($0.id) } ?? .never }
+    func refreshShare() {
+        agentShare = meeting.map { agentShares.state($0.id) } ?? .never
+        let access = AgentAccessStore().load()
+        agentsOn = access.enabled
+        agentsReadAll = access.enabled && access.meetings == .on
+        agentExcluded = meeting.flatMap { agentShares.record($0.id) }?.isExcluded == true
+    }
 
     /// Freigeben: erst sichern (der Agent liest das Journal), dann eintragen. Vor dem Start gibt es nichts zu lesen.
     @discardableResult
     func shareWithAgent() -> Bool {
         guard let m = meeting, isRecording || isFinished, AgentShareStore.canShare(m) else { return false }
         commit()
+        guard (try? AgentSettings.openForSingle(.meetings)) != nil else { return false }
         let ok: Bool
         if case .success = agentShares.share(m, at: now()) { ok = true } else { ok = false }
         refreshShare()
@@ -1501,7 +1560,7 @@ final class MeetingsController: ObservableObject {
     @discardableResult
     func revokeAgentShare() -> Bool {
         guard let m = meeting else { return false }
-        let ok = agentShares.revoke(m.id, at: now())
+        let ok = agentsReadAll ? agentShares.exclude(m, at: now()) : agentShares.revoke(m.id, at: now())
         refreshShare()
         if ok { announce("Zugriff widerrufen") }
         return ok

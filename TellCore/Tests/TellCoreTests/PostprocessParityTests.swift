@@ -150,6 +150,14 @@ struct PostprocessParityTests {
         #expect(lines.count == 2)
     }
 
+    /// Ein Satz, der auf ein Hauptwort endet, hat dieses Wort bei jeder Korrektur fälschlich gelernt („nachricht. → Nachricht“).
+    @Test func closingFullStopTeachesNothing() {
+        let raw = "Das läuft auf super base und oben steht eine kurze Nachricht."
+        #expect(CorrectionLearning.extract(raw: raw, corrected: raw).isEmpty)
+        #expect(CorrectionLearning.extract(raw: raw, corrected: raw.replacingOccurrences(of: "super base", with: "Supabase")).map(\.canonical) == ["Supabase"])
+        #expect(CorrectionLearning.extract(raw: "Wir nutzen Fussel.", corrected: "Wir nutzen Vercel.").map(\.heard) == ["fussel"])
+    }
+
     @Test func typicalDictationIsUnderOneMillisecond() {
         let terms = ["Gemma 4", "FIELD-Notes", "TrailMap", "ATLAS", "Stripe", "Supabase", "Find My Notes", "LUMA", "Vercel", "GitHub",
                      "Claude Code", "Codex", "GBrain", "Hermes", "Colab", "LFM3", "T3 Code", "Pull Request", "WhatsApp", "Probetraining"]

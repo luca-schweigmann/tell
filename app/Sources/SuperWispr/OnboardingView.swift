@@ -785,7 +785,7 @@ struct OnboardingView: View {
         .frame(maxWidth: .infinity, minHeight: DS.Onboard.featureRow, alignment: .leading)
     }
 
-    /// „Sync einrichten“: Onboarding schließen, Einstellungen › Datenschutz & Geräte mit offenem Sync-Sheet
+    /// „Sync einrichten“: Onboarding schließen, Einstellungen › Allgemein mit offenem Sync-Sheet
     private func openSync() {
         guard preview == nil else { return }
         onDone()

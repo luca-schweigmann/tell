@@ -217,7 +217,7 @@ struct ClipLinkRow: View {
                         .font(DS.Clip.linkText)
                         .lineLimit(1)
                         .truncationMode(.middle)
-                        .textSelection(.enabled)
+                        .help(link.url?.absoluteString ?? "")
                     Spacer(minLength: DS.Clip.gap)
                     Button { model.copy(link) } label: {
                         Label(model.copied ? "Kopiert" : "Kopieren", systemImage: "doc.on.doc")
@@ -290,7 +290,7 @@ struct ClipWorkerSetupView: View {
         VStack(alignment: .leading, spacing: DS.Clip.section) {
             VStack(alignment: .leading, spacing: DS.Clip.tight) {
                 Text("Eigener Clip-Worker").font(DS.Clip.title)
-                Text("Videos liegen in deinem Cloudflare-R2-Bucket. Einrichtung in 3 Minuten: clip-worker/README.md.")
+                Text("Das Video liegt dann in deinem eigenen Cloudflare-Speicher. Adresse und Token bekommst du von deinem Clip-Worker.")
                     .font(DS.Typo.rowSubtitle)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -316,6 +316,7 @@ struct ClipWorkerSetupView: View {
                     .disabled(address.isEmpty || token.isEmpty)
             }
         }
+        .lineLimit(nil)   // die Knopfzeile, an der das Fenster hängt, vererbt sonst „eine Zeile“ und schneidet den Text ab
         .controlSize(.small)
         .padding(DS.Clip.panelPadding)
         .frame(width: DS.Clip.setupWidth)

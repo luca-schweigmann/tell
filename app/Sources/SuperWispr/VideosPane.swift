@@ -82,7 +82,8 @@ struct VideosPane: View {
                             .accessibilityAddTraits(.isHeader)
                         ForEach(day.clips) { clip in
                             ClipRow(clip: clip, expanded: expanded == clip.id,
-                                    onToggle: { toggle(clip.id) }, onChanged: reload)
+                                    onToggle: { toggle(clip.id) }, onChanged: reload,
+                                    onNotice: { Task { @MainActor in withAnimation { proxy.scrollTo(ClipRow.noticeID) } } })
                                 .id(clip.id)
                         }
                     }

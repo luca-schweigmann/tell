@@ -481,12 +481,27 @@ struct DictationPipeline {
             out.kind = .rescued(.appSwitched)
             return out
         }
-        save(entry(req, raw: stt.text, text: final, route: stt.route, status: "pending", app: currentApp ?? req.app), polishMs: out.polishMs)
+        // Der Text liegt vor dem Einfügen sicher in der Textdatei. Der Verlauf (SQLite, wartet bei fremdem Zugriff bis zu 2 s)
+        // schreibt daneben und hält das Einfügen nie auf.
+        var historyID: Task<Int?, Never>?
+        if privacy == nil {
+            let e = entry(req, raw: stt.text, text: final, route: stt.route, status: "pending", app: currentApp ?? req.app)
+            let start = DictationTimings.now
+            store?.append(e)
+            req.timings?.finish(.persist_ms, since: start)
+            if let history {
+                historyID = Task.detached(priority: .userInitiated) { [sttMs = stt.ms, polishMs = out.polishMs] in
+                    history.record(app: e.app, mode: e.mode, raw: e.raw, text: e.text, sttMs: sttMs, polishMs: polishMs, ts: e.ts)
+                }
+                if store == nil { _ = await historyID?.value }   // ohne Textdatei ist der Verlauf die einzige Sicherung
+            }
+        }
         out.insertedApp = currentApp ?? req.app
         let lostOriginal = !stillCurrent() && originalFieldFocused?() == false
         if lostOriginal || newSelection || returnTarget?.focused() == false || (privacy != nil && req.appAtKeyUp != nil && currentApp == nil) {
             rescue(final, privacy != nil, .focusChanged)
             out.kind = .rescued(.focusChanged)
+            out.id = await historyID?.value
             return out
         }
         let confirmed = req.sendEnter && stillCurrent() ? returnTarget?.confirmation(for: final) : nil
@@ -497,6 +512,7 @@ struct DictationPipeline {
         if let reason = result.rescueReason {
             rescue(final, privacy != nil, reason)
             out.kind = .rescued(reason)
+            out.id = await historyID?.value
             return out
         }
         out.kind = .pasted(result)
@@ -506,11 +522,13 @@ struct DictationPipeline {
             guard !Task.isCancelled, stillCurrent(), confirmed?() == true, stillCurrent() else {
                 rescue(final, privacy != nil, .sendUnconfirmed)
                 out.kind = .rescued(.sendUnconfirmed)
+                out.id = await historyID?.value
                 return out
             }
             sendReturn()
             out.sent = true
         }
+        out.id = await historyID?.value
         return out
     }
 

@@ -1,6 +1,7 @@
 import Foundation
 import SwiftUI
 import TellCore
+import TellMCP
 
 /// Bereich für das App-Shot-Bildschirmfoto: nur aktives Fenster (wie Codex App-Shots) oder ganzer aktiver Monitor.
 enum T3ShotScope: String, CaseIterable, Identifiable, Sendable {
@@ -43,9 +44,9 @@ enum PolishEngine: String, CaseIterable, Codable, Sendable, Identifiable {
     /// Eine Zeile unter der Auswahl: was diese Wahl mit dem Text macht
     var helper: String {
         switch self {
-        case .auto: return "Sofort fertig; nur Selbstkorrekturen glättet Apple Intelligence."
-        case .fastOnly: return "Füllwörter raus, gelernte Schreibweisen rein – unter 1 ms."
-        case .appleIntelligence: return "Glättet jedes Diktat lokal, ohne etwas zu kürzen."
+        case .auto: return "Entfernt Füllwörter und schreibt deine Wörter richtig, ohne Wartezeit."
+        case .fastOnly: return "Wie Automatisch, nur nie mit Apple Intelligence."
+        case .appleIntelligence: return "Glättet jedes Diktat auf diesem Mac, ohne zu kürzen."
         }
     }
 }
@@ -53,8 +54,8 @@ enum PolishEngine: String, CaseIterable, Codable, Sendable, Identifiable {
 @MainActor
 final class Settings: ObservableObject {
     static let shared = Settings()
-    /// Passwort-Manager: dort nie Verlauf, Aufnahme, Lernen oder Bildschirmkontext (Bundle-IDs)
-    static let defaultExcludedApps = ["com.1password.1password", "com.apple.Passwords", "com.bitwarden.desktop", "org.keepassxc.keepassxc"]
+    /// Passwort-Manager: dort nie Verlauf, Aufnahme, Lernen oder Bildschirmkontext. Fest, siehe `isExcluded`.
+    static let defaultExcludedApps = MCPAccessSettings.passwordApps
 
     private let d: UserDefaults
     private var isReloading = false
@@ -122,9 +123,6 @@ final class Settings: ObservableObject {
 
     /// Wer poliert (Standard `.auto`, s. `PolishEngine`)
     @Published var polishEngine: PolishEngine { didSet { if !isReloading { d.set(polishEngine.rawValue, forKey: "polishEngine") } } }
-    /// Text direkt per Bedienungshilfen (`AXSelectedText`) einsetzen statt Zwischenablage + ⌘V (nur native Felder mit
-    /// Rücklese-Prüfung, sonst ⌘V). Standard aus: Lucas Raycast-Verlauf (`keepInClipboard`) bleibt unberührt.
-    @Published var directAXInsert: Bool { didSet { if !isReloading { d.set(directAXInsert, forKey: "directAXInsert") } } }
     /// Experiment: Pfeil schießt an die Einfügestelle (`ArrowShot`), Standard aus
     @Published var arrowShot: Bool { didSet { if !isReloading { d.set(arrowShot, forKey: "arrowShot") } } }
     /// Inkognito: kein Verlauf, keine gesicherte Aufnahme, kein Auto-Lernen, kein Daemon, Einfügen ohne Spur in der
@@ -174,7 +172,8 @@ final class Settings: ObservableObject {
 
     nonisolated static func isExcluded(_ bundleID: String?, in list: [String]) -> Bool {
         guard let id = bundleID?.lowercased(), !id.isEmpty else { return false }
-        return list.contains { $0.lowercased() == id }
+        // Passwort-Apps zählen immer, auch wenn ein alter Stand sie aus der Liste genommen hat
+        return (MCPAccessSettings.passwordApps + list).contains { $0.lowercased() == id }
     }
 
     /// `--quiet-launch` oder UserDefaults `quietLaunch` (gilt für genau einen Start und wird dabei zurückgesetzt).
@@ -185,6 +184,11 @@ final class Settings: ObservableObject {
         return once || CommandLine.arguments.contains("--quiet-launch")
     }
 
+    /// Der Hinweis „Tell läuft oben weiter.“ kommt genau einmal, beim ersten ⌘Q
+    var keepsRunningHintShown: Bool {
+        get { d.bool(forKey: "keepsRunningHintShown") }
+        set { d.set(newValue, forKey: "keepsRunningHintShown") }
+    }
     var onboardingShown: Bool {
         get { d.bool(forKey: "onboardingShown") }
         set { d.set(newValue, forKey: "onboardingShown") }
@@ -225,7 +229,6 @@ final class Settings: ObservableObject {
         t3DeliveryMode = T3DeliveryMode(rawValue: d.string(forKey: "t3DeliveryMode") ?? "") ?? .clipboard
         // Neue Schlüssel: fehlen sie (bestehende Installation), gilt der Standard; nichts Bestehendes wird überschrieben
         polishEngine = PolishEngine(rawValue: d.string(forKey: "polishEngine") ?? "") ?? .auto
-        directAXInsert = d.object(forKey: "directAXInsert") as? Bool ?? false
         arrowShot = d.object(forKey: "arrowShot") as? Bool ?? false
         incognitoMode = d.object(forKey: "incognitoMode") as? Bool ?? false
         excludedApps = (d.array(forKey: "excludedApps") as? [String]) ?? Settings.defaultExcludedApps
@@ -282,7 +285,6 @@ final class Settings: ObservableObject {
         take("t3DeliveryMode", \.t3DeliveryMode)
         take("t3SendDirectly", \.t3SendDirectly)
         take("polishEngine", \.polishEngine)
-        take("directAXInsert", \.directAXInsert)
         take("arrowShot", \.arrowShot)
         take("incognitoMode", \.incognitoMode)
         take("excludedApps", \.excludedApps)

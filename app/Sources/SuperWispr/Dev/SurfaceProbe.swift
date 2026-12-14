@@ -13,10 +13,14 @@ enum SurfaceProbe {
     struct Node: Codable {
         var role: String
         var text: String
+        var help = ""
+        /// Weitere Aktionen (VoiceOver: Ctrl-Opt-Cmd-Leertaste)
+        var actions: [String] = []
     }
 
     /// Ansicht offscreen zeichnen und alle Bedienungshilfen-Knoten (Rolle, Titel/Label/Wert) einsammeln
-    static func surface<V: View>(_ view: V, size: CGSize = SettingsRenderer.windowSize, dark: Bool = false) -> [Node] {
+    static func surface<V: View>(_ view: V, size: CGSize = SettingsRenderer.windowSize, dark: Bool = false,
+                                 ocr readsImage: Bool = true) -> [Node] {
         // wie `SettingsRenderer.snapshot`: Layout auf 2× (Retina), sonst rundet ein 1×-Monitor am Render-Mac Zeilen anders
         // und die Texterkennung liest einzelne Zeilen nur halb („enden & Tastenkürz“)
         let host = NSHostingView(rootView: view.environment(\.controlActiveState, .key).environment(\.displayScale, 2))
@@ -41,7 +45,7 @@ enum SurfaceProbe {
         func walk(_ any: Any, depth: Int) {
             guard depth < 40, let o = any as? NSObject, seen.insert(ObjectIdentifier(o)).inserted else { return }
             let role = (get(o, "accessibilityRole") as? String) ?? ""
-            var parts = ["accessibilityTitle", "accessibilityLabel", "accessibilityValue"]
+            var parts = ["accessibilityTitle", "accessibilityLabel", "accessibilityValue", "accessibilityValueDescription"]
                 .compactMap { get(o, $0) as? String }.filter { !$0.isEmpty }
             // ältere Attribut-API (so liest VoiceOver Symbol-Knöpfe und Menüs)
             if parts.isEmpty, o.responds(to: NSSelectorFromString("accessibilityAttributeValue:")) {
@@ -49,7 +53,8 @@ enum SurfaceProbe {
                     o.perform(NSSelectorFromString("accessibilityAttributeValue:"), with: $0.rawValue)?.takeUnretainedValue() as? String
                 }.filter { !$0.isEmpty }
             }
-            out.append(Node(role: role, text: parts.joined(separator: " | ")))
+            out.append(Node(role: role, text: parts.joined(separator: " | "), help: get(o, "accessibilityHelp") as? String ?? "",
+                            actions: (get(o, "accessibilityCustomActions") as? [NSAccessibilityCustomAction] ?? []).map(\.name)))
             var kids = (get(o, "accessibilityChildren") as? [Any]) ?? []
             if kids.isEmpty, o.responds(to: NSSelectorFromString("accessibilityAttributeValue:")) {
                 kids = (o.perform(NSSelectorFromString("accessibilityAttributeValue:"), with: NSAccessibility.Attribute.children.rawValue)?
@@ -59,7 +64,7 @@ enum SurfaceProbe {
         }
         walk(host, depth: 0)
         // sichtbarer Text: Bild in 2× wie auf Retina, lokal erkannt (Vision, ohne Netz)
-        if let png = SettingsRenderer.png(of: win.contentView?.superview ?? host) {
+        if readsImage, let png = SettingsRenderer.png(of: win.contentView?.superview ?? host) {
             out += ocr(png).map { Node(role: "OCR", text: $0) }
         }
         return out
@@ -79,6 +84,8 @@ enum SurfaceProbe {
     /// Im Render-Prozess: alle Oberflächen einsammeln und als JSON schreiben
     static func dump(to url: URL) -> Int32 {
         NSApplication.shared.setActivationPolicy(.prohibited)
+        // Das setzt auch VoiceOver. Ohne das Merkmal baut SwiftUI den Baum nur in Teilen auf.
+        NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
         var out: [String: [Node]] = [:]
         out["sidebar"] = surface(MainSidebar(state: SettingsRenderer.sampleState()), size: CGSize(width: DS.sidebarWidth, height: 600))
         let tabsState = SettingsRenderer.sampleState()
@@ -90,11 +97,14 @@ enum SurfaceProbe {
         for tab in SettingsTab.allCases {
             let st = SettingsRenderer.sampleState()
             st.settingsTab = tab
-            // ganzer Reiter samt Scrollbereich (SwiftUI meldet nur gezeichnete Zeilen), Breite wie das echte Fenster
-            // Bei 1.600 pt verkleinert Vision die Sprachzeilen und schneidet Buchstaben ab.
-            let height: CGFloat = tab == .speech ? 1_100 : 1_600
+            // ganze Seite in der Größe des echten Fensters (SwiftUI meldet nur gezeichnete Zeilen)
             out["settings-\(tab.rawValue)"] = surface(SettingsRootView(state: st, settings: st.settings),
-                                                       size: CGSize(width: SettingsWindowController.size.width, height: height))
+                                                       size: CGSize(width: SettingsWindowController.width, height: SettingsRenderer.settingsHeight(st)))
+        }
+        for topic in AdvancedTopic.allCases {
+            let st = SettingsRenderer.sampleState()
+            out["settings-advanced-\(topic.rawValue)"] = surface(AdvancedSheet(topic: topic, state: st, settings: st.settings) {},
+                                                                 size: CGSize(width: DS.Clip.sheetWidth, height: 1_000))
         }
         let search = SettingsRenderer.sampleState()
         SettingsRenderer.searchSetup(query: "budget")(search)
@@ -106,6 +116,18 @@ enum SurfaceProbe {
         }
         let history = SettingsRenderer.sampleState()
         out["history"] = surface(HistoryPane(state: history, settings: history.settings), size: CGSize(width: 620, height: 600))
+        // Videos mit synthetischen Clips, Liste und ausgeklappter Eintrag
+        if let clips = MeetingsRenderer.wait({ await ClipsRenderer.prepare() }) {
+            defer { try? FileManager.default.removeItem(at: clips.tmp) }
+            for (name, expanded) in [("videos", false), ("videos-detail", true)] {
+                let st = SettingsRenderer.sampleState()
+                st.section = .videos
+                st.previewClips = clips.clips
+                if expanded { st.previewExpandedClip = clips.clips.first?.id }
+                out[name] = surface(MainRootView(state: st, settings: st.settings))
+            }
+        }
+        for (name, nodes) in HUDRenderer.surfaces() { out["pill-\(name)"] = nodes }
         for segment in WordsSegment.allCases {
             for dark in [false, true] {
                 let st = SettingsRenderer.sampleState()

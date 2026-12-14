@@ -507,13 +507,36 @@ final class ClipsController: ObservableObject {
         }
     }
 
+    /// Videos ohne Transkript nachholen: Modell war noch nicht da, Tell wurde dabei beendet oder die Aufnahme kam aus
+    /// der Rettung. Eins nach dem anderen und nie neben einer Aufnahme.
+    func catchUpTranscripts() {
+        guard catchUp == nil else { return }
+        let store = store
+        catchUp = Task { [weak self] in
+            defer { self?.catchUp = nil }
+            let open = await Task.detached(priority: .utility) {
+                store.list().filter { [.pending, .unavailable].contains($0.manifest.transcript) && FileManager.default.fileExists(atPath: $0.voiceURL.path) }
+            }.value
+            for pkg in open {
+                while self?.phase != .idle { try? await Task.sleep(for: .seconds(5)); if self == nil { return } }
+                guard await LocalSTT.shared.isReady else { return }
+                let final = await Self.transcribed(pkg, store: store)
+                self?.onFinished?(final, false)
+            }
+        }
+    }
+    private var catchUp: Task<Void, Never>?
+
     /// Schreibt nie das Manifest von Aufnahmeende zurück: Status und Zitate landen auf dem aktuellen Manifest der Platte,
     /// ein inzwischen gesicherter Trim oder Titel bleibt (`ClipStore.applyTranscript`).
     nonisolated private static func transcribed(_ pkg: ClipPackage, store: ClipStore) async -> ClipPackage {
         guard await LocalSTT.shared.isReady else {
             return (try? store.setTranscriptState(.unavailable, for: pkg)) ?? store.load(pkg.url) ?? pkg
         }
-        let segments = (try? await LocalClipTranscriber().transcribe(voiceWAV: pkg.voiceURL)) ?? []
+        // Ein Fehler ist kein leeres Transkript: sonst wäre der gesprochene Text still und für immer weg
+        guard let segments = try? await LocalClipTranscriber().transcribe(voiceWAV: pkg.voiceURL) else {
+            return (try? store.setTranscriptState(.unavailable, for: pkg)) ?? store.load(pkg.url) ?? pkg
+        }
         return (try? store.applyTranscript(segments, to: pkg)) ?? store.load(pkg.url) ?? pkg
     }
 }

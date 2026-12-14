@@ -23,6 +23,8 @@ struct MeetingNotesModel: Equatable {
         /// offener Punkt: Besitzer (`Du`, Vorname) und Frist
         var owner: String?
         var due: String?
+        /// `OpenItem.key`, nur bei offenen Punkten
+        var doneKey: String? = nil
     }
 
     struct Block: Identifiable, Equatable {
@@ -60,7 +62,7 @@ struct MeetingNotesModel: Equatable {
                 rows.append(Row(id: "b\(i)", kind: .todo, text: item.text, stamp: b.typedAtOffset, time: item.evidence?.t0,
                                 evidence: item.evidence.map { [$0] } ?? sources,
                                 links: HybridSynthesizer.numberLinks(in: item.text, evidence: sources + (item.evidence.map { [$0] } ?? [])),
-                                owner: owner(item.ownerId), due: item.due))
+                                owner: owner(item.ownerId), due: item.due, doneKey: item.key))
                 // die Zusage selbst als Ergänzung, ohne die Frist (steht schon beim Kästchen)
                 for (j, c) in b.claims.enumerated() {
                     rows.append(claimRow(c, id: "b\(i)c\(j)", text: c.kind == .todo ? HybridSynthesizer.splitDue(c.text).task : nil))
@@ -77,7 +79,7 @@ struct MeetingNotesModel: Equatable {
             let ev = item.evidence.map { [$0] } ?? []
             blocks.append(Block(id: "o\(i)", title: i == 0 ? "Offene Punkte" : nil, rows: [
                 Row(id: "o\(i)", kind: .todo, text: item.text, time: item.evidence?.t0, evidence: ev,
-                    links: HybridSynthesizer.numberLinks(in: item.text, evidence: ev), owner: owner(item.ownerId), due: item.due),
+                    links: HybridSynthesizer.numberLinks(in: item.text, evidence: ev), owner: owner(item.ownerId), due: item.due, doneKey: item.key),
             ]))
         }
         for (i, g) in s.gaps.enumerated() {
@@ -115,7 +117,6 @@ struct MeetingRowAnchors: PreferenceKey {
 
 struct MeetingEnhancedView: View {
     @ObservedObject var meetings: MeetingsController
-    @State private var done: Set<String> = []
     @State private var linkTapped = Date.distantPast
 
     var body: some View {
@@ -171,8 +172,9 @@ struct MeetingEnhancedView: View {
     }
 
     private func rowView(_ row: MeetingNotesModel.Row, model: MeetingNotesModel) -> some View {
-        MeetingNoteRow(row: row, selected: meetings.evidenceFocus?.anchor == row.id, done: done.contains(row.id),
-                       toggle: { if done.contains(row.id) { done.remove(row.id) } else { done.insert(row.id) } }) {
+        MeetingNoteRow(row: row, selected: meetings.evidenceFocus?.anchor == row.id,
+                       done: row.doneKey.map { meetings.meeting?.doneItems?.contains($0) == true } ?? false,
+                       toggle: { if let k = row.doneKey { meetings.toggleDone(k) } }) {
             // Klick auf die Zeile: erster Beleg. Ein Klick auf eine Zahl kommt als Link und hat Vorrang.
             guard let e = row.evidence.first else { return }
             DispatchQueue.main.async {
@@ -267,6 +269,12 @@ struct MeetingNoteRow: View {
         )
         .contentShape(Rectangle())
         .onTapGesture(perform: open)
+        .contextMenu {
+            Button("Kopieren") {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(row.text, forType: .string)
+            }
+        }
         .onHover { h in withAnimation(DS.Motion.respecting(.easeOut(duration: 0.1))) { hover = h } }
         .help(row.evidence.isEmpty ? "" : "Beleg zeigen")
         .accessibilityElement(children: .combine)
@@ -293,8 +301,7 @@ struct MeetingNoteRow: View {
             .font(Font(ns))
             .foregroundStyle(isLuca ? Color.primary.opacity(done ? 0.45 : 1) : Color.primary.opacity(DS.MeetingText.claimOpacity))
             .lineSpacing(DS.MeetingText.lineSpacing(ns, lineHeight: lh))
-            .tint(Color.primary)
-            .textSelection(.enabled)
+            .tint(Color.primary)   // ohne Textauswahl: die fing den Klick ab, nur der leere Rand öffnete den Beleg
             .fixedSize(horizontal: false, vertical: true)
     }
 

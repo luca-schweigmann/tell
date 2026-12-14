@@ -338,13 +338,38 @@ struct HUDPill: View {
         return false
     }
 
+    private func perform(_ action: PillSpeech.Action) {
+        switch action {
+        case .cancel: onCancel()
+        case .undo: onUndo()
+        case .perform: onAction()
+        case .nextTarget: onT3Cycle()
+        case .toggleShot: onT3Camera()
+        case .recover:
+            if case .rescued(_, let id?, _) = phase { onRescue(id, .recover) }
+        case .closeRescue:
+            if case .rescued(let reason, let id?, _) = phase {
+                if reason.mayAlreadyBeInserted { onRescue(id, .alreadyThere) } else { onCloseRescue(id) }
+            }
+        }
+    }
+
     var body: some View {
+        let speech = PillSpeech.of(phase, badge: badge, elapsed: elapsed, t3Hint: t3Hint, audio: audio)
         let glow = audio == .live ? Self.glow(phase, levels) : 0
         PillContent(phase: phase, levels: levels, badge: badge, elapsed: elapsed, recordingKey: recordingKey, hovering: hovering, style: style,
                     t3Hint: t3Hint, audio: audio, onUndo: onUndo, onCancel: onCancel, onAction: onAction, onRescue: onRescue,
                     onCloseRescue: onCloseRescue, onT3Cycle: onT3Cycle, onT3Camera: onT3Camera)
             .background { PillChrome(style: style, vibrancy: vibrancy, glow: glow) }
             .modifier(PillDepth(style: style, glow: glow))
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(speech.label)
+            .accessibilityActions {
+                // SwiftUI gibt die Aktionen in umgekehrter Reihenfolge weiter
+                ForEach(Array(speech.actions.reversed().enumerated()), id: \.offset) { _, action in
+                    Button(action.name) { perform(action.kind) }
+                }
+            }
             // Legende hängt außerhalb der Pille: Größe, Andocken und Hover der Pille bleiben unverändert
             .overlay(alignment: legendEdge) {
                 if showsLegend {
@@ -466,7 +491,6 @@ struct PillDepth: ViewModifier {
                 }
             }
             .environment(\.colorScheme, .dark)
-            .accessibilityElement(children: .combine)
     }
 }
 
@@ -506,7 +530,6 @@ struct PillContent: View {
                 if warning {
                     Circle().strokeBorder(DS.warning.opacity(0.75), lineWidth: 1)
                         .frame(width: 21, height: 21)
-                        .accessibilityHidden(true)
                 }
             }
     }
@@ -521,7 +544,6 @@ struct PillContent: View {
                         .foregroundStyle(.white)
                         .shadow(color: .black.opacity(0.9), radius: 1)
                         .offset(x: 2.5, y: 2.5)
-                        .accessibilityLabel("Daueraufnahme")
                 }
             }
             .frame(width: 18, height: 18)
@@ -537,7 +559,6 @@ struct PillContent: View {
                     }
                     .buttonStyle(.plain)
                     .help("Aufnahme abbrechen")
-                    .accessibilityLabel("Aufnahme abbrechen")
                 }
             }
     }
@@ -556,7 +577,8 @@ struct PillContent: View {
             .font(label.monospacedDigit())
             .foregroundStyle(.white.opacity(0.78))
             .lineLimit(1).fixedSize()
-            .contentTransition(DS.reducedMotion ? .identity : .numericText())
+            // Kein `.numericText()`: CoreGraphics behält jede Zwischengröße der Ziffern, 25 MB je Minute sichtbarer Uhr
+            .contentTransition(.identity)
             .animation(DS.Motion.respecting(DS.Motion.snappy), value: Int(elapsed))
     }
 
@@ -574,18 +596,14 @@ struct PillContent: View {
 
     @ViewBuilder private func rescue(_ reason: RescueReason, id: UUID?, privateUntil: String?) -> some View {
         let message = reason.message(privateUntil: privateUntil)
-        let secondary = reason.mayAlreadyBeInserted ? "Steht schon da" : "Schließen"
+        let secondary = reason.closeTitle
         let close: () -> Void = {
             guard let id else { return }
             if reason.mayAlreadyBeInserted { onRescue(id, .alreadyThere) }
             else { onCloseRescue(id) }
         }
-        mark(.ready, warning: true).accessibilityHidden(true)
+        mark(.ready, warning: true)
         Text(message).font(label).foregroundStyle(.white).lineLimit(1)
-            .accessibilityLabel("\(message), \(reason.detail)")
-            .accessibilityActions {
-                if !hovering { Button(secondary, action: close) }
-            }
         if hovering {
             Button(action: close) {
                 if reason.mayAlreadyBeInserted {
@@ -599,7 +617,6 @@ struct PillContent: View {
             .buttonStyle(.plain)
             .foregroundStyle(.white.opacity(0.78))
             .fixedSize()
-            .accessibilityLabel(secondary)
             .help(secondary)
             .transition(.opacity)
         }
@@ -642,18 +659,16 @@ struct PillContent: View {
             TellHitDone(label: inComposer ? "In \(target)" : "→ \(target)", font: label, spacing: style.spacing)
             if shot {
                 Image(systemName: "camera.fill").font(DS.Typo.pillMicro).foregroundStyle(.white.opacity(0.7))
-                    .accessibilityLabel("mit Bildschirmfoto")
             }
         case .copiedAppShot(let shot):
             TellHitDone(label: "App-Shot kopiert", font: label, spacing: style.spacing)
             PillKeyCap(text: "⌘V")
             if shot {
                 Image(systemName: "camera.fill").font(DS.Typo.pillMicro).foregroundStyle(.white.opacity(0.7))
-                    .accessibilityLabel("mit Bildschirmfoto")
             }
         case .processing(_, let duration):
             // Die 250-ms-Schwelle liegt vor der ganzen Zeile, nie ein leeres Textfeld zeigen.
-            TellStateMark(state: .processing, size: 16).accessibilityHidden(true)
+            TellStateMark(state: .processing, size: 16)
             Text(badge == .selection ? "Umschreiben …" : "Wandle um …")
                 .font(label).foregroundStyle(badge == .selection ? DS.rewriteIndigo : .white)
                 .lineLimit(1).fixedSize()
@@ -687,18 +702,17 @@ struct PillContent: View {
                     .contentShape(Capsule())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("Gelerntes rückgängig machen")
         case .clipboard:
-            mark(.ready).accessibilityHidden(true)
+            mark(.ready)
             Text("In Zwischenablage").font(label).foregroundStyle(.white)
         case .message(let text):
-            mark(.ready, warning: true).accessibilityHidden(true)
+            mark(.ready, warning: true)
             Text(text).font(label).foregroundStyle(.white).lineLimit(1).truncationMode(.middle)
         case .info(let text):
             TellStateMark(state: .ready, size: 16)
             Text(text).font(label).foregroundStyle(.white).lineLimit(1).truncationMode(.middle)
         case .preview:
-            mark(.ready).accessibilityHidden(true)
+            mark(.ready)
             Waveform(levels: levels, style: style, peaks: false)
             Text("Ziehen zum Andocken").font(label).foregroundStyle(.white.opacity(0.85))
         }
@@ -782,7 +796,6 @@ struct T3TargetChip: View {
         }
         .buttonStyle(.plain)
         .help(parsed.mode == .plain ? "Ziel-Chat: Tab oder Klick wählt den nächsten" : "⌘ kurz drücken wechselt zwischen Zeichnen und Bedienen")
-        .accessibilityLabel(parsed.mode == .draw ? "Zeichnen, \(parsed.text)" : (parsed.mode == .free ? "Frei bedienen, \(parsed.text)" : displayText))
     }
 }
 
@@ -819,7 +832,6 @@ struct T3CameraButton: View {
         }
         .buttonStyle(.plain)
         .help(permissionMissing ? "Bildschirmaufnahme nicht erlaubt, Text geht ohne Bild" : "S oder Klick: Bildschirmfoto an/aus")
-        .accessibilityLabel(armed ? "Bildschirmfoto an" : "Bildschirmfoto aus")
     }
 }
 
@@ -836,8 +848,6 @@ struct MicFaultLine: View {
         .lineLimit(1)
         .fixedSize()
         .transition(.opacity)
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel(text)
     }
 }
 
@@ -855,7 +865,6 @@ struct PillActionButton: View {
         }
         .buttonStyle(.plain)
         .fixedSize()
-        .accessibilityLabel(title)
     }
 }
 
@@ -930,6 +939,7 @@ final class HUDPanel: NSPanel {
         hasShadow = false
         ignoresMouseEvents = true
         hidesOnDeactivate = false
+        canHide = false
         isReleasedWhenClosed = false
         isMovable = false   // wir ziehen selbst (mit Snap), nie das System
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
@@ -1001,6 +1011,7 @@ final class SnapGuidePanel: NSPanel {
         hasShadow = false
         ignoresMouseEvents = true
         hidesOnDeactivate = false
+        canHide = false
         isReleasedWhenClosed = false
         alphaValue = 0
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
@@ -1116,6 +1127,7 @@ final class HUDController {
         guard phase != .hidden else { hide(); return }
         if phase.isRecording, !model.phase.isRecording { model.recordingStart = Date() }
         present()
+        if phase != model.phase, let text = PillSpeech.announcement(phase) { announce(text) }
         model.phase = phase
         if let hideAfter { scheduleHide(after: hideAfter) }
     }
@@ -1153,10 +1165,12 @@ final class HUDController {
     func setAudio(_ state: AudioWatchdog.State) {
         guard model.audio != state else { return }
         model.audio = state
-        if let text = state.message {
-            NSAccessibility.post(element: NSApp as Any, notification: .announcementRequested,
-                                 userInfo: [.announcement: text, .priority: NSAccessibilityPriorityLevel.high.rawValue])
-        }
+        if let text = state.message { announce(text) }
+    }
+
+    private func announce(_ text: String) {
+        NSAccessibility.post(element: NSApp as Any, notification: .announcementRequested,
+                             userInfo: [.announcement: text, .priority: NSAccessibilityPriorityLevel.high.rawValue])
     }
     func resetLevels() { model.resetLevels() }
 

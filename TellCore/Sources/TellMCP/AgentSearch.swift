@@ -29,7 +29,7 @@ extension MCPServer {
     }
 
     func searchItems(_ args: [String: Any]) -> [String: Any] {
-        let privacy = config.privacy()
+        let gate = gate()
         let kind = (args["type"] as? String).flatMap(Kind.init(rawValue:))
         let app = (args["app"] as? String)?.lowercased()
         let query = args["query"] as? String ?? ""
@@ -41,8 +41,7 @@ extension MCPServer {
         typealias Hit = (ts: Double, id: String, row: [String: Any])
         func before(_ a: Hit, _ b: Hit) -> Bool { a.ts == b.ts ? a.id < b.id : a.ts > b.ts }
         var hits: [Hit] = []
-        let access = config.access()
-        var shared: Set<String> = []
+        var shown: [Meeting] = []
         func add(_ k: Kind, _ id: String, _ ts: Double, _ text: String, source: String? = nil,
                  start: Double? = nil, end: Double? = nil, excerpt: Bool = false) {
             guard wants(k), ts.isFinite, range.contains(ts), app == nil || source?.lowercased() == app,
@@ -64,9 +63,8 @@ extension MCPServer {
             }
         }
 
-        if !privacy.deviceOnly, wants(.dictation) || wants(.appshot) {
-            let result = AgentDictations.search(access: access, query: query, range: range, limit: limit,
-                                                 privacy: privacy, app: app, type: kind?.rawValue, historyURL: config.historyURL, fetch: config.dictations)
+        if gate.readsHistory, wants(.dictation) || wants(.appshot) {
+            let result = AgentDictations.search(gate: gate, query: query, range: range, limit: limit, app: app, type: kind?.rawValue, historyURL: config.historyURL, fetch: config.dictations)
             for row in result["dictations"] as? [[String: Any]] ?? [] {
                 guard let id = row["item_id"] as? String, let ts = row["at_unix"] as? Double,
                       let text = row["text"] as? String else { continue }
@@ -74,10 +72,11 @@ extension MCPServer {
             }
         }
         if wants(.meeting) || wants(.note) {
-            if !privacy.deviceOnly { shared = Set(config.shares.all().filter(\.isActive).map(\.meetingID)) }
-            for m in config.meetings() {
-                let full = shared.contains(m.id) && AgentShareStore.canShare(m)
-                guard full || privacy.excerptMeetings.contains(m.id) else { continue }
+            let shares = config.shares.records(), excerpts = gate.excerptMeetings
+            for m in gate.isOpen(.meetings) || !excerpts.isEmpty ? config.meetings() : [] {
+                let full = gate.meeting(m, shares[m.id])
+                guard full || excerpts.contains(m.id) else { continue }
+                if full { shown.append(m) }
                 let base = m.startedAt.timeIntervalSince1970
                 let prefix = "meeting/\(m.id)"
                 if full {
@@ -87,7 +86,7 @@ extension MCPServer {
                     }
                 }
                 guard wants(.meeting) else { continue }
-                for s in m.segments where full || privacy.permits(m, s) {
+                for s in m.segments where full || gate.excerpt(m, s) {
                     var source: String?
                     if full, case let .system(process) = s.source { source = process }
                     add(.meeting, "\(prefix)/segment/\(s.id)", base + s.t0, s.text, source: source,
@@ -95,8 +94,8 @@ extension MCPServer {
                 }
             }
         }
-        if wants(.clip), !privacy.deviceOnly, !privacy.clips.isEmpty {
-            for p in config.clips() where privacy.clips.contains(p.id) && p.allows(.mcp) {
+        if wants(.clip) {
+            for p in authorizedClips() where p.allows(.mcp) {
                 let m = p.manifest
                 var source: String?
                 if case let .window(_, _, bundle) = m.source { source = bundle }
@@ -112,8 +111,8 @@ extension MCPServer {
             }
         }
         // Eine Änderung der Freigaben während einer langen Suche verwirft die Antwort.
-        if config.privacy() != privacy || config.access() != access ||
-            (!shared.isEmpty && !shared.isSubset(of: config.shares.all().filter(\.isActive).map(\.meetingID))) {
+        let shares = shown.isEmpty ? [:] : config.shares.records()
+        if self.gate() != gate || !shown.allSatisfy({ gate.meeting($0, shares[$0.id]) }) {
             hits.removeAll()
         }
         let sorted = hits.sorted(by: before)

@@ -77,7 +77,7 @@ struct MeetingListView: View {
                         .help("Termine aus deinem Kalender eine Minute vorher vorschlagen. Liest nur auf diesem Mac, startet nie von selbst.")
                         .accessibilityLabel("Termine vorschlagen")
                     }
-                    Button(meetings.isRecording ? "Zum Meeting" : "Neues Meeting") { meetings.newMeeting() }
+                    Button(meetings.isRecording ? "Zum Meeting" : "Neues Meeting") { meetings.newMeetingOrDraft() }
                         .buttonStyle(TellPrimaryButtonStyle())
                         .fixedSize()
                         .keyboardShortcut("n", modifiers: .command)
@@ -101,8 +101,8 @@ struct MeetingListView: View {
                         }
                     }
                 }
-                .frame(maxWidth: DS.contentMaxWidth, alignment: .leading)
-                .padding(.horizontal, DS.pageHorizontal)
+                .frame(maxWidth: DS.contentMaxWidth + 2 * DS.rowInset, alignment: .leading)
+                .padding(.horizontal, DS.pageHorizontal - DS.rowInset)   // Text steht unter dem Titel, nur die Hinterlegung ragt hinaus
                 .padding(.top, 2)
                 .padding(.bottom, 20)
                 .frame(maxWidth: .infinity)
@@ -269,6 +269,7 @@ struct MeetingRow: View {
     let open: () -> Void
     let delete: () -> Void
     @State private var hover = false
+    @State private var asksDelete = false
 
     var body: some View {
         Button(action: open) {
@@ -301,7 +302,13 @@ struct MeetingRow: View {
         }
         .buttonStyle(.plain)
         .onHover { h in withAnimation(DS.Motion.respecting(.easeOut(duration: 0.12))) { hover = h } }
-        .contextMenu { Button("Löschen", role: .destructive, action: delete) }
+        .contextMenu { Button("Löschen …", role: .destructive) { asksDelete = true } }
+        .confirmationDialog("„\(meeting.title.isEmpty ? "Ohne Titel" : meeting.title)“ löschen?", isPresented: $asksDelete) {
+            Button("Löschen", role: .destructive, action: delete)
+            Button("Abbrechen", role: .cancel) {}
+        } message: {
+            Text("Notizen, Transkript und Aufnahme sind danach weg.")
+        }
         .accessibilityLabel(meeting.title)
     }
 

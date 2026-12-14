@@ -49,7 +49,9 @@ enum UpdateCheck {
 
         func willInstall() { terminating = true }
         func cancel() { resume = nil; terminating = false }
-        func blockTermination(busy: Bool) -> Bool { busy && (deferred || terminating) }
+        /// Nur das Update selbst wartet auf das Ende einer Aufnahme. Solange es nur aufgeschoben ist (`deferred`), kann
+        /// es Tell nicht beenden: Dann kommt das Beenden vom Nutzer oder von macOS und gilt.
+        func blockTermination(busy: Bool) -> Bool { busy && terminating }
     }
 
     /// Nur ersetzen, wenn auch Sparkle selbst keine Referenz mehr hält.

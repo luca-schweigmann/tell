@@ -12,8 +12,6 @@ final class ClipPCMConverter: @unchecked Sendable {
     private var converter: AVAudioConverter?
     private var inputFormat: AVAudioFormat?
 
-    private final class Fed: @unchecked Sendable { var done = false }
-
     func convert(_ sb: CMSampleBuffer) -> [Float]? {
         guard let desc = CMSampleBufferGetFormatDescription(sb),
               let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(desc),
@@ -29,21 +27,11 @@ final class ClipPCMConverter: @unchecked Sendable {
         }
         guard let converter else { return nil }
         let capacity = AVAudioFrameCount(Double(frames) * output.sampleRate / inFormat.sampleRate + 64)
-        guard let outBuf = AVAudioPCMBuffer(pcmFormat: output, frameCapacity: capacity) else { return nil }
-        let fed = Fed()
-        var error: NSError?
-        let status = converter.convert(to: outBuf, error: &error) { _, inputStatus in
-            if fed.done {
-                inputStatus.pointee = .noDataNow
-                return nil
-            }
-            fed.done = true
-            inputStatus.pointee = .haveData
-            return inBuf
+        let (parts, error) = converter.convertAll(OneShotInput(inBuf), capacity: capacity)
+        guard error == nil else { return nil }
+        return parts.flatMap { part in
+            part.floatChannelData.map { Array(UnsafeBufferPointer(start: $0[0], count: Int(part.frameLength) * ClipAudioMixer.channels)) } ?? []
         }
-        guard status != .error, let data = outBuf.floatChannelData else { return nil }
-        let count = Int(outBuf.frameLength) * ClipAudioMixer.channels
-        return Array(UnsafeBufferPointer(start: data[0], count: count))
     }
 }
 

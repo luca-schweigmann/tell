@@ -85,6 +85,28 @@ final class ModelResidencyTests: XCTestCase {
         XCTAssertFalse(resumed.sleeping)
     }
 
+    /// Der Wecker startet am Ende der Aufnahme, die Erkennung endet danach. Wer nur die
+    /// Restzeit wartet, entlädt beim ersten Versuch statt erst eine volle Frist später.
+    func testWaitingOnlyTheRemainderUnloadsOnFirstTry() async throws {
+        let local = LocalSTT(fallbackCandidates: { [] })
+        let model = DormantModel()
+        await local.configure(engine: { CohereConfig(engine: .cohereNano) }, cohere: model)
+        let delay: Duration = .milliseconds(400)
+        let timerStart = ContinuousClock.now
+        let job = Task { try await local.transcribe(samples: [0.2], gate: .off) }
+        await model.waitForJob()
+        try await Task.sleep(for: .milliseconds(200))
+        await model.finishJob()
+        _ = try await job.value
+
+        try await Task.sleep(until: timerStart + delay, clock: .continuous)
+        try await Task.sleep(for: await local.idleRemaining(of: delay))
+        let unloaded = await local.unloadIfIdle(after: delay)
+        XCTAssertTrue(unloaded)
+        let done = await local.idleRemaining(of: delay)
+        XCTAssertEqual(done, .zero)
+    }
+
     func testSelectedFallbackAndMissingCoherePreventRelease() async {
         let local = LocalSTT(fallbackCandidates: { [] })
         let model = DormantModel()

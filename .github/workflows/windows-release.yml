@@ -25,6 +25,11 @@ on:
         description: 'Optional Partner Center PublisherDisplayName (defaults to repo var MSIX_PUBLISHER_DISPLAY_NAME)'
         required: false
         type: string
+      keep_packages:
+        description: 'Pakete zum Herunterladen sichern (rund 1,9 GB, 3 Tage). Nur für ein Release nötig, die E2E braucht es nicht.'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -113,13 +118,30 @@ jobs:
           -LiveReportPath "$env:RUNNER_TEMP\e2e-live-report.json"
           -ScreenshotDir "$env:RUNNER_TEMP\win-e2e-screenshots"
 
-      - name: Ergebnis und Pakete sichern
-        id: upload-unsigned
+      - name: Ergebnis sichern (Berichte und Screenshots)
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: tell-win-x64
+          name: tell-win-x64-report
+          retention-days: 14
           if-no-files-found: warn
+          path: |
+            crossplatform/windows/dist/SHA256SUMS.txt
+            crossplatform/windows/dist/winget/
+            ${{ runner.temp }}/e2e-result.json
+            ${{ runner.temp }}/e2e-live-report.json
+            ${{ runner.temp }}/win-e2e-screenshots/
+
+      # Setup, Portable, MSIX und Update-Paket enthalten je dasselbe Sprachmodell (je rund 465 MB, nicht weiter komprimierbar).
+      # Deshalb nur auf Wunsch und kurz: 8 Läufe mit 90 Tagen hatten den GitHub-Speicher gefüllt.
+      - name: Pakete sichern (nur mit keep_packages)
+        if: ${{ success() && inputs.keep_packages }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: tell-win-x64
+          retention-days: 3
+          compression-level: 0
+          if-no-files-found: error
           path: |
             crossplatform/windows/dist/Tell-win-x64-Setup.exe
             crossplatform/windows/dist/Tell-win-x64-portable.zip
@@ -127,9 +149,6 @@ jobs:
             crossplatform/windows/dist/SHA256SUMS.txt
             crossplatform/windows/dist/updates/
             crossplatform/windows/dist/winget/
-            ${{ runner.temp }}/e2e-result.json
-            ${{ runner.temp }}/e2e-live-report.json
-            ${{ runner.temp }}/win-e2e-screenshots/
 
       - name: SignPath-Eingabe sichern (nur zu signierende Binaries)
         id: upload-signpath-input
@@ -137,6 +156,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: tell-win-x64-signpath-input
+          retention-days: 1
           if-no-files-found: error
           path: |
             crossplatform/windows/dist/Tell-win-x64-Setup.exe
@@ -244,5 +264,6 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: tell-win-x64-signed
+          retention-days: 7
           if-no-files-found: error
           path: crossplatform/windows/dist-signed/

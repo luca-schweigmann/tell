@@ -149,7 +149,7 @@ Klicks oder Einfügen in echte Apps:
 | Leerlauf | CPU (% eines Kerns und der Maschine) und RAM (Working Set, privat) des `tell.exe` mit geladenem Modell über 10 s ohne Anfragen |
 
 Alle Messwerte und Schrittergebnisse stehen in `e2e-live-report.json`, die Bilder in `win-e2e-screenshots\`; der Workflow
-lädt beides im Artefakt `tell-win-x64` hoch. Nach einem geladenen Update beginnt die Phase mit einer frischen Installation,
+lädt beides im Artefakt `tell-win-x64-report` hoch (14 Tage), die Pakete nur mit `keep_packages` (3 Tage). Nach einem geladenen Update beginnt die Phase mit einer frischen Installation,
 weil jeder weitere Start von `tell.exe` ein fertig geladenes Paket einspielen würde.
 
 Die E2E mit `-AsCurrentUser` bricht sofort ab, wenn auf dem Konto schon ein Tell-Ordner unter `%LocalAppData%` liegt oder

@@ -62,6 +62,9 @@ struct WordsPane: View {
     @State private var note: String?
     @State private var noteIsWarning = false
     @State private var flash: String?
+    /// Nach dem Hinzufügen steht der Cursor wieder im ersten Feld, bereit für den nächsten Eintrag
+    @State private var editing: Snippet?
+    @FocusState private var firstField: Bool
 
     private var glossary: LocalGlossaryData { state.localGlossary }
     private var entries: [WordEntry] { WordList.entries(glossary) }
@@ -103,6 +106,7 @@ struct WordsPane: View {
         VStack(alignment: .leading, spacing: 0) {
             WordsInputBar(addLabel: "Begriff hinzufügen", canAdd: !trimmed(newTerm).isEmpty, onAdd: add) {
                 TextField("Begriff", text: $newTerm, prompt: Text("Neuer Begriff, z. B. GraphQL"))
+                    .focused($firstField)
                     .onSubmit(add)
                 WordsInputDivider()
                 TextField("Gehört als", text: $newHeard, prompt: Text("gehört als (optional)"))
@@ -131,6 +135,7 @@ struct WordsPane: View {
             WordsInputBar(addLabel: "Snippet hinzufügen", canAdd: !trimmed(newTrigger).isEmpty && !trimmed(newSnippetText).isEmpty,
                           onAdd: addSnippet) {
                 TextField("Auslöser", text: $newTrigger, prompt: Text("Du sagst, z. B. Signatur"))
+                    .focused($firstField)
                     .frame(width: 170)
                     .onSubmit(addSnippet)
                 WordsInputDivider()
@@ -144,7 +149,7 @@ struct WordsPane: View {
                 }
                 ForEach(state.snippets) { sn in
                     WordsRow(title: sn.trigger, subtitle: Self.preview(sn.text), subtitleHelp: sn.text, highlighted: flash == sn.id,
-                             removeLabel: "Snippet „\(sn.trigger)“ löschen") { removeSnippet(sn) }
+                             removeLabel: "Snippet „\(sn.trigger)“ löschen", onEdit: { edit(sn) }) { removeSnippet(sn) }
                         .id(sn.id)
                 }
             }
@@ -174,7 +179,7 @@ struct WordsPane: View {
         guard !t.isEmpty else { return }
         Task {
             let ok = h.isEmpty ? await state.addGlossaryTerm(t) : await state.setGlossaryAlias(heard: h, fixed: t)
-            if ok { newTerm = ""; newHeard = ""; say(nil); flash = WordList.key(t) }
+            if ok { newTerm = ""; newHeard = ""; firstField = true; say(nil); flash = WordList.key(t) }
             else if h.isEmpty, entries.contains(where: { $0.id == WordList.key(t) }) { say("„\(t)“ steht schon drin.") }
             else { say("„\(t)“ ließ sich nicht speichern.", warning: true) }
         }
@@ -194,13 +199,25 @@ struct WordsPane: View {
         let t = trimmed(newTrigger), body = trimmed(newSnippetText)
         guard !t.isEmpty, !body.isEmpty else { return }
         switch state.addSnippet(trigger: t, text: body) {
-        case .added, .updated: newTrigger = ""; newSnippetText = ""; say(nil)
+        case .added, .updated:
+            // anderer Auslöser: der alte Eintrag ist damit ersetzt
+            if let old = editing, let now = state.snippets.first(where: { $0.trigger == t }), now.id != old.id { removeSnippet(old) }
+            editing = nil; newTrigger = ""; newSnippetText = ""; firstField = true; say(nil)
         case .invalid(let why): say(why, warning: true)
         }
     }
 
+    /// Klick auf ein Snippet holt es zum Ändern in die Eingabezeile. Was dort schon getippt ist, bleibt.
+    private func edit(_ sn: Snippet) {
+        guard editing != nil || (trimmed(newTrigger).isEmpty && trimmed(newSnippetText).isEmpty) else { return }
+        editing = sn; newTrigger = sn.trigger; newSnippetText = sn.text; firstField = true
+        say("Ändern und mit Return sichern.")
+    }
+
     private func removeSnippet(_ sn: Snippet) {
-        if !state.removeSnippet(sn) { say("„\(sn.trigger)“ ließ sich nicht löschen.", warning: true) }
+        guard state.removeSnippet(sn) else { say("„\(sn.trigger)“ ließ sich nicht löschen.", warning: true); return }
+        // stand es gerade zum Ändern oben, würde Return es wieder anlegen
+        if editing?.id == sn.id { editing = nil; newTrigger = ""; newSnippetText = ""; say(nil) }
     }
 
     /// Export: Wörterbuch als Datei, die Snippets daneben (ohne Wörter nur die Snippets). Mitnehmen ohne Cloud.
@@ -212,15 +229,25 @@ struct WordsPane: View {
         panel.nameFieldStringValue = hasGlossary ? "Wörterbuch.json" : "Snippets.json"
         panel.allowedContentTypes = [.json]
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        var ok = true
+        var ok = true, second: URL?
         if hasGlossary { ok = state.exportGlossary(to: url) }
         if hasSnippets {
-            let target = hasGlossary ? url.deletingLastPathComponent().appendingPathComponent("snippets.json") : url
+            let target = hasGlossary ? Self.besides(url) : url
+            if hasGlossary { second = target }
             ok = ok && state.exportSnippets(to: target)
         }
         guard ok else { say("Die Datei ließ sich nicht schreiben.", warning: true); return }
         say("Exportiert: " + Self.exportNote(terms: hasGlossary ? glossary.terms.count : nil, aliases: glossary.aliases.count,
-                                             snippets: hasSnippets ? state.snippets.count : nil))
+                                             snippets: hasSnippets ? state.snippets.count : nil)
+            + (second.map { " Die Snippets liegen daneben in „\($0.lastPathComponent)“." } ?? ""))
+    }
+
+    /// Zweite Datei neben der gewählten, nie über eine vorhandene: Nach ihr hat niemand gefragt.
+    static func besides(_ url: URL, exists: (String) -> Bool = { FileManager.default.fileExists(atPath: $0) }) -> URL {
+        let dir = url.deletingLastPathComponent(), base = url.deletingPathExtension().lastPathComponent + " Snippets"
+        var out = dir.appendingPathComponent("\(base).json"), n = 2
+        while exists(out.path) { out = dir.appendingPathComponent("\(base) \(n).json"); n += 1 }
+        return out
     }
 
     /// Import: eine oder beide Dateien, die Art erkennt Tell am Inhalt.
@@ -391,19 +418,15 @@ struct WordsRow: View {
     var subtitleHelp: String?
     var highlighted = false
     let removeLabel: String
+    var onEdit: (() -> Void)?
     let onRemove: () -> Void
     @State private var hover = false
 
     var body: some View {
         HStack(spacing: 10) {
-            VStack(alignment: .leading, spacing: 1) {
-                Text(title).font(DS.Typo.rowTitle.weight(.medium)).lineLimit(1).truncationMode(.middle)
-                if let subtitle {
-                    Text(subtitle).font(DS.Typo.rowSubtitle).foregroundStyle(DS.detail).lineLimit(1).truncationMode(.tail)
-                        .help(subtitleHelp ?? subtitle)
-                }
-            }
-            Spacer(minLength: 8)
+            if let onEdit {
+                Button(action: onEdit) { label }.buttonStyle(.plain)
+            } else { label }
             RemoveButton(label: removeLabel, action: onRemove)
                 .opacity(hover ? 1 : 0)
                 .allowsHitTesting(hover)
@@ -415,9 +438,24 @@ struct WordsRow: View {
             .fill(highlighted ? DS.sidebarSelection : (hover ? DS.rowHover : Color.clear)))
         .contentShape(Rectangle())
         .onHover { hover = $0 }
-        .contextMenu { Button(removeLabel, action: onRemove) }
+        .contextMenu {
+            if let onEdit { Button("Ändern", action: onEdit) }
+            Button(removeLabel, action: onRemove)
+        }
         .accessibilityElement(children: .combine)
         .accessibilityAction(named: "Entfernen", onRemove)
+    }
+
+    private var label: some View {
+        VStack(alignment: .leading, spacing: 1) {
+            Text(title).font(DS.Typo.rowTitle.weight(.medium)).lineLimit(1).truncationMode(.middle)
+            if let subtitle {
+                Text(subtitle).font(DS.Typo.rowSubtitle).foregroundStyle(DS.detail).lineLimit(1).truncationMode(.tail)
+                    .help(subtitleHelp ?? subtitle)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .contentShape(Rectangle())
     }
 }
 

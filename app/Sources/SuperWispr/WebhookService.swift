@@ -40,7 +40,7 @@ final class WebhookService: ObservableObject {
     private var tests: [String: (result: WebhookDeliveryResult, at: Date)] = [:]
     private let isPreview: Bool
     private let secrets: WebhookSecretStore
-    private lazy var dispatcher = WebhookDispatcher(secrets: secrets)
+    private lazy var dispatcher = WebhookDispatcher(secrets: secrets, agents: { AgentAccessStore().load() })
 
     /// Produktiv: Schlüsselbund. `TELL_WEBHOOK_SECRET_FILE` ersetzt ihn nur zusammen mit `SUPERWISPR_HOME` (isolierter
     /// Headless-E2E-Lauf ohne Schlüsselbund-Dialog), nie im normalen Betrieb.
@@ -76,11 +76,10 @@ final class WebhookService: ObservableObject {
 
     // MARK: Ereignisse
 
-    /// Nach dem Speichern eines Diktats im Verlauf. Das Permit gibt es nur mit Opt-in (`MCPAccessSettings.dictations`),
+    /// Nach dem Speichern eines Diktats im Verlauf. Ob der Bereich an ist, prüft `AgentGate` im Dispatcher,
     /// nie für ausgeschlossene Apps, Kunde oder Lokal-Etiketten.
     func emitDictation(id: Int, history: DictationHistory = .shared) {
-        guard configured, let row = history.row(id: id),
-              AgentPrivacyStore().load().permitsHistory(AgentPrivacy.historyID(row.id, row.ts)) else { return }
+        guard configured, let row = history.row(id: id) else { return }
         emit(WebhookPermit.dictation(row, access: MCPAccessSettings.load()))
     }
 
@@ -93,6 +92,8 @@ final class WebhookService: ObservableObject {
     /// Meeting-Ereignisse (`meeting.started`, `meeting.completed`, `transcript.ready`). POINT und Kunde liefern immer `nil`.
     func emitMeeting(_ meeting: Meeting, event: WebhookEvent) {
         guard configured else { return }
+        // Ist der ganze Bereich an, bleibt ein ausdrücklich ausgenommenes Meeting auch hier draußen
+        if AgentAccessStore().load().meetings == .on, AgentShareStore().record(meeting.id)?.isExcluded == true { return }
         emit(WebhookPermit.meeting(meeting, event: event))
     }
 

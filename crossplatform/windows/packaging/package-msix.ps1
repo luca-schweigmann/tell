@@ -49,14 +49,18 @@ try {
 <?xml version="1.0" encoding="utf-8"?>
 <Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
          xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+         xmlns:uap3="http://schemas.microsoft.com/appx/manifest/uap/windows10/3"
+         xmlns:desktop="http://schemas.microsoft.com/appx/manifest/desktop/windows10"
          xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
-         IgnorableNamespaces="uap rescap">
+         IgnorableNamespaces="uap uap3 desktop rescap">
   <Identity Name="$name" Publisher="$pub" Version="$Version.0" ProcessorArchitecture="x64"/>
   <Properties><DisplayName>Tell</DisplayName><PublisherDisplayName>$display</PublisherDisplayName><Logo>Assets\Logo50.png</Logo></Properties>
   <Dependencies><TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.17763.0" MaxVersionTested="10.0.26100.0"/></Dependencies>
   <Resources><Resource Language="de-DE"/></Resources>
   <Applications><Application Id="Tell" Executable="tell.exe" EntryPoint="Windows.FullTrustApplication">
     <uap:VisualElements DisplayName="Tell" Description="Tell Diktat" BackgroundColor="transparent" Square150x150Logo="Assets\Logo150.png" Square44x44Logo="Assets\Logo44.png"/>
+    <!-- tell.exe for terminals and MCP clients: the package folder cannot be started from outside -->
+    <Extensions><uap3:Extension Category="windows.appExecutionAlias" Executable="tell.exe" EntryPoint="Windows.FullTrustApplication"><uap3:AppExecutionAlias><desktop:ExecutionAlias Alias="tell.exe"/></uap3:AppExecutionAlias></uap3:Extension></Extensions>
   </Application></Applications>
   <Capabilities><Capability Name="internetClient"/><rescap:Capability Name="runFullTrust"/><DeviceCapability Name="microphone"/></Capabilities>
 </Package>

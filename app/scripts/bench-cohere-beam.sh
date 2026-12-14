@@ -10,7 +10,7 @@ fi
 for set in "$@"; do
     case "$set" in dev200|test400) ;; *) echo "Use dev200 or test400" >&2; exit 2 ;; esac
 done
-export REAL_DATA="${REAL_DATA:-$PWD/bench/real}"
+export REAL_DATA="${REAL_DATA:?REAL_DATA = Ordner mit sets/ und wav/ setzen}"
 PY="${PY:-python3}"
 model="${COHERE_METAL_DIR:-$HOME/Library/Application Support/SuperWispr/models/cohere-transcribe-2.0-nano-metal}"
 build="$(mktemp -d)"

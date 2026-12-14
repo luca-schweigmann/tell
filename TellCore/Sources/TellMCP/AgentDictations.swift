@@ -7,7 +7,7 @@ import TellMeetings
 /// Freigabe und dieselben Filter durchsetzen. Standard aus: erst `"dictations": true` in `mcp-access.json` gibt ihn frei.
 /// Dann fallen Diktate aus geschützten Apps und solche, die Kunde oder ein eigenes Lokal-Label nennen, immer heraus.
 public enum AgentDictations {
-    public static let offHint = "Diktatverlauf für Agents ist aus. Einschalten in Tell unter Datenschutz & Geräte, Geräte & Verbindungen. Im Modus „Nur auf diesem Gerät“ bleibt der Verlauf für Agents gesperrt. Diktate haben kein eigenes Datenschutzprofil."
+    public static let offHint = "Diktatverlauf für Agents ist aus. Einschalten in Tell unter Einstellungen › KI-Agents › Diktate. Im Modus „Alles nur auf diesem Mac“ bleibt der Verlauf für Agents gesperrt. Diktate haben kein eigenes Datenschutzprofil."
 
     public typealias TimeRange = DictationHistory.TimeRange
 
@@ -49,7 +49,7 @@ public enum AgentDictations {
         let labels: [[String]]
 
         init(access: MCPAccessSettings) {
-            apps = Set(access.protectedApps.map { $0.lowercased() })
+            apps = Set((MCPAccessSettings.passwordApps + access.protectedApps).map { $0.lowercased() })
             // Label und Diktat gleich zerlegen und ganze Wortfolgen vergleichen (`Projekt-Nord` trifft „Projekt-Nord“ und „Projekt Nord“)
             labels = (MCPAccessSettings.builtinLabels + access.protectedLabels).map(MCPTokens.of).filter { !$0.isEmpty }
         }
@@ -70,22 +70,22 @@ public enum AgentDictations {
 
     /// Antwort für `tell_search_dictations` und `tell history --json` (ohne `ok`). `fetch` wird nur bei erteilter Freigabe
     /// aufgerufen, ohne sie bleibt die Datenbank ungelesen.
-    public static func search(access: MCPAccessSettings, query rawQuery: String, range: DictationHistory.TimeRange, limit rawLimit: Int,
-                              privacy: AgentPrivacy = AgentPrivacy(), app: String? = nil, type: String? = nil,
+    public static func search(gate: AgentGate, query rawQuery: String, range: DictationHistory.TimeRange, limit rawLimit: Int,
+                              app: String? = nil, type: String? = nil,
                               historyURL: URL? = nil, fetch: (String, DictationHistory.TimeRange, Int) -> [DictationHistory.Row]) -> [String: Any] {
-        guard access.dictations, !privacy.deviceOnly else {
+        guard gate.readsHistory else {
             return ["enabled": false, "count": 0, "dictations": [[String: Any]](), "hint": offHint]
         }
         let query = MCPValidation.trim(rawQuery)
         let limit = min(50, max(1, rawLimit))
         let words = MeetingSearch.fold(query).split(whereSeparator: \.isWhitespace).map(String.init)
-        let shield = ProtectionFilter(access: access)
+        let shield = ProtectionFilter(access: gate.lists)
         let iso = ISO8601DateFormatter()
         var out: [[String: Any]] = []
         func consider(_ item: Candidate) {
             let id = AgentPrivacy.historyID(item.id, item.ts)
-            let kind = privacy.appShots[item.id] == item.ts || item.mode == "appshot" ? "appshot" : "dictation"
-            guard item.ts.isFinite, range.contains(item.ts), privacy.permitsHistory(id),
+            let kind = gate.privacy.appShots[item.id] == item.ts || item.mode == "appshot" ? "appshot" : "dictation"
+            guard item.ts.isFinite, range.contains(item.ts), gate.history(id, appShot: kind == "appshot"),
                   app == nil || app?.lowercased() == item.app?.lowercased(), type == nil || type == kind else { return }
             let text = (item.corrected ?? item.text ?? item.raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             guard !text.isEmpty, !shield.blocks(app: item.app, variants: [item.raw, item.text, item.corrected]) else { return }
@@ -113,6 +113,7 @@ public enum AgentDictations {
             }
         }
         var result: [String: Any] = ["enabled": true, "count": out.count, "dictations": out]
+        if !gate.isOpen(.dictations) { result["hint"] = offHint }
         if !query.isEmpty { result["query"] = query }
         if let since = range.since { result["since"] = iso.string(from: since) }
         if let until = range.until { result["until"] = iso.string(from: until) }
@@ -122,9 +123,7 @@ public enum AgentDictations {
     /// CLI: nur lesen. Gleiche Freigabe (`<home>/mcp-access.json`) wie der MCP-Server, ohne vorhandenen Verlauf wird nie eine
     /// Datenbank angelegt.
     public static func search(home: URL, query: String, range: DictationHistory.TimeRange, limit: Int, app: String? = nil) -> [String: Any] {
-        let access = MCPAccessSettings.load(from: home.appendingPathComponent(MCPAccessSettings.fileName))
-        return search(access: access, query: query, range: range, limit: limit,
-                      privacy: AgentPrivacyStore(home: home).load(), app: app,
+        search(gate: .load(home: home), query: query, range: range, limit: limit, app: app,
                       historyURL: home.appendingPathComponent("data/history.db")) { _, _, _ in [] }
     }
 

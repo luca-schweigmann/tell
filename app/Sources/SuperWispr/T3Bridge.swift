@@ -438,7 +438,7 @@ enum T3Bridge {
     @discardableResult
     static func pasteImageIntoT3Composer(pngURL: URL, restoreText: String?) async -> Bool {
         guard Paster.accessibilityTrusted, let png = try? Data(contentsOf: pngURL), !png.isEmpty else {
-            if let restoreText { _ = Paster.write(restoreText, to: .general, transient: false) }
+            if let restoreText { _ = Paster.write(restoreText, to: NSPasteboard.general, transient: false) }
             return false
         }
         // Bis zu 1,0 s warten, bis T3 Code wirklich vorne ist
@@ -449,7 +449,7 @@ enum T3Bridge {
             t3Front = isT3App(NSWorkspace.shared.frontmostApplication?.bundleIdentifier)
         }
         guard t3Front else {
-            if let restoreText { _ = Paster.write(restoreText, to: .general, transient: false) }
+            if let restoreText { _ = Paster.write(restoreText, to: NSPasteboard.general, transient: false) }
             return false
         }
         // Kurz setzen lassen, damit React/TipTap den Thread geladen & den Composer fokussiert hat

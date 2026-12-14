@@ -12,7 +12,10 @@ final class SettingsSurfaceTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: home) }
         let out = home.appendingPathComponent("surface.json")
         let process = Process()
-        process.executableURL = URL(fileURLWithPath: CLIContracts.testExecutable)
+        let program = OneTimeProgram()
+        try program.create()
+        defer { program.remove() }
+        process.executableURL = program.url
         process.arguments = ["--render-settings", out.path]
         process.environment = ProcessInfo.processInfo.environment.merging([
             "SUPERWISPR_HOME": home.path, "CFFIXED_USER_HOME": home.path, "TELL_DEFAULTS_SUITE": "test.surface.\(UUID().uuidString)",
@@ -41,10 +44,11 @@ final class SettingsSurfaceTests: XCTestCase {
         XCTAssertEqual(texts("settings-toolbar"),
                        SettingsTab.allCases.map { "\($0.title) | Symbol" } + ["\(SettingsToolbar.feedbackLabel) | Symbol"])
         let expected: [String: [String]] = [
-            "Allgemein": ["Diktieren", "Senden & Tastenkürzel", "Eingang", "Beim Anmelden starten", "In Menüleiste zeigen", "Bestätigungstöne"],
-            "Aufnahme & Pille": ["Position", "App-Shots", "Videos", "Video-Taste", "Meetings"],
-            "Sprache": ["Politur", "Seitenkontext nutzen", "Still aus Korrekturen lernen"],
-            "Datenschutz & Geräte": ["Diktat-Schutz", "Direkt einfügen", "Zwischenablage wiederherstellen", "Geräte-Sync", "Agent & API", "Berechtigungen"],
+            "Allgemein": ["Beim Anmelden starten", "Töne abspielen", "Verlauf speichern", "Mit iPhone und anderen Geräten abgleichen"],
+            "Diktieren": ["Taste zum Diktieren", "Mikrofon", "Aus meinen Korrekturen lernen", "Diktate auch kopieren"],
+            "Aufnehmen": ["Taste für App-Shots", "App-Shot geht an", "Taste für Videos", "Neue Videos nur auf diesem Mac", "Neue Meetings nur auf diesem Mac"],
+            "KI-Agents": ["KI-Agents dürfen Tell lesen", "Diktate", "Meetings", "App-Shots und Videos", "Wörter", "Agent verbinden"],
+            "Erweitert": AdvancedTopic.allCases.map(\.title),
         ]
         XCTAssertEqual(Set(expected.keys), Set(SettingsTab.allCases.map(\.title)))
         for tab in SettingsTab.allCases {
@@ -55,12 +59,91 @@ final class SettingsSurfaceTests: XCTestCase {
             }
             XCTAssertFalse(lines.contains { $0.contains("T3 Code") || $0.hasPrefix("Aus:") || $0.contains("0 MB extra") }, "\(tab.title): interner Name")
         }
-        for term in ["FluidAudio", "TDT", "Neural Engine"] {
-            XCTAssertFalse(texts("settings-speech").contains { $0.localizedCaseInsensitiveContains(term) }, term)
+        let sheets: [AdvancedTopic: [String]] = [
+            .keys: ["So reagiert die Taste", "Zweite Taste", "Taste zum Absenden", "Mit Umschalttaste stoppen sendet ab", "Eingabetaste beim Diktieren sendet ab"],
+            .recognition: ["Modell", "Text glätten", "Text neben dem Cursor beachten"],
+            .capture: ["Bild mitschicken", "Bild zeigt", "Beim Sprechen zeichnen", "Markierte Stelle vergrößert anhängen", "Mauszeiger markieren",
+                       "Adresse und Datei mitschicken", "Auf Klicks zoomen"],
+            .privacy: ["Alles nur auf diesem Mac", "Ausgenommene Apps", "Geschützte Wörter"],
+            .look: ["Platz der Aufnahme-Anzeige", "In der Menüleiste zeigen", "Klang", "Pfeil ins Textfeld"],
+            .developer: [TellCLIRow.title, "MCP-Konfiguration", "Webhooks"],
+        ]
+        for topic in AdvancedTopic.allCases {
+            let lines = texts("settings-advanced-\(topic.rawValue)")
+            for label in sheets[topic] ?? [] {
+                XCTAssertTrue(lines.contains { $0.range(of: label, options: .diacriticInsensitive) != nil }, "\(topic.title): \(label) fehlt")
+            }
         }
-        for term in ["Token", "Port", "localhost", "127.0.0.1", "/Users/", "~/", "http", "iCloud"] {
-            XCTAssertFalse(texts("settings-privacy").contains { $0.contains(term) }, term)
+        for key in ["settings-dictation", "settings-advanced-recognition"] {
+            for term in ["FluidAudio", "TDT", "Neural Engine"] {
+                XCTAssertFalse(texts(key).contains { $0.localizedCaseInsensitiveContains(term) }, "\(key): \(term)")
+            }
         }
+        let front = SettingsTab.allCases.map { "settings-\($0.rawValue)" }
+        let plain = AdvancedTopic.allCases.filter { $0 != .developer }.map { "settings-advanced-\($0.rawValue)" }
+        for key in front + plain {
+            for term in ["Neural Engine", "Token", "Port", "localhost", "127.0.0.1", "/Users/", "~/", "http", "iCloud", "tell-mcp", "Relay", "JSON"] {
+                XCTAssertFalse(texts(key).contains { $0.contains(term) }, "\(key): \(term)")
+            }
+        }
+        // MCP und Webhooks stehen vorn nur in der Zusammenfassung von „Für Entwickler“
+        for key in front where key != "settings-advanced" {
+            for term in ["Webhook", "MCP"] { XCTAssertFalse(texts(key).contains { $0.contains(term) }, "\(key): \(term)") }
+        }
+        // Höchstens sechs Zeilen je Seite, genau ein Schalter fürs Kopieren
+        for tab in SettingsTab.allCases {
+            let rows = (nodes["settings-\(tab.rawValue)"] ?? []).filter { $0.role == "AXCheckBox" || $0.role == "AXSwitch" }
+            XCTAssertLessThanOrEqual(rows.count, 6, tab.title)
+        }
+        XCTAssertEqual(nodes.filter { k, _ in k.hasPrefix("settings-") }.values.joined().filter { $0.role != "OCR" && $0.text.contains("kopieren") && $0.role == "AXCheckBox" }.count, 1)
+    }
+
+    func testVoiceOverAnnouncesOutcome() {
+        XCTAssertEqual(PillSpeech.announcement(.done(ms: 1)), "Eingefügt")
+        XCTAssertEqual(PillSpeech.announcement(.rescued(.appSwitched))?.hasPrefix("Gerettet. "), true)
+        XCTAssertNil(PillSpeech.announcement(.working("x")))
+    }
+
+    /// VoiceOver: jedes Bedienelement hat einen Namen, nichts kommt doppelt, Überschriften sind Überschriften.
+    /// Ob der Ton stimmt und der Fokus auf die Pille kommt, bleibt Handprüfung.
+    func testVoiceOverHearsNamesOnceAndInOrder() throws {
+        let nodes = try surfaces()
+        let spoken = nodes.mapValues { all in
+            // System-Rollbalken (samt namenlosen Pfeilen dahinter) und die Texterkennung zählen nicht
+            all.filter { $0.role != "OCR" }.prefix { $0.role != "AXScrollBar" }
+        }
+        let controls: Set = ["AXButton", "AXCheckBox", "AXPopUpButton", "AXMenuButton", "AXRadioButton", "AXRadioGroup", "AXTextField",
+                             "AXTextArea", "AXSlider", "AXImage"]
+        let covered = spoken.keys.filter { $0.hasPrefix("pill-") || $0.hasPrefix("settings-") || $0.hasPrefix("videos") }
+            + ["history", "sidebar"]
+        XCTAssertGreaterThan(covered.count, 30)
+        for key in covered {
+            let list = Array(spoken[key] ?? [])
+            XCTAssertTrue(list.contains { !$0.text.isEmpty }, "\(key): nichts zu hören")
+            for node in list where controls.contains(node.role) {
+                XCTAssertFalse(node.text.isEmpty, "\(key): \(node.role) ohne Namen")
+            }
+            // Zeilentitel und gleich danach dasselbe Wort am Bedienelement
+            for (a, b) in zip(list, list.dropFirst()) where !a.text.isEmpty {
+                let name = b.text.components(separatedBy: " | ")[0]
+                XCTAssertNotEqual(a.text, name, "\(key): „\(name)“ doppelt")
+            }
+        }
+        // Die Pille ist genau ein Element, auch beim Überfahren; die Knöpfe stehen als Aktionen daran
+        for key in covered where key.hasPrefix("pill-") {
+            XCTAssertEqual(spoken[key]?.filter { !$0.text.isEmpty }.count, 1, key)
+        }
+        func pill(_ caption: String) -> SurfaceProbe.Node? { spoken["pill-\(caption)"]?.first { !$0.text.isEmpty } }
+        XCTAssertEqual(pill("Gerettet")?.actions, ["Einfügen", "Schließen"])
+        XCTAssertEqual(pill("Gerettet")?.actions, pill("Gerettet, Hover")?.actions)
+        XCTAssertEqual(pill("Feld prüfen")?.actions, ["Kopieren", "Steht schon da"])
+        XCTAssertEqual(pill("Gelernt (Hover)")?.text, "Gelernt: super base → Supabase")
+        XCTAssertEqual(pill("Aufnahme ab 5 s mit Timer")?.actions, ["Aufnahme abbrechen"])
+        XCTAssertEqual(spoken["settings-agents"]?.filter { $0.role == "AXHeading" }.map(\.text), ["Das dürfen sie lesen"])
+        // Zeile vor ihrem Knopf, die Unterzeile nicht dahinter
+        let agents = spoken["settings-agents"]?.map(\.text) ?? []
+        let row = agents.firstIndex { $0.hasPrefix("Agent verbinden, ") }
+        XCTAssertEqual(row.map { agents[$0 + 1] }, "Befehl kopieren")
     }
 
     func testLocalMeetingProfilesStayLocal() {

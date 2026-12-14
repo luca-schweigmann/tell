@@ -101,8 +101,8 @@ final class SnippetStore: Sendable {
         var isEmpty: Bool { added == 0 && updated == 0 && removed == 0 }
     }
 
-    /// Fremde Datei (Import, später Sync) dazumischen: je ID gewinnt die höhere Version, Gleichstand nach Geräte-ID.
-    /// Idempotent: derselbe Import zweimal ändert nichts.
+    /// Gewählte Datei importieren: je ID gewinnt die höhere Version, Gleichstand nach Geräte-ID. Hier Gelöschtes kommt
+    /// zurück, sonst wäre die eigene Sicherung wertlos. Idempotent. Der Geräte-Sync geht über `applySynced`.
     @discardableResult
     func merge(_ other: SnippetFile) -> MergeResult {
         mutate(or: MergeResult()) { f, dataURL in
@@ -113,13 +113,21 @@ final class SnippetStore: Sendable {
         }
     }
 
-    /// Reine Vereinigung (testbar, kommutativ im Ergebnis-Inhalt).
+    /// Reine Vereinigung (testbar).
     static func merge(_ mine: SnippetFile, _ other: SnippetFile) -> (SnippetFile, MergeResult) {
         var out = mine
         var r = MergeResult()
         for s in other.snippets {
             if let i = out.snippets.firstIndex(where: { $0.id == s.id }) {
                 let cur = out.snippets[i]
+                if cur.deleted, !s.deleted {
+                    let key = SnippetEngine.key(s.trigger)
+                    guard !out.snippets.contains(where: { !$0.deleted && SnippetEngine.key($0.trigger) == key }) else { continue }
+                    out.snippets[i] = s
+                    out.snippets[i].rev = max(s.rev, cur.rev + 1)
+                    r.added += 1
+                    continue
+                }
                 guard s.rev > cur.rev || (s.rev == cur.rev && s.device > cur.device && s != cur) else { continue }
                 if s.deleted && !cur.deleted { r.removed += 1 } else if !s.deleted { r.updated += 1 }
                 out.snippets[i] = s

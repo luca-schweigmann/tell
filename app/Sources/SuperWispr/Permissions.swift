@@ -211,8 +211,7 @@ final class PermissionsWindowController: NSObject, NSWindowDelegate {
         model.onAccessibilityGranted = { [weak self] in
             self?.boundState?.onPermissionsChanged()
             if self?.window?.isVisible == true {
-                NSApp.activate()
-                self?.window?.orderFrontRegardless()
+                if let window = self?.window { DockPresence.shared.show(window) }
             }
         }
         model.refresh()
@@ -241,8 +240,7 @@ final class PermissionsWindowController: NSObject, NSWindowDelegate {
             flow.flow.go(to: start)
         }
         model.startPolling()
-        NSApp.activate()
-        window?.makeKeyAndOrderFront(nil)
+        if let window { DockPresence.shared.show(window) }
     }
 
     func close() {
@@ -266,6 +264,7 @@ final class PermissionsWindowController: NSObject, NSWindowDelegate {
 
     func windowWillClose(_ notification: Notification) {
         stopActiveTasks()
+        if let window { DockPresence.shared.closed(window) }
     }
 
     private func stopActiveTasks() {

@@ -41,7 +41,7 @@ final class AppUpdater: ObservableObject {
         // Sparkle hält den Delegate nur schwach, deshalb gehört er dem Updater
         let reminders = GentleReminders()
         reminders.owner = self
-        let driver = SPUStandardUserDriver(hostBundle: .main, delegate: reminders)
+        let driver = UpdateDriver(hostBundle: .main, delegate: reminders)
         let updater = SPUUpdater(hostBundle: .main, applicationBundle: .main, userDriver: driver, delegate: reminders)
         do { try updater.start() } catch {
             checkStatus = "Updateprüfung konnte nicht starten."
@@ -84,7 +84,7 @@ final class AppUpdater: ObservableObject {
 
     private func showSparkle() {
         guard !captureBusy(), sparkle?.canCheckForUpdates == true else { return }
-        NSApp.activate()
+        NSApp.activate(ignoringOtherApps: true)
         sparkle?.checkForUpdates()
     }
 
@@ -234,6 +234,26 @@ final class AppUpdater: ObservableObject {
     }
 }
 
+/// Sparkles Standarddialoge, nur „kein Update“ in Tells Worten: Sparkle nennt sonst die Version aus dem Feed als die
+/// neueste, auch wenn schon eine neuere installiert ist.
+final class UpdateDriver: SPUStandardUserDriver {
+    override func showUpdateNotFoundWithError(_ error: any Error, acknowledgement: @escaping () -> Void) {
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? ""
+        super.showUpdateNotFoundWithError(Self.upToDate(error as NSError, version: version), acknowledgement: acknowledgement)
+    }
+
+    /// Andere Gründe (macOS zu alt, Feed nicht lesbar) behalten Sparkles Text.
+    nonisolated static func upToDate(_ error: NSError, version: String) -> NSError {
+        let reason = (error.userInfo[SPUNoUpdateFoundReasonKey] as? NSNumber)?.int32Value
+        guard reason == SPUNoUpdateFoundReason.onLatestVersion.rawValue
+                || reason == SPUNoUpdateFoundReason.onNewerThanLatestVersion.rawValue else { return error }
+        var info = error.userInfo
+        info[NSLocalizedDescriptionKey] = "Tell ist aktuell"
+        info[NSLocalizedRecoverySuggestionErrorKey] = "Version \(version)"
+        return NSError(domain: error.domain, code: error.code, userInfo: info)
+    }
+}
+
 /// Sparkles „gentle reminders“ für eine Menüleisten-App ohne Dock-Icon: ein geplant gefundenes Update öffnet kein
 /// Fenster mitten im Diktat (das nähme der Ziel-App den Fokus), sondern wird ruhig in Menü und Einstellungen angezeigt.
 /// Nur kurz nach dem Start oder wenn Tell ohnehin vorn ist, zeigt Sparkle selbst an.
@@ -253,7 +273,7 @@ extension GentleReminders: @preconcurrency SPUStandardUserDriverDelegate {
         let stage: UpdateCheck.Stage = state.stage == .installing ? .installing : (state.stage == .downloaded ? .downloaded : .offered)
         owner?.remember(update, stage: stage, manual: state.userInitiated)
         if owner?.updateFound(version: update.displayVersionString, userInitiated: state.userInitiated) == true, owner?.captureBusy() != true {
-            NSApp.activate()
+            NSApp.activate(ignoringOtherApps: true)
         }
     }
 

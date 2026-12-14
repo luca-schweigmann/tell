@@ -13,17 +13,17 @@ public struct AgentPrivacy: Codable, Sendable, Equatable {
 
     public var clips: Set<UUID> = []
     public var hiddenDictations: Set<String> = []
-    /// nil = bestehendes Verlaufs-Opt-in. Leere Menge = Einzelwahl, noch nichts freigegeben.
+    /// Einzeln freigegebene Verlaufseinträge (Diktate und App-Shots). Ob sie zählen, entscheidet `AgentGate`.
     public var selectedDictations: Set<String>?
-
-    public func permitsHistory(_ key: String) -> Bool {
-        !deviceOnly && !hiddenDictations.contains(key) && (selectedDictations?.contains(key) ?? true)
-    }
+    /// Ausgenommene Videos, solange der ganze Bereich an ist
+    public var hiddenClips: Set<UUID>?
     public var appShots: [Int: Double] = [:]
     private var excerpts: [String: Set<String>] = [:]
     public var excerptMeetings: Set<String> { Set(excerpts.keys) }
 
     public init() {}
+
+    func isAppShot(_ key: String) -> Bool { appShots.contains { Self.historyID($0.key, $0.value) == key } }
 
     // SQLite kann eine gelöschte ID erneut vergeben.
     public static func historyID(_ id: Int, _ ts: Double) -> String { "\(id)-\(ts.bitPattern)" }

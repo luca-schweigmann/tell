@@ -68,28 +68,33 @@ public enum MCPLauncher {
         // langlebiger Prozess: unveränderte `.sealed`-Dateien werden nur einmal entschlüsselt (nur im Speicher)
         let index = MeetingIndex(archive: archive)
         let privacy = AgentPrivacyStore(home: home)
-        let glossary = LocalGlossaryStore(url: options.glossary.map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath) })
+        let glossary = LocalGlossaryStore(url: options.glossary.map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath) }
+            ?? LocalGlossaryStore.url(in: home))
+        let agents = AgentAccessStore(home: home)
         let shares = options.shares.map { AgentShareStore(url: URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath)) }
             ?? AgentShareStore(url: home.appendingPathComponent("data/meetings/agent-shares.json"))
         let clips = options.clips.map { ClipStore(root: URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath, isDirectory: true), keys: KeychainJournalKey()) }
             ?? ClipStore(root: home.appendingPathComponent("Clips"), keys: KeychainJournalKey())
         let logURL = options.validationLog.map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath) }
-            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/SuperWispr/mcp-validation.jsonl")
+            ?? home.appendingPathComponent("mcp-validation.jsonl")
         var config = MCPServer.Config(includeProtected: options.includeProtected,
-                                meetings: sharedMeetings(index, shares: shares, privacy: privacy), glossary: { glossary.load() }, shares: shares, clips: { clips.list() },
-                                snippets: { MCPSnippet.load() }, access: { MCPAccessSettings.load(from: home.appendingPathComponent(MCPAccessSettings.fileName)) }, privacy: { privacy.load() },
+                                meetings: sharedMeetings(index, shares: shares, privacy: privacy, agents: agents), glossary: { glossary.load() }, shares: shares, clips: { clips.list() },
+                                snippets: { MCPSnippet.load(from: home.appendingPathComponent("data/snippets.json")) }, access: { MCPAccessSettings.load(from: home.appendingPathComponent(MCPAccessSettings.fileName)) }, privacy: { privacy.load() }, agents: { agents.load() },
                                 validationLog: MCPValidationLog(url: logURL))
         config.historyURL = home.appendingPathComponent("data/history.db")
         return config
     }
 
-    /// Nur freigegebene IDs und Widerrufe laden. Im Geräteschutz nur die Journale
-    /// mit Ausschnittfreigabe. Der Index selbst erteilt keine Berechtigung.
-    static func sharedMeetings(_ index: MeetingIndex, shares: AgentShareStore, privacy: AgentPrivacyStore? = nil) -> @Sendable () -> [Meeting] {
+    /// Nur freigegebene IDs und Widerrufe laden, alle erst mit dem ganzen Bereich. Im Geräteschutz nur die Journale
+    /// mit Ausschnittfreigabe. Der Index selbst erteilt keine Berechtigung, das macht `AgentGate`.
+    static func sharedMeetings(_ index: MeetingIndex, shares: AgentShareStore, privacy: AgentPrivacyStore? = nil,
+                               agents: AgentAccessStore? = nil) -> @Sendable () -> [Meeting] {
         {
-            let state = privacy?.load() ?? AgentPrivacy()
-            var ids = state.excerptMeetings
-            if !state.deviceOnly { ids.formUnion(shares.all().map(\.meetingID)) }
+            let gate = AgentGate(agents: agents?.load(), privacy: privacy?.load() ?? AgentPrivacy(), lists: MCPAccessSettings())
+            var ids = gate.excerptMeetings
+            if gate.isOpen(.meetings), gate.agents.meetings == .on { return index.load() }
+            // Widerrufene bleiben bekannt, damit ein Agent `access_revoked` statt `not_found` bekommt
+            if gate.agents.enabled, !gate.privacy.deviceOnly { ids.formUnion(shares.records().keys) }
             return ids.isEmpty ? [] : index.load(only: ids)
         }
     }

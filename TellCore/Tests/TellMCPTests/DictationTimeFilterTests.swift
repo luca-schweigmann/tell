@@ -173,7 +173,7 @@ struct DictationTimeFilterTests {
         for args: [String: Any] in [["since": "2026-12-09"], ["since": "24h", "until": "2026-12-10"], ["query": "Yoga", "since": "7d"]] {
             let r = try await MCPServerTests.call(s, "tell_search_dictations", args)
             #expect(r["enabled"] as? Bool == false && r["count"] as? Int == 0 && Self.texts(r).isEmpty)
-            #expect((r["hint"] as? String)?.contains("Datenschutz & Geräte") == true)
+            #expect((r["hint"] as? String)?.contains("Einstellungen › KI-Agents") == true)
         }
         #expect(calls.count == 0)
     }

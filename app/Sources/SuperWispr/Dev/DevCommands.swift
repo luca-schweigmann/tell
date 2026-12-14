@@ -1,5 +1,6 @@
 #if DEBUG || TELL_DEV
 import AppKit
+import TellMCP
 
 @MainActor
 enum DevCommands {
@@ -15,6 +16,13 @@ enum DevCommands {
                 print("Nutzung: SUPERWISPR_HOME=<leer> TELL_WEBHOOK_SECRET_FILE=<datei> --webhook-e2e-probe http://127.0.0.1:<port>"); exit(2)
             }
             Task { @MainActor in exit(await WebhookE2EProbe.run(base: args[i + 1])) }
+            dispatchMain()
+        } else if let i = args.firstIndex(of: "--settings-proof") {
+            guard i + 2 < args.count else { print("Nutzung: --settings-proof <on|off|read> <out.json>"); exit(2) }
+            exit(MainActor.assumeIsolated { SettingsProof.run(args[i + 1], to: URL(fileURLWithPath: args[i + 2])) })
+        } else if args.contains("--mcp") {
+            // dieselbe Funktion wie das Programm `tell-mcp`, für Tests mit dem App-Binary
+            Task { await MCPLauncher.run([]); exit(0) }
             dispatchMain()
         } else if let i = args.firstIndex(of: "--render-webhooks") {
             guard i + 1 < args.count else { print("Nutzung: --render-webhooks <ordner>"); exit(2) }
@@ -42,6 +50,10 @@ enum DevCommands {
         } else if let i = args.firstIndex(of: "--e2e-bench"), i + 2 < args.count {
             Task { @MainActor in exit(await E2EBench.run(clips: args[i + 1], out: args[i + 2])) }
             dispatchMain()
+        } else if let i = args.firstIndex(of: "--residency-probe") {
+            guard i + 1 < args.count else { print("Nutzung: --residency-probe <a.wav>"); exit(2) }
+            Task { exit(await ResidencyProbe.run(args[i + 1])) }
+            dispatchMain()
         } else if let i = args.firstIndex(of: "--stt-batch") {
             guard i + 2 < args.count else {
                 print("Nutzung: --stt-batch <clips.jsonl> <out.jsonl> [--model-dir <dir>] [--boost-terms <file>]"); exit(2)
@@ -68,6 +80,19 @@ enum DevCommands {
             let rest = Array(args[(i + 1)...])
             Task { @MainActor in exit(await LatencyGate.run(args: rest)) }
             dispatchMain()
+        } else if let i = args.firstIndex(of: "--tempo-video") {
+            let rest = Array(args[(i + 1)...])
+            guard #available(macOS 15.0, *) else { print("ab macOS 15"); exit(2) }
+            Task { @MainActor in exit(await TempoVideo.run(args: rest)) }
+            NSApplication.shared.run()
+        } else if let i = args.firstIndex(of: "--load-probe") {
+            let rest = Array(args[(i + 1)...])
+            Task { exit(await LoadProbe.run(args: rest)) }
+            dispatchMain()
+        } else if let i = args.firstIndex(of: "--tempo") {
+            let rest = Array(args[(i + 1)...])
+            Task { @MainActor in exit(await TempoProbe.run(args: rest)) }
+            RunLoop.main.run()
         } else if let i = args.firstIndex(of: "--long-bench") {
             guard i + 1 < args.count else {
                 print("Nutzung: --long-bench <set|ids.txt|a.wav …> [--out <prefix>] [--variants base,turbo] [--limit N] [--tail-probe]"); exit(2)
@@ -111,9 +136,15 @@ enum DevCommands {
             guard i + 1 < args.count else { print("Nutzung: --mic-latency <out.json>"); exit(2) }
             Task { @MainActor in exit(await MicLatency.run(out: args[i + 1])) }
             dispatchMain()
+        } else if let i = args.firstIndex(of: "--click-probe") {
+            guard i + 1 < args.count else { print("Nutzung: SUPERWISPR_HOME=<leer> --click-probe <ordner>"); exit(2) }
+            exit(MainActor.assumeIsolated { ClickProbe.run(dir: args[i + 1]) })
         } else if let i = args.firstIndex(of: "--render-settings") {
             guard i + 1 < args.count else { print("Nutzung: --render-settings <out.png>"); exit(2) }
             exit(MainActor.assumeIsolated { SettingsRenderer.run(outPath: args[i + 1]) })
+        } else if let i = args.firstIndex(of: "--render-settings-window") {
+            guard i + 1 < args.count else { print("Nutzung: --render-settings-window <ordner>"); exit(2) }
+            exit(MainActor.assumeIsolated { SettingsRenderer.runSettingsWindow(dir: args[i + 1]) })
         } else if let i = args.firstIndex(of: "--render-onboarding") {
             guard i + 1 < args.count else { print("Nutzung: --render-onboarding <ordner>"); exit(2) }
             exit(MainActor.assumeIsolated { OnboardingRenderer.run(dir: args[i + 1]) })

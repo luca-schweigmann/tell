@@ -45,12 +45,15 @@ final class AudioCapture: NSObject, @unchecked Sendable {
     private var samples: [Int16] = []
     private var spool: RecordingSpool?
     private var coldStartAt: UInt64?
+    private var blocks = BlockSizes()
     /// jede Aufnahme hat eine Generation; startet eine neue während des Nachlaufs der alten, wird die alte geparkt
     private var generation = 0
     private var parked: [Int: [Int16]] = [:]
-    #if DEBUG
-    /// nur Selftest: so tun, als liefe die Engine schon (Vorpuffer ohne Mikrofon prüfen)
+    #if DEBUG || TELL_DEV
+    /// nur Selftest und Tempo-Messung: so tun, als liefe die Engine schon (ohne Mikrofon)
     var simulateRunning = false
+    #endif
+    #if DEBUG
     /// nur Selftest: statt einer echten Engine (zählt Neuaufbauten)
     var buildOverride: (() throws -> Void)?
     #endif
@@ -80,13 +83,15 @@ final class AudioCapture: NSObject, @unchecked Sendable {
     var onInputLost: (@Sendable () -> Void)?
     /// Kaltstart: ms vom Tastendruck bis zum ersten Puffer
     var onColdStart: (@Sendable (Double) -> Void)?
+    /// Ende einer Aufnahme mit ungleichen Blöcken: nur Anzahl und Größen, nie Ton
+    var onUnevenBlocks: (@Sendable (BlockSizes) -> Void)?
     /// Nach Geräte-/Formatwechsel ohne laufende Aufnahme: weiter warm halten? (nein bei Bluetooth / Vorpuffer aus)
     var stayWarm: (@Sendable () -> Bool)?
 
     var isRunning: Bool { lock.withLock { unit != nil } }
     /// Liefert der Eingang Puffer (echte Engine oder Selftest-Simulation)? Entscheidet über Nachlauf und Vorpuffer.
     private var engineRunningLocked: Bool {
-        #if DEBUG
+        #if DEBUG || TELL_DEV
         if simulateRunning { return true }
         #endif
         return unit != nil
@@ -99,6 +104,20 @@ final class AudioCapture: NSObject, @unchecked Sendable {
     /// Selftest: wie oft AVAudioConverter lief (Aufnahme-Puffer, Vorpuffer-Schnitte beim Start)
     var conversionCounts: (live: Int, preRoll: Int) { lock.withLock { (liveConversions, preRollConversions) } }
     #endif
+
+    /// Wie ungleich liefert das Mikrofon in der Praxis?
+    struct BlockSizes: Equatable, Sendable {
+        private(set) var count = 0, changes = 0, smallest = 0, largest = 0
+        private var last = 0
+        var transport = AudioDevices.Transport.unknown
+
+        mutating func add(_ frames: Int) {
+            if count > 0, frames != last { changes += 1 }
+            smallest = count == 0 ? frames : min(smallest, frames)
+            largest = max(largest, frames)
+            count += 1; last = frames
+        }
+    }
 
     enum CaptureError: Error, LocalizedError {
         case noInput
@@ -125,6 +144,7 @@ final class AudioCapture: NSObject, @unchecked Sendable {
         } else { converter?.reset() }                   // kein Filter-Rest der letzten Aufnahme in der neuen
         generation += 1
         samples = []
+        blocks = BlockSizes()
         self.spool = spool
         recording = true
         var pre = 0
@@ -239,6 +259,11 @@ final class AudioCapture: NSObject, @unchecked Sendable {
         }
         spool = nil
         coldStartAt = nil
+        if blocks.changes > 0, let onUnevenBlocks {
+            blocks.transport = _activeDevice?.transport ?? .unknown
+            let report = blocks
+            controlQueue.async { onUnevenBlocks(report) }   // schreibt auf die Platte, nicht unter dem Lock
+        }
         let out = samples
         samples = []
         if switchAfterRecording {
@@ -271,6 +296,7 @@ final class AudioCapture: NSObject, @unchecked Sendable {
         var peak: Int16 = -1
         var cold: Double?
         do {   // Aufnahme: in 16 kHz Int16 umrechnen, Pegel/Spitze für Waveform und Watchdog
+            blocks.add(Int(buffer.frameLength))
             let converted = convert(buffer)
             samples.append(contentsOf: converted)
             spool?.append(converted)
@@ -306,17 +332,7 @@ final class AudioCapture: NSObject, @unchecked Sendable {
     #endif
         let ratio = Self.targetFormat.sampleRate / buffer.format.sampleRate
         let capacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 64
-        guard let dst = AVAudioPCMBuffer(pcmFormat: Self.targetFormat, frameCapacity: capacity) else { return out }
-        nonisolated(unsafe) var consumed = false
-        nonisolated(unsafe) let src = buffer
-        var error: NSError?
-        converter.convert(to: dst, error: &error) { _, status in
-            if consumed { status.pointee = .noDataNow; return nil }
-            consumed = true
-            status.pointee = .haveData
-            return src
-        }
-        if error == nil { out += Self.samples(of: dst) }
+        for dst in converter.convertAll(OneShotInput(buffer), capacity: capacity).outputs { out += Self.samples(of: dst) }
         return out
     }
 

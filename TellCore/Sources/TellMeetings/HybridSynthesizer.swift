@@ -757,6 +757,8 @@ public struct OpenItem: Sendable, Equatable {
     public var evidence: Evidence?
     /// steht in Lucas Notiz an dieser Stelle (sonst eigener Abschnitt „Offene Punkte“)
     public var noteId: String?
+    /// Woran „erledigt“ hängt: an der eigenen Notiz, sonst am Wortlaut (ändert der sich beim Zusammenfassen, ist der Punkt wieder offen).
+    public var key: String { noteId.map { "n:\($0)" } ?? "t:\(text)" }
 
     public init(text: String, ownerId: String? = nil, due: String? = nil, evidence: Evidence? = nil, noteId: String? = nil) {
         self.text = text; self.ownerId = ownerId; self.due = due; self.evidence = evidence; self.noteId = noteId

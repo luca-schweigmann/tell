@@ -1,9 +1,12 @@
 import Foundation
+import TellCore
 
-/// Lokale Traces pro Diktat (`~/Library/Logs/SuperWispr/latency.jsonl`, 0600): Zahlen und Flags, nie Diktat- oder
-/// Bildschirmtext, nie Passwortfelder. Für den Vorher/Nachher-Beweis im Alltag.
+/// Lokale Traces pro Diktat (`~/Library/Logs/SuperWispr/latency.jsonl`, 0600; Tests und Dev-Builds: `<TellHome>/logs`):
+/// Zahlen und Flags, nie Diktat- oder Bildschirmtext, nie Passwortfelder. Für den Vorher/Nachher-Beweis im Alltag.
 enum LatencyLog {
-    static let url = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/SuperWispr/latency.jsonl")
+    static let url = TellHome.isShipped
+        ? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/SuperWispr/latency.jsonl")
+        : TellHome.url.appendingPathComponent("logs/latency.jsonl")
 
     struct Trace: Encodable, Equatable {
         var ts = Int(Date().timeIntervalSince1970)
@@ -71,6 +74,12 @@ enum LatencyLog {
         write("{\"ts\":\(Int(Date().timeIntervalSince1970)),\"mic_cold_start_ms\":\(Int(ms.rounded()))}\n")
     }
 
+    /// Mikrofon lieferte ungleich große Blöcke: Anzahl, Wechsel, kleinster und größter (Frames), Anschluss. Kein Ton, kein Gerätename.
+    static func unevenBlocks(_ b: AudioCapture.BlockSizes) { write(line(b, ts: Int(Date().timeIntervalSince1970)) + "\n") }
+    static func line(_ b: AudioCapture.BlockSizes, ts: Int) -> String {
+        "{\"ts\":\(ts),\"mic_blocks\":\(b.count),\"changes\":\(b.changes),\"min\":\(b.smallest),\"max\":\(b.largest),\"mic\":\"\(b.transport.rawValue)\"}"
+    }
+
     /// Datei anlegen (0600), falls sie fehlt – z. B. für „Traces öffnen“.
     @discardableResult
     static func ensureFile(at u: URL = url) -> Bool {
@@ -95,7 +104,7 @@ enum LatencyLog {
 /// Monotone Zeitpunkte eines Diktats ab dem echten Loslassen (Zeitstempel aus dem Tap-Thread, `systemUptime`).
 /// Hebel 1: Erst wenn jede Stufe einzeln gemessen ist, ist jede gesparte Millisekunde belegt.
 final class PhaseClock: @unchecked Sendable {
-    enum Phase: String, CaseIterable, Sendable { case main, audioStop, sttStart, sttDone, polishDone, inserted }
+    enum Phase: String, CaseIterable, Sendable { case main, audioStop, sttStart, sttDone, polishDone, sent, inserted }
 
     let keyUp: TimeInterval
     private let lock = NSLock()
@@ -111,6 +120,9 @@ final class PhaseClock: @unchecked Sendable {
     func ms(_ p: Phase) -> Int? {
         lock.withLock { marks[p].map { Int((($0 - keyUp) * 1000).rounded()) } }
     }
+
+    /// Ungerundet, nur für Messwerkzeuge
+    func exactMs(_ p: Phase) -> Double? { lock.withLock { marks[p].map { ($0 - keyUp) * 1000 } } }
 
     var elapsedMs: Int { Int(((ProcessInfo.processInfo.systemUptime - keyUp) * 1000).rounded()) }
     /// Loslassen als `Date` (für Wege, die noch mit `Date` rechnen)

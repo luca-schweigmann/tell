@@ -1,4 +1,5 @@
 import Foundation
+import Sparkle
 import XCTest
 @testable import SuperWispr
 
@@ -28,7 +29,7 @@ final class UpdateCheckTests: XCTestCase {
         XCTAssertFalse(gate.blockTermination(busy: true))
         XCTAssertTrue(gate.postpone(ifBusy: true) { calls += 1 })
         XCTAssertTrue(gate.postpone(ifBusy: true) { XCTFail("zweiter Aufruf") })
-        XCTAssertTrue(gate.blockTermination(busy: true))
+        XCTAssertFalse(gate.blockTermination(busy: true), "aufgeschobenes Update hält „Beenden“ und Abmelden nicht auf")
         gate.continueIfIdle(busy: true)
         XCTAssertEqual(calls, 0)
         gate.continueIfIdle(busy: false)
@@ -102,5 +103,20 @@ final class UpdateCheckTests: XCTestCase {
         UpdateCheck.registerDefaults(in: defaults, info: info)
         XCTAssertFalse(defaults.bool(forKey: "SUAutomaticallyUpdate"))
         XCTAssertFalse(defaults.bool(forKey: "SUEnableAutomaticChecks"))
+    }
+
+    /// 5.9.0 installiert, 5.8.0 im Feed: Der Dialog nennt nur die installierte Version.
+    func testUpToDateNamesOnlyTheInstalledVersion() {
+        func error(_ reason: SPUNoUpdateFoundReason) -> NSError {
+            NSError(domain: SUSparkleErrorDomain, code: 1001, userInfo: [
+                NSLocalizedDescriptionKey: "Sparkle", NSLocalizedRecoverySuggestionErrorKey: "Tell 5.8.0",
+                SPUNoUpdateFoundReasonKey: NSNumber(value: reason.rawValue)])
+        }
+        for reason in [SPUNoUpdateFoundReason.onLatestVersion, .onNewerThanLatestVersion] {
+            let shown = UpdateDriver.upToDate(error(reason), version: "5.9.0")
+            XCTAssertEqual(shown.localizedDescription, "Tell ist aktuell")
+            XCTAssertEqual(shown.localizedRecoverySuggestion, "Version 5.9.0")
+        }
+        XCTAssertEqual(UpdateDriver.upToDate(error(.systemIsTooOld), version: "5.9.0").localizedRecoverySuggestion, "Tell 5.8.0")
     }
 }

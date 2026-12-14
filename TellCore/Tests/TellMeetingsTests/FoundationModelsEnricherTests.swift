@@ -178,6 +178,7 @@ struct MeetingDatabaseTests {
         var m = SyntheticMeeting.make(profile: .privat)
         m.markers = [TimelineMarker(kind: .highlight, t: 42, detail: "Budget")]
         m.notes[1].editedAtOffset = 81
+        m.doneItems = ["n:n1", "t:Angebot schicken"]   // abgehakt bleibt abgehakt
         let db = MeetingDatabase(directory: dir)
         #expect(try db.save(m))
         #expect(!FileManager.default.fileExists(atPath: dir.appendingPathComponent(TellDatabase.protectedFileName).path))

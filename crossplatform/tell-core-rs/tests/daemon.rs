@@ -507,6 +507,7 @@ fn a_short_dictation_queued_behind_slow_ones_is_not_called_hung() {
     }
     assert_eq!(r.screen.pasted.lock().unwrap().len(), 3, "{:?}", r.screen.hints.lock().unwrap());
     assert!(r.screen.hints.lock().unwrap().iter().all(|h| !h.contains("hängt")), "gesunder Dienst wird nicht beendet");
-    assert_eq!(r.ask("status")["state"], "idle");
+    // Der Text steht schon im Feld, bevor der Dienst das Diktat fertig verbucht hat
+    eventually("wieder im Leerlauf", || r.ask("status")["state"] == "idle");
     assert!(matches!(r.end(), Ok(End::Stopped)));
 }

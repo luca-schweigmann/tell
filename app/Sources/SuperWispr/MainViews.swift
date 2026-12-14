@@ -54,11 +54,12 @@ enum MainRoute: Hashable {
     static let learned: MainRoute = .section(.words)
     static let settings: MainRoute = .settingsTab(nil)
     static let general: MainRoute = .settingsTab(.general)
-    static let appShots: MainRoute = .settingsTab(.appShots)
-    static let speech: MainRoute = .settingsTab(.speech)
-    static let privacy: MainRoute = .settingsTab(.privacy)
+    static let dictation: MainRoute = .settingsTab(.dictation)
+    static let capture: MainRoute = .settingsTab(.capture)
+    static let agents: MainRoute = .settingsTab(.agents)
+    static let advanced: MainRoute = .settingsTab(.advanced)
 
-    /// Pfad wie in `tell://verlauf`, `tell://meetings`, `tell://videos`, `tell://woerter`, `tell://einstellungen/datenschutz`
+    /// Pfad wie in `tell://verlauf`, `tell://meetings`, `tell://videos`, `tell://woerter`, `tell://einstellungen/agents`
     /// (deutsch und englisch, Groß/Klein egal). nil = unbekannt.
     init?(path: String) {
         let parts = path.lowercased().split(separator: "/").map(String.init)
@@ -275,6 +276,7 @@ struct TellPage<Content: View>: View {
 
     /// Im Einstellungsfenster steht der Titel in der Fensterleiste (Apple-Stil), der Inhalt beginnt direkt
     @Environment(\.inSettingsWindow) private var inSettingsWindow
+    @Environment(\.settingsWindowState) private var settingsWindowState
 
     var body: some View {
         VStack(spacing: 0) {
@@ -288,6 +290,7 @@ struct TellPage<Content: View>: View {
                     .padding(.top, inSettingsWindow ? 20 : 2)
                     .padding(.bottom, 20)
                     .frame(maxWidth: .infinity)
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { settingsWindowState?.settingsPageHeight = $0 }
             }
         }
     }
@@ -314,222 +317,7 @@ struct AttentionBanner: View {
 }
 
 
-// MARK: - Einstellungen › Allgemein
-
-struct GeneralPane: View {
-    @ObservedObject var state: AppState
-    @ObservedObject var settings: Settings
-
-    var body: some View {
-        TellPage(title: SettingsTab.general.title) {
-            TriggerSettingsSection(state: state, settings: settings)
-
-            TellSection(title: "Mikrofon") {
-                // „Aktiv: …“ nur, wenn der Picker das benutzte Mikrofon nicht schon zeigt (Systemstandard oder Rückfall)
-                TellRow(title: "Eingang", subtitle: Self.micSubtitle(followsSystem: settings.inputDeviceUID.isEmpty,
-                                                                      fellBack: state.inputFellBack, active: state.micText),
-                        subtitleColor: state.inputFellBack ? DS.warning : DS.detail) {
-                    Picker("Eingang", selection: $settings.inputDeviceUID) {
-                        Text("Systemstandard").tag("")
-                        ForEach(state.inputDevices) { d in
-                            Text(d.name).tag(d.uid)
-                        }
-                        if !settings.inputDeviceUID.isEmpty, !state.inputDevices.contains(where: { $0.uid == settings.inputDeviceUID }) {
-                            Text("\(settings.inputDeviceName.isEmpty ? "Gewähltes Mikrofon" : settings.inputDeviceName) (nicht angeschlossen)")
-                                .tag(settings.inputDeviceUID)
-                        }
-                    }
-                    .labelsHidden()
-                    .frame(maxWidth: 250)
-                    .help(state.micText)
-                }
-                if settings.inputDeviceUID.isEmpty {
-                    TellDivider()
-                    ToggleRow(title: "AirPods-Ton schützen", subtitle: "Internes oder USB-Mikrofon statt Bluetooth.",
-                              isOn: $settings.avoidBluetoothMic)
-                }
-                TellDivider()
-                MicLevelRow(meter: state.micMeter, bluetooth: selectedIsBluetooth) { state.onMicTest() }
-            }
-
-            TellSection(title: "Start & Rückmeldung") {
-                LaunchAtLoginRow()
-                TellDivider()
-                ToggleRow(title: "In Menüleiste zeigen",
-                          subtitle: settings.showMenuBarIcon ? nil : "Tell öffnest du dann über Spotlight.",
-                          isOn: $settings.showMenuBarIcon)
-                TellDivider()
-                ToggleRow(title: "Bestätigungstöne", subtitle: "Kurzer Klang bei Start, Stopp und Einfügen.",
-                          isOn: $settings.soundEffects)
-                if settings.soundEffects {
-                    TellDivider()
-                    TellRow(title: "Klang") {
-                        Picker("Klang", selection: $settings.soundTheme) {
-                            ForEach(SoundTheme.allCases) { Text($0.title).tag($0) }
-                        }
-                        .labelsHidden()
-                        .fixedSize()
-                    }
-                }
-            }
-            .onChange(of: settings.soundTheme) { _, theme in TellSounds.shared.preview(theme, settings: settings) }
-        }
-    }
-
-    /// Unterzeile des Eingangs: nur bei Systemstandard oder Rückfall, sonst steht das Mikrofon schon im Picker
-    static func micSubtitle(followsSystem: Bool, fellBack: Bool, active: String) -> String? {
-        followsSystem || fellBack ? "Aktiv: \(active)" : nil
-    }
-
-    private var selectedIsBluetooth: Bool {
-        if let d = state.inputDevices.first(where: { $0.uid == settings.inputDeviceUID }) { return d.bluetooth }
-        return state.inputDevices.first { $0.name == state.inputInUse }?.bluetooth ?? false
-    }
-}
-
-// MARK: - Einstellungen › Aufnahme & Pille
-
-struct AppShotsPane: View {
-    @ObservedObject var state: AppState
-    @ObservedObject var settings: Settings
-
-    var body: some View {
-        TellPage(title: SettingsTab.appShots.title) {
-            TellSection(title: "Aufnahme-Pille") {
-                HStack(alignment: .center, spacing: DS.cardGap) {
-                    VStack(alignment: .leading, spacing: DS.Clip.rowGap + DS.Clip.tight) {
-                        TellRowLabel(title: "Position", subtitle: settings.hudAnchor.title)
-                        HStack(spacing: DS.Clip.gap) {
-                            ScreenMenu(selection: $settings.hudScreenName)
-                                .onChange(of: settings.hudScreenName) { _, _ in state.onPreviewHUD() }
-                            Button("Testen") { state.onPreviewHUD() }
-                                .buttonStyle(TellSecondaryButtonStyle())
-                        }
-                        if ScreenMenu.isMissing(settings.hudScreenName) {
-                            Text("Bildschirm nicht angeschlossen, bis dahin der aktive.")
-                                .font(DS.Typo.rowSubtitle).foregroundStyle(DS.warning)
-                        }
-                    }
-                    Spacer(minLength: DS.Clip.gap)
-                    AnchorPicker(selection: $settings.hudAnchor) { state.onPreviewHUD() }
-                }
-                .padding(.horizontal, DS.rowInset)
-                .padding(.vertical, DS.Clip.section)
-            }
-
-            AppShotSettingsSection(state: state, settings: settings)
-
-            TellSection(title: "Videos") {
-                TriggerRecorder(label: "Video-Taste", trigger: settings.triggers.video, state: state,
-                                onRecord: { TriggerAssign.assign($0, role: .video, settings: settings) },
-                                onClear: { settings.triggers.video = nil })
-                TellDivider()
-                TellRow(title: "Standard-Schutz", subtitle: settings.clipsDefaultProfile.lockSummary) {
-                    Picker("Video-Schutz", selection: $settings.clipsDefaultProfile) {
-                        ForEach(MeetingPrivacyProfile.publicCases(including: settings.clipsDefaultProfile), id: \.self) { p in
-                            Text(p.unifiedTitle).tag(p)
-                        }
-                    }
-                    .labelsHidden()
-                    .fixedSize()
-                }
-                TellDivider()
-                ToggleRow(title: "Auto-Zoom", subtitle: "Zoomt beim Teilen sanft auf Mausklicks.",
-                          isOn: $settings.clipsDefaultAutoZoom)
-            }
-
-            TellSection(title: "Meetings") {
-                TellRow(title: "Standard-Schutz", subtitle: settings.meetingsDefaultProfile.lockSummary) {
-                    Picker("Meetings-Schutz", selection: $settings.meetingsDefaultProfile) {
-                        ForEach(MeetingPrivacyProfile.publicCases(including: settings.meetingsDefaultProfile), id: \.self) { p in
-                            Text(p.unifiedTitle).tag(p)
-                        }
-                    }
-                    .labelsHidden()
-                    .fixedSize()
-                }
-            }
-
-            TellSection(title: "Experimente") {
-                ToggleRow(title: "Pfeil ins Textfeld",
-                          subtitle: DS.reducedMotion ? "Pausiert, solange „Bewegung reduzieren“ an ist."
-                              : "Nach dem Diktat schießt der Pfeil dorthin, wo dein Text erscheint.",
-                          isOn: $settings.arrowShot)
-                    .onChange(of: settings.arrowShot) { _, on in if on { state.onPreviewArrow() } }
-            }
-        }
-    }
-}
-
-// MARK: - Einstellungen › Sprache
-
-struct SpeechPane: View {
-    @ObservedObject var state: AppState
-    @ObservedObject var settings: Settings
-
-    private var engines: [PolishEngine] { PolishEngine.allCases }
-    private var needsApple: Bool { settings.polishEngine == .appleIntelligence && !state.appleIntelligenceAvailable }
-
-    /// Zustand von Apple Intelligence als reiner Text
-    static func appleLine(available: Bool, status: String) -> String {
-        if available { return "Verfügbar" }
-        return status.prefix(1).uppercased() + status.dropFirst()
-    }
-
-    /// Spracherkennung als reiner Text
-    static func recognitionLine(ready: Bool, fallback: String) -> String {
-        ready ? "Bereit" : fallback.prefix(1).uppercased() + fallback.dropFirst()
-    }
-
-    var body: some View {
-        TellPage(title: SettingsTab.speech.title) {
-            TellSection(title: "Erkennung") {
-                TellRow(title: "Spracherkennung", subtitle: state.statusNote ?? "Lokal auf diesem Mac",
-                        subtitleColor: state.statusNote == nil ? DS.detail : DS.warning) {
-                    Text(Self.recognitionLine(ready: state.sttReady, fallback: state.recognitionText))
-                        .font(DS.Typo.rowTitle)
-                        .foregroundStyle(state.statusIsHealthy ? DS.detail : DS.warning)
-                }
-                TellDivider()
-                CohereRows(state: state, settings: settings)
-                // Wirkt nur bei Parakeet: bei Cohere keinen Schalter zeigen, der nichts tut
-                if settings.asrEngine == .parakeet {
-                    TellDivider()
-                    ToggleRow(title: "Eigene Wörter genauer erkennen",
-                              subtitle: state.ctcDownloadProgress.map { "Zusatzmodell lädt, \(AppState.percent($0))" }
-                                  ?? "Nutzt dein Wörterbuch direkt beim Erkennen.",
-                              isOn: $settings.vocabularyBoost)
-                }
-            }
-
-            TellSection(title: "Text-Politur") {
-                TellRow(title: "Politur", subtitle: settings.polishEngine.helper) {
-                    Picker("Politur", selection: $settings.polishEngine) {
-                        ForEach(engines) { Text($0.title).tag($0) }
-                    }
-                    .labelsHidden()
-                    .fixedSize()
-                }
-                TellDivider()
-                TellRow(title: "Apple Intelligence",
-                        subtitle: needsApple ? "Bis dahin poliert Tell auf dem schnellen Weg." : nil) {
-                    Text(Self.appleLine(available: state.appleIntelligenceAvailable, status: state.appleIntelligenceStatus))
-                        .font(DS.Typo.rowTitle)
-                        .foregroundStyle(needsApple ? DS.warning : DS.detail)
-                }
-            }
-
-            TellSection(title: "Verstehen") {
-                ToggleRow(title: "Seitenkontext nutzen", subtitle: "Nie in Passwortfeldern.", isOn: $settings.contextEnabled)
-                TellDivider()
-                ToggleRow(title: "Still aus Korrekturen lernen", subtitle: "Nachgebessertes landet im Wörterbuch.",
-                          isOn: $settings.autoLearn)
-            }
-        }
-    }
-}
-
-/// Wahl der Erkennung. Ohne Cohere-Modell steht hier der 1-Klick-Download, mit Cohere Schreibweise und Sprache.
+/// Wahl der Erkennung. Ohne Cohere-Modell steht hier der 1-Klick-Download. Sprache und Füllwörter stehen unter „Diktieren“.
 struct CohereRows: View {
     @ObservedObject var state: AppState
     @ObservedObject var settings: Settings
@@ -538,7 +326,7 @@ struct CohereRows: View {
 
     static func engineLine(selected: ASREngine, installed: Bool, active: String?, failed: Bool, last: String?) -> String {
         if selected == .parakeet {
-            return active == LocalSTT.parakeetName ? "Parakeet ist bereit." : "Parakeet ist noch nicht bereit."
+            return active == LocalSTT.parakeetName ? "Bereit." : "Parakeet ist noch nicht bereit."
         }
         if active == LocalSTT.parakeetName {
             if !installed { return "Cohere fehlt. Parakeet übernimmt." }
@@ -548,7 +336,7 @@ struct CohereRows: View {
             if failed { return "Cohere ist nicht bereit. Kein Modell bereit." }
             return installed ? "Cohere ist noch nicht bereit." : "Cohere fehlt. Kein Modell bereit."
         }
-        let ready = active == CohereBackend.metal.statusName ? "Cohere ist bereit (Metal)." : "Cohere ist bereit (Core ML)."
+        let ready = "Bereit."
         return last == LocalSTT.parakeetName ? ready + " Letztes Diktat mit Parakeet." : ready
     }
 
@@ -562,7 +350,7 @@ struct CohereRows: View {
         let line = Self.engineLine(selected: settings.asrEngine, installed: state.cohereInstalled, active: state.activeASRName,
                                    failed: state.cohereLoadError != nil, last: state.lastDictationEngine)
         TellRow(title: "Modell", subtitle: line,
-                subtitleColor: selected && state.cohereBackend == nil ? .primary : DS.detail) {
+                subtitleColor: selected && state.cohereBackend == nil ? .primary : DS.detail, namedControl: true) {
             Picker("Modell", selection: $settings.asrEngine) {
                 ForEach(ASREngine.allCases) { Text($0.title).tag($0) }
             }
@@ -575,32 +363,17 @@ struct CohereRows: View {
                     subtitleColor: state.cohereDownloadError == nil ? DS.detail : DS.warning) {
                 if state.cohereDownloadProgress == nil {
                     Button("Laden und verwenden") { state.onDownloadCohere() }
+                        .buttonStyle(TellSecondaryButtonStyle())
                 } else {
                     Button("Abbrechen") { state.onCancelCohereDownload() }
+                        .buttonStyle(TellSecondaryButtonStyle())
                 }
-            }
-        } else if selected {
-            TellDivider()
-            TellRow(title: "Schreibweise", subtitle: settings.cohereMode == .clean ? "Ohne Füllwörter und Wiederholungen." : "Wie gesprochen.") {
-                Picker("Schreibweise", selection: $settings.cohereMode) {
-                    ForEach(CohereTranscriptMode.allCases) { Text($0.title).tag($0) }
-                }
-                .labelsHidden()
-                .fixedSize()
-            }
-            TellDivider()
-            TellRow(title: "Sprache") {
-                Picker("Sprache", selection: $settings.cohereLanguage) {
-                    ForEach(CohereLanguage.allCases) { Text($0.title).tag($0) }
-                }
-                .labelsHidden()
-                .fixedSize()
             }
         }
     }
 }
 
-// MARK: - Einstellungen › Datenschutz & Geräte
+// MARK: - Ausgenommene Apps und lokale Etiketten
 
 /// Anzeigenamen der ausgeschlossenen Apps: bekannte Passwort-Manager fest, sonst der Name der installierten App.
 @MainActor
@@ -626,9 +399,9 @@ enum ExcludedApps {
     /// Bundle-IDs der gewählten Programme (nur auf Klick, nie im Selftest)
     static func pick() -> [String] {
         let panel = NSOpenPanel()
-        panel.title = "App ausschließen"
-        panel.prompt = "Ausschließen"
-        panel.message = "In diesen Apps läuft jedes Diktat streng lokal ohne Verlauf."
+        panel.title = "App ausnehmen"
+        panel.prompt = "Ausnehmen"
+        panel.message = "Diktate in diesen Apps werden nicht gespeichert."
         panel.allowedContentTypes = [.application]
         panel.allowsMultipleSelection = true
         panel.canChooseDirectories = false
@@ -638,141 +411,33 @@ enum ExcludedApps {
     }
 }
 
-struct PrivacyPane: View {
-    @ObservedObject var state: AppState
-    @ObservedObject var settings: Settings
-    @State private var showExcludedSheet = false
-    @State private var showLabelsSheet = false
-
-    /// Im öffentlichen Build sucht Sparkle nach Updates – das ist die einzige Verbindung nach dem Modell-Download.
-    static func offlineDetail(updates: Bool) -> String {
-        "Nach dem Modell-Download 0 ausgehende Verbindungen beim Diktieren (prüfbar mit lsof oder Little Snitch)."
-            + (updates ? " Nur die Update-Suche geht ins Netz." : "")
-    }
-
-    private var restoreClipboard: Binding<Bool> {
-        Binding(get: { !settings.keepInClipboard }, set: { settings.keepInClipboard = !$0 })
-    }
-
-    private var permissionLine: String {
-        if state.micAuthorized == false { return "Mikrofon nicht erlaubt" }
-        if !state.hotkeyActive || !state.accessibility { return "Bedienungshilfen fehlen" }
-        return "Mikrofon und Bedienungshilfen erlaubt"
-    }
-
-    private var excludedSummary: String {
-        if settings.excludedApps.isEmpty { return "Keine Apps ausgeschlossen" }
-        return settings.excludedApps.map(ExcludedApps.name(for:)).joined(separator: ", ")
-    }
-
-    private var localLabelsSummary: String {
-        (MCPAccessSettings.builtinLabels + settings.customLocalLabels).joined(separator: ", ")
-    }
-
-    var body: some View {
-        TellPage(title: SettingsTab.privacy.title) {
-            TellSection(title: "Datenschutz") {
-                DevicePrivacyRow(sync: state.deviceSync, meetings: state.meetings)
-                TellDivider()
-                TellRow(title: "Diktat-Schutz",
-                        subtitle: settings.incognitoMode
-                            ? "Inkognito speichert weder Verlauf noch Audio."
-                            : "Verlauf auf diesem Mac. Agents brauchen deine Freigabe.") {
-                    Picker("Diktat-Schutz", selection: $settings.incognitoMode) {
-                        Text("Standard").tag(false)
-                        Text("Inkognito").tag(true)
-                    }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
-                    .fixedSize()
-                }
-                TellDivider()
-                TellRow(title: "Ausgeschlossene Apps", subtitle: excludedSummary) {
-                    Button("Bearbeiten …") { showExcludedSheet = true }
-                        .buttonStyle(TellSecondaryButtonStyle())
-                }
-                TellDivider()
-                TellRow(title: "Lokale Etiketten", subtitle: localLabelsSummary) {
-                    Button("Verwalten …") { showLabelsSheet = true }
-                        .buttonStyle(TellSecondaryButtonStyle())
-                }
-            }
-
-            TellSection(title: "Einfügen") {
-                ToggleRow(title: "Direkt einfügen", subtitle: "Ohne Zwischenablage, direkt ins Textfeld.", isOn: $settings.directAXInsert)
-                TellDivider()
-                ToggleRow(title: "Zwischenablage wiederherstellen", subtitle: "Stellt die vorige Zwischenablage nach dem Einfügen wieder her.",
-                          isOn: restoreClipboard)
-            }
-
-            TellSection(title: "Geräte & Verbindungen") {
-                DeviceSyncRow(sync: state.deviceSync) { state.deviceSyncPresented = true }
-                    .disabled(state.deviceSync.deviceOnly)
-                TellDivider()
-                AgentAPIRow(state: state)
-                TellDivider()
-                MCPConfigRow()
-                TellDivider()
-                TellCLIRow(previewState: state.previewCLIState)
-                TellDivider()
-                AgentDictationsRow(settings: settings, previewOn: state.previewCLIState == nil ? nil : false)
-            }
-
-            WebhooksSection(service: WebhookService.shared)
-
-            TellSection(title: "System") {
-                TellRow(title: "Berechtigungen", subtitle: permissionLine,
-                        subtitleColor: state.needsPermission ? DS.warning : DS.detail) {
-                    Button("Prüfen …") { state.onShowPermissions() }
-                        .buttonStyle(TellSecondaryButtonStyle())
-                }
-                if let updater = state.updater, updater.isAvailable {
-                    TellDivider()
-                    UpdateRow(updater: updater)
-                }
-            }
-
-            AboutFooter(updates: state.updater?.isAvailable == true)
-        }
-        .sheet(isPresented: $state.deviceSyncPresented) {
-            DeviceSyncSheet(sync: state.deviceSync) { state.deviceSyncPresented = false }
-        }
-        .sheet(isPresented: $showExcludedSheet) {
-            ExcludedAppsSheet(settings: settings) { showExcludedSheet = false }
-        }
-        .sheet(isPresented: $showLabelsSheet) {
-            LocalLabelsSheet(settings: settings) { showLabelsSheet = false }
-        }
-    }
-}
-
-/// Kompakte Sync-Zeile in „Datenschutz & Geräte“: öffnet das schlanke Sync-Sheet (ohne iCloud-Drive-Pflicht).
+/// Sync-Zeile in „Allgemein“: öffnet das schlanke Sync-Sheet (ohne iCloud-Drive-Pflicht).
 struct DeviceSyncRow: View {
     @ObservedObject var sync: DeviceSync
     var onManage: () -> Void
+    static let title = "Mit iPhone und anderen Geräten abgleichen"
     private var failed: Bool { if case .failed = sync.phase { return true }; return false }
 
     var body: some View {
-        TellRow(title: DeviceSyncSection.title, subtitle: sync.statusLine, subtitleColor: failed ? DS.warning : DS.detail) {
+        TellRow(title: Self.title, subtitle: sync.isEnabled || sync.deviceOnly || failed ? sync.statusLine : nil, subtitleColor: failed ? DS.warning : DS.detail) {
             Button(sync.isEnabled ? "Verwalten …" : "Einrichten …", action: onManage)
                 .buttonStyle(TellSecondaryButtonStyle())
+                .accessibilityLabel("\(Self.title) \(sync.isEnabled ? "verwalten" : "einrichten")")
         }
     }
 }
 
-/// Kompaktes Sheet für ausgeschlossene Apps (entlastet „Datenschutz & Geräte“ von der Chip-Wand).
-struct ExcludedAppsSheet: View {
+/// Ausgenommene Apps (Erweitert › Privatsphäre).
+struct ExcludedAppsSection: View {
     @ObservedObject var settings: Settings
-    var onClose: () -> Void
 
     var body: some View {
-        TellSheet(title: "Ausgeschlossene Apps",
-                  subtitle: "Hier läuft jedes Diktat streng lokal, ohne Verlauf und Bildschirmkontext.", onClose: onClose) {
-            TellCard {
+        TellSection(title: "Ausgenommene Apps", footer: "Diktate dort werden nicht gespeichert und kein Agent sieht sie.") {
                 FlowLayout(spacing: DS.Clip.rowPadding) {
-                    ForEach(settings.excludedApps, id: \.self) { id in
+                    ForEach(MCPAccessSettings.passwordApps, id: \.self) { LockedChip(title: ExcludedApps.name(for: $0)) }
+                    ForEach(settings.excludedApps.filter { !Settings.isExcluded($0, in: []) }, id: \.self) { id in
                         RemovableChip(title: ExcludedApps.name(for: id), help: id,
-                                      removeLabel: "\(ExcludedApps.name(for: id)) nicht mehr ausschließen") {
+                                      removeLabel: "\(ExcludedApps.name(for: id)) nicht mehr ausnehmen") {
                             withAnimation(DS.Motion.respecting(DS.Motion.snappy)) { settings.excludedApps.removeAll { $0 == id } }
                         }
                     }
@@ -788,33 +453,21 @@ struct ExcludedAppsSheet: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(DS.rowInset)
-            }
         }
     }
 }
 
-/// Kompaktes Sheet für lokale Etiketten unter „Lokal“ (`POINT`, `Kunde` + eigene Namen).
-struct LocalLabelsSheet: View {
+/// Wörter, die ein Diktat vor KI-Agents und Webhooks verbergen (`Kunde` + eigene). Auf Meetings, Videos und Abgleich wirken sie nicht.
+struct LocalLabelsSection: View {
     @ObservedObject var settings: Settings
-    var onClose: () -> Void
     @State private var draft = ""
 
     var body: some View {
-        TellSheet(title: "Lokale Etiketten",
-                  subtitle: "Alle Etiketten unter Lokal bleiben ab Sekunde 1 auf diesem Mac, ohne Sync, Upload oder Agent.",
-                  onClose: onClose) {
-            TellCard {
+        TellSection(title: "Geschützte Wörter", footer: "Diktate, in denen eines dieser Wörter vorkommt, sieht kein KI-Agent.") {
                 VStack(alignment: .leading, spacing: DS.Clip.section) {
                     FlowLayout(spacing: DS.Clip.rowPadding) {
                         ForEach(MCPAccessSettings.builtinLabels, id: \.self) { name in
-                            HStack(spacing: DS.Clip.tight) {
-                                Image(systemName: "lock.fill").font(DS.Clip.smallGlyph).foregroundStyle(DS.detail)
-                                Text(name).font(DS.Typo.rowSubtitle)
-                            }
-                            .padding(.horizontal, DS.Clip.rowGap)
-                            .frame(height: DS.Clip.iconButtonSize - 2)
-                            .background(Capsule().fill(DS.inset))
-                            .overlay(Capsule().strokeBorder(DS.hairline, lineWidth: DS.Clip.hair))
+                            LockedChip(title: name)
                         }
                         ForEach(settings.customLocalLabels, id: \.self) { label in
                             RemovableChip(title: label, removeLabel: "\(label) entfernen") {
@@ -825,7 +478,8 @@ struct LocalLabelsSheet: View {
                         }
                     }
                     HStack(spacing: DS.Clip.gap) {
-                        TextField("Neues Etikett, z. B. Praxis", text: $draft)
+                        TextField("Neues Wort, z. B. Praxis", text: $draft)
+                            .accessibilityLabel("Neues Wort")
                             .tellField()
                             .frame(maxWidth: .infinity)
                             .onSubmit(add)
@@ -836,7 +490,6 @@ struct LocalLabelsSheet: View {
                     }
                 }
                 .padding(DS.rowInset)
-            }
         }
     }
 
@@ -858,7 +511,7 @@ struct UpdateRow: View {
     @ObservedObject var updater: AppUpdater
 
     var body: some View {
-        TellRow(title: "Updates", subtitle: updater.checkStatus ?? AboutFooter.versionLine(info: Bundle.main.infoDictionary)) {
+        TellRow(title: "Updates", subtitle: updater.checkStatus ?? AboutTell.versionLine(info: Bundle.main.infoDictionary)) {
             VStack(alignment: .trailing) {
                 Button(updater.checkTitle) { updater.checkForUpdates() }
                     .disabled(!updater.canCheckForUpdates && updater.availableVersion == nil)
@@ -868,26 +521,36 @@ struct UpdateRow: View {
     }
 }
 
-/// Eine ruhige Zeile am Ende von „Datenschutz“: Lizenzen + offline beim Diktieren (Details im Tooltip).
-struct AboutFooter: View {
-    var updates = false
-    static let notice = "Parakeet TDT v3 (CC-BY-4.0), FluidAudio (Apache-2.0), Sparkle (MIT)"
-    static let offline = "offline beim Diktieren"
+/// „Über Tell“ im Programmmenü: Version und alles Mitgelieferte mit Lizenz. Die Volltexte liegen im Programm (`build-app.sh`).
+@MainActor
+final class AboutTell: NSObject {
+    static let shared = AboutTell()
+    nonisolated static let credits = [
+        "Spracherkennung",
+        "Parakeet TDT v3 und Parakeet CTC 110M, NVIDIA (CC-BY-4.0), für Core ML umgewandelt von FluidInference",
+        "Cohere Transcribe 2.0 Nano, Cohere Labs (Apache-2.0)",
+        "cohere-metal, Bradley Farquharson (MIT)",
+        "FluidAudio, FluidInference (Apache-2.0), mit Teilen unter Apache-2.0, MIT und BSD",
+        "",
+        "Updates",
+        "Sparkle (MIT), mit Teilen unter BSD, MIT und zlib",
+    ]
 
-    static func versionLine(info: [String: Any]?) -> String {
+    nonisolated static func versionLine(info: [String: Any]?) -> String {
         guard let version = info?["CFBundleShortVersionString"] as? String else { return "Tell (Entwicklungs-Build)" }
         return "Tell \(version)" + ((info?["CFBundleVersion"] as? String).map { " (Build \($0))" } ?? "")
     }
 
-    var body: some View {
-        Text("\(Self.notice), \(Self.offline)")
-            .font(DS.Typo.footnote)
-            .foregroundStyle(DS.detail)
-            .lineLimit(1)
-            .minimumScaleFactor(0.85)
-            .textSelection(.enabled)
-            .frame(maxWidth: .infinity)
-            .help("\(Self.versionLine(info: Bundle.main.infoDictionary)). \(PrivacyPane.offlineDetail(updates: updates))")
+    @objc func show(_ sender: Any?) {
+        let center = NSMutableParagraphStyle()
+        center.alignment = .center
+        let style: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: NSFont.smallSystemFontSize),
+                                                    .foregroundColor: NSColor.secondaryLabelColor, .paragraphStyle: center]
+        let text = NSMutableAttributedString(string: Self.credits.joined(separator: "\n"), attributes: style)
+        if let folder = Bundle.main.url(forResource: "Licenses", withExtension: nil) {
+            text.append(NSAttributedString(string: "\n\nLizenztexte zeigen", attributes: style.merging([.link: folder]) { $1 }))
+        }
+        NSApp.orderFrontStandardAboutPanel(options: [.credits: text])
     }
 }
 
@@ -900,13 +563,14 @@ struct MicLevelRow: View {
     var onTest: () -> Void
 
     var body: some View {
-        TellRow(title: "Pegel", subtitle: bluetooth ? "Bluetooth wechselt beim Test kurz in den Telefonmodus." : nil) {
+        TellRow(title: "Mikrofon testen", subtitle: bluetooth ? "Bluetooth wechselt beim Test kurz in den Telefonmodus." : nil, namedControl: true) {
             HStack(spacing: 10) {
                 LevelBar(level: meter.testing ? meter.level : 0)
                     .frame(width: 140, height: 5)
                     .opacity(meter.testing ? 1 : 0.6)
                 Button(meter.testing ? "Stopp" : "Testen", action: onTest)
                     .buttonStyle(TellSecondaryButtonStyle())
+                    .accessibilityLabel(meter.testing ? "Mikrofontest beenden" : "Mikrofon testen")
             }
         }
     }
@@ -923,6 +587,7 @@ struct LevelBar: View {
             }
         }
         .animation(DS.reducedMotion ? nil : .linear(duration: 1.0 / 30), value: level)
+        .accessibilityElement(children: .ignore)
         .accessibilityLabel("Mikrofonpegel")
         .accessibilityValue("\(Int(level * 100)) Prozent")
     }
@@ -1063,7 +728,7 @@ struct ScreenMenu: View {
         }
         .labelsHidden()
         .fixedSize()
-        .help("Bildschirm der Pille")
+        .help("Bildschirm der Aufnahme-Anzeige")
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)) { _ in
             names = Self.connected()
         }
@@ -1075,6 +740,8 @@ extension EnvironmentValues {
     @Entry var showHitboxes = false
     /// Ansicht steht im ⌘,-Einstellungsfenster (Titel in der Fensterleiste statt im Inhalt)
     @Entry var inSettingsWindow = false
+    /// Bekommt die Höhe des Seiteninhalts, danach richtet sich das Einstellungsfenster
+    @Entry var settingsWindowState: AppState?
 }
 
 /// Schalter-Zeile, bei der die ganze Zeile klickt (nicht nur der kleine Schalter rechts).
@@ -1102,11 +769,9 @@ struct ToggleRow: View {
         }
         .buttonStyle(.plain)
         .onHover { h in withAnimation(DS.Motion.respecting(.easeOut(duration: 0.12))) { hover = h } }
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(title)
-        .accessibilityValue(isOn ? "Ein" : "Aus")
-        .accessibilityHint(subtitle ?? "")
-        .accessibilityAddTraits(.isToggle)
+        // Für VoiceOver und Sprachsteuerung ein echter Schalter: `.accessibilityElement(children: .ignore)` nähme dem Knopf
+        // seine Aktion, eine eigene Aktion machte aus dem Schalter eine Taste
+        .accessibilityRepresentation { Toggle(title, isOn: $isOn).accessibilityHint(subtitle ?? "") }
     }
 }
 
@@ -1142,6 +807,25 @@ struct FlowLayout: Layout {
 }
 
 /// Taktiler Chip mit × (Begriffe, ausgeschlossene Apps). Das × hat eine 24 × 26 pt große Trefferfläche.
+/// Fester Eintrag mit Schloss: gehört immer dazu
+struct LockedChip: View {
+    let title: String
+
+    var body: some View {
+        HStack(spacing: DS.Clip.tight) {
+            Image(systemName: "lock.fill").font(DS.Clip.smallGlyph).foregroundStyle(DS.detail)
+            Text(title).font(DS.Typo.rowSubtitle)
+        }
+        .padding(.horizontal, DS.Clip.rowGap)
+        .frame(height: DS.Clip.iconButtonSize - 2)
+        .background(Capsule().fill(DS.inset))
+        .overlay(Capsule().strokeBorder(DS.hairline, lineWidth: DS.Clip.hair))
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(title), immer geschützt")
+        .accessibilityAddTraits(.isStaticText)
+    }
+}
+
 struct RemovableChip: View {
     let title: String
     var help: String? = nil

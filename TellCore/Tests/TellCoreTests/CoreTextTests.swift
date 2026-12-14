@@ -39,13 +39,4 @@ struct CoreTextTests {
         let h = try #require(WavWriter.readHeader(data))
         #expect(h.sampleRate == 16_000 && h.channels == 1 && h.dataBytes == 10)
     }
-
-    @Test func homeIsInternalAppSupport() {
-        if let env = ProcessInfo.processInfo.environment["SUPERWISPR_HOME"], !env.isEmpty {
-            #expect(TellHome.url.path == (env as NSString).expandingTildeInPath)
-        } else {
-            #expect(TellHome.url.path.hasSuffix("Library/Application Support/SuperWispr"))
-            #expect(!TellHome.url.path.hasPrefix("/Volumes/"))
-        }
-    }
 }

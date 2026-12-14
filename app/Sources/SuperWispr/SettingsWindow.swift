@@ -1,36 +1,47 @@
 import AppKit
 import SwiftUI
 
-/// Vier schlanke Reiter des Einstellungsfensters (⌘,, D-017 / U4):
-/// Allgemein · Aufnahme & Pille · Sprache · Datenschutz & Geräte.
+/// Fünf Reiter des Einstellungsfensters (⌘,), je höchstens sechs Zeilen. Alles mit guter Voreinstellung steht unter „Erweitert“.
 enum SettingsTab: String, CaseIterable, Identifiable, Hashable {
-    case general, appShots, speech, privacy
+    case general, dictation, capture, agents, advanced
 
     var id: String { rawValue }
     var title: String {
         switch self {
         case .general: return "Allgemein"
-        case .appShots: return "Aufnahme & Pille"
-        case .speech: return "Sprache"
-        case .privacy: return "Datenschutz & Geräte"
+        case .dictation: return "Diktieren"
+        case .capture: return "Aufnehmen"
+        case .agents: return "KI-Agents"
+        case .advanced: return "Erweitert"
         }
     }
     var symbol: String {
         switch self {
         case .general: return "gearshape"
-        case .appShots: return "camera.viewfinder"
-        case .speech: return "waveform"
-        case .privacy: return "lock.shield"
+        case .dictation: return "waveform"
+        case .capture: return "camera.viewfinder"
+        case .agents: return "app.connected.to.app.below.fill"
+        case .advanced: return "slider.horizontal.3"
         }
     }
 
-    /// Pfad wie in `tell://einstellungen/datenschutz` (deutsch und englisch)
+    /// Gemerkter Reiter, auch mit den Namen bis 5.9
+    init(stored: String) {
+        switch stored {
+        case "appShots": self = .capture
+        case "speech": self = .dictation
+        default: self = Self(rawValue: stored) ?? .general
+        }
+    }
+
+    /// Pfad wie in `tell://einstellungen/agents` (deutsch und englisch, alte Namen gelten weiter)
     init?(path: String) {
         switch path.lowercased() {
-        case "general", "allgemein": self = .general
-        case "appshots", "app-shots", "aufnahme", "clips", "meetings", "pille", "pill": self = .appShots
-        case "speech", "sprache", "ki", "ai": self = .speech
-        case "privacy", "datenschutz", "geraete", "geräte", "sync", "agent", "agents", "api": self = .privacy
+        case "general", "allgemein", "geraete", "geräte", "sync": self = .general
+        case "dictation", "diktieren", "speech", "sprache", "mikrofon": self = .dictation
+        case "capture", "aufnehmen", "appshots", "app-shots", "aufnahme", "clips", "meetings": self = .capture
+        case "agents", "agent", "api", "ki", "ai": self = .agents
+        case "advanced", "erweitert", "privacy", "datenschutz", "pille", "pill": self = .advanced
         default: return nil
         }
     }
@@ -46,15 +57,17 @@ struct SettingsRootView: View {
     var body: some View {
         Group {
             switch state.settingsTab {
-            case .general: GeneralPane(state: state, settings: settings)
-            case .appShots: AppShotsPane(state: state, settings: settings)
-            case .speech: SpeechPane(state: state, settings: settings)
-            case .privacy: PrivacyPane(state: state, settings: settings)
+            case .general: GeneralPage(state: state, settings: settings, sync: state.deviceSync)
+            case .dictation: DictationPage(state: state, settings: settings)
+            case .capture: CapturePage(state: state, settings: settings)
+            case .agents: AgentsPage(agents: state.agents, settings: settings)
+            case .advanced: AdvancedPage(state: state, settings: settings)
             }
         }
         .environment(\.inSettingsWindow, true)
         .environment(\.showHitboxes, state.previewHitboxes)
-        .frame(minWidth: SettingsWindowController.minSize.width, minHeight: SettingsWindowController.minSize.height)
+        .environment(\.settingsWindowState, state)
+        .frame(width: SettingsWindowController.width)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .background(DS.canvas.ignoresSafeArea())
         .sheet(isPresented: $state.feedbackPresented) {
@@ -63,7 +76,7 @@ struct SettingsRootView: View {
     }
 }
 
-/// Toolbar mit den vier Reitern als auswählbare Segmente (Apple-Stil `.preference`, Symbol über dem Titel).
+/// Toolbar mit den fünf Reitern als auswählbare Segmente (Apple-Stil `.preference`, Symbol über dem Titel).
 /// Eigenes Objekt, damit auch der Offscreen-Render dieselbe Toolbar bekommt.
 @MainActor
 final class SettingsToolbar: NSObject, NSToolbarDelegate {
@@ -94,7 +107,7 @@ final class SettingsToolbar: NSObject, NSToolbarDelegate {
         w?.title = state.settingsTab.title
     }
 
-    /// Leiser Melden-Knopf rechts in der Titelleiste: aus jedem Reiter mit 1 Klick, nie ein fünfter Reiter
+    /// Leiser Melden-Knopf rechts in der Titelleiste: aus jedem Reiter mit 1 Klick, nie ein eigener Reiter
     /// (im `.preference`-Stil stehen Toolbar-Elemente immer mittig, daher als Titelleisten-Zubehör)
     static let feedbackLabel = "Problem oder Idee melden"
     static let feedbackSymbol = "bubble.left"
@@ -157,9 +170,10 @@ final class SettingsToolbar: NSObject, NSToolbarDelegate {
 /// der Fokus geht an die vorige App zurück, wenn kein Tell-Fenster mehr sichtbar ist.
 @MainActor
 final class SettingsWindowController: NSWindowController, NSWindowDelegate {
-    static let size = NSSize(width: 700, height: 620)
-    static let minSize = NSSize(width: 620, height: 460)
-    static let styleMask: NSWindow.StyleMask = [.titled, .closable, .miniaturizable, .resizable]
+    static let width: CGFloat = 700
+    /// Nur bis die erste Seite gemessen ist, danach folgt die Höhe dem Inhalt
+    static let size = NSSize(width: width, height: 420)
+    static let styleMask: NSWindow.StyleMask = [.titled, .closable, .miniaturizable]
     private let state: AppState
     private let tabs: SettingsToolbar
     private var tabObservation: Any?
@@ -168,19 +182,21 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         self.state = state
         tabs = SettingsToolbar(state: state)
         let host = NSHostingController(rootView: SettingsRootView(state: state, settings: state.settings))
-        host.sizingOptions = [.minSize]
+        host.sizingOptions = []
         host.sceneBridgingOptions = []
         let w = NSWindow(contentRect: NSRect(origin: .zero, size: Self.size), styleMask: Self.styleMask, backing: .buffered, defer: false)
         w.contentViewController = host
         tabs.install(in: w)
-        w.contentMinSize = Self.minSize
         w.isReleasedWhenClosed = false
         w.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
         w.setContentSize(Self.size)
         w.center()
-        w.setFrameAutosaveName("TellSettings5")
+        w.setFrameAutosaveName("TellSettings6")
         super.init(window: w)
         w.delegate = self
+        state.onSettingsPageHeight = { [weak self] h in
+            DispatchQueue.main.async { MainActor.assumeIsolated { self?.fit(h) } }
+        }
         tabObservation = state.$settingsTab.removeDuplicates().sink { [weak self] _ in
             DispatchQueue.main.async { MainActor.assumeIsolated { self?.tabs.sync(self?.window) } }
         }
@@ -189,22 +205,34 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError() }
 
+    /// Fensterhöhe = Seitenhöhe, die Titelleiste bleibt stehen. Auf kleinen Bildschirmen scrollt die Seite.
+    private func fit(_ height: CGFloat) {
+        guard let w = window, height > 1 else { return }
+        var frame = w.frameRect(forContentRect: NSRect(x: 0, y: 0, width: Self.width, height: height.rounded(.up)))
+        let chrome = w.frame.height - w.contentLayoutRect.height
+        frame.size.height = height.rounded(.up) + chrome
+        let visible = (w.screen ?? NSScreen.main)?.visibleFrame
+        if let visible { frame.size.height = min(frame.height, visible.height) }
+        guard abs(frame.height - w.frame.height) > 0.5 || abs(frame.width - w.frame.width) > 0.5 else { return }
+        frame.origin = NSPoint(x: w.frame.minX, y: w.frame.maxY - frame.height)
+        if let visible, frame.minY < visible.minY { frame.origin.y = visible.minY }
+        w.setFrame(frame, display: true, animate: w.isVisible && !DS.reducedMotion)
+    }
+
     var isOpen: Bool { window?.isVisible == true }
 
     /// Öffnen auf dem gemerkten (oder übergebenen) Reiter und nach vorne holen
     func showAndFocus(tab: SettingsTab? = nil) {
         if let tab { state.settingsTab = tab }
+        // Aufnahme- und Meeting-Fenster merken sich ihre letzte Wahl selbst: hier nie einen alten Stand zeigen
+        state.settings.reloadFromDefaults()
         tabs.sync(window)
-        NSApp.activate()
-        showWindow(nil)
-        window?.makeKeyAndOrderFront(nil)
+        if let window { DockPresence.shared.show(window) }
     }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
         sender.orderOut(nil)
-        if NSApp.windows.allSatisfy({ !$0.isVisible || $0 is NSPanel }) {
-            NSApp.hide(nil)
-        }
+        DockPresence.shared.closed(sender)
         return false
     }
 }

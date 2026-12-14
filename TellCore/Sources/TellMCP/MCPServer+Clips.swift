@@ -20,9 +20,9 @@ extension MCPServer {
     /// Voll nur mit belegtem Profil (Siegel passt, keine Sperrmarke) und gesiegeltem Transkript (SHA-256 im Siegel): ein auf
     /// „privat“ umgeschriebenes Manifest oder ein untergeschobenes `transcript.json` reicht nicht. Das Video prüft das Bild-Tool.
     func authorizedClips() -> [ClipPackage] {
-        let state = config.privacy()
-        guard !state.deviceOnly, !state.clips.isEmpty else { return [] }
-        return config.clips().filter { state.clips.contains($0.id) }
+        let gate = gate()
+        guard gate.isOpen(.captures), gate.agents.captures == .on || !gate.privacy.clips.isEmpty else { return [] }
+        return config.clips().filter { gate.clip($0.id) }
     }
 
     func clipAccess(_ p: ClipPackage) -> ClipAccess {
@@ -228,8 +228,7 @@ extension MCPServer {
             case .notPlayable, .noFrame: return clipError(code: Self.noFrame, clip: id, text: "Kein Bild verfügbar. Einen anderen abspielbaren Clip oder Zeitpunkt wählen.")
             }
         }
-        let current = config.privacy()
-        guard !current.deviceOnly, current.clips.contains(uuid), clipAccess(p) == .full else {
+        guard gate().clip(uuid), clipAccess(p) == .full else {
             return clipError(code: Self.notFound, clip: id)
         }
         let data = format == "png" ? ClipFrameGrab.pngData(image) : ClipThumbnail.jpegData(image, quality: 0.85)

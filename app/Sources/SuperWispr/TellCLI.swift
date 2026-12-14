@@ -12,8 +12,13 @@ import TellMCP
 /// Sie kennt Einstellungen, Auslöser, Mikrofonwahl, Wörterbuch und Snippets. Diktatverlauf über `tell history` und `tell search`,
 /// ausschließlich lesend, nur mit dem Opt-in aus Tell und mit denselben Filtern wie `tell_search_dictations` (`AgentDictations`).
 enum TellCLI {
-    static let changedNotification = Notification.Name("app.usetell.Tell.cliConfigChanged")
-    static let statusRequestNotification = Notification.Name("app.usetell.Tell.cliStatusRequest")
+    static let changedNotification = notification("app.usetell.Tell.cliConfigChanged")
+    static let statusRequestNotification = notification("app.usetell.Tell.cliStatusRequest")
+    /// Die Meldungen gehen an alle Prozesse. Läufe mit Test-Suite bleiben unter sich, sonst lädt das installierte Tell neu.
+    private static func notification(_ name: String) -> Notification.Name {
+        let suite = ProcessInfo.processInfo.environment["TELL_DEFAULTS_SUITE"] ?? ""
+        return Notification.Name(suite.isEmpty ? name : "\(name).\(suite)")
+    }
     static let commands = ["status", "doctor", "config", "trigger", "mic", "dictionary", "snippet", "search", "history", "help", "version"]
     /// lokaler Build (`build-app.sh`) und öffentlicher Build (`package-dmg.sh`)
     static let knownBundleIDs = ["de.lucaschweigmann.superwispr", "app.usetell.Tell"]
@@ -159,8 +164,13 @@ enum TellCLI {
             return try help(topic)
         }
         let settings = Settings(defaults: env.defaults)
-        if cmd == "snippet" || cmd == "dictionary", AgentPrivacyStore(home: env.home).load().deviceOnly {
-            throw Failure(code: "device_only", message: "Nur auf diesem Gerät ist aktiv.", exit: 1)
+        if cmd == "snippet" || cmd == "dictionary" {
+            let gate = AgentGate.load(home: env.home)
+            if gate.privacy.deviceOnly { throw Failure(code: "device_only", message: "Nur auf diesem Gerät ist aktiv.", exit: 1) }
+            if !gate.isOpen(.words) {
+                throw Failure(code: "access_off", message: "Wörter sind für Agents und Terminal aus.", exit: 1,
+                              hint: "Einschalten in Tell unter Einstellungen > KI-Agents > Wörter.")
+            }
         }
         switch cmd! {
         case "status": try noExtra(rest, "status"); return status(env: env, settings: settings)
@@ -215,7 +225,7 @@ enum TellCLI {
             appJSON["bundleId"] = nul(first.bundleID)
         }
         let perms = permissionsJSON(app)
-        let privacy = AgentPrivacyStore(home: env.home).load()
+        let gate = AgentGate.load(home: env.home), privacy = gate.privacy, words = gate.isOpen(.words)
         let json: [String: Any] = [
             "app": appJSON,
             "cli": ["version": nul(env.version), "build": nul(env.build), "path": env.executable,
@@ -227,8 +237,8 @@ enum TellCLI {
             "asr": asr,
             "microphone": mic,
             "triggers": triggersJSON(t),
-            "dictionary": ["terms": g.terms.count, "aliases": g.aliases.count],
-            "snippets": ["count": snippets.count],
+            "dictionary": ["terms": nul(words ? g.terms.count : nil), "aliases": nul(words ? g.aliases.count : nil)],
+            "snippets": ["count": nul(words ? snippets.count : nil)],
         ]
 
         var lines: [String] = []
@@ -253,7 +263,8 @@ enum TellCLI {
                      + ((mic["avoidedBluetooth"] as? Bool) == true ? ", Bluetooth gemieden" : ""))
         lines.append("Auslöser: Diktieren \(bindingText(t.primary)), Zweit \(t.secondary.map(bindingText) ?? "aus"), "
                      + "App-Shot \(t.t3Quick.map(bindingText) ?? "aus"), Senden \(t.send.map { spec($0) } ?? "aus")")
-        lines.append("Wörterbuch: \(g.terms.count) Begriffe, \(g.aliases.count) Korrekturen. Snippets: \(snippets.count)")
+        lines.append(words ? "Wörterbuch: \(g.terms.count) Begriffe, \(g.aliases.count) Korrekturen. Snippets: \(snippets.count)"
+                     : "Wörter: für Agents und Terminal aus")
         return Output(json: json, text: lines.joined(separator: "\n"))
     }
 
@@ -360,7 +371,7 @@ enum TellCLI {
             checks.append(s.screenRecording
                 ? Check(id: "permission.screenRecording", level: .ok, title: "Bildschirmaufnahme erlaubt\(stale)")
                 : Check(id: "permission.screenRecording", level: .warn, title: "Bildschirmaufnahme fehlt, App-Shots ohne Bild\(stale)",
-                        fix: "Tell > Einstellungen > Aufnahme & Pille: bei „Bildschirmaufnahme“ auf „Erlauben“ klicken", command: pane + "ScreenCapture\""))
+                        fix: "Tell > Einstellungen > Aufnehmen: bei „Bildschirmaufnahme“ auf „Erlauben“ klicken", command: pane + "ScreenCapture\""))
             checks.append(s.hotkeyActive && s.tapActive
                 ? Check(id: "hotkey.tap", level: .ok, title: "Auslöser aktiv")
                 : Check(id: "hotkey.tap", level: .error, title: s.hotkeyActive ? "Auslöser hört nur mit (Bedienungshilfen fehlen)" : "Auslöser aus",
@@ -387,7 +398,7 @@ enum TellCLI {
         if settings.asrEngine == .cohereNano, asr["engine"] as? String == LocalSTT.parakeetName {
             let fallback = asr["source"] as? String == "app" ? "Parakeet ist bereit" : "Parakeet als Ersatz vorgesehen"
             checks.append(Check(id: "asr.cohere", level: .warn, title: "Cohere gewählt, \(fallback)",
-                                fix: "In Tell unter Einstellungen > Sprache das Cohere-Modell laden oder Parakeet wählen",
+                                fix: "In Tell unter Einstellungen > Erweitert > Spracherkennung das Cohere-Modell laden oder Parakeet wählen",
                                 command: "tell config set asr-engine parakeet"))
         }
 
@@ -419,9 +430,9 @@ enum TellCLI {
         switch CLIInstaller.state(link: link, target: CLIInstaller.target(executable: env.executable)) {
         case .installed: checks.append(Check(id: "cli.installed", level: .ok, title: "tell-CLI installiert"))
         case .missing: checks.append(Check(id: "cli.installed", level: .warn, title: "tell-CLI nicht in ~/.local/bin",
-                                           fix: "Tell > Einstellungen > Datenschutz > Tell CLI (Terminal & KI-Agents) einschalten"))
+                                           fix: "Tell > Einstellungen > Erweitert > Für Entwickler: „Befehl tell im Terminal“ einschalten"))
         case .blocked: checks.append(Check(id: "cli.installed", level: .warn, title: "~/.local/bin/tell ist bereits belegt",
-                                           fix: "Vorhandenen Eintrag prüfen und umbenennen, dann Tell CLI einschalten"))
+                                           fix: "Vorhandenen Eintrag prüfen und umbenennen, dann „Befehl tell im Terminal“ einschalten"))
         }
 
         let errors = checks.filter { $0.level == .error }.count
@@ -498,9 +509,9 @@ enum TellCLI {
             choiceKey("sound-theme", "Klang der Bestätigungstöne (studio, ceramic, timber)", \.soundTheme),
             boolKey("auto-learn", "Korrekturen still ins Wörterbuch lernen", \.autoLearn),
             boolKey("context-enabled", "Seitenkontext für Schreibweisen nutzen", \.contextEnabled),
-            boolKey("keep-in-clipboard", "Diktat bleibt in der Zwischenablage", \.keepInClipboard),
+            boolKey("keep-in-clipboard", "Diktate auch kopieren", \.keepInClipboard),
             boolKey("paste-enabled", "Text automatisch einfügen", \.pasteEnabled),
-            ConfigKey(name: "restore-delay-ms", kind: .int(0...5000), summary: "Wartezeit vor dem Wiederherstellen der Zwischenablage",
+            ConfigKey(name: "restore-delay-ms", kind: .int(0...5000), summary: "Wartezeit, bis das vorher Kopierte zurückkommt",
                       get: { $0.restoreDelayMs }, set: { s, v in s.restoreDelayMs = v as! Int }),
             boolKey("show-menubar-icon", "Symbol in der Menüleiste", \.showMenuBarIcon),
             choiceKey("hud-anchor", "Position der Aufnahme-Pille", \.hudAnchor),
@@ -511,7 +522,6 @@ enum TellCLI {
             boolKey("expressive-voice", "Energie und Dehnung aus der Stimme übernehmen", \.expressiveVoice),
             boolKey("vocabulary-boost", "Fachbegriffe genauer erkennen", \.vocabularyBoost),
             boolKey("incognito", "Kein Verlauf, keine Audio-Dateien", \.incognitoMode),
-            boolKey("direct-insert", "Direkt ins Textfeld statt Zwischenablage", \.directAXInsert),
             boolKey("arrow-shot", "Experiment: Pfeil schießt an die Einfügestelle", \.arrowShot),
             boolKey("shift-sends", "Shift beim Stoppen fügt ein und drückt Enter", \.triggers.shiftSends),
             boolKey("enter-sends", "Return während der Aufnahme stoppt und sendet", \.triggers.enterSends),
@@ -1047,7 +1057,7 @@ enum TellCLI {
         "dictionary": "tell dictionary list [--json]\ntell dictionary add <term> [--alias <gehört>] [--json]\ntell dictionary remove <term> [--json]\ntell dictionary remove --alias <gehört> [--json]",
         "snippet": "tell snippet list [--json]\ntell snippet add <auslöser> <text> [--json]\ntell snippet remove <auslöser> [--json]",
         "search": "tell search [--type dictation|appshot|meeting|note|clip] [--app <bundle-id>] [--query <text>] [--since <iso|24h>] [--until <iso|7d>] [--limit <1..50>] [--json]\n  Nur freigegebene Texte. Treffer mit stabiler id und at_unix in Sekunden. Zeitfilter gelten für die Fundstelle.",
-        "history": "tell history [--app <bundle-id>] [--query <text>] [--since <iso|24h|7d>] [--until <iso|24h|7d>] [--limit <1..50>] [--json]\n  Eigene Diktate lesen, neueste zuerst, nur lesend. Nur mit Opt-in in Tell unter Datenschutz & Geräte, Geräte & Verbindungen, sonst enabled=false und Exit 0.\n  Geschützte Apps, Kunde und eigene Lokal-Labels fehlen immer. Zeit: ISO 8601 oder relativ (30m, 24h, 7d, 2w); ein Datum ohne Uhrzeit gilt in UTC.",
+        "history": "tell history [--app <bundle-id>] [--query <text>] [--since <iso|24h|7d>] [--until <iso|24h|7d>] [--limit <1..50>] [--json]\n  Eigene Diktate lesen, neueste zuerst, nur lesend. Nur mit Opt-in in Tell unter Einstellungen › KI-Agents › Diktate, sonst enabled=false und Exit 0.\n  Geschützte Apps, Kunde und eigene Lokal-Labels fehlen immer. Zeit: ISO 8601 oder relativ (30m, 24h, 7d, 2w); ein Datum ohne Uhrzeit gilt in UTC.",
         "version": "tell version [--json]",
     ]
 
@@ -1188,23 +1198,8 @@ extension TellCLI.Env {
 }
 
 extension TellCLI {
-    /// Echter Pfad des laufenden Binaries (Symlinks wie `~/.local/bin/tell` aufgelöst)
-    static func executablePath() -> String {
-        var size: UInt32 = 4096
-        var buf = [CChar](repeating: 0, count: Int(size))
-        guard _NSGetExecutablePath(&buf, &size) == 0 else { return CommandLine.arguments.first ?? "tell" }
-        return URL(fileURLWithPath: String(cString: buf)).resolvingSymlinksInPath().path
-    }
-
-    /// `.app`-Ordner, in dem das Binary liegt (nil im Entwickler-Build)
-    static func enclosingApp(_ exe: String) -> URL? {
-        var u = URL(fileURLWithPath: exe)
-        while u.path != "/" && !u.path.isEmpty {
-            if u.pathExtension == "app" { return u }
-            u = u.deletingLastPathComponent()
-        }
-        return nil
-    }
+    static func executablePath() -> String { TellHome.executablePath() }
+    static func enclosingApp(_ exe: String) -> URL? { TellHome.enclosingApp(exe) }
 
     /// UserDefaults-Domain der App: `TELL_DEFAULTS_SUITE` (Tests), sonst das umgebende Bundle, sonst eine laufende Tell-App,
     /// sonst die installierte /Applications/Tell.app, sonst der lokale Build.

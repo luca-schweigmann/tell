@@ -128,6 +128,8 @@ public struct Meeting: Codable, Sendable, Identifiable {
     public var videoRetentionDays: Int?
     /// Danach löscht `MeetingCleanup.sweepExpiredVideos` das Video, nie Transkript oder Notizen
     public var videoExpiresAt: Date?
+    /// Abgehakte offene Punkte (`OpenItem.key`), nil = keiner
+    public var doneItems: [String]?
 
     public init(id: String, title: String, startedAt: Date, endedAt: Date? = nil, profile: MeetingPrivacyProfile,
                 consent: ConsentRecord, owner: Attendee, attendees: [Attendee] = [], calendarEventTitle: String? = nil,

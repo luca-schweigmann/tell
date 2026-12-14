@@ -119,10 +119,7 @@ struct ClipToggleRow: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(title)
-        .accessibilityValue(isOn ? "an" : "aus")
-        .accessibilityAddTraits(.isButton)
+        .accessibilityRepresentation { Toggle(title, isOn: $isOn) }
     }
 }
 
@@ -514,7 +511,7 @@ struct ClipControlBar: View {
             Text(HUDPill.timer(elapsed))
                 .font(DS.Clip.timer)
                 .foregroundStyle(Color.white.opacity(0.9))
-                .contentTransition(.numericText())
+                .contentTransition(.identity)   // s. `PillContent.timerText`
                 .frame(minWidth: 34, alignment: .leading)
             divider
             barButton(drawing ? "pencil.tip.crop.circle.fill" : "pencil.tip.crop.circle", active: drawing,

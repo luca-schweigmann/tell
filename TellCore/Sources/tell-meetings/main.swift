@@ -142,6 +142,10 @@ struct TellMeetingsCLI {
     static func share(_ args: [String]) -> Int32 {
         guard let id = positional(args).first else { usage(); return 2 }
         guard let m = archive(args).meeting(id) else { fputs("Kein Meeting mit ID \(id)\n", stderr); return 1 }
+        if let access = AgentAccessStore().recorded(), !access.enabled || access.meetings == .off {
+            fputs("\(id): Meetings sind für Agents aus. Einschalten in Tell unter Einstellungen › KI-Agents.\n", stderr)
+            return 1
+        }
         switch shareStore(args).share(m) {
         case .success(let s):
             print("\(id): für Agents freigegeben (Revision \(s.revision)). Widerruf: tell-meetings revoke \(id)")
@@ -188,8 +192,8 @@ struct TellMeetingsCLI {
         let p = positional(args)
         guard p.count >= 2 else { usage(); return 2 }
         guard let m = archive(args).meeting(p[0]) else { fputs("Kein Meeting mit ID \(p[0])\n", stderr); return 1 }
-        let store = shareStore(args)
-        guard let rev = store.revision(for: m) else {
+        let store = shareStore(args), gate = AgentGate.load()
+        guard gate.meeting(m, store.record(m.id)), let rev = store.revision(for: m, wholeArea: gate.agents.meetings == .on) else {
             if case .revoked = store.state(m.id) { fputs("\(m.id): Freigabe widerrufen (access_revoked)\n", stderr) }
             else { fputs("\(m.id): nicht freigegeben (tell-meetings share \(m.id))\n", stderr) }
             return 1

@@ -20,6 +20,8 @@ enum RescueReason: String, Sendable, Equatable {
     case modelWasLoading
 
     var mayAlreadyBeInserted: Bool { self == .sendUnconfirmed || self == .notDelivered }
+    /// Tell hat noch nichts eingefügt, also auch noch nichts in die Zwischenablage gelegt.
+    var beforeAnyPaste: Bool { self == .appSwitched || self == .focusChanged || self == .modelWasLoading }
     var copyOnly: Bool { mayAlreadyBeInserted || self == .privateCopyRequired }
     var actionTitle: String { copyOnly ? "Kopieren" : "Einfügen" }
     func message(privateUntil: String?) -> String {

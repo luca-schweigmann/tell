@@ -96,22 +96,25 @@ final class AppState: ObservableObject {
         set { open(newValue) }
     }
     /// Einstellungsfenster: gewählter Reiter (gemerkt in `settings.settingsTab`, anfangs „Allgemein“)
-    @Published var settingsTab: SettingsTab = SettingsTab(rawValue: Settings.shared.settingsTab) ?? .general {
+    @Published var settingsTab: SettingsTab = SettingsTab(stored: Settings.shared.settingsTab) {
         didSet { if persistsSettingsTab, settings.settingsTab != settingsTab.rawValue { settings.settingsTab = settingsTab.rawValue } }
     }
+    /// Höhe der gezeigten Seite, das Fenster richtet sich danach
+    var settingsPageHeight: CGFloat = 0 { didSet { if settingsPageHeight != oldValue { onSettingsPageHeight(settingsPageHeight) } } }
+    var onSettingsPageHeight: (CGFloat) -> Void = { _ in }
     /// Render und Selftest: Reiterwahl nie in die echten Einstellungen schreiben
     var persistsSettingsTab = true
     /// Einstellungsfenster: Feedback-Sheet „Problem oder Idee melden“ offen (Titelleiste)
     @Published var feedbackPresented = false
     /// vom AppController gesetzt: Einstellungsfenster zeigen (Reiter steht schon in `settingsTab`)
     var onOpenSettings: () -> Void = {}
-    /// Einstellungen › Datenschutz & Geräte: Sync-Sheet offen (Zeile „Geräte-Sync“ oder „Sync einrichten“ im Onboarding)
+    /// Einstellungen › Allgemein: Sync-Sheet offen (Zeile „Mit iPhone … abgleichen“ oder „Sync einrichten“ im Onboarding)
     @Published var deviceSyncPresented = false
 
-    /// Onboarding „Sync einrichten“: Einstellungen auf Datenschutz & Geräte, Sync-Sheet gleich offen
+    /// Onboarding „Sync einrichten“: Einstellungen auf Allgemein, Sync-Sheet gleich offen
     func openDeviceSync() {
         deviceSyncPresented = true
-        open(.settingsTab(.privacy))
+        open(.settingsTab(.general))
     }
 
     /// Bereich wechseln oder Einstellungen öffnen (Sidebar, ⌘,, Suche, später `tell://`)
@@ -132,11 +135,10 @@ final class AppState: ObservableObject {
     @Published var wordsSegment: WordsSegment = .dictionary
     @Published var wordsHighlight: String?
 
-    /// Agent & API (Datenschutz): Zustand als Text und Verbinden-Hook, verdrahtet später der AppController
-    @Published var agentAPIStatus = "Nicht verbunden"
+    /// Seite „KI-Agents“: was Agents lesen dürfen (Render setzen einen Beispielzustand)
+    var agents = AgentSettings()
     /// D-011: Name des zuletzt aktiven Coding-Agents (nil = noch keiner seit dem Start)
     @Published var lastCodingAgent: String?
-    var onConnectAgent: (String) -> Void = { _ in }
 
     init() {
         search.state = self
@@ -268,10 +270,6 @@ final class AppState: ObservableObject {
     var polishEngine: PolishEngine {
         get { settings.polishEngine }
         set { settings.polishEngine = newValue; objectWillChange.send() }
-    }
-    var directAXInsert: Bool {
-        get { settings.directAXInsert }
-        set { settings.directAXInsert = newValue; objectWillChange.send() }
     }
     var excludedApps: [String] {
         get { settings.excludedApps }

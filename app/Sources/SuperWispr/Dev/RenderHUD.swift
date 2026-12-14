@@ -83,6 +83,22 @@ enum HUDRenderer {
         Row(caption: "T3: nicht erreichbar", phase: .message("T3 nicht erreichbar, Text in Zwischenablage")),
     ]
 
+    /// Bedienungshilfen je Pillen-Zustand, einzeln wie im echten Panel (`SurfaceProbe`)
+    static func surfaces() -> [(String, [SurfaceProbe.Node])] {
+        let more = [
+            Row(caption: "Entschieden", phase: .decided(label: "Snippet: Signatur", action: "Wörtlich")),
+            Row(caption: "Bestätigung", phase: .confirm(text: "Snippet gespeichert: Signatur", action: "Rückgängig")),
+            Row(caption: "Gerettet", phase: .rescued(.appSwitched, id: UUID())),
+            Row(caption: "Gerettet, Hover", phase: .rescued(.appSwitched, id: UUID()), hovering: true),
+            Row(caption: "Feld prüfen", phase: .rescued(.notDelivered, id: UUID())),
+            Row(caption: "Warten", phase: .working("Sprachmodell lädt")),
+            Row(caption: "Kein Signal", phase: .recording(mode: .default, locked: false), audio: .noSignal),
+        ]
+        return (rows + t3Rows + more).map { r in
+            (r.caption, SurfaceProbe.surface(pill(r), size: CGSize(width: 640, height: 80), ocr: false))
+        }
+    }
+
     static func runT3(outPath: String) -> Int32 {
         let out = URL(fileURLWithPath: outPath)
         try? FileManager.default.createDirectory(at: out.deletingLastPathComponent(), withIntermediateDirectories: true)

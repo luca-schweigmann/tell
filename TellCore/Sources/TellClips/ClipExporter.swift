@@ -88,6 +88,8 @@ public enum ClipExporter {
             let n = f.lastPathComponent
             let isShare = n == ClipPackage.legacyShareName || (n.hasPrefix(ClipPackage.sharePrefix) && n.hasSuffix(".mp4"))
                 || (n.hasPrefix(".share-") && n.hasSuffix(".mp4"))
+                // Ordner `share-<uuid>/` mit derselben Datei unter lesbarem Namen (Teilen-Menü am Mac)
+                || (n.hasPrefix(ClipPackage.sharePrefix) && UUID(uuidString: String(n.dropFirst(ClipPackage.sharePrefix.count))) != nil)
             guard isShare else { continue }
             let modified = (try? f.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast
             if n == ClipPackage.legacyShareName || now.timeIntervalSince(modified) > age { try? fm.removeItem(at: f) }

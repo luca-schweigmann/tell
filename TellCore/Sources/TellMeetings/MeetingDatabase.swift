@@ -101,6 +101,7 @@ public final class MeetingDatabase: @unchecked Sendable {
         var markers: [TimelineMarker]
         var segments: [SegmentDetail]
         var notes: [NoteAnchor]
+        var doneItems: [String]? = nil
     }
 
     static let encoder: JSONEncoder = {
@@ -112,7 +113,8 @@ public final class MeetingDatabase: @unchecked Sendable {
         let meta = Meta(schemaVersion: m.schemaVersion, endedAt: m.endedAt, consent: m.consent, owner: m.owner, attendees: m.attendees,
                         calendarEventTitle: m.calendarEventTitle, markers: m.markers,
                         segments: m.segments.map { .init(id: $0.id, source: $0.source, attribution: $0.attribution, confidence: $0.confidence, flags: $0.flags) },
-                        notes: m.notes.map { .init(id: $0.id, typedAt: $0.typedAtOffset, editedAt: $0.editedAtOffset) })
+                        notes: m.notes.map { .init(id: $0.id, typedAt: $0.typedAtOffset, editedAt: $0.editedAtOffset) },
+                        doneItems: m.doneItems)
         return TellDatabase.MeetingRecord(
             id: m.id, title: m.title, started: m.startedAt.timeIntervalSince1970, profile: m.profile.rawValue,
             meta: (try? encoder.encode(meta)).map { String(decoding: $0, as: UTF8.self) },
@@ -146,6 +148,7 @@ public final class MeetingDatabase: @unchecked Sendable {
                         consent: meta?.consent ?? .memoryOnly, owner: owner, attendees: meta?.attendees ?? [owner],
                         calendarEventTitle: meta?.calendarEventTitle, segments: segments, notes: notes, markers: meta?.markers ?? [])
         if let v = meta?.schemaVersion { m.schemaVersion = v }
+        m.doneItems = meta?.doneItems
         return m
     }
 }

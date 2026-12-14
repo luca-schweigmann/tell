@@ -177,6 +177,9 @@ extension DS {
     static let searchInset: CGFloat = 10
     static let searchHeadingGap: CGFloat = 8
     static let searchRowRadius: CGFloat = 7
+    /// Mehrzeiliges Textfeld im Verlauf (Korrigieren)
+    static let editorInset = EdgeInsets(top: 5, leading: 8, bottom: 5, trailing: 8)
+    static let editorRadius: CGFloat = 6
 
     enum Typo {
         static let pillLabel = rowSubtitle.weight(.medium)
@@ -322,6 +325,7 @@ struct TellSection<Content: View>: View {
         VStack(alignment: .leading, spacing: 7) {
             if let title {
                 Text(title).font(DS.Typo.sectionLabel).foregroundStyle(DS.detail).padding(.leading, 4)
+                    .accessibilityAddTraits(.isHeader)
             }
             TellCard { content }
             if let footer {
@@ -337,14 +341,23 @@ struct TellRow<Trailing: View>: View {
     let title: String
     var subtitle: String? = nil
     var subtitleColor: Color = DS.detail
+    /// Das Bedienelement trägt den Namen der Zeile schon selbst (Picker, Auslöser): VoiceOver hört dann nur das Element
+    /// mit der Unterzeile als Hinweis, nicht erst die Zeile und dann noch einmal denselben Namen.
+    var namedControl = false
     @ViewBuilder var trailing: Trailing
 
     var body: some View {
         HStack(alignment: .center, spacing: 16) {
+            // Titel und Unterzeile zusammen: getrennt liest VoiceOver sie nach Höhe, also Titel, Knopf, Unterzeile
             TellRowLabel(title: title, subtitle: subtitle, subtitleColor: subtitleColor)
+                .accessibilityElement(children: .combine)
+                .accessibilityHidden(namedControl)
             Spacer(minLength: 8)
             // Knöpfe behalten ihre volle Breite, der Text links bricht um (nie „Verber…“)
-            trailing.fixedSize(horizontal: true, vertical: false)
+            Group {
+                if namedControl, let subtitle { trailing.accessibilityHint(subtitle) } else { trailing }
+            }
+            .fixedSize(horizontal: true, vertical: false)
         }
         .padding(.horizontal, DS.rowInset)
         .padding(.vertical, 7)
@@ -745,3 +758,17 @@ struct TellSheet<Content: View>: View {
         .background(DS.canvas)
     }
 }
+
+#if DEBUG || TELL_DEV
+/// Bühne der Tempo-Videos (`--tempo-video`), Maße in Entwurfspunkten. `k` hält 1x- und 2x-Schirme gleich groß.
+struct TempoStageTokens {
+    let k: CGFloat
+    var gap: CGFloat { 22 * k }
+    var keyGap: CGFloat { 14 * k }
+    var keyRadius: CGFloat { DS.cardRadius * k }
+    var keyFont: Font { .system(size: 24 * k, weight: .medium) }
+    var statusFont: Font { .system(size: 20 * k) }
+    var clockFont: Font { .system(size: 54 * k, weight: .semibold).monospacedDigit() }
+    var noteFont: Font { .system(size: 13 * k).monospacedDigit() }
+}
+#endif

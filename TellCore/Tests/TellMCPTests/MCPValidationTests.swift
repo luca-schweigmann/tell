@@ -193,7 +193,7 @@ struct MCPValidationTests {
         for line in String(decoding: capped, as: UTF8.self).split(separator: "\n") {
             #expect(try JSONSerialization.jsonObject(with: Data(line.utf8)) is [String: Any])
         }
-        #expect(MCPLauncher.config([]).validationLog?.url.path == FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/SuperWispr/mcp-validation.jsonl").path)
+        #expect(MCPLauncher.config([]).validationLog?.url.path == TellHome.url.appendingPathComponent("mcp-validation.jsonl").path)
         #expect(MCPLauncher.config(["--validation-log", log.url.path]).validationLog?.url == log.url)
         // P1 #1: enforce 0600 permissions, refuse symlinks, and rotate to a fresh file without copying foreign bytes
         let perms = try FileManager.default.attributesOfItem(atPath: log.url.path)[.posixPermissions] as? Int

@@ -52,7 +52,8 @@ public enum CorrectionLearning {
 
     /// `extract(raw, corrected)`: raw = Erkennung (vor der Nachbearbeitung)
     public static func extract(raw: String, corrected: String) -> [Mapping] {
-        let a = words(raw), b = words(corrected)
+        // Satzpunkte auf beiden Seiten weg: Sonst gilt das letzte Wort („Nachricht.“) immer als geändert und wird gelernt.
+        let a = words(raw).map { rstrip($0, ["."]) }, b = words(corrected)
         let al = a.map(TextKit.casefold), bl = b.map { rstrip(TextKit.casefold($0), ["."]) }
         var out: [Mapping] = []
         for op in SequenceMatcher(al, bl).opcodes() where op.tag == .replace {
