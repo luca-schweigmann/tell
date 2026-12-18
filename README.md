@@ -5,7 +5,7 @@
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-F4EFE6?labelColor=0B0C10" alt="MIT License"></a>
   <a href="https://github.com/luca-schweigmann/tell/actions/workflows/ci.yml"><img src="https://github.com/luca-schweigmann/tell/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="https://github.com/luca-schweigmann/tell/releases"><img src="https://img.shields.io/badge/release-v0.2.0-FF5232?labelColor=0B0C10" alt="Latest release v0.2.0"></a>
+  <a href="https://github.com/luca-schweigmann/tell/releases/latest"><img src="https://img.shields.io/github/v/release/luca-schweigmann/tell?color=FF5232&labelColor=0B0C10" alt="Latest release"></a>
   <img src="https://img.shields.io/badge/platforms-macOS%20%C2%B7%20iOS%20%C2%B7%20Windows%20%C2%B7%20Linux-A9A7B0?labelColor=0B0C10" alt="Platforms: macOS, iOS, Windows, Linux">
 </p>
 
