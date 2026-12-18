@@ -84,6 +84,10 @@ struct DictationRequest: Sendable {
     /// „Erneut umwandeln“ auf einer geretteten Aufnahme: die Datei bleibt in jedem Ausgang liegen, auch wenn gerade
     /// Inkognito, ein Passwortfeld oder eine ausgeschlossene App aktiv ist (sie ist vielleicht die einzige Kopie).
     var keepRecording: Bool = false
+    /// Voice-Edit: beim Lesen gebundenes Ziel (App/PID, Feld, Auswahlbereich, Ausgangstext).
+    var voiceEditTarget: VoiceEditTarget? = nil
+    /// Auch ohne erfolgreich gebundenes Ziel muss der Voice-Edit fail-closed prüfen (keine Auswahl überschreiben).
+    var requiresVoiceEditTarget: Bool = false
 }
 
 /// Warum ein Diktat keine Spur hinterlässt (kein Verlauf, keine WAV, kein Lernen)
@@ -137,6 +141,8 @@ struct DictationOutcome: Sendable {
     var literal: String?
     /// App, in die eingefügt wurde (Rücknahme nur dort)
     var insertedApp: String?
+    /// Positiver Beleg für die exakte Einfügestelle (Prozess, Feld, Textbereich/Text) für `Original`/`Wörtlich`
+    var insertionProof: InsertionProof?
 }
 
 extension DictationOutcome {
@@ -152,7 +158,7 @@ extension DictationOutcome {
             if recordingKept { return "Aufnahme gesichert, im Menü erneut umwandeln" }
             return privacy == nil ? "Nicht erkannt, Aufnahme ließ sich nicht sichern" : "Nicht erkannt, privat, keine Aufnahme gespeichert"
         case .secureKept: return "Passwortfeld: in Zwischenablage kopiert"
-        case .rescued, .snippetSaved, .pasted(.clipboardChanged), .pasted(.notDelivered), .pasted(.privateCopyRequired): return nil
+        case .rescued, .snippetSaved, .pasted(.clipboardChanged), .pasted(.notDelivered), .pasted(.privateCopyRequired), .pasted(.sentUnconfirmed): return nil
         case .snippetInvalid(let why): return "Snippet nicht gespeichert. \(why)"
         case .pasted(.clipboardOnly): return "In der Zwischenablage, mit ⌘V einfügen"
         case .pasted(.pasted):
@@ -186,6 +192,8 @@ struct DictationPipeline {
     /// Wartet (höchstens `timeout` s) darauf, dass die Neural Engine lädt; nil = kam nicht
     var waitForLocal: @Sendable (TimeInterval) async -> LocalTranscribe? = { _ in nil }
     var paste: @MainActor (String) async -> PasteResult
+    /// Ergebnis der Erkennung mit Token-Zeiten, vor dem Einfügen (App-Shot-Verweise)
+    var onRecognized: (@MainActor (LocalSTT.Output) -> Void)?
     var sendReturn: @MainActor () -> Void
     var returnTarget: ReturnTarget?
     /// Nur bei überlappenden Aufnahmen mit freigegebenem Kontext.
@@ -194,6 +202,9 @@ struct DictationPipeline {
     var originalFieldFocused: (@MainActor () -> Bool)?
     /// Sobald die nächste Aufnahme begonnen hat, gehört Return nicht mehr zum alten Diktat.
     var stillCurrent: @MainActor () -> Bool = { true }
+    /// Serielle Übergabe: nur Cursor-Anpassung + Ziel-Paste warten auf den Vorgänger; alles davor/danach läuft parallel.
+    var waitForPasteTurn: @MainActor () async -> Void = {}
+    var finishPasteTurn: @MainActor () -> Void = {}
     /// Zwischenstand für das HUD („Erkennung lädt … Aufnahme ist gesichert“)
     var onStatus: @MainActor (String) -> Void = { _ in }
     /// Textspeicher, wird vor dem Einfügen geschrieben
@@ -207,9 +218,11 @@ struct DictationPipeline {
     var secureNow: @MainActor () -> Bool = { false }
     /// Nur in die Zwischenablage (wenn das Ziel nicht mehr stimmt)
     var copyOnly: @MainActor (String) -> Void = { _ in }
-    /// Die WAV wird parallel zur Erkennung abgeschlossen (Hebel 5). Wer die Datei anfasst (Löschen bei privaten
-    /// Diktaten), wartet vorher hierauf.
+    /// Die WAV wird parallel zur Erkennung abgeschlossen (Hebel 5). Erst nach dem Einfügen (bzw. im Fehlerpfad vor
+    /// `recordingIntact`) wird hierauf gewartet; wer die Datei anfasst (Löschen bei privaten Diktaten), wartet vorher.
     var recordingFinalized: @Sendable () async -> Void = {}
+    /// Finaler Pfad der Aufnahme nach `recordingFinalized` (z. B. in den Geräteschutz verschoben). Standard unverändert.
+    var recordingResolvedURL: @Sendable (URL) async -> URL? = { $0 }
     /// Liegt die Aufnahme vollständig auf der Platte? Standard: die Datei existiert (Erneut umwandeln). Frische Diktate
     /// fragen den Spool (`RecordingSpool.finish()`): bei Platte voll ist die Datei kürzer als das Diktat.
     var recordingIntact: @Sendable (URL) async -> Bool = { FileManager.default.fileExists(atPath: $0.path) }
@@ -222,6 +235,13 @@ struct DictationPipeline {
     var saveSnippet: (@MainActor (String, String) -> SnippetStore.AddResult)?
 
     nonisolated static func localDeadline(audioSeconds s: Double) -> TimeInterval { 20 + 0.25 * s }
+
+    /// InsertionProof (AX-Feld lesen) nur, wenn danach wirklich Rücknahme/Wörtlich/Original oder die Markierung
+    /// nach dem Voice-Edit angeboten wird; normale Diktate sparen den extra AX-Rundgang.
+    nonisolated static func needsInsertionProof(rewrite: Bool, form: StyleProfile, formOriginal: String?,
+                                                snippetHits: Int, hasLiteral: Bool) -> Bool {
+        rewrite || (snippetHits > 0 && hasLiteral) || (formOriginal != nil && form != .standard && form != .code)
+    }
 
     /// `recordingIntact` für ein frisches Diktat: gesichert nur, wenn der Spool vollständig auf die Platte kam und die
     /// Datei genau diese ist (oder während „Nur auf diesem Gerät“ mit gleichem Dateinamen in den Geräteschutz verschoben wurde).
@@ -262,7 +282,7 @@ struct DictationPipeline {
     }
 
     private func recognize(_ samples: [Int16], terms: [String]) async throws -> Recognition {
-        if speechGate, SpeechGate.pre(LocalSTT.floats(samples)) != nil { return ("", 0, .neuralEngine, nil) }
+        if speechGate, SpeechGate.pre(samples) != nil { return ("", 0, .neuralEngine, nil) }
         var local = self.local
         if local == nil {
             onStatus("Erkennung lädt … Aufnahme ist gesichert")
@@ -306,11 +326,14 @@ struct DictationPipeline {
         if out.privacy != nil { out.recognitionEngine = nil }
         if out.privacy != nil, !req.keepRecording, let rec = req.recording {
             await recordingFinalized()
-            try? FileManager.default.removeItem(at: rec)
+            let final = await recordingResolvedURL(rec) ?? rec
+            try? FileManager.default.removeItem(at: final)
         }
         // „gesichert“ nur mit vollständiger, vorhandener Datei (Platte voll oder Datei fehlt: das HUD lügt nicht)
         if let rec = req.recording, out.privacy == nil || req.keepRecording {
-            out.recordingKept = await recordingIntact(rec)
+            await recordingFinalized()
+            let final = await recordingResolvedURL(rec) ?? rec
+            out.recordingKept = await recordingIntact(final)
         } else {
             out.recordingKept = false
         }
@@ -319,18 +342,21 @@ struct DictationPipeline {
 
     private func process(samples: [Int16], _ req: DictationRequest, recognized: (text: String, ms: Double)?,
                          speculated: LocalSTT.Output?) async -> DictationOutcome {
+        var turnFinished = false
+        func endTurn() {
+            guard !turnFinished else { return }
+            turnFinished = true
+            finishPasteTurn()
+        }
+        defer { endTurn() }
         var stt: Recognition
         if prepared?.clock !== req.clock { req.clock?.mark(.sttStart) }
         if let o = speculated, !o.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            // gleiche Pegelprüfung wie die volle Erkennung, auf dem ganzen Clip
-            if speechGate, SpeechGate.pre(LocalSTT.floats(samples)) != nil {
-                return DictationOutcome(kind: .nothingRecognized, sttMs: 0, route: .neuralEngine)
-            }
+            // SpeculativeASR hat den Pegel bereits über SpeechActivity geprüft (Schnitt nur nach Sprache);
+            // ein zweiter SpeechGate-Vollscan über den ganzen Clip kostet nur Zeit.
             stt = (o.text, o.ms, .neuralEngine, o)
         } else if let r = recognized, !r.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            if speechGate, SpeechGate.pre(LocalSTT.floats(samples)) != nil {
-                return DictationOutcome(kind: .nothingRecognized, sttMs: 0, route: .neuralEngine)
-            }
+            // StreamingASR hat SpeechActivity während der Aufnahme geprüft; kein erneuter Vollscan über 20 min.
             stt = (r.text.trimmingCharacters(in: .whitespacesAndNewlines), r.ms, .neuralEngine, nil)
         } else {
             do {
@@ -341,13 +367,13 @@ struct DictationPipeline {
             }
         }
         req.clock?.mark(.sttDone)
-        await recordingFinalized()
         let postStart = DictationTimings.now
         // seltene TDT-Schleife am Äußerungsende („Bitte. Bitte. Bitte.“) auch im Einzeldurchgang abfangen
         stt.text = StreamCut.collapseRepetitionLoops(stt.text)
         var out = DictationOutcome(kind: .nothingRecognized, sttMs: stt.ms, route: stt.route)
         guard !stt.text.isEmpty else { return out }
         out.recognitionEngine = stt.output?.engine
+        if let o = stt.output { await onRecognized?(o) }
 
         var privacy = self.privacy(for: req)
         /// Textspeicher und Verlauf nur für normale Diktate; die Verlaufs-ID gehört zum Ergebnis (Auto-Lernen)
@@ -402,6 +428,9 @@ struct DictationPipeline {
         let appSwitched = req.app != nil && currentApp != nil && currentApp != req.app
         out.appSwitched = appSwitched
         if privacy == nil, Settings.isExcluded(currentApp, in: excludedApps) { privacy = .excludedApp }
+
+        // Ab hier wird das Ziel angefasst: seriell auf den Vorgänger warten (nur Cursor + Paste halten die Sperre).
+        await waitForPasteTurn()
 
         // Bei B konnte der Cursor noch vor A stehen. Nur die Umgebung der Einfügemarke
         // auffrischen, weder Glossar noch Umschreibauftrag aus einem späteren Feld ableiten.
@@ -501,33 +530,60 @@ struct DictationPipeline {
         if lostOriginal || newSelection || returnTarget?.focused() == false || (privacy != nil && req.appAtKeyUp != nil && currentApp == nil) {
             rescue(final, privacy != nil, .focusChanged)
             out.kind = .rescued(.focusChanged)
+            endTurn()
             out.id = await historyID?.value
             return out
+        }
+        // Voice-Edit: Ziel (App/PID, Feld, Auswahlbereich, Ausgangstext) unmittelbar vor dem Ersetzen erneut prüfen.
+        if req.rewrite, req.requiresVoiceEditTarget || req.voiceEditTarget != nil {
+            guard let target = req.voiceEditTarget, target.verify() else {
+                rescue(final, privacy != nil, .focusChanged)
+                out.kind = .rescued(.focusChanged)
+                endTurn()
+                out.id = await historyID?.value
+                return out
+            }
         }
         let confirmed = req.sendEnter && stillCurrent() ? returnTarget?.confirmation(for: final) : nil
         let pasteStart = DictationTimings.now
         let result = privacy != nil ? await (pastePrivately ?? paste)(final) : await paste(final)
         req.clock?.mark(.inserted)
         req.timings?.finish(.paste_ms, since: pasteStart)
+        // ⌘V gesendet, aber ohne AX-Verifikation (Chromium/Electron/Terminal): Normalfall, kein Fehler.
+        // Der Text landet still im flüchtigen Rettungs-Puffer (10 min, auch privat), die Pille bleibt ruhig.
+        if result == .sentUnconfirmed {
+            rescue(final, privacy != nil, .notDelivered)
+            out.kind = .pasted(.sentUnconfirmed)
+            endTurn()
+            out.id = await historyID?.value
+            return out
+        }
         if let reason = result.rescueReason {
             rescue(final, privacy != nil, reason)
             out.kind = .rescued(reason)
+            endTurn()
             out.id = await historyID?.value
             return out
         }
         out.kind = .pasted(result)
+        if result == .pasted, Self.needsInsertionProof(rewrite: req.rewrite, form: out.form, formOriginal: out.formOriginal,
+                                                       snippetHits: out.snippetHits.count, hasLiteral: out.literal != nil) {
+            out.insertionProof = InsertionProof.capture(inserted: final, app: currentApp ?? req.app)
+        }
         if req.sendEnter, result == .pasted {
             // Den bisherigen Abstand nur für bestätigbare Ziele einhalten. Nach dem Warten erneut prüfen.
             if confirmed != nil, stillCurrent() { try? await Task.sleep(for: .milliseconds(60)) }
             guard !Task.isCancelled, stillCurrent(), confirmed?() == true, stillCurrent() else {
                 rescue(final, privacy != nil, .sendUnconfirmed)
                 out.kind = .rescued(.sendUnconfirmed)
+                endTurn()
                 out.id = await historyID?.value
                 return out
             }
             sendReturn()
             out.sent = true
         }
+        endTurn()
         out.id = await historyID?.value
         return out
     }
@@ -564,5 +620,69 @@ final class SerialQueue {
 
     func run(_ work: @escaping Delivery) async {
         await enqueue { work }.value
+    }
+}
+
+/// Ticket einer geordneten Übergabe; wird ausschließlich auf dem Main-Actor berührt.
+final class DeliveryTicket: @unchecked Sendable {
+    fileprivate var granted = false
+    fileprivate var finished = false
+    fileprivate var continuation: CheckedContinuation<Void, Never>?
+}
+
+/// Geordnete Übergabe-Tickets: Erkennung/Politur/WAV/Verlauf/HUD laufen frei parallel; nur der Ziel-Paste samt
+/// Cursor-Anpassung nimmt der Reihe nach ein Ticket. Release ist idempotent, damit frühe Ausgänge (kein Paste)
+/// das nächste Diktat nie blockieren.
+@MainActor
+final class DeliveryGate {
+    typealias Ticket = DeliveryTicket
+    private var active: Ticket?
+    private var waiters: [Ticket] = []
+
+    var isIdle: Bool { active == nil }
+
+    func reserve() -> Ticket {
+        let ticket = Ticket()
+        if active == nil {
+            active = ticket
+            ticket.granted = true
+            ticket.finished = false
+        } else {
+            waiters.append(ticket)
+        }
+        return ticket
+    }
+
+    func wait(_ ticket: Ticket) async {
+        if ticket.granted { return }
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            if ticket.granted {
+                continuation.resume()
+            } else {
+                ticket.continuation = continuation
+            }
+        }
+    }
+
+    func release(_ ticket: Ticket) {
+        guard !ticket.finished else { return }
+        ticket.finished = true
+        if let continuation = ticket.continuation {
+            ticket.continuation = nil
+            continuation.resume()
+        }
+        guard active === ticket else { return }
+        while let next = waiters.first {
+            waiters.removeFirst()
+            guard !next.finished else { continue }
+            active = next
+            next.granted = true
+            if let continuation = next.continuation {
+                next.continuation = nil
+                continuation.resume()
+            }
+            return
+        }
+        active = nil
     }
 }

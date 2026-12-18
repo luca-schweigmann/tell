@@ -12,6 +12,7 @@ use std::{
 };
 use tell_core::{
     config::{self, Config},
+    fingerprint::{DirStamp, FileStamp},
     glossary::GlossaryStore,
     home::Paths,
     recorder::RecordingStore,
@@ -56,10 +57,10 @@ pub trait Platform: Send + Sync {
         json!({})
     }
     fn copy(&self, _: &str) -> R<()> {
-        Err(RpcError(503, "Clipboard unavailable".into()))
+        Err(RpcError(503, "Zwischenablage nicht verfügbar.".into()))
     }
     fn recover(&self) -> R<()> {
-        Err(RpcError(503, "Recovery unavailable".into()))
+        Err(RpcError(503, "Wiederherstellung nicht verfügbar.".into()))
     }
     fn mics(&self) -> RpcResult {
         Ok(json!({"ok":true,"mics":[]}))
@@ -71,7 +72,7 @@ pub trait Platform: Send + Sync {
         Ok(false)
     }
     fn set_autostart(&self, _: bool) -> R<()> {
-        Err(RpcError(503, "Autostart unavailable".into()))
+        Err(RpcError(503, "Autostart nicht verfügbar.".into()))
     }
     /// Zustand der Update-Suche; `None` = diese Plattform kann keine Updates suchen
     fn update_job(&self) -> Option<crate::updater::UpdateJob> {
@@ -79,16 +80,20 @@ pub trait Platform: Send + Sync {
     }
     /// Die eigentliche Suche samt Download. Läuft nie im RPC-Thread, sondern in dem des `UpdateJob`.
     fn update_run(&self, _: &crate::updater::Reporter) -> Result<crate::updater::Checked, String> {
-        Err("Update unavailable".into())
+        Err("Updates nicht verfügbar.".into())
     }
     fn feedback(&self, _: &Value) -> RpcResult {
-        Err(RpcError(503, "Feedback unavailable".into()))
+        Err(RpcError(503, "Feedback nicht verfügbar.".into()))
+    }
+    /// Feste Adresse im Standardbrowser öffnen; das App-Fenster selbst lädt nie fremde Seiten
+    fn open_url(&self, _: &str) -> R<()> {
+        Err(RpcError(503, "Browser nicht verfügbar.".into()))
     }
     /// Das Erscheinungsbild (`theme`) wurde gespeichert: Titelleiste und Fensterhintergrund sollen sofort passen
     fn theme_changed(&self) {}
     /// Pille kurz als Vorschau zeigen (Einstellungen: Anker und Stil ausprobieren, ziehen zum Andocken)
     fn hud_preview(&self) -> RpcResult {
-        Err(RpcError(503, "HUD unavailable".into()))
+        Err(RpcError(503, "Aufnahme-Anzeige nicht verfügbar.".into()))
     }
 }
 
@@ -98,12 +103,68 @@ pub struct App {
     platform: Arc<dyn Platform>,
     extensions: Extensions,
     mcp_command: String,
+    /// Gecachter Verlauf, offene Aufnahmen und Statusfelder; invalidiert über Datei-Fingerprints (und explizit nach Schreiben)
+    ui_cache: Mutex<UiCache>,
 }
+
+#[derive(Default)]
+struct UiCache {
+    history: Option<CachedHistory>,
+    pending: Option<CachedPending>,
+    config: Option<CachedConfig>,
+}
+
+struct CachedHistory {
+    fingerprint: HistoryFingerprint,
+    rows: Arc<Vec<Value>>,
+}
+
+struct CachedPending {
+    fingerprint: DirStamp,
+    count: usize,
+}
+
+struct CachedConfig {
+    stamp: FileStamp,
+    hotkey: String,
+    mic: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HistoryFingerprint {
+    recordings: DirStamp,
+    icons: DirStamp,
+}
+
+impl UiCache {
+    fn invalidate_history(&mut self) {
+        self.history = None;
+        self.pending = None;
+    }
+    fn invalidate_config(&mut self) {
+        self.config = None;
+    }
+}
+/// Datenschutzerklärung, verlinkt in Einstellungen, Datenschutz (verlangt der Microsoft Store)
+pub const PRIVACY_URL: &str = "https://usetell.app/datenschutz";
+/// Windows-Mikrofon-Datenschutzeinstellungen (nur über festen Endpunkt, nie beliebige URLs)
+pub const MIC_SETTINGS_URL: &str = "ms-settings:privacy-microphone";
 /// Erscheinungsbild der App (`windows-shell.json`)
 const THEMES: [&str; 3] = ["system", "dark", "light"];
 
-/// Befehl, den ein MCP-Client startet: `"<pfad>\tell.exe" mcp` (Pfad in Anführungszeichen, wenn er Leerzeichen enthält)
+/// Läuft die EXE aus einem Microsoft-Store-Paketordner (`Program Files\WindowsApps\…`), den fremde Prozesse nicht direkt
+/// starten dürfen? Dann ist das AppExecutionAlias `tell.exe` der einzige von außen aufrufbare Befehl.
+pub fn is_store_exe_path(exe: &Path) -> bool {
+    let lower = exe.to_string_lossy().to_ascii_lowercase();
+    lower.contains("\\windowsapps\\") || lower.contains("/windowsapps/")
+}
+
+/// Befehl, den ein MCP-Client startet: `"<pfad>\tell.exe" mcp` (Pfad in Anführungszeichen, wenn er Leerzeichen enthält),
+/// bei Microsoft-Store-Paketen der paketweite Ausführungsalias `tell.exe mcp`.
 pub fn mcp_command_for(exe: &Path) -> String {
+    if is_store_exe_path(exe) {
+        return "tell.exe mcp".into();
+    }
     let exe = exe.display().to_string();
     if exe.chars().any(char::is_whitespace) {
         format!("\"{exe}\" mcp")
@@ -111,13 +172,14 @@ pub fn mcp_command_for(exe: &Path) -> String {
         format!("{exe} mcp")
     }
 }
-const CONFIG_KEYS: [(&str, &str); 6] = [
+const CONFIG_KEYS: [(&str, &str); 7] = [
     ("hotkey", "trigger.primary"),
     ("mic", "mic"),
     ("avoidBluetooth", "avoid-bluetooth-mic"),
     ("preRollMs", "pre-roll"),
     ("hudAnchor", "hud-anchor"),
     ("pillStyle", "pill-style"),
+    ("autoLearn", "auto-learn"),
 ];
 const MAX_BODY: usize = 128 * 1024;
 const MAX_HEADER: usize = 16 * 1024;
@@ -131,7 +193,61 @@ impl App {
             platform,
             extensions,
             mcp_command: mcp_command_for(&exe),
+            ui_cache: Mutex::new(UiCache::default()),
         }
+    }
+    fn cached_history(&self, store: &RecordingStore) -> Arc<Vec<Value>> {
+        let icons = crate::app_icons::AppIconCache::new(&self.home);
+        let fingerprint = HistoryFingerprint {
+            recordings: recordings_fingerprint(store),
+            icons: DirStamp::of(icons.dir(), |name| name.ends_with(".png")),
+        };
+        {
+            let guard = self.ui_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(hit) = guard.history.as_ref().filter(|h| h.fingerprint == fingerprint) {
+                return Arc::clone(&hit.rows);
+            }
+        }
+        let rows = Arc::new(load_history(store, &self.home));
+        let mut guard = self.ui_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(hit) = guard.history.as_ref().filter(|h| h.fingerprint == fingerprint) {
+            return Arc::clone(&hit.rows);
+        }
+        guard.history = Some(CachedHistory { fingerprint, rows: Arc::clone(&rows) });
+        rows
+    }
+    fn cached_pending_count(&self, store: &RecordingStore) -> usize {
+        let fingerprint = recordings_fingerprint(store);
+        {
+            let guard = self.ui_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(count) = guard.pending.as_ref().filter(|p| p.fingerprint == fingerprint).map(|p| p.count) {
+                return count;
+            }
+        }
+        let count = store.pending().len();
+        let mut guard = self.ui_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(hit) = guard.pending.as_ref().filter(|p| p.fingerprint == fingerprint) {
+            return hit.count;
+        }
+        guard.pending = Some(CachedPending { fingerprint, count });
+        count
+    }
+    fn cached_config_fields(&self) -> (String, String) {
+        let stamp = FileStamp::of(&self.paths.config());
+        {
+            let guard = self.ui_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(hit) = guard.config.as_ref().filter(|c| c.stamp == stamp) {
+                return (hit.hotkey.clone(), hit.mic.clone());
+            }
+        }
+        let c = Config::load(&self.paths.config());
+        let fields = (c.string("trigger.primary"), c.string("mic"));
+        let mut guard = self.ui_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(hit) = guard.config.as_ref().filter(|c| c.stamp == stamp) {
+            return (hit.hotkey.clone(), hit.mic.clone());
+        }
+        guard.config = Some(CachedConfig { stamp, hotkey: fields.0.clone(), mic: fields.1.clone() });
+        fields
     }
     fn mcp_access_json(&self) -> Value {
         let a = crate::mcp::McpAccess::load(&self.home);
@@ -147,7 +263,7 @@ impl App {
         use crate::mcp::McpAccess;
         let obj = body
             .as_object()
-            .ok_or_else(|| RpcError::bad("Expected object"))?;
+            .ok_or_else(|| RpcError::bad("Objekt erwartet."))?;
         let mut dictations = None;
         let mut share = None;
         let mut revoke = None;
@@ -161,7 +277,7 @@ impl App {
                 ("revokeMeetingId", Value::String(id)) if !id.is_empty() && id.len() <= 128 => revoke = Some(id.clone()),
                 ("meetingId", Value::String(id)) if !id.is_empty() && id.len() <= 128 => meeting_id = Some(id.clone()),
                 ("shared", Value::Bool(b)) => shared_flag = Some(*b),
-                _ => return Err(RpcError::bad(format!("Unknown or invalid field: {k}"))),
+                _ => return Err(RpcError::bad(format!("Unbekanntes oder ungültiges Feld: {k}"))),
             }
         }
         if let (Some(id), Some(on)) = (meeting_id, shared_flag) {
@@ -220,7 +336,12 @@ impl App {
             .as_str()
             .filter(|t| THEMES.contains(t))
             .unwrap_or("system");
-        let mut out = json!({"onboardingDone":self.onboarding_done(),"style":shell["style"].as_str().unwrap_or("auto"),"theme":theme,"autostart":self.platform.autostart()?});
+        let style = crate::session::active_style(&self.home).as_str();
+        let meeting_privacy = shell["meetingPrivacy"]
+            .as_str()
+            .filter(|p| matches!(*p, "standard" | "local"))
+            .unwrap_or("standard");
+        let mut out = json!({"onboardingDone":self.onboarding_done(),"style":style,"theme":theme,"meetingPrivacy":meeting_privacy,"autostart":self.platform.autostart()?});
         for (external, internal) in CONFIG_KEYS {
             out[external] = c
                 .get(internal)
@@ -232,7 +353,7 @@ impl App {
     fn save_config(&self, body: &Value) -> RpcResult {
         let obj = body
             .as_object()
-            .ok_or_else(|| RpcError::bad("Expected object"))?;
+            .ok_or_else(|| RpcError::bad("Objekt erwartet."))?;
         let mut updates = Vec::new();
         let mut shell = self.shell();
         let mut autostart = None;
@@ -253,26 +374,29 @@ impl App {
                     ) => s.clone(),
                     (config::ValueType::Bool, Value::Bool(_))
                     | (config::ValueType::Int { .. }, Value::Number(_)) => v.to_string(),
-                    _ => return Err(RpcError::bad(format!("Wrong type: {k}"))),
+                    _ => return Err(RpcError::bad(format!("Falscher Typ: {k}"))),
                 };
                 config::parse_value(&def, &raw).map_err(|e| RpcError::bad(e.to_string()))?;
                 if k == "hotkey" {
                     let chord = tell_core::platform::Chord::parse(&raw)
                         .map_err(|e| RpcError::bad(e.to_string()))?;
                     if tell_core::platform::windows::chord_vks(&chord).is_none() {
-                        return Err(RpcError::bad("Unsupported Windows hotkey"));
+                        return Err(RpcError::bad("Diese Tastenkombination wird unter Windows nicht unterstützt."));
                     }
                 }
                 updates.push((*internal, raw));
             } else {
                 match k.as_str() {
-                    "style" if v.as_str().is_some_and(|s| !s.is_empty() && s.len() <= 64) => {
-                        shell[k] = v.clone()
+                    "style" if v.as_str().is_some_and(|s| matches!(s, "auto" | "light" | "raw")) => {
+                        let s = v.as_str().unwrap().to_string();
+                        shell[k] = v.clone();
+                        updates.push(("style", s));
                     }
                     "onboardingDone" if v.is_boolean() => shell[k] = v.clone(),
                     "theme" if v.as_str().is_some_and(|t| THEMES.contains(&t)) => shell[k] = v.clone(),
+                    "meetingPrivacy" if v.as_str().is_some_and(|p| matches!(p, "standard" | "local")) => shell[k] = v.clone(),
                     "autostart" if v.is_boolean() => autostart = v.as_bool(),
-                    _ => return Err(RpcError::bad(format!("Unknown or invalid setting: {k}"))),
+                    _ => return Err(RpcError::bad(format!("Unbekannte oder ungültige Einstellung: {k}"))),
                 }
             }
         }
@@ -289,6 +413,7 @@ impl App {
         if theme_changed {
             self.platform.theme_changed();
         }
+        self.ui_cache.lock().unwrap_or_else(|e| e.into_inner()).invalidate_config();
         self.configuration()
     }
     pub fn route(&self, method: &str, target: &str, body: &Value) -> RpcResult {
@@ -298,15 +423,26 @@ impl App {
         let s = SnippetStore::at_home(&self.paths.config().parent().unwrap());
         match (method, path) {
             ("GET", "/api/status") => {
-                let c = Config::load(&self.paths.config());
+                let (hotkey, mic) = self.cached_config_fields();
                 let mut status = self.platform.status();
                 status["ok"] = json!(true);
                 status["version"] = json!(env!("CARGO_PKG_VERSION"));
                 status["platform"] = json!("windows");
-                status["pending"] = json!(store.pending().len());
+                status["capabilities"] = json!({
+                    "platform": "windows",
+                    "meetings": true,
+                    "clips": true,
+                    "sync": true,
+                    "mics": true,
+                    "autostart": true,
+                    "updates": true,
+                    "feedback": true,
+                    "pill": true,
+                });
+                status["pending"] = json!(self.cached_pending_count(&store));
                 status["onboardingDone"] = json!(self.onboarding_done());
-                status["hotkey"] = json!(c.string("trigger.primary"));
-                status["mic"] = json!(c.string("mic"));
+                status["hotkey"] = json!(hotkey);
+                status["mic"] = json!(mic);
                 status["autostart"] = json!(self.platform.autostart().unwrap_or(false));
                 if status.get("engineReady").is_none() {
                     status["engineReady"] = json!(status["modelLoaded"].as_bool().unwrap_or(false));
@@ -344,19 +480,22 @@ impl App {
                     .transpose()?
                     .unwrap_or_default()
                     .to_lowercase();
-                let items: Vec<_> = history(&store, &self.home)
-                    .into_iter()
+                let rows = self.cached_history(&store);
+                let items: Vec<_> = rows
+                    .iter()
                     .filter(|v| {
                         q.is_empty()
                             || v["text"].as_str().unwrap_or("").to_lowercase().contains(&q)
                             || v["rawText"].as_str().unwrap_or("").to_lowercase().contains(&q)
                     })
+                    .cloned()
                     .collect();
                 Ok(json!({"ok":true,"items":items}))
             }
             ("POST", "/api/history/recover") => {
-                let pending = store.pending().len();
+                let pending = self.cached_pending_count(&store);
                 self.platform.recover()?;
+                self.ui_cache.lock().unwrap_or_else(|e| e.into_inner()).invalidate_history();
                 Ok(json!({"ok":true,"queued":true,"pending":pending}))
             }
             ("GET", "/api/glossary") => {
@@ -367,13 +506,13 @@ impl App {
             ("POST", "/api/glossary") => {
                 if body.get("heard").is_some() {
                     if !g.set_alias(required(body, "heard")?, required(body, "fixed")?) {
-                        return Err(RpcError::bad("Glossary entry unchanged or invalid"));
+                        return Err(RpcError::bad("Eintrag unverändert oder ungültig."));
                     }
                 } else {
                     let term = required(body, "term")?.trim();
                     let aliases = body
                         .get("aliases")
-                        .map(|v| v.as_array().ok_or_else(|| RpcError::bad("Invalid aliases")))
+                        .map(|v| v.as_array().ok_or_else(|| RpcError::bad("Ungültige Aliase.")))
                         .transpose()?;
                     if !tell_core::glossary::valid_term(term)
                         || aliases.is_some_and(|a| {
@@ -384,7 +523,7 @@ impl App {
                             })
                         })
                     {
-                        return Err(RpcError::bad("Invalid term or alias"));
+                        return Err(RpcError::bad("Ungültiger Begriff oder Alias."));
                     }
                     let _ = g.add_term(term);
                     if let Some(aliases) = aliases {
@@ -415,7 +554,7 @@ impl App {
                     g.remove_term(required(body, "term")?)
                 };
                 if !ok {
-                    return Err(RpcError(404, "Glossary entry not found".into()));
+                    return Err(RpcError(404, "Eintrag nicht gefunden.".into()));
                 }
                 self.route("GET", path, &Value::Null)
             }
@@ -435,12 +574,12 @@ impl App {
                         .find(|item| item.trigger.eq_ignore_ascii_case(trigger.trim()))
                         .map(|item| item.id)
                 } else {
-                    return Err(RpcError::bad("Missing id or trigger"));
+                    return Err(RpcError::bad("id oder trigger fehlt."));
                 };
                 if target_id.is_some_and(|id| s.remove(&id, now())) {
                     Ok(json!({"ok":true}))
                 } else {
-                    Err(RpcError(404, "Snippet not found".into()))
+                    Err(RpcError(404, "Snippet nicht gefunden.".into()))
                 }
             }
             ("GET", "/api/search") => {
@@ -451,7 +590,7 @@ impl App {
                     .transpose()?
                     .unwrap_or_default();
                 if q.len() > 1024 {
-                    return Err(RpcError::bad("Query too long"));
+                    return Err(RpcError::bad("Suchanfrage zu lang."));
                 }
                 let mut out = crate::search::search_all(&self.home, &q).to_json();
                 out["ok"] = json!(true);
@@ -465,7 +604,7 @@ impl App {
             ("GET", "/api/mic-level") => self.platform.mic_level(),
             // Stößt die Suche an und antwortet sofort; den Verlauf liefert `GET /api/update/status`. Höchstens ein Lauf zur Zeit.
             ("POST", "/api/update/check") => {
-                let job = self.platform.update_job().ok_or_else(|| RpcError(503, "Update unavailable".into()))?;
+                let job = self.platform.update_job().ok_or_else(|| RpcError(503, "Updates nicht verfügbar.".into()))?;
                 let platform = self.platform.clone();
                 let started = job.start(move |reporter| platform.update_run(reporter));
                 let mut out = if started { json!({"state": "checking"}) } else { job.snapshot() };
@@ -474,29 +613,45 @@ impl App {
                 Ok(out)
             }
             ("GET", "/api/update/status") => {
-                let job = self.platform.update_job().ok_or_else(|| RpcError(503, "Update unavailable".into()))?;
+                let job = self.platform.update_job().ok_or_else(|| RpcError(503, "Updates nicht verfügbar.".into()))?;
                 let mut out = job.snapshot();
                 out["ok"] = json!(true);
                 Ok(out)
             }
             ("POST", "/api/feedback") => self.platform.feedback(body),
             ("POST", "/api/hud/preview") => self.platform.hud_preview(),
+            ("POST", "/api/privacy/open") => {
+                self.platform.open_url(PRIVACY_URL)?;
+                Ok(json!({"ok":true}))
+            }
+            ("POST", "/api/system/open-mic-settings") => {
+                self.platform.open_url(MIC_SETTINGS_URL)?;
+                Ok(json!({"ok":true}))
+            }
             _ if path.starts_with("/api/history/") => {
                 let tail = &path["/api/history/".len()..];
                 if let ("POST", Some(id)) = (method, tail.strip_suffix("/copy")) {
                     if !valid_id(id) {
-                        return Err(RpcError::bad("Invalid recording ID"));
+                        return Err(RpcError::bad("Ungültige Aufnahme-ID."));
                     }
                     let (_, _, text) = store
                         .dictation_text(Some(id))
-                        .ok_or_else(|| RpcError(404, "Text not found".into()))?;
+                        .ok_or_else(|| RpcError(404, "Text nicht gefunden.".into()))?;
                     self.platform.copy(&text)?;
                     Ok(json!({"ok":true}))
+                } else if let ("POST", Some(id)) = (method, tail.strip_suffix("/text")) {
+                    if !valid_id(id) {
+                        return Err(RpcError::bad("Ungültige Aufnahme-ID."));
+                    }
+                    let text = updated_history_text(&store, id, body)?;
+                    self.ui_cache.lock().unwrap_or_else(|e| e.into_inner()).invalidate_history();
+                    Ok(json!({"ok":true,"id":id,"text":text}))
                 } else if method == "DELETE" && valid_id(tail) {
                     delete_history(&store, tail)?;
+                    self.ui_cache.lock().unwrap_or_else(|e| e.into_inner()).invalidate_history();
                     Ok(json!({"ok":true}))
                 } else {
-                    Err(RpcError(404, "Unknown history route".into()))
+                    Err(RpcError(404, "Unbekannte Verlaufsroute.".into()))
                 }
             }
             _ => {
@@ -510,7 +665,7 @@ impl App {
                     "meetings" => &self.extensions.meetings,
                     "sync" => &self.extensions.sync,
                     "clips" => &self.extensions.clips,
-                    _ => return Err(RpcError(404, "Unknown route".into())),
+                    _ => return Err(RpcError(404, "Unbekannte Route.".into())),
                 };
                 match ext {
                     Some(adapter) => adapter.handle(method, path, body),
@@ -523,7 +678,7 @@ impl App {
                             json!({"ok":true,"items":[]})
                         })
                     }
-                    None => Err(RpcError(503, format!("{root} not available"))),
+                    None => Err(RpcError(503, format!("Bereich „{root}“ ist nicht verfügbar."))),
                 }
             }
         }
@@ -533,12 +688,12 @@ impl App {
         if let Some(key) = path.strip_prefix("/api/icons/") {
             // Echte App-Icons aus `<home>/cache/icons/` (Schlüssel = bereinigter EXE-Name, nie ein Pfad)
             return Some(if method != "GET" {
-                Err(RpcError(404, "Unknown route".into()))
+                Err(RpcError(404, "Unbekannte Route.".into()))
             } else {
                 crate::app_icons::AppIconCache::new(&self.home)
                     .get(key)
                     .map(|png| ("image/png".to_string(), png))
-                    .ok_or_else(|| RpcError(404, "Icon not found".into()))
+                    .ok_or_else(|| RpcError(404, "Icon nicht gefunden.".into()))
             });
         }
         let (ext, path) = self.extension_for(target)?;
@@ -567,7 +722,7 @@ impl App {
 }
 fn required<'a>(v: &'a Value, k: &str) -> R<&'a str> {
     v[k].as_str()
-        .ok_or_else(|| RpcError::bad(format!("Missing {k}")))
+        .ok_or_else(|| RpcError::bad(format!("{k} fehlt.")))
 }
 fn io_error(e: io::Error) -> RpcError {
     RpcError::failed(e.to_string())
@@ -611,7 +766,17 @@ fn app_meta(store: &RecordingStore, icons: &crate::app_icons::AppIconCache, id: 
         .filter(|key| icons.path_for(key).is_some_and(|p| p.is_file()));
     (field("app"), icon_key)
 }
-fn history(store: &RecordingStore, home: &Path) -> Vec<Value> {
+/// Relevante Dateien für Verlauf/offene Aufnahmen. `.wav.part` bleibt außen vor: eine laufende Aufnahme darf den Cache
+/// nicht bei jedem Schreibblock ungültig machen (sie zählt weder als offene Sitzung noch im Verlauf).
+fn relevant_recording_file(name: &str) -> bool {
+    name.ends_with(".txt") || name.ends_with(".meta.json") || name.ends_with(".quarantine") || name.ends_with(".wav")
+}
+
+fn recordings_fingerprint(store: &RecordingStore) -> DirStamp {
+    DirStamp::of(store.dir(), relevant_recording_file)
+}
+
+fn load_history(store: &RecordingStore, home: &Path) -> Vec<Value> {
     let icons = crate::app_icons::AppIconCache::new(home);
     let mut rows = BTreeMap::new();
     for p in store.pending() {
@@ -648,6 +813,22 @@ fn history(store: &RecordingStore, home: &Path) -> Vec<Value> {
     }
     rows.into_values().rev().collect()
 }
+/// „Korrigieren und merken“: den gespeicherten Diktattext atomar ersetzen (das Glossar pflegt die Oberfläche über
+/// `/api/glossary`). Nur bestehende Texte, nie leere oder unbegrenzte Eingaben.
+fn updated_history_text(store: &RecordingStore, id: &str, body: &Value) -> R<String> {
+    if store.dictation_text(Some(id)).is_none() {
+        return Err(RpcError(404, "Text nicht gefunden.".into()));
+    }
+    let text = body["text"]
+        .as_str()
+        .ok_or_else(|| RpcError::bad("text fehlt."))?;
+    if text.trim().is_empty() || text.chars().count() > 200_000 || text.contains('\0') {
+        return Err(RpcError::bad("Ungültiger Text."));
+    }
+    tell_core::fsutil::write_atomic(&store.dir().join(format!("{id}.txt")), text.as_bytes())
+        .map_err(io_error)?;
+    Ok(text.to_string())
+}
 fn delete_history(store: &RecordingStore, id: &str) -> R<()> {
     // Never delete pending audio (may be actively decoding). User can recover it first.
     if store.pending().iter().any(|p| p.id == id)
@@ -655,11 +836,11 @@ fn delete_history(store: &RecordingStore, id: &str) -> R<()> {
     {
         return Err(RpcError(
             409,
-            "Recover pending recording before deleting".into(),
+            "Offene Aufnahme erst wiederherstellen, bevor sie gelöscht wird.".into(),
         ));
     }
     if store.dictation_text(Some(id)).is_none() {
-        return Err(RpcError(404, "Recording not found".into()));
+        return Err(RpcError(404, "Aufnahme nicht gefunden.".into()));
     }
     for suffix in [".done.wav", ".raw.txt", ".meta.json", ".txt"] {
         let p = store.dir().join(format!("{id}{suffix}"));
@@ -682,13 +863,13 @@ fn decode(s: &str) -> R<String> {
                 let b = bytes.next().and_then(|b| (b as char).to_digit(16));
                 match (a, b) {
                     (Some(a), Some(b)) => (a * 16 + b) as u8,
-                    _ => return Err(RpcError::bad("Invalid percent escape")),
+                    _ => return Err(RpcError::bad("Ungültige Prozent-Kodierung.")),
                 }
             }
             b => b,
         });
     }
-    String::from_utf8(out).map_err(|_| RpcError::bad("Invalid UTF-8"))
+    String::from_utf8(out).map_err(|_| RpcError::bad("Ungültiges UTF-8."))
 }
 
 /// Höchstens so viele Verbindungen werden gleichzeitig bedient. Der Rest wartet im Listen-Backlog des Betriebssystems (kein
@@ -747,7 +928,7 @@ fn needs_write_gate(method: &str, path: &str) -> bool {
         return false;
     }
     let path = path.split_once('?').map_or(path, |(p, _)| p);
-    !["/api/meetings", "/api/sync", "/api/clips", "/api/update", "/api/feedback", "/api/hud", "/api/history/recover"]
+    !["/api/meetings", "/api/sync", "/api/clips", "/api/update", "/api/feedback", "/api/hud", "/api/privacy", "/api/history/recover"]
         .iter()
         .any(|root| under(path, root))
 }
@@ -861,18 +1042,18 @@ fn read_request(
     let mut raw = Vec::new();
     while !raw.ends_with(b"\r\n\r\n") {
         if raw.len() >= MAX_HEADER {
-            return Err(RpcError(431, "Header too large".into()));
+            return Err(RpcError(431, "Header zu groß.".into()));
         }
         let b = reader
             .fill_buf()
             .map_err(io_error)?
             .first()
             .copied()
-            .ok_or_else(|| RpcError::bad("Incomplete headers"))?;
+            .ok_or_else(|| RpcError::bad("Anfrage unvollständig."))?;
         reader.consume(1);
         raw.push(b);
     }
-    let headers = std::str::from_utf8(&raw).map_err(|_| RpcError::bad("Invalid header"))?;
+    let headers = std::str::from_utf8(&raw).map_err(|_| RpcError::bad("Ungültiger Header."))?;
     let mut lines = headers.trim_end_matches("\r\n").split("\r\n");
     let mut request = lines.next().unwrap_or("").split(' ');
     let method = request.next().unwrap_or("");
@@ -882,15 +1063,15 @@ fn read_request(
         || !path.starts_with('/')
         || !matches!(method, "GET" | "POST" | "PUT" | "PATCH" | "DELETE")
     {
-        return Err(RpcError::bad("Invalid request"));
+        return Err(RpcError::bad("Ungültige Anfrage."));
     }
     let mut h = BTreeMap::new();
     for line in lines {
         let (k, v) = line
             .split_once(':')
-            .ok_or_else(|| RpcError::bad("Invalid header"))?;
+            .ok_or_else(|| RpcError::bad("Ungültiger Header."))?;
         if h.insert(k.to_ascii_lowercase(), v.trim()).is_some() {
-            return Err(RpcError::bad("Duplicate header"));
+            return Err(RpcError::bad("Doppelter Header."));
         }
     }
     if h.get("host").copied() != Some(authority)
@@ -898,32 +1079,32 @@ fn read_request(
             .is_some_and(|v| *v != format!("http://{authority}"))
         || h.get("sec-fetch-site").is_some_and(|v| *v == "cross-site")
     {
-        return Err(RpcError(403, "Origin denied".into()));
+        return Err(RpcError(403, "Origin nicht erlaubt.".into()));
     }
     if path.starts_with("/api/")
         && h.get("x-tell-token").copied() != Some(token)
         && !clip_image_token_ok(method, path, token)
     {
-        return Err(RpcError(401, "Session token required".into()));
+        return Err(RpcError(401, "Sitzungs-Token fehlt.".into()));
     }
     if h.contains_key("transfer-encoding") {
-        return Err(RpcError::bad("Transfer encoding unsupported"));
+        return Err(RpcError::bad("Transfer-Encoding nicht unterstützt."));
     }
     let len = h
         .get("content-length")
         .map(|v| v.parse::<usize>())
         .transpose()
-        .map_err(|_| RpcError::bad("Invalid length"))?
+        .map_err(|_| RpcError::bad("Ungültige Länge."))?
         .unwrap_or(0);
     if len > MAX_BODY {
-        return Err(RpcError(413, "Body too large".into()));
+        return Err(RpcError(413, "Anfrage zu groß.".into()));
     }
     let mut bytes = vec![0; len];
     reader.read_exact(&mut bytes).map_err(io_error)?;
     let body = if len == 0 {
         Value::Null
     } else {
-        serde_json::from_slice(&bytes).map_err(|_| RpcError::bad("Invalid JSON"))?
+        serde_json::from_slice(&bytes).map_err(|_| RpcError::bad("Ungültiges JSON."))?
     };
     let range = h.get("range").map(|v| v.to_string());
     Ok((method.into(), path.into(), body, range))
@@ -1021,6 +1202,7 @@ mod tests {
     #[derive(Default)]
     struct Fake {
         clipboard: Mutex<String>,
+        opened: Mutex<Vec<String>>,
         autostart: AtomicBool,
         update: crate::updater::UpdateJob,
         /// Wenn gesetzt, wartet `update_run` darauf und liefert dann dieses Ergebnis
@@ -1058,6 +1240,10 @@ mod tests {
                 None => Ok(crate::updater::Checked::UpToDate("5.5.6".into())),
             }
         }
+        fn open_url(&self, url: &str) -> R<()> {
+            self.opened.lock().unwrap().push(url.into());
+            Ok(())
+        }
         fn copy(&self, text: &str) -> R<()> {
             *self.clipboard.lock().unwrap() = text.into();
             Ok(())
@@ -1091,6 +1277,23 @@ mod tests {
         assert!(app.route("POST", "/api/config", &json!({"pillStyle":3})).is_err());
         // ohne Windows-Pille: sauberer 503, kein Absturz
         assert_eq!(app.route("POST", "/api/hud/preview", &Value::Null).unwrap_err().0, 503);
+        let status = app.route("GET", "/api/status", &Value::Null).unwrap();
+        assert_eq!(status["capabilities"]["platform"], "windows");
+        for key in ["meetings", "clips", "sync", "mics", "autostart", "updates", "feedback", "pill"] {
+            assert_eq!(status["capabilities"][key], true, "Windows kann {key}");
+        }
+        let cfg = app.route("POST", "/api/config", &json!({"meetingPrivacy": "local"})).unwrap();
+        assert_eq!(cfg["meetingPrivacy"], "local");
+        assert!(app.route("POST", "/api/config", &json!({"meetingPrivacy": "geheim"})).is_err());
+    }
+    #[test]
+    fn privacy_link_opens_only_the_fixed_address() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fake = Arc::new(Fake::default());
+        let app = App::new(tmp.path(), fake.clone(), Extensions::default());
+        app.route("POST", "/api/privacy/open", &json!({"url":"file:///C:/Windows/System32/cmd.exe"})).unwrap();
+        assert_eq!(*fake.opened.lock().unwrap(), [PRIVACY_URL]);
+        assert!(app.route("GET", "/api/privacy/open", &Value::Null).is_err(), "ein Bild-Tag darf nichts öffnen");
     }
     #[test]
     fn saving_the_theme_notifies_the_platform_once() {
@@ -1106,6 +1309,76 @@ mod tests {
         app.route("POST", "/api/config", &json!({"theme":"dark"})).unwrap();
         assert_eq!(fake.theme_calls.load(Ordering::SeqCst), 2);
         assert_eq!(crate::theme::read(tmp.path()), crate::theme::Theme::Dark);
+    }
+    #[test]
+    fn ui_cache_hits_and_invalidates_immediately_on_every_mutation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = App::new(tmp.path(), Arc::new(Fake::default()), Extensions::default());
+        let store = RecordingStore::new(Paths::new(tmp.path()).recordings());
+        fs::create_dir_all(store.dir()).unwrap();
+        fs::write(store.dir().join("rec-1.txt"), "Erster Text").unwrap();
+        fs::write(store.dir().join("rec-1.raw.txt"), "Roh eins").unwrap();
+        fs::write(
+            store.dir().join("rec-1.meta.json"),
+            r#"{"app":"Notizen","exe":"C:\\Program Files\\Notizen\\notes.exe"}"#,
+        )
+        .unwrap();
+
+        let first = app.route("GET", "/api/history", &Value::Null).unwrap();
+        let first_rows = app.cached_history(&store);
+        assert!(
+            Arc::ptr_eq(&first_rows, &app.cached_history(&store)),
+            "unveränderter Verlauf muss aus dem RAM-Cache kommen"
+        );
+        assert_eq!(first["items"][0]["text"], "Erster Text");
+        assert_eq!(first["items"][0]["rawText"], "Roh eins");
+        assert_eq!(first["items"][0]["app"], "Notizen");
+        assert!(first["items"][0].get("iconKey").is_none());
+
+        // Icon später im Cache: sofort als iconKey sichtbar, ohne Verlaufsänderung
+        fs::create_dir_all(tmp.path().join("cache/icons")).unwrap();
+        fs::write(tmp.path().join("cache/icons/notes.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+        let with_icon = app.route("GET", "/api/history", &Value::Null).unwrap();
+        assert_eq!(with_icon["items"][0]["iconKey"], "notes");
+        assert!(!Arc::ptr_eq(&first_rows, &app.cached_history(&store)));
+
+        // Inhalt ändern: sofort sichtbar, kein alter Cache
+        fs::write(store.dir().join("rec-1.txt"), "Geänderter Text").unwrap();
+        assert_eq!(
+            app.route("GET", "/api/history", &Value::Null).unwrap()["items"][0]["text"],
+            "Geänderter Text"
+        );
+
+        // Neue offene Aufnahme: sofort in Verlauf und Status-pending
+        fs::write(store.dir().join("rec-2.wav"), tell_core::wav::header(0, 16_000, 1)).unwrap();
+        fs::write(store.dir().join("rec-2.txt"), "Offener Text").unwrap();
+        assert_eq!(app.route("GET", "/api/status", &Value::Null).unwrap()["pending"], 1);
+        let with_pending = app.route("GET", "/api/history", &Value::Null).unwrap();
+        assert_eq!(with_pending["items"].as_array().unwrap().len(), 2);
+        assert_eq!(with_pending["items"][0]["id"], "rec-2");
+        assert_eq!(with_pending["items"][0]["status"], "pending");
+
+        // Zustellung und Löschen wirken sofort auf Verlauf und pending
+        fs::rename(store.dir().join("rec-2.wav"), store.dir().join("rec-2.done.wav")).unwrap();
+        assert_eq!(app.route("GET", "/api/status", &Value::Null).unwrap()["pending"], 0);
+        assert_eq!(
+            app.route("GET", "/api/history", &Value::Null).unwrap()["items"][0]["status"],
+            "done"
+        );
+        app.route("DELETE", "/api/history/rec-1", &Value::Null).unwrap();
+        app.route("DELETE", "/api/history/rec-2", &Value::Null).unwrap();
+        assert_eq!(
+            app.route("GET", "/api/history", &Value::Null).unwrap()["items"],
+            json!([])
+        );
+
+        // Konfiguration: Standard, POST, externe Änderung — jeweils sofort im Status
+        assert_eq!(app.route("GET", "/api/status", &Value::Null).unwrap()["hotkey"], "rightalt");
+        app.route("POST", "/api/config", &json!({"hotkey": "f9"})).unwrap();
+        assert_eq!(app.route("GET", "/api/status", &Value::Null).unwrap()["hotkey"], "f9");
+        let mut c = Config::load(&Paths::new(tmp.path()).config());
+        c.set("trigger.primary", "f10").unwrap();
+        assert_eq!(app.route("GET", "/api/status", &Value::Null).unwrap()["hotkey"], "f10");
     }
     #[test]
     fn crud_and_validation() {

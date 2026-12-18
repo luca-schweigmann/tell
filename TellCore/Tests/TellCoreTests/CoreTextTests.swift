@@ -11,6 +11,17 @@ struct CoreTextTests {
         #expect(LocalPostprocess.process("500 hm bergauf") == "500 hm bergauf")
     }
 
+    @Test func fillersProtectNamesAndEmailLocalParts() {
+        for keep in ["Frau Ehm kommt später.", "Herr Ehm, bitte kurz warten.",
+                     "Schreib an hm+tag@example.com", "Schreib an ähm+tag@example.com",
+                     "Mail an tag+hm+probe@example.com", "Lokalpart hm+tag ohne At"] {
+            #expect(LocalPostprocess.process(keep) == keep, "\(keep)")
+        }
+        #expect(LocalPostprocess.process("Ähm, das ist wichtig.") == "Das ist wichtig.")
+        #expect(LocalPostprocess.process("Öhm, das war knapp.") == "Das war knapp.")
+        #expect(LocalPostprocess.process("Das war ähm sehr gut.") == "Das war sehr gut.")
+    }
+
     @Test func contentGuardNumbersAndNegation() {
         #expect(ContentGuard.numbers("1.500 Euro und 20 %") == ["1500", "20"])
         #expect(ContentGuard.guardViolation(raw: "das ist nicht gut", polished: "das ist gut") == "negation")

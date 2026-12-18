@@ -127,8 +127,6 @@ final class RetroactiveRepairTests: XCTestCase {
         SmartPunctuation.plain(text)
     }
 
-    // MARK: - 1. Positive Recall + 100+ Clean-Trap Safety Corpus
-
     func testPositiveAmbiguityRecallAndZeroFalsePositivesOnCleanTrapCorpus() throws {
         let rig = try makeRig()
         defer { rig.cleanup() }
@@ -296,8 +294,6 @@ final class RetroactiveRepairTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(recallPct, 95.0, "positive recall dropped to \(recallPct)%")
     }
 
-    // MARK: - 2. Strict Proxy Safety Aborts (WebViews, @mentions, URLs, Emails, Code, Emoji, UTF-16)
-
     func testStrictProxySafetyGuardsAbortWithZeroDeletes() throws {
         let rig = try makeRig()
         defer { rig.cleanup() }
@@ -383,8 +379,6 @@ final class RetroactiveRepairTests: XCTestCase {
         rig.typeText("Well see ")
         XCTAssertEqual(Self.plain(rig.target.text), "ask Well see ", "mid-sentence capitalized name stays untouched")
     }
-
-    // MARK: - 3. Host textDidChange Echo, Minimal-Prefix Diff, 1-Tap Backspace & Strip-Pill Undo
 
     func testHostEchoMinimalDiffOneTapBackspaceAndStripPillUndoSuppressesReflip() throws {
         let rig = try makeRig(smartQuotes: .yes)

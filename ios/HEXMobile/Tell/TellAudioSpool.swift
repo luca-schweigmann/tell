@@ -1,6 +1,6 @@
 import Foundation
 import os
-import TellCore
+import TellShared
 
 /// Crash-safe sequential WAV chunk spool for iPhone meetings (Oracle P0.1/P0.2/P0.3 hardened):
 /// - Writes 0 bytes to disk until `start(preRoll:)` or `append(_:)` is explicitly invoked (`persist = true`).

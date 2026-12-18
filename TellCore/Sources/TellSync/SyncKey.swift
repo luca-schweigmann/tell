@@ -10,8 +10,56 @@ public struct SyncKey: Sendable, Equatable {
     public static let rootBytes = 16
     public static let hkdfSalt = Data("tell-sync/v2".utf8)
 
+    /// Einmal je `SyncKey`-Instanz abgeleitete Schlüssel & Metadaten (rein unveränderlich nach `init`).
+    private final class Derived: @unchecked Sendable {
+        let vaultIDBytes: Data
+        let relayTokenBytes: Data
+        let bundleKeyBytes: Data
+        let peerAuthBytes: Data
+        let replicaBytes: Data
+
+        let bundleKey: SymmetricKey
+        let peerAuthKey: SymmetricKey
+        let replicaKey: SymmetricKey
+        let vaultID: String
+        let vaultIDUTF8: Data
+        let relayToken: String
+        let relayTokenSHA256: String
+
+        init(root: Data) {
+            let ikm = SymmetricKey(data: root)
+            func hkdf(_ label: Label) -> Data {
+                HKDF<SHA256>.deriveKey(inputKeyMaterial: ikm, salt: SyncKey.hkdfSalt,
+                                       info: Data(label.rawValue.utf8), outputByteCount: label.length)
+                    .withUnsafeBytes { Data($0) }
+            }
+            let v = hkdf(.vaultID)
+            let rt = hkdf(.relayToken)
+            let bk = hkdf(.bundleKey)
+            let pa = hkdf(.peerAuth)
+            let rep = hkdf(.replica)
+
+            vaultIDBytes = v
+            relayTokenBytes = rt
+            bundleKeyBytes = bk
+            peerAuthBytes = pa
+            replicaBytes = rep
+
+            bundleKey = SymmetricKey(data: bk)
+            peerAuthKey = SymmetricKey(data: pa)
+            replicaKey = SymmetricKey(data: rep)
+            let vid = v.hex
+            vaultID = vid
+            vaultIDUTF8 = Data(vid.utf8)
+            let tok = rt.hex
+            relayToken = tok
+            relayTokenSHA256 = Data(SHA256.hash(data: Data(tok.utf8))).hex
+        }
+    }
+
     /// 128-bit-Wurzel. Geheim: nie loggen, nie in einen Transport.
     let root: Data
+    private let cache: Derived
 
     public enum Failure: Error, Equatable {
         case invalidRoot, wrongWordCount(Int), unknownWord(String), checksum, invalidURI
@@ -20,7 +68,10 @@ public struct SyncKey: Sendable, Equatable {
     public init(rootData: Data) throws {
         guard rootData.count == Self.rootBytes else { throw Failure.invalidRoot }
         root = rootData
+        cache = Derived(root: rootData)
     }
+
+    public static func == (lhs: SyncKey, rhs: SyncKey) -> Bool { lhs.root == rhs.root }
 
     public static func random() -> SyncKey {
         try! SyncKey(rootData: SymmetricKey(size: .bits128).withUnsafeBytes { Data($0) })
@@ -37,24 +88,37 @@ public struct SyncKey: Sendable, Equatable {
     }
 
     func derived(_ label: Label) -> Data {
-        HKDF<SHA256>.deriveKey(inputKeyMaterial: SymmetricKey(data: root), salt: Self.hkdfSalt,
-                               info: Data(label.rawValue.utf8), outputByteCount: label.length)
-            .withUnsafeBytes { Data($0) }
+        switch label {
+        case .vaultID: cache.vaultIDBytes
+        case .relayToken: cache.relayTokenBytes
+        case .bundleKey: cache.bundleKeyBytes
+        case .peerAuth: cache.peerAuthBytes
+        case .replica: cache.replicaBytes
+        }
     }
 
-    func derive(_ label: Label) -> SymmetricKey { SymmetricKey(data: derived(label)) }
+    func derive(_ label: Label) -> SymmetricKey {
+        switch label {
+        case .bundleKey: cache.bundleKey
+        case .peerAuth: cache.peerAuthKey
+        case .replica: cache.replicaKey
+        case .vaultID: SymmetricKey(data: cache.vaultIDBytes)
+        case .relayToken: SymmetricKey(data: cache.relayTokenBytes)
+        }
+    }
 
-    var bundleKey: SymmetricKey { derive(.bundleKey) }
-    var peerAuthKey: SymmetricKey { derive(.peerAuth) }
-    var replicaKey: SymmetricKey { derive(.replica) }
+    var bundleKey: SymmetricKey { cache.bundleKey }
+    var peerAuthKey: SymmetricKey { cache.peerAuthKey }
+    var replicaKey: SymmetricKey { cache.replicaKey }
+    var vaultIDUTF8: Data { cache.vaultIDUTF8 }
 
     /// Öffentliche Tresor-ID (32 Hex). Der Relay adressiert damit das Durable Object.
-    public var vaultID: String { derived(.vaultID).hex }
+    public var vaultID: String { cache.vaultID }
 
     /// Bearer-Token für Tell Relay (64 Hex). Der Server speichert nur `relayTokenSHA256`.
-    public var relayToken: String { derived(.relayToken).hex }
+    public var relayToken: String { cache.relayToken }
 
-    public var relayTokenSHA256: String { Data(SHA256.hash(data: Data(relayToken.utf8))).hex }
+    public var relayTokenSHA256: String { cache.relayTokenSHA256 }
 
     // MARK: BIP39
 

@@ -1,6 +1,7 @@
 name = "tell-relay"
 main = "src/index.ts"
 compatibility_date = "2026-11-29"
+workers_dev = false
 
 routes = [
   { pattern = "sync.usetell.app", custom_domain = true }

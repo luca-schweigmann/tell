@@ -1,15 +1,15 @@
+import Combine
 import UIKit
 
-/// The Hex key right of space. Warm session: an orange core, and a hold records here.
-/// Otherwise the plain mark: the keyboard dictates itself or says why it can't.
-/// A tap dictates, a hold dictates until released (push to talk), and sliding opens the
+/// The Tell key stays monochrome even when the microphone is ready.
+/// A tap dictates, a still long press opens the last three dictations, and sliding opens the
 /// style menu (`HexKeyGesture`).
 @MainActor
 final class HexKeyControl: UIControl {
     var palette = FullKeyboardPalette(isDark: false) { didSet { if palette != oldValue { setNeedsDisplay() } } }
     /// Sits in the suggestion strip instead of the bottom row (prototype).
     var inStrip = false { didSet { if inStrip != oldValue { setNeedsDisplay() } } }
-    var isWarm = false { didSet { if isWarm != oldValue { setNeedsDisplay(); updateAccessibility() } } }
+    var isWarm = false { didSet { if isWarm != oldValue { updateAccessibility() } } }
     /// Dictations paste translated into this target (BCP 47): the key wears its code ("EN")
     /// in the corner, so a dictation never comes out in another language by surprise.
     var translatingTo: String? { didSet { if translatingTo != oldValue { setNeedsDisplay(); updateAccessibility() } } }
@@ -24,9 +24,10 @@ final class HexKeyControl: UIControl {
     var onPress: ((TimeInterval) -> Void)?
     /// The press became a slide (the menu) or was cancelled before it was a tap or a hold.
     var onPressAbandoned: (() -> Void)?
-    /// A tap or still hold: dictate.
+    /// A tap or confirmed hold keeps the capture prepared at touch-down.
     var onHold: (() -> Void)?
-    /// The finger lifted after a still hold: push to talk's finish.
+    var onRecentDictations: (() -> Void)?
+    /// Only lifting a confirmed hold stops the recording.
     var onHoldRelease: (() -> Void)?
     /// Points are in this control's coordinates.
     var onMenuOpen: ((CGPoint) -> Void)?
@@ -46,6 +47,11 @@ final class HexKeyControl: UIControl {
         accessibilityTraits = .button
         updateAccessibility()
         accessibilityCustomActions = [
+            UIAccessibilityCustomAction(name: String(localized: "Recent dictations")) { [weak self] _ in
+                guard let action = self?.onRecentDictations else { return false }
+                action()
+                return true
+            },
             UIAccessibilityCustomAction(name: String(localized: "Dictation styles")) { [weak self] _ in
                 guard let self else { return false }
                 self.onMenuOpen?(CGPoint(x: self.bounds.midX, y: self.bounds.midY))
@@ -62,9 +68,10 @@ final class HexKeyControl: UIControl {
     }
 
     private func updateAccessibility() {
-        let label = "Mit Tell diktieren"
+        let label = String(localized: "Dictate with Tell")
         accessibilityLabel = translatingTo.map { "\(label), \(TranslationPasteChoice.translatingLabel(target: $0))" } ?? label
-        accessibilityHint = "Tippen zum Diktieren, halten zum Sprechen, wischen für Stile"
+        accessibilityValue = isWarm ? String(localized: "Ready") : nil
+        accessibilityHint = String(localized: "Tap to dictate, hold to talk, release to stop, swipe for styles and recent dictations")
     }
 
     override func accessibilityActivate() -> Bool {
@@ -73,18 +80,27 @@ final class HexKeyControl: UIControl {
     }
 
     override func beginTracking(_ touch: UITouch, with event: UIEvent?) -> Bool {
-        gesture.touchDown(at: touch.location(in: self))
+        let age = max(0, ProcessInfo.processInfo.systemUptime - touch.timestamp)
+        beginPress(at: touch.location(in: self), pressedAt: Date().timeIntervalSince1970 - age)
+        return true
+    }
+
+    func beginPress(at point: CGPoint, pressedAt: TimeInterval) {
+        gesture.touchDown(at: point)
         isHighlighted = true
         holdWork?.cancel()
         let work = DispatchWorkItem { [weak self] in self?.holdElapsed() }
         holdWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + HexKeyGesture.holdDuration, execute: work)
-        onPress?(Date().timeIntervalSince1970 - max(0, ProcessInfo.processInfo.systemUptime - touch.timestamp))
-        return true
+        onPress?(pressedAt)
     }
 
     override func continueTracking(_ touch: UITouch, with event: UIEvent?) -> Bool {
-        let point = touch.location(in: self)
+        movePress(to: touch.location(in: self))
+        return true
+    }
+
+    func movePress(to point: CGPoint) {
         switch gesture.touchMoved(to: point) {
         case .openMenu:
             stopTimer()
@@ -96,15 +112,18 @@ final class HexKeyControl: UIControl {
         default:
             break
         }
-        return true
     }
 
     override func endTracking(_ touch: UITouch?, with event: UIEvent?) {
+        endPress(at: touch?.location(in: self))
+    }
+
+    func endPress(at point: CGPoint?) {
         stopTimer()
         isHighlighted = false
         switch gesture.touchUp() {
         case .releaseMenu:
-            if let touch { onMenuRelease?(touch.location(in: self)) }
+            if let point { onMenuRelease?(point) }
         case .tap:
             onHold?()
         case .release:
@@ -124,8 +143,8 @@ final class HexKeyControl: UIControl {
         }
     }
 
-    private func holdElapsed() {
-        holdWork = nil
+    func holdElapsed() {
+        stopTimer()
         guard gesture.holdElapsed() == .hold else { return }
         isHighlighted = false
         onHold?()
@@ -139,33 +158,44 @@ final class HexKeyControl: UIControl {
     override func draw(_ rect: CGRect) {
         guard let context = UIGraphicsGetCurrentContext() else { return }
         let cap = keycapFrame == .zero ? bounds : keycapFrame
-        // In the strip the mark sits on the suggestions' line, as tall as fits evenly around it
-        // there (19 pt, or less where the line leaves less room), and so does its pressed chip.
-        let markMidY = inStrip ? (markCenterY ?? cap.midY) : cap.midY
-        let room = inStrip ? 2 * min(markMidY - cap.minY, cap.maxY - markMidY) : cap.height
-        if !inStrip {
-            context.fillKeycap(
-                cap,
-                fill: isHighlighted ? palette.keyPressedFill : palette.keyFill,
-                shadow: palette.keyShadow,
-                radius: cornerRadius
-            )
-        } else if isHighlighted {
-            // In the strip the chip is on iOS's glass, not a key: the system's pressed grey.
-            palette.systemPressedFill.setFill()
-            let chip = CGRect(x: cap.minX, y: markMidY - room / 2, width: cap.width, height: room)
-            UIBezierPath(roundedRect: chip, cornerRadius: room / 2).fill()
+        if inStrip {
+            drawTrigger(in: context, cap: cap)
+            return
         }
-        let markSize: CGFloat = inStrip ? min(19, room) : min(19, cap.height * 0.56)
-        let markRect = CGRect(x: cap.midX - markSize / 2, y: markMidY - markSize / 2, width: markSize, height: markSize)
-        if isWarm {
-            HexMarkPath.draw(in: context, rect: markRect, color: ink, coreColor: palette.warmCore)
-        } else {
-            // A tap dictates inside the keyboard now, so no ↗ "opens Hex" badge.
-            HexMarkPath.draw(in: context, rect: markRect, color: ink, coreColor: nil)
-        }
+        context.fillKeycap(cap, fill: isHighlighted ? palette.keyPressedFill : palette.keyFill,
+                           shadow: palette.keyShadow, radius: cornerRadius)
+        let side = min(19, cap.height * 0.56)
+        let mark = CGRect(x: cap.midX - side / 2, y: cap.midY - side / 2, width: side, height: side)
+        HexMarkPath.draw(in: context, rect: mark, color: ink, coreColor: nil)
         if let translatingTo {
-            drawTranslationBadge(TranslationPasteChoice.badge(target: translatingTo), keycap: cap, mark: markRect)
+            drawTranslationBadge(TranslationPasteChoice.badge(target: translatingTo), keycap: cap, mark: mark)
+        }
+    }
+
+    private func drawTrigger(in context: CGContext, cap: CGRect) {
+        let midY = markCenterY ?? cap.midY
+        let height = min(TellRecordingCapsule.control, 2 * min(midY, bounds.height - midY))
+        let pill = CGRect(x: cap.minX, y: midY - height / 2, width: cap.width, height: height)
+        // iOS already provides the glass underneath the extension. The key is
+        // a single ink-bearing surface, with no second blur or nested material.
+        let fill = palette.triggerFill
+        (isHighlighted ? palette.systemPressedFill : fill).setFill()
+        UIBezierPath(roundedRect: pill, cornerRadius: height / 2).fill()
+        let attributes: [NSAttributedString.Key: Any] = [
+            .font: UIFont.systemFont(ofSize: 15, weight: .semibold),
+            .foregroundColor: ink,
+        ]
+        let title = String(localized: "Dictate") as NSString
+        let size = title.size(withAttributes: attributes)
+        let showTitle = translatingTo == nil && size.width + 20 + 5 + 10 <= pill.width
+        let side: CGFloat = min(20, height - 4)
+        let contentWidth = side + (showTitle ? size.width + 5 : 0)
+        let mark = CGRect(x: pill.midX - contentWidth / 2, y: midY - side / 2, width: side, height: side)
+        HexMarkPath.draw(in: context, rect: mark, color: ink, coreColor: nil)
+        if showTitle {
+            title.draw(at: CGPoint(x: mark.maxX + 5, y: midY - size.height / 2), withAttributes: attributes)
+        } else if let translatingTo {
+            drawTranslationBadge(TranslationPasteChoice.badge(target: translatingTo), keycap: pill, mark: mark)
         }
     }
 
@@ -249,58 +279,77 @@ enum StripMotion {
     }
 }
 
-/// While recording, this replaces the suggestion strip only, so the keys stay put: Tell's
-/// CoreGraphics voice wave well that takes the rest of the strip, then ✕ and Done, ✓ where
-/// the Tell key was. With the Tell key on the left it mirrors: ✓, ✕, then the well.
+/// Replaces the suggestion strip only. Cancel and Done have the same positions as
+/// in Home, independent of the side chosen for the dictation trigger.
 @MainActor
 final class HexKeyRecordingPanel: UIView {
     var palette = FullKeyboardPalette(isDark: false) { didSet { if palette != oldValue { applyPalette() } } }
     var onDone: (() -> Void)?
     var onCancel: (() -> Void)?
-    var onCycleStyle: (() -> Void)?
 
     let scope: TellVoiceWaveView
-    private let styleButton = UIButton(type: .custom)
     private let well = UIView()
     private let cancelButton = PanelKeyButton()
     private let doneButton = PanelKeyButton()
     private let doneSpinner = UIActivityIndicatorView(style: .medium)
+    private let elapsed = UILabel()
+    private let emblem = UIImageView()
+    private var clockSubscription: AnyCancellable?
+
+    func bindClock(_ clock: KeyboardClockModel) {
+        clockSubscription = clock.$recordingText.removeDuplicates().sink { [weak self] value in
+            self?.elapsed.text = value
+        }
+    }
+
+    private func updateEmblem() {
+        let active = currentPhase == .recording
+        let color = palette.textBase
+        emblem.image = UIGraphicsImageRenderer(size: CGSize(width: 20, height: 20)).image { output in
+            HexMarkPath.draw(in: output.cgContext, rect: CGRect(x: 0, y: 0, width: 20, height: 20),
+                             color: color, coreColor: active ? palette.warmCore : nil)
+        }
+    }
     private var currentPhase: DotScopePhase?
     private var showsSpinner = false
-    /// Width of one modifier key, so ✕ lines up with 123 + space's start.
-    var sideKeyWidth: CGFloat = 50 { didSet { setNeedsLayout() } }
-    var horizontalInset: CGFloat = 0 { didSet { setNeedsLayout() } }
-    var metrics = KeyboardMetrics.portrait { didSet { setNeedsLayout() } }
-    /// The Hex key sits on the left (Settings › Keyboard › Hex key): ✓ and ✕ lead.
-    var hexOnLeading = false { didSet { if hexOnLeading != oldValue { setNeedsLayout() } } }
-    /// How far ✕, ✓ and the well stay in from the keyboard's side edges in the compact bar, so
-    /// they clear the rounded corners iOS 26 and later draw around a keyboard.
+    var horizontalInset: CGFloat = 0 { didSet { if oldValue != horizontalInset { setNeedsLayout() } } }
     static let cornerClearance: CGFloat = 14
+    /// Space between Done and a control the keyboard lays over the panel.
+    static let accessoryGap: CGFloat = 4
+    /// A square slot left of Done kept free for the keyboard's collapse button (`⌄`), so the
+    /// running time and the wave make room for it instead of lying under it. 0: no slot.
+    var trailingAccessorySize: CGFloat = 0 { didSet { if oldValue != trailingAccessorySize { setNeedsLayout() } } }
+    /// The reserved slot in panel coordinates, `.null` without one.
+    private(set) var trailingAccessorySlot: CGRect = .null
+    /// Where the running time is drawn, in panel coordinates.
+    var elapsedFrame: CGRect { elapsed.frame }
 
     init(loudness: @escaping () -> Float) {
         scope = TellVoiceWaveView(style: TellVoiceWaveStyle.resolved())
         super.init(frame: .zero)
-        scope.look = .strip
-        scope.edgeFade = 20
+        scope.look = .ios
+        scope.edgeFade = TellRecordingCapsule.edgeFade
         scope.loudnessProvider = loudness
         scope.reduceMotion = StripMotion.reduced
         scope.hostFades = true
+        scope.onKeyboard = true
         scope.useDemoVoice = ProcessInfo.processInfo.arguments.contains("--snap-state")
 
-        styleButton.titleLabel?.font = .systemFont(ofSize: 13, weight: .medium)
-        styleButton.semanticContentAttribute = .forceRightToLeft
-        styleButton.addTarget(self, action: #selector(cycleStyle), for: .touchUpInside)
-        styleButton.accessibilityHint = String(localized: "Changes the dictation style")
-
-        well.layer.cornerRadius = 20
-        well.layer.cornerCurve = .continuous
-        well.clipsToBounds = true
+        // The well is a layer fill, with no keyboard-width backing bitmap.
+        elapsed.font = .monospacedDigitSystemFont(ofSize: 14, weight: .medium)
+        elapsed.textAlignment = .center
+        elapsed.adjustsFontSizeToFitWidth = true
+        elapsed.accessibilityLabel = String(localized: "Recording")
+        elapsed.isUserInteractionEnabled = false
+        emblem.isAccessibilityElement = false
+        well.layer.borderWidth = 0
+        well.isUserInteractionEnabled = false
         well.addSubview(scope)
 
         cancelButton.symbol = "xmark"
         cancelButton.accessibilityLabel = String(localized: "Cancel dictation")
         cancelButton.addTarget(self, action: #selector(cancel), for: .touchUpInside)
-        doneButton.symbol = "checkmark"
+        doneButton.title = String(localized: "Done")
         doneButton.isPrimary = true
         doneButton.accessibilityLabel = String(localized: "Done")
         doneButton.addTarget(self, action: #selector(done), for: .touchUpInside)
@@ -308,7 +357,7 @@ final class HexKeyRecordingPanel: UIView {
         doneSpinner.hidesWhenStopped = true
         doneSpinner.color = palette.keyText
         doneSpinner.isUserInteractionEnabled = false
-        for view in [styleButton, well, cancelButton, doneButton, doneSpinner] {
+        for view in [well, cancelButton, doneButton, doneSpinner, emblem, elapsed] {
             addSubview(view)
         }
         applyPalette()
@@ -322,26 +371,28 @@ final class HexKeyRecordingPanel: UIView {
         scope.tearDown()
     }
 
-    func update(phase: DotScopePhase, style: DictationStyle) {
+    func update(phase: DotScopePhase) {
+        scope.reduceMotion = StripMotion.reduced
+        guard phase != currentPhase else { return }
         let wasShowingSpinner = showsSpinner
         let firstUpdate = currentPhase == nil
         currentPhase = phase
-        showsSpinner = phase == .starting || phase == .processing
-        scope.style = TellVoiceWaveStyle.resolved()
-        scope.reduceMotion = StripMotion.reduced
+        elapsed.isHidden = phase != .recording
+        updateEmblem()
+        showsSpinner = phase == .processing
         scope.phase = phase
-        // The scope, then two round buttons, ✕ and ✓; while starting (waiting for the first
-        // audio buffer) and while transcribing, ✓'s spot shows the spinner so there's one place
-        // to look and no checkmark before the mic is live, while ✕ still cancels.
-        doneButton.isPrimary = true
-        doneButton.isEnabled = !showsSpinner
+        // A stop is valid only after the first real buffer. Cancel remains available.
+        doneButton.isEnabled = phase == .recording
+        if doneButton.alpha > 0 {
+            doneButton.alpha = phase == .starting ? 0.45 : 1
+        }
         doneButton.accessibilityLabel = switch phase {
         case .starting: String(localized: "Starting microphone")
         case .processing: String(localized: "Transcribing")
         default: String(localized: "Done")
         }
         if firstUpdate {
-            doneButton.symbol = showsSpinner ? nil : "checkmark"
+            doneButton.title = showsSpinner ? nil : String(localized: "Done")
             if showsSpinner {
                 doneSpinner.alpha = 1
                 doneSpinner.transform = .identity
@@ -353,31 +404,21 @@ final class HexKeyRecordingPanel: UIView {
         } else if showsSpinner != wasShowingSpinner {
             swapDone(toSpinner: showsSpinner)
         } else {
-            doneButton.symbol = showsSpinner ? nil : "checkmark"
+            doneButton.title = showsSpinner ? nil : String(localized: "Done")
         }
-        let config = UIImage.SymbolConfiguration(pointSize: 9, weight: .semibold)
-        styleButton.setImage(
-            UIImage(systemName: "chevron.down", withConfiguration: config)?
-                .withTintColor(palette.textMuted, renderingMode: .alwaysOriginal),
-            for: .normal
-        )
-        styleButton.setTitle(style.label + " ", for: .normal)
-        styleButton.accessibilityLabel = String(localized: "Style: \(style.label)")
-        setNeedsLayout()
     }
 
-    /// ✕ and ✓ at rest (shown), or gone: ✓ a little smaller in the Hex key's spot, and ✕ tucked
-    /// under it, so ✕ slides out from ✓ as it comes. With Reduce Motion they only fade.
     func setControls(shown: Bool) {
         let moves = !StripMotion.reduced
         let s = StripMotion.controlScale
         let small = CGAffineTransform(scaleX: s, y: s)
-        doneButton.alpha = shown ? 1 : 0
+        doneButton.alpha = shown ? (currentPhase == .starting ? 0.45 : 1) : 0
         cancelButton.alpha = shown ? 1 : 0
+        elapsed.alpha = cancelButton.alpha
+        emblem.alpha = cancelButton.alpha
         doneButton.transform = shown || !moves ? .identity : small
-        let tuck = doneButton.center.x - cancelButton.center.x
-        cancelButton.transform = shown || !moves ? .identity : CGAffineTransform(translationX: tuck, y: 0).scaledBy(x: s, y: s)
-        // The spinner in ✓'s spot leaves with it, into the Hex key's spot.
+        cancelButton.transform = shown || !moves ? .identity : small
+        // The spinner in Done’s spot leaves with it, into the Hex key's spot.
         doneSpinner.alpha = shown && showsSpinner ? 1 : 0
         doneSpinner.transform = shown || !moves ? .identity : small
     }
@@ -385,13 +426,13 @@ final class HexKeyRecordingPanel: UIView {
     /// The well's frame in the panel: where the dots are.
     var wellFrame: CGRect { well.frame }
 
-    /// The dots' side of the soft edge they come out of the Hex key behind.
+    /// Reveal the well from the side of the dictation trigger.
     var dotsMask: StripRevealMask? {
         get { well.mask as? StripRevealMask }
         set { well.mask = newValue }
     }
 
-    /// ✓ hands its spot to the spinner (and back) on the scope's own spring: the mark fades
+    /// Done hands its spot to the spinner (and back) on the scope's own spring: the mark fades
     /// and shrinks a little as the spinner grows in, so the button never stands empty.
     private func swapDone(toSpinner: Bool) {
         let animated = window != nil
@@ -407,7 +448,7 @@ final class HexKeyRecordingPanel: UIView {
             self.doneSpinner.transform = toSpinner || !moves ? .identity : small
         }
         guard animated else {
-            doneButton.symbol = toSpinner ? nil : "checkmark"
+            doneButton.title = toSpinner ? nil : String(localized: "Done")
             changes()
             if !toSpinner { doneSpinner.stopAnimating() }
             return
@@ -417,7 +458,7 @@ final class HexKeyRecordingPanel: UIView {
             duration: toSpinner ? StripMotion.markExit : StripMotion.settle,
             options: [.transitionCrossDissolve, .allowUserInteraction, .beginFromCurrentState]
         ) {
-            self.doneButton.symbol = toSpinner ? nil : "checkmark"
+            self.doneButton.title = toSpinner ? nil : String(localized: "Done")
         }
         UIView.animate(
             springDuration: StripMotion.settle, bounce: 0, initialSpringVelocity: 0,
@@ -429,53 +470,61 @@ final class HexKeyRecordingPanel: UIView {
     }
 
     private func applyPalette() {
-        styleButton.setTitleColor(palette.textMuted, for: .normal)
         scope.isDark = palette.isDark
+        well.backgroundColor = .clear
+        elapsed.textColor = palette.textBase
+        updateEmblem()
         cancelButton.palette = palette
         doneButton.palette = palette
-        // On the Done key, in a key's label colour.
-        doneSpinner.color = palette.keyText
+        cancelButton.stageFill = TellRecordingCapsule.controlFill(dark: palette.isDark, primary: false)
+        doneButton.stageFill = TellRecordingCapsule.action
+        doneSpinner.color = .white
     }
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        // In the compact bar ✕, ✓ and the well keep clear of the keyboard's rounded corners.
-        let edge = max(horizontalInset + metrics.side, metrics.appleBar ? Self.cornerClearance : 0)
-        let innerLeft = edge
-        let innerRight = bounds.width - edge
-        // The strip's pill height, as far below its top as its pills are (on the words' line).
-        let rowH = metrics.stripPillHeight
-        let rowY = metrics.stripInset
+        guard bounds.width > 0, bounds.height > 0 else { return }
+        let edge = horizontalInset + Self.cornerClearance
+        let height = min(bounds.height, TellRecordingCapsule.height)
+        let inset = min(TellRecordingCapsule.inset, max(2, (height - TellRecordingCapsule.control) / 2))
+        let diameter = height - 2 * inset
+        let width = TellRecordingCapsule.doneWidth
+        let surface = CGRect(x: edge, y: bounds.midY - height / 2, width: max(0, bounds.width - 2 * edge), height: height)
+        well.frame = surface
+        well.layer.cornerRadius = height / 2
+        // Draw only the signal between the controls. Keep the text and icons at
+        // native resolution, and bound the animated backing store on 3× phones.
+        let leading = inset + diameter + TellRecordingCapsule.waveGap
+        let accessory = trailingAccessorySize
+        let reserved = accessory > 0 ? accessory + Self.accessoryGap : 0
+        let trailing = inset + width + reserved + TellRecordingCapsule.waveGap
+        trailingAccessorySlot = accessory > 0
+            ? CGRect(x: surface.maxX - inset - width - Self.accessoryGap - accessory, y: bounds.midY - accessory / 2,
+                     width: accessory, height: accessory)
+            : .null
+        let room = max(0, surface.width - leading - trailing)
+        let markWidth: CGFloat = room >= 120 ? 26 : 0
+        let clockWidth: CGFloat = room >= 88 ? 54 : 0
+        emblem.isHidden = markWidth == 0
+        emblem.frame = CGRect(x: surface.minX + leading, y: bounds.midY - 10, width: 20, height: 20)
+        elapsed.frame = CGRect(x: surface.maxX - trailing - clockWidth, y: surface.minY, width: clockWidth, height: height)
+        scope.frame = CGRect(x: leading + markWidth, y: 0, width: room - markWidth - clockWidth, height: height)
+        scope.contentScaleFactor = min(2, max(1, traitCollection.displayScale))
 
-        doneButton.cornerRadius = rowH / 2
-        cancelButton.cornerRadius = rowH / 2
-        // Bounds and centre, not frames: ✕ and ✓ may be mid-scale as they come and go.
-        let doneRect: CGRect
-        let cancelRect: CGRect
-        if hexOnLeading {
-            doneRect = CGRect(x: innerLeft, y: rowY, width: rowH, height: rowH)
-            cancelRect = CGRect(x: doneRect.maxX + 6, y: rowY, width: rowH, height: rowH)
-        } else {
-            doneRect = CGRect(x: innerRight - rowH, y: rowY, width: rowH, height: rowH)
-            cancelRect = CGRect(x: doneRect.minX - 6 - rowH, y: rowY, width: rowH, height: rowH)
+        // Keep the entire height tappable even during the short scale transition.
+        for (button, w, x) in [(cancelButton, diameter, surface.minX + inset),
+                               (doneButton, width, surface.maxX - inset - width)] {
+            button.bounds = CGRect(x: 0, y: 0, width: w, height: diameter)
+            button.center = CGPoint(x: x + w / 2, y: bounds.midY)
+            button.cornerRadius = diameter / 2
+            let dy = (bounds.height - diameter) / 2
+            button.hitOutsets = UIEdgeInsets(top: dy, left: inset, bottom: dy, right: inset)
         }
-        for (button, rect) in [(doneButton, doneRect), (cancelButton, cancelRect)] {
-            button.bounds = CGRect(origin: .zero, size: rect.size)
-            button.center = CGPoint(x: rect.midX, y: rect.midY)
-        }
-        doneSpinner.center = CGPoint(x: doneRect.midX, y: doneRect.midY)
-
-        // No room for the style chip in the strip; the Hex key's menu sets the style.
-        styleButton.isHidden = true
-        let wellLeft = hexOnLeading ? cancelRect.maxX + 6 : innerLeft
-        let wellRight = hexOnLeading ? innerRight : cancelRect.minX - 6
-        well.frame = CGRect(x: wellLeft, y: rowY, width: max(24, wellRight - wellLeft), height: rowH)
-        scope.frame = well.bounds
+        doneSpinner.center = doneButton.center
     }
 
     @objc private func done() { onDone?() }
     @objc private func cancel() { onCancel?() }
-    @objc private func cycleStyle() { onCycleStyle?() }
 
     func debugMotionSample() -> [String: Double] {
         func layer(_ view: UIView) -> CALayer { view.layer.presentation() ?? view.layer }
@@ -488,6 +537,7 @@ final class HexKeyRecordingPanel: UIView {
             "doneScale": Double(layer(doneButton).transform.m11),
             "spinner": doneSpinner.isAnimating ? view(doneSpinner) : 0,
             "doneSymbol": showsSpinner ? 0 : 1,
+            "doneEnabled": doneButton.isEnabled ? 1 : 0,
             "scopeOpacity": Double(pose.opacity),
             "scopeLive": Double(pose.live),
             "scopeCool": Double(pose.cool),
@@ -507,6 +557,7 @@ final class PanelKeyButton: UIControl {
     var palette = FullKeyboardPalette(isDark: false) { didSet { setNeedsDisplay() } }
     var title: String? { didSet { setNeedsDisplay() } }
     var symbol: String? { didSet { setNeedsDisplay() } }
+    var stageFill: UIColor? { didSet { setNeedsDisplay() } }
     var isPrimary = false { didSet { setNeedsDisplay() } }
     var cornerRadius: CGFloat = FullKeyboardPalette.cornerRadius { didSet { setNeedsDisplay() } }
     /// Draws its title and symbol as the letter keys' 123 and delete do (the emoji panel's
@@ -540,7 +591,11 @@ final class PanelKeyButton: UIControl {
 
     override func draw(_ rect: CGRect) {
         guard let context = UIGraphicsGetCurrentContext() else { return }
-        if isHighlighted {
+        if let stageFill {
+            let pressed = isPrimary ? palette.primaryPressedFill : palette.systemPressedFill
+            (isHighlighted ? pressed : stageFill).setFill()
+            UIBezierPath(roundedRect: bounds, cornerRadius: cornerRadius).fill()
+        } else if isHighlighted {
             // A plain one (the emoji panel's ABC and delete) is on the glass, not a key.
             context.fillKeycap(bounds, fill: isPlain ? palette.systemPressedFill : palette.keyPressedFill, radius: cornerRadius)
         } else if !isPlain {
@@ -549,9 +604,13 @@ final class PanelKeyButton: UIControl {
         // A label on a key's own fill takes the keys' label colour; on the glass, or the
         // secondary fill over it, the glass's ink.
         let onKey = !isPlain && (isHighlighted || isPrimary)
-        let ink = isEnabled
-            ? (onKey ? palette.keyText : palette.textBase)
-            : (onKey ? palette.keyTextMuted : palette.textMuted)
+        let ink: UIColor
+        if stageFill != nil {
+            ink = isPrimary ? .white : palette.textBase
+        } else {
+            ink = isEnabled ? (onKey ? palette.keyText : palette.textBase)
+                : (onKey ? palette.keyTextMuted : palette.textMuted)
+        }
         if let symbol {
             let config = drawsLikeKeys
                 ? UIImage.SymbolConfiguration(pointSize: bounds.height < 34 ? 16 : 18, weight: .regular)
@@ -586,7 +645,7 @@ final class HexStyleMenuView: UIView {
     enum Page { case styles, languages, moreLanguages, translation }
 
     var palette = FullKeyboardPalette(isDark: false) { didSet { rebuild() } }
-    var style: DictationStyle = .polished { didSet { rebuild() } }
+    var style: DictationStyle = .polished { didSet { if style != oldValue { rebuild() } } }
     /// Settings › Dictation language (nil for Automatic), what Automatic resolves to, and the
     /// quick choices; with no choices the menu has no Language row.
     var dictationLanguage: String? { didSet { if dictationLanguage != oldValue { rebuild() } } }
@@ -600,6 +659,7 @@ final class HexStyleMenuView: UIView {
     var isTranslating = false { didSet { if isTranslating != oldValue { rebuild() } } }
     /// The targets the Translate to page lists; with one or none it has no row.
     var translationTargets: [String] = [] { didSet { if translationTargets != oldValue { rebuild() } } }
+    var onRecentDictations: (() -> Void)?
     var onStyle: ((DictationStyle) -> Void)?
     var onLanguage: ((String?) -> Void)?
     var onRemoveLanguage: ((String) -> Void)?
@@ -613,13 +673,16 @@ final class HexStyleMenuView: UIView {
 
     private var page: Page = .styles
     private let panel = UIView()
-    /// More languages… scrolls its long list inside the panel.
+    /// Keep style and history actions at least 44 pt tall, even in landscape.
+    private var scrolls: Bool { page == .styles || page == .moreLanguages }
     private let scroller = MenuScrollView()
     private var rows: [MenuRow] = []
     private var hoveredIndex: Int?
     /// The language a long press offered to remove, with Remove on its row.
     private var removingLanguage: String?
-    private static let rowHeight: CGFloat = 36
+    private static let rowHeight: CGFloat = 44
+    private static let padding: CGFloat = 5
+    private static let width: CGFloat = 224
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -646,6 +709,7 @@ final class HexStyleMenuView: UIView {
         self.page = page
         hoveredIndex = nil
         removingLanguage = nil
+        flashedIndicators = false
         scroller.contentOffset = .zero
         rebuild()
     }
@@ -659,7 +723,7 @@ final class HexStyleMenuView: UIView {
 
     /// Updates row highlight while the user holds the Hex key and slides into the menu.
     func updateDrag(at point: CGPoint) {
-        let nextIndex = rows.firstIndex { $0.bounds.contains(convert(point, to: $0)) }
+        let nextIndex = rowIndex(at: point)
         guard nextIndex != hoveredIndex else { return }
         hoveredIndex = nextIndex
         for (idx, row) in rows.enumerated() {
@@ -670,9 +734,15 @@ final class HexStyleMenuView: UIView {
         }
     }
 
+    private func rowIndex(at point: CGPoint) -> Int? {
+        // The finger still on the Hex key (under a panel that reaches over it) picks nothing.
+        guard panel.frame.contains(point), !anchor.contains(point) else { return nil }
+        return rows.firstIndex { $0.bounds.contains(convert(point, to: $0)) }
+    }
+
     /// Commits a hovered row if the hold-and-slide ended inside the panel; otherwise leaves the menu open for a tap.
     func finishDrag(at point: CGPoint) {
-        if let idx = rows.firstIndex(where: { $0.bounds.contains(convert(point, to: $0)) }) {
+        if let idx = rowIndex(at: point) {
             hoveredIndex = nil
             rows[idx].trigger()
         } else {
@@ -700,6 +770,11 @@ final class HexStyleMenuView: UIView {
         rows = []
         switch page {
         case .styles:
+            let recent = makeRow(title: String(localized: "Recent dictations"), selected: false) { [weak self] in
+                self?.onRecentDictations?()
+            }
+            recent.accessibilityIdentifier = "tell.menu.recent"
+            rows.append(recent)
             for option in DictationStyle.allCases {
                 rows.append(makeRow(title: option.label, selected: option == style) { [weak self] in
                     self?.onStyle?(option)
@@ -791,8 +866,8 @@ final class HexStyleMenuView: UIView {
                 })
             }
         }
-        let container: UIView = page == .moreLanguages ? scroller : panel
-        scroller.isHidden = page != .moreLanguages
+        let container: UIView = scrolls ? scroller : panel
+        scroller.isHidden = !scrolls
         rows.forEach(container.addSubview)
         setNeedsLayout()
     }
@@ -819,31 +894,100 @@ final class HexStyleMenuView: UIView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        let width: CGFloat = 224
-        let padding: CGFloat = 5
-        // Opens away from the edge the Hex key sits on: down from the strip, up from the keys.
-        let opensDown = anchor.midY < bounds.midY
-        let available = opensDown ? max(80, bounds.height - anchor.maxY - 6 - 4) : max(80, anchor.minY - 6 - 4)
-        // More languages… scrolls: its rows keep their height in a panel as tall as there is room.
-        let scrolls = page == .moreLanguages
-        let rowH = scrolls ? Self.rowHeight : min(Self.rowHeight, (available - 2 * padding) / CGFloat(max(1, rows.count)))
-        let height = scrolls
-            ? min(available, CGFloat(rows.count) * rowH + 2 * padding)
-            : CGFloat(rows.count) * rowH + 2 * padding
-        // Toward the screen's middle: from the key's right edge leftward on the right, from its
-        // left edge rightward on the left.
-        let towardRight = anchor.midX < bounds.midX
-        let x = min(bounds.width - 6 - width, max(6, towardRight ? anchor.minX : anchor.maxX - width))
-        let y = opensDown ? anchor.maxY + 6 : max(2, anchor.minY - 6 - height)
-        panel.frame = CGRect(x: x, y: y, width: width, height: height)
+        let padding = Self.padding
+        let frame = Self.panelFrame(anchor: anchor, in: bounds, rows: rows.count, scrolls: scrolls)
+        panel.frame = frame.panel
+        let width = frame.panel.width
+        let rowH = frame.rowHeight
         if scrolls {
-            scroller.frame = panel.bounds
-            scroller.layer.cornerRadius = panel.layer.cornerRadius
-            scroller.contentSize = CGSize(width: width, height: CGFloat(rows.count) * rowH + 2 * padding)
+            // The rows scroll inside the padding, so at rest the panel shows only whole rows
+            // and nothing peeks into its rounded edges. When they don't all fit, the
+            // indicator flashes once to say there is more.
+            let contentHeight = CGFloat(rows.count) * rowH
+            scroller.frame = panel.bounds.insetBy(dx: 0, dy: padding)
+            scroller.contentSize = CGSize(width: width, height: contentHeight)
+            let overflows = contentHeight > scroller.bounds.height + 0.5
+            scroller.alwaysBounceVertical = overflows
+            scroller.showsVerticalScrollIndicator = overflows
+            if overflows, !flashedIndicators {
+                flashedIndicators = true
+                scroller.flashScrollIndicators()
+            }
+            for (i, row) in rows.enumerated() {
+                row.frame = CGRect(x: padding, y: CGFloat(i) * rowH, width: width - 2 * padding, height: rowH)
+            }
+        } else {
+            for (i, row) in rows.enumerated() {
+                row.frame = CGRect(x: padding, y: padding + CGFloat(i) * rowH, width: width - 2 * padding, height: rowH)
+            }
         }
-        for (i, row) in rows.enumerated() {
-            row.frame = CGRect(x: padding, y: padding + CGFloat(i) * rowH, width: width - 2 * padding, height: rowH)
+    }
+
+    /// Where the panel goes and how tall its rows are (Astra audit, Build 47: below the strip
+    /// the keyboard had room for four 44 pt rows, so „Wörtlich“ was cut through its letters).
+    /// The panel sits beside the Hex key, toward the keyboard's middle, and uses the keyboard's
+    /// height from the key's edge: down from a key in the strip, up from a key in the bottom
+    /// row. Style and language rows keep 44 pt; the panel shows only whole rows and scrolls
+    /// the rest.
+    static let minimumWidth: CGFloat = 188
+
+    /// Whether the keyboard has room for one whole row at all; a keyboard shorter than that
+    /// (the 52 pt recording bar while it resizes) closes the menu instead of cutting it.
+    static func fits(anchor: CGRect, in bounds: CGRect) -> Bool {
+        let frame = panelFrame(anchor: anchor, in: bounds, rows: 1, scrolls: true)
+        return bounds.insetBy(dx: -0.5, dy: -0.5).contains(frame.panel)
+    }
+
+    static func panelFrame(anchor: CGRect, in bounds: CGRect, rows: Int, scrolls: Bool) -> (panel: CGRect, rowHeight: CGFloat) {
+        let padding = Self.padding
+        let gap: CGFloat = 6
+        let edge: CGFloat = 4
+        let opensDown = anchor.midY < bounds.midY
+        let towardRight = anchor.midX < bounds.midX
+        // Beside the key the panel may narrow to `minimumWidth`, still wide enough for its
+        // longest row title with its checkmark or chevron.
+        let besideRoom = towardRight ? bounds.width - edge - (anchor.maxX + gap) : anchor.minX - gap - edge
+        let beside = besideRoom >= minimumWidth
+        let width = beside ? min(Self.width, besideRoom) : Self.width
+        let besideX = towardRight ? anchor.maxX + gap : anchor.minX - gap - width
+        let x = beside ? besideX : min(bounds.width - gap - width, max(gap, towardRight ? anchor.minX : anchor.maxX - width))
+        // Without room beside it the panel may reach over the key: a release on the key
+        // itself picks nothing (`rowIndex(at:)`).
+        let top = opensDown ? max(edge, anchor.minY) : edge
+        let bottom = opensDown ? bounds.height - edge : min(bounds.height - edge, anchor.maxY)
+        let room = max(0, bottom - top - 2 * padding)
+        let count = CGFloat(max(1, rows))
+        let rowH: CGFloat
+        let height: CGFloat
+        if scrolls {
+            rowH = rowHeight
+            let whole = max(1, min(count, (room / rowH + 0.001).rounded(.down)))
+            height = whole * rowH + 2 * padding
+        } else {
+            // A few rows share the room, at most 44 pt each.
+            rowH = min(rowHeight, max(1, room) / count)
+            height = count * rowH + 2 * padding
         }
+        let y = opensDown ? top : max(edge, bottom - height)
+        return (CGRect(x: x, y: y, width: width, height: height), rowH)
+    }
+
+    private var flashedIndicators = false
+
+    /// Tests: the panel in this view's coordinates.
+    var debugPanelFrame: CGRect { panel.frame }
+    /// Tests: whether the rows overflow the panel and scroll.
+    var debugScrolls: Bool { scrolls && scroller.contentSize.height > panel.bounds.height + 0.5 }
+    /// Tests: every row's title and frame in this view's coordinates, the frame of its drawn
+    /// title, and the part of the panel the row shows in (the scroller's visible window).
+    var debugRows: [(title: String, frame: CGRect, titleFrame: CGRect)] {
+        rows.map { row in
+            (row.title, row.convert(row.bounds, to: self), row.convert(row.titleFrame, to: self))
+        }
+    }
+    /// Tests: the visible window rows are drawn in, in this view's coordinates.
+    var debugVisibleRowArea: CGRect {
+        scrolls ? scroller.convert(scroller.bounds, to: self) : panel.frame
     }
 
     /// Lets a drag that starts on a row scroll the list, as a table does.
@@ -853,7 +997,7 @@ final class HexStyleMenuView: UIView {
 
     private final class MenuRow: UIControl {
         private let palette: FullKeyboardPalette
-        private let title: String
+        let title: String
         private let detail: String?
         private let chevron: Bool
         private let isChosen: Bool
@@ -915,7 +1059,7 @@ final class HexStyleMenuView: UIView {
             var config = UIButton.Configuration.plain()
             config.attributedTitle = AttributedString(title, attributes: AttributeContainer([
                 .font: UIFont.systemFont(ofSize: 14.5, weight: .medium),
-                .foregroundColor: UIColor(HexTheme.danger),
+                .foregroundColor: palette.danger,
             ]))
             config.contentInsets = NSDirectionalEdgeInsets(top: 0, leading: 10, bottom: 0, trailing: 10)
             config.background.backgroundColor = palette.functionFill
@@ -931,11 +1075,19 @@ final class HexStyleMenuView: UIView {
             super.layoutSubviews()
             guard let removeButton else { return }
             let size = removeButton.sizeThatFits(bounds.size)
-            let height = min(bounds.height - 6, 28)
+            let height = min(bounds.height, 44)
             removeButton.frame = CGRect(x: bounds.maxX - 4 - size.width, y: bounds.midY - height / 2, width: size.width, height: height)
         }
 
         @objc private func redraw() { setNeedsDisplay() }
+
+        private var titleFont: UIFont { .systemFont(ofSize: 15.5, weight: isChosen ? .medium : .regular) }
+
+        /// Where the title draws, in the row's coordinates.
+        var titleFrame: CGRect {
+            let size = (title as NSString).size(withAttributes: [.font: titleFont])
+            return CGRect(x: 12, y: bounds.midY - size.height / 2, width: size.width, height: size.height)
+        }
 
         override var isHighlighted: Bool {
             didSet { if isHighlighted != oldValue { setNeedsDisplay() } }
@@ -956,10 +1108,9 @@ final class HexStyleMenuView: UIView {
                 UIBezierPath(roundedRect: bounds, cornerRadius: 8.5).fill()
             }
             let ink = isChosen ? palette.selectText : palette.textBase
-            let font = UIFont.systemFont(ofSize: 15.5, weight: isChosen ? .medium : .regular)
-            let attributes: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: ink]
-            let size = (title as NSString).size(withAttributes: attributes)
-            (title as NSString).draw(at: CGPoint(x: 12, y: bounds.midY - size.height / 2), withAttributes: attributes)
+            let attributes: [NSAttributedString.Key: Any] = [.font: titleFont, .foregroundColor: ink]
+            let size = titleFrame.size
+            (title as NSString).draw(at: titleFrame.origin, withAttributes: attributes)
 
             var trailing = bounds.maxX - 12
             if removeButton != nil { return }

@@ -20,8 +20,8 @@ enum RedactionContracts {
             editor(repo, report)
         }
         asideDiagnostics(dir, report)
-        appShotPipeline(dir, report)
-        appShotText(dir, report)
+        appShotRender(dir, report)
+        appShotText(report)
     }
 
     private static func sh(_ path: String, _ args: [String]) -> String? {
@@ -174,16 +174,12 @@ enum RedactionContracts {
         guard let diag = plain else { return }
         var ctx = DictationContext(bundleID: AsideBridge.bundleID, appName: "Aside")
         ctx.adopt(aside: diag)
-        let pktDir = dir.appendingPathComponent("aside-packets", isDirectory: true)
-        let pkt = T3Bridge.writeContextPacket(context: ctx, screenshotPath: nil, dir: pktDir)
-        let body = pkt.flatMap { try? String(contentsOf: $0, encoding: .utf8) } ?? ""
-        let msg = T3Bridge.formatMessage(text: "Fix das", context: ctx, screenshotPath: nil)
-        report("Aside: Zusammenfassung in der Nachricht, Abschnitt im Paket, nirgends Query oder Token, Seitentext einzeilig",
-               diag.compactSummary == "[Aside: 3 Console-Errors · 2 Netzwerk-Fehler · 1 Alert-Banner]"
-               && msg.contains(diag.compactSummary!) && msg.hasSuffix("Fix das")
-               && body.contains("## Aside Browser Diagnostik (Console & Network)")
-               && body.contains("- 500 https://youtube.com/youtubei/v1/browse\n") && body.contains("- FAILED /api/bar\n")
-               && body.contains("- Zeile eins ## Zeile zwei") && body.contains("Speichern fehlgeschlagen")
+        let (msg, body) = AppShotFixture.handover("Fix das", AppShotFacts(ctx: ctx))
+        report("Aside: Fehler in der Nachricht, Abschnitt im Dokument, nirgends Query oder Token, Seitentext einzeilig",
+               msg.hasPrefix("Fix das\n") && msg.contains("Speichern fehlgeschlagen")
+               && body.contains("- 500 https://youtube.com/youtubei/v1/browse\n") == false
+               && body.contains("500 https://youtube.com/youtubei/v1/browse") && body.contains("FAILED /api/bar")
+               && body.contains("Zeile eins ## Zeile zwei")
                && !(body + msg).contains("TOPSECRET") && !(body + msg).contains("token=abc") && !(body + msg).contains("SAPISIDHASH"),
                msg.replacingOccurrences(of: "\n", with: "⏎"))
         report("Aside: URL/Domain/Titel nachgetragen, AX-Werte haben Vorrang", ctx.fullURL == "http://127.0.0.1:8080/path"
@@ -192,21 +188,20 @@ enum RedactionContracts {
         var secure = ctx; secure.secure = true   // selbst mit gesetzter Diagnose
         var fresh = DictationContext(bundleID: AsideBridge.bundleID, appName: "Aside"); fresh.secure = true
         fresh.adopt(aside: diag)
-        let secMsg = T3Bridge.formatMessage(text: "Fix das", context: secure, screenshotPath: nil)
-        report("Aside: Passwortfeld → keine Diagnose in Nachricht oder Paket", secure.asideDiag != nil && secMsg == "Fix das"
-               && T3Bridge.writeContextPacket(context: secure, screenshotPath: nil, dir: pktDir) == nil
-               && fresh.asideDiag == nil && fresh.fullURL == nil, secMsg)
+        let sec = AppShotFixture.handover("Fix das", AppShotFacts(ctx: secure))
+        report("Aside: Passwortfeld → keine Diagnose in Nachricht oder Dokument", secure.asideDiag != nil && sec.message == "Fix das"
+               && sec.document.isEmpty && fresh.asideDiag == nil && fresh.fullURL == nil, sec.message)
 
         let many = parse(["url": "chrome://newtab", "consoleErrors": (1...15).map { "Fehler \($0) " + String(repeating: "x", count: 400) },
                           "networkErrors": (1...15).map { "404 https://a.de/\($0)" }, "alertBanners": (1...8).map { "Alert \($0) " + String(repeating: "y", count: 400) }])
         var quiet = DictationContext(bundleID: AsideBridge.bundleID, appName: "Aside")
         quiet.adopt(aside: AsideDiagnostics(pageURL: "https://example.com/"))
-        report("Aside: Grenzen 10/10/5 und 240/200 Zeichen (neueste bleiben); ohne Fehler keine [Aside]-Zeile",
+        report("Aside: Grenzen 10/10/5 und 240/200 Zeichen (neueste bleiben); ohne Fehler kein Fehler in der Nachricht",
                many?.consoleErrors.count == 10 && many?.consoleErrors.first?.hasPrefix("Fehler 6 ") == true
                && many?.consoleErrors.allSatisfy { $0.count == 240 } == true && many?.networkErrors.count == 10
                && many?.alertBanners.count == 5 && many?.alertBanners.allSatisfy { $0.count == 200 } == true && many?.pageURL == nil
                && quiet.asideDiag?.compactSummary == nil && AsideDiagnostics().isEmpty && AsideDiagnostics().markdownSection == nil
-               && !T3Bridge.formatMessage(text: "x", context: quiet, screenshotPath: nil).contains("[Aside"),
+               && !AppShotFixture.handover("x", AppShotFacts(ctx: quiet)).message.contains("Fehler sichtbar"),
                "\(many?.consoleErrors.count ?? -1)/\(many?.networkErrors.count ?? -1)/\(many?.alertBanners.count ?? -1)")
         report("Aside: Bundle-Erkennung", AsideBridge.isAsideBundle("at.studio.AsideBrowser") && !AsideBridge.isAsideBundle("com.apple.Safari")
                && !AsideBridge.isAsideBundle(nil), "")
@@ -260,122 +255,67 @@ enum RedactionContracts {
         var allBlack: Bool { stride(from: 0, to: data.count, by: 4).allSatisfy { data[$0] == 0 && data[$0 + 1] == 0 && data[$0 + 2] == 0 } }
     }
 
-    private static func appShotPipeline(_ dir: URL, _ report: Report) {
-        let shots = dir.appendingPathComponent("pipeline", isDirectory: true)
-        try? FileManager.default.createDirectory(at: shots, withIntermediateDirectories: true)
+    private static func appShotRender(_ dir: URL, _ report: Report) {
         let bounds = CGRect(x: 0, y: 0, width: 1400, height: 900)
         let source = striped(1400, 900)
         let secretArea = CGRect(x: 120, y: 120, width: 360, height: 80)
-        func shot(_ name: String) -> URL {
-            let url = shots.appendingPathComponent(name)
-            _ = AppShotComposer.encodePNG(source, to: url)
-            return url
+        let photo = AppShotPhoto(image: source, bounds: bounds, isWindow: true)
+        func raster(_ f: AppShotRender.File?) -> Raster? { f.flatMap { NSBitmapImageRep(data: $0.data)?.cgImage }.map(Raster.init) }
+        func mode(_ url: URL) -> Int? { (try? FileManager.default.attributesOfItem(atPath: url.path)[.posixPermissions] as? NSNumber)?.intValue }
+        func files(_ d: AppShotDrawing, bounds b: CGRect = CGRect(x: 0, y: 0, width: 1400, height: 900), mouse: CGPoint? = nil, zoom: Bool = true) -> [AppShotRender.File] {
+            var p = photo; p.bounds = b
+            return AppShotRender.files(number: 1, base: AppShotRender.base(p, blurs: d.blurRects), bounds: b, drawing: d, mouse: mouse, zoom: zoom)
         }
-        func disk(_ url: URL?) -> Raster? {
-            url.flatMap { try? Data(contentsOf: $0) }.flatMap { NSBitmapImageRep(data: $0)?.cgImage }.map(Raster.init)
-        }
-        func mode(_ url: URL?) -> Int? {
-            url.flatMap { (try? FileManager.default.attributesOfItem(atPath: $0.path)[.posixPermissions] as? NSNumber)?.intValue }
-        }
-        var d = AppShotDrawing()
-        d.marks = [.blur(CGRect(x: 100, y: 100, width: 400, height: 120)), .rect(CGRect(x: 800, y: 500, width: 160, height: 90))]
-        let url = shot("shot-20261128-100000-AAAA.png")
-        let one = AppShotPipeline.process(frames: [.init(url: url, bounds: bounds, drawing: d)], autoZoom: true, drawCursor: true)
-        let main = disk(one.imageURL)
+        let blur = AppShotDrawing.Mark.blur(CGRect(x: 100, y: 100, width: 400, height: 120))
+        let d = AppShotDrawing(marks: [blur, .rect(CGRect(x: 800, y: 500, width: 160, height: 90))], numbersAll: true)
+        let one = files(d)
         let originalEdges = Raster(source).edges(secretArea)
-        report("App-Shot-Pipeline Einzelbild: PNG auf der Platte verpixelt + markiert, Lupe darunter, alles 0600",
-               one.imageURL == url && (main?.height ?? 0) > 900 && (main?.edges(secretArea) ?? .max) < originalEdges / 10
-               && main?.isVermilion(880, 500) == true && one.zoomPath?.hasSuffix("-AAAA-zoom.png") == true && one.framePaths.isEmpty
-               && one.files.count == 2 && one.files.allSatisfy { mode($0) == 0o600 }
-               && one.pngData == (try? Data(contentsOf: url)),
+        let main = raster(one.first)
+        let folder = AppShotFolder.create(in: dir.appendingPathComponent("captures"))
+        let urls = folder.map { f in one.compactMap { AppShotFolder.write($0, to: f) } } ?? []
+        report("App-Shot-Bild: verpixelt + markiert in voller Auflösung, Ausschnitt als eigene Datei, Ordner 0700, Dateien 0600",
+               one.map(\.name) == ["Bild-1.png", "Bild-1-Ausschnitte.png"] && main?.width == 1400
+               && (main?.edges(secretArea) ?? .max) < originalEdges / 10 && main?.isVermilion(880, 500) == true
+               && urls.count == 2 && urls.allSatisfy { mode($0) == 0o600 } && folder.map(mode) == 0o700,
                "\(main?.width ?? 0)×\(main?.height ?? 0), Kanten \(originalEdges) → \(main?.edges(secretArea) ?? -1)")
-        AppShotPipeline.discard(one)
-        report("App-Shot-Pipeline: Verwerfen löscht Bild und Lupe",
-               one.files.allSatisfy { !FileManager.default.fileExists(atPath: $0.path) }, "")
 
-        let off = AppShotPipeline.process(frames: [.init(url: shot("shot-20261128-100001-AAAA.png"), bounds: bounds, drawing: d)],
-                                          autoZoom: false, drawCursor: true)
-        var blurOnly = AppShotDrawing(); blurOnly.marks = [d.marks[0]]
-        let quiet = AppShotPipeline.process(frames: [.init(url: shot("shot-20261128-100002-AAAA.png"), bounds: bounds, drawing: blurOnly,
-                                                          mouseCG: CGPoint(x: 1000, y: 700))], autoZoom: true, drawCursor: true)
-        let ring = AppShotPipeline.process(frames: [.init(url: shot("shot-20261128-100003-AAAA.png"), bounds: bounds, drawing: .init(),
-                                                          mouseCG: CGPoint(x: 1000, y: 700))], autoZoom: true, drawCursor: true)
+        let mouse = CGPoint(x: 1000, y: 700)
+        let quiet = files(AppShotDrawing(marks: [blur], numbersAll: true), mouse: mouse), ring = files(.init(numbersAll: true), mouse: mouse)
         let untouched = Raster(source).rgb(1000, 686)
-        report("App-Shot-Pipeline: Lupe abschaltbar; nur Blur → keine Lupe, kein Mausring; ohne Markierung Mausring",
-               disk(off.imageURL)?.height == 900 && off.zoomPath == nil && quiet.zoomPath == nil && disk(quiet.imageURL)?.height == 900
-               && disk(quiet.imageURL).map { $0.rgb(1000, 686) == untouched } == true
-               && disk(ring.imageURL)?.isVermilion(1000, 686) == true, "")
+        report("App-Shot-Bild: Ausschnitt abschaltbar; nur Blur → kein Ausschnitt, kein Mausring; ohne Markierung Mausring",
+               files(d, zoom: false).count == 1 && quiet.count == 1 && raster(quiet.first).map { $0.rgb(1000, 686) == untouched } == true
+               && raster(ring.first)?.isVermilion(1000, 686) == true, "")
 
-        let wrongSize = AppShotPipeline.process(frames: [.init(url: shot("shot-20261128-100004-AAAA.png"),
-                                                              bounds: CGRect(x: 0, y: 0, width: 1400, height: 860), drawing: d)],
-                                                autoZoom: true, drawCursor: false)
-        let noBounds = AppShotPipeline.process(frames: [.init(url: shot("shot-20261128-100005-AAAA.png"), bounds: nil, drawing: d)],
-                                               autoZoom: true, drawCursor: false)
-        let broken = shots.appendingPathComponent("shot-20261128-100006-AAAA.png")
-        try? Data("kein bild".utf8).write(to: broken)
-        let unreadable = AppShotPipeline.process(frames: [.init(url: broken, bounds: bounds, drawing: d)], autoZoom: true, drawCursor: false)
-        report("App-Shot-Pipeline fail-closed: falsche/fehlende Bezugsfläche → schwarz; unlesbar → gelöscht, nichts verschickt",
-               disk(wrongSize.imageURL)?.allBlack == true && disk(noBounds.imageURL)?.allBlack == true
-               && unreadable.imageURL == nil && unreadable.pngData == nil && !FileManager.default.fileExists(atPath: broken.path)
-               && AppShotPipeline.trustedBounds(bounds, width: 2800, height: 1800) == bounds
-               && AppShotPipeline.trustedBounds(bounds, width: 2800, height: 1790) == nil, "")
-
-        let a = shot("shot-20261128-100007-AAAA.png"), b = shot("shot-20261128-100008-BBBB.png")
-        var after = AppShotDrawing(); after.marks = [.arrow(start: CGPoint(x: 200, y: 700), end: CGPoint(x: 600, y: 600))]
-        let multi = AppShotPipeline.process(frames: [.init(url: a, bounds: bounds, drawing: d), .init(url: b, bounds: bounds, drawing: after)],
-                                            autoZoom: true, drawCursor: false)
-        let composite = disk(multi.imageURL)
-        report("App-Shot-Pipeline Vorher/Nachher: Vergleichsbild -multi.png (0600), Einzelbilder geschwärzt, keine Lupe",
-               multi.imageURL?.lastPathComponent == "shot-20261128-100007-AAAA-multi.png" && mode(multi.imageURL) == 0o600
-               && multi.framePaths == [a.path, b.path] && multi.zoomPath == nil && multi.files.count == 3
-               && (composite?.width ?? 0) > (composite?.height ?? .max) && (disk(a)?.edges(secretArea) ?? .max) < originalEdges / 10
-               && disk(b)?.isVermilion(600, 600) == false && disk(b)?.isVermilion(400, 650) == true
-               && multi.pngData == multi.imageURL.flatMap { try? Data(contentsOf: $0) },
-               "\(composite?.width ?? 0)×\(composite?.height ?? 0)")
-        report("App-Shot-Pipeline: Beschriftung 2 Bilder Vorher/Nachher, 3–4 mit Nummern dazwischen",
-               AppShotPipeline.labels(count: 2) == ["1 · Vorher", "2 · Nachher"]
-               && AppShotPipeline.labels(count: 4) == ["1 · Vorher", "2", "3", "4 · Nachher"], "")
+        let wrong = raster(files(d, bounds: CGRect(x: 0, y: 0, width: 1400, height: 860)).first), none = raster(files(d, bounds: .zero).first)
+        // Der Streifen „Bild 1“ unter dem Foto ist von Tell und enthält keine Pixel des Fotos
+        func blackPhoto(_ r: Raster?) -> Bool {
+            guard let r else { return false }
+            return stride(from: 0, to: 890 * r.width * 4, by: 4).allSatisfy { r.data[$0] == 0 && r.data[$0 + 1] == 0 && r.data[$0 + 2] == 0 }
+        }
+        report("App-Shot-Bild fail-closed: falsche/fehlende Bezugsfläche → Foto ganz schwarz",
+               blackPhoto(wrong) && blackPhoto(none) && AppShotRender.trustedBounds(bounds, width: 2800, height: 1800) == bounds
+               && AppShotRender.trustedBounds(bounds, width: 2800, height: 1790) == nil, "")
     }
 
-    private static func appShotText(_ dir: URL, _ report: Report) {
-        let packets = dir.appendingPathComponent("pro-packets", isDirectory: true)
-        func body(_ url: URL?) -> String { url.flatMap { try? String(contentsOf: $0, encoding: .utf8) } ?? "" }
-
+    private static func appShotText(_ report: Report) {
         var web = DictationContext(bundleID: "com.google.Chrome", appName: "Google Chrome")
         web.windowTitle = "Board"
         web.fullURL = "https://alex:test-password-placeholder@app.example.com/board?token=test-token-placeholder&auth=SAPISIDHASH_999abc#access_token=zzz"
-        let webMsg = T3Bridge.formatMessage(text: "Schau", context: web, screenshotPath: nil)
-        let webPacket = body(T3Bridge.writeContextPacket(context: web, screenshotPath: nil, dir: packets))
-        let webAll = (T3Bridge.contextHeader(web) ?? "") + webMsg + webPacket
-        report("T3-Adresse: Kopf und Paket nur ohne Query, Fragment, Zugangsdaten und Tokens",
-               webMsg.hasPrefix("[Kontext: Google Chrome · \"Board\" (https://app.example.com/board)]")
-               && webPacket.contains("- **URL:** https://app.example.com/board\n")
-               && !["test-token-placeholder", "SAPISIDHASH", "test-password-placeholder", "token=", "zzz"].contains(where: webAll.contains), webMsg)
+        let w = AppShotFixture.handover("Schau", AppShotFacts(ctx: web))
+        report("App-Shot-Adresse: Nachricht und Dokument nur ohne Query, Fragment, Zugangsdaten und Tokens",
+               w.message.contains("Google Chrome, „Board“, https://app.example.com/board\n")
+               && w.document.contains("- Adresse: https://app.example.com/board\n")
+               && !["test-token-placeholder", "SAPISIDHASH", "test-password-placeholder", "token=", "zzz"].contains(where: (w.message + w.document).contains), w.message)
 
         var deep = DeepAppSnapshot(kind: "Editor")
-        deep.activeFile = "/x/app.swift"
-        deep.gitBranch = "master"
+        deep.activeFile = "/x/app.swift"; deep.gitBranch = "master"
         var rich = DictationContext(bundleID: "com.apple.dt.Xcode", appName: "Xcode")
         rich.deepContext = deep
-        rich.asideDiag = AsideDiagnostics(pageURL: "https://a.de/", consoleErrors: ["Fehler"])
-        let richMsg = T3Bridge.formatMessage(text: "Fix das", context: rich, screenshotPath: nil)
-        var deepOnly = DictationContext(bundleID: "com.apple.dt.Xcode", appName: "Xcode")
-        deepOnly.deepContext = deep
-        let richPacket = body(T3Bridge.writeContextPacket(context: deepOnly, screenshotPath: "/c/shot-multi.png",
-                                                          extraFramePaths: ["/c/shot-a.png", "/c/shot-b.png"],
-                                                          zoomPath: "/c/shot-zoom.png", dir: packets))
-        var secure = deepOnly; secure.secure = true
-        var empty = DictationContext(bundleID: "com.apple.dt.Xcode", appName: "Xcode")
-        empty.deepContext = DeepAppSnapshot(kind: "Editor")
-        report("T3-Paket: Tiefenkontext, Mehrbild-Pfade und Lupe; Badge nach der Aside-Zeile; nie bei Passwortfeld",
-               richMsg.contains("[Aside: 1 Console-Error]\n[Kontext-Tiefe: Editor · app.swift (branch master)]\nFix das")
-               && richPacket.contains("## App-Tiefenkontext (Editor)")
-               && richPacket.contains("## Multi-Frame (Vorher / Nachher)\n\n- `/c/shot-a.png`\n- `/c/shot-b.png`")
-               && richPacket.contains("- **Detail-Lupe (2×):** `/c/shot-zoom.png`")
-               && T3Bridge.writeContextPacket(context: secure, screenshotPath: nil, extraFramePaths: ["/c/a.png"], dir: packets) == nil
-               && T3Bridge.formatMessage(text: "x", context: secure, screenshotPath: nil) == "x"
-               && T3Bridge.writeContextPacket(context: empty, screenshotPath: nil, dir: packets) == nil,
-               richMsg.replacingOccurrences(of: "\n", with: "⏎"))
+        var secure = rich; secure.secure = true
+        let r = AppShotFixture.handover("Fix das", AppShotFacts(ctx: rich)), s = AppShotFixture.handover("x", AppShotFacts(ctx: secure))
+        report("App-Shot-Kontext: Datei und Branch in der Nachricht, Tiefenkontext im Dokument; nie bei Passwortfeld",
+               r.message.contains("Xcode, /x/app.swift, Branch master") && r.document.contains("### Aus der App (Editor)")
+               && s.message == "x" && s.document.isEmpty, r.message.replacingOccurrences(of: "\n", with: "⏎"))
 
         // Instant-Blur Text: derselbe Name steckt in jedem Feld
         let name = "Erika Musterfrau", mail = "erika.musterfrau@kunde.example"
@@ -397,9 +337,12 @@ enum RedactionContracts {
         ctx.deepContext = snap
         var untouched = ctx
         ContextCapture.redactBlurred(&untouched, secrets: [])
-        ContextCapture.redactBlurred(&ctx, secrets: [name, mail])
-        let all = "\(ctx)" + T3Bridge.formatMessage(text: "Fix", context: ctx, screenshotPath: nil)
-            + body(T3Bridge.writeContextPacket(context: ctx, screenshotPath: nil, dir: packets))
+        var facts = AppShotFacts(ctx: ctx, media: ["Video über \(name)"], text: ["Kundin \(name)", "Speichern", mail],
+                                 ocr: [.init(text: "Frau \(name)", box: CGRect(x: 0, y: 0, width: 0.1, height: 0.1))])
+        facts = AppShotMessage.protect(facts, .init(texts: [name, mail]))
+        ctx = facts.ctx
+        let h = AppShotFixture.handover("Fix", facts)
+        let all = "\(facts)" + h.message + h.document
         report("Instant-Blur Text: Auswahl, Fenstertext, Titel, URL, Maus-/Markierungsziele, Aside und Tiefenkontext geschwärzt",
                !all.lowercased().contains("musterfrau") && all.contains(DeepAppContext.redactionMarker)
                && ctx.screenSnippet?.contains("Speichern") == true && ctx.domain == "crm.example.com"

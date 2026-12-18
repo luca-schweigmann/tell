@@ -16,10 +16,15 @@ nonisolated enum SpeechModelStore {
     /// too, which a group container's root isn't); the process's own Application Support where
     /// there is no App Group (an unsigned simulator build).
     static var root: URL {
-        let base = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: KeyboardBridge.appGroup)?
-            .appendingPathComponent("Library/Application Support", isDirectory: true)
-            ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        return base.appendingPathComponent("SpeechModels", isDirectory: true)
+        if let group = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: KeyboardBridge.appGroup) {
+            return groupRoot(in: group)
+        }
+        return FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("SpeechModels", isDirectory: true)
+    }
+
+    static func groupRoot(in group: URL) -> URL {
+        group.appendingPathComponent("Library/Application Support/SpeechModels", isDirectory: true)
     }
 
     static var parakeetV2: URL { root.appendingPathComponent(parakeetV2Folder, isDirectory: true) }

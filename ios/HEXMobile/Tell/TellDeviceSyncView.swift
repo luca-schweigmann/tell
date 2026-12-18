@@ -8,6 +8,7 @@ struct TellDeviceSyncView: View {
     @Bindable var companion: TellCompanionStore
     var initiallyShowsWords = false
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var pairingInput = ""
     @State private var showManualPairing = false
     @State private var advanced = false
@@ -18,11 +19,13 @@ struct TellDeviceSyncView: View {
     @State private var showRelayDeleteConfirm = false
     @State private var copiedWords = false
     @State private var copiedLink = false
+    /// The pairing QR shows only after „Gerät hinzufügen“, never on its own.
+    @State private var showsPairingCode = false
 
     private var sync: TellSyncController { companion.sync }
 
     var body: some View {
-        SettingsPageScaffold(title: "Geräte-Sync") {
+        SettingsPageScaffold(title: "Devices") {
 
             if sync.isConnected {
                 statusCard
@@ -46,16 +49,10 @@ struct TellDeviceSyncView: View {
                 }
             }
 
-            // 1.0.2: the quiet way from sync to `tell-mcp` on the desktop.
-            SettingsCard {
-                NavigationLink(value: TellSettingsDestination.agents) {
-                    SettingsLinkLabel(title: String(localized: "Mit Coding-Agents nutzen (tell-mcp)"), icon: "terminal")
-                }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("sync-agents-link")
-            }
-
-            Text("Gekoppelte Geräte gleichen dein Wörterbuch, deine Snippets und Standard-Meetings verschlüsselt ab.")
+            // „Ende-zu-Ende verschlüsselt“ appears once: in the status card when connected, here otherwise.
+            Text(sync.isConnected
+                ? "Your dictionary, snippets and standard meetings stay the same on every paired device."
+                : "Pair your Mac and your dictionary, snippets and standard meetings stay the same on both. End-to-end encrypted.")
                 .font(.footnote)
                 .foregroundStyle(HexTheme.textMuted)
                 .fixedSize(horizontal: false, vertical: true)
@@ -78,7 +75,7 @@ struct TellDeviceSyncView: View {
             }
         }
         .alert(
-            pairingDialog?.title ?? "Koppeln?",
+            pairingDialog?.title ?? String(localized: "Pair?"),
             isPresented: Binding(
                 get: { sync.pendingPairing != nil && !showQRScanner },
                 set: { if !$0 { sync.cancelPairing() } }
@@ -88,7 +85,7 @@ struct TellDeviceSyncView: View {
             // `pending` is exactly the request this dialog shows; a newer link or scan is never applied by it.
             let shown = dialog(for: pending)
             if let confirm = shown.confirmTitle {
-                Button("Abbrechen", role: .cancel) { sync.cancelPairing() }
+                Button("Cancel", role: .cancel) { sync.cancelPairing() }
                 Button(confirm, role: shown.isDestructive ? .destructive : nil) { sync.confirmPairing(expected: pending) }
             } else {
                 Button("OK", role: .cancel) { sync.cancelPairing() }
@@ -96,46 +93,47 @@ struct TellDeviceSyncView: View {
         } message: { pending in
             Text(dialog(for: pending).message)
         }
-        .alert("Sync-Schlüssel wechseln?", isPresented: $showRotateConfirm) {
-            Button("Abbrechen", role: .cancel) {}
-            Button("Schlüssel wechseln", role: .destructive) {
+        .alert("Change sync key?", isPresented: $showRotateConfirm) {
+            Button("Cancel", role: .cancel) {}
+            Button("Change key", role: .destructive) {
                 Task { await sync.rotateKey() }
             }
         } message: {
-            Text("Erzeugt 12 neue Sync-Wörter in einem neuen Tresor und leert den alten Relay-Tresor. Andere Geräte müssen danach neu gekoppelt werden.")
+            Text("Creates 12 new sync words in a new vault and clears the old relay vault. Other devices must be paired again afterwards.")
         }
-        .alert("Vom Tell Relay löschen?", isPresented: $showRelayDeleteConfirm) {
-            Button("Abbrechen", role: .cancel) {}
-            Button("Vom Relay löschen", role: .destructive) {
+        .alert("Delete from Tell Relay?", isPresented: $showRelayDeleteConfirm) {
+            Button("Cancel", role: .cancel) {}
+            Button("Delete from relay", role: .destructive) {
                 Task { await sync.deleteFromRelay() }
             }
         } message: {
-            Text("Löscht alle verschlüsselten Daten dieses Tresors vom Tell Relay und schaltet Relay auf diesem iPhone aus. Auf diesem iPhone bleibt alles erhalten. Andere gekoppelte Geräte (z. B. dein Mac) können erneut hochladen, solange Relay dort aktiv bleibt.")
+            Text("Deletes all encrypted data of this vault from Tell Relay and turns relay off on this iPhone. Everything stays on this iPhone. Other paired devices (e.g. your Mac) can upload again as long as relay stays on there.")
         }
-        .alert("Geräte-Sync trennen?", isPresented: $showDisconnectConfirm) {
-            Button("Abbrechen", role: .cancel) {}
-            Button("Trennen", role: .destructive) {
+        .alert("Disconnect this iPhone?", isPresented: $showDisconnectConfirm) {
+            Button("Cancel", role: .cancel) {}
+            Button("Disconnect", role: .destructive) {
                 sync.disconnect()
                 showWords = false
             }
         } message: {
-            Text("Dein Wörterbuch, deine Snippets, dein Verlauf und alle Meetings bleiben lokal auf diesem iPhone erhalten.")
+            Text("Your dictionary, snippets, history and all meetings stay locally on this iPhone.")
         }
     }
 
     private var statusCard: some View {
         SettingsCard {
             HStack(alignment: .firstTextBaseline, spacing: 10) {
-                Image(systemName: sync.isConnected ? "checkmark.circle.fill" : "pause.circle")
+                Image(systemName: hasSynced ? "checkmark.circle.fill" : "iphone")
                     .font(.body.weight(.semibold))
-                    .foregroundStyle(sync.isConnected ? HexTheme.success : HexTheme.textMuted)
+                    .foregroundStyle(hasSynced ? HexTheme.success : HexTheme.textMuted)
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Geräte-Sync aktiv")
+                    Text(hasSynced ? "Synced" : "Set up on this iPhone")
                         .font(.body.weight(.semibold))
                         .foregroundStyle(HexTheme.textBase)
+                        .accessibilityIdentifier("sync-status-title")
                     HStack(spacing: 6) {
-                        Text("Ende-zu-Ende verschlüsselt")
+                        Text("End-to-end encrypted")
 
                     }
                     .font(.footnote)
@@ -149,7 +147,7 @@ struct TellDeviceSyncView: View {
             if let lastSync = sync.lastSyncAt {
                 SettingsDivider()
                 HStack {
-                    Text("Letzter Abgleich")
+                    Text("Last synced")
                         .font(.subheadline)
                         .foregroundStyle(HexTheme.textMuted)
                     Spacer()
@@ -167,30 +165,32 @@ struct TellDeviceSyncView: View {
         SettingsCard {
             VStack(alignment: .leading, spacing: 12) {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("Mit deinem Mac verbinden")
+                    Text("Connect to your Mac")
                         .font(.body.weight(.semibold))
                         .foregroundStyle(HexTheme.textBase)
-                    Text("Öffne auf dem Mac Einstellungen → Geräte-Sync und scanne den QR-Code.")
+                    Text("On your Mac, open Settings › General › Handoff & Continuity and scan the QR code.")
                         .font(.footnote)
                         .foregroundStyle(HexTheme.textMuted)
                         .fixedSize(horizontal: false, vertical: true)
                 }
 
                 Button { showQRScanner = true } label: {
-                    Label("Mit Mac koppeln", systemImage: "qrcode.viewfinder")
+                    Label("Pair with Mac", systemImage: "qrcode.viewfinder")
                         .font(.body.weight(.semibold))
                         .foregroundStyle(HexTheme.textContrast)
                         .frame(maxWidth: .infinity, minHeight: 48)
                         .background(HexTheme.bgContrast, in: Capsule())
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
 
                 Button { sync.setupNewVault() } label: {
-                    Text("Neuen Sync auf diesem iPhone starten")
+                    Text("Start here, pair other devices later")
                         .font(.subheadline.weight(.medium))
                         .foregroundStyle(HexTheme.textBase)
                         .frame(maxWidth: .infinity, minHeight: 44)
                         .background(HexTheme.surfaceMuted, in: Capsule())
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
             }
@@ -201,14 +201,14 @@ struct TellDeviceSyncView: View {
     private var manualPairingCard: some View {
         SettingsCard {
             Button {
-                withAnimation(.easeInOut(duration: 0.2)) {
+                withAnimation(HexMotion.trayAnimation(reduceMotion: reduceMotion)) {
                     showManualPairing.toggle()
                 }
             } label: {
                 HStack(spacing: 12) {
                     SettingsRowLabel(
-                        title: "Stattdessen 12 Wörter oder Link eingeben",
-                        detail: "Falls keine Kamera verfügbar ist"
+                        title: String(localized: "Enter 12 words or a link instead"),
+                        detail: String(localized: "If no camera is available")
                     )
                     Spacer(minLength: 8)
                     Image(systemName: showManualPairing ? "chevron.up" : "chevron.down")
@@ -225,7 +225,7 @@ struct TellDeviceSyncView: View {
             if showManualPairing {
                 SettingsDivider()
                 VStack(alignment: .leading, spacing: 12) {
-                    TextField("12 Sync-Wörter oder Link", text: $pairingInput, axis: .vertical)
+                    TextField("12 sync words or link", text: $pairingInput, axis: .vertical)
                         .font(.callout.monospaced())
                         .lineLimit(2...4)
                         .textInputAutocapitalization(.never)
@@ -242,11 +242,12 @@ struct TellDeviceSyncView: View {
                             pairingInput = ""
                         }
                     } label: {
-                        Text("Koppeln")
+                        Text("Pair")
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(HexTheme.textContrast)
-                            .frame(maxWidth: .infinity, minHeight: 42)
+                            .frame(maxWidth: .infinity, minHeight: 44)
                             .background(HexTheme.bgContrast, in: Capsule())
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .disabled(pairingInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
@@ -273,8 +274,8 @@ struct TellDeviceSyncView: View {
                             .frame(width: 24)
                     }
                     SettingsRowLabel(
-                        title: sync.isSyncing ? "Abgleich läuft…" : "Jetzt abgleichen",
-                        detail: "Wörterbuch, Snippets & Standard-Meetings"
+                        title: sync.isSyncing ? String(localized: "Syncing…") : String(localized: "Sync now"),
+                        detail: String(localized: "Dictionary, snippets and standard meetings")
                     )
                     Spacer(minLength: 8)
                 }
@@ -289,61 +290,103 @@ struct TellDeviceSyncView: View {
         }
     }
 
+    private var hasSynced: Bool {
+        if case .synced = sync.syncState { return true }
+        return false
+    }
+
     private var pairAnotherCard: some View {
         SettingsCard {
             VStack(spacing: 14) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Weiteres Gerät koppeln")
+                    Text("Pair another device")
                         .font(.body.weight(.semibold))
                         .foregroundStyle(HexTheme.textBase)
-                    Text("Scanne diesen QR-Code auf deinem anderen Gerät oder kopiere den Link.")
+                    // Two literal keys, so both resolve in the String Catalog (a ternary would yield an
+                    // unlocalized `String`, which showed English under „Weiteres Gerät koppeln“ in Build 39).
+                    Group {
+                        if showsPairingCode {
+                            Text("Scan this QR code on your other device or copy the link.")
+                                .transition(TellPairingCardLayout.swap)
+                        } else {
+                            Text("Your Mac or another device gets the same dictionary, snippets and standard meetings.")
+                                .transition(TellPairingCardLayout.swap)
+                        }
+                    }
                         .font(.footnote)
                         .foregroundStyle(HexTheme.textMuted)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
 
-                if let uri = sync.pairingURI {
-                    TellQRCodeView(payload: uri, size: 176)
-
+                if !showsPairingCode {
                     Button {
-                        UIPasteboard.general.setItems(
-                            [[UIPasteboard.typeAutomatic: uri]],
-                            options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(120)]
-                        )
-                        copiedLink = true
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
-                            copiedLink = false
+                        withAnimation(HexMotion.trayAnimation(reduceMotion: reduceMotion)) {
+                            showsPairingCode = true
                         }
                     } label: {
-                        Label(
-                            copiedLink ? "Link kopiert" : "Kopplungs-Link kopieren",
-                            systemImage: copiedLink ? "checkmark" : "link"
-                        )
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(copiedLink ? HexTheme.success : HexTheme.textBase)
-                        .frame(maxWidth: .infinity, minHeight: 40)
-                        .background(HexTheme.surfaceMuted, in: Capsule())
+                        Label("Add device", systemImage: "plus")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(HexTheme.textBase)
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                            .background(HexTheme.surfaceMuted, in: Capsule())
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .accessibilityIdentifier("sync-add-device")
+                    .transition(TellPairingCardLayout.swap)
+                } else if let uri = sync.pairingURI {
+                    VStack(spacing: 14) {
+                        TellQRCodeView(payload: uri, size: TellPairingCardLayout.qrSize)
+
+                        Button {
+                            UIPasteboard.general.setItems(
+                                [[UIPasteboard.typeAutomatic: uri]],
+                                options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(120)]
+                            )
+                            copiedLink = true
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+                                copiedLink = false
+                            }
+                        } label: {
+                            Label(
+                                copiedLink ? String(localized: "Link copied") : String(localized: "Copy pairing link"),
+                                systemImage: copiedLink ? "checkmark" : "link"
+                            )
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(copiedLink ? HexTheme.success : HexTheme.textBase)
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                            .background(HexTheme.surfaceMuted, in: Capsule())
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("sync-copy-pairing-link")
+                    }
+                    // Unfolds from under the text: the code grows into the card, never over „Erweitert“.
+                    .transition(.asymmetric(insertion: .opacity.combined(with: .scale(scale: 0.96, anchor: .top)),
+                                            removal: .identity))
                 }
             }
-            .padding(16)
+            .padding(.horizontal, TellPairingCardLayout.inset)
+            .padding(.top, TellPairingCardLayout.inset)
+            .padding(.bottom, TellPairingCardLayout.bottomInset)
         }
+        // The card grows with the code; whatever is still on its way in stays inside it.
+        .clipShape(RoundedRectangle(cornerRadius: HexTheme.cardRadius, style: .continuous))
     }
 
     @ViewBuilder
     private var advancedSection: some View {
         SettingsCard {
             Button {
-                withAnimation(.easeInOut(duration: 0.2)) {
+                withAnimation(HexMotion.trayAnimation(reduceMotion: reduceMotion)) {
                     advanced.toggle()
                 }
             } label: {
                 HStack(spacing: 12) {
                     SettingsRowLabel(
-                        title: "Erweitert",
-                        detail: "Wiederherstellungswörter, Relay & Schlüssel"
+                        title: String(localized: "Advanced"),
+                        detail: String(localized: "Recovery words and connection")
                     )
                     Spacer(minLength: 8)
                     Image(systemName: advanced ? "chevron.up" : "chevron.down")
@@ -361,14 +404,14 @@ struct TellDeviceSyncView: View {
         if advanced {
             SettingsCard {
                 Button {
-                    withAnimation(.easeInOut(duration: 0.2)) {
+                    withAnimation(HexMotion.trayAnimation(reduceMotion: reduceMotion)) {
                         showWords.toggle()
                     }
                 } label: {
                     HStack(spacing: 12) {
                         SettingsRowLabel(
-                            title: "Wiederherstellungswörter",
-                            detail: "12 Wörter für manuelles Koppeln"
+                            title: String(localized: "Recovery words"),
+                            detail: String(localized: "12 words for manual pairing")
                         )
                         Spacer(minLength: 8)
                         Image(systemName: showWords ? "chevron.up" : "chevron.down")
@@ -407,7 +450,7 @@ struct TellDeviceSyncView: View {
                     HStack(spacing: 4) {
                         Text("\(index + 1).")
                             .font(.caption2.monospacedDigit())
-                            .foregroundStyle(HexTheme.textFaint)
+                            .foregroundStyle(HexTheme.textMuted)
                             .frame(width: 18, alignment: .trailing)
                         Text(word)
                             .font(.footnote.monospaced().weight(.medium))
@@ -437,11 +480,12 @@ struct TellDeviceSyncView: View {
                         copiedWords = false
                     }
                 } label: {
-                    Label(copiedWords ? "Kopiert" : "12 Wörter kopieren", systemImage: copiedWords ? "checkmark" : "doc.on.doc")
+                    Label(copiedWords ? String(localized: "Copied") : String(localized: "Copy 12 words"), systemImage: copiedWords ? "checkmark" : "doc.on.doc")
                         .font(.subheadline.weight(.medium))
                         .foregroundStyle(copiedWords ? HexTheme.success : HexTheme.textBase)
-                        .frame(maxWidth: .infinity, minHeight: 38)
+                        .frame(maxWidth: .infinity, minHeight: 44)
                         .background(HexTheme.surfaceMuted, in: Capsule())
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
 
@@ -454,8 +498,8 @@ struct TellDeviceSyncView: View {
     private var transportCard: some View {
         SettingsCard {
             SettingsToggleRow(
-                title: "Tell Relay",
-                detail: "Zero-Knowledge-Relay für Abgleich unterwegs",
+                title: String(localized: "Tell Relay"),
+                detail: String(localized: "Encrypted sync over the internet"),
                 isOn: Binding(
                     get: { sync.relayEnabled },
                     set: { sync.relayEnabled = $0 }
@@ -465,7 +509,7 @@ struct TellDeviceSyncView: View {
             if sync.relayEnabled {
                 SettingsDivider()
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("Relay-URL")
+                    Text("Relay URL")
                         .font(.footnote.weight(.medium))
                         .foregroundStyle(HexTheme.textMuted)
                     TextField(
@@ -495,8 +539,8 @@ struct TellDeviceSyncView: View {
             SettingsDivider()
 
             SettingsToggleRow(
-                title: "Direkt im WLAN",
-                detail: "Gleicht Geräte im selben WLAN ab.",
+                title: String(localized: "Directly over Wi-Fi"),
+                detail: String(localized: "Syncs devices on the same Wi-Fi network."),
                 isOn: Binding(
                     get: { sync.bonjourEnabled },
                     set: { sync.bonjourEnabled = $0 }
@@ -526,7 +570,7 @@ struct TellDeviceSyncView: View {
         let isDestructive: Bool
     }
 
-    static let ownMacWarning = "Kopple nur, wenn Link oder QR-Code von deinem eigenen Mac stammen."
+    static let ownMacWarning = String(localized: "Only pair when the link or QR code comes from your own Mac.")
 
     /// `activeRelayHost` is the relay this iPhone syncs over now, `nil` while the relay is off.
     static func pairingDialog(
@@ -536,9 +580,9 @@ struct TellDeviceSyncView: View {
     ) -> PairingDialog {
         // The relay line only when a relay is in use or the link sets one; a new host is named as such.
         let relayLine: String? = if pending.changesRelay, let host = pending.relayHost {
-            "Neuer Relay-Server: \(host)."
+            String(format: String(localized: "New relay server: %@."), host)
         } else if let activeRelayHost {
-            "Relay: \(activeRelayHost)."
+            String(format: String(localized: "Relay: %@."), activeRelayHost)
         } else {
             nil
         }
@@ -547,36 +591,59 @@ struct TellDeviceSyncView: View {
         if pending.isSameVault {
             guard pending.changesRelay else {
                 return PairingDialog(
-                    title: "Schon gekoppelt",
-                    message: message("Dieses iPhone gleicht schon mit Tresor \(pending.vaultPrefix) ab. Es ändert sich nichts.", relayLine),
+                    title: String(localized: "Already paired"),
+                    message: message(
+                        String(
+                            format: String(localized: "This iPhone already syncs with vault %@. Nothing changes."),
+                            pending.vaultPrefix
+                        ),
+                        relayLine
+                    ),
                     confirmTitle: nil,
                     isDestructive: false
                 )
             }
             return PairingDialog(
-                title: "Neuen Relay-Server übernehmen?",
-                message: message("Dieses iPhone gleicht schon mit Tresor \(pending.vaultPrefix) ab.", relayLine, ownMacWarning),
-                confirmTitle: "Relay übernehmen",
+                title: String(localized: "Use a new relay server?"),
+                message: message(
+                    String(
+                        format: String(localized: "This iPhone already syncs with vault %@."),
+                        pending.vaultPrefix
+                    ),
+                    relayLine,
+                    ownMacWarning
+                ),
+                confirmTitle: String(localized: "Use relay"),
                 isDestructive: false
             )
         }
         if pending.alreadyConnected {
-            let current = currentVault.map { " (Tresor \($0))" } ?? ""
+            let current = currentVault.map { String(format: String(localized: " (vault %@)"), $0) } ?? ""
             return PairingDialog(
-                title: "Bestehenden Sync ersetzen?",
+                title: String(localized: "Replace existing sync?"),
                 message: message(
-                    "Der bisherige Sync-Schlüssel\(current) wird ersetzt. Wörterbuch, Snippets und Standard-Meetings dieses iPhones werden künftig mit dem neuen Tresor \(pending.vaultPrefix) abgeglichen.",
+                    String(
+                        format: String(
+                            localized: "The previous sync key%@ is replaced. This iPhone's dictionary, snippets and standard meetings will sync with the new vault %@ from now on."
+                        ),
+                        current,
+                        pending.vaultPrefix
+                    ),
                     relayLine,
                     ownMacWarning
                 ),
-                confirmTitle: "Bestehenden Sync ersetzen",
+                confirmTitle: String(localized: "Replace existing sync"),
                 isDestructive: true
             )
         }
         return PairingDialog(
-            title: "Mit diesem Tresor koppeln?",
-            message: message("Tresor \(pending.vaultPrefix).", relayLine, ownMacWarning),
-            confirmTitle: "Koppeln",
+            title: String(localized: "Pair with this vault?"),
+            message: message(
+                String(format: String(localized: "Vault %@."), pending.vaultPrefix),
+                relayLine,
+                ownMacWarning
+            ),
+            confirmTitle: String(localized: "Pair"),
             isDestructive: false
         )
     }
@@ -587,7 +654,7 @@ struct TellDeviceSyncView: View {
                 Button {
                     Task { await sync.retryOldVaultWipe() }
                 } label: {
-                    SettingsLinkLabel(title: "Alten Tresor auf dem Relay leeren", icon: "arrow.clockwise")
+                    SettingsLinkLabel(title: String(localized: "Clear old vault on relay"), icon: "arrow.clockwise")
                 }
                 .buttonStyle(.plain)
                 .disabled(sync.isSyncing)
@@ -598,7 +665,7 @@ struct TellDeviceSyncView: View {
             Button {
                 showRotateConfirm = true
             } label: {
-                SettingsLinkLabel(title: "Sync-Schlüssel wechseln", icon: "arrow.triangle.2.circlepath.circle")
+                SettingsLinkLabel(title: String(localized: "Change sync key"), icon: "arrow.triangle.2.circlepath.circle")
             }
             .buttonStyle(.plain)
             .disabled(sync.isSyncing)
@@ -614,7 +681,7 @@ struct TellDeviceSyncView: View {
                             .font(.body)
                             .foregroundStyle(HexTheme.danger)
                             .frame(width: 24)
-                        Text("Vom Relay löschen")
+                        Text("Delete from relay")
                             .font(.body)
                             .foregroundStyle(HexTheme.danger)
                         Spacer()
@@ -639,7 +706,7 @@ struct TellDeviceSyncView: View {
                         .font(.body)
                         .foregroundStyle(HexTheme.danger)
                         .frame(width: 24)
-                    Text("Geräte-Sync trennen")
+                    Text("Disconnect this iPhone")
                         .font(.body)
                         .foregroundStyle(HexTheme.danger)
                     Spacer()
@@ -672,4 +739,15 @@ struct TellDeviceSyncView: View {
             in: RoundedRectangle(cornerRadius: 12, style: .continuous)
         )
     }
+}
+
+/// „Weiteres Gerät koppeln“ with its QR code: „Kopplungs-Link kopieren“ keeps clear air under it
+/// (Build 42 sat it on the card's lower edge), the code stays inside the card as it opens.
+@MainActor enum TellPairingCardLayout {
+    static let qrSize: CGFloat = 176
+    static let inset: CGFloat = 16
+    static let bottomInset: CGFloat = 20
+    /// „Gerät hinzufügen“ and the old subtitle leave at once, so they never show through the QR
+    /// code and the new subtitle while those fade in.
+    static let swap: AnyTransition = .asymmetric(insertion: .opacity, removal: .identity)
 }

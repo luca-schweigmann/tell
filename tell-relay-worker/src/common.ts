@@ -53,10 +53,18 @@ export function parseRoute(pathname: string): Route | null {
   return null;
 }
 
+const TEXT_ENCODER = new TextEncoder();
+const HEX_TABLE: readonly string[] = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, "0"));
+
+export const SECURITY_HEADERS = {
+  "cache-control": "no-store",
+  "x-content-type-options": "nosniff",
+} as const;
+
 export function json(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
     status,
-    headers: { "content-type": "application/json", "cache-control": "no-store" },
+    headers: { "content-type": "application/json", ...SECURITY_HEADERS },
   });
 }
 
@@ -74,23 +82,35 @@ export const errors = {
   methodNotAllowed: (allow: string[]) =>
     new Response(JSON.stringify({ error: "method_not_allowed" }), {
       status: 405,
-      headers: { "content-type": "application/json", allow: allow.join(", ") },
+      headers: { "content-type": "application/json", allow: allow.join(", "), ...SECURITY_HEADERS },
     }),
 };
 
+export function bytesToHex(bytes: Uint8Array): string {
+  let out = "";
+  for (let i = 0; i < bytes.length; i++) out += HEX_TABLE[bytes[i]!]!;
+  return out;
+}
+
+export function encodeUtf8(value: string): Uint8Array {
+  return TEXT_ENCODER.encode(value);
+}
+
 export async function sha256Hex(data: BufferSource): Promise<string> {
   const digest = await crypto.subtle.digest("SHA-256", data);
-  const bytes = new Uint8Array(digest);
-  let out = "";
-  for (let i = 0; i < bytes.length; i++) out += bytes[i]!.toString(16).padStart(2, "0");
-  return out;
+  return bytesToHex(new Uint8Array(digest));
 }
 
 /** Constant-time comparison of two equal-purpose strings (length leak only). */
 export function timingSafeEqualStr(a: string, b: string): boolean {
-  const enc = new TextEncoder();
-  const x = enc.encode(a);
-  const y = enc.encode(b);
+  const x = TEXT_ENCODER.encode(a);
+  const y = TEXT_ENCODER.encode(b);
+  if (x.length === y.length) {
+    const subtle = crypto.subtle as SubtleCrypto & { timingSafeEqual?: (a: BufferSource, b: BufferSource) => boolean };
+    if (typeof subtle.timingSafeEqual === "function") {
+      return subtle.timingSafeEqual(x, y);
+    }
+  }
   let diff = x.length ^ y.length;
   const n = Math.max(x.length, y.length);
   for (let i = 0; i < n; i++) diff |= (x[i] ?? 0) ^ (y[i] ?? 0);

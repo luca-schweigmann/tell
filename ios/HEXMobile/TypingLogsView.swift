@@ -15,7 +15,7 @@ struct TypingLogsView: View {
                 Section {
                     if days.isEmpty {
                         Text("No logs yet")
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(HexTheme.textMuted)
                     }
                     ForEach(days) { day in
                         row(day)
@@ -67,7 +67,7 @@ struct TypingLogsView: View {
                 Text(detail(day))
                     .font(.caption)
                     .monospacedDigit()
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(HexTheme.textMuted)
             }
             Spacer()
             Button {

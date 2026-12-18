@@ -55,6 +55,10 @@ pub trait InsertOs: Send + Sync {
     fn foreground(&self) -> Option<WindowId>;
     /// Läuft das Fenster mit höherer Integrität als Tell (UIPI blockt dann `SendInput`)?
     fn is_elevated(&self, window: WindowId) -> bool;
+    /// Sitzt der Fokus des Fensters in einem Passwortfeld? Solche Diktate werden weder gespeichert noch eingefügt.
+    fn is_password_field(&self, _window: WindowId) -> bool {
+        false
+    }
     fn type_text(&self, text: &str) -> Result<(), String>;
     /// Inhalt und Stand der Zwischenablage, beides gelesen, solange sie geöffnet ist
     fn read_clipboard(&self) -> (ClipboardContent, u32);
@@ -74,6 +78,13 @@ pub trait InsertOs: Send + Sync {
     /// Strg+V senden
     fn send_paste(&self) -> Result<(), String>;
     fn sleep(&self, d: Duration);
+    /// Gesicherten Zwischenablage-Inhalt nach `delay` wiederherstellen. Die Standard-Implementierung wartet synchron
+    /// (deterministisch in Tests); `WinOs` legt das Warten in einen eigenen Thread, damit Pille, Verlauf und nächstes
+    /// Diktat nicht 1,2 s auf das Zurückspielen warten.
+    fn schedule_restore(&self, backup: ClipboardContent, ours: ClipboardToken, delay: Duration) {
+        self.sleep(delay);
+        let _ = self.restore_clipboard(&backup, ours);
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,6 +106,8 @@ pub enum Outcome {
     /// Auf Wunsch nur abgelegt (nachgeholte Diktate werden nie in ein Fenster getippt). Der Text steht im Verlauf;
     /// `on_clipboard` sagt, ob er zusätzlich in die Zwischenablage kam.
     Stored { on_clipboard: bool },
+    /// Der Fokus sitzt inzwischen in einem Passwortfeld: weder tippen noch Zwischenablage, Text bleibt lokal gesichert.
+    PasswordField,
 }
 
 impl Outcome {
@@ -102,6 +115,7 @@ impl Outcome {
     pub fn notice(self) -> Option<&'static str> {
         let why = match self {
             Outcome::Typed | Outcome::Pasted | Outcome::Stored { .. } => return None,
+            Outcome::PasswordField => return Some(LATE_PASSWORD_FIELD_NOTICE),
             Outcome::Clipboard(b) => b,
         };
         Some(match why {
@@ -109,7 +123,7 @@ impl Outcome {
             Blocked::FocusChanged => "Das Fenster hat während der Erkennung gewechselt. Dein Text liegt in der Zwischenablage (Strg+V) und im Verlauf.",
             Blocked::NoTarget => "Gerade ist kein Eingabefenster aktiv. Dein Text liegt in der Zwischenablage (Strg+V) und im Verlauf.",
             Blocked::InputRejected => "Windows hat die Eingabe nicht angenommen. Dein Text liegt in der Zwischenablage (Strg+V) und im Verlauf.",
-            Blocked::FocusLostMidway => "Das Fenster hat beim Schreiben gewechselt, ein Teil steht schon dort. Der ganze Text liegt in der Zwischenablage (Strg+V) und im Verlauf.",
+            Blocked::FocusLostMidway => "Teilweise eingefügt: Das Fenster hat beim Schreiben gewechselt, ein Teil steht schon dort. Der ganze Text liegt in der Zwischenablage (Strg+V) und im Verlauf.",
         })
     }
 
@@ -120,7 +134,11 @@ impl Outcome {
 }
 
 /// Hinweis, wenn weder Fenster noch Zwischenablage erreichbar waren (der Text bleibt als offenes Diktat im Verlauf)
-pub const NOTICE_HISTORY_ONLY: &str = "Einfügen war nicht möglich. Dein Text ist im Verlauf gespeichert (Tray-Menü → Letztes Diktat kopieren).";
+pub const NOTICE_HISTORY_ONLY: &str = "Einfügen war nicht möglich. Dein Text ist im Verlauf gespeichert — dort auf „Kopieren“ klicken oder Infobereich → Letztes Diktat kopieren.";
+/// Hinweis bei einem Diktat in ein Passwortfeld: nichts gespeichert, nichts eingefügt.
+pub const PASSWORD_FIELD_NOTICE: &str = "Passwortfeld — nicht gespeichert";
+/// Hinweis, wenn der Fokus erst während Aufnahme/Erkennung ins Passwortfeld wechselte: lokal erhalten, nichts eingefügt.
+pub const LATE_PASSWORD_FIELD_NOTICE: &str = "Passwortfeld — nicht eingefügt und nicht in der Zwischenablage; Aufnahme und Text bleiben lokal gesichert.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Target {
@@ -130,6 +148,14 @@ pub enum Target {
     None,
     /// Nur ablegen, nichts tippen
     StoreOnly,
+    /// Nur im Verlauf sichern, auch die Zwischenablage unberührt lassen (z. B. beim Nachholen mehrerer Diktate)
+    StoreOnlyNoClipboard,
+}
+
+struct PendingPaste {
+    text: String,
+    backup: ClipboardContent,
+    token: ClipboardToken,
 }
 
 pub struct SafeInjector<O: InsertOs> {
@@ -137,8 +163,12 @@ pub struct SafeInjector<O: InsertOs> {
     restore_clipboard: bool,
     target: Mutex<Target>,
     pinned_clipboard: Mutex<Option<u32>>,
+    /// Beim Loslassen beobachtete Zwischenablage-Sequenznummer der laufenden Aufnahme
+    release_sequence: Mutex<Option<u32>>,
     last: Mutex<Option<Outcome>>,
     last_token: Mutex<Option<ClipboardToken>>,
+    /// Letzter Einfüge-Vorgang, dessen alter Inhalt noch im Hintergrund zurückgespielt wird
+    pending_paste: Mutex<Option<PendingPaste>>,
 }
 
 impl<O: InsertOs> SafeInjector<O> {
@@ -148,8 +178,10 @@ impl<O: InsertOs> SafeInjector<O> {
             restore_clipboard,
             target: Mutex::new(Target::None),
             pinned_clipboard: Mutex::new(None),
+            release_sequence: Mutex::new(None),
             last: Mutex::new(None),
             last_token: Mutex::new(None),
+            pending_paste: Mutex::new(None),
         }
     }
 
@@ -157,10 +189,35 @@ impl<O: InsertOs> SafeInjector<O> {
         &self.os
     }
 
+    /// Geht dieses Diktat in ein Passwortfeld? Dann wird es weder gespeichert noch zugestellt.
+    pub fn is_password_target(&self, target: Target) -> bool {
+        matches!(target, Target::Window(w) if self.os.is_password_field(w))
+    }
+
+    /// Sequenznummer der Zwischenablage beim Loslassen der Diktat-Taste merken: hat der Nutzer während der Erkennung
+    /// selbst kopiert, wird seine Zwischenablage weder überschrieben noch zurückgespielt.
+    pub fn remember_clipboard_sequence(&self, seen: u32) {
+        *self.release_sequence.lock().unwrap() = Some(seen);
+    }
+
+    pub fn clear_clipboard_sequence(&self) {
+        *self.release_sequence.lock().unwrap() = None;
+    }
+
+    /// Direktes „Kopieren“ aus dem Verlauf/der Pille, ohne fremde geschützte Inhalte zu überschreiben.
+    pub fn copy_text(&self, text: &str) -> bool {
+        let (content, seen) = self.os.read_clipboard();
+        if matches!(content, ClipboardContent::Other | ClipboardContent::Unavailable) {
+            return false;
+        }
+        matches!(self.os.write_clipboard(text, false, Some(seen)), Ok(Some(_)))
+    }
+
     /// Vor jeder Zustellung setzen
     pub fn arm(&self, target: Target) {
         *self.target.lock().unwrap() = target;
-        *self.pinned_clipboard.lock().unwrap() = None;
+        let pinned = self.release_sequence.lock().unwrap().take();
+        *self.pinned_clipboard.lock().unwrap() = pinned;
         *self.last.lock().unwrap() = None;
         *self.last_token.lock().unwrap() = None;
     }
@@ -180,6 +237,13 @@ impl<O: InsertOs> SafeInjector<O> {
     /// Quittung eines letzten Ablegens in der Zwischenablage (für den bedingten Rückbau im Selbsttest)
     pub fn take_clipboard_token(&self) -> Option<ClipboardToken> {
         self.last_token.lock().unwrap().take()
+    }
+
+    /// Sitzt der aktuelle Fokus (oder das Zielfenster selbst) gerade in einem Passwortfeld?
+    fn password_now(&self, target: Target) -> bool {
+        let Target::Window(wanted) = target else { return false };
+        self.os.is_password_field(wanted)
+            || self.os.foreground().is_some_and(|now| self.os.is_password_field(now))
     }
 
     fn blocked(&self, target: Target) -> Option<Blocked> {
@@ -240,6 +304,11 @@ impl<O: InsertOs> SafeInjector<O> {
     /// Text ab (nur wenn `allow_clipboard_fallback` gesetzt und die Zwischenablage frei von geschützten/neueren Inhalten ist).
     fn type_or_keep(&self, text: &str, target: Target, allow_clipboard_fallback: bool) -> Result<Outcome, InjectError> {
         for (i, batch) in typing_batches(text, TYPE_BATCH).into_iter().enumerate() {
+            // Unmittelbar vor jedem Tipp-Stück den aktuellen Feldkontext prüfen: ein Passwortfeld bekommt weder
+            // Tastatur noch Zwischenablage.
+            if self.password_now(target) {
+                return Ok(Outcome::PasswordField);
+            }
             if let Some(why) = self.blocked(target) {
                 if !allow_clipboard_fallback {
                     return Err(Self::clipboard_err("Die Zwischenablage wurde inzwischen neu belegt; der Text bleibt im Verlauf."));
@@ -250,45 +319,82 @@ impl<O: InsertOs> SafeInjector<O> {
                 if !allow_clipboard_fallback {
                     return Err(Self::clipboard_err("Tippen abgelehnt und die Zwischenablage wurde inzwischen neu belegt; der Text bleibt im Verlauf."));
                 }
-                // Ein Teil kann schon im Fenster stehen; der ganze Text bleibt im Verlauf und nach Möglichkeit in der Zwischenablage.
-                return self.keep_on_clipboard(text, Blocked::InputRejected);
+                // Ein Teil kann schon im Fenster stehen; auch ein später gescheiterter Batch wird als „Teilweise
+                // eingefügt“ gemeldet, nicht wie ein kompletter Fehlschlag des ersten Batches.
+                let why = if i > 0 { Blocked::FocusLostMidway } else { Blocked::InputRejected };
+                return self.keep_on_clipboard(text, why);
             }
         }
         Ok(Outcome::Typed)
     }
 
     fn paste(&self, text: &str, target: Target) -> Result<Outcome, InjectError> {
-        let Some((backup, seen)) = self.safe_clipboard_snapshot() else {
+        if self.password_now(target) {
+            return Ok(Outcome::PasswordField);
+        }
+        let Some((mut backup, seen)) = self.safe_clipboard_snapshot() else {
             return self.type_or_keep(text, target, true);
         };
+        // Folgt ein zweites langes Diktat, bevor der erste Hintergrund-Restore lief, liegt in der Zwischenablage noch
+        // Tells eigener Text. Dann gehört zur Sicherung der ursprüngliche Inhalt von damals, nicht das erste Diktat.
+        if let Some(pending) = self.pending_paste.lock().unwrap().as_ref() {
+            if seen == pending.token.sequence && matches!(&backup, ClipboardContent::Text(t) if *t == pending.text) {
+                backup = pending.backup.clone();
+            }
+        }
         // `transient = true` gilt immer für das vorübergehende Einfügen (kein Verlauf/Cloud-Sync).
         // `Ok(None)`: zwischen Sichern und Schreiben hat der Nutzer selbst kopiert; sein Inhalt bleibt stehen und
         // darf auch bei einem späteren Tipp-Fehler nicht mehr überschrieben werden.
         let Ok(Some(ours)) = self.os.write_clipboard(text, true, Some(seen)) else {
             return self.type_or_keep(text, target, false);
         };
+        // Unmittelbar vor Strg+V erneut den aktuellen Feldkontext prüfen. Ist der Fokus inzwischen in einem
+        // Passwortfeld, bleibt seine Zwischenablage unberührt (unser transienter Text wird zurückgenommen).
+        if self.password_now(target) {
+            let _ = self.os.restore_clipboard(&backup, ours);
+            return Ok(Outcome::PasswordField);
+        }
         // Das Schreiben hat gedauert: Strg+V geht nur hinaus, wenn das Zielfenster jetzt noch vorn ist.
         if let Some(why) = self.blocked(target) {
             return self.promote_or_leave(text, ours, why);
         }
+        // Direkt vor Strg+V noch einmal die Clipboard-Sequenznummer prüfen: hat der Nutzer inzwischen etwas kopiert,
+        // wird nicht eingefügt und seine Zwischenablage bleibt unangetastet (der Text steht im Verlauf).
+        let (_, current_sequence) = self.os.read_clipboard();
+        if current_sequence != ours.sequence {
+            return Err(Self::clipboard_err(
+                "Die Zwischenablage hat sich zwischen Schreiben und Einfügen geändert; der Text bleibt im Verlauf.",
+            ));
+        }
         if self.os.send_paste().is_err() {
             return self.promote_or_leave(text, ours, Blocked::InputRejected);
         }
-        self.os.sleep(PASTE_SETTLE);
         if self.restore_clipboard {
-            let _ = self.os.restore_clipboard(&backup, ours);
+            *self.pending_paste.lock().unwrap() = Some(PendingPaste {
+                text: text.to_string(),
+                backup: backup.clone(),
+                token: ours,
+            });
+            self.os.schedule_restore(backup, ours, PASTE_SETTLE);
         }
         Ok(Outcome::Pasted)
     }
 
     fn deliver(&self, text: &str) -> Result<Outcome, InjectError> {
         let target = *self.target.lock().unwrap();
+        if target == Target::StoreOnlyNoClipboard {
+            return Ok(Outcome::Stored { on_clipboard: false });
+        }
         if target == Target::StoreOnly {
             let on_clipboard = match self.safe_clipboard_snapshot() {
                 Some((_, seen)) => matches!(self.os.write_clipboard(text, false, Some(seen)), Ok(Some(_))),
                 None => false,
             };
             return Ok(Outcome::Stored { on_clipboard });
+        }
+        // Späterer Wechsel ins Passwortfeld: keine automatische Eingabe, keine Zwischenablage, Text bleibt im Verlauf.
+        if self.password_now(target) {
+            return Ok(Outcome::PasswordField);
         }
         if let Some(why) = self.blocked(target) {
             return self.keep_on_clipboard(text, why);
@@ -368,6 +474,7 @@ pub mod fake {
     pub struct State {
         pub foreground: Option<WindowId>,
         pub elevated: Vec<WindowId>,
+        pub password_fields: Vec<WindowId>,
         pub clipboard: Option<ClipboardContent>,
         pub sequence: u32,
         pub mark: Option<u32>,
@@ -376,6 +483,8 @@ pub mod fake {
         pub pastes: Vec<String>,
         pub transient_writes: usize,
         pub fail_type: bool,
+        /// Nach so vielen erfolgreichen Tipp-Stücken scheitert `type_text`
+        pub fail_type_after: Option<usize>,
         pub fail_paste: bool,
         pub fail_clipboard_write: bool,
         /// Simuliert einen Nutzer, der während der Wartezeit selbst etwas kopiert
@@ -412,9 +521,12 @@ pub mod fake {
         fn is_elevated(&self, w: WindowId) -> bool {
             self.0.lock().unwrap().elevated.contains(&w)
         }
+        fn is_password_field(&self, w: WindowId) -> bool {
+            self.0.lock().unwrap().password_fields.contains(&w)
+        }
         fn type_text(&self, text: &str) -> Result<(), String> {
             let mut s = self.0.lock().unwrap();
-            if s.fail_type {
+            if s.fail_type || s.fail_type_after.is_some_and(|n| s.typed.len() >= n) {
                 return Err("SendInput lieferte 0".into());
             }
             s.typed.push(text.to_string());
@@ -851,6 +963,24 @@ mod tests {
     }
 
     #[test]
+    fn password_fields_are_recognized_and_mocks_default_to_false() {
+        let normal = FakeOs::with(|s| s.foreground = Some(5));
+        let inj = SafeInjector::new(normal, true);
+        assert!(!inj.is_password_target(Target::Window(5)));
+        assert!(!inj.is_password_target(Target::StoreOnly));
+
+        let secret = FakeOs::with(|s| {
+            s.foreground = Some(5);
+            s.password_fields = vec![5];
+        });
+        let inj = SafeInjector::new(secret, true);
+        assert!(inj.is_password_target(Target::Window(5)));
+        assert!(!inj.is_password_target(Target::Window(6)));
+        assert!(!inj.is_password_target(Target::StoreOnly));
+        assert_eq!(PASSWORD_FIELD_NOTICE, "Passwortfeld — nicht gespeichert");
+    }
+
+    #[test]
     fn integrity_levels() {
         const MEDIUM: u32 = 0x2000;
         const HIGH: u32 = 0x3000;
@@ -901,6 +1031,22 @@ mod tests {
     }
 
     #[test]
+    fn copy_after_write_before_ctrl_v_is_not_pasted_and_stays_untouched() {
+        let text = long_text();
+        let os = FakeOs::with(|s| {
+            s.foreground = Some(7);
+            s.clipboard = Some(ClipboardContent::Text("alt".into()));
+            s.copy_after_write = Some(ClipboardContent::Text("neu vom Nutzer".into()));
+        });
+        let (inj, r) = run(os, Target::Window(7), &text, true);
+        assert!(r.is_err(), "fremder Inhalt wird nicht eingefügt, Text bleibt im Verlauf");
+        let s = inj.os().0.lock().unwrap();
+        assert!(s.pastes.is_empty(), "kein Strg+V mit neuerem Nutzer-Inhalt");
+        assert!(s.typed.is_empty());
+        assert_eq!(s.clipboard, Some(ClipboardContent::Text("neu vom Nutzer".into())));
+    }
+
+    #[test]
     fn fallback_write_never_overwrites_copy_that_arrived_after_read() {
         let os = FakeOs::with(|s| {
             s.foreground = Some(9);
@@ -947,5 +1093,191 @@ mod tests {
         let (inj, r) = run(os, Target::Window(7), &text, true);
         assert!(r.is_err(), "Text bleibt im Verlauf statt die neuere Nutzer-Kopie zu überschreiben");
         assert_eq!(inj.os().clipboard(), ClipboardContent::Text("neu vom Nutzer".into()));
+    }
+
+    struct CountingSleepOs {
+        inner: FakeOs,
+        sleeps: Mutex<Vec<Duration>>,
+        scheduled: Mutex<Vec<Duration>>,
+    }
+
+    impl InsertOs for CountingSleepOs {
+        fn foreground(&self) -> Option<WindowId> { self.inner.foreground() }
+        fn is_elevated(&self, w: WindowId) -> bool { self.inner.is_elevated(w) }
+        fn type_text(&self, text: &str) -> Result<(), String> { self.inner.type_text(text) }
+        fn read_clipboard(&self) -> (ClipboardContent, u32) { self.inner.read_clipboard() }
+        fn write_clipboard(&self, text: &str, transient: bool, unchanged_since: Option<u32>) -> Result<Option<ClipboardToken>, String> {
+            self.inner.write_clipboard(text, transient, unchanged_since)
+        }
+        fn promote_clipboard(&self, text: &str, ours: ClipboardToken) -> Result<Option<ClipboardToken>, String> {
+            self.inner.promote_clipboard(text, ours)
+        }
+        fn restore_clipboard(&self, backup: &ClipboardContent, ours: ClipboardToken) -> Result<bool, String> {
+            self.inner.restore_clipboard(backup, ours)
+        }
+        fn send_paste(&self) -> Result<(), String> { self.inner.send_paste() }
+        fn sleep(&self, d: Duration) {
+            self.sleeps.lock().unwrap().push(d);
+            self.inner.sleep(d);
+        }
+        fn schedule_restore(&self, backup: ClipboardContent, ours: ClipboardToken, delay: Duration) {
+            self.scheduled.lock().unwrap().push(delay);
+            let _ = self.restore_clipboard(&backup, ours);
+        }
+    }
+
+    #[test]
+    fn paste_without_restore_clipboard_skips_settle_sleep() {
+        let os = CountingSleepOs {
+            inner: FakeOs::with(|s| {
+                s.foreground = Some(7);
+                s.clipboard = Some(ClipboardContent::Text("alt".into()));
+            }),
+            sleeps: Mutex::default(),
+            scheduled: Mutex::default(),
+        };
+        let inj = SafeInjector::new(os, false);
+        inj.arm(Target::Window(7));
+        inj.insert(&long_text()).unwrap();
+        assert_eq!(inj.take_outcome(), Some(Outcome::Pasted));
+        assert!(inj.os().sleeps.lock().unwrap().is_empty(), "ohne Restore keine 1,2-s-Wartezeit");
+        assert!(inj.os().scheduled.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn paste_with_restore_clipboard_delegates_to_schedule_restore_without_blocking_sleep() {
+        let os = CountingSleepOs {
+            inner: FakeOs::with(|s| {
+                s.foreground = Some(7);
+                s.clipboard = Some(ClipboardContent::Text("alt".into()));
+            }),
+            sleeps: Mutex::default(),
+            scheduled: Mutex::default(),
+        };
+        let inj = SafeInjector::new(os, true);
+        inj.arm(Target::Window(7));
+        inj.insert(&long_text()).unwrap();
+        assert_eq!(inj.take_outcome(), Some(Outcome::Pasted));
+        assert!(inj.os().sleeps.lock().unwrap().is_empty(), "blockierendes sleep entfällt");
+        assert_eq!(*inj.os().scheduled.lock().unwrap(), vec![PASTE_SETTLE]);
+        assert_eq!(inj.os().inner.clipboard(), ClipboardContent::Text("alt".into()));
+    }
+
+    struct DeferredRestoreOs {
+        inner: FakeOs,
+        pending: Mutex<Vec<(ClipboardContent, ClipboardToken)>>,
+    }
+
+    impl InsertOs for DeferredRestoreOs {
+        fn foreground(&self) -> Option<WindowId> { self.inner.foreground() }
+        fn is_elevated(&self, w: WindowId) -> bool { self.inner.is_elevated(w) }
+        fn type_text(&self, text: &str) -> Result<(), String> { self.inner.type_text(text) }
+        fn read_clipboard(&self) -> (ClipboardContent, u32) { self.inner.read_clipboard() }
+        fn write_clipboard(&self, text: &str, transient: bool, unchanged_since: Option<u32>) -> Result<Option<ClipboardToken>, String> {
+            self.inner.write_clipboard(text, transient, unchanged_since)
+        }
+        fn promote_clipboard(&self, text: &str, ours: ClipboardToken) -> Result<Option<ClipboardToken>, String> {
+            self.inner.promote_clipboard(text, ours)
+        }
+        fn restore_clipboard(&self, backup: &ClipboardContent, ours: ClipboardToken) -> Result<bool, String> {
+            self.inner.restore_clipboard(backup, ours)
+        }
+        fn send_paste(&self) -> Result<(), String> { self.inner.send_paste() }
+        fn sleep(&self, d: Duration) { self.inner.sleep(d) }
+        fn schedule_restore(&self, backup: ClipboardContent, ours: ClipboardToken, _delay: Duration) {
+            self.pending.lock().unwrap().push((backup, ours));
+        }
+    }
+
+    #[test]
+    fn second_paste_before_background_restore_still_restores_the_users_original_clipboard() {
+        let os = DeferredRestoreOs {
+            inner: FakeOs::with(|s| {
+                s.foreground = Some(7);
+                s.clipboard = Some(ClipboardContent::Text("ursprünglich".into()));
+            }),
+            pending: Mutex::default(),
+        };
+        let inj = SafeInjector::new(os, true);
+        let (first, second) = (long_text(), format!("Zweiter Text: {}", long_text()));
+        inj.arm(Target::Window(7));
+        inj.insert(&first).unwrap();
+        inj.arm(Target::Window(7));
+        inj.insert(&second).unwrap();
+        assert_eq!(inj.os().inner.0.lock().unwrap().pastes, vec![first, second]);
+        // Beide Hintergrund-Restores kommen erst jetzt dran: der erste ist überholt, der zweite muss den Ursprung zurückspielen.
+        let pending = std::mem::take(&mut *inj.os().pending.lock().unwrap());
+        assert_eq!(pending.len(), 2);
+        for (backup, ours) in pending {
+            let _ = inj.os().inner.restore_clipboard(&backup, ours);
+        }
+        assert_eq!(inj.os().inner.clipboard(), ClipboardContent::Text("ursprünglich".into()));
+    }
+
+    #[test]
+    fn password_focus_switch_never_types_or_touches_the_clipboard() {
+        let text = format!("{UMLAUTS} ").repeat(5);
+        for restore in [false, true] {
+            let os = FakeOs::with(|s| {
+                s.foreground = Some(7);
+                s.password_fields = vec![7];
+                s.clipboard = Some(ClipboardContent::Text("meins".into()));
+            });
+            let inj = SafeInjector::new(os, restore);
+            inj.arm(Target::Window(7));
+            assert!(inj.insert(&text).is_ok());
+            assert_eq!(inj.take_outcome(), Some(Outcome::PasswordField));
+            let s = inj.os().0.lock().unwrap();
+            assert!(s.typed.is_empty() && s.pastes.is_empty());
+            assert_eq!(s.clipboard, Some(ClipboardContent::Text("meins".into())));
+            assert_eq!(s.sequence, 0, "Zwischenablage bleibt unberührt");
+            drop(s);
+            assert!(inj.take_outcome().is_none());
+            assert!(Outcome::PasswordField.notice().unwrap().contains("lokal gesichert"));
+        }
+    }
+
+    #[test]
+    fn user_copy_during_recognition_is_never_overwritten_and_direct_copy_is_offered() {
+        let os = FakeOs::with(|s| {
+            s.foreground = Some(5);
+            s.clipboard = Some(ClipboardContent::Text("alt".into()));
+        });
+        let inj = SafeInjector::new(os, true);
+        inj.remember_clipboard_sequence(0);
+        inj.arm(Target::Window(7));
+        // Während der Erkennung: Fokus wechselt und der Nutzer kopiert selbst.
+        {
+            let mut s = inj.os().0.lock().unwrap();
+            s.foreground = Some(8);
+            s.clipboard = Some(ClipboardContent::Text("vom Nutzer".into()));
+            s.sequence = 1;
+        }
+        let err = inj.insert("Kurzer Diktattext").unwrap_err();
+        assert!(err.to_string().contains("bleibt unverändert"), "{err}");
+        assert_eq!(inj.os().clipboard(), ClipboardContent::Text("vom Nutzer".into()));
+        assert_eq!(inj.os().0.lock().unwrap().sequence, 1, "kein keep_on_clipboard Überschreiben");
+        assert!(NOTICE_HISTORY_ONLY.contains("Kopieren"));
+
+        // Späteres direktes „Kopieren“ schreibt den Text, ohne fremden Inhalt zu verlieren.
+        assert!(inj.copy_text("Kurzer Diktattext"));
+        assert_eq!(inj.os().clipboard(), ClipboardContent::Text("Kurzer Diktattext".into()));
+    }
+
+    #[test]
+    fn failed_later_typing_batch_is_reported_as_partly_inserted() {
+        let text = "a".repeat(TYPE_BATCH * 2 + 7);
+        let os = FakeOs::with(|s| {
+            s.foreground = Some(7);
+            s.fail_type_after = Some(1);
+        });
+        let (inj, r) = run(os, Target::Window(7), &text, true);
+        assert!(r.is_ok());
+        assert_eq!(inj.take_outcome(), Some(Outcome::Clipboard(Blocked::FocusLostMidway)));
+        let notice = Outcome::Clipboard(Blocked::FocusLostMidway).notice().unwrap();
+        assert!(notice.starts_with("Teilweise eingefügt") && notice.contains("ein Teil steht schon dort"), "{notice}");
+        let s = inj.os().0.lock().unwrap();
+        assert_eq!(s.typed.len(), 1);
+        assert_eq!(s.clipboard, Some(ClipboardContent::Text(text)));
     }
 }

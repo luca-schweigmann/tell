@@ -10,6 +10,7 @@ nonisolated enum AccentCatalog {
         "-": ["-", "–", "—", "•"],
         "/": ["/", "\\"],
         "$": ["$", "₩", "£", "¢", "€", "¥", "₽"],
+        "€": ["€", "$", "£", "¥", "CHF", "¢"],
         "\"": ["\"", "”", "“", "„", "»", "«"],
         ".": [".", "…"],
         "?": ["?", "¿"],
@@ -20,14 +21,28 @@ nonisolated enum AccentCatalog {
         "=": ["=", "≠", "≈"],
     ]
 
+    /// Domain suffixes offered on long-pressing `.` in URL, email, and web search fields.
+    static func domainSuffixes(for language: KeyboardLanguage) -> [String] {
+        switch language {
+        case .german:
+            [".de", ".com", ".net", ".org", ".eu"]
+        case .english:
+            [".com", ".org", ".net", ".de", ".io"]
+        }
+    }
+
     /// The options for a held key, base first; nil when it holds nothing.
     static func options(
         for base: String,
         uppercase: Bool,
         language: KeyboardLanguage = .english,
-        letters: KeyboardLetterLayout? = nil
+        letters: KeyboardLetterLayout? = nil,
+        field: KeyboardFieldKind = .text
     ) -> [String]? {
         let key = base.lowercased()
+        if key == ".", field.offersDomainSuffixes {
+            return domainSuffixes(for: language)
+        }
         guard let list = language.letterHolds(on: language.offered(letters))[key] ?? language.symbolHolds[key] ?? symbols[key] else {
             return nil
         }
@@ -44,9 +59,10 @@ nonisolated enum AccentCatalog {
         for base: String,
         uppercase: Bool,
         language: KeyboardLanguage = .english,
-        letters: KeyboardLetterLayout? = nil
+        letters: KeyboardLetterLayout? = nil,
+        field: KeyboardFieldKind = .text
     ) -> String? {
-        guard let options = options(for: base, uppercase: uppercase, language: language, letters: letters) else {
+        guard let options = options(for: base, uppercase: uppercase, language: language, letters: letters, field: field) else {
             return nil
         }
         if let preferred = language.quickAccentPrimaries[base.lowercased()] {
@@ -102,9 +118,20 @@ nonisolated enum AccentCatalog {
         "=": "≈ ≠ =",
     ]
 
-    /// English's arrangement; German's callouts open from the key.
+    /// German's long-vowel callouts, left to right as Apple's keyboard shows them.
+    private static let germanOrder: [String: String] = [
+        "a": "à á â a æ ã å ā",
+        "o": "ô ò ó o õ œ ø ō",
+        "u": "û ù u ú ū",
+        "e": "é è ê e ë ė",
+    ]
+
+    /// English's and German's arrangements; other callouts open from the key.
     private static func displayOrder(for language: KeyboardLanguage) -> [String: String] {
-        language == .english ? englishOrder : [:]
+        switch language {
+        case .english: englishOrder
+        case .german: germanOrder
+        }
     }
 
     /// The options in the system keyboard's arrangement, when it's known for this key and
@@ -113,11 +140,13 @@ nonisolated enum AccentCatalog {
         for base: String,
         uppercase: Bool,
         language: KeyboardLanguage = .english,
-        letters: KeyboardLetterLayout? = nil
+        letters: KeyboardLetterLayout? = nil,
+        field: KeyboardFieldKind = .text
     ) -> AccentArrangement? {
         let key = base.lowercased()
+        if key == ".", field.offersDomainSuffixes { return nil }
         guard let order = displayOrder(for: language)[key],
-              let options = options(for: key, uppercase: false, language: language, letters: letters) else { return nil }
+              let options = options(for: key, uppercase: false, language: language, letters: letters, field: field) else { return nil }
         let rows = order.split(separator: "|").map { $0.split(separator: " ").map(String.init) }
         let all = rows.flatMap { $0 }
         guard all.count == options.count, Set(all) == Set(options) else { return nil }
@@ -144,14 +173,17 @@ nonisolated struct AccentArrangement: Equatable, Sendable {
 /// a third-party keyboard (Apple's rises into the app): it starts at the keyboard's top instead.
 nonisolated struct AccentMenu: Equatable, Sendable {
     static let cellHeight: CGFloat = 47
-    static let padding: CGFloat = 10.5
+    static let padding: CGFloat = 12
     static let verticalPadding: CGFloat = 10.35
     static let verticalGap: CGFloat = 3
     static let cellGrowth: CGFloat = 4
-    static let sideInset: CGFloat = 6.67
+    static let minimumSingleCharCellWidth: CGFloat = 34
+    static let sideInset: CGFloat = 8
+    static let topInset: CGFloat = 2
     static let cornerRadius: CGFloat = 20.8
-    static let highlightInset: CGFloat = 1.15
-    static let highlightRadius: CGFloat = 6.3
+    static let highlightInset: CGFloat = 1.5
+    static let highlightVerticalInset: CGFloat = 1.5
+    static let highlightRadius: CGFloat = 10
     /// The skin-tone picker's geometry (`buildFixed`).
     static let fixedCellHeight: CGFloat = 44
     static let fixedPadding: CGFloat = 4
@@ -199,11 +231,14 @@ nonisolated struct AccentMenu: Equatable, Sendable {
         cellWidth: CGFloat? = nil,
         cellHeight: CGFloat = AccentMenu.cellHeight
     ) -> AccentMenu {
-        let minX = horizontalInset + min(sideInset, max(1, keyFrame.minX - horizontalInset))
-        let maxX = max(minX + 60, layoutWidth - horizontalInset - min(sideInset, max(1, layoutWidth - horizontalInset - keyFrame.maxX)))
+        let minX = horizontalInset + sideInset
+        let maxX = max(minX + 60, layoutWidth - horizontalInset - sideInset)
         let columns = CGFloat(max(1, arrangement.rows.map(\.count).max() ?? 1))
         let rowCount = CGFloat(max(1, arrangement.rows.count))
-        let fullCell = cellWidth ?? keyFrame.width + cellGrowth
+        let maxOptionLength = arrangement.rows.flatMap { $0 }.map(\.count).max() ?? 1
+        let baseCell = cellWidth ?? max(keyFrame.width + cellGrowth, minimumSingleCharCellWidth)
+        let multiCharIdealWidth: CGFloat = CGFloat(maxOptionLength) * 12 + 18
+        let fullCell = maxOptionLength > 1 ? max(baseCell, multiCharIdealWidth) : baseCell
         let cellW = min(fullCell, (maxX - minX - 2 * padding) / columns)
         let bubbleW = columns * cellW + 2 * padding
         let bubbleH = rowCount * cellHeight + 2 * verticalPadding
@@ -211,7 +246,7 @@ nonisolated struct AccentMenu: Equatable, Sendable {
         let baseOffset = padding + (CGFloat(arrangement.baseColumn) + 0.5) * cellW
         var bubbleX = keyFrame.midX - baseOffset
         bubbleX = max(minX, min(maxX - bubbleW, bubbleX))
-        let bubbleY = max(0, keyFrame.minY - verticalGap - bubbleH)
+        let bubbleY = max(topInset, keyFrame.minY - verticalGap - bubbleH)
         let bubbleFrame = CGRect(x: bubbleX, y: bubbleY, width: bubbleW, height: bubbleH)
 
         var options: [String] = []
@@ -346,8 +381,24 @@ final class AccentCalloutView: UIView {
         setNeedsDisplay()
     }
 
-    /// Apple's options are 21.5 pt, selected or not.
+    /// Single-character options are 21.5 pt; multi-character options (`.de`, `.com`, `CHF`) use a
+    /// compact 17.5 pt size and shrink gracefully if a cell is narrower than the label.
     static let font = UIFont.systemFont(ofSize: 21.5, weight: .regular)
+    static let multiCharFontSize: CGFloat = 17.5
+
+    static func optionFont(for option: String, in cellWidth: CGFloat, selected: Bool) -> UIFont {
+        let weight: UIFont.Weight = selected ? .semibold : .regular
+        let baseSize: CGFloat = option.count > 1 ? multiCharFontSize : 21.5
+        let maxWidth = max(12, cellWidth - 8)
+        var size = baseSize
+        var font = UIFont.systemFont(ofSize: size, weight: weight)
+        let measured = (option as NSString).size(withAttributes: [.font: font]).width
+        if measured > maxWidth, measured > 0 {
+            size = max(12, (size * (maxWidth / measured)).rounded(.down))
+            font = UIFont.systemFont(ofSize: size, weight: weight)
+        }
+        return font
+    }
 
     override func draw(_ rect: CGRect) {
         guard let menu, let context = UIGraphicsGetCurrentContext() else { return }
@@ -379,11 +430,20 @@ final class AccentCalloutView: UIView {
             context.restoreGState()
         }
 
+        let scale = max(1, traitCollection.displayScale)
+        context.saveGState()
+        context.addPath(pill.cgPath)
+        context.setLineWidth(1 / scale)
+        context.setStrokeColor(palette.popupBorder.cgColor)
+        context.strokePath()
+        context.restoreGState()
+
         for (idx, option) in menu.options.enumerated() {
             let cell = menu.cellFrames[idx]
-            if idx == menu.selectedIndex {
+            let isSelected = idx == menu.selectedIndex
+            if isSelected {
                 let highlight = UIBezierPath(
-                    roundedRect: cell.insetBy(dx: AccentMenu.highlightInset, dy: 0),
+                    roundedRect: cell.insetBy(dx: AccentMenu.highlightInset, dy: AccentMenu.highlightVerticalInset),
                     cornerRadius: AccentMenu.highlightRadius
                 )
                 context.saveGState()
@@ -392,7 +452,10 @@ final class AccentCalloutView: UIView {
                 context.fillPath()
                 context.restoreGState()
             }
-            let attributes: [NSAttributedString.Key: Any] = [.font: Self.font, .foregroundColor: palette.keyText]
+            let attributes: [NSAttributedString.Key: Any] = [
+                .font: Self.optionFont(for: option, in: cell.width, selected: isSelected),
+                .foregroundColor: palette.keyText,
+            ]
             let size = (option as NSString).size(withAttributes: attributes)
             (option as NSString).draw(
                 at: CGPoint(x: cell.midX - size.width / 2, y: cell.midY - size.height / 2),
@@ -435,13 +498,13 @@ final class AccentCalloutView: UIView {
                 context.saveGState()
                 let highlight = UIBezierPath(roundedRect: cell.insetBy(dx: 1.5, dy: 2), cornerRadius: 8)
                 context.addPath(highlight.cgPath)
-                context.setFillColor(palette.actionFill.cgColor)
+                context.setFillColor(palette.accentSelectFill.cgColor)
                 context.fillPath()
                 context.restoreGState()
             }
             let attributes: [NSAttributedString.Key: Any] = [
                 .font: UIFont.systemFont(ofSize: optionFontSize, weight: isSelected ? .medium : .regular),
-                .foregroundColor: isSelected ? UIColor.white : palette.textBase,
+                .foregroundColor: isSelected ? palette.keyText : palette.textBase,
             ]
             let size = (option as NSString).size(withAttributes: attributes)
             (option as NSString).draw(

@@ -535,7 +535,7 @@ fn postprocess_contract() {
 
 // MARK: transcribe, recover
 
-#[cfg(not(feature = "sherpa"))]
+#[cfg(not(any(feature = "sherpa", feature = "cohere-onnx")))]
 #[test]
 fn transcribe_without_feature_is_a_clear_error() {
     let home = tempfile::tempdir().unwrap();
@@ -698,7 +698,7 @@ fn selfcheck_reports_engine_and_recordings() {
     let home = tempfile::tempdir().unwrap();
     let v = ok_json(&linux_ctx(home.path()), &["selfcheck", "--json"]);
     assert_eq!(v["recordings_writable"], true);
-    assert_eq!(v["engine_built"], cfg!(feature = "sherpa"));
+    assert_eq!(v["engine_built"], cfg!(any(feature = "sherpa", feature = "cohere-onnx")));
     // Release-Bauten ohne Erkennung bestehen nicht; das prüft die Startprüfung der gebauten Binärdatei (Updater-Tests, e2e.sh)
 }
 

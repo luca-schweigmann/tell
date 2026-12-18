@@ -165,7 +165,7 @@ enum LatencyGate {
             kind = "treffer"
             wait = max(0, r.readyAt - tUp) * 1000
             let a0 = Date()
-            _ = SpeechGate.pre(LocalSTT.floats(Array(pcm[..<finalCut])))   // die Pipeline prüft den Clip wie immer
+            _ = SpeechGate.pre(Array(pcm[..<finalCut]))   // die Pipeline prüft den Clip wie immer
             (afterText, _) = await polish(r.out.text, polisher)
             after = wait + Date().timeIntervalSince(a0) * 1000
             // Beweis „derselbe Aufruf“: regulärer Einzeldurchgang auf demselben Schnitt (nicht gemessen)

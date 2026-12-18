@@ -100,6 +100,8 @@ final class MeetingsController: ObservableObject {
     }
     @Published private(set) var summary: MeetingSummary?
     @Published private(set) var summarizing = false
+    /// Bindet laufende Zusammenfassungen an Meeting und Revision; ein Wechsel verwirft späte Antworten.
+    private var summaryGeneration = 0
     @Published var tab: Tab = .notes
     @Published var drawer: Drawer?
     /// Transkript-Schublade offen (alter Name, gleiche Bedeutung)
@@ -226,6 +228,9 @@ final class MeetingsController: ObservableObject {
 
     // MARK: Laufende Aufnahme
     private var capture: (any MeetingCapture)?
+    private var micDictationGate: MeetingDictationGate?
+    /// Token eines laufenden Diktats: startet ein Meeting währenddessen, ist seine Mikrofonspur sofort still.
+    private var dictationExclusionToken: Int?
     private var micBuffer: MemoryOnlyAudioBuffer?
     private var systemBuffer: MemoryOnlyAudioBuffer?
     private var spools: [ConsentAudioSink] = []
@@ -256,6 +261,10 @@ final class MeetingsController: ObservableObject {
     /// weggeklickte oder schon mitgeschriebene Termine (je Termin-ID nie zweimal)
     private var dismissedEvents: Set<String> = []
     private var detectionTimer: Timer?
+    private var callDetectionActive = false
+    private var currentDetectionInterval: TimeInterval = CallDetectionCadence.idleInterval
+    private var lastDetectionPollUptime: Double = -.infinity
+    private var callDetectionObservers: [any NSObjectProtocol] = []
     private var detecting = false
     private var swaps = HotSwapTracker()
     private var watchdogTicks = 0
@@ -366,7 +375,7 @@ final class MeetingsController: ObservableObject {
         let held = (try? c.heldFromMirroring()) ?? Set(upserted)
         for id in upserted where id != busy && MeetingID.isSafe(id) && !held.contains(id) {
             guard let m = try? meetingDatabase.meeting(id), journalWriter.saveNow(m, archive: archiveStore) else { continue }
-            if meeting?.id == id, screen == .document { open(m) }
+            if meeting?.id == id, screen == .document, !finishing { open(m) }
         }
         reloadArchive()
     }
@@ -380,6 +389,17 @@ final class MeetingsController: ObservableObject {
     }
     private var draft: Draft?
 
+    /// Jede Erkennungsgeneration gehört zu genau einer Aufnahme; späte Antworten landen nie in einem anderen Meeting.
+    private var recognitionGeneration = 0
+    /// Während des Abschlusses bleibt das Meeting fest; ein Deep-Link auf B öffnet erst danach.
+    static let finishingNotice = "Das Meeting wird noch abgeschlossen. Gleich kannst du öffnen."
+
+    private func clearSummary() {
+        summaryGeneration += 1
+        summary = nil
+        summarizing = false
+    }
+
     private func keepDraft() {
         guard let m = meeting, session.phase == .idle else { return }
         let empty = m.title.isEmpty && notes.allSatisfy { $0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
@@ -388,6 +408,7 @@ final class MeetingsController: ObservableObject {
 
     /// Knopf „Neues Meeting“: Eine angefangene Vorbereitung geht weiter, statt still zu verschwinden.
     func newMeetingOrDraft() {
+        guard !finishing else { problem = Self.finishingNotice; return }
         newMeeting()
         guard !isRecording, let d = draft else { return }
         draft = nil
@@ -400,7 +421,11 @@ final class MeetingsController: ObservableObject {
     }
 
     func newMeeting() {
-        guard !isRecording else { screen = .document; return }
+        guard !isRecording, !finishing else {
+            if finishing { problem = Self.finishingNotice }
+            if isRecording { screen = .document }
+            return
+        }
         cancelRetranscribe()
         keepDraft()
         let p = AgentPrivacyStore().load().deviceOnly && !profile.isLocalOnly ? MeetingPrivacyProfile.kunde : profile
@@ -408,7 +433,7 @@ final class MeetingsController: ObservableObject {
         meeting = Meeting(id: Self.makeID(), title: "", startedAt: now(), profile: p, consent: .memoryOnly,
                           owner: owner, attendees: [owner])
         session = MeetingSessionState()
-        summary = nil
+        clearSummary()
         focusedSegment = nil
         followUp = nil
         drawer = nil
@@ -428,10 +453,14 @@ final class MeetingsController: ObservableObject {
     }
 
     func open(_ m: Meeting) {
-        guard !isRecording else { return }
+        guard !isRecording, !finishing else {
+            if finishing { problem = Self.finishingNotice }
+            return
+        }
         if retranscribingMeetingID != m.id { cancelRetranscribe() }
         keepDraft()
         meeting = m
+        clearSummary()
         focusedSegment = nil
         followUp = nil
         drawer = nil
@@ -462,6 +491,7 @@ final class MeetingsController: ObservableObject {
     /// `commit`, sonst bleibt das Meeting offen und „Erneut sichern“ sichtbar.
     func showList() {
         guard !isRecording else { return }
+        if finishing { problem = Self.finishingNotice; return }
         if let m = meeting, isFinished {
             if saveFailed || dirtySince != nil || inFlightSince != nil {
                 guard commit() else { holdUnsaved(Self.leaveUnsavedNotice); return }
@@ -519,7 +549,7 @@ final class MeetingsController: ObservableObject {
         meeting = nil
         audioAvailable = false; audioSummary = .none; videoInfo = nil
         session = MeetingSessionState()
-        summary = nil
+        clearSummary()
         focusedSegment = nil
         followUp = nil
         drawer = nil
@@ -660,6 +690,10 @@ final class MeetingsController: ObservableObject {
     /// `channel` braucht nur „Mit Audio“: wie die anderen zugestimmt haben.
     @discardableResult
     func start(consentChannel channel: ConsentRecord.Channel? = nil) -> Bool {
+        guard !finishing else {
+            problem = Self.finishingNotice
+            return false
+        }
         cancelRetranscribe()
         if meeting == nil || isFinished { newMeeting() }
         guard var m = meeting, !isRecording else { return false }
@@ -721,7 +755,10 @@ final class MeetingsController: ObservableObject {
             }
         }
         micLevel.reset(); systemLevel.reset()
-        micSink = MeteredSink(MeetingLevelTap(micSink, level: micLevel, clock: monotonic), meter: mMeter, clock: monotonic)
+        let micGate = MeetingDictationGate(micSink)
+        if let token = dictationExclusionToken { micGate.begin(token) }
+        micDictationGate = micGate
+        micSink = MeteredSink(MeetingLevelTap(micGate, level: micLevel, clock: monotonic), meter: mMeter, clock: monotonic)
         systemSink = MeteredSink(MeetingLevelTap(systemSink, level: systemLevel, clock: monotonic), meter: sMeter, clock: monotonic)
         m.consent = consent
         m.startedAt = now()
@@ -749,6 +786,7 @@ final class MeetingsController: ObservableObject {
             try cap.start(session: s)
         } catch {
             discardSpools()
+            micDictationGate = nil
             problem = Self.describe(error)
             do { try journalWriter.exclusive { try archiveStore.remove(m.id) } }
             catch {
@@ -757,6 +795,8 @@ final class MeetingsController: ObservableObject {
             }
             return false
         }
+        recognitionGeneration += 1
+        recognizing = [:]
         meeting = m
         session = s
         capture = cap
@@ -820,6 +860,7 @@ final class MeetingsController: ObservableObject {
     /// Titel und Teilnehmer vor.
     func startFromSuggestion() {
         guard !isRecording else { onOpenWindow(); return }
+        guard !finishing else { problem = Self.finishingNotice; onOpenWindow(); return }
         let event = suggestion?.event
         newMeeting()
         if let event {
@@ -871,6 +912,19 @@ final class MeetingsController: ObservableObject {
         markDirty()
     }
 
+    /// „Leave dictation out of meetings“: blendet die Mikrofonspur für genau dieses Diktat aus (gleiche Sample-Länge,
+    /// nur Nullen). Das Token verhindert, dass ein verspätetes Ende ein neueres Diktat wieder hörbar macht.
+    func beginDictationExclusion(token: Int) {
+        dictationExclusionToken = token
+        micDictationGate?.begin(token)
+    }
+
+    func endDictationExclusion(token: Int) {
+        guard dictationExclusionToken == token else { return }
+        dictationExclusionToken = nil
+        micDictationGate?.end(token)
+    }
+
     private var recordingWarning: String? {
         guard isFinished, let meeting else { return nil }
         let warnings = meeting.markers.filter {
@@ -885,6 +939,8 @@ final class MeetingsController: ObservableObject {
     /// `drainLimit`: höchstens so lange auf Erkennung und RAM-Puffer warten (⌘Q), nil = bis alles erkannt ist
     func stop(summarize: Bool = true, drainLimit: Double? = nil) async {
         guard isRecording, var m = meeting else { return }
+        let meetingID = m.id
+        let generation = recognitionGeneration
         finishing = true
         session.userStopped()
         let running = pump
@@ -894,7 +950,9 @@ final class MeetingsController: ObservableObject {
         capture?.stop()
         collectInterruptions(now: monotonic())
         await finishVideo(reason: nil)
-        await finishRecognition(after: running, limit: drainLimit)
+        guard meeting?.id == meetingID else { finishing = false; return }
+        await finishRecognition(after: running, limit: drainLimit, meetingID: meetingID, generation: generation)
+        guard meeting?.id == meetingID else { finishing = false; return }
         micBuffer?.purge(); systemBuffer?.purge()
         micBuffer = nil; systemBuffer = nil
         finishSpools()
@@ -904,11 +962,13 @@ final class MeetingsController: ObservableObject {
             protectionPending = r.ok ? nil : Self.protectionNotice(failed: r.failed)
         }
         if deleteAfterStop.contains(m.id) { return finishStop(deleting: m) }
-        m = meeting ?? m
+        guard let current = meeting, current.id == meetingID else { finishing = false; return }
+        m = current
         m.endedAt = now()
         if m.hasVideo { m.attachVideo(finishedAt: m.endedAt ?? now()) }   // Ablauf zählt ab dem Ende (Profil von jetzt)
         m.markers += capture?.markers ?? []
         capture = nil
+        micDictationGate = nil
         m.notes = NoteParagraphs.notes(ids: noteIDs, stamps: noteStamps)
         m.title = MeetingTitle.make(current: m.title, calendarTitle: m.calendarEventTitle, attendees: m.attendees,
                                     owner: m.owner, segments: m.segments)
@@ -922,6 +982,7 @@ final class MeetingsController: ObservableObject {
         reconnecting = []
         commit()   // Stopp wartet auf den letzten Commit
         if summarize { await refreshSummary() }
+        guard meeting?.id == meetingID else { finishing = false; return }
         if deleteAfterStop.contains(m.id) { return finishStop(deleting: m) }
         finishing = false
         tab = .enhanced
@@ -940,6 +1001,7 @@ final class MeetingsController: ObservableObject {
     private func finishStop(deleting m: Meeting) {
         deleteAfterStop.remove(m.id)
         capture = nil
+        micDictationGate = nil
         micMeter = nil; systemMeter = nil
         micHealth = .ok; systemHealth = .ok
         liveSignal = false
@@ -954,18 +1016,22 @@ final class MeetingsController: ObservableObject {
 
     /// Laufende Erkennung der Pumpe abwarten, dann den RAM-Puffer ganz erkennen. Mit `limit` höchstens so lange: was
     /// dann noch nicht erkannt ist (laufendes Stück, Rest im Puffer), bleibt als Lücke sichtbar, nie still verloren.
-    private func finishRecognition(after running: Task<Void, Never>?, limit: Double?) async {
+    private func finishRecognition(after running: Task<Void, Never>?, limit: Double?, meetingID: String, generation: Int) async {
         let work = Task { @MainActor [weak self] in
             await running?.value
-            await self?.drain(force: true)
+            await self?.drain(force: true, meetingID: meetingID, generation: generation)
         }
         guard let limit else { return await work.value }
         if await ChunkedPolish.withDeadline(ms: max(1, limit * 1000), { await work.value }) != nil { return }
-        markUnfinishedRecognitionAsGaps()
+        markUnfinishedRecognitionAsGaps(meetingID: meetingID, generation: generation)
     }
 
     /// Laufende Erkennungsstücke und ungesicherte RAM-Pufferreste bei Fristablauf als Lücken vermerken.
-    private func markUnfinishedRecognitionAsGaps() {
+    private func markUnfinishedRecognitionAsGaps(meetingID: String? = nil, generation: Int? = nil) {
+        if let meetingID, meeting?.id != meetingID || generation.map({ $0 != recognitionGeneration }) == true {
+            recognizing = [:]
+            return
+        }
         for c in recognizing.values.sorted(by: { $0.t0 < $1.t0 }) {
             recordGap(t0: c.t0, t1: c.t1, source: c.source, cause: Self.quitGapCause)
         }
@@ -983,25 +1049,32 @@ final class MeetingsController: ObservableObject {
 
     static let quitGapCause = "beim Beenden nicht mehr erkannt"
 
-    /// Stücke, deren Erkennung gerade läuft (⌘Q mit Frist: als Lücke vermerken, späte Antwort verwerfen)
-    private var recognizing: [Int: (t0: Double, t1: Double, source: AudioSource)] = [:]
+    /// Stücke, deren Erkennung gerade läuft (⌘Q mit Frist: als Lücke vermerken, späte Antwort verwerfen), gebunden an
+    /// Meeting und Generation.
+    private var recognizing: [Int: (t0: Double, t1: Double, source: AudioSource, meetingID: String, generation: Int)] = [:]
     private var recognizeKey = 0
 
     /// RAM-Puffer an Pausen abholen, erkennen, als Segment anhängen. Audio ist danach überschrieben.
-    func drain(force: Bool) async {
+    /// `meetingID`/`generation` binden den Lauf an das Meeting; nach jedem `await` wird erneut geprüft.
+    func drain(force: Bool, meetingID: String? = nil, generation: Int? = nil) async {
+        guard let targetID = meetingID ?? meeting?.id else { return }
+        let gen = generation ?? recognitionGeneration
+        guard meeting?.id == targetID, recognitionGeneration == gen else { return }
         let tracks: [(MemoryOnlyAudioBuffer?, AudioSource)] = [(micBuffer, .microphone), (systemBuffer, .system(process: nil))]
         for (buffer, source) in tracks {
             guard let buffer else { continue }
             for e in buffer.takeEvictions() { recordGap(t0: e.t0, t1: e.t1, source: source) }
             while let chunk = force ? buffer.takeBlock(force: true) : buffer.takeChunk(cut: cutter.cut) {
                 if cutter.isSilent(chunk.samples) { continue }
+                guard meeting?.id == targetID, recognitionGeneration == gen else { return }
                 transcribeCalls += 1
                 recognizeKey += 1
                 let key = recognizeKey
-                recognizing[key] = (chunk.t, chunk.t + Double(chunk.samples.count) / 16_000, source)
+                recognizing[key] = (chunk.t, chunk.t + Double(chunk.samples.count) / 16_000, source, targetID, gen)
                 let text: String
                 do { text = try await transcribe(chunk.samples) } catch {
                     guard recognizing.removeValue(forKey: key) != nil else { continue }
+                    guard meeting?.id == targetID, recognitionGeneration == gen else { continue }
                     // Text fehlt hier: als Lücke markieren (nie still verlieren). „Audio lokal gesichert“ nur, wenn die
                     // Spur diese Stelle nachweislich in der Datei hat.
                     let t1 = chunk.t + Double(chunk.samples.count) / 16_000
@@ -1011,15 +1084,21 @@ final class MeetingsController: ObservableObject {
                 }
                 // beim Beenden schon als Lücke vermerkt: späte Antwort verwerfen
                 guard recognizing.removeValue(forKey: key) != nil else { continue }
+                // Meeting gewechselt oder neue Generation: späte Antwort gehört nicht mehr hierher.
+                guard meeting?.id == targetID, recognitionGeneration == gen else { continue }
                 let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !clean.isEmpty else { continue }
-                append(source: source, t0: chunk.t, t1: chunk.t + Double(chunk.samples.count) / 16_000, text: clean)
+                append(source: source, t0: chunk.t, t1: chunk.t + Double(chunk.samples.count) / 16_000, text: clean,
+                       meetingID: targetID, generation: gen)
             }
         }
     }
 
-    func append(source: AudioSource, t0: Double, t1: Double, text: String) {
+    func append(source: AudioSource, t0: Double, t1: Double, text: String,
+                meetingID: String? = nil, generation: Int? = nil) {
         guard var m = meeting else { return }
+        if let meetingID, m.id != meetingID { return }
+        if let generation, generation != recognitionGeneration { return }
         segmentCounter += 1
         let attribution: SpeakerAttribution
         switch source {
@@ -1157,6 +1236,7 @@ final class MeetingsController: ObservableObject {
                 m.endedAt = m.endedAt ?? now()
                 m.markers += capture?.markers ?? []
                 capture = nil
+                micDictationGate = nil
                 m.notes = NoteParagraphs.notes(ids: noteIDs, stamps: noteStamps)
                 meeting = m
                 markDirty()
@@ -1382,8 +1462,13 @@ final class MeetingsController: ObservableObject {
 
     func refreshSummary() async {
         guard var m = meeting, isFinished else { return }
+        let meetingID = m.id
+        summaryGeneration += 1
+        let revision = summaryGeneration
         summarizing = true
-        defer { summarizing = false }
+        defer {
+            if summaryGeneration == revision { summarizing = false }
+        }
         if MeetingTitle.isPlaceholder(m.title) {
             let better = MeetingTitle.make(current: m.title, calendarTitle: m.calendarEventTitle,
                                            attendees: m.attendees, owner: m.owner, segments: m.segments)
@@ -1394,7 +1479,9 @@ final class MeetingsController: ObservableObject {
                 commit()
             }
         }
-        summary = try? await HybridSynthesizer(enricher: enricher).synthesize(m)
+        let result = try? await HybridSynthesizer(enricher: enricher).synthesize(m)
+        guard !Task.isCancelled, meeting?.id == meetingID, summaryGeneration == revision else { return }
+        summary = result
     }
 
     func reveal(_ segmentId: String) {
@@ -1731,6 +1818,10 @@ final class MeetingsController: ObservableObject {
     /// dieser Stelle, ohne Audio zeigt es nur die Stelle. Während einer Aufnahme nur das laufende Meeting.
     @discardableResult
     func open(link: AgentShareStore.Link) -> Bool {
+        if finishing, meeting?.id != link.meeting {
+            problem = Self.finishingNotice
+            return false
+        }
         if isRecording, meeting?.id != link.meeting {
             problem = "Während der Aufnahme bleibt dieses Meeting offen."
             return false
@@ -1742,6 +1833,7 @@ final class MeetingsController: ObservableObject {
                 return false
             }
             open(m)
+            guard meeting?.id == link.meeting else { return false }
         }
         screen = .document
         drawer = .transcript
@@ -1800,11 +1892,104 @@ final class MeetingsController: ObservableObject {
         suggestion = nil
     }
 
-    /// Alle 3 s die Prozessliste lesen (öffnet kein Gerät). Nur in der laufenden App, nie im Selftest oder Render.
+    /// Adaptiver Poll-Takt für die CoreAudio-Call-Erkennung:
+    /// - 3 s bei laufender Aufnahme, aktivem/weggeklicktem Call-Hinweis oder Call-Kandidat im Vordergrund
+    /// - 9 s wenn eine native Hintergrund-Call-App läuft (Zoom, Teams, Webex, FaceTime, WhatsApp, Discord)
+    /// - 15 s im echten Leerlauf (kein Kandidat vorne, keine native Call-App aktiv)
+    enum CallDetectionCadence {
+        static let activeInterval: TimeInterval = 3
+        static let backgroundCandidateInterval: TimeInterval = 9
+        static let idleInterval: TimeInterval = 15
+
+        /// Native Call-Apps, die auch im Hintergrund (ohne Fensterfokus) einen Call-Vorschlag auslösen können.
+        /// Browser und Slack lösen laut `CallDetectionPolicy` nur im Vordergrund aus.
+        static let backgroundCallBundles: Set<String> = [
+            "us.zoom.xos",
+            "com.microsoft.teams2", "com.microsoft.teams",
+            "com.cisco.webexmeetingsapp", "Cisco-Systems.Spark",
+            "com.apple.FaceTime",
+            "net.whatsapp.WhatsApp", "desktop.WhatsApp",
+            "com.hnc.Discord",
+        ]
+
+        static func hasBackgroundCallCandidate(runningBundleIDs: some Sequence<String>) -> Bool {
+            runningBundleIDs.contains { backgroundCallBundles.contains($0) }
+        }
+
+        static func interval(isRecording: Bool, hasActiveOrDismissedCall: Bool,
+                             frontmostIsCandidate: Bool, hasBackgroundCandidate: Bool) -> TimeInterval {
+            if isRecording || hasActiveOrDismissedCall || frontmostIsCandidate {
+                return activeInterval
+            }
+            if hasBackgroundCandidate {
+                return backgroundCandidateInterval
+            }
+            return idleInterval
+        }
+    }
+
+    /// Adaptiv die Prozessliste lesen (öffnet kein Gerät): 3 s bei Kandidat/Call, 9 s mit Hintergrund-Call-App, 15 s im Leerlauf.
+    /// App-Wechsel auf einen Kandidaten weckt sofort wieder auf 3 s auf. Nur in der laufenden App, nie im Selftest oder Render.
     func startCallDetection() {
+        stopCallDetection()
+        callDetectionActive = true
+        let ws = NSWorkspace.shared.notificationCenter
+        for name in [NSWorkspace.didActivateApplicationNotification, NSWorkspace.didLaunchApplicationNotification] {
+            callDetectionObservers.append(ws.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.handleCallDetectionAppChange() }
+            })
+        }
+        scheduleNextCallDetectionPoll(after: currentCallDetectionInterval(frontmost: MeetingDetector.frontmost()))
+    }
+
+    func stopCallDetection() {
+        callDetectionActive = false
         detectionTimer?.invalidate()
-        detectionTimer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
+        detectionTimer = nil
+        let ws = NSWorkspace.shared.notificationCenter
+        for token in callDetectionObservers { ws.removeObserver(token) }
+        callDetectionObservers.removeAll()
+    }
+
+    private func currentCallDetectionInterval(frontmost: MeetingDetector?) -> TimeInterval {
+        let activeCall = callSuggestion != nil || dismissedCall != nil || callAppActive
+        if isRecording || activeCall || frontmost != nil {
+            return CallDetectionCadence.activeInterval
+        }
+        let runningIDs = NSWorkspace.shared.runningApplications.compactMap(\.bundleIdentifier)
+        let hasBackground = CallDetectionCadence.hasBackgroundCallCandidate(runningBundleIDs: runningIDs)
+        return CallDetectionCadence.interval(
+            isRecording: false,
+            hasActiveOrDismissedCall: false,
+            frontmostIsCandidate: false,
+            hasBackgroundCandidate: hasBackground
+        )
+    }
+
+    private func scheduleNextCallDetectionPoll(after interval: TimeInterval) {
+        guard callDetectionActive else { return }
+        detectionTimer?.invalidate()
+        currentDetectionInterval = interval
+        let timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: false) { [weak self] _ in
             MainActor.assumeIsolated { self?.pollProcesses() }
+        }
+        timer.tolerance = min(interval * 0.25, 2.0)
+        detectionTimer = timer
+    }
+
+    private func handleCallDetectionAppChange() {
+        guard callDetectionActive else { return }
+        let desired = currentCallDetectionInterval(frontmost: MeetingDetector.frontmost())
+        guard desired < currentDetectionInterval else { return }
+        let elapsed = monotonic() - lastDetectionPollUptime
+        if elapsed >= desired {
+            guard !detecting else { return }
+            detectionTimer?.invalidate()
+            detectionTimer = nil
+            currentDetectionInterval = desired
+            pollProcesses()
+        } else {
+            scheduleNextCallDetectionPoll(after: max(0.25, desired - elapsed))
         }
     }
 
@@ -1816,8 +2001,12 @@ final class MeetingsController: ObservableObject {
             let usage = CoreAudioProcesses.inputUsage()
             let evidence = front?.window(using: usage)
             await MainActor.run { [weak self] in
-                self?.detecting = false
-                self?.observe(processes: usage, window: front == MeetingDetector.frontmost() ? evidence : nil)
+                guard let self else { return }
+                self.detecting = false
+                self.lastDetectionPollUptime = self.monotonic()
+                let currentFront = MeetingDetector.frontmost()
+                self.observe(processes: usage, window: front == currentFront ? evidence : nil)
+                self.scheduleNextCallDetectionPoll(after: self.currentCallDetectionInterval(frontmost: currentFront))
             }
         }
     }
@@ -1871,7 +2060,16 @@ final class MeetingsController: ObservableObject {
     static func liveCapture(mic: any TrackSink, system: any TrackSink) throws -> any MeetingCapture {
         guard #available(macOS 14.2, *) else { throw MeetingsError.needsNewerMac }
         // globaler Tap (alles außer Tell): Browser-Calls spielen Ton oft aus Hilfsprozessen ab
-        return DualTrackCapture(micSink: mic, systemSink: system, target: .global)
+        let inner = DualTrackCapture(micSink: mic, systemSink: system, target: .global)
+        // Gemeinsamer Mikrofon-Entscheider wie Diktat und Clips: AirPods bleiben in Stereo, nie HFP
+        return RoutedMeetingCapture(inner: inner, route: CaptureRoute.current(for: .meetings))
+    }
+
+    /// Reine Planung für Meetings (testbar): dieselbe Entscheidung wie Diktat und Clips.
+    static func microphoneChoice(preferredUID: String?, devices: [AudioDevices.Device], systemDefault: AudioDevices.Device?,
+                                 avoidBluetooth: Bool = true) -> AudioDevices.Choice {
+        CaptureRoute.resolve(for: .meetings, preferredUID: preferredUID, devices: devices,
+                             systemDefault: systemDefault, avoidBluetooth: avoidBluetooth)
     }
 
     static func describe(_ error: Error) -> String {

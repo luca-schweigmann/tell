@@ -10,9 +10,10 @@ import Speech
 /// off, short of memory, the language's model not on the iPhone, an error, or no first words
 /// within `firstWordsPatience`) the keyboard records and inserts exactly as without it.
 @MainActor
-final class KeyboardLiveDictation {
+final class KeyboardLiveDictation: LiveDictationPrewarmSource {
     private let text: LiveDictationText
     private let sampleRate: Double
+    private let hints: [String]
     private var source: LiveTranscriptSource?
     /// Audio from before the source exists (the language's lookup), replayed into it.
     private var held: [Data] = []
@@ -29,6 +30,15 @@ final class KeyboardLiveDictation {
     private var shownWords: [Substring] = []
     private let footprintAtStart = KeyboardParakeet.memory().footprint
     private var peakFootprint = 0
+    /// The language the live Apple transcriber runs in, for the single-pass result.
+    private var language: SpeechLanguage?
+    /// True once the live source stopped, was abandoned or gave up before audio arrived.
+    var isStopped: Bool { stopped }
+
+    /// Memory warning, stream gap or a failed live source: never finish single-pass.
+    private var singlePass = LiveSinglePassState()
+    /// The live source while a single-pass finish is awaited (so a timeout can cancel it).
+    private var finishingSource: (any LiveSinglePassFinishing)?
 
     /// Memory the keyboard must still have once its capture runs: the live recogniser's own
     /// share in the keyboard (about 2 MB measured, its model runs in Apple's speech service)
@@ -41,27 +51,32 @@ final class KeyboardLiveDictation {
     static let maximumHeldSeconds: Double = 4
 
     private let settings: LiveDictationSettings
+    /// Rewrite accounting is diagnostic only (Record typing logs): skip the word diff otherwise.
+    private let tracksRewrites: Bool
 
-    private init(text: LiveDictationText, sampleRate: Double, settings: LiveDictationSettings) {
+    private init(text: LiveDictationText, sampleRate: Double, hints: [String], settings: LiveDictationSettings) {
         self.text = text
         self.sampleRate = sampleRate
+        self.hints = hints
         self.settings = settings
+        self.tracksRewrites = TypingLogSettings().isEnabled
     }
 
-    /// Starts live words for a capture at `sampleRate`, or returns nil (today's behaviour)
-    /// when neither switch wants them or memory is short.
-    static func start(sampleRate: Double, text: LiveDictationText?) -> KeyboardLiveDictation? {
+    /// Starts a live recogniser for every capture when memory allows: its words drive the
+    /// opt-in preview/typing when those switches are on, and its finals are reused at release
+    /// by the single-pass path even when they are off. Memory short or no text object returns
+    /// nil and the dictation records and transcribes exactly as before.
+    static func start(sampleRate: Double, text: LiveDictationText?, hints: [String] = []) -> KeyboardLiveDictation? {
         guard let text else { return nil }
         let settings = LiveDictationSettings()
         // Words an earlier keyboard left are another dictation's: never replaced by this one's.
         if settings.leftover != nil { settings.leftover = nil }
-        guard settings.wantsLiveWords else { return nil }
         let available = os_proc_available_memory()
         guard (available == 0 && KeyboardParakeetBudget.defaultAllowUnboundedZero) || available >= headroomNeeded else {
             KeyboardProbeLog.shared.write("live: skipped, short of memory \(KeyboardProbeLog.memory())")
             return nil
         }
-        let live = KeyboardLiveDictation(text: text, sampleRate: sampleRate, settings: settings)
+        let live = KeyboardLiveDictation(text: text, sampleRate: sampleRate, hints: hints, settings: settings)
         live.resolve()
         return live
     }
@@ -82,24 +97,104 @@ final class KeyboardLiveDictation {
 
     /// The capture stopped: the recogniser goes now, its words stay until the dictation is in.
     func stop() {
+        if let finishingSource {
+            self.finishingSource = nil
+            finishingSource.stop()
+        }
         guard !stopped else { return }
         stopped = true
         resolving?.cancel()
+        resolving = nil
         source?.stop()
         source = nil
         held = []
+        heldBytes = 0
         publish()
-        let first = firstWordsAt.map { "\(Int($0.timeIntervalSince(firstAudioAt ?? startedAt) * 1000)) ms after first audio" } ?? "none"
-        KeyboardProbeLog.shared.write(
-            "live: stopped after \(String(format: "%.1f", Date().timeIntervalSince(startedAt))) s, first words \(first), \(updates) updates, \(rewrites) words rewritten, footprint +\(String(format: "%.1f", Double(max(0, peakFootprint - footprintAtStart)) / 1_048_576)) MB at most \(KeyboardProbeLog.memory())"
-        )
+        logStopped()
+    }
+
+    /// A memory warning, an interrupted stream or a failed live source: single-pass is out.
+    func invalidateSinglePass(_ failure: LiveSinglePass.Failure) {
+        singlePass.invalidate(failure)
+    }
+
+    /// Reasons known before release that make the file pass the only path.
+    var singlePassPreflightFailure: LiveSinglePass.Failure? {
+        if let invalidation = singlePass.invalidation { return invalidation }
+        if stopped { return .unavailable }
+        guard language != nil, (source as? any LiveSinglePassFinishing) != nil else { return .unavailable }
+        return nil
+    }
+
+    /// Finishes the Apple analyzer and returns its cleaned text, or a fallback reason. The
+    /// caller (`LiveSinglePass.run`) bounds this with the 400 ms guard and calls
+    /// `abortSinglePass` if it runs long.
+    func finishSinglePass(audioURL: URL) async -> Swift.Result<KeyboardTranscriptResult, LiveSinglePass.Failure> {
+        if let invalidation = singlePass.invalidation {
+            stop()
+            return .failure(invalidation)
+        }
+        guard !stopped, let language, let source = source as? any LiveSinglePassFinishing else {
+            let failure = singlePass.invalidation ?? .unavailable
+            stop()
+            return .failure(failure)
+        }
+        stopped = true
+        resolving?.cancel()
+        resolving = nil
+        held = []
+        heldBytes = 0
+        self.source = nil
+        source.onUpdate = nil
+        source.onFailure = nil
+        finishingSource = source
+        publish()
+        logStopped()
+        let outcome = await source.finalizeSinglePass(audioURL: audioURL)
+        finishingSource = nil
+        switch outcome {
+        case .success(let resolution):
+            let engine = language.module == .dictation
+                ? "Apple Speech (keyboard, live-single-pass, DictationTranscriber)"
+                : "Apple Speech (keyboard, live-single-pass)"
+            return .success(KeyboardTranscriptResult(
+                text: resolution.text, language: language, engine: engine, alternatives: resolution.alternatives
+            ))
+        case .failure(let failure):
+            return .failure(failure)
+        }
+    }
+
+    /// The timeout won: cancel the analyzer now without waiting for it to finish. If the
+    /// finish hasn't started on the main actor yet, the invalidation makes it give up at once.
+    func abortSinglePass() {
+        singlePass.invalidate(.timeout)
+        let source = finishingSource
+        finishingSource = nil
+        source?.stop()
+    }
+
+    /// The last clean live words (including a result not yet published), for the keyboard to
+    /// compare with a keyboard model's final transcript after release.
+    var previewText: String? {
+        if let latest, !latest.isEmpty { return latest.text }
+        guard let transcript = text.transcript, !transcript.isEmpty else { return nil }
+        return transcript.text
     }
 
     /// iOS warned the keyboard about memory: the recogniser goes, the dictation goes on.
     func memoryWarning() {
         guard !stopped else { return }
+        singlePass.invalidate(.memoryWarning)
         KeyboardProbeLog.shared.write("live: stopped for a memory warning")
         stop()
+    }
+
+    private func logStopped() {
+        let first = firstWordsAt.map { "\(Int($0.timeIntervalSince(firstAudioAt ?? startedAt) * 1000)) ms after first audio" } ?? "none"
+        KeyboardProbeLog.shared.write(
+            "live: stopped after \(String(format: "%.1f", Date().timeIntervalSince(startedAt))) s, first words \(first), \(updates) updates, \(rewrites) words rewritten, footprint +\(String(format: "%.1f", Double(max(0, peakFootprint - footprintAtStart)) / 1_048_576)) MB at most \(KeyboardProbeLog.memory())"
+        )
     }
 
     /// Finds the language the dictation will be transcribed in and starts Apple's recogniser
@@ -115,7 +210,7 @@ final class KeyboardLiveDictation {
             let picked = await AppleSpeechLanguages.resolve(settings: settings)
             var installed = false
             if let picked {
-                installed = await AssetInventory.status(forModules: [AppleSpeechModule(picked).module]) == .installed
+                installed = await AppleSpeechAssets.isInstalled(picked, settings: settings)
             }
             guard let self, !self.stopped else { return }
             guard let picked, installed else {
@@ -130,11 +225,13 @@ final class KeyboardLiveDictation {
                 locale: picked.locale,
                 module: picked.module == .dictation ? .dictation : .speech,
                 sampleRate: rate,
+                contextualStrings: self.hints,
                 log: { KeyboardProbeLog.shared.write($0) }
             ) else {
                 self.giveUp("no audio format")
                 return
             }
+            self.language = picked
             self.attach(source)
         }
     }
@@ -161,7 +258,8 @@ final class KeyboardLiveDictation {
     private func received(_ transcript: LiveTranscript) {
         guard !stopped else { return }
         let available = os_proc_available_memory()
-        if available > 0, available < Self.floor {
+        if !KeyboardLaunchWork.hasRoom(headroom: available, needed: Self.floor) {
+            singlePass.invalidate(.memoryWarning)
             KeyboardProbeLog.shared.write("live: stopped, short of memory \(KeyboardProbeLog.memory())")
             stop()
             return
@@ -182,9 +280,11 @@ final class KeyboardLiveDictation {
         guard let latest else { return }
         self.latest = nil
         updates += 1
-        let words = latest.text.split(whereSeparator: \.isWhitespace)
-        rewrites += Self.changedWords(from: shownWords, to: words)
-        shownWords = words
+        if tracksRewrites {
+            let words = latest.text.split(whereSeparator: \.isWhitespace)
+            rewrites += Self.changedWords(from: shownWords, to: words)
+            shownWords = words
+        }
         text.update(latest)
     }
 
@@ -197,6 +297,7 @@ final class KeyboardLiveDictation {
 
     private func giveUp(_ reason: String) {
         guard !stopped else { return }
+        singlePass.invalidate(LiveSinglePass.Failure.liveFailure(for: reason))
         KeyboardProbeLog.shared.write("live: none for this dictation (\(reason))")
         stop()
         // Without words, the keys come back as they are without the preview.

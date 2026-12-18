@@ -125,16 +125,14 @@ enum DeliveryContracts {
             report("Rettung: Einfügen kam nicht an → genau ein Versuch, gerettet, kein Return",
                    out.kind == .rescued(.notDelivered) && r.pasted.count == 1 && r.enters == 0 && sink.rescued.count == 1, "\(out.kind)")
         }
-        // 6) Rücknahme/Markieren: Bereich exakt links vom Cursor (UTF-16, Umlaute/Emoji), Anhängsel, ⇧←-Events nur gebaut
+        // 6) Rücknahme/Markieren: Bereich exakt links vom Cursor (UTF-16, Umlaute/Emoji), Anhängsel; kein blindes ⇧←
         let value = "Grüße 👋 an Jörg. Bin da"
         let r1 = TextReplacer.rangeOfJustInserted("Bin da", value: value, cursor: (value as NSString).length)
         let r2 = TextReplacer.rangeOfJustInserted("👋 an Jörg", value: "Grüße 👋 an Jörg", cursor: ("Grüße 👋 an Jörg" as NSString).length)
-        let ev = TextReplacer.shiftLeftEvents(count: 3)
-        report("Rücknahme & Markierung (D-007): Text links vom Cursor exakt gefunden, Anhängsel erkannt, ⇧← als eigene Events",
+        report("Rücknahme & Markierung (D-007): Text links vom Cursor exakt gefunden, Anhängsel erkannt",
                r1 == NSRange(location: (value as NSString).length - 6, length: 6) && r2?.length == ("👋 an Jörg" as NSString).length
-               && TextReplacer.appendOnly(from: "Bin da", to: "Bin da.") == "." && TextReplacer.appendOnly(from: "a", to: "b") == nil
-               && ev.count == 6 && ev.allSatisfy { Paster.isOwn($0) && $0.flags.contains(.maskShift) },
-               "\(String(describing: r1)) \(String(describing: r2)) events=\(ev.count)")
+               && TextReplacer.appendOnly(from: "Bin da", to: "Bin da.") == "." && TextReplacer.appendOnly(from: "a", to: "b") == nil,
+               "\(String(describing: r1)) \(String(describing: r2))")
     }
 
     // MARK: Passwortfeld-Fokus-Guard (Live-Bug 02.12.: inaktives Browser-Fenster blockiert nicht mehr)

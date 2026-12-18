@@ -117,15 +117,16 @@ nonisolated extension KeyboardLayout {
         return keys
     }
 
-    /// The Hex key in the strip, at its leading or trailing end: a bare mark in a target wider
-    /// than tall, inset like the suggestion pills; in Apple's bar the same mark, centred in its
-    /// cell on the words' line.
-    static func stripHexKey(width: CGFloat, metrics m: KeyboardMetrics, inset: CGFloat, placement: HexKeyPlacement) -> KeyboardKey {
+    /// Keep three useful suggestion cells beside the labelled trigger. Narrow
+    /// presentations and two-line notices use the same capsule with the mark alone.
+    static func stripHexKey(width: CGFloat, metrics m: KeyboardMetrics, inset: CGFloat,
+                            placement: HexKeyPlacement, compact: Bool = false) -> KeyboardKey {
         let left = inset + m.side
         let right = width - inset - m.side
         let height = m.appleBar ? KeyboardMetrics.barHexKeyHeight : m.stripPillHeight
-        let hexWidth: CGFloat = 44
-        let cell = KeyboardMetrics.appleIconCellWidth
+        let labelled = m.appleBar && !compact && width - 2 * inset >= 375
+        let hexWidth: CGFloat = labelled ? 108 : 44
+        let cell: CGFloat = labelled ? 124 : 60
         let x = m.appleBar
             ? (placement == .stripLeading ? inset + (cell - hexWidth) / 2 : width - inset - (cell + hexWidth) / 2)
             : (placement == .stripLeading ? left : right - hexWidth)

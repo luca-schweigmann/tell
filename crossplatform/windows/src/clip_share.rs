@@ -29,15 +29,15 @@ pub const MAX_META_BYTES: usize = 512 * 1024;
 pub enum ShareError {
     #[error("{0} Kein Upload.")]
     PrivacyBlocked(String),
-    #[error("Kein Clip-Worker eingerichtet. Adresse und Upload-Token eintragen, dann erneut teilen.")]
+    #[error("Kein Video-Worker eingerichtet. Adresse und Upload-Token eintragen, dann erneut teilen.")]
     NotConfigured,
-    #[error("Clip-Worker muss über https:// erreichbar sein.")]
+    #[error("Video-Worker muss über https:// erreichbar sein.")]
     InsecureWorker,
     #[error("Video ist kein gültiges MP4: {0}")]
     InvalidMp4(String),
     #[error("Datei fehlt: {0}")]
     MissingFile(String),
-    #[error("Nur Videoclips lassen sich als Link teilen.")]
+    #[error("Nur Videos lassen sich als Link teilen.")]
     NotVideo,
     #[error("Upload-Token wurde abgelehnt.")]
     Unauthorized,
@@ -49,7 +49,7 @@ pub enum ShareError {
     Http(u16, String),
     #[error("Verbindung zum Worker fehlgeschlagen: {0}")]
     Transport(String),
-    #[error("Clip konnte nicht gespeichert werden: {0}")]
+    #[error("Video konnte nicht gespeichert werden: {0}")]
     Store(String),
 }
 
@@ -347,7 +347,7 @@ pub fn privacy_gate(store: &ClipStore, id: &str) -> Result<Clip, ShareError> {
         }));
     }
     if store.is_sealed(id) {
-        return Err(ShareError::PrivacyBlocked("Clip ist lokal versiegelt.".into()));
+        return Err(ShareError::PrivacyBlocked("Video ist lokal versiegelt.".into()));
     }
     Ok(clip)
 }

@@ -1,6 +1,5 @@
 import Foundation
-import TellCore
-import TellMeetings
+import TellShared
 
 /// A timestamped timeline marker dropped during an iPhone meeting (user highlight or
 /// automatic call/Siri interruption/resume event). Maps cleanly to `TellMeetings.TimelineMarker`.
@@ -283,8 +282,19 @@ nonisolated struct TellMeeting: Codable, Identifiable, Equatable, Sendable {
 
     var subtitle: String {
         var parts: [String] = []
-        if !people.isEmpty { parts.append(people.joined(separator: ", ")) }
-        if openItems > 0 { parts.append(openItems == 1 ? "1 offen" : "\(openItems) offen") }
+        // A Lokal meeting's badge already names its label (e.g. „Kunde“): never a second time here.
+        let badge = isLocalOnly ? Self.plainLocalLabel(localLabel) : nil
+        let others = people.filter { person in
+            guard let badge else { return true }
+            return person.trimmingCharacters(in: .whitespaces).caseInsensitiveCompare(badge) != .orderedSame
+        }
+        if !others.isEmpty { parts.append(others.joined(separator: ", ")) }
+        // `openItems` counts the summary's to-dos (`TellCompanionStore`), so it says what is open.
+        if openItems > 0 {
+            parts.append(openItems == 1
+                ? String(localized: "1 open task")
+                : String(format: String(localized: "%lld open tasks"), Int64(openItems)))
+        }
         return parts.joined(separator: " · ")
     }
 
@@ -380,6 +390,7 @@ nonisolated struct TellMeetingStore: Sendable {
     }
 
     func loadAll() -> [TellMeeting] {
+        TellBackgroundWriter.shared.flush()
         let local = (try? loadLocal()) ?? []
         let pending = (try? loadPendingLocal()) ?? []
         return Self.resolvingDuplicates(local + pending + loadStandardOnly())
@@ -387,16 +398,19 @@ nonisolated struct TellMeetingStore: Sendable {
 
     /// Throws while `meetings-local.json` is encrypted or damaged. Only after this succeeded may the file be replaced.
     func loadLocal() throws -> [TellMeeting] {
-        try loadFileThrowing(at: localURL).map(Self.local)
+        TellBackgroundWriter.shared.flush()
+        return try loadFileThrowing(at: localURL).map(Self.local)
     }
 
     /// Throws when `meetings-local-pending.json` exists but cannot be read or decoded, so it is never treated as empty
     /// and overwritten.
     func loadPendingLocal() throws -> [TellMeeting] {
-        try loadFileThrowing(at: pendingLocalURL).map(Self.local)
+        TellBackgroundWriter.shared.flush()
+        return try loadFileThrowing(at: pendingLocalURL).map(Self.local)
     }
 
     private func loadMarkerMap(at url: URL) throws -> [String: LockMarker] {
+        TellBackgroundWriter.shared.flush()
         guard FileManager.default.fileExists(atPath: url.path) else { return [:] }
         return try JSONDecoder.tell.decode([String: LockMarker].self, from: Data(contentsOf: url))
     }
@@ -415,6 +429,7 @@ nonisolated struct TellMeetingStore: Sendable {
 
     /// Like `loadLockedIDs`, with each lock's origin as saved (`nil`: a bare label from before Build 22).
     func loadLockMarkers() throws -> [String: LockMarker] {
+        TellBackgroundWriter.shared.flush()
         try reconcilePendingSyncTombstones()
         return try loadRawLockMarkers()
     }
@@ -533,12 +548,14 @@ nonisolated struct TellMeetingStore: Sendable {
     }
 
     func loadPendingFolderDeletions() throws -> [String: String] {
+        TellBackgroundWriter.shared.flush()
         guard let data = try Self.readIfPresent(pendingFolderDeletionsURL) else { return [:] }
         return try JSONDecoder.tell.decode([String: String].self, from: data)
     }
 
     /// Meetings the Mac removed that left this iPhone. A missing file holds none; an unreadable or damaged one throws.
     func loadRemovedIDs() throws -> Set<String> {
+        TellBackgroundWriter.shared.flush()
         try reconcilePendingSyncTombstones()
         return try loadRawRemovedIDs()
     }
@@ -653,7 +670,8 @@ nonisolated struct TellMeetingStore: Sendable {
 
     /// Like `loadRawStandard`, but an unreadable or damaged file throws: only a missing file means „no meetings“.
     func loadRawStandardThrowing() throws -> [TellMeeting] {
-        try loadFileThrowing(at: standardURL)
+        TellBackgroundWriter.shared.flush()
+        return try loadFileThrowing(at: standardURL)
     }
 
     /// `keepingLocalFile` leaves `meetings-local.json` alone; `keepingPendingFile` leaves `meetings-local-pending.json`
@@ -700,6 +718,25 @@ nonisolated struct TellMeetingStore: Sendable {
         }
     }
 
+    /// Non-blocking save for bursts of transcript/editor updates: coalesces per archive and
+    /// writes on the background writer. Readers flush the writer before reading.
+    func saveAllCoalesced(
+        _ meetings: [TellMeeting],
+        keepingLocalFile: Bool = false,
+        keepingPendingFile: Bool = false,
+        keepingUnloadedStandard: Bool = false
+    ) {
+        let store = self
+        TellBackgroundWriter.shared.submit(key: "meetings:\(directory.path)") {
+            try? store.saveAll(
+                meetings,
+                keepingLocalFile: keepingLocalFile,
+                keepingPendingFile: keepingPendingFile,
+                keepingUnloadedStandard: keepingUnloadedStandard
+            )
+        }
+    }
+
     static func split(_ meetings: [TellMeeting], now: Date) -> (next: TellMeeting?, past: [TellMeeting]) {
         let next = meetings.filter { $0.isUpcoming(now: now) }.min { $0.start < $1.start }
         let past = meetings.filter { !$0.isUpcoming(now: now) }.sorted { $0.start > $1.start }
@@ -708,6 +745,7 @@ nonisolated struct TellMeetingStore: Sendable {
 
     /// A missing file (`ENOENT`) holds no meetings; an unreadable or damaged one throws.
     private func loadFileThrowing(at url: URL) throws -> [TellMeeting] {
+        TellBackgroundWriter.shared.flush()
         guard let data = try Self.readIfPresent(url) else { return [] }
         return try JSONDecoder.tell.decode([TellMeeting].self, from: data)
     }
@@ -717,17 +755,22 @@ nonisolated struct TellMeetingStore: Sendable {
         try saveRaw(meetings, to: url, protection: protection)
     }
 
-    private func saveRaw<T: Encodable>(_ value: T, to url: URL, protection: FileProtectionType? = nil) throws {
-        let fm = FileManager.default
-        try fm.createDirectory(at: directory, withIntermediateDirectories: true)
-        let data = try JSONEncoder.tell.encode(value)
-        try data.write(to: url, options: [.atomic])
-        if let protection {
-            try? fm.setAttributes([.protectionKey: protection], ofItemAtPath: url.path)
-            var mutableURL = url
-            var values = URLResourceValues()
-            values.isExcludedFromBackup = true
-            try? mutableURL.setResourceValues(values)
+    private func saveRaw<T: Encodable & Sendable>(_ value: T, to url: URL, protection: FileProtectionType? = nil) throws {
+        let directory = directory
+        let protectionRawValue = protection?.rawValue
+        try TellBackgroundWriter.shared.perform {
+            let fm = FileManager.default
+            try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+            let data = try JSONEncoder.tell.encode(value)
+            try data.write(to: url, options: [.atomic])
+            if let protectionRawValue {
+                let protection = FileProtectionType(rawValue: protectionRawValue)
+                try? fm.setAttributes([.protectionKey: protection], ofItemAtPath: url.path)
+                var mutableURL = url
+                var values = URLResourceValues()
+                values.isExcludedFromBackup = true
+                try? mutableURL.setResourceValues(values)
+            }
         }
     }
 }

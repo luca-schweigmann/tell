@@ -506,12 +506,21 @@ impl WireMeeting {
         )?))
     }
     fn into_local(self) -> Result<Meeting> {
+        self.into_local_merging(None)
+    }
+    /// Baut das lokale Meeting aus dem Wire-Format und bewahrt lokal-only Felder (Notizen, Synthese, Einwilligung)
+    /// eines bestehenden Meetings, wenn ein anderes Gerät z. B. nur den Titel geändert hat.
+    fn into_local_merging(self, existing: Option<Meeting>) -> Result<Meeting> {
         if !open_profile(&self.profile) {
             return Err(SyncError::Record);
         }
-        let mut m = Meeting::new(MeetingPrivacy::Standard, self.started);
+        let mut m = existing
+            .filter(|old| old.id == self.id && old.privacy == MeetingPrivacy::Standard)
+            .unwrap_or_else(|| Meeting::new(MeetingPrivacy::Standard, self.started));
         m.id = self.id;
         m.title = self.title;
+        m.started = self.started;
+        m.privacy = MeetingPrivacy::Standard;
         m.finished = true;
         m.sync_profile = Some(self.profile);
         m.sync_meta = self.meta;
@@ -1085,7 +1094,9 @@ fn apply_record(home: &Path, r: &SyncRecord) -> Result<()> {
                 return Ok(());
             }
             if let Some(data) = &r.payload {
-                store.save(&serde_json::from_slice::<WireMeeting>(data)?.into_local()?)?;
+                let wire: WireMeeting = serde_json::from_slice(data)?;
+                let existing = store.get_optional(&wire.id)?;
+                store.save(&wire.into_local_merging(existing)?)?;
             } else {
                 store.delete_standard(&r.key.id)?;
             }
@@ -1557,6 +1568,85 @@ mod tests {
         )
         .unwrap();
         assert!(!String::from_utf8_lossy(&state).contains(&local.id));
+    }
+
+    #[test]
+    fn remote_title_change_keeps_local_notes_and_fields() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = MeetingStore::new(tmp.path());
+        let mut local = Meeting::new(MeetingPrivacy::Standard, 10.);
+        local.title = "Alt".into();
+        local.finished = true;
+        local.duration_sec = 5.;
+        local
+            .segments
+            .push(MeetingSegment::new(0., 2., Speaker::Du, "Hallo".into()));
+        local.consent = Some(crate::meetings::RecordingConsent {
+            given_at: 9.,
+            by: crate::meetings::ConsentChannel::Verbal,
+        });
+        store.save(&local).unwrap();
+        let with_note = store.write_note(&local.id, None, "Wichtige Notiz", 2.).unwrap();
+        let with_synthesis = store.synthesize(&local.id).unwrap();
+        assert_eq!(with_synthesis.notes, with_note.notes);
+
+        let mut remote = Meeting::new(MeetingPrivacy::Standard, 10.);
+        remote.id = local.id.clone();
+        remote.title = "Neuer Titel".into();
+        remote.finished = true;
+        remote.duration_sec = 5.;
+        remote.segments = local.segments.clone();
+        let wire = WireMeeting::from_local(&remote).unwrap();
+        let rec = SyncRecord {
+            key: RecordKey {
+                kind: Kind::Meeting,
+                id: local.id.clone(),
+            },
+            version: Version {
+                counter: 2,
+                device: "remote".into(),
+            },
+            payload: Some(serde_json::to_vec(&wire).unwrap()),
+            profile: Some("privat".into()),
+            op: "remote:2".into(),
+            extensions: BTreeMap::new(),
+        };
+        apply_record(tmp.path(), &rec).unwrap();
+        let merged = store.get_optional(&local.id).unwrap().unwrap();
+        assert_eq!(merged.title, "Neuer Titel");
+        assert_eq!(merged.notes, with_synthesis.notes, "lokale Notizen bleiben erhalten");
+        assert_eq!(merged.synthesis, with_synthesis.synthesis, "lokale Synthese bleibt erhalten");
+        assert_eq!(merged.consent, local.consent, "Einwilligung bleibt erhalten");
+        assert_eq!(merged.segments.len(), 1);
+        assert_eq!(merged.segments[0].text, "Hallo");
+    }
+
+    #[test]
+    fn removing_one_of_many_glossary_terms_syncs_only_that_deletion() {
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        let terms: Vec<String> = (0..550).map(|i| format!("Begriff{i}")).collect();
+        write_atomic(
+            &a.path().join("data/glossary.json"),
+            &serde_json::to_vec(&json!({"terms": terms})).unwrap(),
+        )
+        .unwrap();
+        let http = MockRelay::default();
+        let p = SyncPairing::new(SyncKey::from_root([0; 16]), None).unwrap();
+        let relay = RelayClient::new(&p, &http).unwrap();
+        assert_eq!(sync_once(a.path(), &relay).unwrap().uploaded, 1);
+        assert!(tell_core::glossary::GlossaryStore::at_home(a.path()).remove_term("Begriff0"));
+        assert_eq!(
+            sync_once(a.path(), &relay).unwrap().uploaded,
+            1,
+            "nur die eine Löschung geht hoch, keine Löschmarker für Begriffe ab 501"
+        );
+        assert_eq!(sync_once(b.path(), &relay).unwrap().uploaded, 0);
+        let g = tell_core::glossary::GlossaryStore::at_home(b.path()).load();
+        assert_eq!(g.terms.len(), 549);
+        assert!(!g.terms.iter().any(|t| t == "Begriff0"));
+        assert!(g.terms.iter().any(|t| t == "Begriff549"));
+        assert_eq!(sync_once(a.path(), &relay).unwrap(), SyncReport::default());
     }
 
     #[test]

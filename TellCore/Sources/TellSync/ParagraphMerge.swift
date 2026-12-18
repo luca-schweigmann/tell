@@ -26,9 +26,23 @@ public enum ParagraphMerge {
     public static func paragraphs(_ text: String) -> [String] { text.components(separatedBy: separator) }
 
     public static func merge(base: String, a: String, b: String, labelA: String, labelB: String) -> Result {
+        merge(base: base, a: a, b: b, labelA: labelA, labelB: labelB, revertedA: false, revertedB: false)
+    }
+
+    /// Wie `merge(base:a:b:labelA:labelB:)`, zusätzlich mit dem Wissen, dass eine Seite nach eigenen Änderungen
+    /// bewusst wieder auf den Basis-Text zurückgekehrt ist. Ein solcher Revert darf nicht als „unverändert" gelten
+    /// und die andere Seite still überschreiben: statt LWW bleibt beides sichtbar im Konfliktblock.
+    public static func merge(base: String, a: String, b: String, labelA: String, labelB: String,
+                             revertedA: Bool, revertedB: Bool) -> Result {
         if a == b { return Result(text: a, conflicts: 0) }
-        if a == base { return Result(text: b, conflicts: 0) }
-        if b == base { return Result(text: a, conflicts: 0) }
+        if a == base {
+            if revertedA, b != base { return conflictOnly(a: a, b: b, labelA: labelA, labelB: labelB) }
+            return Result(text: b, conflicts: 0)
+        }
+        if b == base {
+            if revertedB, a != base { return conflictOnly(a: a, b: b, labelA: labelA, labelB: labelB) }
+            return Result(text: a, conflicts: 0)
+        }
         let o = paragraphs(base), pa = paragraphs(a), pb = paragraphs(b)
         let ma = Dictionary(uniqueKeysWithValues: lcs(o, pa))
         let mb = Dictionary(uniqueKeysWithValues: lcs(o, pb))
@@ -80,6 +94,17 @@ public enum ParagraphMerge {
             io = s.o; ia = s.a; ib = s.b
         }
         return Result(text: out.joined(separator: separator), conflicts: conflicts)
+    }
+
+    private static func conflictOnly(a: String, b: String, labelA: String, labelB: String) -> Result {
+        let pa = a.isEmpty ? [] : paragraphs(a)
+        let pb = b.isEmpty ? [] : paragraphs(b)
+        var out: [String] = [conflictStart(labelA)]
+        out += pa.isEmpty ? [deletedPlaceholder] : pa
+        out.append(conflictStart(labelB))
+        out += pb.isEmpty ? [deletedPlaceholder] : pb
+        out.append(conflictEnd)
+        return Result(text: out.joined(separator: separator), conflicts: 1)
     }
 
     /// Längste gemeinsame Teilfolge als aufsteigende Indexpaare (x in `x`, y in `y`). Gleichstand: frühester Treffer in `y`.

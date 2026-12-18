@@ -161,8 +161,8 @@ enum ClipsRenderer {
         return [
             ("09-clip-link-aktiv", .live(link)),
             ("10-clip-link-laedt", .working(ClipLinkModel.stepText(.video))),
-            ("11-clip-link-offline", .failed(message: ClipShareError.offline.description, canRetry: true, tokenProblem: false)),
-            ("12-clip-link-token", .failed(message: ClipShareError.unauthorized.description, canRetry: true, tokenProblem: true)),
+            ("11-clip-link-offline", .failed(message: ClipLinkModel.message(for: .offline), canRetry: true, tokenProblem: false)),
+            ("12-clip-link-token", .failed(message: ClipLinkModel.message(for: .unauthorized), canRetry: true, tokenProblem: true)),
         ]
     }
 

@@ -74,6 +74,8 @@ private struct LockScreenBanner: View {
     var body: some View {
         if activeStage == .warmReady {
             WarmReadyBanner(expiresAt: state.expiresAt)
+        } else if activeStage == .readyToPaste {
+            ReadyToPasteBanner()
         } else {
             dictationBody
         }
@@ -138,6 +140,27 @@ private struct LockScreenBanner: View {
                     .accessibilityLabel("Diktat beenden")
                 }
             }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+    }
+}
+
+/// A warm dictation finished while the keyboard was hidden: the text waits in the
+/// keyboard's 1-tap chip. Shown for ~3 s before returning to Warm-Ready.
+private struct ReadyToPasteBanner: View {
+    var body: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "checkmark")
+                .font(.system(size: 13, weight: .bold))
+                .foregroundStyle(Color(red: 0x34 / 255.0, green: 0xC7 / 255.0, blue: 0x59 / 255.0))
+                .frame(width: 28, height: 28)
+                .background(Color.white.opacity(0.12), in: Circle())
+            Text("Fertig · Tastatur öffnen")
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(.white)
+                .lineLimit(1)
+            Spacer(minLength: 8)
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 12)

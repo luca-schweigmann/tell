@@ -75,7 +75,7 @@ enum STTBatch {
                     }
                     if let g = r.gated { row["gated"] = g; if let t = r.gatedText { row["gated_text"] = t } }
                     if features {
-                        let f = SpeechGate.features(LocalSTT.floats(pcm))
+                        let f = SpeechGate.features(pcm)
                         row["gate"] = ["peak": num(Double(f.peakDb), 1), "floor": num(Double(f.floorDb), 1), "p50": num(Double(f.p50Db), 1),
                                        "p95": num(Double(f.p95Db), 1), "loud_s": num(f.loudSeconds, 2), "run_s": num(f.longestRun, 2),
                                        "conf": num(Double(r.confidence), 3),

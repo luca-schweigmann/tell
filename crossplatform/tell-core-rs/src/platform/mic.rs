@@ -127,8 +127,15 @@ pub fn capture_command(runner: &dyn CommandRunner, device: Option<&str>) -> Resu
         a.push("-".into());
         return Ok(CaptureCommand { program: "pw-record", args: a });
     }
+    if runner.exists("parec") {
+        return Ok(CaptureCommand { program: "parec", args: parec_args(device) });
+    }
     if runner.exists("arecord") {
-        return Ok(CaptureCommand { program: "arecord", args: args(&["-q", "-t", "raw", "-f", "S16_LE", "-r", "16000", "-c", "1"]) });
+        let mut a = args(&["-q", "-t", "raw", "-f", "S16_LE", "-r", "16000", "-c", "1", "--period-time=20000", "--buffer-time=80000"]);
+        if let Some(d) = device.filter(|d| !d.is_empty()) {
+            a.push(format!("--device={d}"));
+        }
+        return Ok(CaptureCommand { program: "arecord", args: a });
     }
     Err(MicError::ToolMissing(if pw {
         "arecord (Paket alsa-utils); das vorhandene pw-record ist zu alt für rohe Aufnahme (kein --raw)"
@@ -154,9 +161,9 @@ impl ParecCapture {
             .spawn()?;
         let mut stdout = child.stdout.take().ok_or_else(|| std::io::Error::other("parec ohne stdout"))?;
         let reader = std::thread::spawn(move || {
-            let mut buf = [0u8; 3200]; // 100 ms
+            let mut buf = [0u8; 640]; // 20 ms
             let mut carry: Option<u8> = None;
-            let mut pcm: Vec<i16> = Vec::with_capacity(1600);
+            let mut pcm: Vec<i16> = Vec::with_capacity(320);
             loop {
                 let n = match stdout.read(&mut buf) {
                     Ok(0) | Err(_) => break,
@@ -309,6 +316,20 @@ mod tests {
         assert_eq!(parec_args(None).last().unwrap(), "--latency-msec=20");
         assert!(parec_args(Some("alsa_input.x")).contains(&"--device=alsa_input.x".to_string()));
         assert!(parec_args(Some("")).iter().all(|a| !a.starts_with("--device")));
+    }
+
+    #[test]
+    fn arecord_gets_a_20ms_period_and_never_silently_drops_the_selected_device() {
+        let r = ScriptedRunner::new(&["arecord"], |_| Ok(CmdOutput::default()));
+        let c = capture_command(&r, Some("hw:2,0")).unwrap();
+        assert_eq!(c.program, "arecord");
+        assert!(c.args.contains(&"--period-time=20000".to_string()), "{:?}", c.args);
+        assert!(c.args.contains(&"--buffer-time=80000".to_string()), "{:?}", c.args);
+        assert!(c.args.contains(&"--device=hw:2,0".to_string()), "explizite Wahl wird übergeben: {:?}", c.args);
+        // parec wird bevorzugt, wo vorhanden, und nutzt dieselben Argumente wie parec_args
+        let p = ScriptedRunner::new(&["parec"], |_| Ok(CmdOutput::default()));
+        let c = capture_command(&p, Some("alsa_input.usb")).unwrap();
+        assert_eq!((c.program, c.args), ("parec", parec_args(Some("alsa_input.usb"))));
     }
 
     #[test]

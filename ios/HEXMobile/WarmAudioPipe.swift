@@ -36,8 +36,15 @@ nonisolated final class HardwareSampleRing {
     }
 
     func append(_ other: HardwareSampleRing) {
+        append(other, newest: other.count)
+    }
+
+    /// Takes only the newest `newest` samples `other` holds.
+    func append(_ other: HardwareSampleRing, newest: Int) {
         guard other.sampleRate == sampleRate else { return }
-        for i in 0..<other.count { push(other.storage[(other.readIndex + i) % other.storage.count]) }
+        let taken = min(max(0, newest), other.count)
+        let first = other.readIndex + other.count - taken
+        for i in 0..<taken { push(other.storage[(first + i) % other.storage.count]) }
     }
 
     /// Moves up to `capacity` of the oldest samples out.
@@ -72,6 +79,16 @@ nonisolated final class AudioTapHub: @unchecked Sendable {
 
     /// Heard before the tap on Dictate, so the first syllable is never cut off.
     static let preRoll: TimeInterval = 0.2
+    /// How far back the heard audio reaches: the tap on Dictate reaches Tell a moment after
+    /// the touch (longer while Tell is busy), and a dictation starts `preRoll` before the touch.
+    static let reach: TimeInterval = 2.0
+
+    /// Seconds of heard audio a dictation starts with, when Tell starts it `lag` seconds after
+    /// the touch: `preRoll` before the touch, never more than the ring holds.
+    static func heardSeconds(lag: TimeInterval) -> TimeInterval {
+        guard lag.isFinite else { return preRoll }
+        return min(reach, preRoll + min(max(0, lag), reach))
+    }
 
     private struct State {
         var preRoll: HardwareSampleRing?
@@ -95,7 +112,7 @@ nonisolated final class AudioTapHub: @unchecked Sendable {
     func receive(_ buffer: AVAudioPCMBuffer, _ time: AVAudioTime) {
         let meeting = state.withLockUnchecked { state in
             state.preRoll?.append(buffer)
-            state.dictation?.append(buffer)
+            state.dictation?.append(buffer, time: time)
             return state.meeting
         }
         meeting?(buffer, time)
@@ -103,7 +120,7 @@ nonisolated final class AudioTapHub: @unchecked Sendable {
 
     /// Before an engine's tap is installed. A dictation in flight carries on at the new rate.
     func prepare(sampleRate: Double) {
-        let ring = HardwareSampleRing(sampleRate: sampleRate, seconds: Self.preRoll)
+        let ring = HardwareSampleRing(sampleRate: sampleRate, seconds: Self.reach)
         let dictation = state.withLockUnchecked { state in
             state.preRoll = ring
             return state.dictation
@@ -116,9 +133,12 @@ nonisolated final class AudioTapHub: @unchecked Sendable {
         state.withLockUnchecked { $0.preRoll = nil }
     }
 
-    func start(_ dictation: WarmDictationFile) {
+    /// `lag` is how long after the touch on Dictate the dictation starts (`heardSeconds`).
+    func start(_ dictation: WarmDictationFile, lag: TimeInterval = 0) {
         let replaced = state.withLockUnchecked { state in
-            if let heard = state.preRoll { dictation.append(heard) }
+            if let heard = state.preRoll {
+                dictation.append(heard, newest: Int(heard.sampleRate * Self.heardSeconds(lag: lag)))
+            }
             defer { state.dictation = dictation }
             return state.dictation
         }
@@ -137,16 +157,17 @@ nonisolated final class AudioTapHub: @unchecked Sendable {
 nonisolated final class WarmDictationFile: @unchecked Sendable {
     /// Samples wait here for the disk.
     private static let buffered: TimeInterval = 10
-    /// A stop waits this long for the buffer the hardware is still filling, with the last words.
-    private static let tailLimit: DispatchTimeInterval = .milliseconds(250)
     private static let chunk: AVAudioFrameCount = 8_192
 
     private struct State {
         /// Usually one; another for each hardware rate the microphone moved to since.
         var rings: [HardwareSampleRing]
         var powerDB: Float = -120
-        var isStopping = false
+        var stopTime: UInt64?
+        var tailDeadline: DispatchTime?
         var hasTail = false
+        /// Seconds the microphone gave this dictation.
+        var heard: TimeInterval = 0
     }
 
     private let state: OSAllocatedUnfairLock<State>
@@ -158,6 +179,13 @@ nonisolated final class WarmDictationFile: @unchecked Sendable {
     // Only on `queue`.
     private var file: AVAudioFile?
     private var converter: AVAudioConverter?
+    /// Reusable input format and 32 KiB PCM buffer per hardware sample rate, so the drain
+    /// loop allocates neither on every chunk.
+    private struct CachedInput {
+        let format: AVAudioFormat
+        let buffer: AVAudioPCMBuffer
+    }
+    private var cachedInputs: [Double: CachedInput] = [:]
     private var result = CaptureResult()
     private var waiting: [CheckedContinuation<CaptureResult, Never>] = []
 
@@ -203,28 +231,55 @@ nonisolated final class WarmDictationFile: @unchecked Sendable {
     }
 
     func append(_ heard: HardwareSampleRing) {
-        state.withLockUnchecked { $0.rings.last?.append(heard) }
+        append(heard, newest: heard.count)
+    }
+
+    /// Only the newest `newest` samples of what was heard.
+    func append(_ heard: HardwareSampleRing, newest: Int) {
+        let taken = min(max(0, newest), heard.count)
+        state.withLockUnchecked {
+            $0.rings.last?.append(heard, newest: taken)
+            $0.heard += Double(taken) / heard.sampleRate
+        }
     }
 
     /// On the tap's thread.
-    func append(_ buffer: AVAudioPCMBuffer) {
-        state.withLockUnchecked { state in
-            guard !state.hasTail else { return }
+    func append(_ buffer: AVAudioPCMBuffer, time: AVAudioTime) {
+        let accepted = state.withLockUnchecked { state -> Bool in
+            guard !state.hasTail, buffer.frameLength > 0,
+                  buffer.format.sampleRate == state.rings.last?.sampleRate else { return false }
+            if let stopTime = state.stopTime, let deadline = state.tailDeadline {
+                // Capture only the callback already in flight. A tap's host time is
+                // the first frame; a subsequent buffer belongs to the next recording.
+                guard DispatchTime.now() <= deadline,
+                      !time.isHostTimeValid || time.hostTime <= stopTime else { return false }
+                state.hasTail = true
+            }
             state.rings.last?.append(buffer)
+            state.heard += Double(buffer.frameLength) / buffer.format.sampleRate
             if let channel = buffer.floatChannelData?[0] {
                 var rms: Float = 0
                 vDSP_rmsqv(channel, vDSP_Stride(buffer.stride), &rms, vDSP_Length(buffer.frameLength))
                 state.powerDB = max(-120, 20 * log10(max(rms, 1e-6)))
             }
-            state.hasTail = state.isStopping
+            return true
         }
-        arrived.add(data: 1)
+        if accepted { arrived.add(data: 1) }
     }
 
-    /// Takes the buffer being filled now as the last one.
+    /// Drain immediately and let one in-flight hardware buffer finish the file.
+    /// A stopped or interrupted microphone must never hold up transcription.
     func stop() {
-        state.withLockUnchecked { $0.isStopping = true }
-        queue.asyncAfter(deadline: .now() + Self.tailLimit) { self.close() }
+        let deadline = DispatchTime.now() + .milliseconds(60)
+        let stopping = state.withLockUnchecked { state -> Bool in
+            guard state.stopTime == nil, !state.hasTail else { return false }
+            state.stopTime = mach_absolute_time()
+            state.tailDeadline = deadline
+            return true
+        }
+        guard stopping else { return }
+        arrived.add(data: 1)
+        queue.asyncAfter(deadline: deadline) { [self] in close() }
     }
 
     func closeNow() {
@@ -259,11 +314,25 @@ nonisolated final class WarmDictationFile: @unchecked Sendable {
     }
 
     private func end() {
-        file = nil
+        guard let file else { return }
+        self.file = nil
+        cachedInputs.removeAll(keepingCapacity: false)
+        let heard = state.withLockUnchecked { $0.heard }, written = Double(file.length) / 16_000
+        KeyboardProbeLog.shared.write(String(format: "warm dictation: heard %.3f s, wrote %.3f s", heard, written))
         arrived.cancel()
         onClose(self)
         waiting.forEach { $0.resume(returning: result) }
         waiting = []
+    }
+
+    /// The reusable format and chunk buffer for `sampleRate` (allocated once per rate).
+    private func cachedInput(for sampleRate: Double) -> CachedInput? {
+        if let cached = cachedInputs[sampleRate] { return cached }
+        guard let format = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 1),
+              let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: Self.chunk) else { return nil }
+        let cached = CachedInput(format: format, buffer: buffer)
+        cachedInputs[sampleRate] = cached
+        return cached
     }
 
     /// Audio is missing from the file. The first reason counts.
@@ -276,9 +345,9 @@ nonisolated final class WarmDictationFile: @unchecked Sendable {
     private func writeWaiting() {
         while file != nil {
             let (ring, isLast) = state.withLockUnchecked { ($0.rings[0], $0.rings.count == 1) }
-            guard let format = AVAudioFormat(standardFormatWithSampleRate: ring.sampleRate, channels: 1),
-                  let input = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: Self.chunk),
-                  let samples = input.floatChannelData?[0] else { return noteLoss("no input buffer") }
+            guard let cached = cachedInput(for: ring.sampleRate),
+                  let samples = cached.buffer.floatChannelData?[0] else { return noteLoss("no input buffer") }
+            let input = cached.buffer
             let (taken, hasOverflowed) = state.withLockUnchecked { _ in
                 (ring.take(into: samples, capacity: Int(Self.chunk)), ring.hasOverflowed)
             }
@@ -312,19 +381,14 @@ nonisolated final class WarmDictationFile: @unchecked Sendable {
     private func convert(_ source: OneShotInput, frames: AVAudioFrameCount) {
         guard let file, let converter else { return }
         let ratio = converter.outputFormat.sampleRate / converter.inputFormat.sampleRate
-        guard let output = AVAudioPCMBuffer(
-            pcmFormat: converter.outputFormat,
-            frameCapacity: AVAudioFrameCount(Double(frames) * ratio) + 64
-        ) else { return noteLoss("no output buffer") }
-        var error: NSError?
-        if converter.convert(to: output, error: &error, withInputFrom: { _, status in source.next(status) }) == .error {
-            noteLoss("conversion failed: \(error.map(String.init(describing:)) ?? "unknown")")
+        let (outputs, error) = converter.convertAll(source, capacity: AVAudioFrameCount(Double(frames) * ratio) + 64)
+        if let error {
+            noteLoss("conversion failed: \(error)")
             // The next samples get a fresh one.
             self.converter = nil
         }
-        guard output.frameLength > 0 else { return }
         do {
-            try writeBuffer(file, output)
+            for output in outputs { try writeBuffer(file, output) }
         } catch {
             noteLoss("write failed: \(error)")
             end()

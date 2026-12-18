@@ -15,11 +15,14 @@ struct FakeInjector {
     fail: Mutex<bool>,
     must_exist: Mutex<Option<PathBuf>>,
     existed_at_insert: Mutex<Option<bool>>,
+    must_not_exist: Mutex<Option<PathBuf>>,
+    absent_at_insert: Mutex<Option<bool>>,
 }
 
 impl FakeInjector {
     fn new(fail: bool) -> Self {
-        Self { inserted: Mutex::new(vec![]), fail: Mutex::new(fail), must_exist: Mutex::new(None), existed_at_insert: Mutex::new(None) }
+        Self { inserted: Mutex::new(vec![]), fail: Mutex::new(fail), must_exist: Mutex::new(None), existed_at_insert: Mutex::new(None),
+               must_not_exist: Mutex::new(None), absent_at_insert: Mutex::new(None) }
     }
     fn texts(&self) -> Vec<String> {
         self.inserted.lock().unwrap().clone()
@@ -33,6 +36,9 @@ impl TextInjector for FakeInjector {
     fn insert(&self, text: &str) -> Result<(), InjectError> {
         if let Some(p) = self.must_exist.lock().unwrap().as_ref() {
             *self.existed_at_insert.lock().unwrap() = Some(fs::read_to_string(p).map(|t| t == text).unwrap_or(false));
+        }
+        if let Some(p) = self.must_not_exist.lock().unwrap().as_ref() {
+            *self.absent_at_insert.lock().unwrap() = Some(!p.exists());
         }
         if *self.fail.lock().unwrap() {
             return Err(InjectError::Command { program: "wtype".into(), status: 1, stderr: "kein Fokus".into() });
@@ -226,6 +232,22 @@ fn paste_failure_keeps_text_and_audio_and_retry_does_not_transcribe_again() {
     assert_eq!(fixed.texts(), vec!["das ist ein Test"]);
     assert_eq!(asr.calls().len(), 1, "keine zweite Erkennung");
     assert_eq!(ok.id, rec.id);
+}
+
+#[test]
+fn only_the_final_text_is_written_before_inserting_and_raw_text_follows() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = RecordingStore::new(dir.path());
+    let rec = record(&store, &pcm(1.0, 16_000));
+    let inj = FakeInjector::new(false);
+    *inj.must_exist.lock().unwrap() = Some(rec.text_path());
+    *inj.must_not_exist.lock().unwrap() = Some(rec.raw_text_path());
+    let post = |t: &str| t.replace("ähm ", "");
+    let ok = store.deliver(&rec, &MockAsr::text("ähm hallo"), &post, &inj).unwrap();
+    assert_eq!((ok.raw.as_str(), ok.text.as_str()), ("ähm hallo", "hallo"));
+    assert_eq!(*inj.existed_at_insert.lock().unwrap(), Some(true), "finaler Text liegt VOR dem Einfügen auf der Platte");
+    assert_eq!(*inj.absent_at_insert.lock().unwrap(), Some(true), "kein zweiter Schreibvorgang vor dem Einfügen");
+    assert_eq!(fs::read_to_string(rec.raw_text_path()).unwrap(), "ähm hallo", "Rohtext folgt nach dem Einfügen");
 }
 
 #[test]
@@ -535,4 +557,41 @@ fn recover_discards_stubs_shorter_than_the_engine_minimum_instead_of_looping_on_
     assert!(abandoned.iter().all(|p| !p.exists()), "keine .wav.part bleibt liegen");
     // zweiter Lauf: nichts Neues, nichts hängt
     assert_eq!(store.recover().unwrap().len(), 1);
+}
+
+
+#[test]
+fn dictation_text_without_id_finds_the_latest_saved_text_including_failed_and_partial() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = RecordingStore::new(dir.path());
+    // gescheitertes Diktat (nur Text, niemals zugestellt) und älteres zugestelltes
+    fs::write(dir.path().join("rec-20261201-100000-aaaa.done.wav"), wav::header(0, 16_000, 1)).unwrap();
+    fs::write(dir.path().join("rec-20261201-100000-aaaa.txt"), "alt").unwrap();
+    fs::write(dir.path().join("rec-20261202-100000-bbbb.wav"), wav::header(0, 16_000, 1)).unwrap();
+    fs::write(dir.path().join("rec-20261202-100000-bbbb.txt"), "gescheitert").unwrap();
+    fs::write(dir.path().join("rec-20261202-100000-bbbb.raw.txt"), "roh").unwrap();
+    let (id, _, text) = store.dictation_text(None).unwrap();
+    assert_eq!((id.as_str(), text.as_str()), ("rec-20261202-100000-bbbb", "gescheitert"));
+    // Teilaufnahme zählt genauso
+    fs::write(dir.path().join("rec-20261203-100000-cccc-teil.wav"), wav::header(0, 16_000, 1)).unwrap();
+    fs::write(dir.path().join("rec-20261203-100000-cccc-teil.txt"), "teilweise").unwrap();
+    let (id, _, text) = store.dictation_text(None).unwrap();
+    assert_eq!((id.as_str(), text.as_str()), ("rec-20261203-100000-cccc-teil", "teilweise"));
+}
+
+#[test]
+fn pruning_is_batched_instead_of_scanning_on_every_delivery() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = RecordingStore::new(dir.path());
+    let injector = FakeInjector::new(false);
+    for _ in 0..20 {
+        let rec = record(&store, &pcm(0.2, 16_000));
+        store.deliver(&rec, &MockAsr::text("x"), &identity, &injector).unwrap();
+    }
+    let done = fs::read_dir(dir.path()).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".done.wav")).count();
+    // Bündelung (alle 8 Zustellungen) lässt nicht 20 Dateien auflaufen, scannt aber nicht bei jedem Erfolg.
+    assert!(done <= tell_core::recorder::KEEP_DONE + 7, "gebündelt aufgeräumt: {done}");
+    assert!(store.prune_done(std::time::SystemTime::now()).len() > 0, "manuelles Aufräumen entfernt den Rest");
+    let done = fs::read_dir(dir.path()).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".done.wav")).count();
+    assert_eq!(done, tell_core::recorder::KEEP_DONE);
 }

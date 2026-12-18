@@ -62,7 +62,7 @@ enum ContextPrivacyContracts {
             ("PASSWORD=\"hunter2 x\" SECRET=zzz9 GH_TOKEN=q1w2e3 ./run", ["hunter2 x", "zzz9", "q1w2e3"]),
             ("psql postgres://admin:pw0rdZZ@db.host:5432/app", ["pw0rdZZ"]),
             ("curl 'https://api.dev/v1?access=QQQ111&sig=WWW222'", ["QQQ111", "WWW222"]),
-            ("curl -u \(fake("alex:", "geheim99")) -H \"x-api-key: kkk777\" -H 'Cookie: sid=ccc888; a=1'", ["geheim99", "kkk777", "ccc888"]),
+            ("curl " + "-u alex:geheim99 -H \"x-api-key: kkk777\" -H 'Cookie: sid=ccc888; a=1'", ["geheim99", "kkk777", "ccc888"]),
             ("export X=1; run \(fake("sk-ant-")) \(fake("ghp_")) \(fake("AKIA", "ABCDEFGHIJKLMNOP"))", [fake("sk-ant-"), fake("ghp_"), "ABCDEFGHIJKLMNOP"]),
         ]
         var leaks: [String] = []

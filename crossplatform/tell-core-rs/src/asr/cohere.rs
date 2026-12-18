@@ -9,8 +9,9 @@
 
 use super::{cohere_files, AsrEngine, AsrError, CohereMode, MIN_DECODE_SAMPLES};
 use ort::environment::Environment;
+use ort::memory::{AllocationDevice, AllocatorType, MemoryInfo, MemoryType};
 use ort::session::builder::GraphOptimizationLevel;
-use ort::session::{Session, SessionInputValue};
+use ort::session::{IoBinding, Session, SessionInputValue, SessionInputs};
 use ort::value::{DynValue, Tensor};
 use rustfft::{num_complex::Complex32, Fft, FftPlanner};
 use serde::Deserialize;
@@ -194,7 +195,8 @@ impl Frontend {
         Ok(Frontend { window, mel, n_fft: b.fft_size, hop: b.hop_size, preemphasis: b.preemphasis, fft: FftPlanner::new().plan_fft_forward(b.fft_size) })
     }
 
-    fn features(&self, audio: &[f32]) -> Features {
+    /// Unnormalisierte Log-Mel-Werte `[frames, bins]` (Rahmen `valid..` bleiben 0).
+    fn log_mel(&self, audio: &[f32]) -> (Vec<f32>, usize, usize, usize) {
         let bins = self.mel.len();
         let valid = audio.len() / self.hop;
         let frames = 1 + valid;
@@ -221,18 +223,44 @@ impl Frontend {
                 *out = (energy + (-24f32).exp2()).ln();
             }
         }
-        // je Merkmal Mittelwert und Standardabweichung über die gültigen Rahmen, der Rest wird 0
-        for m in 0..bins {
-            let column = || values.iter().skip(m).step_by(bins).take(valid);
-            let mean = column().map(|v| f64::from(*v)).sum::<f64>() / valid.max(1) as f64;
-            let variance = column().map(|v| (f64::from(*v) - mean).powi(2)).sum::<f64>() / valid.saturating_sub(1).max(1) as f64;
-            let scale = variance.sqrt() + 1e-5;
-            for (t, v) in values.iter_mut().skip(m).step_by(bins).enumerate() {
-                *v = if t < valid { ((f64::from(*v) - mean) / scale) as f32 } else { 0.0 };
-            }
-        }
+        (values, frames, bins, valid)
+    }
+
+    fn features(&self, audio: &[f32]) -> Features {
+        let (mut values, frames, bins, valid) = self.log_mel(audio);
+        normalize_row_major(&mut values, bins, valid);
         Features { values, frames, bins, valid }
     }
+}
+
+/// Je Merkmal Mittelwert und Standardabweichung über die gültigen Rahmen, der Rest bleibt 0.
+/// Row-Major: Summen in einem linearen Durchlauf über die Rahmen sammeln (cachefreundlich), dann normalisieren.
+fn normalize_row_major(values: &mut [f32], bins: usize, valid: usize) {
+    let mut sums = vec![0.0f64; bins];
+    let mut sum_squares = vec![0.0f64; bins];
+    for row in values[..valid * bins].chunks_exact(bins) {
+        for m in 0..bins {
+            let v = f64::from(row[m]);
+            sums[m] += v;
+            sum_squares[m] += v * v;
+        }
+    }
+    let denom = valid.max(1) as f64;
+    let var_denom = valid.saturating_sub(1).max(1) as f64;
+    let mut means = vec![0.0f64; bins];
+    let mut scales = vec![0.0f64; bins];
+    for m in 0..bins {
+        let mean = sums[m] / denom;
+        let variance = ((sum_squares[m] - sums[m] * mean) / var_denom).max(0.0);
+        means[m] = mean;
+        scales[m] = variance.sqrt() + 1e-5;
+    }
+    for row in values[..valid * bins].chunks_exact_mut(bins) {
+        for m in 0..bins {
+            row[m] = ((f64::from(row[m]) - means[m]) / scales[m]) as f32;
+        }
+    }
+    values[valid * bins..].fill(0.0);
 }
 
 // MARK: Stückelung
@@ -268,14 +296,140 @@ fn chunk_ranges(audio: &[f32], max: usize, search: usize, window: usize) -> Vec<
 
 // MARK: Engine
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DecoderInputKind {
+    InputIds,
+    PositionIds,
+    /// Eigener KV-Cache-Slot; `heads` und `size` kommen einmalig aus den Session-Metadaten.
+    Past { heads: usize, size: usize },
+    /// Unveränderlicher Decoder-Eingang (Cross-Attention-Cache aus `cache_init` oder `cross_bias`).
+    Static,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DecoderOutputTarget {
+    Logits,
+    /// `present.*` gehört zu diesem decodereigenen `past_key_values.*`-Eingang.
+    Past(usize),
+    Ignore,
+}
+
+/// Einmalig beim Session-Öffnen aufgelöst: keine `HashMap`-/`String`-/`Vec<String>`-Allokationen je Token mehr.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DecoderLayout {
+    input_names: Vec<String>,
+    input_canonical: Vec<String>,
+    input_kinds: Vec<DecoderInputKind>,
+    output_targets: Vec<DecoderOutputTarget>,
+    logits_output: Option<usize>,
+}
+
+/// Reine Aufbau-Logik der Decoder-Verdrahtung, ohne ONNX Runtime (dadurch direkt testbar).
+fn build_decoder_layout(
+    inputs: impl IntoIterator<Item = (String, Vec<i64>)>,
+    outputs: impl IntoIterator<Item = String>,
+) -> Result<DecoderLayout, AsrError> {
+    let input_specs: Vec<(String, Vec<i64>)> = inputs.into_iter().collect();
+    let output_names: Vec<String> = outputs.into_iter().collect();
+    let mut input_names = Vec::with_capacity(input_specs.len());
+    let mut input_canonical = Vec::with_capacity(input_specs.len());
+    let mut input_kinds = Vec::with_capacity(input_specs.len());
+    for (name, shape) in input_specs {
+        let canon = canonical(&name).to_string();
+        let kind = match canon.as_str() {
+            "input_ids" => DecoderInputKind::InputIds,
+            "position_ids" => DecoderInputKind::PositionIds,
+            _ if canon.starts_with("past_key_values.") => {
+                let dims = (shape.len() == 4 && shape[1] > 0 && shape[3] > 0).then_some(shape);
+                let dims = dims.ok_or_else(|| AsrError::Decode(format!("{name}: Form unbekannt")))?;
+                DecoderInputKind::Past { heads: dims[1] as usize, size: dims[3] as usize }
+            }
+            _ => DecoderInputKind::Static,
+        };
+        input_names.push(name);
+        input_canonical.push(canon);
+        input_kinds.push(kind);
+    }
+    let mut output_targets = Vec::with_capacity(output_names.len());
+    let mut logits_output = None;
+    for (i, raw) in output_names.iter().enumerate() {
+        let canon = canonical(raw);
+        if canon == "logits" {
+            logits_output = Some(i);
+            output_targets.push(DecoderOutputTarget::Logits);
+        } else if let Some(suffix) = canon.strip_prefix("present.") {
+            let wanted = format!("past_key_values.{suffix}");
+            let target = input_canonical
+                .iter()
+                .position(|name| name == &wanted)
+                .map(DecoderOutputTarget::Past)
+                .unwrap_or(DecoderOutputTarget::Ignore);
+            output_targets.push(target);
+        } else {
+            output_targets.push(DecoderOutputTarget::Ignore);
+        }
+    }
+    Ok(DecoderLayout { input_names, input_canonical, input_kinds, output_targets, logits_output })
+}
+
 struct Sessions {
     encoder: Session,
     cache_init: Session,
     decoder: Session,
+    layout: DecoderLayout,
+    provider: Provider,
+    /// IoBinding ist für diese Sitzung dauerhaft gescheitert: künftige Läufe direkt ohne erneuten Fehlversuch
+    binding_unsupported: bool,
+}
+
+/// Aktiver Ausführungs-Anbieter der ONNX Runtime; erscheint in `AsrEngine::name()` und im Protokoll
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // DirectMl wird nur unter Windows konstruiert, der Name bleibt überall sichtbar
+enum Provider {
+    Cpu,
+    DirectMl,
+}
+
+impl Provider {
+    fn as_str(self) -> &'static str {
+        match self {
+            Provider::Cpu => "cpu",
+            Provider::DirectMl => "directml",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProviderChoice {
+    Auto,
+    Cpu,
+    DirectMl,
+}
+
+/// `TELL_COHERE_EP=auto|cpu|directml` (auch `dml`/`gpu` bzw. `0`/`1`), Standard ist Auto:
+/// unter Windows DirectML wenn verfügbar, sonst überall CPU.
+fn requested_provider() -> ProviderChoice {
+    let raw = std::env::var("TELL_COHERE_EP").unwrap_or_default().trim().to_ascii_lowercase();
+    match raw.as_str() {
+        "cpu" | "0" | "off" | "false" | "no" => ProviderChoice::Cpu,
+        "directml" | "dml" | "gpu" | "1" | "on" | "true" | "yes" => ProviderChoice::DirectMl,
+        _ => ProviderChoice::Auto,
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn directml_available() -> bool {
+    use ort::ep::ExecutionProvider;
+    ort::ep::DirectML::is_available().unwrap_or(false)
+}
+
+struct EngineState {
+    sessions: Sessions,
+    provider: Provider,
 }
 
 pub struct CohereOnnxEngine {
-    sessions: Mutex<Sessions>,
+    state: Mutex<EngineState>,
     frontend: Frontend,
     tokenizer: Tokenizer,
     bundle: Bundle,
@@ -283,11 +437,15 @@ pub struct CohereOnnxEngine {
     threads: i32,
     language: String,
     mode: CohereMode,
+    env: Environment,
+    model_dir: PathBuf,
 }
 
-/// Einstellungen wie in `transcribe.py`: alle Graph-Optimierungen, Speicher-Arena (und Muster) nur beim Decoder
-fn session(env: &Environment, path: &Path, threads: usize, arena: bool) -> Result<Session, AsrError> {
-    Session::builder(env)
+/// Einstellungen wie in `transcribe.py`: alle Graph-Optimierungen, Speicher-Arena (und Muster) nur beim Decoder.
+/// DirectML bekommt keine Speicher-Muster und keine Arena; schlägt die Registrierung/der Aufbau fehl, baut der Aufrufer
+/// dieselben Sitzungen schlicht mit CPU neu.
+fn session(env: &Environment, path: &Path, threads: usize, arena: bool, provider: Provider) -> Result<Session, AsrError> {
+    let mut builder = Session::builder(env)
         .map_err(load_err)?
         // `All` ist ORT_ENABLE_ALL wie im Referenzskript (`Level3` wäre in `ort` nur ORT_ENABLE_LAYOUT)
         .with_optimization_level(GraphOptimizationLevel::All)
@@ -295,13 +453,118 @@ fn session(env: &Environment, path: &Path, threads: usize, arena: bool) -> Resul
         .with_intra_threads(threads)
         .map_err(load_err)?
         .with_inter_threads(1)
-        .map_err(load_err)?
-        .with_memory_pattern(arena)
-        .map_err(load_err)?
-        .with_execution_providers([ort::ep::CPU::default().with_arena_allocator(arena).build()])
-        .map_err(load_err)?
-        .commit_from_file(path)
-        .map_err(|e| AsrError::ModelLoad(format!("{}: {e}", path.display())))
+        .map_err(load_err)?;
+    builder = builder
+        .with_memory_pattern(arena && provider == Provider::Cpu)
+        .map_err(load_err)?;
+    builder = match provider {
+        Provider::Cpu => builder
+            .with_execution_providers([ort::ep::CPU::default().with_arena_allocator(arena).build()])
+            .map_err(load_err)?,
+        Provider::DirectMl => {
+            #[cfg(target_os = "windows")]
+            {
+                builder
+                    .with_execution_providers([
+                        // Ohne `error_on_failure` würde ort eine gescheiterte DirectML-Registrierung still verschlucken und
+                        // scheinbar erfolgreich mit CPU weiterlaufen. Hier soll der Fehler sichtbar den CPU-Rückfall im
+                        // Aufrufer auslösen.
+                        ort::ep::DirectML::default().build().error_on_failure(),
+                        ort::ep::CPU::default().with_arena_allocator(false).build(),
+                    ])
+                    .map_err(|e| AsrError::ModelLoad(format!("DirectML-Provider: {e}")))?
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                return Err(AsrError::ModelLoad("DirectML ist nur unter Windows verfügbar".into()));
+            }
+        }
+    };
+    builder.commit_from_file(path).map_err(|e| AsrError::ModelLoad(format!("{}: {e}", path.display())))
+}
+
+/// Führt einen Erkennungslauf mit den aktuellen Sitzungen aus. Scheitert ein DirectML-Lauf zur Laufzeit (Gerät weg,
+/// Treiberfehler, nicht unterstützter Knoten), werden die Sitzungen einmal frisch auf CPU gebaut und derselbe Lauf dort
+/// wiederholt; ein CPU-Fehler wird nicht erneut versucht.
+fn run_with_cpu_fallback<T>(
+    provider: &mut Provider,
+    sessions: &mut T,
+    mut attempt: impl FnMut(&mut T) -> Result<String, AsrError>,
+    mut rebuild_cpu: impl FnMut() -> Result<T, AsrError>,
+) -> Result<String, AsrError> {
+    let result = if *provider == Provider::DirectMl {
+        // Ein Panic aus einem DirectML-Lauf soll die Zustellung nicht abbrechen, sondern wie ein Run-Fehler sauber auf
+        // frische CPU-Sitzungen zurückfallen.
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| attempt(sessions)))
+            .unwrap_or_else(|_| Err(AsrError::Decode("DirectML-Lauf unerwartet abgebrochen".into())))
+    } else {
+        attempt(sessions)
+    };
+    match result {
+        Ok(text) => Ok(text),
+        Err(first) => {
+            // Eine abgeschnittene/unvollständige Erkennung ist kein Provider-Fehler: nicht auf CPU wiederholen.
+            if matches!(first, AsrError::Incomplete { .. }) {
+                return Err(first);
+            }
+            if *provider != Provider::DirectMl {
+                return Err(first);
+            }
+            eprintln!("tell: Cohere DirectML-Lauf fehlgeschlagen ({first}), Rückfall auf CPU");
+            let cpu = rebuild_cpu()?;
+            *sessions = cpu;
+            *provider = Provider::Cpu;
+            attempt(sessions)
+        }
+    }
+}
+
+fn open_sessions(env: &Environment, dir: &Path, threads: usize, choice: ProviderChoice) -> Result<(Sessions, Provider), AsrError> {
+    let open = |provider: Provider| -> Result<Sessions, AsrError> {
+        let open_one = |graph: &str, arena: bool| session(env, &dir.join(graph), threads, arena, provider);
+        let encoder = open_one("encoder/model.onnx", false)?;
+        let cache_init = open_one("cache_init/model.onnx", false)?;
+        let decoder = open_one("decoder/model.onnx", true)?;
+        if !decoder.inputs().iter().any(|i| i.name() == "position_ids") {
+            return Err(AsrError::ModelLoad("Decoder ohne position_ids: dieses Bundle wird nicht unterstützt".into()));
+        }
+        let layout = build_decoder_layout(
+            decoder
+                .inputs()
+                .iter()
+                .map(|i| (i.name().to_string(), i.dtype().tensor_shape().map(|s| s.to_vec()).unwrap_or_default())),
+            decoder.outputs().iter().map(|o| o.name().to_string()),
+        )?;
+        Ok(Sessions { encoder, cache_init, decoder, layout, provider, binding_unsupported: false })
+    };
+    let want_directml = match choice {
+        ProviderChoice::Cpu => false,
+        ProviderChoice::DirectMl => true,
+        ProviderChoice::Auto => cfg!(target_os = "windows"),
+    };
+    if want_directml {
+        #[cfg(target_os = "windows")]
+        {
+            if directml_available() {
+                match open(Provider::DirectMl) {
+                    Ok(sessions) => {
+                        eprintln!("tell: Cohere nutzt DirectML (GPU)");
+                        return Ok((sessions, Provider::DirectMl));
+                    }
+                    Err(e) => eprintln!("tell: Cohere DirectML nicht nutzbar ({e}), Rückfall auf CPU"),
+                }
+            } else {
+                eprintln!("tell: Cohere DirectML-Provider nicht verfügbar, Rückfall auf CPU");
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            if choice == ProviderChoice::DirectMl {
+                eprintln!("tell: Cohere DirectML ist nur unter Windows verfügbar, Rückfall auf CPU");
+            }
+        }
+    }
+    Ok((open(Provider::Cpu)?, Provider::Cpu))
 }
 
 /// Die Exporte nennen manche Ein- und Ausgänge `input.x` bzw. `output.x`
@@ -350,6 +613,79 @@ struct Decoded {
     truncated: bool,
 }
 
+/// IoBinding-Pfad zuerst; jeder Fehler dort (Provider-Unterstützung, Gerät, Bindungsfehler) fällt einmal sauber auf den
+/// direkten Decoder-Pfad zurück. Fehler des direkten Pfads gehen unverändert an den DirectML→CPU-Rückfall weiter.
+#[cfg_attr(not(test), allow(dead_code))]
+fn decode_with_fallback_memory<T>(
+    binding_unsupported: &mut bool,
+    binding: impl FnOnce() -> Result<T, AsrError>,
+    direct: impl FnOnce() -> Result<T, AsrError>,
+) -> Result<T, AsrError> {
+    if *binding_unsupported {
+        return direct();
+    }
+    match binding() {
+        Ok(value) => Ok(value),
+        Err(e) => {
+            eprintln!("tell: Cohere IoBinding-Decoder nicht nutzbar ({e}), Rückfall auf direkten Pfad");
+            *binding_unsupported = true;
+            direct()
+        }
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn decode_with_fallback<T>(
+    binding: Result<T, AsrError>,
+    mut direct: impl FnMut() -> Result<T, AsrError>,
+) -> Result<T, AsrError> {
+    let mut forgotten = false;
+    decode_with_fallback_memory(&mut forgotten, || binding, || direct())
+}
+
+/// Wiederverwendbare Eingabe-Tensoren für `input_ids` / `position_ids`: der Prompt ist der erste Lauf, danach wird
+/// der einzelne neue Token in denselben Puffer geschrieben (keine Daten-Allokation je Token).
+struct TokenInputs {
+    first_ids: Tensor<i64>,
+    first_positions: Tensor<i64>,
+    next_id: Tensor<i64>,
+    next_position: Tensor<i64>,
+    first_len: usize,
+    at_start: bool,
+}
+
+impl TokenInputs {
+    fn new(prompt: &[i64]) -> Result<Self, AsrError> {
+        let len = prompt.len();
+        let first_ids = Tensor::from_array(([1usize, len], prompt.to_vec())).map_err(decode_err)?;
+        let first_positions = Tensor::from_array(([1usize, len], (0..len as i64).collect::<Vec<_>>())).map_err(decode_err)?;
+        let next_id = Tensor::from_array(([1usize, 1usize], vec![0i64])).map_err(decode_err)?;
+        let next_position = Tensor::from_array(([1usize, 1usize], vec![0i64])).map_err(decode_err)?;
+        Ok(Self { first_ids, first_positions, next_id, next_position, first_len: len, at_start: true })
+    }
+
+    fn current_len(&self) -> usize {
+        if self.at_start { self.first_len } else { 1 }
+    }
+
+    fn current(&self) -> (&Tensor<i64>, &Tensor<i64>) {
+        if self.at_start {
+            (&self.first_ids, &self.first_positions)
+        } else {
+            (&self.next_id, &self.next_position)
+        }
+    }
+
+    fn advance(&mut self, token: i64, position: i64) -> Result<(), AsrError> {
+        self.at_start = false;
+        let (_, ids) = self.next_id.try_extract_tensor_mut::<i64>().map_err(decode_err)?;
+        ids[0] = token;
+        let (_, pos) = self.next_position.try_extract_tensor_mut::<i64>().map_err(decode_err)?;
+        pos[0] = position;
+        Ok(())
+    }
+}
+
 impl CohereOnnxEngine {
     pub fn new(cfg: &CohereOnnxConfig) -> Result<Self, AsrError> {
         let missing: Vec<String> = cohere_files(&cfg.model_dir).into_iter().filter(|(_, ok)| !ok).map(|(p, _)| p.display().to_string()).collect();
@@ -369,12 +705,19 @@ impl CohereOnnxEngine {
         let tokenizer = Tokenizer::from_file(cfg.model_dir.join("tokenizer.json")).map_err(|e| AsrError::ModelLoad(format!("tokenizer.json: {e}")))?;
         let env = environment(cfg.runtime.as_deref())?;
         let threads = cfg.threads.max(1);
-        let open = |graph: &str, arena: bool| session(&env, &cfg.model_dir.join(graph), threads as usize, arena);
-        let sessions = Sessions { encoder: open("encoder/model.onnx", false)?, cache_init: open("cache_init/model.onnx", false)?, decoder: open("decoder/model.onnx", true)? };
-        if !sessions.decoder.inputs().iter().any(|i| i.name() == "position_ids") {
-            return Err(AsrError::ModelLoad("Decoder ohne position_ids: dieses Bundle wird nicht unterstützt".into()));
-        }
-        Ok(Self { sessions: Mutex::new(sessions), frontend, tokenizer, bundle, prompt, threads, language, mode: cfg.mode })
+        let (sessions, provider) = open_sessions(&env, &cfg.model_dir, threads as usize, requested_provider())?;
+        Ok(Self {
+            state: Mutex::new(EngineState { sessions, provider }),
+            frontend,
+            tokenizer,
+            bundle,
+            prompt,
+            threads,
+            language,
+            mode: cfg.mode,
+            env,
+            model_dir: cfg.model_dir.clone(),
+        })
     }
 
     /// Ein Stück (höchstens `max_chunk_samples`) durch Encoder, Cache-Aufbau und Decoder
@@ -389,38 +732,89 @@ impl CohereOnnxEngine {
         drop(inputs);
         let encoded: HashMap<String, DynValue> = encoded.into_iter().map(|(n, v)| (format!("encoder_outputs.{n}"), v)).collect();
         let flags = mask_flags(encoded.get("encoder_outputs.attention_mask").ok_or_else(|| AsrError::Decode("Encoder ohne Maske".into()))?)?;
-        let mut values: HashMap<String, DynValue> = run(&mut s.cache_init, &encoded)?.into_iter().collect();
+        let mut static_values: HashMap<String, DynValue> = run(&mut s.cache_init, &encoded)?.into_iter().collect();
         drop(encoded);
         let bias: Vec<f32> = flags.iter().map(|on| if *on { 0.0 } else { -1e4 }).collect();
-        values.insert("cross_bias".into(), tensor(vec![1, 1, 1, flags.len()], bias)?);
-        for input in s.decoder.inputs() {
-            if !input.name().starts_with("past_key_values.") {
-                continue;
-            }
-            let dims = input.dtype().tensor_shape().filter(|d| d.len() == 4 && d[1] > 0 && d[3] > 0);
-            let dims = dims.ok_or_else(|| AsrError::Decode(format!("{}: Form unbekannt", input.name())))?;
-            let (heads, size) = (dims[1] as usize, dims[3] as usize);
-            values.insert(input.name().to_string(), tensor::<f32>(vec![1, heads, 0, size], Vec::new())?);
-        }
+        static_values.insert("cross_bias".into(), tensor(vec![1, 1, 1, flags.len()], bias)?);
 
-        let mut next = self.prompt.clone();
+        // IoBinding hält die KV-Caches (auf DirectML im GPU-VRAM) zwischen den Tokens; scheitert es (Provider
+        // unterstützt es nicht, Gerät weg), wird derselbe Decode-Lauf direkt wiederholt, ohne Daten zu verlieren.
+        // Ein dauerhaft fehlschlagendes IoBinding wird für diese Sitzung gemerkt und nicht bei jedem Stück erneut probiert.
+        if s.binding_unsupported {
+            return self.decode_loop_direct(s, &mut static_values);
+        }
+        match self.decode_loop_binding(s, &static_values) {
+            Ok(decoded) => Ok(decoded),
+            Err(e) => {
+                eprintln!("tell: Cohere IoBinding-Decoder nicht nutzbar ({e}), Rückfall auf direkten Pfad");
+                s.binding_unsupported = true;
+                self.decode_loop_direct(s, &mut static_values)
+            }
+        }
+    }
+
+    fn initial_past_values(layout: &DecoderLayout) -> Result<Vec<Option<DynValue>>, AsrError> {
+        let mut values: Vec<Option<DynValue>> = (0..layout.input_kinds.len()).map(|_| None).collect();
+        for (idx, kind) in layout.input_kinds.iter().enumerate() {
+            if let DecoderInputKind::Past { heads, size } = *kind {
+                values[idx] = Some(tensor::<f32>(vec![1, heads, 0, size], Vec::new())?);
+            }
+        }
+        Ok(values)
+    }
+
+    fn direct_values(layout: &DecoderLayout, static_values: &mut HashMap<String, DynValue>) -> Result<Vec<Option<DynValue>>, AsrError> {
+        let mut values = Self::initial_past_values(layout)?;
+        for (idx, kind) in layout.input_kinds.iter().enumerate() {
+            if *kind == DecoderInputKind::Static {
+                let key = &layout.input_canonical[idx];
+                let value = static_values.remove(key).ok_or_else(|| AsrError::Decode(format!("unbekannter Eingang {}", layout.input_names[idx])))?;
+                values[idx] = Some(value);
+            }
+        }
+        Ok(values)
+    }
+
+    fn decode_token_argmax(value: &DynValue) -> Result<Option<usize>, AsrError> {
+        let (shape, data) = value.try_extract_tensor::<f32>().map_err(decode_err)?;
+        let vocab = shape.last().copied().unwrap_or(0).max(0) as usize;
+        let row = data.len().checked_sub(vocab).filter(|_| vocab > 0).map(|from| &data[from..]);
+        // wie numpy: bei Gleichstand das erste Maximum
+        Ok(row.map(|r| r.iter().enumerate().fold(0, |best, (i, x)| if *x > r[best] { i } else { best })))
+    }
+
+    /// Direkter Decoder-Pfad mit einmalig aufgelöstem Layout: keine Namen-/HashMap-/String-Allokationen je Token.
+    fn decode_loop_direct(&self, s: &mut Sessions, static_values: &mut HashMap<String, DynValue>) -> Result<Decoded, AsrError> {
+        if s.layout.logits_output.is_none() {
+            return Err(AsrError::Decode("Decoder ohne Logits".into()));
+        }
+        let mut values = Self::direct_values(&s.layout, static_values)?;
+        let mut token_inputs = TokenInputs::new(&self.prompt)?;
+        let mut tokens = Vec::with_capacity(self.bundle.max_length - self.prompt.len());
         let mut position = 0i64;
-        let mut tokens = Vec::new();
+        let layout = &s.layout;
+        let decoder = &mut s.decoder;
         for _ in 0..self.bundle.max_length - self.prompt.len() {
-            let len = next.len();
-            values.insert("input_ids".into(), tensor(vec![1, len], next)?);
-            values.insert("position_ids".into(), tensor(vec![1, len], (position..position + len as i64).collect::<Vec<i64>>())?);
-            let outputs = run(&mut s.decoder, &values)?;
+            let (ids, pos) = token_inputs.current();
+            let mut inputs: Vec<SessionInputValue> = Vec::with_capacity(layout.input_kinds.len());
+            for (idx, kind) in layout.input_kinds.iter().enumerate() {
+                match kind {
+                    DecoderInputKind::InputIds => inputs.push(SessionInputValue::from(ids)),
+                    DecoderInputKind::PositionIds => inputs.push(SessionInputValue::from(pos)),
+                    _ => {
+                        let value = values[idx].as_ref().ok_or_else(|| AsrError::Decode(format!("Eingang {} fehlt", layout.input_names[idx])))?;
+                        inputs.push(SessionInputValue::from(value));
+                    }
+                }
+            }
+            let outputs = decoder.run(SessionInputs::from(inputs.as_slice())).map_err(decode_err)?;
+            drop(inputs);
             let mut token = None;
-            for (name, value) in outputs {
-                if name == "logits" {
-                    let (shape, data) = value.try_extract_tensor::<f32>().map_err(decode_err)?;
-                    let vocab = shape.last().copied().unwrap_or(0).max(0) as usize;
-                    let row = data.len().checked_sub(vocab).filter(|_| vocab > 0).map(|from| &data[from..]);
-                    // wie numpy: bei Gleichstand das erste Maximum
-                    token = row.map(|r| r.iter().enumerate().fold(0, |best, (i, x)| if *x > r[best] { i } else { best }));
-                } else if let Some(past) = name.strip_prefix("present.") {
-                    values.insert(format!("past_key_values.{past}"), value);
+            for ((_, value), target) in outputs.into_iter().zip(layout.output_targets.iter()) {
+                match *target {
+                    DecoderOutputTarget::Logits => token = Self::decode_token_argmax(&value)?,
+                    DecoderOutputTarget::Past(slot) => values[slot] = Some(value),
+                    DecoderOutputTarget::Ignore => {}
                 }
             }
             let token = token.ok_or_else(|| AsrError::Decode("Decoder ohne Logits".into()))? as i64;
@@ -428,15 +822,101 @@ impl CohereOnnxEngine {
                 return Ok(Decoded { tokens, truncated: false });
             }
             tokens.push(token as u32);
-            position += len as i64;
-            next = vec![token];
+            position += token_inputs.current_len() as i64;
+            token_inputs.advance(token, position)?;
+        }
+        Ok(Decoded { tokens, truncated: true })
+    }
+
+    /// Decoder-Schleife über `IoBinding`: statische Cross-Attention-Eingänge bleiben gebunden, `present.*`-KV-Ausgänge
+    /// werden auf DirectML im GPU-Speicher gehalten und im nächsten Token als `past_key_values.*` eingespeist.
+    fn decode_loop_binding(&self, s: &mut Sessions, static_values: &HashMap<String, DynValue>) -> Result<Decoded, AsrError> {
+        if s.layout.logits_output.is_none() {
+            return Err(AsrError::Decode("Decoder ohne Logits".into()));
+        }
+        let provider = s.provider;
+        let layout = &s.layout;
+        let decoder = &mut s.decoder;
+        let mut binding: IoBinding = decoder.create_binding().map_err(decode_err)?;
+        let cpu_default = MemoryInfo::new(AllocationDevice::CPU, 0, AllocatorType::Device, MemoryType::Default).map_err(decode_err)?;
+        let cpu_output = MemoryInfo::new(AllocationDevice::CPU, 0, AllocatorType::Device, MemoryType::CPUOutput).map_err(decode_err)?;
+        let dml_output = if provider == Provider::DirectMl {
+            Some(MemoryInfo::new(AllocationDevice::DIRECTML, 0, AllocatorType::Device, MemoryType::Default).map_err(decode_err)?)
+        } else {
+            None
+        };
+        // Ausgaben in Session-Reihenfolge binden, damit `run_binding` positional zugeordnet werden kann.
+        for (outlet, target) in decoder.outputs().iter().zip(layout.output_targets.iter()) {
+            let mem = match target {
+                DecoderOutputTarget::Logits | DecoderOutputTarget::Ignore => {
+                    if provider == Provider::DirectMl {
+                        &cpu_output
+                    } else {
+                        &cpu_default
+                    }
+                }
+                DecoderOutputTarget::Past(_) => {
+                    if provider == Provider::DirectMl {
+                        dml_output.as_ref().unwrap_or(&cpu_output)
+                    } else {
+                        &cpu_default
+                    }
+                }
+            };
+            binding.bind_output_to_device(outlet.name(), mem).map_err(decode_err)?;
+        }
+        // Cross-Attention-Cache / cross_bias: einmal binden, bleibt über alle Token unverändert.
+        for (idx, kind) in layout.input_kinds.iter().enumerate() {
+            if *kind == DecoderInputKind::Static {
+                let value = static_values
+                    .get(&layout.input_canonical[idx])
+                    .ok_or_else(|| AsrError::Decode(format!("unbekannter Eingang {}", layout.input_names[idx])))?;
+                binding.bind_input(layout.input_names[idx].as_str(), value).map_err(decode_err)?;
+            }
+        }
+
+        let mut past_values = Self::initial_past_values(layout)?;
+        let mut token_inputs = TokenInputs::new(&self.prompt)?;
+        let mut tokens = Vec::with_capacity(self.bundle.max_length - self.prompt.len());
+        let mut position = 0i64;
+        for _ in 0..self.bundle.max_length - self.prompt.len() {
+            {
+                let (ids, pos) = token_inputs.current();
+                for (idx, kind) in layout.input_kinds.iter().enumerate() {
+                    match kind {
+                        DecoderInputKind::InputIds => binding.bind_input(layout.input_names[idx].as_str(), ids).map_err(decode_err)?,
+                        DecoderInputKind::PositionIds => binding.bind_input(layout.input_names[idx].as_str(), pos).map_err(decode_err)?,
+                        DecoderInputKind::Past { .. } => {
+                            let value = past_values[idx].as_ref().ok_or_else(|| AsrError::Decode(format!("Eingang {} fehlt", layout.input_names[idx])))?;
+                            binding.bind_input(layout.input_names[idx].as_str(), value).map_err(decode_err)?;
+                        }
+                        DecoderInputKind::Static => {}
+                    }
+                }
+            }
+            let outputs = decoder.run_binding(&binding).map_err(decode_err)?;
+            let mut token = None;
+            for ((_, value), target) in outputs.into_iter().zip(layout.output_targets.iter()) {
+                match *target {
+                    DecoderOutputTarget::Logits => token = Self::decode_token_argmax(&value)?,
+                    DecoderOutputTarget::Past(slot) => past_values[slot] = Some(value),
+                    DecoderOutputTarget::Ignore => {}
+                }
+            }
+            let token = token.ok_or_else(|| AsrError::Decode("Decoder ohne Logits".into()))? as i64;
+            if token == self.bundle.eos_token_id {
+                return Ok(Decoded { tokens, truncated: false });
+            }
+            tokens.push(token as u32);
+            position += token_inputs.current_len() as i64;
+            token_inputs.advance(token, position)?;
         }
         Ok(Decoded { tokens, truncated: true })
     }
 
     /// Text eines Stücks. Erreicht der Decoder die Token-Grenze, wird an der leisesten Stelle der Mitte geteilt und neu erkannt,
-    /// damit hinten nichts still fehlt.
-    fn decode_chunk(&self, s: &mut Sessions, audio: &[f32], texts: &mut Vec<String>) -> Result<(), AsrError> {
+    /// damit hinten nichts still fehlt. Unter `MIN_SPLIT_SECONDS` bleibt nur der Teiltext: als unvollständig kennzeichnen.
+    fn decode_chunk(&self, s: &mut Sessions, audio: &[f32], texts: &mut Vec<String>, incomplete: &mut Option<String>) -> Result<(), AsrError> {
         // weniger als zwei Rahmen: der Encoder kann damit nicht rechnen, und gesprochen ist darin nichts
         if audio.len() < 2 * self.bundle.hop_size {
             return Ok(());
@@ -446,10 +926,12 @@ impl CohereOnnxEngine {
             if audio.len() >= MIN_SPLIT_SECONDS * self.bundle.sample_rate as usize {
                 let (n, window) = (audio.len(), self.bundle.energy_window_samples);
                 let cut = quietest_offset(audio, n / 4, 3 * n / 4, window).unwrap_or(n / 2);
-                self.decode_chunk(s, &audio[..cut], texts)?;
-                return self.decode_chunk(s, &audio[cut..], texts);
+                self.decode_chunk(s, &audio[..cut], texts, incomplete)?;
+                return self.decode_chunk(s, &audio[cut..], texts, incomplete);
             }
-            eprintln!("tell: Cohere erreichte die Token-Grenze ohne Textende; die Aufnahme bleibt gespeichert");
+            let reason = short_truncation_reason();
+            eprintln!("tell: Cohere erreichte die Token-Grenze ohne Textende (unter {MIN_SPLIT_SECONDS} s); Erkennung gilt als unvollständig, Aufnahme und Teiltext bleiben gesichert");
+            *incomplete = Some(reason);
         }
         let text = self.tokenizer.decode(&d.tokens, true).map_err(decode_err)?;
         let text = text.trim();
@@ -460,9 +942,29 @@ impl CohereOnnxEngine {
     }
 }
 
+fn short_truncation_reason() -> String {
+    format!("Cohere erreichte die Token-Grenze vor dem Textende bei einem Stück unter {MIN_SPLIT_SECONDS} s")
+}
+
+/// Join der Stücke; ein abgeschnittener Kurzabschnitt wird nie als vollständiger Erfolg zurückgegeben.
+fn finish_transcription(texts: Vec<String>, incomplete: Option<String>) -> Result<String, AsrError> {
+    let text = texts.join(" ");
+    match incomplete {
+        Some(reason) => Err(AsrError::Incomplete { text, reason }),
+        None => Ok(text),
+    }
+}
+
 impl AsrEngine for CohereOnnxEngine {
     fn name(&self) -> String {
-        format!("onnxruntime cohere-transcribe-2.0-nano ({} Threads, {}, {})", self.threads, self.language, self.mode.as_str())
+        let provider = self.state.lock().unwrap_or_else(|e| e.into_inner()).provider;
+        format!(
+            "onnxruntime cohere-transcribe-2.0-nano ({} Threads, {}, {}, {})",
+            self.threads,
+            self.language,
+            self.mode.as_str(),
+            provider.as_str()
+        )
     }
 
     /// Beliebig lange Aufnahmen: die Stückelung macht die Engine selbst, deshalb bleibt `max_segment_seconds` bei `None`
@@ -477,13 +979,34 @@ impl AsrEngine for CohereOnnxEngine {
             return Err(AsrError::Decode("Audio enthält ungültige Werte".into()));
         }
         // nach einer Panik in einem früheren Aufruf sind die Sitzungen selbst unversehrt
-        let mut s = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        let mut texts = Vec::new();
-        let b = &self.bundle;
-        for (start, end) in chunk_ranges(samples, b.max_chunk_samples, b.boundary_search_samples, b.energy_window_samples) {
-            self.decode_chunk(&mut s, &samples[start..end], &mut texts)?;
-        }
-        Ok(texts.join(" "))
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let EngineState { sessions, provider } = &mut *guard;
+        let result = run_with_cpu_fallback(
+            provider,
+            sessions,
+            |s| {
+                let mut texts = Vec::new();
+                let mut incomplete = None;
+                let b = &self.bundle;
+                for (start, end) in chunk_ranges(samples, b.max_chunk_samples, b.boundary_search_samples, b.energy_window_samples) {
+                    self.decode_chunk(s, &samples[start..end], &mut texts, &mut incomplete)?;
+                }
+                finish_transcription(texts, incomplete)
+            },
+            || {
+                open_sessions(&self.env, &self.model_dir, self.threads as usize, ProviderChoice::Cpu).map(|(s, _)| s)
+            },
+        );
+        // Der tatsächliche Provider (nach einem CPU-Rückfall) muss auch in den Sitzungen veröffentlicht sein.
+        sessions.provider = *provider;
+        result
+    }
+
+    /// Die Vorab-Erkennung schneidet an Pausen und an der Bundle-Chunk-Grenze (`max_chunk_samples`), damit während
+    /// langer Diktate laufend Stücke committet werden. Der Offline-Pfad `transcribe_long` bleibt über `max_segment_seconds() == None`
+    /// unverändert und nutzt weiterhin Coheres eigene `chunk_ranges`.
+    fn stream_segment_seconds(&self) -> Option<f32> {
+        Some(self.bundle.max_chunk_samples as f32 / self.bundle.sample_rate.max(1) as f32)
     }
 }
 
@@ -506,6 +1029,77 @@ mod tests {
         drop(first);
         let second = CohereOnnxEngine::new(&cfg).unwrap();
         assert_eq!(second.transcribe(&samples, 16_000).unwrap(), text);
+    }
+
+    #[test]
+    fn directml_run_error_falls_back_to_cpu_once_and_cpu_errors_are_not_retried() {
+        let mut provider = Provider::DirectMl;
+        let mut label = "directml".to_string();
+        let (mut attempts, mut rebuilds) = (0, 0);
+        let text = run_with_cpu_fallback(
+            &mut provider,
+            &mut label,
+            |label| {
+                attempts += 1;
+                if *label == "directml" {
+                    Err(AsrError::Decode("DirectML-Gerät getrennt".into()))
+                } else {
+                    Ok(format!("Text über {label}"))
+                }
+            },
+            || {
+                rebuilds += 1;
+                Ok("cpu".to_string())
+            },
+        )
+        .unwrap();
+        assert_eq!(text, "Text über cpu");
+        assert_eq!((provider, label.as_str(), attempts, rebuilds), (Provider::Cpu, "cpu", 2, 1));
+
+        // Reiner CPU-Fehler wird nicht wiederholt und baut keine neuen Sitzungen.
+        let mut provider = Provider::Cpu;
+        let mut attempts = 0;
+        let err = run_with_cpu_fallback(
+            &mut provider,
+            &mut String::new(),
+            |_| {
+                attempts += 1;
+                Err::<String, _>(AsrError::Decode("kaputt".into()))
+            },
+            || panic!("CPU-Fehler darf nicht neu bauen"),
+        )
+        .unwrap_err();
+        assert!(matches!(err, AsrError::Decode(_)));
+        assert_eq!((provider, attempts), (Provider::Cpu, 1));
+
+        // Auch ein Panic im DirectML-Lauf führt auf CPU zurück statt die Zustellung abzubrechen.
+        let mut provider = Provider::DirectMl;
+        let mut label = "directml".to_string();
+        let text = run_with_cpu_fallback(
+            &mut provider,
+            &mut label,
+            |label| {
+                if *label == "directml" {
+                    panic!("DirectML-Panic");
+                }
+                Ok(format!("Text über {label}"))
+            },
+            || Ok("cpu".to_string()),
+        )
+        .unwrap();
+        assert_eq!((text.as_str(), provider), ("Text über cpu", Provider::Cpu));
+
+        // Auch ein gescheiterter CPU-Rückfall nach DirectML-Fehler wird sauber als Fehler gemeldet.
+        let mut provider = Provider::DirectMl;
+        let err = run_with_cpu_fallback::<String>(
+            &mut provider,
+            &mut "directml".to_string(),
+            |_| Err(AsrError::Decode("DML weg".into())),
+            || Err(AsrError::ModelLoad("CPU-Aufbau fehlgeschlagen".into())),
+        )
+        .unwrap_err();
+        assert!(matches!(err, AsrError::ModelLoad(_)));
+        assert_eq!(provider, Provider::DirectMl, "Provider bleibt bei fehlgeschlagenem Rückfall unverändert");
     }
 
     #[test]
@@ -555,5 +1149,236 @@ mod tests {
             assert!(mean.abs() < 1e-4 && (var - 1.0).abs() < 1e-3, "{mean} {var}");
         }
         assert!(Frontend::new(&bytes[4..], &b).is_err());
+    }
+
+    fn test_bundle(feature_bins: usize) -> Bundle {
+        Bundle {
+            sample_rate: 16_000,
+            feature_bins,
+            fft_size: 512,
+            window_size: 400,
+            hop_size: 160,
+            preemphasis: 0.97,
+            max_chunk_samples: 560_000,
+            boundary_search_samples: 80_000,
+            energy_window_samples: 1600,
+            eos_token_id: 3,
+            max_length: 512,
+            prompts: HashMap::new(),
+        }
+    }
+
+    fn test_frontend(feature_bins: usize) -> (Frontend, Bundle) {
+        let b = test_bundle(feature_bins);
+        let mut tables = vec![1.0f32; 400];
+        for band in 0..feature_bins {
+            let lo = 8 + band * 30;
+            tables.extend((0..257).map(|f| if (lo..lo + 25).contains(&f) { 1.0 } else { 0.0 }));
+        }
+        let bytes: Vec<u8> = tables.iter().flat_map(|f| f.to_le_bytes()).collect();
+        (Frontend::new(&bytes, &b).unwrap(), b)
+    }
+
+    #[test]
+    fn row_major_frontend_matches_column_major_reference() {
+        let (front, _) = test_frontend(3);
+        let audio: Vec<f32> = (0..12_345)
+            .map(|i| ((i * i) as f32 * 0.001).sin() * (i as f32 / 16_000.0) + 0.01 * ((i as f32) * 0.31).cos())
+            .collect();
+        let (mut row_major, frames, bins, valid) = front.log_mel(&audio);
+        assert_eq!((frames, bins, valid), (78, 3, 77));
+        let mut column_major = row_major.clone();
+        for m in 0..bins {
+            let column = || column_major.iter().skip(m).step_by(bins).take(valid);
+            let mean = column().map(|v| f64::from(*v)).sum::<f64>() / valid.max(1) as f64;
+            let variance = column().map(|v| (f64::from(*v) - mean).powi(2)).sum::<f64>() / valid.saturating_sub(1).max(1) as f64;
+            let scale = variance.sqrt() + 1e-5;
+            for (t, v) in column_major.iter_mut().skip(m).step_by(bins).enumerate() {
+                *v = if t < valid { ((f64::from(*v) - mean) / scale) as f32 } else { 0.0 };
+            }
+        }
+        normalize_row_major(&mut row_major, bins, valid);
+        assert_eq!(row_major.len(), column_major.len());
+        let mut max_diff = 0.0f32;
+        for (a, b) in row_major.iter().zip(&column_major) {
+            let d = (a - b).abs();
+            if d > max_diff {
+                max_diff = d;
+            }
+            assert!(d < 1e-5, "Abweichung {d}: {a} vs {b}");
+        }
+        assert!(max_diff < 1e-5, "maximale Abweichung {max_diff}");
+        let features = front.features(&audio);
+        assert_eq!(features.values.len(), row_major.len());
+        for (a, b) in features.values.iter().zip(&row_major) {
+            assert_eq!(a.to_bits(), b.to_bits(), "features() nutzt denselben Row-Major-Pfad");
+        }
+    }
+
+    #[test]
+    fn decoder_layout_resolves_past_slots_and_cross_attention_once() {
+        let inputs = vec![
+            ("input.input_ids".to_string(), vec![1, -1]),
+            ("position_ids".to_string(), vec![1, -1]),
+            ("cross_bias".to_string(), vec![1, 1, 1, -1]),
+            ("past_key_values.0.key".to_string(), vec![1, 8, -1, 128]),
+            ("past_key_values.0.value".to_string(), vec![1, 8, -1, 128]),
+            ("past_key_values.1.key".to_string(), vec![1, 8, -1, 128]),
+            ("past_key_values.1.value".to_string(), vec![1, 8, -1, 128]),
+            ("cross_attention_kv.0.key".to_string(), vec![1, 8, -1, 128]),
+        ];
+        let outputs = vec![
+            "output.logits".to_string(),
+            "output.present.0.key".to_string(),
+            "output.present.0.value".to_string(),
+            "output.present.1.key".to_string(),
+            "output.present.1.value".to_string(),
+            "output.present.9.key".to_string(),
+            "unused".to_string(),
+        ];
+        let layout = build_decoder_layout(inputs, outputs).unwrap();
+        assert_eq!(
+            layout.input_kinds,
+            vec![
+                DecoderInputKind::InputIds,
+                DecoderInputKind::PositionIds,
+                DecoderInputKind::Static,
+                DecoderInputKind::Past { heads: 8, size: 128 },
+                DecoderInputKind::Past { heads: 8, size: 128 },
+                DecoderInputKind::Past { heads: 8, size: 128 },
+                DecoderInputKind::Past { heads: 8, size: 128 },
+                DecoderInputKind::Static,
+            ]
+        );
+        assert_eq!(layout.input_canonical[0], "input_ids");
+        assert_eq!(layout.input_canonical[2], "cross_bias");
+        assert_eq!(layout.input_canonical[7], "cross_attention_kv.0.key");
+        assert_eq!(
+            layout.output_targets,
+            vec![
+                DecoderOutputTarget::Logits,
+                DecoderOutputTarget::Past(3),
+                DecoderOutputTarget::Past(4),
+                DecoderOutputTarget::Past(5),
+                DecoderOutputTarget::Past(6),
+                DecoderOutputTarget::Ignore,
+                DecoderOutputTarget::Ignore,
+            ]
+        );
+        assert_eq!(layout.logits_output, Some(0));
+
+        // kaputte KV-Form wird schon beim Aufbau abgewiesen
+        let bad = vec![("past_key_values.0.key".to_string(), vec![1, 8, 0])];
+        assert!(build_decoder_layout(bad, Vec::<String>::new()).is_err());
+    }
+
+    #[test]
+    fn truncated_short_chunk_is_marked_incomplete_and_keeps_partial_text() {
+        let err = finish_transcription(vec!["Hallo Welt".into()], Some(short_truncation_reason())).unwrap_err();
+        match err {
+            AsrError::Incomplete { text, reason } => {
+                assert_eq!(text, "Hallo Welt");
+                assert!(reason.contains("Token-Grenze") && reason.contains("unvollständig") || reason.contains("unter 5 s"), "{reason}");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(finish_transcription(vec!["ganz".into()], None).unwrap(), "ganz");
+        // Ein DirectML-Fehler fällt auf CPU zurück; eine unvollständige Erkennung wird nicht als Provider-Fehler wiederholt.
+        let mut provider = Provider::DirectMl;
+        let mut attempts = 0;
+        let mut rebuilds = 0;
+        let err = run_with_cpu_fallback(
+            &mut provider,
+            &mut 0usize,
+            |_| {
+                attempts += 1;
+                Err(AsrError::Incomplete { text: "Teil".into(), reason: "Grenze".into() })
+            },
+            || {
+                rebuilds += 1;
+                Ok(0usize)
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, AsrError::Incomplete { .. }));
+        assert_eq!((provider, attempts, rebuilds), (Provider::DirectMl, 1, 0));
+    }
+
+    #[test]
+    fn failed_iobinding_is_remembered_for_the_session() {
+        let mut unsupported = false;
+        let (mut binding_calls, mut direct_calls) = (0, 0);
+        let first = decode_with_fallback_memory(
+            &mut unsupported,
+            || {
+                binding_calls += 1;
+                Err::<&str, _>(AsrError::Decode("IoBinding nicht unterstützt".into()))
+            },
+            || {
+                direct_calls += 1;
+                Ok("direkt-1")
+            },
+        )
+        .unwrap();
+        assert_eq!((first, unsupported, binding_calls, direct_calls), ("direkt-1", true, 1, 1));
+        let second = decode_with_fallback_memory(
+            &mut unsupported,
+            || {
+                binding_calls += 1;
+                Ok("gebunden")
+            },
+            || {
+                direct_calls += 1;
+                Ok("direkt-2")
+            },
+        )
+        .unwrap();
+        assert_eq!((second, binding_calls, direct_calls), ("direkt-2", 1, 2), "kein zweiter IoBinding-Versuch");
+    }
+
+    #[test]
+    fn decoder_binding_failure_falls_back_to_direct_without_retrying_cpu_rebuild() {
+        let (mut binding_calls, mut direct_calls) = (0, 0);
+        let ok = decode_with_fallback(
+            {
+                binding_calls += 1;
+                Err(AsrError::Decode("IoBinding nicht unterstützt".into()))
+            },
+            || {
+                direct_calls += 1;
+                Ok("direkt".to_string())
+            },
+        )
+        .unwrap();
+        assert_eq!((ok.as_str(), binding_calls, direct_calls), ("direkt", 1, 1));
+
+        let (mut binding_calls, mut direct_calls) = (0, 0);
+        let ok = decode_with_fallback(
+            {
+                binding_calls += 1;
+                Ok("gebunden".to_string())
+            },
+            || {
+                direct_calls += 1;
+                Ok("direkt".to_string())
+            },
+        )
+        .unwrap();
+        assert_eq!((ok.as_str(), binding_calls, direct_calls), ("gebunden", 1, 0));
+
+        let (mut binding_calls, mut direct_calls) = (0, 0);
+        let err = decode_with_fallback::<String>(
+            {
+                binding_calls += 1;
+                Err(AsrError::Decode("Bindung kaputt".into()))
+            },
+            || {
+                direct_calls += 1;
+                Err(AsrError::Decode("DirectML-Gerät weg".into()))
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, AsrError::Decode(_)) && err.to_string().contains("DirectML"));
+        assert_eq!((binding_calls, direct_calls), (1, 1));
     }
 }

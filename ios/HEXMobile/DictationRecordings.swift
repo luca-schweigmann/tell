@@ -1,3 +1,4 @@
+import AVFAudio
 import Foundation
 
 /// Where the app's dictations record: `Application Support/Tell/Recordings`, excluded from
@@ -38,7 +39,20 @@ nonisolated struct DictationRecordings: Sendable {
         case unreadableEntryLink
     }
 
-    static let shared = DictationRecordings()
+    /// Unit tests run inside the app, on an iPhone in the real app's container: their recordings
+    /// go to a temporary folder there, never among the person's (58 test stubs of 3 bytes
+    /// made Verlauf warn about recordings without text).
+    static let shared = forProcess(environment: ProcessInfo.processInfo.environment)
+
+    static func forProcess(environment: [String: String]) -> DictationRecordings {
+        guard environment["XCTestConfigurationFilePath"] != nil else { return DictationRecordings() }
+        let folder = FileManager.default.temporaryDirectory
+            .appendingPathComponent("TellTests-\(ProcessInfo.processInfo.processIdentifier)", isDirectory: true)
+        return DictationRecordings(
+            directory: folder.appendingPathComponent("Recordings", isDirectory: true),
+            incompleteDirectory: folder.appendingPathComponent("IncompleteDictations", isDirectory: true)
+        )
+    }
 
     private let directoryOverride: URL?
     private let incompleteDirectoryOverride: URL?
@@ -233,7 +247,8 @@ nonisolated struct DictationRecordings: Sendable {
 
     /// Every noted recording except `busy` ones (recording or transcribing now). One a process
     /// left mid-way is marked for recovery and its header repaired; a note whose recording is
-    /// gone is dropped. Oldest first.
+    /// gone is dropped, one whose file holds no audio at all stays on disk but isn't offered:
+    /// there is nothing in it to recover. Oldest first.
     func reconcile(excluding busy: Set<URL>) -> [Pending] {
         var found: [Pending] = []
         let folders = [try? resolvedDirectory(), try? resolvedIncompleteDirectory()].compactMap { $0 }
@@ -252,10 +267,20 @@ nonisolated struct DictationRecordings: Sendable {
                     try? write(note, for: wav)
                 }
                 WAVRepair.repairIfNeeded(wav)
+                guard !Self.holdsNoAudio(wav) else { continue }
                 found.append(Pending(url: wav, note: note))
             }
         }
         return found.sorted { $0.note.startedAt < $1.note.startedAt }
+    }
+
+    /// Surely nothing recorded: no more bytes than a WAV header, or a readable file of 0 frames.
+    /// A file that can't be read or sized counts as audio.
+    static func holdsNoAudio(_ url: URL) -> Bool {
+        guard let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize else { return false }
+        if size <= 44 { return true }
+        guard let file = try? AVAudioFile(forReading: url) else { return false }
+        return file.length == 0
     }
 
     func note(for url: URL) -> Note? { read(url) }

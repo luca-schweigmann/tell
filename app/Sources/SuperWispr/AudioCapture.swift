@@ -1,6 +1,7 @@
 @preconcurrency import AVFoundation
 import CoreAudio
 import Foundation
+import os
 import TellCore
 
 /// Ein langlebiges Mikrofon-Objekt für alle Diktate (ersetzt den Recorder pro Diktat).
@@ -65,20 +66,59 @@ final class AudioCapture: NSObject, @unchecked Sendable {
     /// Gerät gewechselt (für die Statuszeile)
     var onDeviceChange: (@Sendable () -> Void)?
 
+    /// Bündelt Pegel und Spitzenwert auf 30 Hz: `level` ist der neueste Wert, `peak` das Maximum seit dem letzten
+    /// Update, damit der Watchdog auch einen kurzen Ausschlag zwischen zwei Ticks nie verliert.
+    struct LevelBatch: Sendable {
+        static let minInterval: Double = 1.0 / 30.0
+        private var pendingLevel: Float?
+        private var pendingPeak: Int16 = -1
+        private var lastEmit: Double = -.infinity
+
+        init() {}
+
+        mutating func record(level: Float, peak: Int16, now: Double) -> (level: Float, peak: Int16)? {
+            pendingLevel = level
+            if peak > pendingPeak { pendingPeak = peak }
+            guard now - lastEmit >= Self.minInterval, let level = pendingLevel else { return nil }
+            let frame = (level: level, peak: max(0, pendingPeak))
+            pendingLevel = nil
+            pendingPeak = -1
+            lastEmit = now
+            return frame
+        }
+
+        mutating func reset() {
+            pendingLevel = nil
+            pendingPeak = -1
+            lastEmit = -.infinity
+        }
+    }
+
+    private struct MeterState: Sendable {
+        var onMeter: (@Sendable (_ level: Float, _ peak: Int16) -> Void)? = nil
+        var batch = LevelBatch()
+    }
+    private let meterLock = OSAllocatedUnfairLock(initialState: MeterState())
+    private let meterClock: @Sendable () -> Double
+
     override convenience init() { self.init(observeDevices: true) }
 
-    /// Synthetische Puffer ohne Beobachter für echte Geräte prüfen.
-    init(observeDevices: Bool) {
+    /// Synthetische Puffer ohne Beobachter für echte Geräte prüfen. `now` ist nur für Tests austauschbar.
+    init(observeDevices: Bool, now: @escaping @Sendable () -> Double = { ProcessInfo.processInfo.systemUptime }) {
+        meterClock = now
         super.init()
         if observeDevices { AudioDevices.observe(queue: controlQueue) { [weak self] in self?.devicesChanged() } }
     }
 
     deinit { teardown() }
 
-    /// Pegel 0…1 je Puffer (nur während einer Aufnahme)
-    var onLevel: (@Sendable (Float) -> Void)?
-    /// Spitzenwert (Int16-Betrag) je Puffer während einer Aufnahme: Futter für `AudioWatchdog` (Audio-Wahrheit)
-    var onPeak: (@Sendable (Int16) -> Void)?
+    /// Gebündelter Pegel 0…1 und Spitzenwert (Int16-Betrag) während einer Aufnahme, höchstens alle 33 ms:
+    /// `level` für Waveform und Mikrofontest, `peak` als Maximum seit dem letzten Update für `AudioWatchdog`.
+    /// Die Callbacks werden lock-geschützt gespeichert und nie unter dem Lock aufgerufen.
+    var onMeter: (@Sendable (_ level: Float, _ peak: Int16) -> Void)? {
+        get { meterLock.withLock { $0.onMeter } }
+        set { meterLock.withLock { $0.onMeter = newValue } }
+    }
     /// Eingang weg (kein Gerät mehr): Aufnahme stoppen und verarbeiten, was da ist
     var onInputLost: (@Sendable () -> Void)?
     /// Kaltstart: ms vom Tastendruck bis zum ersten Puffer
@@ -105,7 +145,7 @@ final class AudioCapture: NSObject, @unchecked Sendable {
     var conversionCounts: (live: Int, preRoll: Int) { lock.withLock { (liveConversions, preRollConversions) } }
     #endif
 
-    /// Wie ungleich liefert das Mikrofon in der Praxis?
+    /// Wie ungleich liefert das Mikrofon in der Praxis? Am Studio hängt weder ein internes noch ein Bluetooth-Mikrofon.
     struct BlockSizes: Equatable, Sendable {
         private(set) var count = 0, changes = 0, smallest = 0, largest = 0
         private var last = 0
@@ -160,6 +200,7 @@ final class AudioCapture: NSObject, @unchecked Sendable {
         // Der Vorlauf gehört genau einer Aufnahme. Auch den Filtervorlauf (20 ms)
         // nie beim nächsten Tastendruck wiederverwenden, selbst nach Abbruch.
         raw.clear()
+        meterLock.withLock { $0.batch.reset() }
         lock.unlock()
         if startEngine {
             // auch wenn die Engine eben noch lief: ein Gerätewechsel im Leerlauf kann sie gerade abgebaut haben
@@ -169,6 +210,31 @@ final class AudioCapture: NSObject, @unchecked Sendable {
             }
         }
         return pre
+    }
+
+    /// Hängt einen erst nach der schnellen Passwortfeld-Prüfung angelegten Spool an die laufende Aufnahme und schreibt
+    /// die bis dahin nur im RAM gepufferten Samples hinein. Ist die Aufnahme schon vorbei oder eine andere Generation
+    /// aktiv, wird nichts angehängt (false).
+    @discardableResult
+    func attachSpool(_ spool: RecordingSpool, generation explicitGen: Int? = nil) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        let gen = explicitGen ?? generation
+        guard recording, gen == generation, self.spool == nil else { return false }
+        self.spool = spool
+        let buffered = samples
+        if !buffered.isEmpty { spool.append(buffered) }
+        return true
+    }
+
+    /// Trennt den Spool vor einem sicheren Verwerfen (Passwortfeld erkannt): keine weiteren Samples mehr hinein,
+    /// der Aufrufer löscht die Datei. Falsche Generation -> nil.
+    func detachSpool(generation explicitGen: Int? = nil) -> RecordingSpool? {
+        lock.lock(); defer { lock.unlock() }
+        let gen = explicitGen ?? generation
+        guard gen == generation else { return nil }
+        let old = spool
+        spool = nil
+        return old
     }
 
     /// Beendet das Diktat nach ~35 ms Nachlauf und gibt alle Samples zurück (Spool ist dann vollständig gefüttert).
@@ -221,12 +287,23 @@ final class AudioCapture: NSObject, @unchecked Sendable {
     /// Generation der laufenden Aufnahme (nil = keine). Für Leser, die während der Aufnahme mitlesen.
     var recordingGeneration: Int? { lock.withLock { recording ? generation : nil } }
 
+    /// Sekunden der laufenden Aufnahme: dieselbe Uhr wie die Wortzeiten der Erkennung (App-Shot-Verweise)
+    var recordedSeconds: Double { lock.withLock { recording ? Double(samples.count) / 16_000 : 0 } }
+
     /// Nur lesen: Samples der laufenden Aufnahme ab `offset` (gleiche Indizes wie das Ergebnis von `end()`, nur
     /// angehängt, nie umsortiert). `generation` gesetzt und inzwischen eine andere Aufnahme -> leer.
     func snapshotSamples(from offset: Int = 0, generation gen: Int? = nil) -> [Int16] {
+        snapshotSamples(in: offset..<Int.max, generation: gen)
+    }
+
+    /// Exakter Ausschnitt `[range.lowerBound, range.upperBound)` unter demselben Lock. Kopiert nur den angefragten
+    /// Bereich (z. B. das 100-ms-Delta ab `fed` oder das Streaming-Fenster ohne überstehenden Rest).
+    func snapshotSamples(in range: Range<Int>, generation gen: Int? = nil) -> [Int16] {
         lock.lock(); defer { lock.unlock() }
-        guard recording, gen == nil || gen == generation, offset < samples.count else { return [] }
-        return Array(samples[max(0, offset)...])
+        guard recording, gen == nil || gen == generation else { return [] }
+        let lo = max(0, range.lowerBound), hi = min(samples.count, range.upperBound)
+        guard lo < hi else { return [] }
+        return Array(samples[lo..<hi])
     }
 
     /// Grenze der freiwilligen Sprachprobe im laufenden Mikrofontest. Kein Vorlauf, kein Rest des
@@ -243,13 +320,34 @@ final class AudioCapture: NSObject, @unchecked Sendable {
         }
     }
 
-    /// Sofort beenden (Esc, Abbruch).
-    func cancel() -> [Int16] { take(lock.withLock { generation }) }
+    /// Nur lesen: Anzahl der bereits aufgenommenen Samples (ohne Audio zu kopieren), z. B. für die
+    /// Mindestlängen-Prüfung vor einem Streaming-Snapshot.
+    func sampleCount(generation gen: Int? = nil) -> Int {
+        lock.withLock { recording && (gen == nil || gen == generation) ? samples.count : 0 }
+    }
 
-    private func take(_ gen: Int) -> [Int16] {
-        lock.lock(); defer { lock.unlock() }
-        if gen != generation { return parked.removeValue(forKey: gen) ?? [] }   // inzwischen läuft schon die nächste
+    /// Sofort beenden (Esc, Abbruch).
+    func cancel() -> [Int16] { takeDetailed(lock.withLock { generation }).samples }
+
+    /// Aufnahme für das Beenden sichern, ohne sie zu verwerfen: liefert alle Samples und ob sie schon in einem
+    /// anhängenden Spool stecken. Der Aufrufer schließt/finalisiert den Spool bzw. schreibt die Samples in einen
+    /// Rettungs-Spool. `cancel()` bleibt ausschließlich für gewollte Abbrüche (Esc, Mikrofontest).
+    func finishForRecovery(generation explicitGen: Int? = nil) -> (samples: [Int16], spooled: Bool) {
+        let gen = explicitGen ?? lock.withLock { generation }
+        return takeDetailed(gen)
+    }
+
+    private func take(_ gen: Int) -> [Int16] { takeDetailed(gen).samples }
+
+    private func takeDetailed(_ gen: Int) -> (samples: [Int16], spooled: Bool) {
+        lock.lock()
+        if gen != generation {
+            let out = parked.removeValue(forKey: gen) ?? []   // inzwischen läuft schon die nächste
+            lock.unlock()
+            return (out, false)
+        }
         recording = false
+        let hadSpool = spool != nil
         // Filter-Rest des Konverters (≈ 15 ms Endkonsonant) gehört noch zu dieser Aufnahme: leeren, anhängen, verwerfen.
         // Im Leerlauf rechnet kein Konverter mehr mit, die nächste Aufnahme beginnt mit einem frischen.
         if let c = converter {
@@ -266,12 +364,23 @@ final class AudioCapture: NSObject, @unchecked Sendable {
         }
         let out = samples
         samples = []
+        let bluetooth = _activeDevice?.bluetooth == true
         if switchAfterRecording {
             switchAfterRecording = false
             controlQueue.async { [weak self] in self?.devicesChanged() }
         }
-        return out
+        lock.unlock()
+        // Nach dem letzten take(gen) Bluetooth/AirPods sofort asynchron freigeben: kein unnötiges HFP-Halten.
+        if Self.shouldReleaseBluetoothAfterTake(bluetooth: bluetooth) {
+            controlQueue.async { [weak self] in
+                guard let self, !self.isRecording else { return }
+                self.teardown()
+            }
+        }
+        return (out, hadSpool)
     }
+
+    nonisolated static func shouldReleaseBluetoothAfterTake(bluetooth: Bool) -> Bool { bluetooth }
 
     /// Pegel für die Waveform, wahrgenommen statt linear: −46 dB (Raumrauschen) → 0, −10 dB (nah und laut) → 1,
     /// leicht angehoben (^0,82). Zurückgelehnt am RØDE PodMic (−34 … −24 dB) gibt das lebendige 35–75 %-Balken.
@@ -313,9 +422,20 @@ final class AudioCapture: NSObject, @unchecked Sendable {
             if let t0 = coldStartAt { cold = Self.ms(from: t0, to: mach_absolute_time()); coldStartAt = nil }
         }
         lock.unlock()
-        if level >= 0 { onLevel?(level) }
-        if peak >= 0 { onPeak?(peak) }
+        if level >= 0, peak >= 0 { deliverMeter(level: level, peak: peak) }
         if let cold { onColdStart?(cold) }
+    }
+
+    private func deliverMeter(level: Float, peak: Int16) {
+        let now = meterClock()
+        let delivery: (callback: (@Sendable (Float, Int16) -> Void)?, frame: (level: Float, peak: Int16)?) =
+            meterLock.withLock { state in
+                let frame = state.batch.record(level: level, peak: peak, now: now)
+                return (frame == nil ? nil : state.onMeter, frame)
+            }
+        if let callback = delivery.callback, let frame = delivery.frame {
+            callback(frame.level, frame.peak)
+        }
     }
 
     /// Formatwechsel: alten Konverter leeren (sein Filter hält noch Samples), neuen bauen.
@@ -395,6 +515,20 @@ final class AudioCapture: NSObject, @unchecked Sendable {
         try controlQueue.sync { try build() }
     }
 
+    /// Nicht blockierender Kaltstart: der AUHAL-Aufbau läuft auf `controlQueue`, der Main-Thread/HUD wird nie
+    /// aufgehalten. Completion kommt auf `controlQueue`; Aufrufer hüpfen für UI-Änderungen auf den Main-Actor.
+    func startEngineAsync(completion: (@Sendable (Error?) -> Void)? = nil) {
+        controlQueue.async { [weak self] in
+            guard let self else { completion?(CaptureError.noInput); return }
+            do {
+                if !(self.lock.withLock { self.unit != nil }) { try self.build() }
+                completion?(nil)
+            } catch {
+                completion?(error)
+            }
+        }
+    }
+
     /// Nach `begin()`: läuft keine Engine, neu bauen (seriell mit Konfigurationswechseln).
     private func ensureEngine() throws {
         try controlQueue.sync {
@@ -427,7 +561,7 @@ final class AudioCapture: NSObject, @unchecked Sendable {
     /// und schaltete sie so ins Telefonprofil, auch wenn danach auf das USB-Mikrofon umgestellt wurde.
     private func buildEngine() throws {
         teardown()
-        let choice = AudioDevices.current()
+        let choice = CaptureRoute.current(for: .dictation)
         guard let device = choice.device else { throw CaptureError.noInput }
         var desc = AudioComponentDescription(componentType: kAudioUnitType_Output, componentSubType: kAudioUnitSubType_HALOutput,
                                              componentManufacturer: kAudioUnitManufacturer_Apple, componentFlags: 0, componentFlagsMask: 0)
@@ -621,7 +755,7 @@ final class AudioCapture: NSObject, @unchecked Sendable {
         onDeviceChange?()
         let (running, active, rec) = lock.withLock { (unit != nil, _activeDevice, recording) }
         switch Self.switchAction(running: running, recording: rec, activeUID: active?.uid,
-                                 wantUID: AudioDevices.current().device?.uid, stayWarm: stayWarm?() ?? false) {
+                                 wantUID: CaptureRoute.current(for: .dictation).device?.uid, stayWarm: stayWarm?() ?? false) {
         case .none: break
         case .afterRecording: lock.withLock { switchAfterRecording = true }   // laufende Aufnahme nie unterbrechen
         case .rebuild: try? buildEngine()
@@ -651,9 +785,16 @@ final class AudioCapture: NSObject, @unchecked Sendable {
         return Double(b &- a) * Double(tb.numer) / Double(tb.denom) / 1_000_000
     }
 
+    /// Rein, testbar: Diktat nutzt wie Meetings und Clips exakt den gemeinsamen `CaptureRoute`-Entscheider.
+    static func microphoneChoice(preferredUID: String?, devices: [AudioDevices.Device], systemDefault: AudioDevices.Device?,
+                                 avoidBluetooth: Bool = true) -> AudioDevices.Choice {
+        CaptureRoute.resolve(for: .dictation, preferredUID: preferredUID, devices: devices,
+                             systemDefault: systemDefault, avoidBluetooth: avoidBluetooth)
+    }
+
     /// Bluetooth-Eingänge nie warm halten (sonst schaltet das Headset auf das schlechte Telefonprofil).
     /// Zählt das Gerät, das wirklich benutzt wird (gewähltes oder Rückfall auf den Systemstandard).
-    static func activeInputIsBluetooth() -> Bool { AudioDevices.current().device?.bluetooth ?? false }
+    static func activeInputIsBluetooth() -> Bool { CaptureRoute.current(for: .dictation).device?.bluetooth ?? false }
 
     static func defaultInputIsBluetooth() -> Bool { AudioDevices.systemDefaultInput()?.bluetooth ?? false }
 }

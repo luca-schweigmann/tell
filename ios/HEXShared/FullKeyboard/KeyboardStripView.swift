@@ -1,5 +1,21 @@
 import UIKit
 
+/// What the strip shows, one case at a time. `KeyboardStripView.apply(content:)` makes exactly
+/// this case's views visible and hides every other, so a notice and the suggestions can never
+/// draw over each other whatever order updates arrive in.
+enum KeyboardStripContent: Equatable {
+    case empty
+    case fullAccessHint
+    case notice(KeyboardStripNotice)
+    case status(String)
+    case clipboard(KeyboardClipboardOffer)
+    /// The held dictation from another field: "Insert last dictation" with its own ✕.
+    case heldDictation
+    case suggestions([KeyboardSuggestion], showsUndo: Bool)
+    /// After a dictation: Undo plus up to two one-tap alternatives, with a dismiss ✕.
+    case correction([DictationAlternative])
+}
+
 /// The 3-slot top bar above the keys, drawn as Apple's predictive bar is: SF 17 pt regular in
 /// muted ink, slots a third of the keyboard wide, dividers ending on the thirds, and a pending
 /// autocorrection as a full-slot capsule with the dividers beside it hidden. On an iPhone the
@@ -62,6 +78,10 @@ final class KeyboardStripView: UIView {
     /// A slot was held (half a second): the word you typed offers Add to vocabulary.
     var onHoldSuggestion: ((KeyboardSuggestion) -> Void)?
     var onUndoDictation: (() -> Void)?
+    /// A one-tap alternative after a dictation was tapped.
+    var onSelectAlternative: ((DictationAlternative) -> Void)?
+    /// The correction bar's ✕ was tapped: put Undo and the alternatives away.
+    var onDismissAlternatives: (() -> Void)?
     var onPaste: (() -> Void)?
     var onNextKeyboard: (() -> Void)?
     /// Code from Messages' and Passwords' touches where they open iOS's keyboard list (`opensList`).
@@ -70,18 +90,27 @@ final class KeyboardStripView: UIView {
     var onOpenNotice: (() -> Void)?
     /// The notice's ✕ was tapped (a `dismissible` notice).
     var onDismissNotice: (() -> Void)?
+    /// ✕ on the "Insert last dictation" chip: drop the held dictation.
+    var onDismissDictation: (() -> Void)?
 
     private let statusLabel = UILabel()
-    private let undoChip = UIButton(type: .custom)
+    private let undoChip = BarActionButton(type: .custom)
+    private let correctionDismissChip = BarActionButton(type: .custom)
     private let slotButtons: [SlotButton] = [SlotButton(), SlotButton(), SlotButton()]
     private var currentSuggestions: [KeyboardSuggestion] = []
     private var showsUndo = false
     private var statusText: String?
     private var clipboard: KeyboardClipboardOffer?
+    /// The offered dictation is the keyboard's fresh leftover from another field: say
+    /// "Insert last dictation" and show ✕ beside it.
+    private var dictationIsHeld = false
     private var showsFullAccessHint = false
     /// Built the first time the Hex key is tapped without Full Access.
     private var fullAccessHintView: FullAccessHintView?
     private var notice: KeyboardStripNotice?
+    /// What the strip shows now: the one case `apply(content:)` last made visible.
+    private(set) var content: KeyboardStripContent = .empty
+    var needsNoticeSpace: Bool { showsFullAccessHint || notice != nil || statusText != nil }
     /// Built for the first notice, in the Full Access hint's shape.
     private var noticeView: FullAccessHintView?
     /// The Hex key sits left of the strip (Settings › Keyboard › Hex key): the Full Access
@@ -107,7 +136,8 @@ final class KeyboardStripView: UIView {
     /// tap instead, once, which iOS asks about until Paste from Other Apps is Allow
     /// (`KeyboardClipboardTracker`).
     private let pasteControl = StripChip()
-    private let nextKeyboardChip = UIButton(type: .custom)
+    private let dismissDictationChip = BarActionButton(type: .custom)
+    private let nextKeyboardChip = BarActionButton(type: .custom)
     /// Between slots 0 and 1, slots 1 and 2, and beside the Hex key.
     private let dividers: [CALayer] = [CALayer(), CALayer(), CALayer()]
 
@@ -164,7 +194,23 @@ final class KeyboardStripView: UIView {
         pasteControl.isHidden = true
         pasteControl.addTarget(self, action: #selector(handlePaste), for: .touchUpInside)
         addSubview(pasteControl)
+        dismissDictationChip.setImage(
+            UIImage(systemName: "xmark", withConfiguration: UIImage.SymbolConfiguration(pointSize: 10, weight: .semibold)),
+            for: .normal
+        )
+        dismissDictationChip.accessibilityLabel = String(localized: "Dismiss")
+        dismissDictationChip.isHidden = true
+        dismissDictationChip.addTarget(self, action: #selector(handleDismissDictation), for: .touchUpInside)
+        addSubview(dismissDictationChip)
         addSubview(undoChip)
+        correctionDismissChip.setImage(
+            UIImage(systemName: "xmark", withConfiguration: UIImage.SymbolConfiguration(pointSize: 9.5, weight: .semibold)),
+            for: .normal
+        )
+        correctionDismissChip.accessibilityLabel = String(localized: "Dismiss corrections")
+        correctionDismissChip.isHidden = true
+        correctionDismissChip.addTarget(self, action: #selector(handleDismissAlternatives), for: .touchUpInside)
+        addSubview(correctionDismissChip)
 
         var next = UIButton.Configuration.plain()
         next.image = UIImage(
@@ -189,6 +235,7 @@ final class KeyboardStripView: UIView {
         }
         // Over the leading slot it shares with words after a dictation, so it takes the tap.
         bringSubviewToFront(undoChip)
+        bringSubviewToFront(correctionDismissChip)
         applyPalette()
     }
 
@@ -196,6 +243,7 @@ final class KeyboardStripView: UIView {
     required init?(coder: NSCoder) { fatalError() }
 
     private static let pasteFont = UIFont.systemFont(ofSize: 17, weight: .regular)
+    private static let dictationFont = UIFont.systemFont(ofSize: 14, weight: .medium)
     private static let undoFont = UIFont.systemFont(ofSize: 15, weight: .medium)
     private static let undoImage = UIImage(
         systemName: "arrow.uturn.backward",
@@ -222,39 +270,243 @@ final class KeyboardStripView: UIView {
         showsUndo: Bool,
         statusText: String?,
         clipboard: KeyboardClipboardOffer? = nil,
+        dictationIsHeld: Bool = false,
         fullAccessHint: Bool = false,
-        notice: KeyboardStripNotice? = nil
+        notice: KeyboardStripNotice? = nil,
+        alternatives: [DictationAlternative] = []
     ) {
-        let changed = suggestions != currentSuggestions || showsUndo != self.showsUndo
-            || statusText != self.statusText || clipboard != self.clipboard
-            || fullAccessHint != showsFullAccessHint || notice != self.notice
-        guard changed else { return }
-        currentSuggestions = suggestions
-        self.showsUndo = showsUndo
-        self.statusText = statusText
-        self.clipboard = clipboard
-        showsFullAccessHint = fullAccessHint
-        self.notice = notice
+        update(content: Self.resolveContent(
+            suggestions: suggestions,
+            showsUndo: showsUndo,
+            statusText: statusText,
+            clipboard: clipboard,
+            dictationIsHeld: dictationIsHeld,
+            fullAccessHint: fullAccessHint,
+            notice: notice,
+            alternatives: alternatives
+        ))
+    }
 
-        if fullAccessHint, fullAccessHintView == nil { _ = makeFullAccessHintView() }
-        if let hint = fullAccessHintView { show(hint, fullAccessHint) }
-        if notice != nil, noticeView == nil { _ = makeNoticeView() }
-        if let notice { noticeView?.show(notice) }
-        if let noticeView { show(noticeView, notice != nil && !fullAccessHint) }
-        let showsHint = fullAccessHint || notice != nil
-        show(undoChip, showsUndo && !showsHint)
-        let showsClipboard = showsClipboard
+    /// Which content wins, in one place: the Full Access hint, then a notice, then an empty
+    /// bar kept for Undo, then a status, then the clipboard, then the words. The result is
+    /// mutually exclusive by construction, so no notice can share the bar with a suggestion.
+    static func resolveContent(
+        suggestions: [KeyboardSuggestion],
+        showsUndo: Bool,
+        statusText: String?,
+        clipboard: KeyboardClipboardOffer?,
+        dictationIsHeld: Bool = false,
+        fullAccessHint: Bool,
+        notice: KeyboardStripNotice?,
+        alternatives: [DictationAlternative] = []
+    ) -> KeyboardStripContent {
+        if fullAccessHint { return .fullAccessHint }
+        if let notice { return .notice(notice) }
+        if !alternatives.isEmpty, statusText == nil {
+            return .correction(Array(alternatives.prefix(DictationAlternatives.maximumCount)))
+        }
+        if showsUndo, suggestions.isEmpty { return .suggestions([], showsUndo: true) }
+        if let statusText, suggestions.isEmpty { return .status(statusText) }
+        if let clipboard, !showsUndo, statusText == nil,
+           clipboard.leadsToAppleKeyboard || suggestions.isEmpty {
+            if clipboard == .dictation, dictationIsHeld { return .heldDictation }
+            return .clipboard(clipboard)
+        }
+        if suggestions.isEmpty { return .empty }
+        return .suggestions(suggestions, showsUndo: showsUndo)
+    }
+
+    /// A caller that already resolved the strip (or a test): adopt its content as the only state.
+    func update(content: KeyboardStripContent) {
+        guard content != self.content else { return }
+        switch content {
+        case .empty:
+            currentSuggestions = []
+            showsUndo = false
+            statusText = nil
+            clipboard = nil
+            dictationIsHeld = false
+            showsFullAccessHint = false
+            notice = nil
+        case .fullAccessHint:
+            currentSuggestions = []
+            showsUndo = false
+            statusText = nil
+            clipboard = nil
+            dictationIsHeld = false
+            showsFullAccessHint = true
+            notice = nil
+        case .notice(let notice):
+            currentSuggestions = []
+            showsUndo = false
+            statusText = nil
+            clipboard = nil
+            dictationIsHeld = false
+            showsFullAccessHint = false
+            self.notice = notice
+        case .status(let text):
+            currentSuggestions = []
+            showsUndo = false
+            statusText = text
+            clipboard = nil
+            dictationIsHeld = false
+            showsFullAccessHint = false
+            notice = nil
+        case .clipboard(let offer):
+            currentSuggestions = []
+            showsUndo = false
+            statusText = nil
+            clipboard = offer
+            dictationIsHeld = false
+            showsFullAccessHint = false
+            notice = nil
+        case .heldDictation:
+            currentSuggestions = []
+            showsUndo = false
+            statusText = nil
+            clipboard = .dictation
+            dictationIsHeld = true
+            showsFullAccessHint = false
+            notice = nil
+        case .suggestions(let suggestions, let undo):
+            currentSuggestions = suggestions
+            showsUndo = undo
+            statusText = nil
+            clipboard = nil
+            dictationIsHeld = false
+            showsFullAccessHint = false
+            notice = nil
+        case .correction:
+            currentSuggestions = []
+            showsUndo = true
+            statusText = nil
+            clipboard = nil
+            dictationIsHeld = false
+            showsFullAccessHint = false
+            notice = nil
+        }
+        apply(content: content)
+    }
+
+    private static func alternatives(in content: KeyboardStripContent) -> [DictationAlternative] {
+        if case .correction(let alternatives) = content { return alternatives }
+        return []
+    }
+
+    private var correctionAlternatives: [DictationAlternative] {
+        Self.alternatives(in: content)
+    }
+
+    /// Word changes keep the same controls and any in-flight animations.
+    private func apply(content: KeyboardStripContent) {
+        let previous = self.content
+        self.content = content
+        let animated = animates
+        if case .suggestions = previous, case .suggestions(let suggestions, let undo) = content {
+            configureSlots(suggestions, showsUndo: undo, animated: animated, inPlace: true)
+            setNeedsLayout()
+            updateDividers(animated: animated)
+            return
+        }
+        let alternatives: [UIView?] = [
+            fullAccessHintView, noticeView, statusLabel, undoChip, correctionDismissChip,
+            pasteControl, dismissDictationChip, nextKeyboardChip,
+        ]
+        for view in alternatives { hideImmediately(view) }
+        for button in slotButtons {
+            button.layer.removeAllAnimations()
+            button.isHidden = true
+        }
+
+        switch content {
+        case .empty:
+            break
+        case .fullAccessHint:
+            let hint = fullAccessHintView ?? makeFullAccessHintView()
+            show(hint, true)
+        case .notice(let notice):
+            let view = noticeView ?? makeNoticeView()
+            view.show(notice)
+            show(view, true)
+        case .status(let text):
+            statusLabel.text = text
+            show(statusLabel, true)
+        case .clipboard(let offer):
+            applyClipboard(offer, dictationIsHeld: false)
+        case .heldDictation:
+            applyClipboard(.dictation, dictationIsHeld: true)
+        case .suggestions(let suggestions, let showsUndo):
+            configureSlots(suggestions, showsUndo: showsUndo, animated: animated)
+        case .correction(let alternatives):
+            configureCorrectionSlots(alternatives, animated: animated)
+        }
+        setNeedsLayout()
+        updateDividers(animated: animated)
+    }
+
+    private func configureSlots(_ suggestions: [KeyboardSuggestion], showsUndo: Bool, animated: Bool, inPlace: Bool = false) {
+        let besideUndo = showsUndo && !suggestions.isEmpty
+        let slots = Self.slots(for: suggestions, besideUndo: besideUndo)
+        for (index, button) in slotButtons.enumerated() {
+            let item = slots.firstIndex(of: index).map { suggestions[$0] }
+            if inPlace && button.suggestion == item { continue }
+            button.isHidden = false
+            button.configure(with: item, palette: palette, animated: animated)
+        }
+        show(undoChip, showsUndo)
+    }
+
+    /// Undo leads in slot 0, up to two alternatives follow in slots 1 and 2, and a slim ✕ sits
+    /// at the trailing edge.
+    static func correctionSlots(count: Int) -> [Int] {
+        Array([1, 2].prefix(max(0, min(DictationAlternatives.maximumCount, count))))
+    }
+
+    private static func correctionSuggestions(_ alternatives: [DictationAlternative]) -> [KeyboardSuggestion] {
+        alternatives.prefix(DictationAlternatives.maximumCount).map {
+            KeyboardSuggestion(displayText: $0.replacement, replacement: $0.replacement, kind: .secondary)
+        }
+    }
+
+    private func configureCorrectionSlots(_ alternatives: [DictationAlternative], animated: Bool) {
+        let items = Array(alternatives.prefix(DictationAlternatives.maximumCount))
+        let suggestions = Self.correctionSuggestions(items)
+        let slots = Self.correctionSlots(count: items.count)
+        for (index, button) in slotButtons.enumerated() {
+            let item = slots.firstIndex(of: index).map { suggestions[$0] }
+            button.isHidden = false
+            button.configure(with: item, palette: palette, animated: animated)
+        }
+        show(undoChip, true)
+        show(correctionDismissChip, true)
+    }
+
+    private func applyClipboard(_ offer: KeyboardClipboardOffer, dictationIsHeld: Bool) {
+        let dictationChip = offer == .dictation
+        let heldChip = dictationChip && dictationIsHeld
         var paste = pasteControl.configuration
-        let pasteTitle = clipboard == .dictation ? String(localized: "Paste dictation") : String(localized: "Paste")
+        let pasteTitle = dictationChip
+            ? (heldChip ? String(localized: "Insert last dictation") : String(localized: "Paste dictation"))
+            : String(localized: "Paste")
         if paste?.title != pasteTitle {
             paste?.title = pasteTitle
+            let font = dictationChip ? Self.dictationFont : Self.pasteFont
+            paste?.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attributes in
+                var attributes = attributes
+                attributes.font = font
+                return attributes
+            }
             pasteControl.configuration = paste
         }
-        show(pasteControl, showsPasteChip)
-        show(nextKeyboardChip, showsNextKeyboardChip)
-        var next = nextKeyboardChip.configuration
-        let logins = if case .passwords? = clipboard { true } else { false }
+        var pasteChrome = pasteControl.configuration
+        pasteChrome?.baseForegroundColor = palette.stripText
+        pasteChrome?.background.backgroundColor = dictationChip ? palette.chipFill : .clear
+        pasteControl.configuration = pasteChrome
+        show(pasteControl, offer.canPaste)
+        show(dismissDictationChip, offer.canPaste && heldChip)
+        let logins = if case .passwords = offer { true } else { false }
         let nextTitle = logins ? String(localized: "Passwords") : String(localized: "Code from Messages")
+        var next = nextKeyboardChip.configuration
         if next?.title != nextTitle {
             next?.title = nextTitle
             next?.image = UIImage(
@@ -263,34 +515,21 @@ final class KeyboardStripView: UIView {
             )
             nextKeyboardChip.configuration = next
         }
-        nextKeyboardChip.accessibilityHint = switch (logins, chipOpensList) {
+        nextKeyboardChip.accessibilityHint = switch (logins, offer.opensList == true) {
         case (true, true): String(localized: "Shows your keyboards: pick Apple's, where iOS offers your saved passwords")
         case (true, false): String(localized: "Switches to the next keyboard, where iOS offers your saved passwords")
         case (false, true): String(localized: "Shows your keyboards: pick Apple's, where iOS offers codes from Messages and Mail")
         case (false, false): String(localized: "Switches to the next keyboard, where iOS offers codes from Messages and Mail")
         }
-        // Words swap letter by letter (and leave the same way when a chip or status takes the
-        // strip); the strip being shown for the first time just draws them.
-        // After a dictation the Undo chip takes the leading slot and the words stay beside it, so
-        // the bar is never empty and never hides the sentence starters behind Undo.
-        let animated = animates
-        if showsHint || showsClipboard || (showsUndo && suggestions.isEmpty) {
-            show(statusLabel, false)
-            slotButtons.forEach { $0.configure(with: nil, palette: palette, animated: animated) }
-        } else if let statusText, suggestions.isEmpty {
-            statusLabel.text = statusText
-            show(statusLabel, true)
-            slotButtons.forEach { $0.configure(with: nil, palette: palette, animated: animated) }
-        } else {
-            show(statusLabel, false)
-            let slots = currentSlots
-            for (idx, button) in slotButtons.enumerated() {
-                let item = slots.firstIndex(of: idx).map { suggestions[$0] }
-                button.configure(with: item, palette: palette, animated: animated)
-            }
-        }
-        setNeedsLayout()
-        updateDividers(animated: animated)
+        show(nextKeyboardChip, offer.leadsToAppleKeyboard)
+    }
+
+    private func hideImmediately(_ view: UIView?) {
+        guard let view else { return }
+        view.layer.removeAllAnimations()
+        view.transform = .identity
+        view.alpha = 0
+        view.isHidden = true
     }
 
     /// Shows or hides a chip in place, on the same frame the words roll out or in: it grows
@@ -338,9 +577,17 @@ final class KeyboardStripView: UIView {
     }
 
     /// The Undo chip shares the bar with words (it leads, they follow), rather than standing alone.
-    private var undoBesideWords: Bool { showsUndo && !currentSuggestions.isEmpty }
+    private var undoBesideWords: Bool {
+        showsUndo && (!currentSuggestions.isEmpty || !correctionAlternatives.isEmpty)
+    }
 
     private var currentSlots: [Int] { Self.slots(for: currentSuggestions, besideUndo: undoBesideWords) }
+
+    private var activeSlots: [Int] {
+        let corrections = correctionAlternatives
+        if !corrections.isEmpty { return Self.correctionSlots(count: corrections.count) }
+        return currentSlots
+    }
 
     /// The Undo chip's title while it shows, for tests.
     var shownUndoTitle: String? { undoChip.isHidden || undoChip.alpha == 0 ? nil : undoChip.configuration?.title }
@@ -357,6 +604,10 @@ final class KeyboardStripView: UIView {
         return showsClipboard
     }
 
+    private var showsDictationDismissChip: Bool {
+        showsPasteChip && clipboard == .dictation && dictationIsHeld
+    }
+
     private var chipOpensList: Bool {
         clipboard?.opensList == true
     }
@@ -367,6 +618,10 @@ final class KeyboardStripView: UIView {
 
     @objc private func handlePaste() {
         onPaste?()
+    }
+
+    @objc private func handleDismissDictation() {
+        onDismissDictation?()
     }
 
     @objc private func handleNextKeyboard() {
@@ -407,7 +662,9 @@ final class KeyboardStripView: UIView {
         statusLabel.textColor = palette.textMuted
         var paste = pasteControl.configuration
         paste?.baseForegroundColor = palette.stripText
+        paste?.background.backgroundColor = clipboard == .dictation ? palette.chipFill : .clear
         pasteControl.configuration = paste
+        dismissDictationChip.tintColor = palette.textMuted
         var next = nextKeyboardChip.configuration
         next?.baseForegroundColor = palette.textMuted
         next?.background.backgroundColor = palette.chipFill
@@ -418,8 +675,16 @@ final class KeyboardStripView: UIView {
         undoChip.configuration = chip
         fullAccessHintView?.palette = palette
         noticeView?.palette = palette
-        for (item, slot) in currentSlots.enumerated() {
-            slotButtons[slot].configure(with: currentSuggestions[item], palette: palette, animated: false)
+        correctionDismissChip.tintColor = palette.textMuted
+        if !correctionAlternatives.isEmpty {
+            let suggestions = Self.correctionSuggestions(correctionAlternatives)
+            for (item, slot) in activeSlots.enumerated() where suggestions.indices.contains(item) {
+                slotButtons[slot].configure(with: suggestions[item], palette: palette, animated: false)
+            }
+        } else {
+            for (item, slot) in currentSlots.enumerated() {
+                slotButtons[slot].configure(with: currentSuggestions[item], palette: palette, animated: false)
+            }
         }
         updateDividers(animated: false)
     }
@@ -432,7 +697,9 @@ final class KeyboardStripView: UIView {
         super.layoutSubviews()
         let midY = contentCenterY
         place(statusLabel, CGRect(x: 16, y: max(0, midY - 12), width: max(0, bounds.width - 32), height: 24))
-        let chipH = min(34, max(18, min(bounds.height - 2 * pillInset, chipHeight ?? .infinity)))
+        let symmetricRoom = 2 * min(midY, bounds.height - midY)
+        let chipH = min(34, max(18, min(symmetricRoom, chipHeight ?? .infinity)))
+        let chipRadius = chipH / 2
         // Beside words the chip centres in the leading slot and drops its arrow where the slot is
         // too narrow for both (the SE); alone it centres in the bar.
         let undoCell = undoBesideWords ? currentSlotFrames[0] : CGRect(x: 0, y: 0, width: bounds.width, height: bounds.height)
@@ -441,37 +708,68 @@ final class KeyboardStripView: UIView {
         if let withImage = undoConfig {
             let fits = UIButton(configuration: withImage).sizeThatFits(CGSize(width: bounds.width, height: chipH)).width <= undoCell.width - 4
             let image = fits ? Self.undoImage : nil
-            if undoChip.configuration?.image != image {
+            if undoChip.configuration?.image != image || undoChip.configuration?.background.cornerRadius != chipRadius {
                 undoConfig?.image = image
+                undoConfig?.background.cornerRadius = chipRadius
                 undoChip.configuration = undoConfig
             }
         }
+        if nextKeyboardChip.configuration?.background.cornerRadius != chipRadius {
+            var nextConfig = nextKeyboardChip.configuration
+            nextConfig?.background.cornerRadius = chipRadius
+            nextKeyboardChip.configuration = nextConfig
+        }
+        let chipY = max(0, midY - chipH / 2)
+        let barBottomOutset = max(0, bounds.height - (chipY + chipH))
+        let barTopOutset = max(chipY, max(0, 44 - chipH - barBottomOutset))
+        let chipHitOutsets = UIEdgeInsets(top: barTopOutset, left: 0, bottom: barBottomOutset, right: 0)
         let undoW = min(undoChip.sizeThatFits(CGSize(width: bounds.width, height: chipH)).width, max(0, undoCell.width - 4))
         place(undoChip, CGRect(
             x: undoCell.midX - undoW / 2,
-            y: max(0, midY - chipH / 2),
+            y: chipY,
             width: undoW,
             height: chipH
         ))
+        undoChip.hitOutsets = chipHitOutsets
+        if clipboard == .dictation, pasteControl.configuration?.background.cornerRadius != chipRadius {
+            var paste = pasteControl.configuration
+            paste?.background.cornerRadius = chipRadius
+            paste?.background.backgroundColor = palette.chipFill
+            pasteControl.configuration = paste
+        }
         let pasteW = pasteControl.sizeThatFits(CGSize(width: bounds.width, height: chipH)).width
         let nextSize = nextKeyboardChip.sizeThatFits(CGSize(width: bounds.width, height: chipH))
         // Laid out for what is shown, not what is still fading out.
         let pasteShown = showsPasteChip
         let nextShown = showsNextKeyboardChip
+        let dismissShown = showsDictationDismissChip
         let pair = pasteShown && nextShown
         let gap: CGFloat = 8
-        let total = pair ? pasteW + gap + nextSize.width : (pasteShown ? pasteW : nextSize.width)
+        // A full 44 pt square touch target for the dismiss ×; the icon itself stays slim.
+        let dismissSize: CGFloat = 44
+        let dismissGap: CGFloat = dismissShown ? 2 : 0
+        let dismissW: CGFloat = dismissShown ? dismissSize : 0
+        let total = (pair ? pasteW + gap + nextSize.width : (pasteShown ? pasteW : nextSize.width)) + dismissGap + dismissW
         // On the keyboard's middle, as the middle slot's word, kept inside the strip.
         let midX = barMidX ?? bounds.width / 2
         let startX = max(0, min(bounds.width - total, midX - total / 2))
-        let chipY = max(0, midY - chipH / 2)
         place(pasteControl, CGRect(x: startX, y: chipY, width: pasteW, height: chipH))
+        pasteControl.hitOutsets = chipHitOutsets
+        let afterPasteX = startX + (pair ? pasteW + gap + nextSize.width : (pasteShown ? pasteW : 0))
+        place(dismissDictationChip, CGRect(
+            x: afterPasteX + dismissGap,
+            y: midY - dismissSize / 2,
+            width: dismissSize,
+            height: dismissSize
+        ))
+        dismissDictationChip.hitOutsets = .zero
         place(nextKeyboardChip, CGRect(
-            x: pair ? startX + pasteW + gap : startX,
+            x: pair ? startX + pasteW + gap : afterPasteX,
             y: chipY,
             width: nextSize.width,
             height: chipH
         ))
+        nextKeyboardChip.hitOutsets = chipHitOutsets
         pasteControl.touchArea = pasteShown && !nextShown ? barTouchFrame ?? bounds : nil
         // The hint's two lines and chip centre on the words' line, as everything in the strip.
         let hintHalf = min(midY, bounds.height - midY)
@@ -481,7 +779,28 @@ final class KeyboardStripView: UIView {
         fullAccessHintView?.chipHeight = chipH
         if let noticeView { place(noticeView, hintFrame) }
         noticeView?.chipHeight = chipH
-        let slots = currentSlotFrames
+        var slots = currentSlotFrames
+        let corrections = correctionAlternatives
+        // A full 44 pt square touch target for the dismiss ×; the icon itself stays slim.
+        let correctionDismissSize: CGFloat = 44
+        if !corrections.isEmpty {
+            let dismissX = bounds.width - correctionDismissSize - 2
+            let used = Self.correctionSlots(count: corrections.count)
+            for slot in used where slots.indices.contains(slot) {
+                let frame = slots[slot]
+                let limit = slot == used.last ? dismissX - 2 : frame.maxX
+                slots[slot] = CGRect(
+                    x: frame.minX, y: frame.minY,
+                    width: max(0, min(frame.maxX, limit) - frame.minX),
+                    height: frame.height
+                )
+            }
+            place(correctionDismissChip, CGRect(
+                x: dismissX, y: max(0, midY - correctionDismissSize / 2),
+                width: correctionDismissSize, height: correctionDismissSize
+            ))
+            correctionDismissChip.hitOutsets = .zero
+        }
         for (idx, button) in slotButtons.enumerated() {
             button.inSystemPlatter = inSystemPlatter
             button.frame = slots[idx]
@@ -517,10 +836,12 @@ final class KeyboardStripView: UIView {
         let reverting = currentSuggestions.first?.kind == .revert
         let lineH: CGFloat = min(appleBar ? KeyboardMetrics.appleBarDividerHeight : 24, bounds.height - 2, chipHeight ?? .infinity, 2 * contentCenterY)
         let y = contentCenterY - lineH / 2
-        let slots = currentSlots
+        let slots = activeSlots
         // The Undo chip fills the leading slot, so a divider stands between it and the words.
         let filled = Set(slots).union(undoBesideWords ? [0] : [])
-        let bubbled: Set<Int> = appleBar ? Set(zip(currentSuggestions, slots).filter { $0.0.willAutoReplace || $0.0.kind == .revert }.map(\.1)) : []
+        let bubbled: Set<Int> = appleBar && correctionAlternatives.isEmpty
+            ? Set(zip(currentSuggestions, slots).filter { $0.0.willAutoReplace || $0.0.kind == .revert }.map(\.1))
+            : []
         var frames = none
         for (index, slot) in currentSlotFrames.prefix(2).enumerated()
         where slot.maxX < bounds.width - 1 && filled.contains(index) && filled.contains(index + 1) && !(reverting && index == 0)
@@ -576,6 +897,34 @@ final class KeyboardStripView: UIView {
         return s
     }
 
+    /// What is actually visible this frame, for the exclusivity tests: only the active
+    /// `KeyboardStripContent` may report anything shown.
+    struct DebugStripVisibility: Equatable {
+        var fullAccessHint = false
+        var notice = false
+        var status = false
+        var undo = false
+        var paste = false
+        var nextKeyboard = false
+        var slots: [Bool] = []
+        var slotWords: [String] = []
+        var dividers: [Bool] = []
+    }
+
+    var debugStripVisibility: DebugStripVisibility {
+        DebugStripVisibility(
+            fullAccessHint: fullAccessHintView?.isHidden == false,
+            notice: noticeView?.isHidden == false,
+            status: !statusLabel.isHidden,
+            undo: !undoChip.isHidden,
+            paste: !pasteControl.isHidden,
+            nextKeyboard: !nextKeyboardChip.isHidden,
+            slots: slotButtons.map { !$0.isHidden },
+            slotWords: slotButtons.filter { !$0.isHidden }.compactMap(\.debugText),
+            dividers: dividers.map { $0.opacity > 0 }
+        )
+    }
+
     /// Inspection snapshot for unit tests verifying per-character rolling (incl. active autocorrect capsules).
     struct DebugSlotInspection: Equatable {
         let activeGlyphs: [String]
@@ -594,14 +943,29 @@ final class KeyboardStripView: UIView {
         onUndoDictation?()
     }
 
+    @objc private func handleDismissAlternatives() {
+        onDismissAlternatives?()
+    }
+
     @objc private func handleSlotTap(_ sender: SlotButton) {
+        let corrections = correctionAlternatives
+        if !corrections.isEmpty {
+            let slots = Self.correctionSlots(count: corrections.count)
+            guard let index = slots.firstIndex(of: sender.tag), corrections.indices.contains(index) else { return }
+            onSelectAlternative?(corrections[index])
+            return
+        }
         guard let item = currentSlots.firstIndex(of: sender.tag) else { return }
         onSelectSuggestion?(currentSuggestions[item])
     }
 
     @objc private func handleSlotHold(_ recognizer: UILongPressGestureRecognizer) {
-        guard recognizer.state == .began, let slot = recognizer.view?.tag,
-              let item = currentSlots.firstIndex(of: slot) else { return }
+        guard recognizer.state == .began, let slot = recognizer.view?.tag else { return }
+        holdSuggestion(in: slot)
+    }
+
+    func holdSuggestion(in slot: Int) {
+        guard case .suggestions = content, let item = currentSlots.firstIndex(of: slot) else { return }
         onHoldSuggestion?(currentSuggestions[item])
     }
 
@@ -610,6 +974,7 @@ final class KeyboardStripView: UIView {
     /// inside, so a finger slid off the bar cancels. Without one, a plain button.
     private final class StripChip: UIButton {
         var touchArea: CGRect?
+        var hitOutsets: UIEdgeInsets = .zero
         private var trackedTouch: UITouch?
 
         private func inArea(_ touch: UITouch) -> Bool {
@@ -618,8 +983,15 @@ final class KeyboardStripView: UIView {
         }
 
         override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
-            guard let touchArea, let superview else { return super.point(inside: point, with: event) }
-            return touchArea.contains(convert(point, to: superview))
+            if let touchArea, let superview {
+                return touchArea.contains(convert(point, to: superview))
+            }
+            return bounds.inset(by: UIEdgeInsets(
+                top: -hitOutsets.top,
+                left: -hitOutsets.left,
+                bottom: -hitOutsets.bottom,
+                right: -hitOutsets.right
+            )).contains(point)
         }
 
         override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
@@ -685,7 +1057,9 @@ final class KeyboardStripView: UIView {
         /// Apple's bar: the bubble fills the slot across, from `pillInset` down `chipHeight`.
         var fillsCell = false { didSet { if fillsCell != oldValue { setNeedsDisplay() } } }
 
-        private var suggestion: KeyboardSuggestion?
+        private(set) var suggestion: KeyboardSuggestion?
+        /// What this slot shows now, for `debugStripVisibility`.
+        var debugText: String? { suggestion?.displayText }
         private var palette = FullKeyboardPalette(isDark: false)
         private var glyphs: [Glyph] = []
         private var wordX = Glide.at(0)
@@ -898,7 +1272,7 @@ final class KeyboardStripView: UIView {
         private func startTicking() {
             guard displayLink == nil else { return }
             let link = CADisplayLink(target: linkProxy, selector: #selector(SlotDisplayLinkProxy.tick))
-            link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
+            link.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
             link.add(to: .main, forMode: .common)
             displayLink = link
         }
@@ -1220,6 +1594,22 @@ struct KeyboardStripNotice: Equatable {
     var dismissible = false
 }
 
+/// A header pill button whose touch target extends vertically to cover the full bar height
+/// (≥ 44 pt) while keeping a crisp capsule visual.
+@MainActor
+private final class BarActionButton: UIButton {
+    var hitOutsets: UIEdgeInsets = .zero
+
+    override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+        bounds.inset(by: UIEdgeInsets(
+            top: -hitOutsets.top,
+            left: -hitOutsets.left,
+            bottom: -hitOutsets.bottom,
+            right: -hitOutsets.right
+        )).contains(point)
+    }
+}
+
 /// What the Hex key shows without Full Access: dictation needs Allow Full Access and where
 /// to turn it on.
 @MainActor
@@ -1229,7 +1619,7 @@ final class FullAccessHintView: UIView {
     static let spokenPath = String(localized: "Settings, Apps, Tell, Keyboards")
 
     var palette = FullKeyboardPalette(isDark: false) { didSet { applyPalette() } }
-    var chipHeight: CGFloat = 30 { didSet { setNeedsLayout() } }
+    var chipHeight: CGFloat = 32 { didSet { setNeedsLayout() } }
     /// The Hex key is on the left: a notice's chip sits at the leading end, the text after it.
     var chipLeads = false { didSet { if chipLeads != oldValue { setNeedsLayout() } } }
     var onButton: (() -> Void)?
@@ -1237,11 +1627,12 @@ final class FullAccessHintView: UIView {
 
     private let titleLabel = UILabel()
     private let pathLabel = UILabel()
-    private let openButton = UIButton(type: .custom)
+    private let openButton = BarActionButton(type: .custom)
     /// A dismissible notice's ✕, drawn as Home's cards draw theirs, its touch area the notice's
     /// height and `dismissWidth` wide at the end away from the chip, so a miss lands on the words.
-    private let dismissButton = UIButton(type: .custom)
+    private let dismissButton = BarActionButton(type: .custom)
     private static let dismissWidth: CGFloat = 34
+    private static let buttonFont = UIFont.systemFont(ofSize: 14, weight: .semibold)
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -1260,8 +1651,14 @@ final class FullAccessHintView: UIView {
         // A title beside a ✕ (the translation note's) fits whole.
         titleLabel.minimumScaleFactor = 0.7
         var open = UIButton.Configuration.plain()
-        open.contentInsets = NSDirectionalEdgeInsets(top: 0, leading: 13, bottom: 0, trailing: 13)
-        open.background.cornerRadius = 15
+        open.contentInsets = NSDirectionalEdgeInsets(top: 0, leading: 15, bottom: 0, trailing: 15)
+        open.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attributes in
+            var attributes = attributes
+            attributes.font = Self.buttonFont
+            return attributes
+        }
+        open.titleLineBreakMode = .byClipping
+        open.background.cornerRadius = chipHeight / 2
         openButton.configuration = open
         openButton.isHidden = true
         openButton.addTarget(self, action: #selector(handleOpen), for: .touchUpInside)
@@ -1311,8 +1708,27 @@ final class FullAccessHintView: UIView {
         dismissButton.tintColor = palette.textMuted
     }
 
+    override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+        if super.point(inside: point, with: event) { return true }
+        if !openButton.isHidden, openButton.alpha > 0.01, openButton.isUserInteractionEnabled,
+           openButton.point(inside: convert(point, to: openButton), with: event) {
+            return true
+        }
+        if !dismissButton.isHidden, dismissButton.alpha > 0.01, dismissButton.isUserInteractionEnabled,
+           dismissButton.point(inside: convert(point, to: dismissButton), with: event) {
+            return true
+        }
+        return false
+    }
+
     override func layoutSubviews() {
         super.layoutSubviews()
+        let cornerRadius = chipHeight / 2
+        if openButton.configuration?.background.cornerRadius != cornerRadius {
+            var open = openButton.configuration
+            open?.background.cornerRadius = cornerRadius
+            openButton.configuration = open
+        }
         let buttonWidth = openButton.isHidden ? 0 : openButton.sizeThatFits(CGSize(width: bounds.width, height: chipHeight)).width
         openButton.frame = CGRect(
             x: chipLeads ? 0 : bounds.width - buttonWidth,
@@ -1320,21 +1736,35 @@ final class FullAccessHintView: UIView {
             width: buttonWidth,
             height: chipHeight
         )
+        let untransformedTop = center.y - bounds.height / 2
+        let untransformedBottom = center.y + bounds.height / 2
+        let barTopRoom = max(0, untransformedTop)
+        let barBottomRoom = max(0, (superview?.bounds.height ?? bounds.maxY) - untransformedBottom)
+        let openBottom = max(0, (bounds.height - openButton.frame.maxY) + barBottomRoom)
+        let openTop = max(openButton.frame.minY + barTopRoom, max(0, 44 - chipHeight - openBottom))
+        openButton.hitOutsets = UIEdgeInsets(top: openTop, left: 0, bottom: openBottom, right: 0)
+
         let dismiss = dismissButton.isHidden ? 0 : Self.dismissWidth
         dismissButton.frame = CGRect(x: chipLeads ? bounds.width - dismiss : 0, y: 0, width: dismiss, height: bounds.height)
-        let textX = chipLeads ? openButton.frame.maxX + 10 : dismiss
-        let textWidth = chipLeads ? max(0, bounds.width - textX - dismiss) : max(0, openButton.frame.minX - 10 - textX)
+        dismissButton.hitOutsets = UIEdgeInsets(top: max(barTopRoom, max(0, 44 - bounds.height - barBottomRoom)), left: 0, bottom: barBottomRoom, right: 0)
+
+        let buttonGap: CGFloat = openButton.isHidden ? 0 : 12
+        let textX = chipLeads ? openButton.frame.maxX + buttonGap : dismiss
+        let textWidth = chipLeads ? max(0, bounds.width - textX - dismiss) : max(0, openButton.frame.minX - buttonGap - textX)
         // A notice without a second line (`KeyboardDictationBlock`): its one line on the words' line.
         if pathLabel.text?.isEmpty ?? true {
             titleLabel.frame = CGRect(x: textX, y: 0, width: textWidth, height: bounds.height)
             pathLabel.frame = .zero
             return
         }
-        // Two lines, even above and below the strip's words' line.
-        let lineHeight: CGFloat = min(16, (bounds.height + 1) / 2)
-        let top = (bounds.height - 2 * lineHeight) / 2
-        titleLabel.frame = CGRect(x: textX, y: top, width: textWidth, height: lineHeight)
-        pathLabel.frame = CGRect(x: textX, y: top + lineHeight, width: textWidth, height: lineHeight)
+        // Two lines with comfortable breathing room, centred on the strip's words' line.
+        let titleHeight: CGFloat = min(17, bounds.height * 0.52)
+        let detailHeight: CGFloat = min(15, max(0, bounds.height - titleHeight))
+        let lineGap: CGFloat = bounds.height >= titleHeight + detailHeight + 1 ? 1 : 0
+        let totalHeight = titleHeight + lineGap + detailHeight
+        let top = (bounds.height - totalHeight) / 2
+        titleLabel.frame = CGRect(x: textX, y: top, width: textWidth, height: titleHeight)
+        pathLabel.frame = CGRect(x: textX, y: top + titleHeight + lineGap, width: textWidth, height: detailHeight)
     }
 }
 
@@ -1391,30 +1821,25 @@ nonisolated extension KeyboardMetrics {
         !appleBar && stripHeight == Self.stripBarHeight ? Self.barChipHeight : stripPillHeight
     }
 
-    /// Tell's compact bar on an iPhone: 40 pt from the keyboard's top edge, then 6 pt to row 1,
-    /// upright and turned. Words, dividers, chips, the Hex mark and the recording bar centre on
-    /// a line 15 pt above the bar's bottom, 25 pt below the keyboard's top edge, where Apple's
-    /// words sit under its panel edge (25.3 pt). The 10 pt above the pills keep them off the
-    /// rounded top corners iOS 26 and later draw around the keyboard (Build 23 had a 30 pt bar:
-    /// ✓ sat 2 pt under the edge, inside the corner's curve, on a tester's iPhone). A pending
-    /// autocorrection's bubble is 26 pt on that line, and the dividers are 1 × 18 pt.
-    static let appleBarHeight: CGFloat = 40
-    static let appleBarGap: CGFloat = 6
-    static let appleBarTextAboveBottom: CGFloat = 15
-    static let appleBubbleHeight: CGFloat = 26
+    /// Tell's balanced header bar on an iPhone: 46 pt from the keyboard's top edge, then 12 pt
+    /// to row 1 (58 pt total), upright and turned. Words, dividers, pills, the Hex mark and the
+    /// recording bar centre on a line 20 pt above the bar's bottom, 26 pt below the keyboard's top
+    /// edge, matching Apple's words under its panel edge (~25.3 pt). Pills are 32 pt tall
+    /// (`y = 10...42`), keeping 10 pt clear of iOS 26/27's rounded top corners and leaving 16 pt
+    /// of clean breathing room above row 1. Dividers are 1 × 20 pt.
+    static let appleBarHeight: CGFloat = 46
+    static let appleBarGap: CGFloat = 12
+    static let appleBarTextAboveBottom: CGFloat = 20
+    static let appleBubbleHeight: CGFloat = 32
     /// The dividers between filled slots in the compact bar.
-    static let appleBarDividerHeight: CGFloat = 18
-    /// Apple's bar leads with a 59 pt cell for its writing tools icon, then a divider, then three
-    /// equal cells (iPhone 17 Pro Max, iOS 27.2.1, a TestFlight tester's screenshot; the simulator
-    /// shows no icon). Hex's key takes that cell at its own end of the bar.
-    static let appleIconCellWidth: CGFloat = 59
-    /// Hex's key in the compact bar: a 44 × 26 pt mark, 2 pt in from the bar's top and bottom.
-    static let barHexKeyHeight: CGFloat = 26
+    static let appleBarDividerHeight: CGFloat = 20
+    /// The mark centres on the same baseline as the word suggestions.
+    static let barHexKeyHeight: CGFloat = 32
     /// Apple's bar was measured on iOS 26 and 27 (`KeyboardLanguage.systemMajorVersion`); iOS 18
     /// is unmeasured (no simulator runtime) and keeps the 38 pt strip it always had.
     static var appleBarIsMeasured: Bool { KeyboardLanguage.systemMajorVersion >= 26 }
 
-    /// These metrics with the compact bar for a strip: 40 pt, then 6 pt to row 1, upright and
+    /// These metrics with the balanced bar for a strip: 46 pt, then 12 pt to row 1, upright and
     /// turned alike.
     func withAppleBar() -> KeyboardMetrics {
         var m = rebuilt(stripHeight: Self.appleBarHeight, stripBottom: Self.appleBarGap)

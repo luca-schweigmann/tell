@@ -11,13 +11,13 @@ struct RecVideoBadge: View {
         Text("REC VIDEO")
             .font(.caption.weight(.bold))
             .tracking(0.6)
-        .foregroundStyle(Color.red)
+        .foregroundStyle(.white)
         .padding(.horizontal, DS.Clip.gap)
         .frame(height: 22)
         .fixedSize()
         .layoutPriority(2)
-        .background(Capsule(style: .continuous).fill(Color.red.opacity(0.14)))
-        .overlay(Capsule(style: .continuous).strokeBorder(Color.red.opacity(0.45), lineWidth: 1))
+        // Signal-Vermilion-Füllung unter kleiner weißer Schrift: #D63A24 hält ≥ 4,5:1 in hell und dunkel.
+        .background(Capsule(style: .continuous).fill(DS.vermilionFill))
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Video-Aufnahme läuft")
     }

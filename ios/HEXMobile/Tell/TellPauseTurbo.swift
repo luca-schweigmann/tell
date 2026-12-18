@@ -1,8 +1,8 @@
 import Foundation
-import TellCore
+import TellShared
 
 /// Labs › Schneller fertig bei langen Diktaten (D-020 Turbo), in the App Group. Off until
-/// its before/after on the real-voice test set (`bench/real/`) shows it beats one pass.
+/// its before/after on the real-voice test set shows it beats one pass.
 nonisolated struct TellPauseTurboSettings {
     static let enabledKey = "experiments.pauseTurbo"
     private let defaults: UserDefaults?

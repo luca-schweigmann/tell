@@ -141,16 +141,45 @@ fn dib(size: u32, rgba: &[u8]) -> Vec<u8> {
     out
 }
 
-/// ICO aus dem 1024er-Master
-pub fn build_ico(master_png: &[u8]) -> Result<Vec<u8>, String> {
+fn decode_master(master_png: &[u8]) -> Result<(u32, u32, Vec<f32>), String> {
     let (w, h, rgba) = decode_png(master_png)?;
-    let master: Vec<f32> = rgba
+    let master = rgba
         .chunks_exact(4)
         .flat_map(|p| {
             let a = p[3] as f32 / 255.0;
             [p[0] as f32 / 255.0 * a, p[1] as f32 / 255.0 * a, p[2] as f32 / 255.0 * a, a]
         })
         .collect();
+    Ok((w, h, master))
+}
+
+/// Symbole des Store-Pakets als (Dateiname, PNG): je Skalierung eine Datei, dazu feste Größen für Taskleiste und Startmenü.
+/// Die Namen liest `makepri` (`packaging/package-msix.ps1`); `unplated` heißt ohne farbigen Kasten dahinter.
+pub fn store_logos(master_png: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let (w, h, master) = decode_master(master_png)?;
+    let png = |size: u32| encode_png(size, size, &render_size(&master, w, h, size));
+    let mut out = Vec::new();
+    for base in [44u32, 50, 150] {
+        for scale in [100u32, 125, 150, 200, 400] {
+            // 600 px wären größer als Microsofts 200 KB je Symbol, Windows nimmt dann die 200er-Stufe
+            if base * scale > 40_000 {
+                continue;
+            }
+            out.push((format!("Logo{base}.scale-{scale}.png"), png((base * scale).div_ceil(100))));
+        }
+    }
+    for size in [16u32, 20, 24, 32, 48, 64, 256] {
+        let data = png(size);
+        for form in ["", "_altform-unplated", "_altform-lightunplated"] {
+            out.push((format!("Logo44.targetsize-{size}{form}.png"), data.clone()));
+        }
+    }
+    Ok(out)
+}
+
+/// ICO aus dem 1024er-Master
+pub fn build_ico(master_png: &[u8]) -> Result<Vec<u8>, String> {
+    let (w, h, master) = decode_master(master_png)?;
     let images: Vec<(u32, Vec<u8>, bool)> = SIZES
         .iter()
         .map(|&s| {

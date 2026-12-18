@@ -23,6 +23,35 @@ impl Rect {
     }
 }
 
+// MARK: Signal-Farben (einheitliche Tell-Designsprache)
+
+/// Signal-Vermilion für beschriftete Aktionen mit weißer Schrift (#D63A24, ≥ 4,5:1 Kontrast)
+pub const VERMILION_ACTION: (u8, u8, u8) = (0xD6, 0x3A, 0x24);
+/// Lebendiges Stimm-Band und Pegel (#FF5232)
+pub const VERMILION_LIVE: (u8, u8, u8) = (0xFF, 0x52, 0x32);
+/// Ruhiger Zustand vor dem ersten Audiosignal (Taste erkannt, noch keine Welle)
+pub const KEY_DETECTED_LABEL: &str = "Taste erkannt";
+
+/// Relative Leuchtdichte nach WCAG 2.x (sRGB)
+pub fn relative_luminance(rgb: (u8, u8, u8)) -> f64 {
+    let lin = |c: u8| {
+        let s = c as f64 / 255.0;
+        if s <= 0.04045 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
+    };
+    0.2126 * lin(rgb.0) + 0.7152 * lin(rgb.1) + 0.0722 * lin(rgb.2)
+}
+
+/// Kontrastverhältnis zweier Farben (1 … 21)
+pub fn contrast_ratio(a: (u8, u8, u8), b: (u8, u8, u8)) -> f64 {
+    let (la, lb) = (relative_luminance(a), relative_luminance(b));
+    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+}
+
+/// Echte Wellenform erst bei hörbarem Signal: im Wartezustand bleibt die Pille ruhig, ohne erfundene Ausschläge.
+pub fn visible_waveform(audio: AudioState, levels: &[f32]) -> Vec<f32> {
+    if audio == AudioState::Live { levels.to_vec() } else { vec![0.0; levels.len()] }
+}
+
 /// Abstand der Pille zum Rand des Arbeitsbereichs (dp), wie `HUDPanelController.margin` auf dem Mac
 pub const MARGIN_DP: f32 = 14.0;
 
@@ -313,7 +342,7 @@ impl HudLevels {
 /// Zustand der laufenden Aufnahme aus Sicht des Mikrofons (`AudioWatchdog.State` auf dem Mac)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AudioState {
-    /// Taste gedrückt, noch kein hörbarer Block: Signet gespannt (Elfenbein), kein Schuss
+    /// Taste gedrückt, noch kein hörbarer Block: Signet in Elfenbein, kein Schuss
     Waiting,
     /// echtes Signal angekommen: Signet lebt (Vermilion)
     Live,
@@ -475,10 +504,10 @@ pub fn ease_out_cubic(t: f64) -> f64 {
 
 /// Verarbeitung erscheint erst nach 250 ms (`PillPhaseGate`); schnellere Diktate springen direkt auf den Treffer
 pub const PROCESSING_GATE: f64 = 0.25;
-/// Das Wort „Wandle um“ folgt erst 0,75 s nach dem Erscheinen der Verarbeitung (also nach 1 s)
+/// Das Wort „Wandle um …“ folgt erst 0,75 s nach dem Erscheinen der Verarbeitung (also nach 1 s)
 pub const PROCESSING_LABEL_DELAY: f64 = 0.75;
 /// Treffer-Animation (Pfeil trifft nach 0,24 s, Apfel federt) und danach Haltezeit von „Eingefügt“
-pub const HIT_HOLD: f64 = 1.2;
+pub const HIT_HOLD: f64 = 0.35;
 /// Auftauchen (Feder 0,24 s) und Verschwinden (easeOut 0,16 s); reduzierte Bewegung: nur Überblendung 0,12 s
 pub const POP_IN: f64 = 0.24;
 pub const POP_OUT: f64 = 0.16;
@@ -686,6 +715,17 @@ mod tests {
         assert_eq!((PillStyle::Sculpted.height(), PillStyle::Sculpted.bars(), PillStyle::Sculpted.bar_max()), (38.0, 18, 20.0));
         assert_eq!(PillStyle::Ambient.height(), 40.0);
         assert!(PillStyle::Ambient.underlight() > 0.0 && PillStyle::Compact.core_glow() == 0.0);
+    }
+
+    #[test]
+    fn vermilion_tokens_keep_contrast_and_waveform_waits_for_signal() {
+        assert!(contrast_ratio(VERMILION_ACTION, (255, 255, 255)) >= 4.5);
+        assert_eq!(VERMILION_LIVE, (0xFF, 0x52, 0x32));
+        assert_eq!(KEY_DETECTED_LABEL, "Taste erkannt");
+        let live = [0.0, 0.4, 0.9, 0.2];
+        assert_eq!(visible_waveform(AudioState::Waiting, &live), vec![0.0; 4]);
+        assert_eq!(visible_waveform(AudioState::Silent, &live), vec![0.0; 4]);
+        assert_eq!(visible_waveform(AudioState::Live, &live), live.to_vec());
     }
 
     #[test]

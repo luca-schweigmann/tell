@@ -1,7 +1,7 @@
 import AVFAudio
 import Foundation
 import os
-import TellMeetings
+import TellShared
 
 /// Strictly RAM-only fixed-capacity circular buffer for Move 37 (`D-019 E1`):
 /// holds up to `maxDurationSeconds` (default 60 s) of 16 kHz mono `Int16` PCM audio (~1.92 MB max)

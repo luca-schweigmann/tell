@@ -35,11 +35,17 @@ final class AppState: ObservableObject {
     /// AirPods-Schutz greift: dieses Bluetooth-Mikrofon wäre Systemstandard gewesen (nil = greift nicht)
     @Published var inputAvoidedBluetooth: String?
 
+    nonisolated static func micChoiceLabel(automatic: Bool, active: String?) -> String {
+        let name = active.flatMap { $0.isEmpty ? nil : $0 } ?? "kein Mikrofon"
+        return automatic ? "Automatisch · \(name)" : name
+    }
+
     var micText: String {
-        let name = inputInUse ?? "–"
+        let name = inputInUse ?? "kein Mikrofon"
+        let automatic = settings.inputDeviceUID.isEmpty
         if inputFellBack { return "\(name) (Rückfall)" }
         if let bt = inputAvoidedBluetooth { return "\(name) statt \(bt)" }
-        return name
+        return Self.micChoiceLabel(automatic: automatic, active: name)
     }
 
     var recognitionText: String {
@@ -49,7 +55,7 @@ final class AppState: ObservableObject {
         return sttLoading ? "lädt …" : "nicht geladen"
     }
     var modelPlaceText: String {
-        switch modelsInternal { case true?: return "intern"; case false?: return "extern"; case nil: return "–" }
+        switch modelsInternal { case true?: return "intern"; case false?: return "extern"; case nil: return "unbekannt" }
     }
 
     /// Kopfzeile: drei kurze Fakten, Warnung nur wenn etwas fehlt
@@ -117,6 +123,12 @@ final class AppState: ObservableObject {
         open(.settingsTab(.general))
     }
 
+    /// Verlauf mit dem jüngsten Eintrag im RescueBuffer versorgen (nur im RAM, nie Datei oder Defaults).
+    func updateRescue(from buffer: RescueBuffer) {
+        let item = buffer.latest()
+        if rescueItem != item { rescueItem = item }
+    }
+
     /// Bereich wechseln oder Einstellungen öffnen (Sidebar, ⌘,, Suche, später `tell://`)
     func open(_ route: MainRoute) {
         switch route {
@@ -127,8 +139,13 @@ final class AppState: ObservableObject {
         }
     }
 
-    /// `⌘K`: reine Trefferliste über Verlauf, Meetings und Wörter
+    /// `⌘K`: reine Trefferliste über Verlauf, Meetings, Videos und Wörter
     let search = CommandSearchModel()
+    /// Gerettetes Diktat aus dem RAM-Puffer für die ruhige Karte im Verlauf (private Texte nie auf Platte).
+    @Published var rescueItem: RescueBuffer.Item?
+    /// Karte im Verlauf: Einfügen bzw. Kopieren über den AppController
+    var onRescueInsert: (UUID) -> Void = { _ in }
+    var onRescueCopy: (UUID) -> Void = { _ in }
     /// Verlauf: Eintrag, zu dem die Suche gesprungen ist (kurz hervorgehoben)
     @Published var historyHighlight: Int?
     /// Wörter: gewähltes Segment und Eintrag, zu dem die Suche gesprungen ist (`WordEntry.id` bzw. Snippet-ID)
@@ -177,7 +194,7 @@ final class AppState: ObservableObject {
     /// Menüleiste: eine ruhige Zeile, Warnung nur bei echtem Handlungsbedarf
     var menuStatusLine: String {
         if micAuthorized == false { return "Mikrofon nicht erlaubt" }
-        if !hotkeyActive { return "Taste aus – Berechtigung fehlt" }
+        if !hotkeyActive { return "Taste aus: Berechtigung fehlt" }
         if !accessibility { return "Einfügen braucht Bedienungshilfen" }
         let mic = inputInUse ?? "kein Mikrofon"
         if inputFellBack { return "Bereit · \(mic) (Ersatz)" }
@@ -294,6 +311,14 @@ final class AppState: ObservableObject {
         return result
     }
 
+    /// Verlauf-Wortkorrektur „Korrigieren und merken“: Begriff und gehörten Alias ins echte Glossar schreiben.
+    @discardableResult
+    func rememberWordFix(term: String, heard: String) async -> Bool {
+        guard WordFix.remember(term: term, heard: heard, in: .shared) else { return false }
+        await glossaryDidChange()
+        return true
+    }
+
     /// Begriff hinzufügen/entfernen, Alias setzen/entfernen (direkt in der Datei). true = geändert.
     @discardableResult
     func addGlossaryTerm(_ term: String) async -> Bool {
@@ -330,7 +355,7 @@ final class AppState: ObservableObject {
         await removeGlossaryAlias(heard: heard)
     }
 
-    /// Glossar (Begriffe + Korrekturen) als `glossary.json` sichern – zum Mitnehmen auf einen anderen Mac, ohne Cloud.
+    /// Glossar (Begriffe + Korrekturen) als `glossary.json` sichern, zum Mitnehmen auf einen anderen Mac, ohne Cloud.
     func exportGlossary(to url: URL) -> Bool {
         guard let data = LocalGlossaryStore.exportData(localGlossary) else { return false }
         return (try? data.write(to: url, options: .atomic)) != nil

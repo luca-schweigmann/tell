@@ -46,6 +46,37 @@ final class MeetingLevelTap: TrackSink, @unchecked Sendable {
     }
 }
 
+/// „Leave dictation out of meetings“: ersetzt die Mikrofon-Samples der Meeting-Spur während eines Diktats durch
+/// exakt gleich lange Stille. Zeitachse, Spool und Video-Ton bleiben dadurch synchron; im Transkript taucht das
+/// private Chat-Diktat nie als „Ich“-Zeile auf.
+final class MeetingDictationGate: TrackSink, @unchecked Sendable {
+    let inner: any TrackSink
+    private let lock = NSLock()
+    /// Token des Diktats, das gerade stumm geschaltet ist (nil = Spur läuft normal)
+    private var owner: Int?
+
+    init(_ inner: any TrackSink) { self.inner = inner }
+
+    var isMuted: Bool { lock.withLock { owner != nil } }
+
+    func begin(_ token: Int) { lock.withLock { owner = token } }
+
+    func end(_ token: Int) {
+        lock.withLock { if owner == token { owner = nil } }
+    }
+
+    func routeChanged() { inner.routeChanged() }
+
+    func append(_ samples: [Int16], t: Double) {
+        let muted = lock.withLock { owner != nil }
+        if muted {
+            inner.append([Int16](repeating: 0, count: samples.count), t: t)
+        } else {
+            inner.append(samples, t: t)
+        }
+    }
+}
+
 /// Glättung wie die Pille (schneller Anstieg 0,55, ruhiges Abklingen 0,18) und ein kurzer Verlauf für die 5 Balken.
 @MainActor
 final class MeetingLevelSmoother {

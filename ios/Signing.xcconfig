@@ -1,0 +1,4 @@
+// Your Apple team, for builds on an iPhone: create ../private/ios-signing.xcconfig with
+//   DEVELOPMENT_TEAM = <team id>
+// The simulator needs none.
+#include? "../private/ios-signing.xcconfig"

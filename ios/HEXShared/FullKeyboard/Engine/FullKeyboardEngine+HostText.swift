@@ -79,6 +79,7 @@ extension FullKeyboardEngine {
 
     /// The text before the cursor Hex's own insert left, while the host may not report it yet.
     struct ExpectedTypingContext {
+        var document: UUID?
         /// What the host reported before the insert went in.
         var reported: String?
         /// What Hex expects the host to report after it.
@@ -94,7 +95,7 @@ extension FullKeyboardEngine {
     /// a step of the way to what Hex typed (a proxy catches up one insert at a time). Anything
     /// else is a change made elsewhere: a cleared field, another field, a cursor move.
     private var hostIsBehind: Bool {
-        guard let expected = expectedTypingContext, clock() <= expected.until,
+        guard let expected = expectedTypingContext, clock() <= expected.until, expected.document == target.documentIdentifier,
               target.hasText, (target.selectedText ?? "").isEmpty,
               target.documentContextAfterInput == expected.after else { return false }
         guard let reported = textBefore else { return true }
@@ -115,6 +116,7 @@ extension FullKeyboardEngine {
     /// it hasn't. Both are as `textBefore` reads them: quotes straight.
     func rememberTypingContext(before: String?, inserted: String) {
         expectedTypingContext = ExpectedTypingContext(
+            document: target.documentIdentifier,
             reported: textBefore,
             expected: (before ?? "") + SmartPunctuation.plain(inserted),
             after: target.documentContextAfterInput,
@@ -135,11 +137,19 @@ extension FullKeyboardEngine {
         return swipe.before == typingContext && swipe.after == target.documentContextAfterInput
     }
 
-    /// The host caught up, or changed the text: either way Hex's record has done its job. A
-    /// host still reporting the text from before the insert keeps it for the next key.
-    func settleTypingContext() {
-        guard expectedTypingContext != nil, !hostIsBehind else { return }
-        expectedTypingContext = nil
+    /// Repeated callbacks for the same insertion keep the taps too. After the
+    /// first exact echo, the old text must no longer qualify as a delayed report.
+    func settleTypingContext() -> Bool {
+        guard let expected = expectedTypingContext else { return false }
+        if hostIsBehind { return true }
+        guard expected.document == target.documentIdentifier,
+              (target.selectedText ?? "").isEmpty,
+              textBefore == expected.expected, target.documentContextAfterInput == expected.after else {
+            forgetTypingContext()
+            return false
+        }
+        expectedTypingContext?.until = -.infinity
+        return true
     }
 
     // MARK: - Emoji shortcodes (Settings › Labs; EmojiShortcode)

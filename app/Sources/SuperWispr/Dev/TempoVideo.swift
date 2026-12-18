@@ -162,7 +162,7 @@ enum TempoVideo {
         try await Task.sleep(for: .milliseconds(900))
 
         let rig = TempoProbe.Rig(profile: profile, field: field)
-        rig.capture.onLevel = { level in DispatchQueue.main.async { hud.push(level: level) } }
+        rig.capture.onMeter = { level, _ in DispatchQueue.main.async { hud.push(level: level) } }
         rig.onKey = { down in
             stage.down = down
             if down { hud.recordingStart = Date(); hud.phase = .recording(mode: .default, locked: false) } else { stage.keyUp = rig.released }

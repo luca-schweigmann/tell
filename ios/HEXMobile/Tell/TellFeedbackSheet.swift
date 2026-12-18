@@ -17,15 +17,18 @@ struct TellFeedbackDiagnostics {
     let speechReady: Bool
     let syncConnected: Bool
 
-    var text: String {
-        let mic = switch microphone {
+    var microphoneStatus: String {
+        switch microphone {
         case .granted: "erlaubt"
         case .denied: "gesperrt"
         default: "noch nicht gefragt"
         }
-        return [
+    }
+
+    var text: String {
+        [
             "Tell " + appVersion, "iOS " + osVersion, "Gerät: " + device,
-            "Mikrofon: " + mic,
+            "Mikrofon: " + microphoneStatus,
             "Sprachmodell: " + (speechReady ? "geladen" : "nicht geladen"),
             "Geräte-Sync: " + (syncConnected ? "aktiv" : "aus")
         ].joined(separator: "\n")
@@ -137,7 +140,7 @@ enum FeedbackClient {
             if (200..<300).contains(status), body?["ok"] as? Bool == true, let id = body?["id"] as? String, isTicketID(id) {
                 return .sent(id: id)
             }
-            if status == 429 { return .failed(message: "Gerade kamen zu viele Meldungen an. Versuch es gleich noch mal.") }
+            if status == 429 { return .failed(message: "Gerade kamen zu viele Meldungen an. Versuche es gleich noch mal.") }
             if status == 400 { return .failed(message: "Titel oder Beschreibung sind noch zu kurz.") }
             return .failed(message: "Senden ging nicht. Im Browser klappt es auch.")
         } catch {
@@ -196,8 +199,12 @@ final class FeedbackModel: ObservableObject {
 struct TellFeedbackSheet: View {
     @StateObject private var model: FeedbackModel
     @Environment(\.dismiss) private var dismiss
+    /// For „Diagnose kopieren“: more than is sent, and only to the clipboard.
+    private let localDiagnostics: String
+    @State private var copiedDiagnostics = false
 
-    init(diagnostics: TellFeedbackDiagnostics) {
+    init(diagnostics: TellFeedbackDiagnostics, localDiagnostics: String) {
+        self.localDiagnostics = localDiagnostics
         _model = StateObject(wrappedValue: FeedbackModel(diagnostics: diagnostics))
     }
 
@@ -223,6 +230,11 @@ struct TellFeedbackSheet: View {
                         if model.includeDiagnostics {
                             DisclosureGroup("Diagnose ansehen") { Text(model.diagnostics.text).font(.footnote) }
                         }
+                        Button(copiedDiagnostics ? "Diagnose kopiert" : "Diagnose kopieren") {
+                            UIPasteboard.general.string = localDiagnostics
+                            copiedDiagnostics = true
+                        }
+                        .accessibilityIdentifier("settings-copy-diagnostics")
                     }
                     Section {
                         Button(model.phase == .sending ? "Wird gesendet …" : "Meldung senden") {

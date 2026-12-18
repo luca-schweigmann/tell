@@ -22,17 +22,28 @@ nonisolated struct CleanupTaggerSettings {
         get { defaults?.object(forKey: Key.enabled) as? Bool ?? true }
         nonmutating set { defaults?.set(newValue, forKey: Key.enabled) }
     }
+
+    /// Whether `style` drops ums: Polished always does, Verbatim never, and Casual and Notes
+    /// unless this is off.
+    func cleans(_ style: DictationStyle) -> Bool {
+        switch style {
+        case .polished: true
+        case .casual, .notes: isEnabled
+        case .verbatim: false
+        }
+    }
 }
 
 /// Clean up what I say: a small BERT token classifier (4 layers, 512 wide, int8 Core ML
 /// weights) gives each spoken word P(DELETE), `CleanupGuard` lets only known disfluencies
 /// go, and `CleanupReconstruction` joins what is kept. It runs on this iPhone only.
 ///
-/// The model and vocabulary ship once, inside the keyboard extension; the app reads them
-/// from its embedded `HEXKeyboard.appex`. The model loads when a dictation stops
-/// recording with the experiment on (`prepareIfEnabled`), so the load (about 150 ms on the
-/// CPU in the simulator) overlaps transcription, stays loaded while the process lives, and
-/// is released on a memory warning. The keyboard skips it when it is short of memory.
+/// The model and vocabulary ship once, inside the main app bundle. The model loads when an
+/// app dictation stops recording with the experiment on (`prepareIfEnabled`), so the load
+/// (about 150 ms on the CPU in the simulator) overlaps transcription, stays loaded while the
+/// process lives, and is released on a memory warning. The keyboard extension never loads
+/// the English model and no longer carries its weights: that keeps its size, startup and
+/// memory free for the keyboard and speech recognizer.
 nonisolated final class CleanupTagger: @unchecked Sendable {
     static let shared = CleanupTagger()
 
@@ -50,7 +61,6 @@ nonisolated final class CleanupTagger: @unchecked Sendable {
 
     static let modelName = "HexCleanupTagger"
     static let vocabularyName = "HexCleanupTaggerVocab"
-    private static let keyboardBundleName = "TellKeyboard.appex"
 
     enum TaggerError: Error {
         case missingResource(String)
@@ -182,23 +192,27 @@ nonisolated final class CleanupTagger: @unchecked Sendable {
         let text = numbers
             ? SpokenNumbers.digits(in: counted, language: language, protectedTerms: protectedTerms)
             : counted
-        guard settings.isEnabled else { return text }
+        guard settings.cleans(style) else { return text }
         guard SpeechLanguagePicker.isEnglish(language) else {
             return SpokenCleanupRules.clean(text, language: language)
         }
+        // The keyboard extension never loads the 28 MB English model: the tagger skips it
+        // there, keeping memory and startup for the keyboard and speech recognizer.
+        guard !isKeyboardExtension else { return text }
         return await tagger.clean(text, within: timeBudget, protectedTerms: protectedTerms)
     }
 
     /// Starts loading the model when a dictation stops recording, while it transcribes, so
     /// cleanup is ready by the time the transcript is. Does nothing while the experiment is
-    /// off, for Verbatim, or for a language other than English.
+    /// off, in the keyboard extension, for Verbatim, or for a language other than English.
     static func prepareIfEnabled(
         style: DictationStyle,
         language: String? = nil,
         settings: CleanupTaggerSettings = CleanupTaggerSettings(),
         tagger: CleanupTagger = .shared
     ) {
-        guard settings.isEnabled, style != .verbatim, SpeechLanguagePicker.isEnglish(language) else { return }
+        guard !isKeyboardExtension else { return }
+        guard settings.cleans(style), SpeechLanguagePicker.isEnglish(language) else { return }
         tagger.prepare()
     }
 
@@ -320,17 +334,16 @@ nonisolated final class CleanupTagger: @unchecked Sendable {
         return chunks
     }
 
-    /// The keyboard extension finds the model in its own bundle, the app in the keyboard
-    /// extension it embeds.
+    /// The model and vocabulary ship in the main app bundle. `Bundle.main` finds them in the
+    /// app and in hosted unit tests; `Bundle(for:)` also finds them in a test or framework
+    /// context whose main bundle isn't the app. The keyboard extension never loads them.
     static func resourceURL(_ name: String, withExtension ext: String) -> URL? {
-        if let url = Bundle.main.url(forResource: name, withExtension: ext) {
-            return url
+        for bundle in [Bundle.main, Bundle(for: CleanupTagger.self)] {
+            if let url = bundle.url(forResource: name, withExtension: ext) {
+                return url
+            }
         }
-        guard let plugIns = Bundle.main.builtInPlugInsURL,
-              let keyboard = Bundle(url: plugIns.appendingPathComponent(keyboardBundleName)) else {
-            return nil
-        }
-        return keyboard.url(forResource: name, withExtension: ext)
+        return nil
     }
 }
 

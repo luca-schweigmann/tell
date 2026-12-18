@@ -10,7 +10,7 @@ import TellMCP
 /// sind feste Beispiele. Der Live-Reload und die parallelen Dateizugriffe starten echte CLI-Prozesse.
 @MainActor
 enum CLIContracts {
-    static var testExecutable: String {
+    nonisolated static var testExecutable: String {
         Bundle(for: AppContractTests.self).bundleURL.deletingLastPathComponent().appendingPathComponent("SuperWispr").path
     }
 
@@ -144,7 +144,7 @@ enum CLIContracts {
             && perms?["inputMonitoring"] as? Bool == true && perms?["screenRecording"] as? Bool == false
             && model0?["available"] as? Bool == false && model?["available"] as? Bool == true && model?["name"] as? String == "parakeet-ultra"
             && model?["loaded"] as? Bool == true
-            && active?["uid"] as? String == mac.uid && active?["transport"] as? String == "built-in" && micJ?["avoidedBluetooth"] as? Bool == true
+            && active?["uid"] as? String == rode.uid && active?["transport"] as? String == "usb" && micJ?["avoidedBluetooth"] as? Bool == true
             && micJ?["selection"] as? String == "auto"
             && primary?["spec"] as? String == "right-option" && primary?["mode"] as? String == "hold"
             && appshot?["spec"] as? String == "cmd+mouse3" && trig?["secondary"] is NSNull
@@ -277,7 +277,7 @@ enum CLIContracts {
             && builtin.code == 0 && afterBuiltin == mac.uid
             && byName.code == 0 && afterName.inputDeviceUID == rode.uid && afterName.inputDeviceName == rode.name
             && ambiguous.code == 2 && missing.code == 1
-            && auto.code == 0 && Settings(defaults: env.defaults).inputDeviceUID.isEmpty && autoActive == mac.uid
+            && auto.code == 0 && Settings(defaults: env.defaults).inputDeviceUID.isEmpty && autoActive == rode.uid
         // rein: Bluetooth-Standard wird bei „Automatisch“ gemieden, ausdrücklich gewählt bleibt es; nur virtuell = Bluetooth bleibt
         let pure = AudioDevices.resolve(preferredUID: "", devices: [airpods, mac], systemDefault: airpods, avoidBluetooth: true).device == mac
             && AudioDevices.resolve(preferredUID: "", devices: [airpods, rode], systemDefault: airpods, avoidBluetooth: true).device == rode

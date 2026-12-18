@@ -237,9 +237,15 @@ final class SwipeBenchmarkTests: XCTestCase {
                 latenciesMs.append((CACurrentMediaTime() - t0) * 1_000)
                 record(out, expected: c.expected)
             }
-            for (dec, k, w) in [(de, deKeys, "hallo"), (de, deKeys, "morgen"), (de, deKeys, "wasser")] {
-                let pts = SwipePath.through(w, keys: k)
-                let out = dec.decode(pts, keys: k, limit: 4).map(\.text)
+            // Build 16 removed the six Spanish/French/Polish cases. Keep all 60 cases per
+            // block and the original accuracy gates by exercising the shipped German layout.
+            for w in ["hallo", "morgen", "wasser", "danke", "bitte", "heute", "schön", "über", "zeit"] {
+                // Only directly swipable keys: ß, for example, is a long-press alternate.
+                XCTAssertTrue(w.allSatisfy { deKeys.centres[$0] != nil }, "one swipe key per letter: \(w)")
+                let pts = SwipePath.through(w, keys: deKeys)
+                let t0 = CACurrentMediaTime()
+                let out = de.decode(pts, keys: deKeys, limit: 4).map(\.text)
+                latenciesMs.append((CACurrentMediaTime() - t0) * 1_000)
                 record(out, expected: w)
             }
         }

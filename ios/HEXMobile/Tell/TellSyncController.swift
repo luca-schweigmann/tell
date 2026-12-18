@@ -1,8 +1,7 @@
 import Foundation
 import Observation
 import Security
-import TellCore
-import TellSync
+import TellShared
 
 /// End-to-end encrypted device sync controller (`D-017`, zero iCloud/CloudKit).
 ///
@@ -119,15 +118,45 @@ final class TellSyncController {
         TellHistoryStore.defaultDirectory.appendingPathComponent("TellSync", isDirectory: true)
     }
 
+    /// What the sync honestly knows, never more: a key on this iPhone alone is not „Geräte verbunden“.
+    enum SyncState: Equatable, Sendable {
+        /// No key on this iPhone.
+        case off
+        /// A key exists here, but no round has succeeded yet: nothing proves another device.
+        case setUpOnThisIPhone
+        /// At least one round went through.
+        case synced(lastSyncAt: Date)
+    }
+
+    nonisolated static func syncState(hasKey: Bool, lastSyncAt: Date?) -> SyncState {
+        guard hasKey else { return .off }
+        guard let lastSyncAt else { return .setUpOnThisIPhone }
+        return .synced(lastSyncAt: lastSyncAt)
+    }
+
+    var syncState: SyncState {
+        Self.syncState(hasKey: isConnected, lastSyncAt: lastSyncAt)
+    }
+
     /// User-facing status line in Settings & Geräte-Sync.
     var statusSummary: String {
-        guard isConnected else { return "Aus" }
-        switch (relayEnabled && validRelayURL != nil, bonjourEnabled) {
-        case (true, true): return "Verbunden über Tell Relay & WLAN"
-        case (true, false): return "Verbunden über Tell Relay"
-        case (false, true): return "Verbunden über WLAN"
-        case (false, false): return "Verbunden, Abgleich pausiert"
+        // The way (Tell Relay, WLAN) is under Geräte › Erweitert; the first level only says whether it syncs.
+        let transportReady = relayEnabled && validRelayURL != nil || bonjourEnabled
+        return Self.statusSummary(for: syncState, transportReady: transportReady)
+    }
+
+    nonisolated static func statusSummary(for state: SyncState, transportReady: Bool, now: Date = Date()) -> String {
+        let base: String
+        switch state {
+        case .off:
+            return String(localized: "Off")
+        case .setUpOnThisIPhone:
+            base = String(localized: "Set up on this iPhone")
+        case .synced(let lastSyncAt):
+            let ago = RelativeDateTimeFormatter().localizedString(for: lastSyncAt, relativeTo: now)
+            base = String(format: String(localized: "Last synced %@"), ago)
         }
+        return transportReady ? base : String(format: String(localized: "%@ · Sync paused"), base)
     }
 
     var validRelayURL: URL? {
@@ -272,32 +301,76 @@ final class TellSyncController {
         pendingPairing = nil
     }
 
-    /// Rotates the SyncKey (`rotateKey`): creates a fresh 12-word vault containing a clean snapshot
-    /// of all synced items and wipes the old vault on the relay. A wipe that fails is reported, never claimed.
-    func rotateKey(httpClient: any SyncHTTPClient = URLSessionHTTPClient()) async {
+    static let keyRotationPullFailedMessage = "Der Schlüsselwechsel wurde abgebrochen: Der Abgleich mit den anderen Geräten ist fehlgeschlagen. Deine bisherigen Sync-Wörter gelten weiter, es wurde nichts gelöscht."
+    static let keyRotationFailedMessage = "Der Schlüsselwechsel hat nicht geklappt. Deine bisherigen Sync-Wörter gelten weiter."
+
+    /// Rotates the SyncKey (`rotateKey`): pulls every active remote of the old vault first,
+    /// creates a fresh 12-word vault containing a clean snapshot of all synced items and wipes
+    /// the old vault on the relay. A failed pull aborts the rotation with the old key still
+    /// active; a wipe that fails is reported, never claimed.
+    func rotateKey(
+        httpClient: any SyncHTTPClient = URLSessionHTTPClient(),
+        discoverSeconds: TimeInterval = 1.5
+    ) async {
         guard isConnected, !isSyncing else { return }
         clearMessages()
         isSyncing = true
         defer { isSyncing = false }
 
+        guard let current = currentSyncKey() else {
+            errorMessage = Self.keyRotationFailedMessage
+            return
+        }
+        let relayURL: URL? = relayEnabled ? validRelayURL : nil
+
         // The wipe job is on disk before the key changes: bound to the relay the old vault lives on now.
         var job: PendingVaultWipe?
-        if relayEnabled, let url = validRelayURL, let current = store.key() {
+        if let url = relayURL {
             let wipe = PendingVaultWipe(id: UUID().uuidString, relayURL: url.absoluteString, oldKeyRoot: current.rootData,
                                         vaultPrefix: String(current.vaultID.prefix(8)))
             do {
                 try updateVaultWipes { $0.append(wipe) }
             } catch {
-                errorMessage = "Der Schlüsselwechsel hat nicht geklappt. Deine bisherigen Sync-Wörter gelten weiter."
+                errorMessage = Self.keyRotationFailedMessage
                 return
             }
             job = wipe
         }
+
+        // Bonjour peers are not one SyncTransport: pull them into the old vault's mirror first.
+        // Any peer that couldn't be synced aborts before the key changes so nothing is lost.
+        if bonjourEnabled {
+            let bonjour = BonjourSyncTransport(key: current, mirror: store.blobs)
+            let results = await bonjour.syncWithPeers(discoverSeconds: discoverSeconds)
+            if results.contains(where: { if case .failure = $0 { true } else { false } }) {
+                if let job { try? updateVaultWipes { $0.removeAll { $0.id == job.id } } }
+                errorMessage = Self.keyRotationPullFailedMessage
+                return
+            }
+        }
+
+        var remotes: [(id: String, transport: any SyncTransport)] = []
+        if let url = relayURL {
+            do {
+                try bindRelayState(to: url)
+            } catch {
+                if let job { try? updateVaultWipes { $0.removeAll { $0.id == job.id } } }
+                errorMessage = Self.keyRotationPullFailedMessage
+                return
+            }
+            remotes.append(("relay", TellRelayTransport(baseURL: url, key: current, client: httpClient)))
+        }
+
         do {
-            try store.rotateKey()
+            try await store.rotateKey(to: .random(), remotes: remotes)
         } catch {
-            if let job { try? updateVaultWipes { $0.removeAll { $0.id == job.id } } }
-            errorMessage = "Der Schlüsselwechsel hat nicht geklappt. Deine bisherigen Sync-Wörter gelten weiter."
+            let keyStillOld = (store.key()?.vaultID ?? current.vaultID) == current.vaultID
+            if let job, keyStillOld {
+                try? updateVaultWipes { $0.removeAll { $0.id == job.id } }
+            }
+            errorMessage = keyStillOld && !remotes.isEmpty
+                ? Self.keyRotationPullFailedMessage
+                : Self.keyRotationFailedMessage
             return
         }
         refreshKeyState()
@@ -699,7 +772,8 @@ final class TellSyncController {
         relayURLString = Self.defaultRelayURLString
         bonjourEnabled = true
         lastSyncAt = syncedAt
-        statusMessage = "Ende-zu-Ende verschlüsselt"
+        // The status card already says „Ende-zu-Ende verschlüsselt“; a feedback row would repeat it.
+        statusMessage = nil
         errorMessage = nil
     }
 

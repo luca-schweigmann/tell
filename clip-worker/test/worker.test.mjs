@@ -560,7 +560,7 @@ describe("branding aliases", () => {
 });
 
 describe("TellMark icon", () => {
-  test("64 px Variante A data-URI: WebP, ≤ 12 KB base64, decodes to a 64×64 image", () => {
+  test("64 px Variante C data-URI: WebP, ≤ 12 KB base64, decodes to a 64×64 image", () => {
     const m = /^data:image\/webp;base64,([A-Za-z0-9+/]+=*)$/.exec(TELL_MARK_SRC);
     assert.ok(m, "data:image/webp;base64 URI");
     assert.ok(m[1].length <= 12 * 1024, `base64 ${m[1].length} B ≤ 12 KB`);

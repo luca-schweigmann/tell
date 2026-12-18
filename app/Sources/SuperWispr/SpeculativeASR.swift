@@ -16,6 +16,10 @@ struct SpeechActivity: Sendable {
     /// dBFS je vollem 10-ms-Rahmen
     private(set) var db: [Float] = []
     private var carry: [Int16] = []
+    /// Inkrementell sortiertes Gleitfenster der letzten `floorFrames` Werte (max. 3000 Floats, allokationsfrei im Takt)
+    private var windowSorted: [Float] = []
+    /// Gecachtes 10-%-Perzentil des Gleitfensters: O(1)-Lesezugriff ohne Sortieren pro `cut()`/`threshold()`.
+    private var cachedFloorDb: Float = -120
     /// so viele Samples stecken in `db` (ohne angefangenen Rahmen)
     var samples: Int { db.count * Self.frame }
 
@@ -24,8 +28,9 @@ struct SpeechActivity: Sendable {
         carry.append(contentsOf: s)
         let n = carry.count / Self.frame
         guard n > 0 else { return }
+        let oldCount = db.count
+        reserveFrames(n)
         var f = [Float](repeating: 0, count: Self.frame)
-        db.reserveCapacity(db.count + n)
         carry.withUnsafeBufferPointer { p in
             for i in 0..<n {
                 vDSP_vflt16(p.baseAddress! + i * Self.frame, 1, &f, 1, vDSP_Length(Self.frame))
@@ -35,22 +40,176 @@ struct SpeechActivity: Sendable {
                 db.append(ms > 1e-12 ? 10 * log10f(ms) : -120)
             }
         }
-        carry.removeFirst(n * Self.frame)
+        dropFrames(n)
+        updateFloor(from: oldCount)
+    }
+
+    /// Hot path for the 100-ms ticks: process frames straight from the snapshot without copying them into `carry` first.
+    mutating func append(_ s: [Int16]) { s.withUnsafeBufferPointer { appendContiguous($0) } }
+    mutating func append(_ s: ArraySlice<Int16>) { s.withUnsafeBufferPointer { appendContiguous($0) } }
+
+    private mutating func appendContiguous(_ p: UnsafeBufferPointer<Int16>) {
+        guard let base = p.baseAddress, !p.isEmpty else { return }
+        guard carry.isEmpty else {
+            carry.append(contentsOf: p)
+            let n = carry.count / Self.frame
+            guard n > 0 else { return }
+            let oldCount = db.count
+            reserveFrames(n)
+            var f = [Float](repeating: 0, count: Self.frame)
+            carry.withUnsafeBufferPointer { cp in
+                for i in 0..<n {
+                    vDSP_vflt16(cp.baseAddress! + i * Self.frame, 1, &f, 1, vDSP_Length(Self.frame))
+                    var ms: Float = 0
+                    vDSP_measqv(f, 1, &ms, vDSP_Length(Self.frame))
+                    ms /= 32768 * 32768
+                    db.append(ms > 1e-12 ? 10 * log10f(ms) : -120)
+                }
+            }
+            dropFrames(n)
+            updateFloor(from: oldCount)
+            return
+        }
+        let n = p.count / Self.frame
+        guard n > 0 else {
+            carry.append(contentsOf: p)
+            return
+        }
+        let oldCount = db.count
+        reserveFrames(n)
+        var f = [Float](repeating: 0, count: Self.frame)
+        for i in 0..<n {
+            vDSP_vflt16(base + i * Self.frame, 1, &f, 1, vDSP_Length(Self.frame))
+            var ms: Float = 0
+            vDSP_measqv(f, 1, &ms, vDSP_Length(Self.frame))
+            ms /= 32768 * 32768
+            db.append(ms > 1e-12 ? 10 * log10f(ms) : -120)
+        }
+        let used = n * Self.frame
+        if used < p.count {
+            carry.append(contentsOf: UnsafeBufferPointer(start: base + used, count: p.count - used))
+        }
+        updateFloor(from: oldCount)
+    }
+
+    /// Geometric growth keeps the 30-s dB ring amortised O(1); reserving exactly `count + n` each tick reallocated
+    /// the whole array on every 100-ms tick for long dictations.
+    private mutating func reserveFrames(_ n: Int) {
+        let need = db.count + n
+        guard need > db.capacity else { return }
+        db.reserveCapacity(max(need, max(64, db.capacity * 2)))
+    }
+
+    private mutating func dropFrames(_ n: Int) {
+        let used = n * Self.frame
+        if used == carry.count { carry.removeAll(keepingCapacity: true) } else { carry.removeFirst(used) }
+    }
+
+    private mutating func rebuildWindowSorted() {
+        let suffix = db.suffix(Self.floorFrames)
+        if suffix.count > windowSorted.capacity {
+            windowSorted.reserveCapacity(min(Self.floorFrames, max(suffix.count, max(64, windowSorted.capacity * 2))))
+        }
+        windowSorted.removeAll(keepingCapacity: true)
+        windowSorted.append(contentsOf: suffix)
+        windowSorted.sort()
+    }
+
+    /// Aktualisiert `windowSorted` und `cachedFloorDb` einmal je `append` (bitgleich zu `db.suffix(3000).sorted()`).
+    private mutating func updateFloor(from oldCount: Int) {
+        let added = db.count - oldCount
+        guard added > 0 else { return }
+        if added > 64 || oldCount == 0 {
+            rebuildWindowSorted()
+        } else {
+            let targetCount = min(Self.floorFrames, db.count)
+            if targetCount > windowSorted.capacity {
+                windowSorted.reserveCapacity(min(Self.floorFrames, max(targetCount, max(64, windowSorted.capacity * 2))))
+            }
+            for i in oldCount..<db.count {
+                let incoming = db[i]
+                if i < Self.floorFrames {
+                    let insIdx = Self.lowerBound(windowSorted, in: 0..<windowSorted.count, for: incoming)
+                    windowSorted.insert(incoming, at: insIdx)
+                } else {
+                    let outgoing = db[i - Self.floorFrames]
+                    if outgoing == incoming { continue }
+                    let remIdx = Self.lowerBound(windowSorted, in: 0..<windowSorted.count, for: outgoing)
+                    guard remIdx < windowSorted.count, windowSorted[remIdx] == outgoing else {
+                        rebuildWindowSorted()
+                        break
+                    }
+                    if incoming > outgoing {
+                        let insIdx = Self.lowerBound(windowSorted, in: (remIdx + 1)..<windowSorted.count, for: incoming)
+                        let target = insIdx - 1
+                        if target > remIdx {
+                            let moveCount = target - remIdx
+                            windowSorted.withUnsafeMutableBufferPointer { buf in
+                                guard let base = buf.baseAddress else { return }
+                                _ = memmove(base + remIdx, base + remIdx + 1, moveCount * MemoryLayout<Float>.stride)
+                            }
+                        }
+                        windowSorted[target] = incoming
+                    } else {
+                        let insIdx = Self.lowerBound(windowSorted, in: 0..<remIdx, for: incoming)
+                        if insIdx < remIdx {
+                            let moveCount = remIdx - insIdx
+                            windowSorted.withUnsafeMutableBufferPointer { buf in
+                                guard let base = buf.baseAddress else { return }
+                                _ = memmove(base + insIdx + 1, base + insIdx, moveCount * MemoryLayout<Float>.stride)
+                            }
+                        }
+                        windowSorted[insIdx] = incoming
+                    }
+                }
+            }
+        }
+        if windowSorted.isEmpty {
+            cachedFloorDb = -120
+        } else {
+            let idx = min(windowSorted.count - 1, max(0, Int(Double(windowSorted.count - 1) * 0.10)))
+            cachedFloorDb = windowSorted[idx]
+        }
+    }
+
+    private static func lowerBound(_ a: [Float], in range: Range<Int>, for value: Float) -> Int {
+        var lo = range.lowerBound
+        var hi = range.upperBound
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            if a[mid] < value { lo = mid + 1 } else { hi = mid }
+        }
+        return lo
     }
 
     init() {}
     init(_ s: some Collection<Int16>) { append(s) }
 
-    var floorDb: Float {
-        let w = db.suffix(Self.floorFrames)
-        guard !w.isEmpty else { return -120 }
-        let s = w.sorted()
-        return s[min(s.count - 1, max(0, Int(Double(s.count - 1) * 0.10)))]
-    }
+    var floorDb: Float { cachedFloorDb }
 
     func threshold(strict: Bool = false) -> Float {
         let t = max(floorDb + SpeechGate.margin, SpeechGate.absMin)
         return strict ? t - Self.strictBonus : t
+    }
+
+    /// Anzahl lauter Rahmen (dieselbe Schwelle wie `SpeechGate`: Grundrauschen + 10 dB und über −45 dBFS).
+    var loudFrames: Int { loudFrames(strict: false) }
+
+    func loudFrames(strict: Bool) -> Int {
+        let thr = threshold(strict: strict)
+        return db.reduce(0) { $0 + ($1 > thr ? 1 : 0) }
+    }
+
+    /// Früh abbrechende Prüfung für `minLoudFrames` (scannt höchstens bis die Schwelle erreicht ist).
+    func hasAtLeastLoudFrames(_ minimum: Int, strict: Bool = false) -> Bool {
+        guard minimum > 0 else { return true }
+        let thr = threshold(strict: strict)
+        var count = 0
+        for d in db where d > thr {
+            count += 1
+            if count >= minimum { return true }
+        }
+        return false
     }
 
     /// Rahmen am Ende ohne Sprache
@@ -104,9 +263,23 @@ struct SpeculationProfile: Equatable, Sendable {
     var pauseFrames: Int
     var minInterval: TimeInterval
     var pollMs: Int
+    /// Mindestens so viele 10-ms-Rahmen über der Sprachschwelle, bevor spekuliert wird (0 = alte Regel).
+    var minLoudFrames: Int
+
+    init(pauseFrames: Int, minInterval: TimeInterval, pollMs: Int, minLoudFrames: Int = 0) {
+        self.pauseFrames = pauseFrames
+        self.minInterval = minInterval
+        self.pollMs = pollMs
+        self.minLoudFrames = minLoudFrames
+    }
+
+    /// `SpeechGate.minLoudSeconds` in 10-ms-Rahmen von `SpeechActivity` (0,25 s = 25 Rahmen).
+    static let gateLoudFrames = Int((SpeechGate.minLoudSeconds * Double(SpeechActivity.rate)
+        / Double(SpeechActivity.frame)).rounded(.up))
 
     static let standard = SpeculationProfile(pauseFrames: 25, minInterval: 1.5, pollMs: 100)
-    static let cohereMetal = SpeculationProfile(pauseFrames: 10, minInterval: 0.45, pollMs: 40)
+    static let cohereMetal = SpeculationProfile(pauseFrames: 10, minInterval: 0.45, pollMs: 40,
+                                                minLoudFrames: gateLoudFrames)
 
     static func forBackend(_ backend: CohereBackend?) -> SpeculationProfile {
         backend == .metal ? .cohereMetal : .standard
@@ -129,6 +302,8 @@ enum SpeculationPolicy {
                       profile: SpeculationProfile = .standard) -> Int? {
         guard a.samples >= minSamples, a.samples <= maxSamples else { return nil }
         if let lastStart, now - lastStart < profile.minInterval { return nil }
+        // Metal-Spekulation erst ab derselben Lautdauer wie SpeechGate: Klicks/Rauschen lösen keinen Modelllauf aus.
+        guard a.hasAtLeastLoudFrames(profile.minLoudFrames) else { return nil }
         guard let c = a.cut(margin: profile.pauseFrames), c >= minSamples else { return nil }
         return c
     }
@@ -186,9 +361,17 @@ final class SpeculativeASR {
     private var result: (cut: Int, terms: [String], output: LocalSTT.Output)?
     private var loop: Task<Void, Never>?
     private var stopped = false
-    /// gestartete Läufe / verworfene Ergebnisse (weitergesprochen, Fehler)
+    /// gestartete Läufe / verworfene Ergebnisse (weitergesprochen, Fehler) / tatsächlich beim Loslassen verwendete Läufe
     private(set) var runs = 0
     private(set) var discarded = 0
+    private(set) var used = 0
+    /// Nach so vielen verworfenen Spekulationsläufen in einer Aufnahme wird die Spekulation adaptiv pausiert.
+    nonisolated static let adaptivePauseAfter = 2
+    private(set) var adaptivelyPaused = false
+    var isAdaptivelyPaused: Bool { adaptivelyPaused }
+    var isStopped: Bool { stopped }
+    /// Kleine Diagnose: verwertete vs. verworfene Vorab-Läufe dieser Aufnahme.
+    var stats: (used: Int, discarded: Int) { (used, discarded) }
 
     init(read: @escaping (Int) -> [Int16], ready: @escaping @Sendable () async -> Bool, transcribe: @escaping Transcribe,
          profile: SpeculationProfile = .standard,
@@ -205,9 +388,10 @@ final class SpeculativeASR {
     func start() {
         loop = Task { [weak self] in
             while !Task.isCancelled {
-                guard let poll = self?.poll else { return }
+                guard let self, !self.adaptivelyPaused else { return }
+                let poll = self.poll
                 try? await Task.sleep(for: poll)
-                guard !Task.isCancelled, let self, !self.stopped else { return }
+                guard !Task.isCancelled, !self.stopped, !self.adaptivelyPaused else { return }
                 await self.tick()
             }
         }
@@ -221,24 +405,49 @@ final class SpeculativeASR {
 
     private func feed(_ new: [Int16]) {
         guard !new.isEmpty else { return }
-        activity.append(new)
-        if fed < SpeculationPolicy.maxSamples { pcm.append(contentsOf: new.prefix(SpeculationPolicy.maxSamples - fed)) }
+        let room = max(0, SpeculationPolicy.maxSamples - min(fed, SpeculationPolicy.maxSamples))
+        if room > 0 {
+            let take = new.prefix(room)
+            activity.append(Array(take))
+            pcm.append(contentsOf: take)
+        }
         fed += new.count
+    }
+
+    private func checkAdaptivePause() {
+        guard !adaptivelyPaused, discarded >= Self.adaptivePauseAfter else { return }
+        adaptivelyPaused = true
+        loop?.cancel()
+        loop = nil
+        NSLog("SuperWispr: Vor-Erkennung pausiert nach %d verworfenen Läufen (%d verwendet)", discarded, used)
     }
 
     /// Ergebnis verwerfen, sobald sich der Schnitt ändert (wieder gesprochen)
     private func invalidateIfSpoken() {
-        if let r = result, activity.cut(margin: profile.pauseFrames) != r.cut { result = nil; discarded += 1 }
+        if let r = result, activity.cut(margin: profile.pauseFrames) != r.cut {
+            result = nil
+            discarded += 1
+            checkAdaptivePause()
+        }
     }
 
     /// Ein Durchgang der Schleife (im Test direkt aufrufbar). Startet höchstens einen Lauf, wartet ihn nicht ab.
     func tick() async {
-        guard !stopped else { return }
+        guard !stopped, !adaptivelyPaused else { return }
+        if fed > SpeculationPolicy.maxSamples {
+            // Jenseits von 25 s übernimmt das Streaming; keine leeren Polls über eine 20-Minuten-Aufnahme.
+            stop()
+            return
+        }
         feed(read(fed))
+        if fed > SpeculationPolicy.maxSamples || activity.samples > SpeculationPolicy.maxSamples {
+            stop()
+            return
+        }
         invalidateIfSpoken()
-        guard inFlight == nil, result == nil,
+        guard !adaptivelyPaused, inFlight == nil, result == nil,
               let cut = SpeculationPolicy.start(activity, now: clock(), lastStart: lastStart, profile: profile), cut <= pcm.count else { return }
-        guard await ready(), !stopped, inFlight == nil, result == nil else { return }
+        guard await ready(), !stopped, !adaptivelyPaused, inFlight == nil, result == nil else { return }
         let window = Array(pcm[..<cut])
         let terms = boostTerms
         let transcribe = self.transcribe
@@ -250,7 +459,12 @@ final class SpeculativeASR {
             let out = try? await transcribe(window, terms)
             guard let self else { return }
             self.inFlight = nil
-            if let out, self.activity.cut(margin: pauseFrames) == cut { self.result = (cut, terms, out) } else { self.discarded += 1 }
+            if let out, self.activity.cut(margin: pauseFrames) == cut {
+                self.result = (cut, terms, out)
+            } else {
+                self.discarded += 1
+                self.checkAdaptivePause()
+            }
         }
     }
 
@@ -258,6 +472,7 @@ final class SpeculativeASR {
     /// `finalCut` ist der Schnitt, den der reguläre Einzeldurchgang nehmen würde (`SpeculationPolicy.finalCut`).
     func take(final samples: [Int16], terms: [String]) async -> Hit? {
         stop()
+        guard samples.count <= SpeculationPolicy.maxSamples else { return nil }
         if fed < samples.count { feed(Array(samples[fed...])) }
         invalidateIfSpoken()
         let finalCut = SpeculationPolicy.finalCut(activity, profile: profile)
@@ -270,6 +485,8 @@ final class SpeculativeASR {
               // Entscheidend ist das tatsächliche Ergebnis, auch bei Parakeet-Rückfall unter Cohere.
               r.terms == terms || r.output.engine == CohereBackend.metal.statusName || r.output.engine == CohereBackend.coreML.statusName,
               !r.output.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        used += 1
+        NSLog("SuperWispr: Vor-Erkennung verwendet (%d verwendet, %d verworfen)", used, discarded)
         return Hit(output: r.output, samples: r.cut)
     }
 

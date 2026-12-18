@@ -232,5 +232,86 @@ struct MeetingDurabilityTests {
             try #require(!FileManager.default.fileExists(atPath: MeetingsController.audioRoot.path))
         }
     }
+private final class RecordingTrackSink: TrackSink, @unchecked Sendable {
+    private let lock = NSLock()
+    private var _appended: [(samples: [Int16], t: Double)] = []
+    private var _routes = 0
+    var appended: [(samples: [Int16], t: Double)] { lock.withLock { _appended } }
+    var routes: Int { lock.withLock { _routes } }
+    func routeChanged() { lock.withLock { _routes += 1 } }
+    func append(_ samples: [Int16], t: Double) { lock.withLock { _appended.append((samples, t)) } }
+}
+
+@MainActor @Test func dictationGateReplacesExactSamplesWithSilenceAndKeepsTimeline() throws {
+    let inner = RecordingTrackSink()
+    let gate = MeetingDictationGate(inner)
+    let before = (0..<1_600).map { Int16($0 % 100 + 1) }
+    gate.append(before, t: 4.0)
+    gate.routeChanged()
+
+    gate.begin(1)
+    gate.begin(2)
+    gate.end(1)   // verspätetes Ende des alten Diktats darf das neue nicht hörbar machen
+    #expect(gate.isMuted)
+    let during = (0..<2_400).map { Int16($0 % 200 + 1) }
+    gate.append(during, t: 4.1)
+    gate.append([], t: 4.25)
+    gate.end(2)
+    #expect(!gate.isMuted)
+
+    let after = [Int16](repeating: 321, count: 800)
+    gate.append(after, t: 4.25)
+
+    let calls = inner.appended
+    #expect(calls.count == 4)
+    #expect(calls[0].samples == before && calls[0].t == 4.0)
+    #expect(calls[1].samples.count == during.count && calls[1].samples.allSatisfy { $0 == 0 } && calls[1].t == 4.1)
+    #expect(calls[2].samples.isEmpty && calls[2].t == 4.25)
+    #expect(calls[3].samples == after && calls[3].t == 4.25)
+    #expect(inner.routes == 1)
+}
+
+@MainActor @Test func meetingMicIsSilentForExactlyTheDictationLength() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("tell-dictation-gate-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: root) }
+    let suite = "tell.meeting.gate.\(UUID().uuidString)"
+    defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+    let controller = MeetingsController(defaults: try #require(UserDefaults(suiteName: suite)))
+    controller.archiveStore = MeetingArchive(dir: root.appendingPathComponent("meetings", isDirectory: true), keys: InMemoryJournalKey())
+    controller.meetingDatabase = MeetingDatabase(directory: root.appendingPathComponent("data", isDirectory: true))
+    controller.exportFolder = { root.appendingPathComponent("export", isDirectory: true) }
+    controller.enricher = ExtractiveEnricher()
+    controller.diskFree = { 50_000_000_000 }
+    controller.ownerName = "Test"
+    controller.transcribe = { _ in "Gesprochen" }
+    controller.recognitionReady = { true }
+    var fake: FakeMeetingCapture?
+    controller.makeCapture = { mic, system in
+        let capture = FakeMeetingCapture(mic: mic, system: system)
+        fake = capture
+        return capture
+    }
+    controller.newMeeting()
+    controller.mode = .memoryOnlyTranscript
+    controller.setProfile(.privat)
+    try #require(controller.start())
+    let capture = try #require(fake)
+    let buffer = try #require(MeetingsContracts.unwrap(capture.mic) as? MemoryOnlyAudioBuffer)
+
+    controller.beginDictationExclusion(token: 7)
+    let during = (0..<16_000).map { Int16(1_000 + $0 % 1_000) }
+    capture.mic.append(during, t: 0)
+    controller.endDictationExclusion(token: 7)
+    let after = (0..<8_000).map { Int16(2_000 + $0 % 1_000) }
+    capture.mic.append(after, t: 1)
+
+    let block = try #require(buffer.takeBlock(force: true))
+    #expect(block.samples.count == during.count + after.count)
+    #expect(block.samples.prefix(during.count).allSatisfy { $0 == 0 })
+    #expect(Array(block.samples.suffix(after.count)) == after)
+    #expect(block.t == 0)
+    await controller.stop(summarize: false)
+}
+
 }
 #endif

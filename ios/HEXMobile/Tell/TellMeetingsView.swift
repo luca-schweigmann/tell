@@ -1,5 +1,5 @@
 import SwiftUI
-import TellMeetings
+import TellShared
 import UIKit
 
 /// Tab 2 (`Meetings`): Clean Tell meetings archive with the 1-lock privacy system (`D-017` U5):
@@ -12,76 +12,99 @@ struct TellMeetingsView: View {
 
     @State private var showNewMeeting = false
     @State private var calendar = TellCalendarMonitor()
+    /// „Heute/Gestern“ only change with the day: one value for all headers, renewed at midnight
+    /// and on return to the app, instead of a minute timer per header.
+    @State private var today = Date()
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Namespace private var meetingZoom
 
     var body: some View {
         NavigationStack {
-            TimelineView(.everyMinute) { context in
-                let split = TellMeetingStore.split(companion.meetings, now: context.date)
-                ScrollView(.vertical) {
-                    VStack(alignment: .leading, spacing: 16) {
-                        TellMeetingCaptureCard(
-                            dictation: dictation,
-                            recorder: meetingRecorder,
-                            calendar: calendar
-                        )
+            ScrollView(.vertical) {
+                LazyVStack(alignment: .leading, spacing: 16) {
+                    // First visit: what a meeting does, right above the card's „Start“.
+                    if companion.meetings.isEmpty && !meetingRecorder.isMeetingActive {
+                        TellMeetingsIntro()
+                    }
 
-                        if let next = split.next {
-                            VStack(alignment: .leading, spacing: 8) {
-                                sectionHeader("Als Nächstes")
-                                SettingsCard {
-                                    NavigationLink(value: next.id) {
-                                        TellNextMeetingRow(meeting: next)
-                                    }
-                                    .buttonStyle(.plain)
+                    TellMeetingCaptureCard(
+                        dictation: dictation,
+                        recorder: meetingRecorder,
+                        calendar: calendar
+                    )
+
+                    // Grouping and the upcoming split happen when the meetings change, never on
+                    // every minute tick. Only the relative day headers observe the clock.
+                    let split = TellMeetingStore.split(companion.meetings, now: Date())
+                    if let next = split.next {
+                        VStack(alignment: .leading, spacing: 8) {
+                            sectionHeader(String(localized: "Up next"))
+                            SettingsCard {
+                                NavigationLink(value: next.id) {
+                                    TellNextMeetingRow(meeting: next)
+                                        .matchedTransitionSource(id: next.id, in: meetingZoom)
                                 }
+                                .buttonStyle(.plain)
                             }
                         }
+                    }
 
-                        if split.past.isEmpty && split.next == nil {
-                            VStack(spacing: 12) {
-                                Image(systemName: "person.2")
-                                    .font(.title2)
-                                    .foregroundStyle(HexTheme.textMuted)
-                                Text("Meetings vom Mac oder lokale Notizen erscheinen hier.")
-                                    .font(.subheadline)
-                                    .foregroundStyle(HexTheme.textMuted)
-                                    .multilineTextAlignment(.center)
-                            }
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 52)
-                        } else {
-                            ForEach(TellDayGroup.make(split.past, date: \.start, now: context.date)) { group in
-                                VStack(alignment: .leading, spacing: 8) {
-                                    sectionHeader(group.title)
-                                    SettingsCard {
-                                        ForEach(Array(group.items.enumerated()), id: \.element.id) { index, meeting in
-                                            if index > 0 {
+                    if split.past.isEmpty && split.next == nil {
+                        if !companion.meetings.isEmpty {
+                            TellQuietState(
+                                title: String(localized: "No meetings yet"),
+                                text: String(localized: "Tap Start above and Tell writes along from now. Meetings from your paired Mac show up here too."),
+                                topPadding: 40
+                            )
+                        }
+                    } else {
+                        let sections = TellMeetingDaySection.make(split.past)
+                        ForEach(sections) { section in
+                            VStack(alignment: .leading, spacing: 8) {
+                                sectionHeader(TellDayGroup<TellMeeting>.dayTitle(
+                                    section.day, now: today, calendar: .current
+                                ))
+                                SettingsCard {
+                                    LazyVStack(alignment: .leading, spacing: 0) {
+                                        let firstID = section.items.first?.id
+                                        ForEach(section.items) { meeting in
+                                            if meeting.id != firstID {
                                                 SettingsDivider()
                                             }
                                             NavigationLink(value: meeting.id) {
                                                 TellMeetingRow(meeting: meeting)
+                                                    .matchedTransitionSource(id: meeting.id, in: meetingZoom)
                                             }
                                             .buttonStyle(.plain)
+                                            .accessibilityIdentifier("meeting-row-\(meeting.id)")
                                         }
                                     }
                                 }
                             }
                         }
                     }
-                    .frame(maxWidth: 540)
-                    .padding(.horizontal, HexTheme.pageMargin)
-                    .padding(.top, 8)
-                    .padding(.bottom, 28)
-                    .containerRelativeFrame(.horizontal)
                 }
+                .frame(maxWidth: 540)
+                .padding(.horizontal, HexTheme.pageMargin)
+                .padding(.top, 8)
+                .padding(.bottom, 28)
+                .containerRelativeFrame(.horizontal)
             }
             .background(HexTheme.bgDeep.ignoresSafeArea())
-            .task(id: scenePhase) {
+            .task(id: CalendarPoll(active: scenePhase == .active, access: calendar.access)) {
+                // Without access there is nothing to read; access only changes through the system
+                // dialog (`requestAccess` refreshes) or a trip to Settings (the scene changes).
                 while scenePhase == .active, !Task.isCancelled {
                     calendar.refresh()
+                    guard calendar.polls else { return }
                     try? await Task.sleep(for: .seconds(60))
                 }
+            }
+            .onChange(of: scenePhase) { _, phase in if phase == .active { today = Date() } }
+            .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in today = Date() }
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.significantTimeChangeNotification)) { _ in
+                today = Date()
             }
             .navigationTitle("Meetings")
             .navigationBarTitleDisplayMode(.large)
@@ -93,7 +116,7 @@ struct TellMeetingsView: View {
                         Image(systemName: "plus")
                             .foregroundStyle(HexTheme.textBase)
                     }
-                    .accessibilityLabel("Neues Meeting")
+                    .accessibilityLabel("New meeting")
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
@@ -102,12 +125,18 @@ struct TellMeetingsView: View {
                         Image(systemName: "gearshape")
                             .foregroundStyle(HexTheme.textBase)
                     }
-                    .accessibilityLabel("Einstellungen")
+                    .accessibilityLabel("Settings")
                 }
             }
             .navigationDestination(for: String.self) { id in
-                if let meeting = companion.meetings.first(where: { $0.id == id }) {
-                    TellMeetingDetailView(meeting: meeting, companion: companion)
+                if let meeting = companion.meeting(id: id) {
+                    // The row grows into its page. Reduce Motion keeps the system's plain push.
+                    if reduceMotion {
+                        TellMeetingDetailView(meeting: meeting, companion: companion)
+                    } else {
+                        TellMeetingDetailView(meeting: meeting, companion: companion)
+                            .navigationTransition(.zoom(sourceID: id, in: meetingZoom))
+                    }
                 }
             }
             .sheet(isPresented: $showNewMeeting) {
@@ -125,25 +154,51 @@ struct TellMeetingsView: View {
     }
 }
 
+private struct CalendarPoll: Equatable {
+    let active: Bool
+    let access: TellCalendarMonitor.Access
+}
+
+/// Meetings grouped by calendar day without a clock: the relative „Heute/Gestern/Morgen“
+/// title comes from the view's `today`, which changes only with the day.
+private struct TellMeetingDaySection: Identifiable {
+    let day: Date
+    let items: [TellMeeting]
+    var id: Date { day }
+
+    static func make(_ meetings: [TellMeeting], calendar: Calendar = .current) -> [Self] {
+        let byDay = Dictionary(grouping: meetings) { calendar.startOfDay(for: $0.start) }
+        return byDay.keys.sorted(by: >).map { Self(day: $0, items: byDay[$0] ?? []) }
+    }
+}
+
 /// Crisp, minimal Meeting Capture & Move 37 Warm-Buffer card at the top of `TellMeetingsView`.
 /// Strictly adaptive Light/Dark with Signal Vermilion reserved for active recording/audio state.
 private struct TellMeetingCaptureCard: View {
     @Bindable var dictation: DictationController
     @Bindable var recorder: TellMeetingRecorder
     let calendar: TellCalendarMonitor
+    @Environment(\.dynamicTypeSize) private var typeSize
     @State private var copiedNotice = false
     @State private var isRetryingUnsaved = false
+
+    /// Side by side; at accessibility sizes the action goes under its text, so no word breaks.
+    private var rowLayout: AnyLayout {
+        typeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8))
+            : AnyLayout(HStackLayout(spacing: 10))
+    }
 
     var body: some View {
         SettingsCard {
             VStack(alignment: .leading, spacing: 12) {
+                // Before: everything to prepare. During: only the recording and its controls, nothing else asks.
                 if recorder.isMeetingActive {
                     activeCaptureContent
                 } else {
                     idleCaptureContent
+                    calendarRow
                 }
-
-                calendarRow
 
                 if let error = recorder.lastError {
                     Text(error)
@@ -174,16 +229,18 @@ private struct TellMeetingCaptureCard: View {
                         .controlSize(.mini)
                         .tint(HexTheme.textContrast)
                 }
-                Text(isRetryingUnsaved ? TellMeetingRecorder.savingStatus : "Erneut sichern")
+                Text(isRetryingUnsaved ? String(localized: "Saving") : String(localized: "Save again"))
                     .font(.subheadline.weight(.semibold))
             }
             .foregroundStyle(HexTheme.textContrast)
             .padding(.horizontal, 14)
-            .frame(height: 36)
+            .frame(minWidth: 44, minHeight: 44)
             .background(HexTheme.bgContrast, in: Capsule())
+            .contentShape(Rectangle())
             .opacity(isRetryingUnsaved ? 0.6 : 1)
         }
         .buttonStyle(.plain)
+        .contentShape(Rectangle())
         .disabled(isRetryingUnsaved)
         .accessibilityIdentifier("retry-unsaved-meetings-button")
     }
@@ -207,51 +264,83 @@ private struct TellMeetingCaptureCard: View {
                 }
                 .lineLimit(1)
                 Spacer(minLength: 4)
-                calendarButton(isApplied ? "Übernommen" : "Übernehmen") {
+                calendarButton(isApplied ? String(localized: "Applied") : String(localized: "Use")) {
                     recorder.prefill = isApplied ? nil : event
                 }
                 .accessibilityIdentifier("meeting-calendar-prefill")
             }
         } else if calendar.access == .undecided, !recorder.isMeetingActive {
-            HStack(spacing: 8) {
-                Image(systemName: "calendar")
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(HexTheme.textMuted)
-                Text("Titel aus dem Kalender")
-                    .font(.footnote)
-                    .foregroundStyle(HexTheme.textMuted)
-                Spacer(minLength: 4)
-                calendarButton("Verbinden") {
-                    Task { await calendar.requestAccess() }
-                }
-                .accessibilityIdentifier("meeting-calendar-connect")
+            extraRow(
+                icon: "calendar",
+                text: String(localized: "Titles from your calendar"),
+                action: String(localized: "Connect"),
+                identifier: "meeting-calendar-connect"
+            ) {
+                Task { await calendar.requestAccess() }
             }
         }
     }
 
+    /// A quiet capsule at the end of an extra row: clearly a button at every text size, while the
+    /// card's one dark action stays „Start“.
     private func calendarButton(_ title: String, action: @escaping () -> Void) -> some View {
-        Button(title, action: action)
-            .font(.caption.weight(.semibold))
-            .foregroundStyle(HexTheme.textBase)
-            .padding(.horizontal, 10)
-            .frame(height: 26)
-            .background(HexTheme.surfaceMuted, in: Capsule())
-            .buttonStyle(.plain)
+        Button(action: action) {
+            Text(title)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(HexTheme.textBase)
+                .lineLimit(1)
+                .fixedSize()
+                .padding(.horizontal, 14)
+                .padding(.vertical, 7)
+                .background(HexTheme.surfaceMuted, in: Capsule())
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .contentShape(Rectangle())
+    }
+
+    /// An extra under the card's main action: icon, one line of plain words, a quiet capsule.
+    private func extraRow(
+        icon: String, text: String, action: String, identifier: String, perform: @escaping () -> Void
+    ) -> some View {
+        rowLayout {
+            if !typeSize.isAccessibilitySize {
+                Image(systemName: icon)
+                    .font(.subheadline)
+                    .foregroundStyle(HexTheme.textMuted)
+                    .frame(width: 20)
+                    .accessibilityHidden(true)
+            }
+            // A short line beside its capsule. It wraps to a second line rather than end in „…“;
+            // accessibility sizes may take all the lines they need.
+            Text(text)
+                .font(.subheadline)
+                .foregroundStyle(HexTheme.textMuted)
+                .lineLimit(typeSize.isAccessibilitySize ? nil : 2)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            calendarButton(action, action: perform)
+                .accessibilityIdentifier(identifier)
+        }
+    }
+
+    /// What the Standard/Local choice does, in one line that changes with it. Standard meetings go
+    /// into the encrypted device sync (`TellSyncController.syncNow`); Local ones never do and are
+    /// kept out of backups (`TellMeetingStore`).
+    private var privacyExplanation: String {
+        recorder.isLocalOnly
+            ? String(localized: "Stays on this iPhone only. No sync, no backup.")
+            : String(localized: "Syncs encrypted with your paired devices.")
     }
 
     private var idleCaptureContent: some View {
         VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 10) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Meeting aufnehmen")
-                        .font(.body.weight(.semibold))
-                        .foregroundStyle(HexTheme.textBase)
-                    Text(recorder.isLocalOnly ? "Nur auf diesem iPhone" : "Lokal gesichert")
-                        .font(.footnote)
-                        .foregroundStyle(HexTheme.textMuted)
-                }
-
-                Spacer(minLength: 8)
+            rowLayout {
+                Text("Record meeting")
+                    .font(.body.weight(.semibold))
+                    .foregroundStyle(HexTheme.textBase)
+                    .frame(maxWidth: .infinity, alignment: .leading)
 
                 Button {
                     _ = recorder.startMeeting()
@@ -259,115 +348,130 @@ private struct TellMeetingCaptureCard: View {
                     HStack(spacing: 6) {
                         Image(systemName: "mic.fill")
                             .font(.footnote.weight(.semibold))
-                        Text("Starten")
+                        Text("Start")
                             .font(.subheadline.weight(.semibold))
                     }
                     .foregroundStyle(HexTheme.textContrast)
-                    .padding(.horizontal, 14)
-                    .frame(height: 36)
+                    .padding(.horizontal, 16)
+                    .frame(minWidth: 44, minHeight: 44)
                     .background(HexTheme.bgContrast, in: Capsule())
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("Meeting starten")
+                .contentShape(Rectangle())
+                .accessibilityLabel("Start meeting")
             }
 
             // 1-Lock Privacy selector: Standard vs. Lokal (POINT / Kunde)
-            HStack(spacing: 8) {
-                Picker("Schutzstufe", selection: $recorder.isLocalOnly) {
+            VStack(alignment: .leading, spacing: 8) {
+                Picker("Privacy level", selection: $recorder.isLocalOnly) {
                     Text("Standard").tag(false)
-                    Label("Lokal", systemImage: "lock.fill").tag(true)
+                    Label("Local", systemImage: "lock.fill").tag(true)
                 }
                 .pickerStyle(.segmented)
 
+                // The local meeting's name (`localLabel`, e.g. a customer). A labelled field of its own,
+                // so it never reads as a third, disabled segment.
                 if recorder.isLocalOnly {
-                    TextField("Kunde", text: $recorder.localLabel)
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(HexTheme.textBase)
-                        .padding(.horizontal, 10)
-                        .frame(width: 96, height: 32)
-                        .background(HexTheme.surfaceSubtle, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    HStack(spacing: 10) {
+                        Text("Name")
+                            .font(.subheadline)
+                            .foregroundStyle(HexTheme.textMuted)
+                            .accessibilityHidden(true)
+                        TextField("Customer", text: $recorder.localLabel)
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(HexTheme.textBase)
+                            .submitLabel(.done)
+                            .accessibilityLabel("Name of the local meeting")
+                    }
+                    .padding(.horizontal, 12)
+                    .frame(minHeight: 44)
+                    .background(HexTheme.surfaceSubtle, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .accessibilityIdentifier("meeting-local-label")
                 }
+                Text(privacyExplanation)
+                    .font(.footnote)
+                    .foregroundStyle(HexTheme.textMuted)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .contentTransition(.opacity)
+                    .accessibilityIdentifier("meeting-privacy-explanation")
             }
 
             if recorder.isLocalOnly {
-                HStack(spacing: 8) {
-                    Image(systemName: "lock.fill")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(HexTheme.textMuted)
-                    Text("Teilnehmende informieren")
-                        .font(.footnote)
-                        .foregroundStyle(HexTheme.textMuted)
-                    Spacer(minLength: 4)
-                    Button {
-                        let text = ConsentNotice.chatText(mode: .consentAudio, profile: .point)
-                        UIPasteboard.general.string = text
-                        copiedNotice = true
-                        Task {
-                            try? await Task.sleep(for: .seconds(1.5))
-                            copiedNotice = false
-                        }
-                    } label: {
-                        Label(copiedNotice ? "Kopiert" : "Hinweis kopieren", systemImage: copiedNotice ? "checkmark" : "doc.on.doc")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(HexTheme.textBase)
-                            .padding(.horizontal, 10)
-                            .frame(height: 26)
-                            .background(HexTheme.surfaceSubtle, in: Capsule())
+                extraRow(
+                    icon: "lock.fill",
+                    text: String(localized: "Tell participants"),
+                    action: copiedNotice ? String(localized: "Copied") : String(localized: "Copy notice"),
+                    identifier: "meeting-copy-201-notice"
+                ) {
+                    UIPasteboard.general.string = ConsentNotice.chatText(mode: .consentAudio, profile: .point)
+                    copiedNotice = true
+                    Task {
+                        try? await Task.sleep(for: .seconds(1.5))
+                        copiedNotice = false
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityIdentifier("meeting-copy-201-notice")
                 }
             }
 
+            SettingsDivider(leading: 0)
+
             // Move 37 visible Warm-Buffer state (`D-009`): strictly RAM-only until Meeting is tapped.
-            HStack(spacing: 8) {
-                if dictation.keyboardSessionEnabled || recorder.isWarmArmed {
-                    HexStatusDot(color: HexTheme.warmMic, size: 6.5)
-                    Text("Sofort startklar")
-                        .font(.footnote.weight(.semibold))
-                        .foregroundStyle(HexTheme.textBase)
-                    Text("· \(dictation.keyboardSessionDisplayRemaining)")
-                        .font(.footnote.weight(.medium).monospacedDigit())
-                        .foregroundStyle(HexTheme.textMuted)
-                    Spacer(minLength: 4)
-                    Button("Aus") {
-                        dictation.endWarmSession()
+            // Meetings start "from now" by default. Keeping the minute before is a separate,
+            // conscious one-shot choice that names the real buffered duration.
+            if recorder.isWarmArmed {
+                Toggle(isOn: $recorder.includesPreRoll) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(String(format: String(localized: "Lead-in · %lld seconds available"), recorder.bufferedPreRollSeconds))
+                            .font(.subheadline)
+                            .foregroundStyle(HexTheme.textBase)
+                            .monospacedDigit()
+                        Text("Off: the recording starts now.")
+                            .font(.footnote)
+                            .foregroundStyle(HexTheme.textMuted)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(HexTheme.textMuted)
-                    .padding(.horizontal, 10)
-                    .frame(height: 26)
-                    .background(HexTheme.surfaceSubtle, in: Capsule())
-                    .buttonStyle(.plain)
-                } else {
-                    Image(systemName: "waveform")
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(HexTheme.textMuted)
-                    Text("60 s Vorlauf aus")
-                        .font(.footnote)
-                        .foregroundStyle(HexTheme.textMuted)
-                    Spacer(minLength: 4)
-                    Button("Bereit") {
-                        dictation.toggleWarmSession()
+                }
+                .tint(HexTheme.warmMic)
+                .disabled(recorder.bufferedPreRollSeconds == 0)
+                .frame(minHeight: 44)
+                .accessibilityIdentifier("meeting-preroll-toggle")
+            } else if dictation.keyboardSessionEnabled {
+                HStack(spacing: 10) {
+                    if !typeSize.isAccessibilitySize {
+                        Image(systemName: "bolt.fill")
+                            .font(.footnote)
+                            .frame(width: 20)
+                            .accessibilityHidden(true)
                     }
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(HexTheme.textBase)
-                    .padding(.horizontal, 10)
-                    .frame(height: 26)
-                    .background(HexTheme.surfaceMuted, in: Capsule())
-                    .buttonStyle(.plain)
+                    Text("Recording starts now. A lead-in becomes available while Tell stays ready.")
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .font(.footnote)
+                .foregroundStyle(HexTheme.textMuted)
+                .frame(minHeight: 28)
+                .accessibilityElement(children: .combine)
+                .accessibilityIdentifier("meeting-preroll-status")
+            } else {
+                extraRow(
+                    icon: "bolt.fill",
+                    text: String(localized: "Keep a 60 s lead-in ready"),
+                    action: String(localized: "Turn on"),
+                    identifier: "meeting-preroll-on"
+                ) {
+                    dictation.toggleWarmSession()
                 }
             }
-            .padding(.top, 2)
         }
     }
 
     private var activeCaptureContent: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .center, spacing: 8) {
-                HexStatusDot(
-                    color: recorder.isInterrupted ? Color.orange : HexTheme.warmMic,
-                    size: 8
+                TellMarkView(
+                    size: 12,
+                    color: HexTheme.textBase,
+                    coreColor: recorder.isInterrupted ? Color.orange : HexTheme.warmMic
                 )
 
                 Text(HexTheme.formatClock(recorder.elapsedSeconds))
@@ -396,24 +500,27 @@ private struct TellMeetingCaptureCard: View {
                     Button {
                         recorder.lockActiveMeeting()
                     } label: {
-                        Label("Lokal", systemImage: "lock")
+                        Label("Local", systemImage: "lock")
                             .font(.caption2.weight(.semibold))
                             .foregroundStyle(HexTheme.textMuted)
                             .padding(.horizontal, 8)
                             .padding(.vertical, 4)
                             .background(HexTheme.surfaceSubtle, in: Capsule())
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .contentShape(Rectangle())
                 }
             }
 
             HStack(spacing: 6) {
-                Text(recorder.isInterrupted ? TellMeetingRecorder.pausedMarker : "Aufnahme läuft")
+                Text(recorder.isInterrupted ? String(localized: "Recording paused") : String(localized: "Recording in progress"))
                     .font(.footnote.weight(.medium))
                     .foregroundStyle(recorder.isInterrupted ? HexTheme.danger : HexTheme.textMuted)
 
                 if !recorder.markers.isEmpty {
-                    Text("· \(recorder.markers.count) Marker")
+                    Text(String(format: String(localized: "· %lld Marker"), Int64(recorder.markers.count)))
                         .font(.footnote.monospacedDigit())
                         .foregroundStyle(HexTheme.textMuted)
                 }
@@ -426,38 +533,41 @@ private struct TellMeetingCaptureCard: View {
                     Label("Marker", systemImage: "bookmark.fill")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(HexTheme.textBase)
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 38)
+                        .frame(maxWidth: .infinity, minHeight: 44)
                         .background(HexTheme.surfaceMuted, in: Capsule())
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .contentShape(Rectangle())
                 .accessibilityIdentifier("meeting-marker")
 
                 if recorder.isInterrupted {
                     Button {
                         _ = recorder.resumeAfterInterruption()
                     } label: {
-                        Label("Weiter", systemImage: "play.fill")
+                        Label("Continue", systemImage: "play.fill")
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(HexTheme.textContrast)
-                            .frame(maxWidth: .infinity)
-                            .frame(height: 38)
+                            .frame(maxWidth: .infinity, minHeight: 44)
                             .background(HexTheme.bgContrast, in: Capsule())
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .contentShape(Rectangle())
                 }
 
                 Button {
                     Task { await recorder.stopMeeting() }
                 } label: {
-                    Text("Stopp")
+                    Text("Stop")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.white)
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 38)
-                        .background(HexTheme.warmMic, in: Capsule())
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .background(HexTheme.signalVermilionFill, in: Capsule())
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .contentShape(Rectangle())
                 .accessibilityIdentifier("meeting-stop")
             }
         }
@@ -468,32 +578,38 @@ private struct TellNextMeetingRow: View {
     let meeting: TellMeeting
 
     var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 14) {
-            Text(meeting.start.formatted(date: .omitted, time: .shortened))
-                .font(.body.weight(.semibold).monospacedDigit())
-                .foregroundStyle(HexTheme.textBase)
-                .frame(minWidth: 52, alignment: .leading)
-
-            VStack(alignment: .leading, spacing: 4) {
+        HStack(alignment: .center, spacing: 12) {
+            VStack(alignment: .leading, spacing: 6) {
                 Text(meeting.title)
                     .font(.body.weight(.semibold))
                     .foregroundStyle(HexTheme.textBase)
+                    .multilineTextAlignment(.leading)
                     .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
 
                 HStack(spacing: 6) {
+                    Text(meeting.start.formatted(date: .omitted, time: .shortened))
+                        .font(.footnote.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(HexTheme.textBase)
+                        .fixedSize()
                     TellPrivacyBadge(meeting: meeting)
+                        .fixedSize()
                     if !meeting.subtitle.isEmpty {
                         Text(meeting.subtitle)
                             .font(.footnote)
                             .foregroundStyle(HexTheme.textMuted)
                             .lineLimit(1)
+                            .truncationMode(.tail)
                     }
                 }
             }
-            Spacer(minLength: 4)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .layoutPriority(1)
+
             Image(systemName: "chevron.right")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(HexTheme.textFaint)
+                .fixedSize()
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 14)
@@ -505,42 +621,42 @@ struct TellMeetingRow: View {
     let meeting: TellMeeting
 
     var body: some View {
-        HStack(alignment: .top, spacing: 12) {
-            VStack(alignment: .leading, spacing: 5) {
-                Text(meeting.title)
-                    .font(.body.weight(.medium))
-                    .foregroundStyle(HexTheme.textBase)
-                    .lineLimit(2)
+        VStack(alignment: .leading, spacing: 6) {
+            Text(meeting.title)
+                .font(.body.weight(.medium))
+                .foregroundStyle(HexTheme.textBase)
+                .multilineTextAlignment(.leading)
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
 
-                HStack(spacing: 6) {
-                    TellPrivacyBadge(meeting: meeting)
-                    if meeting.includedPreRollSeconds > 0 {
-                        Text("+\(meeting.includedPreRollSeconds)s")
-                            .font(.caption2.weight(.semibold).monospacedDigit())
-                            .foregroundStyle(HexTheme.textMuted)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(HexTheme.surfaceSubtle, in: Capsule())
-                    }
-                    let meta = [
-                        meeting.start.formatted(date: .omitted, time: .shortened),
-                        meeting.markers.isEmpty ? nil : (meeting.markers.count == 1 ? "1 Marker" : "\(meeting.markers.count) Marker"),
-                        meeting.subtitle.isEmpty ? nil : meeting.subtitle,
-                    ]
-                        .compactMap { $0 }
-                        .joined(separator: " · ")
-                    Text(meta)
-                        .font(.footnote)
-                        .foregroundStyle(HexTheme.textMuted)
-                        .monospacedDigit()
-                        .lineLimit(1)
-                }
-            }
-            Spacer(minLength: 8)
-            if let duration = meeting.durationText {
-                Text(duration)
-                    .font(.footnote.monospacedDigit())
+            HStack(spacing: 6) {
+                TellPrivacyBadge(meeting: meeting)
+                    .fixedSize()
+                let meta = [
+                    meeting.start.formatted(date: .omitted, time: .shortened),
+                    meeting.markers.isEmpty ? nil : (
+                        meeting.markers.count == 1
+                            ? String(localized: "1 marker")
+                            : String(format: String(localized: "%lld markers"), Int64(meeting.markers.count))
+                    ),
+                    meeting.subtitle.isEmpty ? nil : meeting.subtitle,
+                ]
+                    .compactMap { $0 }
+                    .joined(separator: " · ")
+                Text(meta)
+                    .font(.footnote)
                     .foregroundStyle(HexTheme.textMuted)
+                    .monospacedDigit()
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Spacer(minLength: 6)
+                if let duration = meeting.durationText {
+                    Text(duration)
+                        .font(.footnote.monospacedDigit())
+                        .foregroundStyle(HexTheme.textMuted)
+                        .fixedSize()
+                }
             }
         }
         .padding(.horizontal, 16)
@@ -549,43 +665,46 @@ struct TellMeetingRow: View {
     }
 }
 
+/// Only the exception gets a mark: a lock and the label for a `Lokal` meeting. Standard is the normal case.
 struct TellPrivacyBadge: View {
     let meeting: TellMeeting
 
     var body: some View {
         if meeting.isLocalOnly {
-            HStack(spacing: 4) {
+            HStack(spacing: 3) {
                 Image(systemName: "lock.fill")
                     .font(.caption2.weight(.semibold))
-                Text(meeting.privacyDisplayLabel)
-                    .font(.caption2.weight(.semibold))
+                Text(TellMeeting.plainLocalLabel(meeting.localLabel) ?? String(localized: "Local"))
+                    .font(.footnote.weight(.medium))
             }
             .foregroundStyle(HexTheme.textBase)
-            .padding(.horizontal, 7)
-            .padding(.vertical, 3)
-            .background(HexTheme.surfaceMuted, in: Capsule())
+            .accessibilityElement(children: .ignore)
             .accessibilityLabel(meeting.privacyDisplayLabel)
-        } else {
-            Text("Standard")
-                .font(.caption2.weight(.medium))
-                .foregroundStyle(HexTheme.textMuted)
-                .padding(.horizontal, 7)
-                .padding(.vertical, 3)
-                .background(HexTheme.surfaceSubtle, in: Capsule())
         }
     }
 }
 
 struct TellMeetingDetailView: View {
-    enum SectionTab: String, CaseIterable, Identifiable {
-        case notes = "Notizen"
-        case transcript = "Transkript"
+    enum SectionTab: String, CaseIterable, Identifiable, Equatable {
+        case notes = "notizen"
+        case transcript = "transkript"
         var id: Self { self }
+
+        var title: String {
+            switch self {
+            case .notes: String(localized: "Notes")
+            case .transcript: String(localized: "Transcript")
+            }
+        }
     }
 
     let meeting: TellMeeting
-    @Bindable var companion: TellCompanionStore
-    @State private var tab = SectionTab.notes
+    let companion: TellCompanionStore
+    /// The transcript turn a search hit landed on, scrolled to and highlighted on arrival.
+    let focusTurnID: String?
+    @State private var tab: SectionTab
+    /// The transcript turn a search hit or a tapped time marker points at.
+    @State private var highlightedTurnID: String?
     @State private var showLockAlert = false
     @State private var customLockLabel = ""
     @State private var summaryFoundNothing = false
@@ -596,11 +715,43 @@ struct TellMeetingDetailView: View {
     @State private var deleteFailed = false
     @Environment(\.dismiss) private var dismiss
 
+    init(meeting: TellMeeting, companion: TellCompanionStore, focusTurnID: String? = nil) {
+        self.meeting = meeting
+        self.companion = companion
+        self.focusTurnID = focusTurnID
+        _tab = State(initialValue: Self.initialTab(focusTurnID: focusTurnID, meeting: meeting))
+        _highlightedTurnID = State(initialValue: focusTurnID)
+    }
+
+    /// A search hit opens the transcript. A recorded meeting without notes or summary opens its
+    /// transcript too, so nobody lands on an empty notes page in front of the actual words.
+    static func initialTab(focusTurnID: String?, meeting: TellMeeting? = nil) -> SectionTab {
+        if focusTurnID != nil { return .transcript }
+        if let meeting, !meeting.transcript.isEmpty, meeting.notes.isEmpty, meeting.summary == nil {
+            return .transcript
+        }
+        return .notes
+    }
+
+    /// The transcript turn a time marker jumps to: the last turn that starts at or before the marker.
+    static func turnID(for marker: TellMeetingMarker, in transcript: [TellTranscriptTurn]) -> String? {
+        var best: TellTranscriptTurn?
+        for turn in transcript {
+            if TellMeetingMarker.seconds(fromTimestamp: turn.timestamp) <= marker.offsetSeconds + 0.5 {
+                best = turn
+            } else {
+                break
+            }
+        }
+        return (best ?? transcript.first)?.id
+    }
+
     private var current: TellMeeting {
-        companion.meetings.first(where: { $0.id == meeting.id }) ?? meeting
+        companion.meeting(id: meeting.id) ?? meeting
     }
 
     var body: some View {
+        ScrollViewReader { proxy in
         ScrollView(.vertical) {
             VStack(alignment: .leading, spacing: 18) {
                 VStack(alignment: .leading, spacing: 8) {
@@ -608,15 +759,17 @@ struct TellMeetingDetailView: View {
                         .font(.title2.weight(.semibold))
                         .foregroundStyle(HexTheme.textBase)
 
-                    HStack(spacing: 8) {
-                        TellPrivacyBadge(meeting: current)
-                        if current.includedPreRollSeconds > 0 {
-                            Text("+\(current.includedPreRollSeconds)s Vorlauf")
-                                .font(.caption2.weight(.semibold).monospacedDigit())
+                    if current.isLocalOnly || current.includedPreRollSeconds > 0 {
+                        HStack(spacing: 8) {
+                            TellPrivacyBadge(meeting: current)
+                            if current.includedPreRollSeconds > 0 {
+                                Text(String(
+                                    format: String(localized: "Includes %lld s before the start"),
+                                    Int64(current.includedPreRollSeconds)
+                                ))
+                                .font(.footnote)
                                 .foregroundStyle(HexTheme.textMuted)
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 3)
-                                .background(HexTheme.surfaceSubtle, in: Capsule())
+                            }
                         }
                     }
 
@@ -625,7 +778,7 @@ struct TellMeetingDetailView: View {
                         .foregroundStyle(HexTheme.textMuted)
 
                     if current.isLocalOnly {
-                        Text("Bleibt ausschließlich auf diesem iPhone, ohne Sync und ohne Netz.")
+                        Text("Stays only on this iPhone, without sync or network.")
                             .font(.footnote)
                             .foregroundStyle(HexTheme.textMuted)
                     }
@@ -634,33 +787,39 @@ struct TellMeetingDetailView: View {
                         Button {
                             confirmsRelease = true
                         } label: {
-                            Label("Auf Standard umstellen", systemImage: "lock.open")
+                            Label("Switch to Standard", systemImage: "lock.open")
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(HexTheme.textBase)
                                 .padding(.horizontal, 14)
                                 .frame(height: 36)
                                 .background(HexTheme.surfaceMuted, in: Capsule())
+                                .frame(minHeight: 44)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .contentShape(Rectangle())
                         .accessibilityIdentifier("meeting-release-local")
                         .padding(.top, 2)
                     } else if companion.canReleaseRecoveredLock(current) {
                         VStack(alignment: .leading, spacing: 8) {
-                            Text("Tell hat dieses Meeting nach einem Absturz vorsichtshalber lokal gesperrt. Wenn es kein vertrauliches Meeting war, kannst du es wieder abgleichen.")
+                            Text("Tell locked this meeting locally after a crash as a precaution. If it wasn't confidential, you can make it available for sync again.")
                                 .font(.footnote)
                                 .foregroundStyle(HexTheme.textMuted)
                                 .fixedSize(horizontal: false, vertical: true)
                             Button {
                                 confirmsRelease = true
                             } label: {
-                                Text("Für Abgleich freigeben")
+                                Text("Make available for sync")
                                     .font(.subheadline.weight(.semibold))
                                     .foregroundStyle(HexTheme.textBase)
                                     .padding(.horizontal, 14)
                                     .frame(height: 36)
                                     .background(HexTheme.surfaceMuted, in: Capsule())
+                                    .frame(minHeight: 44)
+                                    .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
+                            .contentShape(Rectangle())
                             .accessibilityIdentifier("meeting-release-recovered")
                         }
                         .padding(.top, 4)
@@ -668,9 +827,9 @@ struct TellMeetingDetailView: View {
                 }
 
                 if !current.transcript.isEmpty {
-                    Picker("Ansicht", selection: $tab) {
+                    Picker("View", selection: $tab) {
                         ForEach(SectionTab.allCases) { item in
-                            Text(item.rawValue).tag(item)
+                            Text(item.title).tag(item)
                         }
                     }
                     .pickerStyle(.segmented)
@@ -687,6 +846,17 @@ struct TellMeetingDetailView: View {
             .padding(20)
             .containerRelativeFrame(.horizontal)
         }
+        .task(id: highlightedTurnID) {
+            guard let highlightedTurnID else { return }
+            if tab != .transcript { tab = .transcript }
+            // Let the transcript rows lay out before scrolling to the matched turn.
+            try? await Task.sleep(for: .milliseconds(80))
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeInOut(duration: 0.25)) {
+                proxy.scrollTo(highlightedTurnID, anchor: .center)
+            }
+        }
+        }
         .background(HexTheme.bgDeep.ignoresSafeArea())
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -695,7 +865,7 @@ struct TellMeetingDetailView: View {
                     Button {
                         showLockAlert = true
                     } label: {
-                        Label("Als Lokal sperren", systemImage: "lock")
+                        Label("Lock as Local", systemImage: "lock")
                     }
                 }
             }
@@ -703,45 +873,45 @@ struct TellMeetingDetailView: View {
                 Button(role: .destructive) {
                     confirmsDelete = true
                 } label: {
-                    Label("Meeting löschen", systemImage: "trash")
+                    Label("Delete meeting", systemImage: "trash")
                 }
                 .accessibilityIdentifier("meeting-delete")
             }
         }
-        .alert("Meeting löschen?", isPresented: $confirmsDelete) {
-            Button("Abbrechen", role: .cancel) {}
-            Button("Löschen", role: .destructive) {
+        .alert("Delete meeting?", isPresented: $confirmsDelete) {
+            Button("Cancel", role: .cancel) {}
+            Button("Delete", role: .destructive) {
                 if companion.deleteMeeting(id: meeting.id) { dismiss() } else { deleteFailed = true }
             }
         } message: {
-            Text("Aufnahme, Transkript und Notizen werden gelöscht. Das lässt sich nicht rückgängig machen.")
+            Text("The recording, transcript and notes will be deleted. This can't be undone.")
         }
-        .alert("Die Aufnahme ließ sich nicht löschen. Versuch es noch einmal.", isPresented: $deleteFailed) {
+        .alert("Couldn't delete the recording. Try again.", isPresented: $deleteFailed) {
             Button("OK", role: .cancel) {}
         }
-        .alert("Für Abgleich freigeben?", isPresented: $confirmsRelease) {
-            Button("Abbrechen", role: .cancel) {}
-            Button("Freigeben") {
+        .alert("Make available for sync?", isPresented: $confirmsRelease) {
+            Button("Cancel", role: .cancel) {}
+            Button("Make available") {
                 releaseFailed = companion.canReleaseLocalRecording(current)
                     ? !companion.releaseLocalRecording(id: current.id)
                     : !companion.releaseRecoveredLock(id: current.id)
             }
         } message: {
-            Text("Das Meeting wird danach verschlüsselt mit deinen gekoppelten Geräten abgeglichen.")
+            Text("The meeting will then sync encrypted with your paired devices.")
         }
-        .alert("Die Freigabe ließ sich nicht sichern. Das Meeting bleibt lokal.", isPresented: $releaseFailed) {
+        .alert("Couldn't save the release. The meeting stays local.", isPresented: $releaseFailed) {
             Button("OK", role: .cancel) {}
         }
-        .alert("Als Lokal sperren", isPresented: $showLockAlert) {
-            TextField("Etikett (z. B. Kunde, Intern)", text: $customLockLabel)
-            Button("Abbrechen", role: .cancel) {}
-            Button("Sperren") {
+        .alert("Lock as Local", isPresented: $showLockAlert) {
+            TextField("Label (e.g. Customer, Internal)", text: $customLockLabel)
+            Button("Cancel", role: .cancel) {}
+            Button("Lock") {
                 lockFailed = !companion.lockMeeting(id: current.id, label: customLockLabel)
             }
         } message: {
-            Text("Einmal als Lokal markiert, verlässt dieses Meeting das iPhone niemals.")
+            Text("Once marked Local, this meeting never leaves the iPhone.")
         }
-        .alert("Die Sperre ließ sich nicht sichern. Das Meeting ist unverändert, bitte noch einmal versuchen.", isPresented: $lockFailed) {
+        .alert("Couldn't save the lock. The meeting is unchanged, please try again.", isPresented: $lockFailed) {
             Button("OK", role: .cancel) {}
         }
     }
@@ -762,26 +932,29 @@ struct TellMeetingDetailView: View {
         if let summary = current.summary {
             SettingsCard {
                 VStack(alignment: .leading, spacing: 18) {
-                    summaryGroup("Beschlüsse", summary.decisions)
-                    summaryGroup("Offen", summary.todos)
-                    summaryGroup("Besprochen", summary.points)
+                    summaryGroup(String(localized: "Decisions"), summary.decisions)
+                    summaryGroup(String(localized: "Open"), summary.todos)
+                    summaryGroup(String(localized: "Discussed"), summary.points)
                     SettingsDivider(leading: 0)
                     HStack(spacing: 10) {
-                        Text("Lokal auf diesem iPhone erstellt")
+                        Text("Created locally on this iPhone")
                             .font(.footnote)
                             .foregroundStyle(HexTheme.textMuted)
                         Spacer(minLength: 8)
                         Button {
                             Task { summaryFoundNothing = await companion.summarize(id: current.id) == .tooShort }
                         } label: {
-                            Text(companion.summarizingMeetingIDs.contains(current.id) ? "Erstellt…" : "Neu erstellen")
+                            Text(companion.summarizingMeetingIDs.contains(current.id) ? String(localized: "Creating…") : String(localized: "Create again"))
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(HexTheme.textBase)
                                 .padding(.horizontal, 10)
                                 .frame(height: 28)
                                 .background(HexTheme.surfaceMuted, in: Capsule())
+                                .frame(minWidth: 44, minHeight: 44)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .contentShape(Rectangle())
                         .disabled(companion.summarizingMeetingIDs.contains(current.id))
                     }
                     if let message = companion.summaryErrors[current.id] {
@@ -802,15 +975,17 @@ struct TellMeetingDetailView: View {
                 } label: {
                     HStack(spacing: 8) {
                         if isRunning { ProgressView() }
-                        Text(isRunning ? "Fasst zusammen" : "Zusammenfassen")
+                        Text(isRunning ? String(localized: "Summarizing") : String(localized: "Summarize"))
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(HexTheme.textBase)
                     }
                     .frame(maxWidth: .infinity)
-                    .frame(height: 44)
+                    .frame(minHeight: 44)
                     .background(HexTheme.surfaceMuted, in: Capsule())
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .contentShape(Rectangle())
                 .disabled(isRunning)
                 .accessibilityIdentifier("meeting-summarize")
 
@@ -821,7 +996,7 @@ struct TellMeetingDetailView: View {
                         .padding(.leading, 4)
                         .accessibilityIdentifier("meeting-summary-error")
                 } else if summaryFoundNothing, !isRunning {
-                    Text("Das Transkript ist zu kurz für eine Zusammenfassung.")
+                    Text("The transcript is too short for a summary.")
                         .font(.footnote)
                         .foregroundStyle(HexTheme.textMuted)
                         .padding(.leading, 4)
@@ -862,15 +1037,13 @@ struct TellMeetingDetailView: View {
         SettingsCard {
             VStack(alignment: .leading, spacing: 10) {
                 if current.notes.isEmpty {
-                    Text("Noch keine Notizen.")
+                    Text("No notes yet.")
                         .font(.body)
                         .foregroundStyle(HexTheme.textMuted)
                 } else {
                     ForEach(Array(current.notes.enumerated()), id: \.offset) { _, line in
                         HStack(alignment: .firstTextBaseline, spacing: 10) {
-                            Circle()
-                                .fill(HexTheme.textMuted)
-                                .frame(width: 5, height: 5)
+                            TellMarkView(size: 8, color: HexTheme.textMuted)
                             Text(line)
                                 .font(.body)
                                 .foregroundStyle(HexTheme.textBase)
@@ -885,7 +1058,7 @@ struct TellMeetingDetailView: View {
 
         if !current.markers.isEmpty {
             VStack(alignment: .leading, spacing: 8) {
-                Text("Zeitmarken")
+                Text("Time markers")
                     .font(.footnote.weight(.semibold))
                     .foregroundStyle(HexTheme.textMuted)
                     .padding(.leading, 4)
@@ -893,6 +1066,10 @@ struct TellMeetingDetailView: View {
                 SettingsCard {
                     ForEach(Array(current.markers.enumerated()), id: \.element.id) { index, marker in
                         if index > 0 { SettingsDivider() }
+                        let target = Self.turnID(for: marker, in: current.transcript)
+                        Button {
+                            highlightedTurnID = target
+                        } label: {
                         HStack(spacing: 10) {
                             Image(systemName: markerIcon(for: marker.kind))
                                 .font(.caption.weight(.semibold))
@@ -906,9 +1083,22 @@ struct TellMeetingDetailView: View {
                                 .font(.body)
                                 .foregroundStyle(HexTheme.textBase)
                             Spacer(minLength: 4)
+                            if target != nil {
+                                Image(systemName: "text.line.first.and.arrowtriangle.forward")
+                                    .font(.footnote)
+                                    .foregroundStyle(HexTheme.textMuted)
+                                    .accessibilityHidden(true)
+                            }
                         }
                         .padding(.horizontal, 16)
                         .padding(.vertical, 12)
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(target == nil)
+                        .accessibilityHint(target == nil ? "" : String(localized: "Jumps to this point in the transcript"))
+                        .accessibilityIdentifier("meeting-marker-\(marker.id)")
                     }
                 }
             }
@@ -916,7 +1106,7 @@ struct TellMeetingDetailView: View {
 
         if !current.quotes.isEmpty {
             VStack(alignment: .leading, spacing: 8) {
-                Text("Zitat-Belege")
+                Text("Quote evidence")
                     .font(.footnote.weight(.semibold))
                     .foregroundStyle(HexTheme.textMuted)
                     .padding(.leading, 4)
@@ -951,24 +1141,52 @@ struct TellMeetingDetailView: View {
 
     private var transcriptContent: some View {
         SettingsCard {
-            ForEach(Array(current.transcript.enumerated()), id: \.element.id) { index, turn in
-                if index > 0 { SettingsDivider() }
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack {
-                        Text(turn.speaker)
-                            .font(.footnote.weight(.semibold))
-                            .foregroundStyle(HexTheme.textBase)
-                        Spacer()
-                        Text(turn.timestamp)
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(HexTheme.textMuted)
+            LazyVStack(alignment: .leading, spacing: 0) {
+                let firstID = current.transcript.first?.id
+                ForEach(current.transcript) { turn in
+                    if turn.id != firstID { SettingsDivider() }
+                    let focused = turn.id == highlightedTurnID
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text(turn.speaker)
+                                .font(.footnote.weight(.semibold))
+                                .foregroundStyle(HexTheme.textBase)
+                            Spacer()
+                            Text(turn.timestamp)
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(HexTheme.textMuted)
+                        }
+                        // Only the focused turn builds a selection view; every turn offers a
+                        // compact Copy action without a text-selection view per transcript row.
+                        if focused {
+                            Text(turn.text)
+                                .font(.body)
+                                .foregroundStyle(HexTheme.textBase)
+                                .textSelection(.enabled)
+                        } else {
+                            Text(turn.text)
+                                .font(.body)
+                                .foregroundStyle(HexTheme.textBase)
+                        }
                     }
-                    Text(turn.text)
-                        .font(.body)
-                        .foregroundStyle(HexTheme.textBase)
-                        .textSelection(.enabled)
+                    .padding(16)
+                    .background(
+                        focused ? HexTheme.warmMic.opacity(0.16) : Color.clear,
+                        in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .stroke(focused ? HexTheme.warmMic.opacity(0.45) : Color.clear, lineWidth: 1)
+                    )
+                    .contextMenu {
+                        Button("Copy", systemImage: "doc.on.doc") {
+                            UIPasteboard.general.string = turn.text
+                            KeyboardClipboardTracker().markOwnedCopy()
+                        }
+                    }
+                    .id(turn.id)
+                    .accessibilityIdentifier("meeting-turn-\(turn.id)")
                 }
-                .padding(16)
             }
         }
     }
@@ -987,35 +1205,35 @@ private struct TellNewMeetingSheet: View {
         NavigationStack {
             Form {
                 Section("Meeting") {
-                    TextField("Titel", text: $title)
+                    TextField("Title", text: $title)
                 }
-                Section("Schutzstufe") {
-                    Picker("Modus", selection: $isLocalOnly) {
+                Section("Privacy level") {
+                    Picker("Mode", selection: $isLocalOnly) {
                         Text("Standard").tag(false)
-                        Label("Lokal", systemImage: "lock.fill").tag(true)
+                        Label("Local", systemImage: "lock.fill").tag(true)
                     }
                     .pickerStyle(.segmented)
 
                     if isLocalOnly {
-                        TextField("Etikett (z. B. Kunde, Intern)", text: $localLabel)
-                        Text("Verlässt dieses iPhone nicht, ohne Geräte-Sync.")
+                        TextField("Label (e.g. Customer, Internal)", text: $localLabel)
+                        Text("Stays on this iPhone without device sync.")
                             .font(.footnote)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(HexTheme.textMuted)
                     }
                 }
-                Section("Notizen") {
+                Section("Notes") {
                     TextEditor(text: $notesText)
                         .frame(minHeight: 110)
                 }
             }
-            .navigationTitle("Neues Meeting")
+            .navigationTitle("New meeting")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Abbrechen") { dismiss() }
+                    Button("Cancel") { dismiss() }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Sichern") {
+                    Button("Save") {
                         let lines = notesText
                             .split(whereSeparator: \.isNewline)
                             .map { String($0).trimmingCharacters(in: .whitespaces) }
@@ -1023,7 +1241,6 @@ private struct TellNewMeetingSheet: View {
                         let meeting = TellMeeting(
                             title: title.trimmingCharacters(in: .whitespacesAndNewlines),
                             start: Date(),
-                            duration: 900,
                             isLocalOnly: isLocalOnly,
                             localLabel: isLocalOnly ? localLabel : nil,
                             notes: lines

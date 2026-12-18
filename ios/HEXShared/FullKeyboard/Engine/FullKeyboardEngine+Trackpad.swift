@@ -13,26 +13,17 @@ extension FullKeyboardEngine {
     /// finger is, as Apple's does, so letting go types no space (a press held to move the
     /// cursor used to type one beside the space already there).
     func holdSpace(forTouch id: Int) {
-        guard var touch = touches[id], touch.key.kind == .space, !touch.committed, !touch.isTrackpad, !touch.isLanguageSwipe,
+        guard var touch = touches[id], touch.key.kind == .space, !touch.committed, !touch.isTrackpad,
               hypot(touch.point.x - touch.startPoint.x, touch.point.y - touch.startPoint.y) <= Self.trackpadActivationDistance else { return }
         startTrackpad(&touch, id: id, hold: true, time: nil)
     }
 
-    /// A space bar touch moved to `point`: true once it's the keys' to keep (a language swipe,
-    /// or the trackpad moving the cursor), false while it may still be a tap. Only the hold
-    /// starts the trackpad, as on Apple's: a quick tap that drifted 10 pt or more used to start
-    /// it with one language and type no space (TestFlight build 56, iPhone Duo), where Apple's
-    /// types one (iOS 27.2: taps of 60 to 150 ms sliding 8 to 24 pt, slides of 40 pt in 150 ms).
-    func moveSpaceBar(_ touch: inout ActiveTouch, id: Int, to point: CGPoint, time: TimeInterval?) -> Bool {
-        if touch.isLanguageSwipe { return true }
-        if !touch.isTrackpad, !touch.committed, switchesLanguage, abs(point.x - touch.startPoint.x) >= Self.trackpadActivationDistance {
-            touch.isLanguageSwipe = true
-            return true
-        }
-        guard touch.isTrackpad else { return false }
+    /// Before the hold, even a wide excursion is provisional. The finger can come
+    /// back to hold, roll over onto another key, or finish a swipe on lift.
+    func moveSpaceBar(_ touch: inout ActiveTouch, id: Int, to point: CGPoint, time: TimeInterval?) {
+        guard touch.isTrackpad else { return }
         let offset = trackpadStep(&touch, to: point, time: time ?? clock())
         moveCursor(&touch, id: id, by: offset)
-        return true
     }
 
     private func startTrackpad(_ touch: inout ActiveTouch, id: Int, hold: Bool, time: TimeInterval?) {

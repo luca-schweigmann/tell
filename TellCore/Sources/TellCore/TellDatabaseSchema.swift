@@ -207,4 +207,8 @@ CREATE TRIGGER IF NOT EXISTS items_fts_au AFTER UPDATE OF title, body ON items B
     INSERT INTO items_fts (rowid, title, body) VALUES (new.seq, new.title, new.body);
 END;
 """#
+
+    /// Zusätzliche Indizes, die beim Öffnen (neu und für bestehende Datenbanken) idempotent angelegt werden.
+    /// `standard` und `protected` bleiben wörtlich identisch zu `contract/schema*.sql`.
+    static let extraIndexes = "CREATE INDEX IF NOT EXISTS item_notes_item ON item_notes (item_id);"
 }

@@ -53,6 +53,9 @@ final class TellCalendarMonitor {
         refresh()
     }
 
+    /// Only granted access has events that move with the clock. Otherwise one read per return is enough.
+    var polls: Bool { access == .granted }
+
     func refresh(now: Date = Date()) {
         access = readAccess()
         guard access == .granted else {

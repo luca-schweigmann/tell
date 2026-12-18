@@ -100,6 +100,25 @@ final class EmojiSectionHeader: UICollectionReusableView {
     var shift: CGFloat = 0 {
         didSet { if shift != oldValue { setNeedsLayout() } }
     }
+    /// The name's opacity: 0 while too little of it shows at the grid's right edge.
+    var nameAlpha: CGFloat = 1 {
+        didSet { label.alpha = nameAlpha }
+    }
+    /// The name's inset from the section's left edge.
+    nonisolated static let leading: CGFloat = 10
+    /// How much of a name must be in view before it shows (Astra audit, Build 47).
+    nonisolated static let minimumVisibleName: CGFloat = 44
+    /// Over this further width the name fades in as it scrolls into view.
+    nonisolated static let nameFade: CGFloat = 16
+
+    /// 0 until `minimumVisibleName` points of the name are in view (or all of a shorter
+    /// name), then a short fade to 1: never a single cut-off letter at the right edge.
+    nonisolated static func nameAlpha(visibleWidth: CGFloat, nameWidth: CGFloat) -> CGFloat {
+        let needed = min(minimumVisibleName, max(0, nameWidth))
+        guard visibleWidth >= needed, visibleWidth > 0 else { return 0 }
+        if visibleWidth >= nameWidth { return 1 }
+        return min(1, max(0, (visibleWidth - needed) / nameFade))
+    }
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -113,12 +132,13 @@ final class EmojiSectionHeader: UICollectionReusableView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        label.frame = CGRect(x: 10 + shift, y: 0, width: max(0, bounds.width - 10 - shift), height: bounds.height)
+        label.frame = CGRect(x: Self.leading + shift, y: 0, width: max(0, bounds.width - Self.leading - shift), height: bounds.height)
     }
 
     override func prepareForReuse() {
         super.prepareForReuse()
         shift = 0
+        nameAlpha = 1
     }
 }
 

@@ -4,7 +4,7 @@ import TellCore
 import XCTest
 @testable import SuperWispr
 
-/// Optional, nur mit isolierten Kopien der synthetischen v3-Clips und
+/// Optional, nur über voice-mlrun mit isolierten Kopien der synthetischen v3-Clips und
 /// dem vorhandenen Benchmarkmodell. Keine Geräte, kein Profil, kein Download, keine Transkripte im Bericht.
 @MainActor
 final class RapidVoiceProbe: XCTestCase {

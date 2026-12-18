@@ -56,6 +56,7 @@ final class DictationController {
     /// Settings › Dictation › Model: Multilingual: its download, beside the engine Hex
     /// dictates with until it's ready.
     @ObservationIgnored let multilingualDownload: ParakeetUltraDownload
+    @ObservationIgnored let cohereDownload: CohereNanoDownload
     /// Whether Settings › Dictation › Model's downloads may run: Wi-Fi, or Use mobile data.
     @ObservationIgnored let downloadNetwork: SpeechModelDownloadNetwork
     private let cleaner: (any TranscriptCleaning)?
@@ -95,9 +96,6 @@ final class DictationController {
     @ObservationIgnored private var pauseTurbo: TellPauseTurbo?
     @ObservationIgnored private var commandSignal: KeyboardSignalObserver?
 
-    /// Max remaining warm readiness once the iPhone screen locks (without an active meeting),
-    /// so `1 Std` or `Fokus` never drains battery in a pocket or overnight.
-    static let lockedWarmCapSeconds: TimeInterval = 300
     /// Whether the user explicitly turned warm readiness off during this foreground visit.
     var autoWarmSuppressedInForeground = false
     /// Set by `appBecameActive()` when the model is still loading so auto-warm runs as soon as it becomes `.ready`.
@@ -126,7 +124,13 @@ final class DictationController {
     private(set) var modelState: ModelState = .required
     private(set) var capture: Capture = .idle
     private(set) var warmSession: Session = .cold
+    /// „Tell bereit halten“ was started from Control Center / Action Button (`AudioRecordingIntent`):
+    /// Apple requires a Live Activity for background audio, so it stays up even when the idle
+    /// Warm-Ready Live Activity is turned off in Settings.
+    @ObservationIgnored private var warmSessionRequiresLiveActivity = false
     private var fixturePhase: Phase?
+    /// `--snap-state recoveries-<n>`: synthetic rescued recordings for the Verlauf's banner.
+    private var fixtureRecoveries: [DictationRecordings.Pending]?
     private var keyboardResult: KeyboardResult?
     private var keyboardMessage: TimedMessage?
     var pendingHandoff: PendingKeyboardHandoff?
@@ -202,7 +206,8 @@ final class DictationController {
     @ObservationIgnored private var lastPublishedSnapshotSignature: String?
     @ObservationIgnored private var lastPublishedSnapshotAt: TimeInterval = -100
     var warmDuration: WarmSessionDuration
-    /// Settings › Dictation › Live-Aktivität im Sperrbildschirm (`KeyboardBridge.showWarmLiveActivity`).
+    /// Settings › Dictation › Live-Aktivität im Sperrbildschirm (`KeyboardBridge.showWarmLiveActivity`,
+    /// on by default so the keyboard's warm dictations appear in the Dynamic Island).
     private(set) var showWarmLiveActivity: Bool
     private(set) var style: DictationStyle
     private(set) var microphone: MicrophoneChoice
@@ -261,6 +266,9 @@ final class DictationController {
     @ObservationIgnored var preparationLimits = (firstReport: Duration.seconds(30), stall: Duration.seconds(120))
     /// Whether the preparation now running picked Parakeet Ultra, for its failure path.
     @ObservationIgnored var preparingMultilingualParakeet = false
+    /// As above for Cohere, and whether it loads beside the engine that dictates now.
+    @ObservationIgnored var preparingCohereNano = false
+    @ObservationIgnored var loadingCohereNanoBeside = false
 
     @ObservationIgnored private let batterySafety: () -> (level: Float, charging: Bool, lowPower: Bool)
 
@@ -288,6 +296,7 @@ final class DictationController {
         learnedDictationCorrections: (@MainActor (String?) -> [DictationCorrection])? = nil,
         languageSettings: LanguageSettings = LanguageSettings(),
         multilingualDownload: ParakeetUltraDownload? = nil,
+        cohereDownload: CohereNanoDownload? = nil,
         downloadNetwork: SpeechModelDownloadNetwork? = nil,
         warmTelemetry: TellWarmTelemetry? = nil,
         recordings: DictationRecordings = .shared,
@@ -309,6 +318,7 @@ final class DictationController {
         self.transcriber = initialTranscriber
         self.transcriberFactory = transcriberFactory ?? Self.defaultTranscriber
         self.multilingualDownload = multilingualDownload ?? ParakeetUltraDownload()
+        self.cohereDownload = cohereDownload ?? CohereNanoDownload()
         self.downloadNetwork = downloadNetwork ?? .shared
         self.cleaner = cleaner
         self.cleanupSettings = cleanupSettings
@@ -360,6 +370,13 @@ final class DictationController {
         let download = self.multilingualDownload
         download.mayDownload = { network.mayDownload(.multilingual) }
         network.observe { [weak download] _ in download?.connectionChanged() }
+        self.cohereDownload.onDownloaded = { [weak self] in
+            self?.downloadNetwork.forgetMobileData(for: .cohereNano)
+            self?.syncCohereNano()
+        }
+        let cohere = self.cohereDownload
+        cohere.mayDownload = { network.mayDownload(.cohereNano) }
+        network.observe { [weak cohere] _ in cohere?.connectionChanged() }
         if autoPrepareOnInit {
             // At launch no dictation is running, so any Hex Live Activity is left over.
             self.liveActivity.endImmediately()
@@ -428,6 +445,19 @@ final class DictationController {
         didTransitionPhase(from: oldPhase)
     }
 
+    /// Snapshot scenes: `count` rescued recordings without any audio behind them.
+    func applyFixtureRecoveries(count: Int) {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("FixtureRecoveries", isDirectory: true)
+        let start = Date().timeIntervalSince1970
+        fixtureRecoveries = (0..<count).map { index in
+            DictationRecordings.Pending(
+                url: folder.appendingPathComponent("fixture-\(index).wav"),
+                note: .init(startedAt: start - Double(index) * 60, needsRecovery: true)
+            )
+        }
+        pendingRecoveries = fixtureRecoveries ?? []
+    }
+
     /// Snapshot scenes: the dictation language the fixture stored, without preparing a model
     /// for it (Settings › Dictation would otherwise prepare one as it appears).
     func applyFixtureDictationLanguage() {
@@ -436,12 +466,14 @@ final class DictationController {
 
     func setWarmSession(_ newSession: Session, remaining explicitRemaining: TimeInterval? = nil) {
         let wasWarm = warmSession.isWarm
+        if !newSession.isWarm { warmSessionRequiresLiveActivity = false }
         warmSession = newSession
         if !wasWarm, newSession.isWarm {
             warmTelemetry.begin()
             if isModelReady { prewarmTranscriber() }
         } else if wasWarm, !newSession.isWarm {
             warmTelemetry.end()
+            releaseIdleSpeechModel()
         }
         let remaining: TimeInterval
         let expiresDate: Date?
@@ -463,7 +495,8 @@ final class DictationController {
     /// (`TellMeetingRecorder.onMeetingActiveChanged`); a dictation in flight returns to
     /// Warm-Ready when it's done.
     func syncWarmLiveActivity() {
-        guard showWarmLiveActivity, warmSession.isWarm, !warmSession.isSuspendedOnInterruption,
+        guard showWarmLiveActivity || warmSessionRequiresLiveActivity,
+              warmSession.isWarm, !warmSession.isSuspendedOnInterruption,
               isMeetingRecording?() != true else {
             liveActivity.endWarmReady()
             return
@@ -493,12 +526,13 @@ final class DictationController {
         // Speech model in keyboard holds back while a preparation runs; it starts once that ends.
         if oldValue == .preparingModel, newValue != .preparingModel {
             startKeyboardParakeetDownloadIfWanted()
-            if newValue == .ready, autoWarmPendingAfterModelReady {
-                autoWarmPendingAfterModelReady = false
-                autoWarmOnForegroundIfEligible()
-            }
-            if newValue == .ready { prepareColdStartIfEligible() }
         }
+        // Readiness that waited for the model starts once it is ready, however it got there.
+        if newValue == .ready, oldValue != .ready, autoWarmPendingAfterModelReady {
+            autoWarmPendingAfterModelReady = false
+            autoWarmOnForegroundIfEligible()
+        }
+        if oldValue == .preparingModel, newValue == .ready { prepareColdStartIfEligible() }
         guard newValue.keepsScreenAwake != oldValue.keepsScreenAwake else { return }
         // Only applies while Hex is in front; nothing else in Hex sets it, so ending a
         // dictation hands the screen back to Auto-Lock.
@@ -544,6 +578,12 @@ final class DictationController {
                 requestWarmSession()
             }
         }
+    }
+
+    /// Settings › Sofortstart: one switch. How long it lasts is Tell's choice, or the one made
+    /// before there was only a switch (`KeyboardBridge.instantStartDuration`).
+    func setInstantStart(_ on: Bool) {
+        selectWarmDuration(on ? keyboardBridge.instantStartDuration : .off)
     }
 
     func setStyle(_ newStyle: DictationStyle) {
@@ -670,6 +710,23 @@ final class DictationController {
         prepareDeferredLanguageIfNeeded()
     }
 
+    var attemptID: UInt64 { jobGeneration }
+
+    /// Leaving the speaking step dismisses only its own error. A pending recognition
+    /// still finishes and keeps its recording and transcript through the usual path.
+    func dismissOnboardingFailure(for attempt: UInt64) {
+        guard jobGeneration == attempt else { return }
+        if case .failed = capture {
+            transition(capture: .idle)
+        } else if case .transcribing = capture, let task = transcriptionTask {
+            Task { [weak self] in
+                await task.value
+                guard let self, self.jobGeneration == attempt, case .failed = self.capture else { return }
+                self.transition(capture: .idle)
+            }
+        }
+    }
+
     func clearTranscript() {
         transcript = ""
         copied = false
@@ -687,7 +744,7 @@ final class DictationController {
             endWarmSession()
         } else {
             if warmDuration == .off {
-                setWarmDuration(.fifteenMinutes)
+                setWarmDuration(keyboardBridge.instantStartDuration)
             }
             requestWarmSession()
         }
@@ -748,7 +805,10 @@ final class DictationController {
               TellBuild13Fixture.current == nil else {
             return
         }
-        if phase == .preparingModel {
+        // A cold launch can open Tell before the launch's model preparation has even begun
+        // (Apple Speech decides its language first): the model is still `.modelRequired` then.
+        // Readiness waits for the model either way instead of silently staying off.
+        if phase == .preparingModel || phase == .modelRequired {
             autoWarmPendingAfterModelReady = true
             return
         }
@@ -760,6 +820,18 @@ final class DictationController {
                 return
             }
         }
+        // Build 42: opening Tell over running music or a podcast never claims the audio session
+        // by itself; starting it made the music stutter on every open. Readiness then starts
+        // only with a real dictation or a tap on „Jetzt bereit“ (`toggleWarmSession`).
+        if audio.isOtherAudioPlaying {
+            KeyboardProbeLog.shared.write("auto-warm skipped: other audio playing")
+            return
+        }
+        // Turning it on by hand still works with Bluetooth.
+        if audio.mayInvolveBluetooth() {
+            KeyboardProbeLog.shared.write("auto-warm skipped: Bluetooth in play or unknown")
+            return
+        }
         do {
             try audio.startKeepalive()
             enableWarmSessionBookkeeping(preservingInterruptionSuspension: false)
@@ -767,7 +839,8 @@ final class DictationController {
             publishKeyboardSnapshot()
             KeyboardProbeLog.shared.write("auto-warm started on foreground (\(warmDuration.rawValue))")
         } catch {
-            audio.stopKeepalive()
+            // Starting the engine may fail after activation. Release the session too.
+            audio.deactivateSession()
         }
     }
 
@@ -776,6 +849,7 @@ final class DictationController {
     /// and opens the recorder. Music keeps playing untouched until the tap.
     func prepareColdStartIfEligible() {
         guard !isInBackground,
+              !isDeviceLocked,
               !warmSession.isWarm,
               !audio.isKeepaliveRunning,
               !capture.isBusy,
@@ -786,21 +860,18 @@ final class DictationController {
         audio.prepareColdCapture(microphone: microphone)
     }
 
-    /// Caps warm readiness to `lockedWarmCapSeconds` (5 min) once the iPhone locks without an active
-    /// meeting, so `1 Std` or `Fokus` never drains battery in a pocket or overnight.
+    /// Build 29 battery protection: an idle warm session ends at once when the iPhone locks, so
+    /// no microphone stays open in a pocket or overnight. A dictation or a meeting in flight is
+    /// never cut. The next tap on the keyboard wakes Tell through the zero-friction cold start.
     func deviceDidLock() {
         isDeviceLocked = true
-        guard case .warm(let expiresAt, _) = warmSession,
+        guard warmSession.isWarm,
               !capture.isBusy,
               !(isMeetingRecording?() ?? false) else {
             return
         }
-        let capped = min(expiresAt, now() + Self.lockedWarmCapSeconds)
-        if capped < expiresAt {
-            setWarmSession(warmSession.refreshing(expiresAt: capped), remaining: max(0, capped - now()))
-            publishKeyboardSnapshot()
-            KeyboardProbeLog.shared.write("warm session capped to \(Int(Self.lockedWarmCapSeconds)) s on lock")
-        }
+        KeyboardProbeLog.shared.write("warm session ended on lock")
+        endWarmSession()
     }
 
     /// Clears lock state when the iPhone unlocks; restores `Fokus` expiry if still warm.
@@ -994,6 +1065,7 @@ final class DictationController {
                 publishKeyboardSnapshot()
             } catch {
                 audio.deactivateSession()
+                warmSessionRequiresLiveActivity = false
                 transition(capture: .failed(
                     message: TimedMessage(
                         text: UserFacingError.message(for: error, context: .microphone),
@@ -1026,7 +1098,8 @@ final class DictationController {
         copyToPasteboard: Bool = false,
         microphoneOverride: MicrophoneChoice? = nil,
         targetDocument: UUID? = nil,
-        fallbackCopyIfKeyboardHidden: Bool = false
+        fallbackCopyIfKeyboardHidden: Bool = false,
+        pressedAt: TimeInterval? = nil
     ) {
         guard !capture.isRecording else { return }
         if let keyboardJobID, keyboardJobID == capture.keyboardJobID {
@@ -1105,7 +1178,8 @@ final class DictationController {
                 let activeAudio = try audio.beginCapture(
                     at: captureURL,
                     maxDuration: Self.maxCaptureDuration,
-                    microphone: microphoneOverride ?? microphone
+                    microphone: microphoneOverride ?? microphone,
+                    lag: pressedAt.map { now() - $0 } ?? 0
                 )
                 guard self.jobGeneration == captureGeneration else {
                     activeAudio.stop()
@@ -1156,7 +1230,8 @@ final class DictationController {
                 // The Action Button, Control Center, and Siri (the dictations that copy) get a
                 // Live Activity. Any other dictation while Warm-Ready shows takes it over too,
                 // so Warm-Ready's „Aus“ never stands beside a recording; it comes back after.
-                if copyToPasteboard || microphoneOverride != nil || liveActivity.showsWarmReady {
+                if copyToPasteboard || microphoneOverride != nil || liveActivity.showsWarmReady
+                    || warmSessionRequiresLiveActivity {
                     liveActivity.startRecording(startedAt: Date(timeIntervalSince1970: startedAt))
                 }
                 startMetering(for: captureGeneration)
@@ -1186,11 +1261,6 @@ final class DictationController {
     private static let incompleteNotice = "Die Aufnahme war unvollständig. Das gesicherte Audio bleibt erhalten."
     /// The recordings folder or the recording's note couldn't be written: nothing was recorded.
     static let storageFailureMessage = "Aufnahme konnte nicht vorbereitet werden. Bitte freien Speicher prüfen."
-
-    /// Partial recordings are kept here once their text is saved.
-    static var incompleteRecordingsDirectory: URL {
-        DictationRecordings.shared.incompleteDirectory
-    }
 
     /// Returns where the recording is now; it stays in place if it can't be moved.
     private func keepIncomplete(_ url: URL) -> URL {
@@ -1302,6 +1372,7 @@ final class DictationController {
                 }
                 self?.busyRecordingURLs.remove(captureURL)
                 if outcome == .recover { self?.reconcilePendingRecordings() }
+                self?.releaseIdleSpeechModel()
                 backgroundTime?.end()
             }
             if recording.isPartial { turbo?.cancel() }
@@ -1361,7 +1432,9 @@ final class DictationController {
                 self.transcript = formatted
                 self.lastCompletedTranscript = (captureGeneration, formatted)
                 if formatted.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    outcome = .settle
+                    // Words heard but none left after the steps: the recording stays on offer.
+                    outcome = EmptyCapture.cleanupEmptiedSpeech(heard: rawText, formatted: formatted, language: resolvedLanguage)
+                        ? .recover : .settle
                 } else {
                     // The recording goes only once its text is saved in Verlauf.
                     let saved = self.onDictationRecorded?(
@@ -1376,46 +1449,73 @@ final class DictationController {
                 if keyboardJobID == nil && !formatted.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     self.keyboardBridge.recordSuccessfulDictation()
                 }
+                let keyboardHidden = keyboardJobID != nil && !self.keyboardBridge.isKeyboardShown()
                 let copyForHiddenKeyboard = keyboardJobID != nil && session.fallbackCopyIfKeyboardHidden
-                    && !self.keyboardBridge.isKeyboardShown()
-                if (session.copyToPasteboard || copyForHiddenKeyboard) && !formatted.isEmpty {
-                    UIPasteboard.general.string = formatted
-                    KeyboardClipboardTracker().markOwnedCopy()
-                    self.copied = true
-                    self.liveActivity.finishCopied()
-                } else {
-                    self.liveActivity.endImmediately()
-                }
-
+                    && keyboardHidden
+                let hasText = !formatted.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                // Build 37 D1: a warm dictation that finished while the keyboard was hidden
+                // keeps its text durably as a `KeyboardHeldDictation` (the 1-tap chip when the
+                // keyboard returns, even after 30 s or an app relaunch) and shows the completion
+                // stage in the Dynamic Island instead of vanishing with `endImmediately()`.
+                // Within 30 s in the same field the app snapshot still auto-inserts as before.
+                let finishedWarmWhileHidden = keyboardHidden
+                    && !session.copyToPasteboard
+                    && !copyForHiddenKeyboard
+                    && hasText
+                let dictationStages: DictationStages? = keyboardJobID != nil && TypingLogSettings().isEnabled
+                    ? DictationStages(
+                        engine: self.engineName,
+                        language: self.transcriptionLanguage,
+                        style: session.preferences.style.rawValue,
+                        recordedMS: Int((finalDuration * 1000).rounded()),
+                        transcribeMS: Int((Date().timeIntervalSince(transcribeStarted) * 1000).rounded()),
+                        raw: rawText,
+                        fixed: stages.fixed,
+                        spelled: stages.spelled,
+                        tagged: (CleanupTaggerSettings().cleans(session.preferences.style) || session.usesCleanupV2) && session.preferences.style != .verbatim ? stages.tagged : nil,
+                        cleaned: session.usesCleanup && session.preferences.style != .verbatim ? stages.cleaned : nil,
+                        translated: translated,
+                        formatted: formatted
+                    )
+                    : nil
                 if keyboardJobID != nil {
-                    let dictationStages: DictationStages? = TypingLogSettings().isEnabled
-                        ? DictationStages(
-                            engine: self.engineName,
-                            language: self.transcriptionLanguage,
-                            style: session.preferences.style.rawValue,
-                            recordedMS: Int((finalDuration * 1000).rounded()),
-                            transcribeMS: Int((Date().timeIntervalSince(transcribeStarted) * 1000).rounded()),
-                            raw: rawText,
-                            fixed: stages.fixed,
-                            spelled: stages.spelled,
-                            tagged: (CleanupTaggerSettings().isEnabled || session.usesCleanupV2) && session.preferences.style != .verbatim ? stages.tagged : nil,
-                            cleaned: session.usesCleanup && session.preferences.style != .verbatim ? stages.cleaned : nil,
-                            translated: translated,
-                            formatted: formatted
-                        )
-                        : nil
+                    // A translation's words can't be compared with what was heard.
+                    let learnedHeard = session.sharesHeard && translated == nil ? stages.heard : nil
+                    let resultID = UUID().uuidString
                     self.keyboardResult = KeyboardResult(
-                        id: UUID().uuidString,
+                        id: resultID,
                         transcript: formatted,
-                        // A translation's words can't be compared with what was heard.
-                        heard: session.sharesHeard && translated == nil ? stages.heard : nil,
+                        heard: learnedHeard,
                         stages: dictationStages,
                         translationFailure: stages.translationFailure,
                         expiresAt: (copyForHiddenKeyboard || (session.fallbackCopyIfKeyboardHidden && session.targetDocument == nil))
                             ? self.now() : self.now() + Self.resultDeliveryTTL,
                         targetDocument: session.targetDocument
                     )
+                    if finishedWarmWhileHidden {
+                        self.keyboardBridge.heldDictation = KeyboardHeldDictation(
+                            id: resultID,
+                            text: formatted,
+                            heard: learnedHeard,
+                            document: session.targetDocument,
+                            finishedAt: self.now(),
+                            language: resolvedLanguage,
+                            seconds: finalDuration,
+                            stages: dictationStages,
+                            translationFailure: stages.translationFailure
+                        )
+                    }
                     self.setKeyboardMessage(notice)
+                }
+                if finishedWarmWhileHidden {
+                    self.liveActivity.finishReadyToPaste()
+                } else if (session.copyToPasteboard || copyForHiddenKeyboard) && !formatted.isEmpty {
+                    UIPasteboard.general.string = formatted
+                    KeyboardClipboardTracker().markOwnedCopy()
+                    self.copied = true
+                    self.liveActivity.finishCopied()
+                } else {
+                    self.liveActivity.endImmediately()
                 }
                 self.recordingNotice = notice
                 // Every finished dictation starts the warm session's time again (D-020).
@@ -1548,7 +1648,7 @@ final class DictationController {
         }
         var busy = busyRecordingURLs
         if let url = capture.activeSession?.capture.url { busy.insert(url) }
-        let found = recordings.reconcile(excluding: busy)
+        let found = fixtureRecoveries ?? recordings.reconcile(excluding: busy)
         if found != pendingRecoveries { pendingRecoveries = found }
     }
 
@@ -1674,7 +1774,11 @@ final class DictationController {
                 // The keyboard signals its commands; this catches one that was missed.
                 self.consumeKeyboardCommand()
                 if !self.capture.isRecording {
-                    self.publishKeyboardSnapshot(minInterval: 0.60)
+                    // A warm idle session only needs a fresh heartbeat about every 1.5 s: the
+                    // bridge writes the tiny heartbeat file, not the full snapshot. An in-flight
+                    // keyboard dictation keeps the faster 0.6 s beat for its orphan watchdog.
+                    let heartbeatInterval: TimeInterval = self.keyboardJobInFlight ? 0.60 : 1.5
+                    self.publishKeyboardSnapshot(minInterval: heartbeatInterval)
                 }
                 try? await Task.sleep(for: .milliseconds(250))
             }
@@ -1738,7 +1842,8 @@ final class DictationController {
             keyboardJobID: command.jobID,
             styleOverride: command.style,
             copyToPasteboard: false,
-            targetDocument: command.document
+            targetDocument: command.document,
+            pressedAt: command.pressedAt ?? command.sentAt
         )
         if provisional, capture.keyboardJobID == command.jobID {
             armProvisionalGuard(jobID: command.jobID)
@@ -2039,19 +2144,23 @@ final class DictationController {
 
         case .warmSession:
             // „Tell bereit halten“ (Shortcut, automation, Control Center): starts the warm
-            // session, or gives a running one its full time again.
+            // session, or gives a running one its full time again. The default 15-minute
+            // inactivity timeout is extended by every dictation and ends the session on its own.
             if warmDuration == .off {
                 setWarmDuration(.fifteenMinutes)
             }
+            warmSessionRequiresLiveActivity = true
             requestWarmSession()
             // Started in the background, the intent runs until the keepalive does, so iOS
             // doesn't suspend Tell before the microphone is open.
             await waitUntilWarm(timeout: .seconds(10))
-            return Self.warmIntentResult(
+            let result = Self.warmIntentResult(
                 isWarm: warmSession.isWarm,
                 keepaliveRunning: audio.isKeepaliveRunning,
                 failed: isFailedPhase
             )
+            if result == nil { warmSessionRequiresLiveActivity = false }
+            return result
         }
     }
 

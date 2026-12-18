@@ -9,13 +9,17 @@
 //! Verlauf: `<home>/data/recordings/<id>.txt` (eingefügter Text), optional `<id>.raw.txt` (Rohtext) und
 //! `<id>.meta.json` (`{"app": "Word", "exe": "C:\\…\\WINWORD.EXE"}`, Ziel-App für Icon und Ort). Neueste zuerst.
 
+use crate::clips::ClipStore;
 use crate::meetings::{Meeting, MeetingStore};
 use serde::Serialize;
 use std::{
+    collections::HashMap,
     fs,
-    path::Path,
-    time::{Instant, UNIX_EPOCH},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, OnceLock},
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
+use tell_core::fingerprint::{DirStamp, FileStamp};
 use tell_core::{glossary::GlossaryStore, home::Paths, snippets::SnippetStore};
 
 pub const PER_GROUP: usize = 5;
@@ -176,6 +180,7 @@ pub fn excerpt(text: &str, term: &str, lead: usize, length: usize) -> (String, O
 pub enum SearchGroup {
     History,
     Meetings,
+    Clips,
     Words,
 }
 
@@ -208,13 +213,14 @@ pub struct SearchResults {
     pub query: String,
     pub history: Vec<SearchHit>,
     pub meetings: Vec<SearchHit>,
+    pub clips: Vec<SearchHit>,
     pub words: Vec<SearchHit>,
     pub took_ms: f64,
 }
 
 impl SearchResults {
     pub fn is_empty(&self) -> bool {
-        self.history.is_empty() && self.meetings.is_empty() && self.words.is_empty()
+        self.history.is_empty() && self.meetings.is_empty() && self.clips.is_empty() && self.words.is_empty()
     }
     pub fn to_json(&self) -> serde_json::Value {
         serde_json::to_value(self).unwrap_or_default()
@@ -268,10 +274,11 @@ impl SearchIndex {
     pub fn build(
         history: &[HistoryRow],
         meetings: &[Meeting],
+        clips: &[crate::clips::Clip],
         glossary: &tell_core::glossary::GlossaryData,
         snippets: &[tell_core::snippets::Snippet],
     ) -> Self {
-        let mut docs = Vec::with_capacity(history.len() + glossary.terms.len() + snippets.len());
+        let mut docs = Vec::with_capacity(history.len() + clips.len() + glossary.terms.len() + snippets.len());
         for h in history {
             docs.push(Doc {
                 group: SearchGroup::History,
@@ -283,6 +290,22 @@ impl SearchIndex {
                 route: "history",
                 target_id: h.id.clone(),
                 app_exe: h.exe.clone(),
+                snippet_text: None,
+            });
+        }
+        for c in clips {
+            let title = c.display_title();
+            let searchable = format!("{} {} {} {}", c.title, c.note, c.window_title, c.transcript);
+            docs.push(Doc {
+                group: SearchGroup::Clips,
+                id: format!("c{}", c.id),
+                folded: fold(&format!("{title} {searchable}")),
+                text: title.to_string(),
+                place: Some(if c.kind == crate::clips::ClipKind::Video { "Video".into() } else { "Foto".into() }),
+                timestamp: Some(c.created).filter(|t| *t > 0.),
+                route: "clips",
+                target_id: c.id.clone(),
+                app_exe: None,
                 snippet_text: None,
             });
         }
@@ -340,13 +363,14 @@ impl SearchIndex {
         Self { docs, meetings }
     }
 
-    /// Verlauf, Meetings (lokal, inklusive POINT/Kunde: nur der Mensch sieht das), Wörterbuch und Textbausteine
+    /// Verlauf, Meetings (lokal, inklusive POINT/Kunde: nur der Mensch sieht das), Videos, Wörterbuch und Textbausteine
     pub fn load(home: &Path) -> Self {
         let paths = Paths::new(home);
         let meetings = MeetingStore::new(home).list().unwrap_or_default();
+        let clips = ClipStore::new(home).list().unwrap_or_default();
         let glossary = GlossaryStore::new(paths.glossary()).load();
         let snippets = SnippetStore::at_home(home).active();
-        Self::build(&history_rows(home), &meetings, &glossary, &snippets)
+        Self::build(&history_rows(home), &meetings, &clips, &glossary, &snippets)
     }
 
     pub fn search(&self, query: &str) -> SearchResults {
@@ -356,7 +380,14 @@ impl SearchIndex {
     pub fn search_limited(&self, query: &str, per_group: usize) -> SearchResults {
         let started = Instant::now();
         let q = terms(query);
-        let mut out = SearchResults { query: query.trim().to_string(), history: vec![], meetings: vec![], words: vec![], took_ms: 0. };
+        let mut out = SearchResults {
+            query: query.trim().to_string(),
+            history: vec![],
+            meetings: vec![],
+            clips: vec![],
+            words: vec![],
+            took_ms: 0.,
+        };
         if q.is_empty() {
             return out;
         }
@@ -364,13 +395,15 @@ impl SearchIndex {
         for d in &self.docs {
             let full = match d.group {
                 SearchGroup::History => out.history.len() >= per_group,
-                _ => out.words.len() >= per_group,
+                SearchGroup::Clips => out.clips.len() >= per_group,
+                SearchGroup::Words => out.words.len() >= per_group,
+                SearchGroup::Meetings => true,
             };
             if full || !q.iter().all(|t| d.folded.contains(t.as_str())) {
                 continue;
             }
             let (mut text, mut range) = match d.group {
-                SearchGroup::History => excerpt(&d.text, first, 24, 110),
+                SearchGroup::History | SearchGroup::Clips => excerpt(&d.text, first, 24, 110),
                 _ => (d.text.clone(), find_folded(&d.text, first)),
             };
             let mut place = d.place.clone();
@@ -400,9 +433,11 @@ impl SearchIndex {
             };
             match d.group {
                 SearchGroup::History => out.history.push(hit),
-                _ => out.words.push(hit),
+                SearchGroup::Clips => out.clips.push(hit),
+                SearchGroup::Words => out.words.push(hit),
+                SearchGroup::Meetings => {}
             }
-            if out.history.len() >= per_group && out.words.len() >= per_group {
+            if out.history.len() >= per_group && out.clips.len() >= per_group && out.words.len() >= per_group {
                 break;
             }
         }
@@ -440,13 +475,72 @@ impl SearchIndex {
     }
 }
 
-/// Einmal laden und suchen (für `GET /api/search?q=…`). Für Tippen-während-Suchen `SearchIndex::load` einmal halten.
+// MARK: Platten-Fingerabdruck & RAM-Cache für `search_all`
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DiskFingerprint {
+    data_dir_modified: Option<SystemTime>,
+    recordings: DirStamp,
+    meetings: DirStamp,
+    clips: DirStamp,
+    glossary: FileStamp,
+    snippets: FileStamp,
+}
+
+impl DiskFingerprint {
+    fn of(home: &Path) -> Self {
+        let paths = Paths::new(home);
+        Self {
+            data_dir_modified: fs::metadata(home.join("data")).ok().and_then(|m| m.modified().ok()),
+            recordings: DirStamp::of(&paths.recordings(), |n| n.ends_with(".txt") || n.ends_with(".meta.json")),
+            meetings: DirStamp::of(&home.join("data").join("meetings"), |n| n.ends_with(".json")),
+            clips: DirStamp::of_nested_file(&home.join("data").join("clips"), "clip.json"),
+            glossary: FileStamp::of(&paths.glossary()),
+            snippets: FileStamp::of(&paths.snippets()),
+        }
+    }
+}
+
+struct CachedSearchIndex {
+    fingerprint: DiskFingerprint,
+    index: Arc<SearchIndex>,
+}
+
+const MAX_CACHED_HOMES: usize = 16;
+
+fn search_cache() -> &'static Mutex<HashMap<PathBuf, CachedSearchIndex>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedSearchIndex>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn cached_index(home: &Path) -> (Arc<SearchIndex>, bool) {
+    let fingerprint = DiskFingerprint::of(home);
+    {
+        let cache = search_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = cache.get(home) {
+            if entry.fingerprint == fingerprint {
+                return (Arc::clone(&entry.index), true);
+            }
+        }
+    }
+    let index = Arc::new(SearchIndex::load(home));
+    let mut cache = search_cache().lock().unwrap_or_else(|e| e.into_inner());
+    if cache.len() >= MAX_CACHED_HOMES && !cache.contains_key(home) {
+        cache.clear();
+    }
+    cache.insert(home.to_path_buf(), CachedSearchIndex { fingerprint, index: Arc::clone(&index) });
+    (index, false)
+}
+
+/// Über den RAM-Cache suchen (für `GET /api/search?q=…`): lädt nur neu, wenn sich auf Platte Verlauf, Meetings,
+/// Wörterbuch oder Textbausteine geändert haben.
 pub fn search_all(home: &Path, query: &str) -> SearchResults {
     let started = Instant::now();
     if terms(query).is_empty() {
         return SearchIndex { docs: vec![], meetings: vec![] }.search(query);
     }
-    let mut r = SearchIndex::load(home).search(query);
+    let (index, _) = cached_index(home);
+    let mut r = index.search(query);
     r.took_ms = started.elapsed().as_secs_f64() * 1000.;
     r
 }
@@ -477,5 +571,46 @@ mod tests {
         let (t, r) = excerpt("kurz", "x", 24, 110);
         assert_eq!((t.as_str(), r), ("kurz", None));
         assert_eq!(utf16_range("Ä😀b", Some((6, 7))), Some((3, 4)));
+    }
+
+    #[test]
+    fn search_cache_hits_when_unchanged_and_invalidates_on_new_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let rec_dir = Paths::new(home).recordings();
+        fs::create_dir_all(&rec_dir).unwrap();
+        fs::write(rec_dir.join("rec-001.txt"), "Erstes Diktat über Quartalsbudget").unwrap();
+
+        // Erster Aufruf lädt von Platte (Miss)
+        let (idx1, hit1) = cached_index(home);
+        assert!(!hit1, "erster Zugriff muss von Platte laden");
+        assert_eq!(search_all(home, "Quartalsbudget").history.len(), 1);
+
+        // Zweiter Aufruf ohne Dateiänderung trifft denselben Index im RAM (Hit)
+        let (idx2, hit2) = cached_index(home);
+        assert!(hit2, "zweiter Zugriff ohne Plattenänderung muss Cache-Treffer sein");
+        assert!(Arc::ptr_eq(&idx1, &idx2), "derselbe Index im RAM wiederverwendet");
+        assert_eq!(search_all(home, "Diktat").history.len(), 1);
+
+        // Neue Verlaufsdatei invalidiert den Cache sofort
+        fs::write(rec_dir.join("rec-002.txt"), "Zweites Diktat über Meilenstein").unwrap();
+        let (idx3, hit3) = cached_index(home);
+        assert!(!hit3, "neue Datei muss Cache invalidieren");
+        assert!(!Arc::ptr_eq(&idx2, &idx3));
+        let res = search_all(home, "Meilenstein");
+        assert_eq!(res.history.len(), 1);
+        assert_eq!(res.history[0].target_id, "rec-002");
+
+        // Wörterbuch-Änderung invalidiert den Cache ebenfalls
+        let glossary = GlossaryStore::new(Paths::new(home).glossary());
+        assert!(glossary.add_term("SuperWispr"));
+        let (_, hit4) = cached_index(home);
+        assert!(!hit4, "geändertes Wörterbuch muss Cache invalidieren");
+        let res = search_all(home, "SuperWispr");
+        assert_eq!(res.words.len(), 1);
+
+        // Danach wieder Cache-Treffer
+        let (_, hit5) = cached_index(home);
+        assert!(hit5);
     }
 }

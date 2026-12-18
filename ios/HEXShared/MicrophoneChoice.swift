@@ -81,9 +81,29 @@ nonisolated enum MicrophoneRoute {
     /// `.duckOthers` keeps music and podcasts playing at full volume instead of killing or
     /// ducking them, and A2DP keeps AirPods/headphones in stereo without switching to HFP call
     /// audio. Bluetooth hands-free inputs are offered only when explicitly allowed.
+    ///
+    /// Build 45 (Hex parity): an explicit Bluetooth choice also asks for
+    /// `.bluetoothHighQualityRecording` (iOS 26+), so AirPods that support it record in full
+    /// bandwidth instead of 8–16 kHz call audio; iOS keeps HFP as the fallback on other routes.
+    /// Automatic and iPhone (`allowingBluetooth == false`) are untouched: built-in mic, music in
+    /// full A2DP stereo.
     static func categoryOptions(allowingBluetooth: Bool) -> AVAudioSession.CategoryOptions {
-        allowingBluetooth
-            ? [.mixWithOthers, .allowBluetoothHFP, .allowBluetoothA2DP, .defaultToSpeaker]
-            : [.mixWithOthers, .allowBluetoothA2DP, .defaultToSpeaker]
+        guard allowingBluetooth else { return [.mixWithOthers, .allowBluetoothA2DP, .defaultToSpeaker] }
+        var options: AVAudioSession.CategoryOptions = [.mixWithOthers, .allowBluetoothHFP, .allowBluetoothA2DP, .defaultToSpeaker]
+        #if swift(>=6.0) && os(iOS)
+        if #available(iOS 26.0, *) { options.insert(.bluetoothHighQualityRecording) }
+        #endif
+        return options
+    }
+
+    /// The same options without full-bandwidth Bluetooth: what a session falls back to if iOS
+    /// turns the high-quality request down for the current mode or route.
+    static func fallbackOptions(_ options: AVAudioSession.CategoryOptions) -> AVAudioSession.CategoryOptions? {
+        #if swift(>=6.0) && os(iOS)
+        if #available(iOS 26.0, *), options.contains(.bluetoothHighQualityRecording) {
+            return options.subtracting(.bluetoothHighQualityRecording)
+        }
+        #endif
+        return nil
     }
 }

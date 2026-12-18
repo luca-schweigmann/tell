@@ -4,7 +4,7 @@ import Testing
 
 /// Parität der nativen Nachbearbeitung mit dem früheren Python-Daemon (Tell ≤ 5.0): jeder Fall aus `tests/daemon`
 /// (snap_terms, disambiguate_context, collapse_repetition_loops, Roh-Modus Ende-zu-Ende, glossary_learn.extract),
-/// eingefroren aus dem Python-Original (Tell ≤ 5.0). Die Rust-Suite liest dieselbe Datei.
+/// eingefroren aus dem Python-Original (Tell ≤ 5.0, git-Historie bis `71d0cb3`). Die Rust-Suite liest dieselbe Datei.
 /// Beim korrigierten Bildschirmbeleg gilt in Swift die neue Erwartung und ohne Beleg weiterhin die alte.
 @Suite("Parität mit dem Python-Daemon")
 struct PostprocessParityTests {

@@ -28,6 +28,9 @@ final class LiveDictationPreviewView: UIView {
     private(set) var transcript = LiveTranscript()
     /// The words, drawn by one view (`LiveWordsView`), which also moves them.
     let words = LiveWordsView()
+    private let status = UILabel()
+    private let mark = UIImageView()
+    private var processing = false
     private let globe = GlobeKeycapView()
     /// Finishes the dictation as Done does, once: a tap on the words, or VoiceOver's activate
     /// or Finish dictation action on them.
@@ -47,14 +50,22 @@ final class LiveDictationPreviewView: UIView {
         super.init(frame: frame)
         backgroundColor = .clear
         isOpaque = false
-        words.placeholder = Self.placeholder
+        status.textAlignment = .center
+        status.adjustsFontSizeToFitWidth = true
+        status.minimumScaleFactor = 0.8
+        addSubview(status)
+        addSubview(mark)
+        words.isHidden = true
         addSubview(words)
+        registerForTraitChanges([UITraitPreferredContentSizeCategory.self]) { (view: LiveDictationPreviewView, _) in
+            view.render()
+        }
         globe.isHidden = true
         globe.isUserInteractionEnabled = false
         addSubview(globe)
         // One element for VoiceOver, read when it's focused, never announced as words change.
         isAccessibilityElement = true
-        accessibilityTraits = .staticText
+        accessibilityTraits = .button
         accessibilityCustomActions = [
             UIAccessibilityCustomAction(name: String(localized: "Finish dictation")) { [weak self] _ in
                 MainActor.assumeIsolated { self?.finish() ?? false }
@@ -66,10 +77,17 @@ final class LiveDictationPreviewView: UIView {
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError() }
 
-    func show(_ next: LiveTranscript) {
-        guard next != transcript else { return }
+    func show(_ next: LiveTranscript, processing: Bool = false) {
+        guard next != transcript || processing != self.processing else { return }
+        if self.processing != processing {
+            self.processing = processing
+            render()
+        }
         transcript = next
-        accessibilityLabel = next.isEmpty ? Self.placeholder : next.text
+        status.isHidden = !next.isEmpty
+        mark.isHidden = !next.isEmpty
+        words.isHidden = next.isEmpty
+        accessibilityLabel = next.isEmpty ? status.text : next.text
         words.show(text: next.text, settled: next.settled.count)
     }
 
@@ -77,6 +95,10 @@ final class LiveDictationPreviewView: UIView {
         super.layoutSubviews()
         // The words' box, with the band above it where a line leaving the top fades out.
         let box = bounds.inset(by: textInsets)
+        let side: CGFloat = min(42, max(0, box.height - status.font.lineHeight - 12))
+        let top = box.midY - (side + 10 + status.font.lineHeight) / 2
+        mark.frame = CGRect(x: box.midX - side / 2, y: top, width: side, height: side).integral
+        status.frame = CGRect(x: box.minX, y: mark.frame.maxY + 10, width: box.width, height: status.font.lineHeight).integral
         words.frame = CGRect(x: box.minX, y: box.minY - LiveWordsView.edge, width: box.width, height: box.height + LiveWordsView.edge)
     }
 
@@ -106,7 +128,7 @@ final class LiveDictationPreviewView: UIView {
 
     @discardableResult
     private func finish() -> Bool {
-        guard !finished, let onFinish else { return false }
+        guard !processing, !finished, let onFinish else { return false }
         finished = true
         onFinish()
         return true
@@ -139,8 +161,22 @@ final class LiveDictationPreviewView: UIView {
         globe.palette = palette
         globe.isLandscape = orientation == .landscape
         words.palette = palette
-        words.font = .systemFont(ofSize: orientation == .landscape ? 19 : 23, weight: .regular)
-        accessibilityLabel = transcript.isEmpty ? Self.placeholder : transcript.text
+        let landscape = orientation == .landscape
+        let metrics = UIFontMetrics(forTextStyle: .title3)
+        words.font = metrics.scaledFont(for: .systemFont(ofSize: landscape ? 18 : 21),
+                                       maximumPointSize: landscape ? 26 : 34, compatibleWith: traitCollection)
+        status.font = metrics.scaledFont(for: .systemFont(ofSize: 20, weight: .medium),
+                                        maximumPointSize: 30, compatibleWith: traitCollection)
+        status.text = processing ? String(localized: "Transcribing…") : Self.placeholder
+        status.textColor = palette.textBase
+        let size = CGSize(width: 42, height: 42)
+        mark.image = UIGraphicsImageRenderer(size: size).image { context in
+            HexMarkPath.draw(in: context.cgContext, rect: CGRect(origin: .zero, size: size),
+                             color: palette.textBase, coreColor: processing ? nil : palette.warmCore)
+        }
+        accessibilityTraits = processing ? .staticText : .button
+        accessibilityLabel = transcript.isEmpty ? status.text : transcript.text
+        setNeedsLayout()
     }
 }
 
@@ -182,15 +218,12 @@ final class LiveDictationPreviewHost {
     private var subscription: AnyCancellable?
 
     /// The keys out and the words in as recording starts, and back as the dictation goes in, in
-    /// one change each, never waiting for the other half: springs with no bounce. The words
-    /// settle from a few points below as they come, and drift a few points up, toward the field
-    /// their text goes into, as they go. With Reduce Motion, fades only.
+    /// one crossfade. Bounds stay fixed, including during an interrupted transition.
     enum Motion {
         static let keysOut: TimeInterval = 0.2
         static let wordsIn: TimeInterval = 0.3
         static let wordsOut: TimeInterval = 0.15
         static let keysIn: TimeInterval = 0.3
-        static let travel: CGFloat = 6
     }
 
     func attach(to keyboard: FullKeyboardView) {
@@ -219,7 +252,7 @@ final class LiveDictationPreviewHost {
             return
         }
         let preview = self.preview ?? show(in: keyboard)
-        preview.show(transcript)
+        preview.show(transcript, processing: phase == .transcribing)
     }
 
     private func show(in keyboard: FullKeyboardView) -> LiveDictationPreviewView {
@@ -238,10 +271,8 @@ final class LiveDictationPreviewHost {
         }
         let moves = !UIAccessibility.isReduceMotionEnabled
         preview.alpha = 0
-        preview.transform = moves ? CGAffineTransform(translationX: 0, y: Motion.travel) : .identity
         Self.spring(moves ? Motion.wordsIn : 0.2) {
             preview.alpha = 1
-            preview.transform = .identity
         }
         Self.spring(moves ? Motion.keysOut : 0.2) {
             keyboard.plane.alpha = 0
@@ -266,7 +297,6 @@ final class LiveDictationPreviewHost {
         let moves = !UIAccessibility.isReduceMotionEnabled
         Self.spring(moves ? Motion.wordsOut : 0.2) {
             preview.alpha = 0
-            if moves { preview.transform = CGAffineTransform(translationX: 0, y: -Motion.travel) }
         } completion: {
             preview.removeFromSuperview()
         }
@@ -291,8 +321,8 @@ final class LiveDictationPreviewHost {
         guard let preview, let keyboard else { return }
         let layout = keyboard.engine.layout
         preview.frame = layout.keysAreaFrame.offsetBy(dx: keyboard.plane.frame.minX, dy: keyboard.plane.frame.minY)
-        let side = layout.horizontalInset + layout.metrics.side + 4
-        var bottom: CGFloat = 10
+        let side = layout.horizontalInset + 22
+        var bottom: CGFloat = 16
         // The globe keeps working where the keyboard has one: its button is above the words.
         if let globe = layout.key(.globe), !keyboard.globeButton.isHidden {
             let frame = globe.frame.offsetBy(dx: keyboard.plane.frame.minX - preview.frame.minX, dy: keyboard.plane.frame.minY - preview.frame.minY)
@@ -302,7 +332,7 @@ final class LiveDictationPreviewHost {
         } else {
             preview.globeFrame = nil
         }
-        preview.textInsets = UIEdgeInsets(top: layout.metrics.rowGap + 4, left: side, bottom: bottom, right: side)
+        preview.textInsets = UIEdgeInsets(top: 12, left: side, bottom: bottom, right: side)
         preview.orientation = keyboard.orientation
     }
 }

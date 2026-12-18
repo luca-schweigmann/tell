@@ -1,140 +1,194 @@
+import CoreGraphics
+
+/// Tell C. The source paths use the 32 × 32 SVG grid. Callers pass one eighteenth
+/// of the logical side, independent of screen scale and breathing transforms.
+nonisolated enum TellMark {
+    /// Signal Vermilion light (#D63A24); dunkle Flächen bekommen den adaptiven Wert über `DS.vermilionNS`.
+    static let red = CGColor(srgbRed: 0xD6/255, green: 0x3A/255, blue: 0x24/255, alpha: 1)
+    static let light = CGColor(srgbRed: 244/255, green: 239/255, blue: 230/255, alpha: 1)
+    private static func small(_ u: CGFloat) -> Bool { u * 18 <= 20 }
+    private static func scaled(_ path: Frozen, _ u: CGFloat) -> CGPath {
+        var t = CGAffineTransform(scaleX: u * 18/32, y: u * 18/32)
+        return path.path.copy(using: &t)!
+    }
+
+    // design/tell-mark/C. Only immutable copies escape the builders. CGPath itself
+    // has no Sendable conformance, as CGMutablePath is a subclass.
+    private struct Frozen: @unchecked Sendable {
+        let path: CGPath
+        init(_ builder: (CGMutablePath) -> Void) {
+            let buffer = CGMutablePath()
+            builder(buffer)
+            path = buffer.copy()!
+        }
+    }
+
+    private static let smallWindow = Frozen { p in
+        p.move(to: CGPoint(x: -32, y: -14.8))
+        p.addLine(to: CGPoint(x: 46.8, y: 64))
+        p.addLine(to: CGPoint(x: -32, y: 64))
+        p.closeSubpath()
+        p.move(to: CGPoint(x: -15.7, y: -32))
+        p.addLine(to: CGPoint(x: 64, y: -32))
+        p.addLine(to: CGPoint(x: 64, y: 47.7))
+        p.closeSubpath()
+    }
+
+    private static let largeWindow = Frozen { p in
+        p.move(to: CGPoint(x: -32, y: -15.3))
+        p.addLine(to: CGPoint(x: 47.3, y: 64))
+        p.addLine(to: CGPoint(x: -32, y: 64))
+        p.closeSubpath()
+        p.move(to: CGPoint(x: -16.7, y: -32))
+        p.addLine(to: CGPoint(x: 64, y: -32))
+        p.addLine(to: CGPoint(x: 64, y: 48.7))
+        p.closeSubpath()
+    }
+
+    private static let smallArrow = Frozen { p in
+        p.move(to: CGPoint(x: 31.8, y: 0.2))
+        p.addLine(to: CGPoint(x: 29.8, y: 8.6))
+        p.addLine(to: CGPoint(x: 28.1, y: 5.5))
+        p.addLine(to: CGPoint(x: 6.1, y: 27.5))
+        p.addQuadCurve(to: CGPoint(x: 2.95, y: 31.85), control: CGPoint(x: 6.1, y: 30.3))
+        p.addLine(to: CGPoint(x: 3.5, y: 28.5))
+        p.addLine(to: CGPoint(x: 0.15, y: 29.05))
+        p.addQuadCurve(to: CGPoint(x: 4.5, y: 25.9), control: CGPoint(x: 1.7, y: 25.9))
+        p.addLine(to: CGPoint(x: 26.5, y: 3.9))
+        p.addLine(to: CGPoint(x: 23.4, y: 2.2))
+        p.closeSubpath()
+    }
+
+    private static let largeArrow = Frozen { p in
+        p.move(to: CGPoint(x: 31.85, y: 0.15))
+        p.addLine(to: CGPoint(x: 29.6, y: 8.3))
+        p.addLine(to: CGPoint(x: 28.4, y: 5))
+        p.addLine(to: CGPoint(x: 6, y: 27.4))
+        p.addQuadCurve(to: CGPoint(x: 2.95, y: 31.85), control: CGPoint(x: 6, y: 30.4))
+        p.addLine(to: CGPoint(x: 3.45, y: 28.55))
+        p.addLine(to: CGPoint(x: 0.15, y: 29.05))
+        p.addQuadCurve(to: CGPoint(x: 4.6, y: 26), control: CGPoint(x: 1.6, y: 26))
+        p.addLine(to: CGPoint(x: 27, y: 3.6))
+        p.addLine(to: CGPoint(x: 23.7, y: 2.4))
+        p.closeSubpath()
+        p.move(to: CGPoint(x: 26.8, y: 3.1))
+        p.addLine(to: CGPoint(x: 30.25, y: 1.75))
+        p.addLine(to: CGPoint(x: 28.2, y: 3.95))
+        p.closeSubpath()
+    }
+
+    private static let stemPath = Frozen { p in
+        p.move(to: CGPoint(x: 14.5, y: 8.35))
+        p.addCurve(to: CGPoint(x: 19.15, y: 1.1), control1: CGPoint(x: 13.8, y: 5.4), control2: CGPoint(x: 15.9, y: 2.1))
+        p.addLine(to: CGPoint(x: 20, y: 3.6))
+        p.addQuadCurve(to: CGPoint(x: 16.5, y: 8.35), control: CGPoint(x: 16.55, y: 5.1))
+        p.addQuadCurve(to: CGPoint(x: 14.5, y: 8.35), control: CGPoint(x: 15.5, y: 8.8))
+        p.closeSubpath()
+    }
+
+    private static let fruit = Frozen { p in
+        p.move(to: CGPoint(x: 15.5, y: 10.4))
+        p.addCurve(to: CGPoint(x: 10.75, y: 8.55), control1: CGPoint(x: 13.75, y: 10.4), control2: CGPoint(x: 12.85, y: 8.55))
+        p.addCurve(to: CGPoint(x: 5.25, y: 15.7), control1: CGPoint(x: 7.4, y: 8.55), control2: CGPoint(x: 5, y: 11.5))
+        p.addCurve(to: CGPoint(x: 12.65, y: 26.6), control1: CGPoint(x: 5.5, y: 20.25), control2: CGPoint(x: 9.35, y: 26.6))
+        p.addCurve(to: CGPoint(x: 15.5, y: 25.8), control1: CGPoint(x: 13.85, y: 26.6), control2: CGPoint(x: 14.45, y: 25.8))
+        p.addCurve(to: CGPoint(x: 18.35, y: 26.6), control1: CGPoint(x: 16.55, y: 25.8), control2: CGPoint(x: 17.15, y: 26.6))
+        p.addCurve(to: CGPoint(x: 25.75, y: 15.7), control1: CGPoint(x: 21.65, y: 26.6), control2: CGPoint(x: 25.5, y: 20.25))
+        p.addCurve(to: CGPoint(x: 20.25, y: 8.55), control1: CGPoint(x: 26, y: 11.5), control2: CGPoint(x: 23.6, y: 8.55))
+        p.addCurve(to: CGPoint(x: 15.5, y: 10.4), control1: CGPoint(x: 18.15, y: 8.55), control2: CGPoint(x: 17.25, y: 10.4))
+        p.closeSubpath()
+    }
+
+    private static let highlight = Frozen { p in
+        p.move(to: CGPoint(x: 8, y: 16.9))
+        p.addCurve(to: CGPoint(x: 10.9, y: 11.25), control1: CGPoint(x: 7.15, y: 14.35), control2: CGPoint(x: 8.25, y: 11.25))
+        p.addCurve(to: CGPoint(x: 11.28, y: 12.86), control1: CGPoint(x: 12.1, y: 11.25), control2: CGPoint(x: 12.36, y: 12.5))
+        p.addQuadCurve(to: CGPoint(x: 8.8, y: 16.8), control: CGPoint(x: 9.42, y: 13.52))
+        p.addQuadCurve(to: CGPoint(x: 8, y: 16.9), control: CGPoint(x: 8.45, y: 17.7))
+        p.closeSubpath()
+    }
+
+    private static let smallOutline = Frozen { p in
+        p.move(to: CGPoint(x: 15.5, y: 11.181))
+        p.addCurve(to: CGPoint(x: 11.273, y: 9.535), control1: CGPoint(x: 13.942, y: 11.181), control2: CGPoint(x: 13.142, y: 9.535))
+        p.addCurve(to: CGPoint(x: 6.377, y: 15.898), control1: CGPoint(x: 8.291, y: 9.535), control2: CGPoint(x: 6.155, y: 12.16))
+        p.addCurve(to: CGPoint(x: 12.963, y: 25.599), control1: CGPoint(x: 6.6, y: 19.948), control2: CGPoint(x: 10.026, y: 25.599))
+        p.addCurve(to: CGPoint(x: 15.5, y: 24.887), control1: CGPoint(x: 14.031, y: 25.599), control2: CGPoint(x: 14.566, y: 24.887))
+        p.addCurve(to: CGPoint(x: 18.037, y: 25.599), control1: CGPoint(x: 16.434, y: 24.887), control2: CGPoint(x: 16.968, y: 25.599))
+        p.addCurve(to: CGPoint(x: 24.623, y: 15.898), control1: CGPoint(x: 20.973, y: 25.599), control2: CGPoint(x: 24.4, y: 19.948))
+        p.addCurve(to: CGPoint(x: 19.727, y: 9.535), control1: CGPoint(x: 24.845, y: 12.16), control2: CGPoint(x: 22.709, y: 9.535))
+        p.addCurve(to: CGPoint(x: 15.5, y: 11.181), control1: CGPoint(x: 17.858, y: 9.535), control2: CGPoint(x: 17.058, y: 11.181))
+        p.closeSubpath()
+    }
+
+    private static let largeOutline = Frozen { p in
+        p.move(to: CGPoint(x: 15.5, y: 11.003))
+        p.addCurve(to: CGPoint(x: 11.154, y: 9.311), control1: CGPoint(x: 13.899, y: 11.003), control2: CGPoint(x: 13.075, y: 9.311))
+        p.addCurve(to: CGPoint(x: 6.121, y: 15.853), control1: CGPoint(x: 8.088, y: 9.311), control2: CGPoint(x: 5.893, y: 12.01))
+        p.addCurve(to: CGPoint(x: 12.892, y: 25.827), control1: CGPoint(x: 6.35, y: 20.016), control2: CGPoint(x: 9.873, y: 25.827))
+        p.addCurve(to: CGPoint(x: 15.5, y: 25.095), control1: CGPoint(x: 13.99, y: 25.827), control2: CGPoint(x: 14.539, y: 25.095))
+        p.addCurve(to: CGPoint(x: 18.108, y: 25.827), control1: CGPoint(x: 16.461, y: 25.095), control2: CGPoint(x: 17.01, y: 25.827))
+        p.addCurve(to: CGPoint(x: 24.879, y: 15.853), control1: CGPoint(x: 21.127, y: 25.827), control2: CGPoint(x: 24.65, y: 20.016))
+        p.addCurve(to: CGPoint(x: 19.846, y: 9.311), control1: CGPoint(x: 25.108, y: 12.01), control2: CGPoint(x: 22.912, y: 9.311))
+        p.addCurve(to: CGPoint(x: 15.5, y: 11.003), control1: CGPoint(x: 17.925, y: 9.311), control2: CGPoint(x: 17.101, y: 11.003))
+        p.closeSubpath()
+    }
+
+    static func apple(unit u: CGFloat) -> CGPath { scaled(fruit, u) }
+    static func stem(unit u: CGFloat) -> CGPath { scaled(stemPath, u) }
+    static func glint(unit u: CGFloat) -> CGPath { scaled(highlight, u) }
+    static func window(unit u: CGFloat) -> CGPath { scaled(small(u) ? smallWindow : largeWindow, u) }
+    static func contour(unit u: CGFloat) -> CGPath { scaled(small(u) ? smallOutline : largeOutline, u) }
+    static func stroke(unit u: CGFloat) -> CGFloat { (small(u) ? 2 : 1.55) * u * 18/32 }
+    static func arrow(unit u: CGFloat, shift: CGFloat = 0) -> CGPath {
+        let amount = shift * u / CGFloat(2).squareRoot()
+        var t = CGAffineTransform(translationX: -amount, y: amount).scaledBy(x: u * 18/32, y: u * 18/32)
+        return (small(u) ? smallArrow : largeArrow).path.copy(using: &t)!
+    }
+
+    static func drawOutline(in ctx: CGContext, unit u: CGFloat, ink: CGColor) {
+        draw(in: ctx, unit: u, ink: ink, apple: ink, outline: true)
+    }
+
+    static func draw(in ctx: CGContext, unit u: CGFloat, ink: CGColor, apple color: CGColor,
+                     stem stemColor: CGColor? = nil, outline: Bool = false) {
+        ctx.saveGState()
+        defer { ctx.restoreGState() }
+        ctx.saveGState()
+        ctx.addPath(window(unit: u))
+        ctx.clip()
+        ctx.setFillColor(ink)
+        ctx.addPath(arrow(unit: u))
+        ctx.fillPath(using: .evenOdd)
+        ctx.restoreGState()
+        ctx.setFillColor(stemColor ?? ink)
+        ctx.addPath(stem(unit: u))
+        ctx.fillPath()
+        if outline {
+            ctx.setStrokeColor(ink)
+            ctx.setLineWidth(stroke(unit: u))
+            ctx.addPath(contour(unit: u))
+            ctx.strokePath()
+        } else {
+            ctx.addPath(apple(unit: u))
+            if color == ink {
+                ctx.setFillColor(ink)
+                ctx.addPath(glint(unit: u))
+                ctx.fillPath(using: .evenOdd)
+            } else {
+                ctx.setFillColor(color)
+                ctx.fillPath()
+                ctx.setFillColor(light)
+                ctx.addPath(glint(unit: u))
+                ctx.fillPath()
+            }
+        }
+    }
+}
+
+#if os(macOS)
 import AppKit
 import SwiftUI
-
-/// Marke „Tell“ in Variante A („Vermilion & Obsidian“, App-Icon `app/Resources/AppIcon-master-1024.png`): ganzer,
-/// symmetrischer Apfel ohne Biss, kräftiger nach rechts gebogener Stiel (kein Blatt), ein Pfeil exakt im 45°-Schuss
-/// von links unten nach rechts oben: kompakte zweiflügelige Finne, kräftiger Schaft, spitze Dreiecksspitze.
-/// Geometrie im 18-pt-Raster (Menüleiste), alles in Ruhe innerhalb der 18×18-Box; skaliert für Pille und Kachel.
-enum TellMark {
-    /// Flugrichtung (45°, ↗) und Querachse (↘) in Bildschirmkoordinaten (y nach unten)
-    static let direction = CGVector(dx: 0.7071, dy: -0.7071)
-    private static let across = CGVector(dx: 0.7071, dy: 0.7071)
-    /// Achse des Apfels; der Pfeil läuft auf x + y = 18 durch die Apfelmitte
-    private static let cx: CGFloat = 8.4, cy: CGFloat = 9.6
-    /// Apfel + Stiel um (cx, cy) verkleinert: Schaft vor der Spitze und hinter der Finne bleibt auch freigestellt sichtbar
-    private static let appleScale: CGFloat = 0.9
-    /// Pfeilspitze und Ende der Finne (Ruhelage)
-    private static let tip = CGPoint(x: 17.2, y: 0.8)
-    private static let tail = CGPoint(x: 1.15, y: 16.85)
-    private static let headLength: CGFloat = 4.0, headHalf: CGFloat = 2.0, headNotch: CGFloat = 0.6
-    private static let finSpan: CGFloat = 1.45, finLength: CGFloat = 2.5
-
-    private static func along(_ p: CGPoint, _ t: CGFloat, _ s: CGFloat = 0) -> CGPoint {
-        CGPoint(x: p.x + direction.dx * t + across.dx * s, y: p.y + direction.dy * t + across.dy * s)
-    }
-
-    private static func pt(_ x: CGFloat, _ y: CGFloat, _ u: CGFloat) -> CGPoint {
-        CGPoint(x: (cx + x * appleScale) * u, y: (cy + (y - cy) * appleScale) * u)
-    }
-
-    /// Apfelkörper: breite Schultern, mittige Kerbe oben, zwei sanfte Backen unten (gespiegelt um `cx`)
-    static func apple(unit u: CGFloat) -> CGPath {
-        func r(_ x: CGFloat, _ y: CGFloat) -> CGPoint { pt(x, y, u) }
-        func l(_ x: CGFloat, _ y: CGFloat) -> CGPoint { pt(-x, y, u) }
-        let m = CGMutablePath()
-        // rechte Hälfte (vermessen am 1024er-Master: Schulter oben, breiteste Stelle im oberen Drittel, runde Backen)
-        let right: [(CGPoint, CGPoint, CGPoint)] = [
-            (CGPoint(x: 2.95, y: 4.05), CGPoint(x: 0.8, y: 4.2), CGPoint(x: 1.8, y: 3.95)),
-            (CGPoint(x: 6.05, y: 8.3), CGPoint(x: 5.0, y: 4.15), CGPoint(x: 6.1, y: 5.9)),
-            (CGPoint(x: 4.6, y: 13.8), CGPoint(x: 6.05, y: 10.6), CGPoint(x: 5.5, y: 12.6)),
-            (CGPoint(x: 1.9, y: 15.25), CGPoint(x: 3.8, y: 14.9), CGPoint(x: 2.8, y: 15.25)),
-            (CGPoint(x: 0, y: 14.85), CGPoint(x: 1.1, y: 15.25), CGPoint(x: 0.5, y: 14.85)),
-        ]
-        m.move(to: r(0, 4.85))
-        for (to, c1, c2) in right { m.addCurve(to: r(to.x, to.y), control1: r(c1.x, c1.y), control2: r(c2.x, c2.y)) }
-        // linke Hälfte gespiegelt und rückwärts
-        let starts = [CGPoint(x: 0, y: 4.85)] + right.map(\.0)
-        for i in stride(from: right.count - 1, through: 0, by: -1) {
-            let (_, c1, c2) = right[i], to = starts[i]
-            m.addCurve(to: l(to.x, to.y), control1: l(c2.x, c2.y), control2: l(c1.x, c1.y))
-        }
-        m.closeSubpath()
-        return m
-    }
-
-    /// Stiel: wächst senkrecht aus der Kerbe und biegt kräftig nach rechts
-    static func stem(unit u: CGFloat) -> CGPath {
-        func p(_ x: CGFloat, _ y: CGFloat) -> CGPoint { pt(x, y, u) }
-        let m = CGMutablePath()
-        m.move(to: p(0, 5.1))
-        m.addCurve(to: p(1.9, 1.3), control1: p(-0.1, 3.3), control2: p(0.55, 1.8))
-        return m
-    }
-
-    /// Pfeilschaft von der Finne bis in die Spitze; `shift` schiebt entlang der Flugrichtung zurück (Animation)
-    static func shaft(unit u: CGFloat, shift: CGFloat = 0) -> (CGPoint, CGPoint) {
-        let a = along(tail, 0.9 - shift), b = along(tip, -headLength + headNotch + 0.2 - shift)
-        return (CGPoint(x: a.x * u, y: a.y * u), CGPoint(x: b.x * u, y: b.y * u))
-    }
-
-    /// Spitze: scharfes Dreieck mit leicht eingezogener Rückkante
-    static func head(unit u: CGFloat, shift: CGFloat = 0) -> CGPath {
-        let t = along(tip, -shift), base = along(tip, -headLength - shift)
-        let pts = [t, along(base, 0, headHalf), along(base, headNotch), along(base, 0, -headHalf)]
-        let m = CGMutablePath()
-        m.addLines(between: pts.map { CGPoint(x: $0.x * u, y: $0.y * u) })
-        m.closeSubpath()
-        return m
-    }
-
-    /// Finne: zwei kompakte, nach hinten gepfeilte Flügel am Pfeilende (links unten)
-    static func fletching(unit u: CGFloat, shift: CGFloat = 0) -> CGPath {
-        let e = along(tail, -shift)
-        let m = CGMutablePath()
-        for side: CGFloat in [1, -1] {
-            let pts = [along(e, finLength), along(e, finLength * 0.5, side * finSpan),
-                       along(e, -0.05, side * finSpan), along(e, 0.6)]
-            m.addLines(between: pts.map { CGPoint(x: $0.x * u, y: $0.y * u) })
-            m.closeSubpath()
-        }
-        return m
-    }
-
-    /// Ganzer Pfeil (Finne + Schaft + Spitze) als eine Fläche: halbtransparente Geister zeigen keine Überlappungen
-    static func arrow(unit u: CGFloat, shift: CGFloat = 0, shaftWidth w: CGFloat = 1.6) -> CGPath {
-        let (a, b) = shaft(unit: u, shift: shift)
-        let line = CGMutablePath(); line.move(to: a); line.addLine(to: b)
-        return line.copy(strokingWithWidth: w * u, lineCap: .butt, lineJoin: .miter, miterLimit: 4)
-            .union(head(unit: u, shift: shift)).union(fletching(unit: u, shift: shift))
-    }
-
-    /// AppKit/CG (Menüleiste): Pfeil mit Freistellung um den Apfel, dann Apfel + Stiel. Koordinaten oben-links (flipped).
-    static func draw(in ctx: CGContext, unit u: CGFloat, ink: CGColor, apple appleColor: CGColor) {
-        ctx.saveGState()
-        ctx.beginTransparencyLayer(auxiliaryInfo: nil)
-        ctx.setStrokeColor(ink); ctx.setFillColor(ink)
-        ctx.addPath(arrow(unit: u)); ctx.fillPath()
-        // Freistellung: Apfel + 1,3 pt Rand aus dem Pfeil ausstanzen (nur in dieser Ebene)
-        ctx.setBlendMode(.clear)
-        ctx.addPath(apple(unit: u)); ctx.fillPath()
-        ctx.setLineWidth(2.6 * u); ctx.addPath(apple(unit: u)); ctx.strokePath()
-        ctx.setBlendMode(.normal)
-        ctx.setFillColor(appleColor); ctx.addPath(apple(unit: u)); ctx.fillPath()
-        ctx.setLineCap(.round)
-        ctx.setStrokeColor(ink); ctx.setLineWidth(1.6 * u); ctx.addPath(stem(unit: u)); ctx.strokePath()
-        ctx.endTransparencyLayer()
-        ctx.restoreGState()
-    }
-}
-
-extension TellMark {
-    /// Kalter Zustand (Menüleiste in Ruhe, Tell schläft): nur Umriss von Apfel und Stiel, Pfeil schlanker.
-    static func drawOutline(in ctx: CGContext, unit u: CGFloat, ink: CGColor) {
-        ctx.saveGState()
-        ctx.beginTransparencyLayer(auxiliaryInfo: nil)
-        ctx.setStrokeColor(ink); ctx.setFillColor(ink)
-        ctx.addPath(arrow(unit: u, shaftWidth: 1.4)); ctx.fillPath()
-        ctx.setBlendMode(.clear)
-        ctx.addPath(apple(unit: u)); ctx.fillPath()
-        ctx.setLineWidth(2.6 * u); ctx.addPath(apple(unit: u)); ctx.strokePath()
-        ctx.setBlendMode(.normal)
-        ctx.setLineCap(.round)
-        ctx.setLineWidth(1.25 * u); ctx.addPath(apple(unit: u)); ctx.strokePath()
-        ctx.setLineWidth(1.6 * u); ctx.addPath(stem(unit: u)); ctx.strokePath()
-        ctx.endTransparencyLayer()
-        ctx.restoreGState()
-    }
-}
 
 /// Zustände des Tell-Apfels (T1, D-008, D-009): **Der Apfel ist der Zustand.** Ein Zeichen trägt jeden Zustand auf
 /// jeder Fläche (Menüleiste, Diktat-Pille, App-Shot-Pille, Meeting-Kopf, Call-Hinweis). Kein roter Punkt, kein
@@ -142,7 +196,7 @@ extension TellMark {
 enum TellMarkState: Equatable, Sendable {
     /// Umriss, Elfenbein 45 %: Tell schläft, Mikro kalt
     case cold
-    /// gefüllt Elfenbein, Pfeil 1,5 Einheiten zurückgezogen (Bogen gespannt): Taste unten, noch kein echtes Audio
+    /// Gefüllt in Schriftfarbe. Taste unten, noch kein echtes Audio.
     case ready
     /// Vermilion, füllt sich in 120 ms von unten, atmet mit dem geglätteten Pegel (1,00 bis 1,06): Audio kommt an
     case listening
@@ -174,9 +228,6 @@ struct TellStateMark: View {
     @Environment(\.pillClock) private var clock
     @Environment(\.colorScheme) private var scheme
 
-    /// Pfeil im gespannten Zustand (Glyph-Einheiten zurück entlang der Flugrichtung); so weit, dass die Spitze ganz
-    /// sichtbar bleibt und die Finne sichtbar nach hinten wandert
-    nonisolated static let drawBack: CGFloat = 1.5
     nonisolated static func breath(_ level: Float) -> CGFloat { 1 + 0.06 * CGFloat(min(1, max(0, level))) }
 
     private var ink: Color {
@@ -188,7 +239,8 @@ struct TellStateMark: View {
         Group {
             switch state {
             case .hit:
-                if let clock { TellHitCanvas(t: clock, size: size) } else { TellHitPlayer(size: size) }
+                // Treffer: Apfel in Signal-Vermilion, Pfeil/Ring in der Schriftfarbe der Fläche (nie Elfenbein auf hellem Glas)
+                if let clock { TellHitCanvas(t: clock, size: size, ink: ink, apple: DS.vermilion) } else { TellHitPlayer(size: size, ink: ink, apple: DS.vermilion) }
             default:
                 TellMarkCanvas(fill: state == .listening ? 1 : 0,
                                cold: state == .cold, ink: ink, size: size,
@@ -208,13 +260,15 @@ struct TellStateMark: View {
 /// Nach `TellHitCanvas.duration` hält die TimelineView an (kein 60-fps-Neuzeichnen des Endbilds).
 struct TellHitPlayer: View {
     var size: CGFloat = 16
+    var ink: Color = DS.markIvory
+    var apple: Color? = nil
     @State private var start: Date?
     @State private var finished = false
     var body: some View {
         let still = DS.reducedMotion || start == nil || finished
         TimelineView(.animation(minimumInterval: 1 / 60, paused: still)) { tl in
             let t = still ? 2 : tl.date.timeIntervalSince(start ?? tl.date)
-            TellHitCanvas(t: min(2, t), size: size)
+            TellHitCanvas(t: min(2, t), size: size, ink: ink, apple: apple)
         }
         .onAppear { if !DS.reducedMotion { finished = false; start = Date() } }
         .task(id: start) {
@@ -239,7 +293,7 @@ struct TellMarkCanvas: View, Animatable {
     /// Dauer des Glanz-Durchlaufs (s)
     nonisolated static let sheenDuration: Double = 0.7
 
-    /// Rand der Zeichenfläche in Glyph-Einheiten (≥ `TellStateMark.drawBack` + Finne)
+    /// Rand der Zeichenfläche in Glyph-Einheiten.
     private static let pad: CGFloat = 4
 
     nonisolated var animatableData: Double {
@@ -257,7 +311,7 @@ struct TellMarkCanvas: View, Animatable {
                 let p = tl.date.timeIntervalSince(start) / Self.sheenDuration
                 return p <= 1 ? p : nil
             }()
-            // Zeichenfläche ragt über die Layout-Box hinaus: der gespannte Pfeil (`.ready`) wird nie abgeschnitten
+            // Die Welle darf beim Einblenden über die Box hinausragen.
             Color.clear.frame(width: size, height: size)
                 .overlay(alignment: .topLeading) {
                     Canvas { ctx, _ in
@@ -291,26 +345,25 @@ struct TellMarkCanvas: View, Animatable {
         }
         let apple = Path(TellMark.apple(unit: u))
         let box = apple.boundingRect
-        let back = cold ? 0 : TellStateMark.drawBack
-        // Pfeil (Freistellung um den Apfel wie in der Menüleiste)
-        var a = ctx
-        a.clip(to: apple, options: .inverse)
-        a.clip(to: apple.strokedPath(StrokeStyle(lineWidth: 2.6 * u)), options: .inverse)
-        let arrowInk = cold ? ink.opacity(0.45) : ink
-        a.fill(Path(TellMark.arrow(unit: u, shift: back, shaftWidth: cold ? 1.3 : 1.6)), with: .color(arrowInk))
+        var arrow = ctx
+        arrow.clip(to: Path(TellMark.window(unit: u)))
+        let tone = cold ? ink.opacity(0.45) : ink
+        arrow.fill(Path(TellMark.arrow(unit: u)), with: .color(tone), style: FillStyle(eoFill: true))
+        ctx.fill(Path(TellMark.stem(unit: u)), with: .color(tone))
         if cold {
-            ctx.stroke(apple, with: .color(ink.opacity(0.45)), lineWidth: 1.2 * u)
+            ctx.stroke(Path(TellMark.contour(unit: u)), with: .color(tone), lineWidth: TellMark.stroke(unit: u))
         } else {
-            ctx.fill(apple, with: .color(ink))
+            var mono = apple
+            mono.addPath(Path(TellMark.glint(unit: u)))
+            ctx.fill(mono, with: .color(ink), style: FillStyle(eoFill: true))
             if fill > 0 {
                 var v = ctx
                 let h = box.height * CGFloat(min(1, fill))
                 v.clip(to: Path(CGRect(x: box.minX - u, y: box.maxY - h, width: box.width + 2 * u, height: h + u)))
                 v.fill(apple, with: .color(DS.vermilion))
+                v.fill(Path(TellMark.glint(unit: u)), with: .color(Color(cgColor: TellMark.light)))
             }
         }
-        ctx.stroke(Path(TellMark.stem(unit: u)), with: .color(cold ? ink.opacity(0.45) : (fill > 0.5 ? DS.markIvory : ink)),
-                   style: StrokeStyle(lineWidth: 1.6 * u, lineCap: .round))
     }
 }
 
@@ -320,6 +373,7 @@ struct TellMarkCanvas: View, Animatable {
 /// Reduced Motion, feste Render-Uhr oder Offscreen-Render (kein onAppear): Endzustand.
 /// Nach `TellHitCanvas.duration` hält die TimelineView an: das Endbild bleibt stehen, nichts zeichnet mit 60 fps weiter.
 struct TellHitDone: View {
+    @Environment(\.glassPill) private var glass
     var label: String = "Eingefügt"
     var font: Font = DS.pillFont
     var spacing: CGFloat = DS.pillSpacing
@@ -329,16 +383,24 @@ struct TellHitDone: View {
     @Environment(\.pillClock) private var clock
 
     var body: some View {
+        if glass {
+            HStack(spacing: spacing) {
+                TellLogo(size: size, accent: true)
+                Text(label).font(font).foregroundStyle(.primary)
+            }
+        } else {
+            legacy
+        }
+    }
+
+    @ViewBuilder private var legacy: some View {
         let still = DS.reducedMotion || clock != nil || start == nil || finished
         TimelineView(.animation(minimumInterval: 1 / 60, paused: still)) { tl in
             let t = clock ?? (still ? 2 : tl.date.timeIntervalSince(start ?? tl.date))
-            let p = min(1, max(0, (t - TellHitCanvas.impact + 0.04) / 0.22))
-            let e = 1 - pow(1 - p, 3)
             HStack(spacing: spacing) {
-                TellHitCanvas(t: t, size: size)
+                TellHitCanvas(t: t, size: size, apple: DS.vermilion)
+                // 0 ms Textfreigabe: die Bestätigung steht sofort, der Pfeil trifft daneben ein.
                 Text(label).font(font).foregroundStyle(.white)
-                    .opacity(e).offset(x: CGFloat(1 - e) * -8)
-                    .blur(radius: CGFloat(1 - e) * 2)
             }
         }
         .onAppear { if !DS.reducedMotion && clock == nil { finished = false; start = Date() } }
@@ -364,9 +426,12 @@ struct TellHitCanvas: View {
     var size: CGFloat = 16
     /// ruhendes Signet (noch kein Audio): Apfel in gedämpftem Platin, kein Pfeil, kein Treffer
     var dormant = false
-    nonisolated static let impact = 0.24
-    /// Gesamtdauer der Animation (s): Text ist bei 0,42 s da, Ring-Puls bei 0,62 s, Spritzer bei 0,66 s fertig; das
-    /// Nachfedern des Apfels (exp(−6,5·w)) liegt bei 1,2 s unter 0,3 %. Danach zeigen die Player das Endbild (t = 2).
+    var ink: Color = DS.markIvory
+    /// Füllung des Apfels; nil = `ink`. Der Treffer nutzt Signal-Vermilion, damit er auf jeder Fläche klar steht.
+    var apple: Color? = nil
+    /// Treffer sitzt nach 60 ms, die sichtbare Bestätigung schließt in 150 ms ab (`DS.Motion.hitDuration`).
+    nonisolated static let impact = 0.06
+    /// Gesamtdauer des weichen Nachfederns (s), falls die Pille stehen bleibt; im Alltag blendet sie nach 150 ms aus.
     nonisolated static let duration: Double = 1.2
     /// Luft nach `duration`, bevor die TimelineView anhält
     nonisolated static let settleMargin: Double = 0.05
@@ -394,10 +459,8 @@ struct TellHitCanvas: View {
     private func draw(_ ctx: inout GraphicsContext, u: CGFloat) {
         ctx.translateBy(x: Self.padL * u, y: Self.padV * u)
         if dormant {
-            let apple = Path(TellMark.apple(unit: u))
-            ctx.fill(apple, with: .color(Color(white: 0.86).opacity(0.30)))
-            ctx.stroke(apple, with: .color(.white.opacity(0.28)), lineWidth: 0.6 * u)
-            ctx.stroke(Path(TellMark.stem(unit: u)), with: .color(.white.opacity(0.42)), style: StrokeStyle(lineWidth: 1.6 * u, lineCap: .round))
+            ctx.stroke(Path(TellMark.contour(unit: u)), with: .color(ink.opacity(0.45)), lineWidth: TellMark.stroke(unit: u))
+            ctx.fill(Path(TellMark.stem(unit: u)), with: .color(ink.opacity(0.45)))
             return
         }
         let T = Self.impact
@@ -414,10 +477,9 @@ struct TellHitCanvas: View {
         func arrow(_ g: GraphicsContext, shift s: CGFloat, alpha: Double) {
             var a = g
             a.opacity = alpha
-            a.clip(to: applePath, options: .inverse)
-            a.clip(to: applePath.strokedPath(StrokeStyle(lineWidth: 2.6 * u)), options: .inverse)
+            a.clip(to: Path(TellMark.window(unit: u)))
             a.translateBy(x: c.midX, y: c.midY); a.rotate(by: .degrees(twang)); a.translateBy(x: -c.midX, y: -c.midY)
-            a.fill(Path(TellMark.arrow(unit: u, shift: s)), with: .color(DS.markIvory))
+            a.fill(Path(TellMark.arrow(unit: u, shift: s)), with: .color(ink), style: FillStyle(eoFill: true))
         }
         if t > 0 {
             if fly < 1 {   // Bewegungsspur: zwei Geister hinter dem Pfeil
@@ -431,7 +493,7 @@ struct TellHitCanvas: View {
         if hit > 0 && rp < 1 {
             let r = (7 + 5.5 * (1 - pow(1 - rp, 3))) * u
             ctx.stroke(Path(ellipseIn: CGRect(x: c.midX - r, y: c.midY - r, width: 2 * r, height: 2 * r)),
-                       with: .color(DS.markIvory.opacity(0.75 * (1 - rp))), lineWidth: 1.1 * u * (1 - rp) + 0.3)
+                       with: .color(ink.opacity(0.75 * (1 - rp))), lineWidth: 1.1 * u * (1 - rp) + 0.3)
         }
         // Saftspritzer am Austritt (oben rechts)
         let dp = min(1, max(0, w / 0.42))
@@ -442,7 +504,7 @@ struct TellHitCanvas: View {
                 let x = exit.x + vx * 26 * u * tt, y = exit.y + vy * 26 * u * tt + 40 * u * tt * tt
                 let rr = r * u * CGFloat(1 - dp)
                 ctx.fill(Path(ellipseIn: CGRect(x: x - rr, y: y - rr, width: 2 * rr, height: 2 * rr)),
-                         with: .color(DS.markIvory.opacity(1 - dp * dp)))
+                         with: .color(ink.opacity(1 - dp * dp)))
             }
         }
         // Apfel: kurzes Anwachsen beim Erscheinen, Stauchung + Nachfedern beim Treffer
@@ -454,7 +516,11 @@ struct TellHitCanvas: View {
         apple.rotate(by: .degrees(-10 * wobble))
         apple.scaleBy(x: appear * (1 + 0.12 * decay), y: appear * (1 - 0.10 * decay))
         apple.translateBy(x: -c.midX, y: -c.maxY)
-        apple.fill(applePath, with: .color(DS.markIvory))
-        apple.stroke(Path(TellMark.stem(unit: u)), with: .color(DS.markIvory), style: StrokeStyle(lineWidth: 1.6 * u, lineCap: .round))
+        var body = applePath
+        body.addPath(Path(TellMark.glint(unit: u)))
+        apple.fill(body, with: .color(self.apple ?? ink), style: FillStyle(eoFill: true))
+        apple.fill(Path(TellMark.stem(unit: u)), with: .color(ink))
     }
 }
+
+#endif

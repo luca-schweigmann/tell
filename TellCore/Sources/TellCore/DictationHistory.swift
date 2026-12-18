@@ -79,13 +79,17 @@ public final class DictationHistory: @unchecked Sendable {
     }
 
     /// Ein Diktat endgültig löschen (Text wird dank `secure_delete` in der Datei genullt). true = es gab die Zeile.
+    /// Bei WAL wird anschließend gecheckpointet und die WAL gekürzt, damit auch alte Seitenabbilder mit dem
+    /// Klartext nicht in `-wal` liegen bleiben.
     @discardableResult
     public func delete(id: Int) -> Bool {
         withDB { db in
             guard let st = Self.prepare(db, "delete from dictations where id=?") else { return false }
-            defer { sqlite3_finalize(st) }
             sqlite3_bind_int64(st, 1, sqlite3_int64(id))
-            return sqlite3_step(st) == SQLITE_DONE && sqlite3_changes(db) == 1
+            let deleted = sqlite3_step(st) == SQLITE_DONE && sqlite3_changes(db) == 1
+            sqlite3_finalize(st)
+            if deleted { sqlite3_exec(db, "PRAGMA wal_checkpoint(TRUNCATE)", nil, nil, nil) }
+            return deleted
         } ?? false
     }
 
@@ -147,13 +151,16 @@ public final class DictationHistory: @unchecked Sendable {
                 NSLog("Tell: Verlauf nicht lesbar (%@)", path)
                 return nil
             }
+            // Vor WAL/erster Tabellenanlage 0600 setzen, damit auch -wal/-shm im selben Modus entstehen.
+            if fresh { chmod(path, 0o600) }
             sqlite3_busy_timeout(handle, 2000)
-            // wie `tell.db`: gelöschte Diktate werden in freien Seiten genullt, nicht nur ausgehängt
-            guard sqlite3_exec(handle, "PRAGMA secure_delete = ON", nil, nil, nil) == SQLITE_OK else { sqlite3_close_v2(handle); return nil }
+            // wie `tell.db`: WAL + synchronous=NORMAL (schnelle crash-sichere Commits), temp_store=MEMORY,
+            // gelöschte Diktate werden in freien Seiten genullt statt nur ausgehängt
+            guard sqlite3_exec(handle, "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA temp_store = MEMORY; PRAGMA secure_delete = ON", nil, nil, nil) == SQLITE_OK else { sqlite3_close_v2(handle); return nil }
             let create = "create table if not exists dictations (id integer primary key, ts real, app text, mode text, raw text, "
                 + "text text, corrected text, stt_ms real, polish_ms real)"
             guard sqlite3_exec(handle, create, nil, nil, nil) == SQLITE_OK else { sqlite3_close_v2(handle); return nil }
-            if fresh { chmod(path, 0o600) }
+            if fresh { for suffix in ["", "-wal", "-shm"] { chmod(path + suffix, 0o600) } }
             db = handle
             openedPath = path
         }

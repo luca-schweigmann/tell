@@ -134,14 +134,14 @@ extension FullKeyboardEngine {
     func smartened(_ text: String, after previous: Character?? = .none) -> String {
         guard smartQuotes else { return text }
         let before = previous ?? target.documentContextBeforeInput?.last
-        return SmartPunctuation.curled(text, after: before, quotes: SmartQuotes.forLanguage(layoutLanguage ?? language))
+        return SmartPunctuation.curled(text, after: before, quotes: SmartQuotes.forLanguage(language))
     }
 
     /// The strip's words as they'd go in: with smart quotes, an apostrophe shows as ’ ("I’m"),
     /// as on Apple's strip.
     func displayed(_ suggestions: [KeyboardSuggestion]) -> [KeyboardSuggestion] {
         guard smartQuotes, suggestions.contains(where: { $0.displayText.contains("'") }) else { return suggestions }
-        let quotes = SmartQuotes.forLanguage(layoutLanguage ?? language)
+        let quotes = SmartQuotes.forLanguage(language)
         return suggestions.map {
             guard $0.kind != .emoji, $0.displayText.contains("'") else { return $0 }
             return KeyboardSuggestion(displayText: SmartPunctuation.curled($0.displayText, after: nil, quotes: quotes), replacement: $0.replacement, kind: $0.kind)

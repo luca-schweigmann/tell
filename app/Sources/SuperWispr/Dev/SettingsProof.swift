@@ -13,13 +13,13 @@ import TellMeetings
 @MainActor
 enum SettingsProof {
     struct Result: Codable, Equatable {
-        /// Anzeige der Zeile, nil = Zeile gerade nicht sichtbar (hängt an einem anderen Schalter)
+        /// Schalterzustand, nil = Zeile gerade nicht sichtbar (hängt an einem anderen Schalter)
         var shown: Bool?
         /// Wirkung beim Verbraucher, frisch gelesen
         var works: Bool
     }
 
-    static let programPrefix = "tell-proof-"
+    nonisolated static let programPrefix = "tell-proof-"
 
     enum Place { case tab(SettingsTab), topic(AdvancedTopic) }
 
@@ -41,6 +41,7 @@ enum SettingsProof {
         Switch(title: "Diktate auch kopieren", place: .tab(.dictation)) { DictationDelivery($0.settings, deviceOnly: false).keepInClipboard },
         Switch(title: "Neue Videos nur auf diesem Mac", place: .tab(.capture)) { _ in ClipOptions().profile.isLocalOnly },
         Switch(title: "Neue Meetings nur auf diesem Mac", place: .tab(.capture)) { $0.meetings.profile.isLocalOnly },
+        Switch(title: "Diktate nicht im Meeting mitschreiben", place: .tab(.capture)) { $0.settings.leaveDictationOutOfMeetings },
         Switch(title: AgentsPage.title, place: .tab(.agents)) { _ in AgentAccessStore().load().enabled },
         Switch(title: "Diktate", place: .tab(.agents)) { _ in history(appShot: false) },
         Switch(title: "Meetings", place: .tab(.agents)) { _ in level(.meetings) },
@@ -53,8 +54,13 @@ enum SettingsProof {
         Switch(title: "AirPods-Ton schützen", place: .topic(.recognition)) { _ in AudioDevices.avoidBluetooth },
         Switch(title: "Bild mitschicken", place: .topic(.capture)) { $0.settings.t3ScreenshotDefault },
         Switch(title: "Beim Sprechen zeichnen", place: .topic(.capture)) { $0.settings.t3DrawEnabled },
-        Switch(title: "Markierte Stelle vergrößert anhängen", place: .topic(.capture)) { shot($0.settings).zoomPath != nil },
-        Switch(title: "Mauszeiger markieren", place: .topic(.capture)) { shot($0.settings, plain: true).pngData != bare },
+        Switch(title: "Markierte Stelle vergrößert anhängen", place: .topic(.capture)) {
+            shot($0.settings).contains { $0.name.hasPrefix("Bild-1-Ausschnitte.") && !$0.data.isEmpty }
+        },
+        Switch(title: "Mauszeiger markieren", place: .topic(.capture)) {
+            guard let bare, let image = shot($0.settings, plain: true).first?.data else { return false }
+            return !image.isEmpty && image != bare
+        },
         Switch(title: "Adresse und Datei mitschicken", place: .topic(.capture)) { $0.settings.t3RichContext },
         Switch(title: "Auf Klicks zoomen", place: .topic(.capture)) { _ in ClipOptions().autoZoom },
         Switch(title: "In der Menüleiste zeigen", place: .topic(.look)) { $0.settings.showMenuBarIcon },
@@ -158,7 +164,7 @@ enum SettingsProof {
         if let id = history.record(app: "org.test.app", mode: "appshot", raw: "Fenster Birke", text: "Fenster Birke", sttMs: nil, polishMs: nil, ts: now),
            let row = history.row(id: id) { try? AgentPrivacyStore().update { $0.appShots[row.id] = row.ts } }
         _ = LocalGlossaryStore.shared.addTerm("Birkenhof")
-        // Die Zeile gibt es nur, wenn jemand den Schutz früher ausgeschaltet hat; ist er wieder an, verschwindet sie
+        // Ausgangszustand für den Schaltertest: Schutz aus, wird in der „an“-Phase wieder eingeschaltet
         Settings.shared.avoidBluetoothMic = false
     }
 
@@ -184,24 +190,21 @@ enum SettingsProof {
         return actions.contains(.stop(send: true))
     }
 
-    private static let bare = shot(zoom: false, cursor: false, plain: true).pngData
-    private static func shot(_ s: Settings, plain: Bool = false) -> AppShotPipeline.Output {
+    private static let bare = shot(zoom: false, cursor: false, plain: true).first?.data
+    private static func shot(_ s: Settings, plain: Bool = false) -> [AppShotRender.File] {
         shot(zoom: plain ? false : s.t3AutoZoom, cursor: s.t3CursorMarker, plain: plain)
     }
 
-    private static func shot(zoom: Bool, cursor: Bool, plain: Bool) -> AppShotPipeline.Output {
+    private static func shot(zoom: Bool, cursor: Bool, plain: Bool) -> [AppShotRender.File] {
         let bounds = CGRect(x: 0, y: 0, width: 800, height: 600)
-        let url = SuperWisprHome.url.appendingPathComponent("proof-\(UUID().uuidString).png")
         guard let ctx = CGContext(data: nil, width: 1_600, height: 1_200, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
                                   bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return .init() }
         ctx.setFillColor(CGColor(gray: 0.9, alpha: 1)); ctx.fill(CGRect(x: 0, y: 0, width: 1_600, height: 1_200))
-        guard let image = ctx.makeImage(), AppShotComposer.encodePNG(image, to: url) != nil else { return .init() }
+        guard let image = ctx.makeImage() else { return [] }
         var drawing = AppShotDrawing()
         if !plain { drawing.marks = [.rect(CGRect(x: 100, y: 100, width: 60, height: 40))] }
-        let out = AppShotPipeline.process(frames: [.init(url: url, bounds: bounds, drawing: drawing, mouseCG: CGPoint(x: 200, y: 150))],
-                                          autoZoom: zoom, drawCursor: cursor)
-        AppShotPipeline.discard(out)
-        return out
+        return AppShotRender.files(number: 1, base: image, bounds: bounds, drawing: drawing,
+                                   mouse: cursor ? CGPoint(x: 200, y: 150) : nil, zoom: zoom)
     }
 }
 #endif

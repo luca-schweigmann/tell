@@ -35,13 +35,12 @@ struct VideosPane: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            PageHeader(title: MainSection.videos.title, subtitle: subtitle) {
-                Button(state.videoActivity.actionTitle) { state.onVideo() }
-                    .buttonStyle(TellPrimaryButtonStyle())
+            PageHeader(title: MainSection.videos.title) {
+                PagePrimaryAction(title: state.videoActivity.actionTitle) { state.onVideo() }
                     .fixedSize()
                     .disabled(state.videoActivity == .preparing)
                     .keyboardShortcut("n", modifiers: .command)
-                    .help("Bildschirm, Kamera und Stimme aufnehmen (⌘N)")
+                    .help(actionHelp)
             }
             if clips.isEmpty { emptyState } else { list }
         }
@@ -50,9 +49,10 @@ struct VideosPane: View {
         .onChange(of: state.videoHighlight) { _, id in reload(); reveal(id) }
     }
 
-    private var subtitle: String {
-        guard let t = settings.triggers.video else { return "Bildschirm, Kamera und Stimme" }
-        return "\(t.title) startet und stoppt"
+    private var actionHelp: String {
+        let action = state.videoActivity.actionTitle + " (⌘N)"
+        guard let trigger = settings.triggers.video else { return action }
+        return "\(action)\n\(trigger.title) startet und stoppt"
     }
 
     @ViewBuilder private var emptyState: some View {

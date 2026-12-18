@@ -1,12 +1,12 @@
 import Foundation
 
-/// Settings › Dictation › Speech model in keyboard, in the App Group so the keyboard reads it. On unless
-/// the person turned it off. While it's on, the keyboard's own dictation transcribes with Hex's
-/// speech model (Parakeet V2 for English, Parakeet Ultra where Settings › Dictation › Model: Multilingual
-/// dictates) on the Neural Engine, without opening Hex, once the files are in the App Group and
-/// the keyboard has compiled the model. Whenever that isn't so, or isn't safe, it uses Apple's
-/// speech recognition exactly as with the switch off. Hex downloads the model by itself only
-/// where the keyboard can use it (`KeyboardParakeetDownload.hold`).
+/// Settings › Dictation › Offline-Modell: the keyboard's optional on-device speech model, in the
+/// App Group so the keyboard reads it. Off by default on every iPhone: Apple Speech single-pass
+/// stays the standard. Only when the person explicitly picks the multilingual model does the
+/// keyboard load and use Parakeet (V2 for English, Ultra where Multilingual dictates) on the
+/// Neural Engine. Whenever that isn't available, ready or safe, it uses Apple's speech
+/// recognition exactly as with the switch off. Hex downloads the model by itself only where the
+/// keyboard can use it (`KeyboardParakeetDownload.hold`).
 nonisolated struct KeyboardParakeetSettings {
     static let enabledKey = "experiments.keyboardParakeet"
     /// Route B (`D-021`) one-time migration marker: normalizes legacy Build-16 flag combinations
@@ -26,6 +26,9 @@ nonisolated struct KeyboardParakeetSettings {
     static let keyboardLimitKey = "experiments.keyboardParakeet.keyboardLimit"
     static let keyboardLimitNotification = "app.usetell.keyboardParakeet.keyboardLimit"
     static let launchArgument = "--experiment-keyboard-parakeet"
+    /// Rotated when the person toggles Parakeet or asks Try again; the keyboard's crash guard
+    /// (`KeyboardParakeetLoadGuard`) includes it so a reset grants fresh load attempts.
+    static let keyboardResetKey = "experiments.keyboardParakeet.keyboardReset"
 
     /// What the keyboard did with the model, written by the keyboard.
     enum KeyboardState: String {
@@ -56,12 +59,19 @@ nonisolated struct KeyboardParakeetSettings {
         self.defaults = defaults
     }
 
+    var keyboardReset: String { defaults?.string(forKey: Self.keyboardResetKey) ?? "" }
+
     /// Route B (`D-021`): OFF by default on fresh installs so every user starts immediately on
     /// Apple `SpeechAnalyzer` (0 MB download, ~111 ms, 0 Jetsam risk). Enabled only when the user
     /// explicitly turns on "Präzise · Denglisch" on a ≥ 8 GB iPhone.
     var isEnabled: Bool {
         get { defaults?.object(forKey: Self.enabledKey) as? Bool ?? false }
-        nonmutating set { defaults?.set(newValue, forKey: Self.enabledKey) }
+        nonmutating set {
+            if newValue != isEnabled {
+                defaults?.set(UUID().uuidString, forKey: Self.keyboardResetKey)
+            }
+            defaults?.set(newValue, forKey: Self.enabledKey)
+        }
     }
 
     /// What the switch shows: on where the iPhone has the memory and the person didn't turn it off.
@@ -108,7 +118,12 @@ nonisolated struct KeyboardParakeetSettings {
 
     var purgesCompiled: Bool {
         get { defaults?.bool(forKey: Self.purgeCompiledKey) == true }
-        nonmutating set { defaults?.set(newValue, forKey: Self.purgeCompiledKey) }
+        nonmutating set {
+            if newValue && !purgesCompiled {
+                defaults?.set(UUID().uuidString, forKey: Self.keyboardResetKey)
+            }
+            defaults?.set(newValue, forKey: Self.purgeCompiledKey)
+        }
     }
 
     /// Whether `keyboardState` is about the multilingual model rather than English's.

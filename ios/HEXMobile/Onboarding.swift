@@ -1,950 +1,1108 @@
 import SwiftUI
 import UIKit
 
-/// Where the speech model stands, as onboarding shows it.
-struct OnboardingModel: Equatable {
-    enum Stage: Equatable {
-        case starting
-        case downloading(Double)
-        case ready
-        case failed(String)
-    }
-
-    var stage: Stage
-    /// The language it's for, in Hex's interface language ("English").
-    var language: String
-    /// What Hex's own model is doing ("Optimizing for this iPhone, about a minute"), while it
-    /// prepares.
-    var detail: String?
-    /// Whether Hex downloads a model for it: not for Apple's on-device recognizer before iOS 26,
-    /// which only needs Speech Recognition allowed.
-    var downloads = true
-    /// Whether the keyboard has its own Apple speech model ready, apart from Hex's: where Hex
-    /// dictates with its own model (Parakeet), the keyboard still dictates with Apple's speech
-    /// recognition if only Hex's download failed. Where Hex dictates with Apple's, the
-    /// keyboard follows it (`.followsApp`), and without that model nothing dictates.
-    var keyboardDictates = false
-
-    var isReady: Bool { stage == .ready }
-
-    var isFailed: Bool {
-        if case .failed = stage { return true }
-        return false
-    }
-
-    var fraction: Double {
-        switch stage {
-        case .downloading(let fraction): fraction
-        case .ready: 1
-        default: 0
-        }
-    }
-
-    /// Hex's own model and the one the Hex key dictates with (KeyboardSpeechPreparation): ready
-    /// only once both are, so Ready means the Hex key works in other apps.
-    @MainActor
-    init(dictation: DictationController, keyboard: KeyboardSpeechPreparation) {
-        let app: Stage
-        if dictation.isModelReady {
-            app = .ready
-        } else {
-            switch dictation.phase {
-            case .preparingModel:
-                app = .downloading(dictation.modelPreparation.fractionCompleted)
-                detail = dictation.modelPreparation.detail
-            case .failed(let message): app = .failed(message)
-            default: app = .starting
-            }
-        }
-        let keys: Stage? = switch keyboard.state {
-        case .ready, .followsApp: keyboard.downloads ? .ready : nil
-        case .downloading(let fraction): .downloading(fraction)
-        case .failed(let message): .failed(message)
-        case .checking: .starting
-        }
-        stage = Self.combine(app, keys)
-        downloads = dictation.engineDownloads
-        keyboardDictates = keyboard.state == .ready
-        let id: String
-        if dictation.isModelReady {
-            id = dictation.transcriptionLanguageID
-        } else if dictation.engine == .parakeetV2 {
-            id = "en-US"
-        } else {
-            id = LanguageSettings().effectiveDictationLanguage ?? Locale.preferredLanguages.first ?? "en-US"
-        }
-        language = SpeechModelUnavailable.interfaceName(id)
-    }
-
-    init(stage: Stage, language: String, detail: String? = nil) {
-        self.stage = stage
-        self.language = language
-        self.detail = detail
-    }
-
-    /// One stage for two downloads: a failure first, then ready only when both are, else the
-    /// two fractions averaged (a ready one counts as whole). No "b": the keyboard has nothing
-    /// to download.
-    static func combine(_ a: Stage, _ b: Stage?) -> Stage {
-        guard let b else { return a }
-        if case .failed = a { return a }
-        if case .failed = b { return b }
-        if a == .ready, b == .ready { return .ready }
-        if a == .starting, b == .starting { return .starting }
-        func fraction(_ stage: Stage) -> Double {
-            switch stage {
-            case .ready: 1
-            case .downloading(let value): value
-            default: 0
-            }
-        }
-        return .downloading((fraction(a) + fraction(b)) / 2)
-    }
-}
-
+/// Tell's 3-step iOS 27 Liquid Glass onboarding: speak, keyboard, practice. „Später“ always ends it.
+/// Zero blind splash delay, zero passive cartoons, zero blocking model-wait screens.
 struct OnboardingView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     let dictation: DictationController
     let monitor: KeyboardSetupMonitor
     let keyboardSpeech: KeyboardSpeechPreparation
-    @Binding var page: OnboardingPage?
-    /// Wörter, Sync and the setup snippet live in the companion store (`Wörter` tab).
+    @Binding var step: OnboardingStep?
     var companion: TellCompanionStore = .shared
-    /// Onboarding ended from the last page's overview: where to go next.
     var onOpen: (OnboardingDestination) -> Void = { _ in }
-    @Namespace private var pillSpace
-    @State private var tryText = OnboardingFixture.current == .tryDone ? "On my way, see you at ten." : ""
-    @State private var fixtureModel: OnboardingModel? = OnboardingView.initialFixtureModel
 
-    private static var initialFixtureModel: OnboardingModel? {
-        guard let fixture = OnboardingFixture.current else { return nil }
-        let english = SpeechModelUnavailable.interfaceName("en-US")
-        if fixture == .failed {
-            var model = OnboardingModel(
-                stage: .failed(String(localized: "Tell couldn't download the speech model. Check your connection and try again.")),
-                language: english
-            )
-            // `--keyboard-dictates`: only Hex's own model failed, the keyboard has Apple's.
-            model.keyboardDictates = ProcessInfo.processInfo.arguments.contains("--keyboard-dictates")
-            return model
-        }
-        if let fraction = fixture.modelFraction {
-            return OnboardingModel(
-                stage: .downloading(fraction),
-                language: english,
-                detail: String(localized: "Downloading the speech model")
-            )
-        }
-        return OnboardingModel(stage: .ready, language: english)
-    }
+    @State private var machine: OnboardingStateMachine
 
-    private var model: OnboardingModel {
-        fixtureModel ?? OnboardingModel(dictation: dictation, keyboard: keyboardSpeech)
+    init(
+        dictation: DictationController,
+        monitor: KeyboardSetupMonitor,
+        keyboardSpeech: KeyboardSpeechPreparation,
+        step: Binding<OnboardingStep?>,
+        companion: TellCompanionStore = .shared,
+        onOpen: @escaping (OnboardingDestination) -> Void = { _ in }
+    ) {
+        self.dictation = dictation
+        self.monitor = monitor
+        self.keyboardSpeech = keyboardSpeech
+        self._step = step
+        self.companion = companion
+        self.onOpen = onOpen
+
+        let initialStep = step.wrappedValue ?? .speak
+        let isTryDone = OnboardingFixture.current?.showsHit == true
+        let isTryOff = OnboardingFixture.current == .tryOff
+        let initial = OnboardingStateMachine(
+            initialStep: initialStep,
+            microphoneGranted: monitor.microphone == .granted,
+            microphoneDenied: monitor.microphone == .denied,
+            fullAccess: monitor.fullAccess,
+            practiceText: isTryDone ? String(localized: String.LocalizationValue(OnboardingCopy.suggestionSentenceKey)) : "",
+            practiceDictated: isTryDone,
+            practiceKeyboardShown: isTryDone,
+            practiceFullAccessTimedOut: isTryOff
+        )
+        switch OnboardingFixture.current {
+        case .personal, .result, .demo, .preferences:
+            initial.completeFirstSpeak(transcript: String(localized: String.LocalizationValue(OnboardingCopy.personalSampleKey)))
+        case .transcribing: initial.beginTranscribing()
+        case .failed: initial.failFirstSpeak()
+        case .listening: initial.beginListening()
+        default: break
+        }
+        self._machine = State(initialValue: initial)
     }
 
     var body: some View {
         ZStack {
-            switch page {
-            case .setup?:
-                OnboardingSetupPage(model: model, onRetry: retryModel) { go(to: .demo) }
-                    .transition(pageTransition)
-            case .demo?:
-                OnboardingDemoPage(model: model) { go(to: .permissions) }
-                    .transition(pageTransition)
-            case .permissions?:
-                OnboardingPermissionsPage(monitor: monitor, model: model, onSkip: finish) {
-                    go(to: .preferences)
-                }
-                .transition(pageTransition)
-            case .preferences?:
-                OnboardingPreferencesPage(dictation: dictation, companion: companion, model: model) {
-                    go(to: .word)
-                }
-                .transition(pageTransition)
-            case .word?:
-                OnboardingWordPage(companion: companion, model: model, onNext: afterPersonalizing)
-                    .transition(pageTransition)
-            case .waiting?:
-                OnboardingWaitingPage(
-                    model: model,
-                    onRetry: retryModel,
-                    onWithoutModel: finish,
-                    onReady: { go(to: .practice) }
-                )
-                .transition(pageTransition)
-            case .practice?:
-                OnboardingPracticePage(monitor: monitor, model: model, text: $tryText) {
-                    go(to: .ready)
-                }
-                .transition(pageTransition)
-            case .ready?:
-                OnboardingReadyPage(
+            switch machine.step {
+            case .speak:
+                OnboardingSpeakScreen(
+                    machine: machine,
+                    dictation: dictation,
                     monitor: monitor,
-                    model: model,
-                    onRetry: retryModel,
-                    onTryAgain: { go(to: .practice) },
-                    onStart: finish,
-                    onOpen: { destination in
-                        finish()
-                        if let destination { onOpen(destination) }
+                    companion: companion,
+                    onContinue: advanceFromSpeak
+                )
+                .transition(stepTransition)
+
+            case .keyboard:
+                OnboardingKeyboardScreen(
+                    machine: machine,
+                    monitor: monitor,
+                    onLater: later,
+                    onConfirmed: {
+                        machine.advanceFromKeyboardConfirmed()
+                        syncBoundStep()
                     }
                 )
-                .transition(pageTransition)
-            case nil:
-                EmptyView()
+                .transition(stepTransition)
+
+            case .practice:
+                OnboardingPracticeScreen(
+                    machine: machine,
+                    monitor: monitor,
+                    companion: companion,
+                    onLater: later,
+                    onFinish: finish
+                )
+                .transition(stepTransition)
             }
         }
         .frame(maxWidth: 500)
+        .clipped()
         .padding(.horizontal, HexTheme.pageMargin)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .environment(\.onboardingPillSpace, reduceMotion ? nil : pillSpace)
+        .background {
+            if machine.step == .speak {
+                TellVoiceBackdrop().ignoresSafeArea()
+            }
+        }
         .task {
             while !Task.isCancelled {
                 monitor.refresh()
+                machine.syncMicrophoneStatus(
+                    granted: monitor.microphone == .granted,
+                    denied: monitor.microphone == .denied
+                )
                 try? await Task.sleep(for: .seconds(1))
             }
         }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .active {
-                monitor.refresh()
+            guard phase == .active else { return }
+            monitor.refresh()
+            machine.syncMicrophoneStatus(
+                granted: monitor.microphone == .granted,
+                denied: monitor.microphone == .denied
+            )
+            if machine.step == .keyboard {
+                machine.returnedFromSettingsOnKeyboard(keyboardAdded: monitor.keyboardAdded == true)
             }
         }
-        .task { await startModelDownload() }
-        .task { await runTour() }
-    }
-
-    /// The model starts downloading as onboarding opens, as on the desktop. Launch already
-    /// prepares a cached Parakeet or Apple Speech; this starts the Parakeet download that home's
-    /// Set up used to wait for, or, before iOS 26, gets Apple's on-device recognizer ready,
-    /// which asks for Speech Recognition here. A launch that found Parakeet ended mid-load
-    /// takes Apple's engine instead (SpeechEngineChoice), or stays failed where there's none.
-    private func startModelDownload() async {
-        guard !OnboardingFixture.isSnapshot else { return }
-        // Launch decides Apple Speech or Parakeet in a task of its own; let it answer first.
-        try? await Task.sleep(for: .milliseconds(600))
-        guard !Task.isCancelled, !dictation.isModelReady, dictation.phase == .modelRequired else { return }
-        dictation.prepareModel()
-    }
-
-    private func retryModel() {
-        guard !OnboardingFixture.isSnapshot else { return }
-        if !dictation.isModelReady {
-            dictation.prepareModel()
+        .onChange(of: shouldPrepareModel, initial: true) { _, shouldStart in
+            if shouldStart {
+                dictation.prepareModel()
+            }
         }
-        keyboardSpeech.start(retry: true) { dictation.engine }
+        .onChange(of: step) { _, externalStep in
+            if let externalStep, externalStep != machine.step {
+                withAnimation(reduceMotion ? HexMotion.reducedFade : OnboardingMotion.enter) {
+                    machine.move(to: externalStep)
+                }
+            }
+        }
+        .task { await runTourIfNeeded() }
     }
 
-    /// "onboarding-tour": steps through every page on the fixture timeline.
-    private func runTour() async {
+    /// Background on-device Apple Speech preparation runs quietly without ever blocking onboarding.
+    private var shouldPrepareModel: Bool {
+        guard !OnboardingFixture.isSnapshot,
+              scenePhase == .active,
+              dictation.engine != .undecided,
+              !dictation.isModelReady,
+              dictation.phase == .modelRequired
+        else {
+            return false
+        }
+        return dictation.engineDownloads || monitor.microphone == .granted
+    }
+
+    private var stepTransition: AnyTransition {
+        reduceMotion ? .identity : .push(from: .trailing).animation(OnboardingMotion.enter)
+    }
+
+    private func cancelActiveRecordingIfNeeded() {
+        if dictation.phase == .recording || dictation.phase == .requestingPermission {
+            dictation.cancelCurrentJob()
+        }
+    }
+
+    private func advanceFromSpeak() {
+        machine.advanceFromSpeak(
+            microphoneGranted: monitor.microphone == .granted,
+            keyboardReady: monitor.keyboardReady && monitor.fullAccess == .on
+        )
+        syncBoundStep()
+    }
+
+    /// One „Später“ on any step: straight to History, no extra page in between.
+    private func later() {
+        machine.later()
+        finish()
+    }
+
+    private func syncBoundStep() {
+        let target = machine.step
+        OnboardingProgress.save(target)
+        withAnimation(reduceMotion ? HexMotion.reducedFade : OnboardingMotion.enter) {
+            step = target
+        }
+    }
+
+    private func finish() {
+        cancelActiveRecordingIfNeeded()
+        OnboardingProgress.complete()
+        withAnimation(HexMotion.settleAnimation(reduceMotion: reduceMotion)) {
+            step = nil
+        }
+    }
+
+    private func runTourIfNeeded() async {
         guard OnboardingFixture.current == .tour else { return }
         typealias Tour = OnboardingFixture.Tour
         if Tour.start == nil {
             Tour.start = Date().addingTimeInterval(Tour.leadIn)
         }
-        let english = SpeechModelUnavailable.interfaceName("en-US")
         while !Task.isCancelled {
             let t = Tour.elapsed
             monitor.refresh()
-            fixtureModel = t < Tour.modelReady
-                ? OnboardingModel(stage: .downloading(min(0.97, 0.05 + 0.92 * max(0, t) / Tour.modelReady)), language: english)
-                : OnboardingModel(stage: .ready, language: english)
             if t >= Tour.done {
                 finish()
                 return
-            } else if t >= Tour.toReady, page == .practice {
-                go(to: .ready)
-            } else if t >= Tour.text, tryText.isEmpty {
-                tryText = "On my way, see you at ten."
-            } else if t >= Tour.toTry, page == .waiting {
-                go(to: .practice)
-            } else if t >= Tour.toWaiting, page == .permissions {
-                go(to: .waiting)
-            } else if t >= Tour.toPermissions, page == .demo {
-                go(to: .permissions)
-            } else if t >= Tour.toDemo, page == .setup {
-                go(to: .demo)
+            } else if t >= Tour.text, machine.step == .practice, !machine.practiceDictated {
+                machine.practiceText += " " + String(localized: String.LocalizationValue(OnboardingCopy.suggestionSentenceKey))
+                machine.notePracticeDictationInserted(resultID: "tour-\(UUID().uuidString)")
+            } else if t >= Tour.toPractice, machine.step == .keyboard {
+                machine.advanceFromKeyboardConfirmed()
+                syncBoundStep()
+            } else if t >= Tour.toPreferences, machine.step == .speak {
+                machine.advanceFromSpeak(microphoneGranted: true)
+                syncBoundStep()
             }
-            try? await Task.sleep(for: .milliseconds(33))
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+    }
+}
+
+// MARK: - Screen 1: "Sprich einfach."
+
+private struct OnboardingSpeakScreen: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.openURL) private var openURL
+
+    @Bindable var machine: OnboardingStateMachine
+    let dictation: DictationController
+    let monitor: KeyboardSetupMonitor
+    let companion: TellCompanionStore
+    let onContinue: () -> Void
+
+    @State private var attempt: UInt64?
+    @State private var sawActiveCapture = false
+    @State private var styleChoice: OnboardingStyleChoice
+    @State private var languageChoice: OnboardingLanguageChoice
+    @State private var tappedWord: TappedWord?
+    @State private var selectionTrigger = 0
+
+    private struct TappedWord: Identifiable {
+        let index: Int
+        let word: String
+        var id: Int { index }
+    }
+
+    init(
+        machine: OnboardingStateMachine,
+        dictation: DictationController,
+        monitor: KeyboardSetupMonitor,
+        companion: TellCompanionStore,
+        onContinue: @escaping () -> Void
+    ) {
+        self.machine = machine
+        self.dictation = dictation
+        self.monitor = monitor
+        self.companion = companion
+        self.onContinue = onContinue
+        self._styleChoice = State(initialValue: OnboardingStyleChoice(style: dictation.style) ?? .polished)
+        let storedLanguage = OnboardingFixture.isSnapshot ? nil : dictation.dictationLanguage
+        self._languageChoice = State(initialValue: OnboardingLanguageChoice(dictationLanguage: storedLanguage))
+    }
+
+    private var formattingLanguage: String? {
+        languageChoice.dictationLanguageIdentifier ?? dictation.transcriptionLanguageID
+    }
+
+    /// The user's own sentence in the picked style. Never swapped for a canned example.
+    private var shownSentence: String? {
+        machine.firstSentence.map { styleChoice.version(of: $0, language: formattingLanguage) }
+    }
+
+    private var shownPhase: FirstSpeakPhase {
+        shownSentence.map(FirstSpeakPhase.result) ?? machine.firstSpeak
+    }
+
+    private var waiting: Bool {
+        machine.firstSpeak == .ready && !dictation.isModelReady && dictation.phase == .preparingModel
+    }
+
+    private var showSkip: Bool {
+        switch machine.firstSpeak {
+        case .needsMic, .result, .listening: false
+        case .ready: !waiting
+        default: true
         }
     }
 
-    /// The page leaving lifts away as the desktop's roll does; the arriving page's parts roll in
-    /// themselves, staggered (onboardingStagger).
-    private var pageTransition: AnyTransition {
-        guard !reduceMotion else { return .opacity }
-        return .asymmetric(
-            insertion: .identity,
-            removal: AnyTransition.opacity
-                .combined(with: .offset(y: -OnboardingMotion.travel))
-                .animation(OnboardingMotion.exit)
+    var body: some View {
+        VStack(spacing: 0) {
+            OnboardingTopBar(
+                activeSegment: OnboardingStep.speak.progressIndex,
+                trailingTitle: showSkip ? LocalizedStringKey(OnboardingCopy.skipKey) : nil,
+                trailingAction: showSkip ? {
+                    if let attempt { dictation.dismissOnboardingFailure(for: attempt) }
+                    onContinue()
+                } : nil
+            )
+
+            ScrollView {
+                VStack(spacing: 24) {
+                    voice
+                    content
+                }
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.vertical, 20)
+            }
+            .onboardingScrollEdge()
+
+            VStack(spacing: 8) {
+                primaryAction
+                if case .result = machine.firstSpeak {
+                    OnboardingQuietButton(
+                        title: LocalizedStringKey(OnboardingCopy.speakAgainKey),
+                        action: startListening
+                    )
+                    .accessibilityIdentifier("onboarding-speak-again")
+                }
+            }
+            .padding(.top, 8)
+            .padding(.bottom, 12)
+        }
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.22), value: machine.firstSpeak)
+        .onChange(of: dictation.phase) { _, phase in
+            handleDictationPhaseChange(phase)
+        }
+        .sensoryFeedback(.selection, trigger: selectionTrigger) { _, _ in TellMomentFeedback.haptics }
+        .sheet(item: $tappedWord) { tapped in
+            TellWordFixSheet(companion: companion, heard: tapped.word) { written in
+                guard let sentence = shownSentence else { return }
+                machine.completeFirstSpeak(transcript: TellWordFix.replacingWord(at: tapped.index, in: sentence, with: written))
+            }
+        }
+        .onChange(of: shownSentence, initial: true) { _, sentence in
+            if let sentence { machine.chooseSentence(sentence) }
+        }
+    }
+
+    private var voice: some View {
+        TellVoiceStage(
+            phase: shownPhase,
+            meter: { dictation.loudnessDB },
+            onTapWord: shownSentence.map { sentence in
+                { index in
+                    let words = TellWordFix.words(in: sentence)
+                    guard words.indices.contains(index) else { return }
+                    tappedWord = TappedWord(index: index, word: words[index].word)
+                }
+            }
         )
     }
 
-    /// After the start settings and the word: the practice with the Tell keyboard (or the
-    /// model's wait first); without the keyboard added, the last page says what's left.
-    private func afterPersonalizing() {
-        if monitor.keyboardAdded == true {
-            go(to: model.isReady ? .practice : .waiting)
-        } else {
-            go(to: .ready)
-        }
-    }
-
-    private func go(to next: OnboardingPage) {
-        guard page != next else { return }
-        OnboardingProgress.save(next)
-        // The pill flies on the desktop's flight spring; the rest follows its own springs.
-        withAnimation(reduceMotion ? HexMotion.reducedFade : OnboardingMotion.fly) {
-            page = next
-        }
-    }
-
-    private func finish() {
-        OnboardingProgress.complete()
-        withAnimation(HexMotion.settleAnimation(reduceMotion: reduceMotion)) {
-            page = nil
-        }
-    }
-}
-
-// MARK: - Setting up Hex
-
-/// Page 1: the model downloads by itself from the start, and the page moves on to the demo
-/// after a beat. Only a failed start holds it, with Try again.
-private struct OnboardingSetupPage: View {
-    let model: OnboardingModel
-    let onRetry: () -> Void
-    let onNext: () -> Void
-
-    var body: some View {
-        VStack(spacing: 0) {
-            Spacer(minLength: 24)
-            VStack(spacing: 14) {
-                HexMarkView(size: 56)
-                    .padding(.bottom, 10)
-                    .onboardingStagger(0)
-                OnboardingTitle("Setting up Tell")
-                    .onboardingStagger(1)
-                HStack(spacing: 6) {
-                    Text(model.isReady ? "Ready" : model.downloads ? "Downloading" : "Preparing")
-                    OnboardingLanguageCapsule(language: model.language)
-                    Text("speech model")
+    /// Compact switchers under the sentence: „Ausformuliert ⌄ · Deutsch ⌄“.
+    private var switchers: some View {
+        HStack(spacing: 8) {
+            Menu {
+                ForEach(OnboardingStyleChoice.allCases, id: \.self) { choice in
+                    Button { selectStyle(choice) } label: {
+                        if styleChoice == choice {
+                            Label(LocalizedStringKey(choice.titleKey), systemImage: "checkmark")
+                        } else {
+                            Text(LocalizedStringKey(choice.titleKey))
+                        }
+                    }
+                    .accessibilityIdentifier("onboarding-style-\(choice.rawValue)")
                 }
-                .font(.body)
-                .foregroundStyle(HexTheme.textMuted)
-                .lineLimit(1)
-                .minimumScaleFactor(0.8)
-                .onboardingStagger(2)
-
-                if case .failed(let message) = model.stage {
-                    OnboardingFailure(message: message, onRetry: onRetry)
-                        .padding(.top, 6)
-                    OnboardingQuietButton(title: "Continue", action: onNext)
-                } else {
-                    OnboardingProgressPill(model: model, large: true)
-                        .padding(.top, 6)
-                        .onboardingStagger(3)
-                }
+            } label: {
+                switcherLabel(LocalizedStringKey(styleChoice.titleKey))
             }
-            .frame(maxWidth: .infinity)
-            Spacer(minLength: 24)
-            OnboardingPrivacyLine()
-                .padding(.bottom, 16)
-                .onboardingStagger(4)
+            .accessibilityIdentifier("onboarding-style-menu")
+            Text(verbatim: "·").accessibilityHidden(true)
+            Menu {
+                ForEach(OnboardingLanguageChoice.allCases, id: \.self) { choice in
+                    Button { selectLanguage(choice) } label: {
+                        if languageChoice == choice {
+                            Label(LocalizedStringKey(choice.localizationKey), systemImage: "checkmark")
+                        } else {
+                            Text(LocalizedStringKey(choice.localizationKey))
+                        }
+                    }
+                    .accessibilityIdentifier("onboarding-lang-\(choice.rawValue)")
+                }
+            } label: {
+                switcherLabel(LocalizedStringKey(languageChoice.localizationKey))
+            }
+            .accessibilityLabel(Text(LocalizedStringKey(OnboardingCopy.languageSectionKey)))
+            .accessibilityIdentifier("onboarding-language-menu")
         }
-        .task(id: model.isFailed) {
-            guard OnboardingFixture.autoAdvances, !model.isFailed else { return }
-            try? await Task.sleep(for: .seconds(2.6))
-            guard !Task.isCancelled else { return }
-            onNext()
-        }
-    }
-}
-
-// MARK: - The demo
-
-/// Page 2, optional: a reply dictated with the Hex key, then on to permissions. Skip passes it.
-private struct OnboardingDemoPage: View {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    let model: OnboardingModel
-    let onNext: () -> Void
-
-    @State private var beat = OnboardingFixture.current == .demo ? 3 : 0
-    @State private var shownWords = OnboardingFixture.current == .demo ? Int.max : 0
-
-    private var reply: String { String(localized: "On my way. Oat or regular?") }
-    private var replyWords: [Substring] { reply.split(separator: " ", omittingEmptySubsequences: true) }
-
-    private var typed: String {
-        replyWords.prefix(shownWords).joined(separator: " ")
+        .font(.subheadline.weight(.medium))
+        .foregroundStyle(HexTheme.textMuted)
     }
 
-    var body: some View {
-        VStack(spacing: 0) {
-            OnboardingTopBar(model: model, onSkip: onNext)
-            VStack(spacing: 10) {
-                OnboardingTitle("With Tell")
-                Text("Tap the Tell key and say it.")
-                    .font(.body)
+    private func switcherLabel(_ title: LocalizedStringKey) -> some View {
+        HStack(spacing: 4) {
+            Text(title)
+            Image(systemName: "chevron.down").font(.caption2.weight(.semibold))
+        }
+        .frame(minHeight: 44)
+        .contentShape(Rectangle())
+    }
+
+    private func selectStyle(_ choice: OnboardingStyleChoice) {
+        guard styleChoice != choice else { return }
+        styleChoice = choice
+        selectionTrigger += 1
+        guard !OnboardingFixture.isSnapshot else { return }
+        dictation.setStyle(choice.dictationStyle)
+    }
+
+    private func selectLanguage(_ choice: OnboardingLanguageChoice) {
+        guard languageChoice != choice else { return }
+        languageChoice = choice
+        selectionTrigger += 1
+        guard !OnboardingFixture.isSnapshot else { return }
+        dictation.setDictationLanguage(choice.dictationLanguageIdentifier)
+    }
+
+    @ViewBuilder private var content: some View {
+        switch machine.firstSpeak {
+        case .result(let sentence):
+            VStack(spacing: 6) {
+                switchers
+                if styleChoice.soundsLikeAnother(sentence, language: formattingLanguage) {
+                    Text(LocalizedStringKey(OnboardingCopy.soundsSameKey))
+                        .font(.footnote)
+                        .foregroundStyle(HexTheme.textMuted)
+                        .accessibilityIdentifier("onboarding-sounds-same")
+                }
+                Text(LocalizedStringKey(OnboardingCopy.recognizedLocallyKey))
+                    .font(.footnote)
+                    .foregroundStyle(HexTheme.textMuted)
+                Text(LocalizedStringKey(OnboardingCopy.tapWordHintKey))
+                    .font(.footnote)
                     .foregroundStyle(HexTheme.textMuted)
             }
-            .padding(.top, 12)
-            .padding(.bottom, 24)
-            .onboardingStagger(1)
-
-            stage
-                .onboardingStagger(2)
-            Spacer(minLength: 16)
-        }
-        .task { await play() }
-    }
-
-    private var stage: some View {
-        VStack(alignment: .leading, spacing: 14) {
+            .transition(reduceMotion ? .opacity : .opacity.animation(.easeIn(duration: 0.14).delay(0.22)))
+        case .transcribing:
+            // The system label grey reads at 3.4:1 on the warm ground; the text keeps Tell's muted tone.
             HStack(spacing: 10) {
-                Text(verbatim: "S")
-                    .font(.callout.weight(.semibold))
-                    .foregroundStyle(HexTheme.textBase)
-                    .frame(width: 30, height: 30)
-                    .background(TellTheme.surfaceMuted, in: Circle())
-                Text(verbatim: "Sam")
-                    .font(.body.weight(.semibold))
-                    .foregroundStyle(HexTheme.textBase)
-                Spacer()
-            }
-
-            bubble(String(localized: "Are you near the store? Could you grab some milk?"), mine: false)
-
-            if beat >= 4 {
-                bubble(reply, mine: true)
-                    .transition(.opacity.combined(with: .offset(y: 6)))
-            }
-
-            HStack(spacing: 10) {
-                Group {
-                    if beat >= 4 || typed.isEmpty {
-                        Text("Message").foregroundStyle(HexTheme.textFaint)
-                    } else {
-                        Text(typed).foregroundStyle(HexTheme.textBase)
-                    }
-                }
-                .font(.body)
-                .lineLimit(1)
-                Spacer(minLength: 8)
-                // The Hex key, lit while it listens.
-                HexMarkView(size: 16, color: beat == 1 || beat == 2 ? HexTheme.textContrast : HexTheme.textBase)
-                    .frame(width: 34, height: 30)
-                    .background(beat == 1 || beat == 2 ? HexTheme.bgContrast : TellTheme.surfaceMuted, in: Capsule())
-            }
-            .padding(.leading, 14)
-            .padding(.trailing, 6)
-            .frame(height: 42)
-            .background(TellTheme.surfaceSubtle, in: Capsule())
-        }
-        .padding(16)
-        .background(HexTheme.bgBase, in: RoundedRectangle(cornerRadius: HexTheme.cardRadius, style: .continuous))
-        .animation(HexMotion.settleAnimation(reduceMotion: reduceMotion), value: beat)
-        .animation(HexMotion.reducedFade, value: shownWords)
-        .accessibilityElement(children: .combine)
-    }
-
-    private func bubble(_ text: String, mine: Bool) -> some View {
-        HStack {
-            if mine { Spacer(minLength: 40) }
-            Text(text)
-                .font(.body)
-                .foregroundStyle(mine ? HexTheme.textContrast : HexTheme.textBase)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .background(mine ? HexTheme.bgContrast : TellTheme.surfaceMuted, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-            if !mine { Spacer(minLength: 40) }
-        }
-    }
-
-    /// Hex key down, the words arrive, sent, then on to permissions.
-    private func play() async {
-        guard OnboardingFixture.current != .demo else { return }
-        if reduceMotion {
-            beat = 4
-            shownWords = Int.max
-        } else {
-            try? await Task.sleep(for: .seconds(0.9))
-            beat = 1
-            try? await Task.sleep(for: .seconds(0.9))
-            beat = 2
-            for index in 1...replyWords.count {
-                guard !Task.isCancelled else { return }
-                shownWords = index
-                try? await Task.sleep(for: .seconds(0.2))
-            }
-            beat = 3
-            try? await Task.sleep(for: .seconds(0.6))
-            beat = 4
-        }
-        try? await Task.sleep(for: .seconds(1.8))
-        guard !Task.isCancelled, OnboardingFixture.autoAdvances else { return }
-        onNext()
-    }
-}
-
-// MARK: - Permissions
-
-/// Page 3: the microphone and the Hex keyboard. No Skip, as on the desktop, but Continue never
-/// waits on them: someone who declines the microphone can still type with Hex and allow it
-/// later (App Review 5.1.1(iv)). Full Access can't be verified from the app; the practice
-/// checks it. Moves on by itself once both rows are done.
-private struct OnboardingPermissionsPage: View {
-    @Environment(\.openURL) private var openURL
-    let monitor: KeyboardSetupMonitor
-    let model: OnboardingModel
-    let onSkip: () -> Void
-    let onContinue: () -> Void
-    @State private var showsKeyboardFallback = false
-
-    private var microphoneDone: Bool { monitor.microphone == .granted }
-    private var keyboardDone: Bool { monitor.keyboardAdded == true }
-
-    /// Before iOS's microphone prompt, Hex's own buttons say Continue or Open Settings, never
-    /// Allow (App Review 5.1.1(iv)).
-    private func continueTapped() {
-        if monitor.microphone == .undetermined {
-            monitor.requestMicrophone { onContinue() }
-        } else {
-            onContinue()
-        }
-    }
-
-    var body: some View {
-        VStack(spacing: 0) {
-            OnboardingTopBar(model: model, onSkip: onSkip)
-            Spacer(minLength: 16)
-            VStack(spacing: 10) {
-                OnboardingTitle("Let Tell hear you")
-                Text("Tell listens only after you tap the Tell key.")
-                    .font(.body)
+                ProgressView().tint(HexTheme.textMuted)
+                Text(LocalizedStringKey(OnboardingCopy.recognizingKey))
                     .foregroundStyle(HexTheme.textMuted)
-                    .multilineTextAlignment(.center)
             }
-            .padding(.bottom, 24)
-            .onboardingStagger(1)
-
-            VStack(spacing: 0) {
-                OnboardingPermissionRow(
-                    icon: "mic",
-                    title: "Microphone",
-                    detail: "For dictation",
-                    done: microphoneDone,
-                    // iOS asks right after this tap, so the pill says Continue, never Allow.
-                    actionTitle: monitor.microphone == .denied ? "Open Settings" : "Continue"
-                ) {
-                    if monitor.microphone == .denied {
-                        openSettings(openURL)
-                    } else {
-                        monitor.requestMicrophone()
-                    }
+            .accessibilityElement(children: .combine)
+            .transition(reduceMotion ? .opacity : .opacity.animation(.easeIn(duration: 0.12).delay(0.18)))
+        case .micDenied:
+            OnboardingTitle(LocalizedStringKey(OnboardingCopy.micDeniedTitleKey))
+            Text(LocalizedStringKey(OnboardingCopy.micDeniedBodyKey))
+        case .failed, .silent:
+            OnboardingTitle(LocalizedStringKey(machine.firstSpeak == .failed ? OnboardingCopy.failedKey : OnboardingCopy.silentHintKey))
+        default:
+            Text(LocalizedStringKey(OnboardingCopy.speakHeadlineKey))
+                .font(.largeTitle.weight(.bold))
+                .tracking(-1.1)
+                .foregroundStyle(HexTheme.textBase)
+                .fixedSize(horizontal: false, vertical: true)
+            if machine.firstSpeak == .needsMic {
+                // The example sentence is visible before iOS asks for the microphone.
+                VStack(spacing: 6) {
+                    Text(LocalizedStringKey(OnboardingCopy.trySayingLabelKey)).foregroundStyle(HexTheme.textMuted)
+                    Text(LocalizedStringKey(OnboardingCopy.suggestionSentenceKey)).font(.title3)
+                        .accessibilityIdentifier("onboarding-example-sentence")
                 }
-                Rectangle().fill(HexTheme.borderWeak).frame(height: 0.5)
-                OnboardingPermissionRow(
-                    icon: "keyboard",
-                    title: "Tell",
-                    detail: "With Full Access",
-                    done: keyboardDone,
-                    actionTitle: "Open Settings"
-                ) {
-                    openSettings(openURL)
-                }
-            }
-            .padding(.horizontal, 16)
-            .background(HexTheme.bgBase, in: RoundedRectangle(cornerRadius: HexTheme.cardRadius, style: .continuous))
-            .onboardingStagger(2)
-
-            VStack(alignment: .leading, spacing: 8) {
-                Text("Keyboards  ›  Tell  ›  Allow Full Access")
-                Button {
-                    withAnimation(HexMotion.reducedFade) { showsKeyboardFallback.toggle() }
-                } label: {
-                    Text("Don't see Keyboards?")
-                        .underline()
-                }
-                .buttonStyle(.plain)
-                if showsKeyboardFallback {
-                    Text("General  ›  Keyboard  ›  Keyboards  ›  Add New Keyboard  ›  Tell")
-                        .transition(.opacity)
-                }
-            }
-            .font(.subheadline)
-            .foregroundStyle(HexTheme.textMuted)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 4)
-            .padding(.top, 14)
-            .opacity(keyboardDone ? 0 : 1)
-            .accessibilityHidden(keyboardDone)
-            .onboardingStagger(3)
-
-            Spacer(minLength: 16)
-            OnboardingPrivacyLine()
-                .padding(.bottom, 14)
-                .onboardingStagger(4)
-            OnboardingPrimaryButton(title: "Continue", enabled: true, action: continueTapped)
-                .padding(.bottom, 12)
-                .onboardingStagger(5)
-        }
-        .task(id: microphoneDone && keyboardDone) {
-            guard OnboardingFixture.autoAdvances, microphoneDone, keyboardDone else { return }
-            try? await Task.sleep(for: .seconds(0.8))
-            guard !Task.isCancelled else { return }
-            onContinue()
-        }
-    }
-}
-
-// MARK: - Almost ready
-
-/// Page 4, only while the model still downloads: the practice needs it. Continue without a
-/// model shows only once the download failed or stalled.
-private struct OnboardingWaitingPage: View {
-    let model: OnboardingModel
-    let onRetry: () -> Void
-    let onWithoutModel: () -> Void
-    let onReady: () -> Void
-
-    var body: some View {
-        VStack(spacing: 0) {
-            Spacer(minLength: 24)
-            OnboardingModelWait(model: model, onRetry: onRetry, onWithoutModel: onWithoutModel)
-                .onboardingStagger(1)
-            Spacer(minLength: 24)
-        }
-        .task(id: model.isReady) {
-            guard OnboardingFixture.autoAdvances, model.isReady else { return }
-            try? await Task.sleep(for: .seconds(0.7))
-            guard !Task.isCancelled else { return }
-            onReady()
-        }
-    }
-}
-
-/// "Almost ready" with the download's progress, Try again after a failure, and Continue without
-/// a model after a failure or 30 s without progress.
-struct OnboardingModelWait: View {
-    let model: OnboardingModel
-    let onRetry: () -> Void
-    let onWithoutModel: () -> Void
-    @State private var lastFraction = -1.0
-    @State private var stalled = OnboardingFixture.current == .failed
-
-    /// A download that gained nothing for this long has stalled.
-    private static let stallAfter: Duration = .seconds(30)
-
-    var body: some View {
-        VStack(spacing: 14) {
-            // A failed download says so above its message, rather than that it's getting ready.
-            if model.isFailed {
-                OnboardingTitle(model.downloads ? "Download failed" : "Speech recognition isn't ready")
+                Text(LocalizedStringKey(OnboardingCopy.speakSubcopyKey))
+                    .foregroundStyle(HexTheme.textMuted)
+            } else if waiting {
+                Text(LocalizedStringKey(OnboardingCopy.preparingKey)).font(.headline)
+                Text(LocalizedStringKey(OnboardingCopy.waitHintKey)).foregroundStyle(HexTheme.textMuted)
             } else {
-                OnboardingTitle("Almost ready")
-                Text("Getting the speech model ready.")
-                    .font(.body)
+                VStack(spacing: 6) {
+                    Text(LocalizedStringKey(OnboardingCopy.trySayingLabelKey)).foregroundStyle(HexTheme.textMuted)
+                    Text(LocalizedStringKey(OnboardingCopy.suggestionSentenceKey)).font(.title3)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var primaryAction: some View {
+        switch machine.firstSpeak {
+        case .needsMic:
+            // App Review 5.1.1(iv): never say "Allow" before Apple's system prompt.
+            OnboardingGlassPrimaryButton(
+                title: LocalizedStringKey(OnboardingCopy.continueKey),
+                action: requestMicrophoneAndListen
+            )
+            .accessibilityIdentifier("onboarding-speak-continue")
+
+        case .ready where waiting:
+            OnboardingGlassPrimaryButton(title: LocalizedStringKey(OnboardingCopy.continueKey), action: onContinue)
+                .accessibilityIdentifier("onboarding-waiting-continue")
+
+        case .ready, .silent, .failed:
+            OnboardingGlassPrimaryButton(
+                title: LocalizedStringKey(machine.firstSpeak == .failed ? OnboardingCopy.retryKey : OnboardingCopy.speakKey),
+                action: startListening
+            )
+            .accessibilityIdentifier("onboarding-speak-start")
+
+        case .listening:
+            OnboardingGlassPrimaryButton(
+                title: LocalizedStringKey(OnboardingCopy.doneKey),
+                tint: Color(uiColor: TellRecordingCapsule.action),
+                foreground: .white,
+                action: finishListening
+            )
+            .accessibilityIdentifier("onboarding-speak-done")
+
+        case .transcribing:
+            EmptyView()
+
+        case .result:
+            OnboardingGlassPrimaryButton(
+                title: LocalizedStringKey(OnboardingCopy.tryOnKeyboardKey),
+                action: onContinue
+            )
+            .accessibilityIdentifier("onboarding-speak-next")
+
+        case .micDenied:
+            OnboardingGlassPrimaryButton(title: LocalizedStringKey(OnboardingCopy.openSettingsKey)) {
+                openSettings(openURL)
+            }
+            .accessibilityIdentifier("onboarding-speak-denied-continue")
+        }
+    }
+
+    private func requestMicrophoneAndListen() {
+        guard !OnboardingFixture.isSnapshot else {
+            machine.microphonePromptFinished(granted: true)
+            return
+        }
+        monitor.requestMicrophone {
+            let granted = monitor.microphone == .granted
+            machine.microphonePromptFinished(granted: granted)
+            if granted {
+                beginDictationCapture()
+            }
+        }
+    }
+
+    private func startListening() {
+        if monitor.microphone == .denied {
+            machine.syncMicrophoneStatus(granted: false, denied: true)
+            return
+        }
+        if monitor.microphone == .undetermined {
+            requestMicrophoneAndListen()
+            return
+        }
+        machine.retryFirstSpeak(microphoneGranted: true, microphoneDenied: false)
+        beginDictationCapture()
+    }
+
+    private func beginDictationCapture() {
+        guard !OnboardingFixture.isSnapshot else { return }
+        if dictation.primaryActionPreparesModel, dictation.engine != .undecided {
+            dictation.prepareModel()
+        }
+        sawActiveCapture = true
+        dictation.transcript = ""
+        dictation.startRecording()
+        attempt = dictation.attemptID
+    }
+
+    private func finishListening() {
+        guard !OnboardingFixture.isSnapshot else {
+            machine.completeFirstSpeak(transcript: String(localized: String.LocalizationValue(OnboardingCopy.suggestionSentenceKey)))
+            return
+        }
+        machine.beginTranscribing()
+        dictation.finishRecording()
+    }
+
+    private func handleDictationPhaseChange(_ phase: DictationController.Phase) {
+        switch phase {
+        case .recording:
+            sawActiveCapture = true
+            if machine.firstSpeak != .listening {
+                machine.beginListening()
+            }
+        case .transcribing:
+            sawActiveCapture = true
+            if machine.firstSpeak != .transcribing {
+                machine.beginTranscribing()
+            }
+        case .requestingPermission:
+            sawActiveCapture = true
+        case .ready, .modelRequired, .preparingModel, .failed:
+            guard sawActiveCapture,
+                  machine.firstSpeak == .listening || machine.firstSpeak == .transcribing
+            else {
+                return
+            }
+            sawActiveCapture = false
+            monitor.refresh()
+            if monitor.microphone == .denied {
+                machine.syncMicrophoneStatus(granted: false, denied: true)
+                return
+            }
+            if case .failed = phase, dictation.transcript.isEmpty {
+                machine.failFirstSpeak()
+                return
+            }
+            machine.completeFirstSpeak(transcript: dictation.transcript)
+        }
+    }
+}
+
+// MARK: - Step 2: "Auch in deinen Nachrichten."
+
+private struct OnboardingKeyboardScreen: View {
+    @Environment(\.openURL) private var openURL
+    @Bindable var machine: OnboardingStateMachine
+    let monitor: KeyboardSetupMonitor
+    let onLater: () -> Void
+    let onConfirmed: () -> Void
+
+    @State private var confirmedTrigger = 0
+
+    private var guide: KeyboardGuide {
+        .resolve(added: monitor.keyboardAdded, access: monitor.fullAccess)
+    }
+
+    private var shouldAutoAdvance: Bool {
+        machine.canAutoAdvanceFromKeyboard(keyboardAdded: monitor.keyboardAdded == true, fullAccess: monitor.fullAccess)
+    }
+
+    private var keyboardListMissing: Bool {
+        machine.keyboardReturnedWithoutAdding || OnboardingFixture.current == .returned
+    }
+
+    private var actions: OnboardingKeyboardActions {
+        .resolve(guide: guide, openedSettings: machine.openedSettingsOnKeyboardScreen)
+    }
+
+    private func openKeyboardSettings() {
+        machine.markOpenedSettingsFromKeyboard()
+        openSettings(openURL)
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            OnboardingTopBar(
+                activeSegment: OnboardingStep.keyboard.progressIndex,
+                trailingTitle: LocalizedStringKey(OnboardingCopy.laterKey),
+                trailingAction: onLater
+            )
+            ScrollView {
+                VStack(alignment: .leading, spacing: 24) {
+                    OnboardingTitle(LocalizedStringKey(OnboardingCopy.keyboardHeadlineKey))
+                        .frame(maxWidth: .infinity)
+                    OnboardingKeyboardSteps(guide: guide, onOpenSettings: openKeyboardSettings)
+                    if keyboardListMissing && guide == .add {
+                        Text(LocalizedStringKey(OnboardingCopy.keyboardsMissingBodyKey))
+                            .font(.callout.weight(.medium))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(LocalizedStringKey(OnboardingCopy.fullAccessTrustKey))
+                            .font(.subheadline)
+                            .foregroundStyle(HexTheme.textMuted)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Button {
+                            SafariSheet.present(HexLinks.privacyPolicy)
+                        } label: {
+                            Text(LocalizedStringKey(OnboardingCopy.whatTellStoresKey))
+                                .font(.subheadline.weight(.medium))
+                                .frame(minHeight: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(HexTheme.textBase)
+                        .accessibilityIdentifier("onboarding-what-tell-stores")
+                    }
+                }
+                .padding(.vertical, 20)
+            }
+            .onboardingScrollEdge()
+
+            VStack(spacing: 4) {
+                // Never a dead end while Full Access isn't confirmed: „Open Settings“ stays one tap
+                // away, as the main action or quietly under „Continue to try“.
+                switch actions.primary {
+                case .continueToTry:
+                    OnboardingGlassPrimaryButton(title: LocalizedStringKey(OnboardingCopy.continueToTryKey), action: onConfirmed)
+                        .accessibilityIdentifier("onboarding-keyboard-continue")
+                case .openSettings:
+                    OnboardingGlassPrimaryButton(title: LocalizedStringKey(OnboardingCopy.openSettingsKey), action: openKeyboardSettings)
+                        .accessibilityIdentifier("onboarding-keyboard-open-settings")
+                }
+                switch actions.secondary {
+                case .continueToTry:
+                    OnboardingQuietButton(title: LocalizedStringKey(OnboardingCopy.continueToTryKey), action: onConfirmed)
+                        .accessibilityIdentifier("onboarding-keyboard-continue-secondary")
+                case .openSettings:
+                    OnboardingQuietButton(title: LocalizedStringKey(OnboardingCopy.openSettingsKey), action: openKeyboardSettings)
+                        .accessibilityIdentifier("onboarding-keyboard-open-settings-secondary")
+                case nil:
+                    EmptyView()
+                }
+                if keyboardListMissing && guide == .add {
+                    // No dead end when Settings hides the keyboard list: the field here shows what works.
+                    OnboardingQuietButton(title: LocalizedStringKey(OnboardingCopy.testHereKey), action: onConfirmed)
+                        .accessibilityIdentifier("onboarding-keyboard-test-here")
+                }
+            }
+            .padding(.vertical, 12)
+        }
+        .onAppear {
+            if machine.openedSettingsOnKeyboardScreen {
+                machine.returnedFromSettingsOnKeyboard(keyboardAdded: monitor.keyboardAdded == true)
+            }
+        }
+        .sensoryFeedback(.success, trigger: confirmedTrigger) { _, _ in TellMomentFeedback.haptics }
+        .task(id: shouldAutoAdvance) {
+            // Confirmed Full Access, or back from Settings with Tell listed: the practice step
+            // checks Full Access in a real field, so nobody waits here on a grey ③.
+            guard shouldAutoAdvance, OnboardingFixture.autoAdvances else { return }
+            confirmedTrigger += 1
+            try? await Task.sleep(for: OnboardingStateMachine.keyboardAdvanceDelay)
+            guard !Task.isCancelled, shouldAutoAdvance else { return }
+            onConfirmed()
+        }
+    }
+}
+
+/// ① Tastaturen öffnen ② Tell einschalten ③ Vollen Zugriff erlauben. A static list, no animation:
+/// a step shows a check only when iOS reported it, and access that can't be known yet says so.
+private struct OnboardingKeyboardSteps: View {
+    let guide: KeyboardGuide
+    /// Every open row is a way to Settings, so the list itself is never a dead end.
+    let onOpenSettings: () -> Void
+
+    private static let keys = [
+        OnboardingCopy.openKeyboardsStepKey,
+        OnboardingCopy.turnOnTellStepKey,
+        OnboardingCopy.allowFullAccessKey,
+    ]
+
+    var body: some View {
+        VStack(spacing: 0) {
+            ForEach(Self.keys.indices, id: \.self) { index in
+                if index > 0 { Divider().padding(.leading, 52) }
+                row(index)
+            }
+        }
+        .background(HexTheme.bgBase, in: .rect(cornerRadius: HexTheme.cardRadius))
+        .accessibilityIdentifier("onboarding-keyboard-steps")
+    }
+
+    @ViewBuilder
+    private func row(_ index: Int) -> some View {
+        if guide.rowOpensSettings(index) {
+            Button(action: onOpenSettings) {
+                rowContent(index, opens: true)
+            }
+            .buttonStyle(OnboardingPressStyle())
+            .accessibilityHint(Text(LocalizedStringKey(OnboardingCopy.openSettingsKey)))
+            .accessibilityIdentifier("onboarding-keyboard-step-\(index + 1)")
+        } else {
+            rowContent(index, opens: false)
+        }
+    }
+
+    private func rowContent(_ index: Int, opens: Bool) -> some View {
+        let done = index < guide.completed
+        let checkedLater = index == 2 && guide.accessRow == .checkedWhenTrying
+        return HStack(spacing: 12) {
+            Group {
+                if done {
+                    Image(systemName: "checkmark.circle.fill").foregroundStyle(HexTheme.warmMic)
+                } else {
+                    Text(verbatim: String(index + 1))
+                        .font(.subheadline.bold().monospacedDigit())
+                        .foregroundStyle(HexTheme.textMuted)
+                        .frame(width: 26, height: 26)
+                        .overlay(Circle().strokeBorder(HexTheme.textMuted.opacity(0.5), lineWidth: 1))
+                }
+            }
+            .frame(width: 28)
+            .accessibilityHidden(true)
+            Text(LocalizedStringKey(Self.keys[index]))
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .fixedSize(horizontal: false, vertical: true)
+            if checkedLater {
+                Text("Checked when you try it")
+                    .font(.footnote)
                     .foregroundStyle(HexTheme.textMuted)
-                    .multilineTextAlignment(.center)
+                    .multilineTextAlignment(.trailing)
                     .fixedSize(horizontal: false, vertical: true)
             }
-
-            if case .failed(let message) = model.stage {
-                OnboardingFailure(message: message, onRetry: onRetry)
-                    .padding(.top, 6)
-            } else {
-                VStack(alignment: .leading, spacing: 8) {
-                    ProgressView(value: model.fraction)
-                        .tint(HexTheme.textBase)
-                    HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        if let detail = model.detail {
-                            Text(detail)
-                                .lineLimit(2)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                        Spacer(minLength: 0)
-                        Text(model.fraction, format: .percent.precision(.fractionLength(0)))
-                            .monospacedDigit()
-                    }
-                    .font(.subheadline)
-                    .foregroundStyle(HexTheme.textMuted)
-                }
-                .frame(maxWidth: 260)
-                .padding(.top, 10)
-            }
-
-            if model.isFailed || stalled {
-                VStack(spacing: 6) {
-                    OnboardingQuietButton(title: "Continue without a model", action: onWithoutModel)
-                    Text(model.keyboardDictates
-                        ? "The Tell keyboard dictates with Apple's speech recognition until it downloads."
-                        : model.downloads ? "Dictation won't work until the speech model downloads." : "Dictation won't work until speech recognition is ready.")
-                        .font(.subheadline)
-                        .foregroundStyle(HexTheme.textFaint)
-                        .multilineTextAlignment(.center)
-                }
-                .padding(.top, 10)
+            if opens {
+                // A quiet hint that the row leaves for iOS Settings, as on the Help page.
+                Image(systemName: "arrow.up.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(HexTheme.textFaint)
+                    .accessibilityHidden(true)
             }
         }
-        .frame(maxWidth: .infinity)
-        .task(id: model.fraction) {
-            guard !model.isReady, !model.isFailed else { return }
-            if lastFraction != model.fraction {
-                lastFraction = model.fraction
-                if OnboardingFixture.current != .failed { stalled = false }
-            }
-            try? await Task.sleep(for: Self.stallAfter)
-            guard !Task.isCancelled else { return }
-            stalled = true
-        }
+        .foregroundStyle(HexTheme.textBase)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .frame(minHeight: 52)
+        .contentShape(Rectangle())
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(done ? .isSelected : [])
     }
 }
 
-// MARK: - Your turn
+// MARK: - Step 3: "Auf deiner Tastatur"
 
-/// Page 5, optional: the practice, with the Hex keyboard in a field that keeps the keyboard up.
-/// It counts once a dictation arrives or a few words are typed, and the done state keeps the
-/// keyboard.
-private struct OnboardingPracticePage: View {
+private struct OnboardingPracticeScreen: View {
     @Environment(\.openURL) private var openURL
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    @Bindable var machine: OnboardingStateMachine
     let monitor: KeyboardSetupMonitor
-    let model: OnboardingModel
-    @Binding var text: String
-    let onNext: () -> Void
+    let companion: TellCompanionStore
+    let onLater: () -> Void
+    let onFinish: () -> Void
 
-    @State private var dictated = OnboardingFixture.current == .tryDone
-    @State private var heardNothing = OnboardingFixture.current == .tryEmpty
-    @State private var keyboardActivity = 0
-    @State private var lastSwitchAt: Date?
-    @State private var keyboardCameUpAt = Date.distantPast
-    @State private var fullAccessLooksOff = OnboardingFixture.current == .tryOff
-    /// A keyboard switch by hand (not the keyboard coming up) since the page opened.
-    @State private var switchedKeyboards = false
-    /// Since when Hex's keyboard has been off screen after a switch.
-    @State private var hexKeyboardAwaySince: Date?
-    /// Hex's keyboard didn't come on screen after a switch: the page says how to bring it up.
-    @State private var hexKeyboardMissing = false
-    /// Words that arrived while Hex's keyboard was on screen: only these count as typed.
-    @State private var hexWords = 0
-    /// The last text that arrived came from iOS's dictation or another keyboard.
-    @State private var otherInput = false
     @FocusState private var fieldFocused: Bool
+    @State private var keyboardActivity = 0
+    @State private var showsCorrectionSheet = OnboardingFixture.current == .word
+    @State private var hitTrigger = OnboardingFixture.current?.showsHit == true ? -1 : 0
+    @State private var copyCount = 0
+    /// The hit line under "Hit." waits until the sentence card has settled, so the card never slides over it.
+    @State private var hitCopyShown = OnboardingFixture.current?.showsHit == true
 
-    /// How long the keyboard gets to report Full Access after a switch or new text.
-    private static let fullAccessGrace: Duration = .seconds(4)
-    /// The keyboard coming up (focus, or back from Settings) also posts an input mode change.
-    private static let keyboardSettle: TimeInterval = 1.5
-    /// How long Hex's keyboard gets to come on screen after a switch.
-    private static let hexKeyboardGrace: TimeInterval = 2
-
-    private var hasText: Bool {
-        !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-    }
-
-    private var complete: Bool {
-        OnboardingPractice.isDone(text: text, dictated: dictated, typedWithHex: hexWords, fullAccessOn: monitor.fullAccessOn)
+    private var isHit: Bool {
+        if case .hit = machine.practiceGuidance { return true }
+        return false
     }
 
     var body: some View {
         VStack(spacing: 0) {
-            OnboardingTopBar(model: model, onSkip: complete ? nil : onNext)
+            OnboardingTopBar(
+                activeSegment: isHit ? nil : OnboardingStep.practice.progressIndex,
+                trailingTitle: isHit ? nil : LocalizedStringKey(OnboardingCopy.laterKey),
+                trailingAction: isHit ? nil : onLater
+            )
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
-                    HStack(alignment: .center, spacing: 10) {
-                        if complete {
-                            Image(systemName: "checkmark.circle.fill")
-                                .font(.title2.weight(.medium))
-                                .foregroundStyle(HexTheme.success)
-                                .transition(.opacity.combined(with: .scale(scale: 0.9)))
+                    header
+                        .frame(maxWidth: .infinity)
+
+                    // The field always stays, also while Full Access is unclear.
+                    TextField(
+                        LocalizedStringKey(OnboardingCopy.practicePlaceholderKey),
+                        text: $machine.practiceText,
+                        prompt: Text(LocalizedStringKey(OnboardingCopy.practicePlaceholderKey)).foregroundStyle(HexTheme.textMuted),
+                        axis: .vertical
+                    )
+                    .font(.title3)
+                    .focused($fieldFocused)
+                    .lineLimit(3...6)
+                    .padding(16)
+                    .background(HexTheme.bgBase, in: .rect(cornerRadius: HexTheme.cardRadius))
+                    .accessibilityIdentifier("onboarding-practice-field")
+
+                    if !isHit {
+                        guidance
+                            // Leaves at once: the moving sentence card must not pass over a fading hint.
+                            .transition(.asymmetric(insertion: .opacity, removal: .identity))
+                    }
+
+                    if machine.practiceShowsSettingsLink {
+                        // The safety net: until iOS confirms Full Access, Settings is one tap away
+                        // under every hint, also before Tell's silent keyboard is recognised.
+                        Button {
+                            openSettings(openURL)
+                        } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: "gearshape")
+                                    .font(.footnote.weight(.medium))
+                                    .accessibilityHidden(true)
+                                Text(LocalizedStringKey(OnboardingCopy.openFullAccessSettingsKey))
+                                    .font(.subheadline.weight(.medium))
+                                    .fixedSize(horizontal: false, vertical: true)
+                                Spacer(minLength: 4)
+                                Image(systemName: "arrow.up.right")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(HexTheme.textFaint)
+                                    .accessibilityHidden(true)
+                            }
+                            .foregroundStyle(HexTheme.textMuted)
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
                         }
-                        OnboardingTitle(complete ? "That's Tell" : "Your turn")
-                            .contentTransition(.opacity)
+                        .buttonStyle(OnboardingPressStyle())
+                        .accessibilityIdentifier("onboarding-practice-full-access-link")
+                        .transition(.opacity)
                     }
-                    .onboardingStagger(1)
 
-                    Group {
-                        if complete {
-                            Text("It types wherever your cursor is, in any app.")
-                        } else {
-                            Text("Switch to Tell with \(Image(systemName: "globe")), then tap the Tell key.")
+                    if isHit {
+                        Button {
+                            showsCorrectionSheet = true
+                        } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: "character.book.closed")
+                                    .font(.footnote.weight(.medium))
+                                Text(LocalizedStringKey(OnboardingCopy.wordCorrectionChipKey))
+                                    .font(.subheadline.weight(.medium))
+                                    .fixedSize(horizontal: false, vertical: true)
+                                Spacer(minLength: 4)
+                                Image(systemName: "chevron.right")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(HexTheme.textFaint)
+                            }
+                            .foregroundStyle(HexTheme.textMuted)
+                            .padding(.horizontal, 14)
+                            .frame(minHeight: 44)
                         }
-                    }
-                    .font(.body)
-                    .foregroundStyle(HexTheme.textMuted)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(.top, -8)
-                    .onboardingStagger(2)
-
-                    TextField("Say anything…", text: $text, axis: .vertical)
-                        .font(.body)
-                        .foregroundStyle(HexTheme.textBase)
-                        .focused($fieldFocused)
-                        .lineLimit(2...5)
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 14)
-                        .background(HexTheme.bgBase, in: RoundedRectangle(cornerRadius: HexTheme.cardRadius, style: .continuous))
-                        .onboardingStagger(3)
-
-                    if heardNothing && !complete {
-                        practiceNote(icon: "waveform", Text("Tell didn't hear any words. Try speaking louder."))
-                    }
-
-                    if otherInput && !complete && monitor.fullAccessOn {
-                        practiceNote(
-                            icon: "hand.raised",
-                            Text("That wasn't Tell. Tap the Tell key on the Tell keyboard.")
-                        )
-                    } else if hexKeyboardMissing && !complete {
-                        practiceNote(
-                            icon: "keyboard",
-                            Text("Don't see the Tell key? Tap \(Image(systemName: "globe")) until the Tell keyboard appears.")
-                        )
-                    }
-
-                    if fullAccessLooksOff && !monitor.fullAccessOn {
-                        fullAccessNote
-                            .transition(.opacity.combined(with: .scale(scale: 0.98)))
+                        .buttonStyle(OnboardingPressStyle())
+                        .accessibilityIdentifier("onboarding-word-correction-chip")
+                        .transition(.opacity)
                     }
                 }
                 .padding(.top, 12)
-                .padding(.bottom, 16)
+                .padding(.bottom, 20)
             }
-            .scrollBounceBehavior(.basedOnSize)
+            .onboardingScrollEdge()
 
-            OnboardingPrimaryButton(title: "Continue", action: onNext)
-                .hexControlReveal(complete, reduceMotion: reduceMotion, scale: 0.96)
-                .allowsHitTesting(complete)
+            if machine.practiceGuidance == .enableFullAccess && !isHit {
+                // Anchored like every other step's main action, not floating in the middle.
+                OnboardingGlassPrimaryButton(title: LocalizedStringKey(OnboardingCopy.openSettingsKey)) {
+                    openSettings(openURL)
+                }
+                .accessibilityIdentifier("onboarding-practice-open-settings")
+                .padding(.vertical, 12)
+            }
+            if isHit {
+                VStack(spacing: 4) {
+                    OnboardingGlassPrimaryButton(
+                        title: LocalizedStringKey(OnboardingCopy.doneKey),
+                        action: onFinish
+                    )
+                    .accessibilityIdentifier("onboarding-practice-finish")
+                    OnboardingQuietButton(title: LocalizedStringKey(OnboardingCopy.copyMessageKey)) {
+                        UIPasteboard.general.string = machine.practiceText.trimmingCharacters(in: .whitespacesAndNewlines)
+                        copyCount += 1
+                    }
+                    .accessibilityIdentifier("onboarding-practice-copy")
+                }
                 .padding(.top, 8)
                 .padding(.bottom, 12)
-        }
-        .animation(HexMotion.settleAnimation(reduceMotion: reduceMotion), value: complete)
-        .animation(HexMotion.settleAnimation(reduceMotion: reduceMotion), value: fullAccessLooksOff)
-        .animation(HexMotion.reducedFade, value: heardNothing)
-        .animation(HexMotion.reducedFade, value: hexKeyboardMissing)
-        .animation(HexMotion.reducedFade, value: otherInput)
-        .onAppear {
-            guard OnboardingFixture.current != .tryDone else { return }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
-                fieldFocused = true
+                .transition(.opacity)
             }
         }
-        .task { await watchKeyboardDictations() }
-        .onReceive(NotificationCenter.default.publisher(for: UITextInputMode.currentInputModeDidChangeNotification)) { _ in
-            lastSwitchAt = Date()
-            if Date().timeIntervalSince(keyboardCameUpAt) >= Self.keyboardSettle { switchedKeyboards = true }
-            noteKeyboardActivity()
+        .animation(HexMotion.settleAnimation(reduceMotion: reduceMotion), value: isHit)
+        .animation(HexMotion.settleAnimation(reduceMotion: reduceMotion), value: machine.practiceGuidance == .enableFullAccess)
+        .tellCopiedFeedback(copyCount) { $0 > 0 }
+        .sheet(isPresented: $showsCorrectionSheet) {
+            OnboardingWordCorrectionSheet(companion: companion)
         }
-        .onChange(of: fieldFocused) { _, focused in
-            if focused { keyboardCameUpAt = Date() }
+        .task {
+            monitor.refresh()
+            if !OnboardingFixture.isSnapshot { machine.beginPracticeCheck() }
+            machine.updatePracticeEnvironment(
+                fullAccess: monitor.fullAccess,
+                keyboardShown: KeyboardBridge().isKeyboardShown()
+            )
+            if TellMomentFixture.name == "onboarding-moment-hit" {
+                try? await Task.sleep(for: .seconds(2.5))
+                guard !Task.isCancelled else { return }
+                machine.practiceText += " " + String(localized: String.LocalizationValue(OnboardingCopy.suggestionSentenceKey))
+                machine.notePracticeDictationInserted(resultID: "fixture-\(UUID().uuidString)")
+                return
+            }
+            await focusFieldSoon()
+        }
+        .task {
+            await watchKeyboard()
+        }
+        .task {
+            await watchSilentTellKeyboard()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UITextInputMode.currentInputModeDidChangeNotification)) { _ in
+            noteKeyboardActivity()
         }
         .onChange(of: scenePhase) { _, phase in
             guard phase == .active else { return }
-            keyboardCameUpAt = Date()
-            // The page can open while Hex comes back from Settings, before it can take focus.
-            if !fieldFocused && OnboardingFixture.current != .tryDone {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { fieldFocused = true }
+            keyboardActivity = 0
+            machine.beginPracticeCheck()
+            monitor.refresh()
+            machine.updatePracticeEnvironment(
+                fullAccess: monitor.fullAccess,
+                keyboardShown: KeyboardBridge().isKeyboardShown()
+            )
+            if !fieldFocused && !isHit && OnboardingFixture.current != .tryDone {
+                Task { await focusFieldSoon() }
             }
         }
-        .onChange(of: text) { old, new in
-            if hasText {
-                heardNothing = false
+        .onChange(of: monitor.fullAccess) { _, fullAccess in
+            machine.updatePracticeEnvironment(
+                fullAccess: fullAccess,
+                keyboardShown: KeyboardBridge().isKeyboardShown()
+            )
+        }
+        .onChange(of: machine.practiceText) { old, new in
+            let shown = OnboardingFixture.isSnapshot || KeyboardBridge().isKeyboardShown()
+            machine.handlePracticeTextChange(from: old, to: new, tellKeyboardShown: shown)
+            if !new.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 noteKeyboardActivity()
             }
-            attributeText(from: old, to: new)
         }
-        .onChange(of: monitor.fullAccessOn) { _, on in
-            if on { fullAccessLooksOff = false }
+        .task(id: isHit) {
+            guard isHit, !hitCopyShown else { return }
+            if !reduceMotion {
+                // Keyboard leaves and the card settles first; only then the line fades in.
+                try? await Task.sleep(for: .seconds(HexMotion.settleDuration + 0.25))
+                guard !Task.isCancelled else { return }
+            }
+            withAnimation(.easeIn(duration: 0.14)) { hitCopyShown = true }
+        }
+        .onChange(of: isHit) { _, nowHit in
+            guard nowHit else { return }
+            fieldFocused = false
+            hitTrigger += 1
+            // Only a real keyboard dictation marks the keyboard as activated, and History syncs at once.
+            OnboardingProgress.markKeyboardActivated()
+            if !OnboardingFixture.isSnapshot { companion.drainKeyboardSpool() }
+            UIAccessibility.post(
+                notification: .announcement,
+                argument: String(localized: String.LocalizationValue(OnboardingCopy.hitHeadlineKey))
+            )
         }
         .task(id: keyboardActivity) {
-            // iOS tells only the keyboard about Full Access, and the keyboard writes it to the
-            // App Group as soon as it opens with it; nothing a few seconds after a keyboard
-            // switch or new text means it's off (or the Hex keyboard isn't the one up).
-            guard keyboardActivity > 0 else { return }
-            try? await Task.sleep(for: Self.fullAccessGrace)
+            guard keyboardActivity > 0, !monitor.fullAccessOn else { return }
+            try? await Task.sleep(for: OnboardingStateMachine.fullAccessGrace)
             guard !Task.isCancelled, !monitor.fullAccessOn else { return }
-            if !hasText, let switchedAt = lastSwitchAt,
-               abs(switchedAt.timeIntervalSince(keyboardCameUpAt)) < Self.keyboardSettle {
-                return
+            // The Apple keyboard never times out Full Access; only Tell's own keyboard can.
+            machine.notePracticeFullAccessTimedOut(tellKeyboardShown: KeyboardBridge().isKeyboardShown())
+        }
+    }
+
+    @ViewBuilder
+    private var guidance: some View {
+        switch machine.practiceGuidance {
+        case .switchWithGlobe:
+            GlobeGuidance()
+        case .tapTellKey:
+            Text(LocalizedStringKey(OnboardingCopy.tapTellKeyKey))
+        case .keyboardSetUp:
+            Text(LocalizedStringKey(OnboardingCopy.keyboardSetUpKey))
+                .accessibilityIdentifier("onboarding-practice-keyboard-set-up")
+        case .nothingHeard:
+            Text(LocalizedStringKey(OnboardingCopy.nothingHeardKey))
+                .accessibilityIdentifier("onboarding-practice-nothing-heard")
+        case .enableFullAccess:
+            VStack(alignment: .leading, spacing: 12) {
+                Text(LocalizedStringKey(OnboardingCopy.tellActiveAllowAccessKey))
+                    .font(.callout.weight(.medium))
+                    .foregroundStyle(HexTheme.textBase)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("onboarding-practice-tell-active")
+                // Build 45: one calm path line instead of the settings miniature, which the
+                // open keyboard and the anchored „Einstellungen öffnen“ button cut in half.
+                Text(LocalizedStringKey(OnboardingCopy.fullAccessPathKey))
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(HexTheme.textMuted)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("onboarding-practice-full-access-path")
             }
-            fullAccessLooksOff = true
+        case .hit:
+            EmptyView()
         }
     }
 
-    /// The keyboard's dictations, through the App Group: a new inserted result means one
-    /// arrived; a new empty one means it heard nothing (the keyboard itself stays quiet).
-    private func watchKeyboardDictations() async {
-        guard !OnboardingFixture.isSnapshot else { return }
-        let bridge = KeyboardBridge()
-        let insertedAtStart = bridge.lastInsertedResultID
-        var emptyAtStart = bridge.lastEmptyDictationAt
-        while !Task.isCancelled {
-            try? await Task.sleep(for: .milliseconds(250))
-            followHexKeyboard(bridge)
-            if bridge.lastInsertedResultID != insertedAtStart {
-                dictated = true
-                heardNothing = false
+    @ViewBuilder
+    private var header: some View {
+        VStack(spacing: 10) {
+            if isHit {
+                HStack(alignment: .center, spacing: 10) {
+                    TellHit(size: 58, feedback: hitTrigger == 1 ? .practice : .none,
+                            arrow: hitTrigger != 0 || !machine.practiceDictated)
+                        .id(hitTrigger)
+                    OnboardingTitle(LocalizedStringKey(OnboardingCopy.hitHeadlineKey))
+                }
+                Text(LocalizedStringKey(OnboardingCopy.hitSubcopyKey))
+                    .opacity(hitCopyShown ? 1 : 0)
+                    .accessibilityHidden(!hitCopyShown)
+                    .transition(.identity)
+                    .font(.body)
+                    .foregroundStyle(HexTheme.textMuted)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                OnboardingTitle(LocalizedStringKey(OnboardingCopy.practiceHeadlineKey))
+                    .transition(.identity)
+                Text(LocalizedStringKey(OnboardingCopy.practiceHintKey))
+                    .font(.body)
+                    .foregroundStyle(HexTheme.textMuted)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("onboarding-practice-hint")
             }
-            let empty = bridge.lastEmptyDictationAt
-            if let empty, empty != emptyAtStart {
-                emptyAtStart = empty
-                if !dictated { heardNothing = true }
-            }
         }
     }
 
-    /// After a keyboard switch, Hex's keyboard has `hexKeyboardGrace` to come on screen (it says
-    /// so in the App Group, `KeyboardPresence`); if it doesn't, another keyboard is up, or Hex's
-    /// never drew, and the page says to switch again. Only with Full Access, which the keyboard
-    /// needs to write there; without it the Full Access note shows instead.
-    private func followHexKeyboard(_ bridge: KeyboardBridge) {
-        guard switchedKeyboards, monitor.fullAccessOn, !bridge.isKeyboardShown() else {
-            hexKeyboardAwaySince = nil
-            if hexKeyboardMissing { hexKeyboardMissing = false }
-            return
-        }
-        let since = hexKeyboardAwaySince ?? Date()
-        hexKeyboardAwaySince = since
-        let missing = Date().timeIntervalSince(since) >= Self.hexKeyboardGrace
-        if hexKeyboardMissing != missing { hexKeyboardMissing = missing }
-    }
-
-    /// New words count only while Hex's keyboard is on screen (`KeyboardPresence`): iOS's
-    /// dictation and other keyboards take it off screen, so what they type never finishes the
-    /// practice, and the page says to use the Hex key. Text Hex's keyboard adds clears that.
-    private func attributeText(from old: String, to new: String) {
-        let total = OnboardingPractice.words(in: new)
-        guard total > 0 else {
-            hexWords = 0
-            otherInput = false
-            return
-        }
-        hexWords = min(hexWords, total)
-        guard new.count > old.count else { return }
-        if OnboardingFixture.isSnapshot || KeyboardBridge().isKeyboardShown() {
-            hexWords = min(total, hexWords + OnboardingPractice.wordsAdded(from: old, to: new))
-            otherInput = false
-        } else {
-            otherInput = true
-        }
-    }
-
-    private func practiceNote(icon: String, _ text: Text) -> some View {
-        HStack(alignment: .top, spacing: 8) {
-            Image(systemName: icon)
-                .font(.subheadline.weight(.medium))
-                .padding(.top, 1)
-            text
-        }
-        .font(.subheadline)
-        .foregroundStyle(HexTheme.textMuted)
-        .padding(.horizontal, 4)
-        .transition(.opacity)
-        .accessibilityElement(children: .combine)
+    private func focusFieldSoon() async {
+        guard OnboardingFixture.current != .tryDone, !isHit else { return }
+        try? await Task.sleep(for: OnboardingStateMachine.practiceFocusDelay)
+        guard !Task.isCancelled, !isHit else { return }
+        fieldFocused = true
     }
 
     private func noteKeyboardActivity() {
@@ -952,134 +1110,36 @@ private struct OnboardingPracticePage: View {
         keyboardActivity += 1
     }
 
-    private var fullAccessNote: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack(alignment: .top, spacing: 10) {
-                Image(systemName: "exclamationmark.circle.fill")
-                    .font(.body.weight(.medium))
-                    .foregroundStyle(HexTheme.warmMic)
-                    .padding(.top, 1)
-                Text("Turn on Allow Full Access")
-                    .font(.body.weight(.medium))
-                    .foregroundStyle(HexTheme.textBase)
+    /// Tell's keyboard without Full Access never reports (iOS blocks the shared group), so the
+    /// field's own input mode decides: a silent third-party keyboard turns into the Full Access
+    /// guide after `extensionWithoutReportGrace`, instead of the globe hint for ever.
+    private func watchSilentTellKeyboard() async {
+        guard !OnboardingFixture.isSnapshot else { return }
+        let bridge = KeyboardBridge()
+        while !Task.isCancelled {
+            if !isHit {
+                machine.notePracticeKeyboardMode(
+                    extensionActive: fieldFocused && KeyboardExtensionProbe.thirdPartyKeyboardActive(),
+                    tellReported: bridge.isKeyboardShown() || monitor.fullAccessOn
+                )
             }
-            .accessibilityElement(children: .combine)
-
-            OnboardingSecondaryButton(title: "Open Settings", icon: "gearshape.fill") {
-                openSettings(openURL)
-            }
-        }
-        .padding(16)
-        .background(HexTheme.bgBase, in: RoundedRectangle(cornerRadius: HexTheme.cardRadius, style: .continuous))
-    }
-}
-
-// MARK: - Hex is ready
-
-/// What's left on page 6, first what matters most.
-enum OnboardingLeft: Equatable {
-    case nothing
-    case model
-    case microphone
-    case keyboard
-    case fullAccess
-
-    static func resolve(modelReady: Bool, microphoneGranted: Bool, keyboardAdded: Bool?, fullAccessOn: Bool) -> Self {
-        if !modelReady { return .model }
-        if !microphoneGranted { return .microphone }
-        if keyboardAdded == false { return .keyboard }
-        if !fullAccessOn { return .fullAccess }
-        return .nothing
-    }
-
-    /// Try again goes back to the practice: worth it once Settings has the microphone or the
-    /// keyboard, or to use the keyboard once for Full Access. Not on "Hex is ready", with
-    /// nothing left, nor while the model gets ready, whose card has its own Try again.
-    var offersTryAgain: Bool {
-        self == .microphone || self == .keyboard || self == .fullAccess
-    }
-}
-
-/// Page 6. "Hex is ready" only once every step is done (the model included); until then it
-/// says what's left. Start using Hex never waits on it (App Review 5.1.1(iv)).
-private struct OnboardingReadyPage: View {
-    @Environment(\.openURL) private var openURL
-    let monitor: KeyboardSetupMonitor
-    let model: OnboardingModel
-    let onRetry: () -> Void
-    let onTryAgain: () -> Void
-    let onStart: () -> Void
-    /// The overview's rows: end onboarding and open Wörter, Meetings or Geräte-Sync.
-    var onOpen: (OnboardingDestination?) -> Void = { _ in }
-
-    private var left: OnboardingLeft {
-        OnboardingLeft.resolve(
-            modelReady: model.isReady,
-            microphoneGranted: monitor.microphone == .granted,
-            keyboardAdded: monitor.keyboardAdded,
-            fullAccessOn: monitor.fullAccessOn
-        )
-    }
-
-    var body: some View {
-        VStack(spacing: 0) {
-            if left == .model {
-                Spacer(minLength: 24)
-                OnboardingModelWait(model: model, onRetry: onRetry, onWithoutModel: onStart)
-                    .onboardingStagger(1)
-                Spacer(minLength: 24)
-            } else {
-                ScrollView {
-                    VStack(spacing: 28) {
-                        status
-                            .onboardingStagger(1)
-                        // 1.0.2: four things Tell does on every platform, three a tap away.
-                        OnboardingCapabilities(onOpen: onOpen)
-                            .onboardingStagger(2)
-                    }
-                    .padding(.top, 32)
-                    .padding(.bottom, 16)
-                }
-                .scrollBounceBehavior(.basedOnSize)
-            }
-            if left.offersTryAgain {
-                OnboardingQuietButton(title: "Try again", action: onTryAgain)
-                    .padding(.bottom, 8)
-                    .onboardingStagger(3)
-            }
-            OnboardingPrimaryButton(title: "Start using Tell", action: onStart)
-                .padding(.bottom, 12)
-                .onboardingStagger(4)
+            try? await Task.sleep(for: .milliseconds(150))
         }
     }
 
-    private var status: some View {
-        VStack(spacing: 14) {
-            if left == .nothing {
-                HexMarkView(size: 56)
-                    .padding(.bottom, 10)
+    /// Polls the keyboard's reports: a new insert (each ID counts once) and an empty dictation.
+    private func watchKeyboard() async {
+        guard !OnboardingFixture.isSnapshot else { return }
+        let bridge = KeyboardBridge()
+        machine.notePracticeBaselineResult(bridge.lastInsertedResultID)
+        while !Task.isCancelled {
+            try? await Task.sleep(for: .milliseconds(250))
+            guard !Task.isCancelled else { return }
+            machine.updatePracticeEnvironment(fullAccess: monitor.fullAccess, keyboardShown: bridge.isKeyboardShown())
+            if let result = bridge.lastInsertedResultID {
+                machine.notePracticeDictationInserted(resultID: result)
             }
-            OnboardingTitle(left == .nothing ? "Tell is ready" : "Almost ready")
-            subtitle
-                .font(.body)
-                .foregroundStyle(HexTheme.textMuted)
-                .multilineTextAlignment(.center)
-                .fixedSize(horizontal: false, vertical: true)
-            if left == .microphone || left == .keyboard {
-                OnboardingQuietButton(title: "Open Settings") { openSettings(openURL) }
-                    .padding(.top, 4)
-            }
-        }
-        .frame(maxWidth: .infinity)
-    }
-
-    @ViewBuilder
-    private var subtitle: some View {
-        switch left {
-        case .nothing, .model: Text("Tap the Tell key in any app to talk.")
-        case .microphone: Text("Allow the microphone in Settings.")
-        case .keyboard: Text("Add the Tell keyboard in Settings.")
-        case .fullAccess: Text("Use the Tell keyboard once to finish.")
+            machine.notePracticeEmptyDictation(at: bridge.lastEmptyDictationAt)
         }
     }
 }

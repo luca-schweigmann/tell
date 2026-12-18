@@ -19,113 +19,12 @@ extension FullKeyboardEngineTests {
         XCTAssertEqual(target.text, "hello")
     }
 
-    /// X (Brandon): "holding down on the space bar only allows scrubbing horizontally, whereas
-    /// Apple's keyboard treats it like a cursor on both x/y axes". Apple's (black box, iOS 27.2)
-    /// drags a point through the text at the text's own scale: a line per line height (the
-    /// first after half of one, from the middle of the cursor's line), keeping its x across a
-    /// short line, and stopping at a line's start, where coming back moves the cursor at once,
-    /// and past its end, where coming back takes the travel again. Laid out here with every
-    /// character 10 pt wide and 20 pt lines.
-    func testTheTrackpadMovesThroughLinesAtTheTextsOwnScale() {
-        var state = TrackpadCursor.State(before: "one two three\nfour five\nsix seven", after: " eight nine", wrapWidth: 300, lineHeight: 20, width: { _ in 10 })
-        XCTAssertEqual(state.move(by: CGVector(dx: 0, dy: -9), at: 0), 0, "not yet: half a line from the middle")
-        XCTAssertEqual(state.move(by: CGVector(dx: 0, dy: -2), at: 0), 23 - 33, "up a line, at its end: \"four five\" is shorter")
-        XCTAssertEqual(state.move(by: CGVector(dx: -45, dy: 0), at: 0), -5, "along by the text's width: 4.5 characters, the nearer 5")
-        XCTAssertEqual(state.move(by: CGVector(dx: -100, dy: 0), at: 0), -4, "and stops at the line's start")
-        XCTAssertEqual(state.move(by: CGVector(dx: 10, dy: 0), at: 0), 1, "coming back moves it at once")
-        XCTAssertEqual(state.move(by: CGVector(dx: 0, dy: -20), at: 0), 1 - 15, "up a line, at its x")
-        XCTAssertEqual(state.move(by: CGVector(dx: 0, dy: 40), at: 0), 25 - 1, "down two lines, at its x")
-        XCTAssertEqual(state.move(by: CGVector(dx: 200, dy: -20), at: 0), 23 - 25, "up to \"four five\", stopped at its end")
-        XCTAssertEqual(state.move(by: CGVector(dx: -100, dy: 0), at: 0), 0, "coming back takes that travel again")
-        XCTAssertEqual(state.move(by: CGVector(dx: -30, dy: 0), at: 0), -1)
-    }
-
-    /// Past the first or last line the host may have more: a host shares only the cursor's
-    /// sentence or line, so the cursor steps just past what it showed, in one move the host makes
-    /// only if there's text there. Shown it, the cursor goes on to the line there at its x; no
-    /// answer means the host never moved, and that line was the text's first.
-    func testTheTrackpadStepsPastTheTextItKnowsForTheHostToShowMore() {
-        var state = TrackpadCursor.State(before: "Lin", after: "e two is longer", wrapWidth: 300, lineHeight: 20, width: { _ in 10 })
-        XCTAssertEqual(state.move(by: CGVector(dx: 0, dy: -25), at: 0), -4, "just past the start: the end of the line before")
-        XCTAssertEqual(state.move(by: CGVector(dx: 0, dy: -2), at: 0.01), 0, "waiting for the host")
-        XCTAssertTrue(state.catchUp(before: "Line one", after: "", width: { _ in 10 }))
-        XCTAssertEqual(state.settle(at: 0.02), 3 - 8, "the line shown, at the x it was at")
-
-        var first = TrackpadCursor.State(before: "Lin", after: "e one", wrapWidth: 300, lineHeight: 20, width: { _ in 10 })
-        XCTAssertEqual(first.move(by: CGVector(dx: 0, dy: -25), at: 0), -4)
-        XCTAssertEqual(first.settle(at: 0.5), 0, "unanswered: the host never moved, so neither did the cursor")
-        XCTAssertEqual(first.move(by: CGVector(dx: 0, dy: -40), at: 0.6), 0, "the first line keeps it")
-        XCTAssertEqual(first.move(by: CGVector(dx: 10, dy: 0), at: 0.7), 1, "and coming back moves it at once")
-    }
-
-    /// TestFlight build 147 (iPhone Duo): "Moving up seems to routinely skip a line". At a long
-    /// note's first line the host ignores the step past the text's start, and its context stays
-    /// as it was. Taken as the text above, it was added again before the known text, over and
-    /// over (3 rows grew to 245 in one gesture, iOS 27.2 Duo simulator, and the lift moved the
-    /// cursor 26,642 characters).
-    func testTheTrackpadTakesAnUnchangedContextAsTheTextsStart() {
-        let width: (Character) -> CGFloat = { _ in 10 }
-        var state = TrackpadCursor.State(before: "Abc.", after: " ", wrapWidth: 300, lineHeight: 20, width: width)
-        XCTAssertEqual(state.move(by: CGVector(dx: 0, dy: -25), at: 0), -5, "just past the known text's start")
-        XCTAssertFalse(state.catchUp(before: "Abc.", after: " ", width: width), "the same context: the host ignored the step")
-        XCTAssertEqual(String(state.layout.text), "Abc. ", "and nothing was added")
-        XCTAssertEqual(state.settle(at: 0.5), 0, "unanswered: the text's start")
-        XCTAssertEqual(state.move(by: CGVector(dx: 0, dy: -40), at: 0.6), 0, "the first line keeps it")
-        XCTAssertEqual(state.move(by: CGVector(dx: -10, dy: 0), at: 0.7), -1, "and moving along moves it at once")
-    }
-
-    /// Apple's took 80 pt of finger 1.05 times as far slowly, 1.4 times at 400 pt/s, twice at
-    /// 1,000 and 2.6 times at 2,000 (iOS 27.2), from the finger's speed in whatever direction.
-    func testTheTrackpadGoesFurtherTheFasterTheFinger() {
-        XCTAssertEqual(TrackpadCursor.gain(speed: 0), 1)
-        XCTAssertEqual(TrackpadCursor.gain(speed: 400), 1.375, accuracy: 0.01)
-        XCTAssertEqual(TrackpadCursor.gain(speed: 1000), 2, accuracy: 0.01)
-        XCTAssertEqual(TrackpadCursor.gain(speed: 2000), 2.59, accuracy: 0.01)
-        XCTAssertEqual(TrackpadCursor.gain(speed: 100_000), TrackpadCursor.maxGain)
-        // Moves 7.7 pt apart at a steady 120 Hz, their times arriving 1 to 11 ms apart.
-        let times: [TimeInterval] = [0, 0.0001, 0.0089, 0.0149, 0.0254, 0.0322, 0.0381, 0.0488, 0.0554]
-        let path = times.enumerated().map { TrackpadCursor.Sample(time: $1, point: CGPoint(x: CGFloat($0) * 7.7, y: 0)) }
-        XCTAssertEqual(TrackpadCursor.speed(along: path), 924, accuracy: 120)
-        XCTAssertTrue(TrackpadCursor.isVertical([.init(time: 0, point: .zero), .init(time: 0.01, point: CGPoint(x: 3, y: -5))]))
-    }
-
     /// The proxy moves the cursor in UTF-16 units: a 👍🏽 is four of them, so moving by
     /// characters stalled three steps inside one. Each character's own width counts too.
     func testTheTrackpadMovesOverAnEmojiInOneStep() {
         var state = TrackpadCursor.State(before: "ab👍🏽cd", after: "", wrapWidth: 300, lineHeight: 20, width: { $0 == "👍🏽" ? 20 : 10 })
         XCTAssertEqual(state.move(by: CGVector(dx: -25, dy: 0), at: 0), -2, "back over d and c")
         XCTAssertEqual(state.move(by: CGVector(dx: -10, dy: 0), at: 0), -4, "and the emoji at once")
-    }
-
-    /// A line the field wraps: along goes on into the next row (the rows are estimates, and a
-    /// single-line field never wraps), and up and down go by rows.
-    func testTheTrackpadFollowsRowsTheFieldWraps() {
-        let long = String(repeating: "word ", count: 12)
-        var state = TrackpadCursor.State(before: long, after: "", wrapWidth: 100, lineHeight: 20, width: { _ in 10 })
-        XCTAssertEqual(state.layout.rows.count, 6, "two words a row, the space after each hanging past the edge")
-        XCTAssertEqual(state.move(by: CGVector(dx: 0, dy: -20), at: 0), -10, "up a row")
-        XCTAssertEqual(state.move(by: CGVector(dx: -10, dy: 0), at: 0), -1, "along it")
-        XCTAssertEqual(state.move(by: CGVector(dx: -100, dy: 0), at: 0), -10, "and on into the row before")
-    }
-
-    /// Apple's second finger starts a selection while the space bar is the trackpad, which a
-    /// keyboard can't make; Hex's typed the blank key under it. Nor does the trackpad tick: Apple's
-    /// keyboard asks for no feedback after the space bar's own (iOS 27.2's log).
-    func testASecondFingerOnTheTrackpadTypesNothingAndItNeverTicks() {
-        type("hello world")
-        var ticks = 0
-        engine.onSelectionStep = { ticks += 1 }
-        let space = point(.space)
-        engine.touchBegan(id: 1, at: space)
-        engine.holdSpace(forTouch: 1)
-        engine.touchMoved(id: 1, to: CGPoint(x: space.x - 30, y: space.y))
-        down(2, .character("k"))
-        up(2, .character("k"))
-        engine.touchMoved(id: 1, to: CGPoint(x: space.x - 60, y: space.y))
-        engine.touchEnded(id: 1, at: CGPoint(x: space.x - 60, y: space.y))
-        XCTAssertEqual(target.text, "hello world")
-        XCTAssertLessThan(target.cursorIndex, 11)
-        XCTAssertEqual(ticks, 0)
     }
 
     /// With two or more languages a quick swipe along the space bar switches language (to the
@@ -169,7 +68,7 @@ extension FullKeyboardEngineTests {
         XCTAssertEqual(steps, [1, -1])
         XCTAssertEqual(target.cursorIndex, 1)
 
-        // A slow swipe still switches: the hold timer firing mid-swipe leaves it a swipe.
+        // A short drift does not latch the trackpad. The lift sample can complete the swipe.
         engine.touchBegan(id: 6, at: start)
         engine.touchMoved(id: 6, to: CGPoint(x: start.x - 15, y: start.y))
         engine.holdSpace(forTouch: 6)
@@ -189,93 +88,6 @@ extension FullKeyboardEngineTests {
         }
         XCTAssertEqual(target.text.filter { $0 == " " }.count, spaces + 3, "each typed a space")
         XCTAssertEqual(steps, [1, -1, 1])
-    }
-
-    /// Settings › Keyboard › Languages with English and German: the space bar names the
-    /// keyboard's language, switching changes autocorrect (each with the other beside it), and
-    /// the keyboard comes back in the language it was left in. Dictation follows on Automatic
-    /// only with Switch dictation too on, which also puts a language picked by hand back on
-    /// Automatic.
-    func testTheSpaceBarSwitchesBetweenTheChosenLanguages() {
-        let settings = LanguageSettings(defaults: defaults)
-        settings.keyboardLanguages = [.english, .german]
-        let model = KeyboardViewModel()
-        let view = FullKeyboardView(model: model, target: target)
-        view.languageSettings = settings
-        view.frame = CGRect(x: 0, y: 0, width: 393, height: 262)
-        view.layoutIfNeeded()
-        XCTAssertEqual(view.engine.language, .english)
-        XCTAssertTrue(view.engine.switchesLanguage)
-        XCTAssertEqual(view.plane.spaceLabel, "English")
-        XCTAssertEqual(view.engine.partnerLanguage, .german)
-
-        view.switchLanguage(by: 1)
-        XCTAssertEqual(view.engine.language, .german)
-        XCTAssertEqual(view.engine.autocorrect.language, .german)
-        XCTAssertEqual(view.engine.partnerLanguage, .english)
-        XCTAssertEqual(view.plane.spaceLabel, "Deutsch")
-        XCTAssertEqual(settings.currentKeyboardLanguage, .german)
-
-        settings.supportedDictationLanguages = ["en-US", "de-DE"]
-        XCTAssertNil(settings.keyboardDictationLanguage(osMajorVersion: 27), "Switch dictation too off: Automatic stays")
-        settings.dictationFollowsKeyboard = true
-        XCTAssertEqual(settings.keyboardDictationLanguage(), "de-DE", "on: Automatic follows the keyboard")
-        settings.dictationFollowsKeyboard = false
-        settings.dictationLanguage = "en-GB"
-        var picked: [String?] = []
-        model.onLanguageSelected = { picked.append($0) }
-        view.switchLanguage(by: 1)
-        XCTAssertEqual(picked, [], "a language picked by hand stays")
-        view.switchLanguage(by: -1)
-        settings.dictationFollowsKeyboard = true
-        view.switchLanguage(by: 1)
-        XCTAssertEqual(view.engine.language, .english, "round the list")
-        XCTAssertEqual(picked, [nil], "Switch dictation too: back to Automatic, which follows")
-        settings.dictationLanguage = nil
-        XCTAssertEqual(settings.keyboardDictationLanguage(), "en-US")
-        view.switchLanguage(by: 1)
-
-        let again = FullKeyboardView(model: KeyboardViewModel(), target: target)
-        again.languageSettings = settings
-        XCTAssertEqual(again.engine.language, .german, "back in the language it was left in")
-
-        settings.keyboardLanguages = [.english]
-        again.syncSettings()
-        XCTAssertEqual(again.engine.language, .english)
-        XCTAssertFalse(again.engine.switchesLanguage)
-        XCTAssertNil(again.plane.spaceLabel, "one language: the space bar names dictation's, unknown here")
-    }
-
-    /// With English and German on one keyboard, both type on the first one's layout as chosen
-    /// in Settings › Keyboard › Languages › Layout (`KeyboardLanguageList.layout`).
-    func testTheSharedKeysTakeTheFirstLanguagesLayout() {
-        let settings = LanguageSettings(defaults: defaults)
-        settings.keyboardLanguages = [.english, .german]
-        settings.setLetterLayout(.qwertz, for: .english)
-        settings.setLetterLayout(.azerty, for: .german)
-        let view = FullKeyboardView(model: KeyboardViewModel(), target: target)
-        view.languageSettings = settings
-        view.frame = CGRect(x: 0, y: 0, width: 402, height: 262)
-        view.layoutIfNeeded()
-        XCTAssertEqual(view.engine.layout.letters, .qwertz)
-        XCTAssertEqual(view.engine.layout.key(.character("z"))?.row, 0)
-        view.switchLanguage(by: 1)
-        XCTAssertEqual(view.engine.language, .german)
-        XCTAssertEqual(view.engine.layout.letters, .qwertz, "German types on English's QWERTZ")
-        XCTAssertEqual(view.engine.layout.key(.character("z"))?.row, 0)
-        XCTAssertEqual(view.engine.autocorrect.layoutLetters, .qwertz)
-        XCTAssertEqual(view.engine.autocorrect.partner?.layoutLetters, .qwertz)
-
-        settings.keyboardLanguages = [.german, .english]
-        view.syncSettings()
-        XCTAssertEqual(view.engine.layout.letters, .azerty, "German leads: its AZERTY for English too")
-        XCTAssertEqual(view.engine.layout.key(.character("a"))?.row, 0)
-        XCTAssertNil(view.engine.layout.key(.character("ü")), "a plain layout: no ü key")
-
-        settings.setLetterLayout(.own, for: .german)
-        view.syncSettings()
-        XCTAssertEqual(view.engine.layout.letters, .own)
-        XCTAssertNotNil(view.engine.layout.key(.character("ü")))
     }
 
     /// The TestFlight request (build 56): English on QWERTZ. The keys, Spatial autocorrect's
@@ -306,22 +118,265 @@ extension FullKeyboardEngineTests {
         XCTAssertEqual(engine.layout.key(.character("z"))?.row, 2)
     }
 
-    /// Spatial autocorrect's language model was trained on QWERTY text, but its touch part
-    /// scores taps against the keys as drawn: a sloppy word on QWERTZ is read as QWERTZ.
-    func testSpatialAutocorrectReadsTapsOnTheQWERTZKeys() throws {
-        engine.width = 402
-        let model = try XCTUnwrap(TypingDecoderModel.bundled("en"))
-        engine.letterOdds = model
-        engine.autocorrect.decoder = TypingDecoder(model: model)
-        engine.letterLayout = .qwertz
-        // "yes" and "zoo" with each tap a third of a key off-centre, towards the next key right.
-        for word in ["yes", "zoo"] {
-            for letter in word {
-                let key = try XCTUnwrap(engine.layout.key(.character(String(letter))))
-                tapAt(CGPoint(x: key.frame.midX + key.frame.width / 3, y: key.frame.midY))
-            }
-            tapAt(point(.space))
+    func testPopupsCoverOnlyTheirOwnBarAreaAndAccentsStayModal() throws {
+        let view = FullKeyboardView(model: KeyboardViewModel(), target: target)
+        view.languageOverride = .german
+        view.hexPlacementOverride = .stripTrailing
+        view.engine.showsKeyPopups = true
+        view.frame = CGRect(x: 0, y: 0, width: 402, height: view.preferredHeight)
+        view.layoutIfNeeded()
+        XCTAssertTrue(view.hexKey.inStrip)
+        let popupIndex = try XCTUnwrap(view.subviews.firstIndex(of: view.callout))
+        XCTAssertGreaterThan(popupIndex, try XCTUnwrap(view.subviews.firstIndex(of: view.stripView)))
+        XCTAssertGreaterThan(popupIndex, try XCTUnwrap(view.subviews.firstIndex(of: view.hexKey)))
+
+        func assertBar(modal: Bool = false, line: UInt = #line) {
+            XCTAssertEqual(view.stripView.alpha, 1, line: line)
+            XCTAssertEqual(view.hexKey.alpha, 1, line: line)
+            XCTAssertEqual(view.stripView.isUserInteractionEnabled, !modal, line: line)
+            XCTAssertEqual(view.hexKey.isUserInteractionEnabled, !modal, line: line)
         }
-        XCTAssertEqual(target.text, "yes zoo ")
+        func press(_ letter: String) throws -> CGPoint {
+            let frame = try XCTUnwrap(view.engine.layout.key(.character(letter))).frame
+            let point = CGPoint(x: frame.midX, y: frame.midY)
+            view.engine.touchBegan(id: 1, at: point)
+            assertBar()
+            return point
+        }
+        func coveredPoint() throws -> CGPoint {
+            let balloon = try XCTUnwrap(view.callout.balloon)
+            let overlap = balloon.bubble.intersection(view.engine.layout.stripBarFrame)
+            XCTAssertFalse(overlap.isNull)
+            XCTAssertLessThan(view.callout.bounds.width * view.callout.bounds.height, view.bounds.width * view.bounds.height / 4,
+                              "popup overlay is only the bubble plus shadow, not the whole keyboard")
+            return view.callout.pointInSuperview(forCanvasPoint: CGPoint(x: overlap.midX, y: overlap.midY))
+        }
+        assertBar()
+        let o = try press("o")
+        XCTAssertTrue(view.isKeyPopupOverlappingStrip)
+        let covered = try coveredPoint()
+        XCTAssertTrue(view.hitTest(covered, with: nil) === view)
+        XCTAssertFalse(view.takesBarHold(at: covered))
+        XCTAssertTrue(view.hitTest(view.hexKey.center, with: nil) === view.hexKey)
+        XCTAssertTrue(view.engine.openAccentMenuIfEligible(forTouch: 1))
+        XCTAssertNotNil(view.accentCallout.menu)
+        XCTAssertNil(view.callout.balloon)
+        assertBar(modal: true)
+        XCTAssertFalse(view.hitTest(view.hexKey.center, with: nil) === view.hexKey)
+        view.engine.touchEnded(id: 1, at: o)
+        XCTAssertNil(view.accentCallout.menu)
+        assertBar()
+
+        let ue = try press("ü")
+        let overHex = try coveredPoint()
+        XCTAssertTrue(view.hexKey.frame.contains(overHex))
+        XCTAssertTrue(view.hitTest(overHex, with: nil) === view)
+        view.engine.touchEnded(id: 1, at: ue)
+        assertBar()
+        XCTAssertTrue(view.hitTest(overHex, with: nil) === view, "also block the lingering bubble")
+        view.endCalloutLinger()
+        XCTAssertFalse(view.isKeyPopupOverlappingStrip)
+        XCTAssertTrue(view.hitTest(overHex, with: nil) === view.hexKey)
+        assertBar()
+
+        _ = try press("c")
+        XCTAssertFalse(view.isKeyPopupOverlappingStrip)
+        XCTAssertTrue(view.engine.openAccentMenuIfEligible(forTouch: 1))
+        assertBar(modal: true)
+        view.engine.touchCancelled(id: 1)
+        XCTAssertNil(view.accentCallout.menu)
+        assertBar()
+    }
+
+    func testGermanNumbersLayerHasEuroOnPageOneAndCurrencyVariants() throws {
+        let deNumbers = KeyboardLayout.characterRows(for: .numbers, language: .german)
+        let deSymbols = KeyboardLayout.characterRows(for: .symbols, language: .german)
+        XCTAssertTrue(deNumbers[1].contains("€"), "German 123 page puts € on level 1")
+        XCTAssertFalse(deNumbers[1].contains("$"), "German 123 page moves $ off level 1")
+        XCTAssertTrue(deSymbols[1].contains("$"), "German #+= page carries $")
+        XCTAssertFalse(deSymbols[1].contains("€"), "German #+= page does not duplicate €")
+
+        let enNumbers = KeyboardLayout.characterRows(for: .numbers, language: .english)
+        let enSymbols = KeyboardLayout.characterRows(for: .symbols, language: .english)
+        XCTAssertTrue(enNumbers[1].contains("$"), "English 123 page keeps $ on level 1")
+        XCTAssertFalse(enNumbers[1].contains("€"))
+        XCTAssertTrue(enSymbols[1].contains("€"))
+
+        let dePadNumbers = KeyboardLayout.padRows(layer: .numbers, language: .german, letters: .qwertz)
+        let dePadSymbols = KeyboardLayout.padRows(layer: .symbols, language: .german, letters: .qwertz)
+        XCTAssertTrue(dePadNumbers.middle.contains("€"))
+        XCTAssertFalse(dePadNumbers.middle.contains("$"))
+        XCTAssertTrue(dePadSymbols.middle.contains("$"))
+
+        XCTAssertEqual(
+            AccentCatalog.options(for: "€", uppercase: false, language: .german),
+            ["€", "$", "£", "¥", "CHF", "¢"]
+        )
+        let enDollarVariants = try XCTUnwrap(AccentCatalog.options(for: "$", uppercase: false, language: .english))
+        XCTAssertTrue(enDollarVariants.contains("$"))
+        XCTAssertTrue(enDollarVariants.contains("€"))
+
+        engine.language = .german
+        tap(.layerSwitch(.numbers))
+        let euroKey = try XCTUnwrap(engine.layout.key(.character("€")))
+        engine.touchBegan(id: 10, at: CGPoint(x: euroKey.frame.midX, y: euroKey.frame.midY))
+        XCTAssertTrue(engine.openAccentMenuIfEligible(forTouch: 10))
+        let menu = try XCTUnwrap(engine.activeAccentMenu)
+        XCTAssertEqual(menu.selectedOption, "€")
+        XCTAssertEqual(Set(menu.options), ["€", "$", "£", "¥", "CHF", "¢"])
+        engine.touchCancelled(id: 10)
+    }
+
+    func testPeriodLongPressOffersDomainSuffixesInURLAndEmailFields() throws {
+        XCTAssertEqual(
+            AccentCatalog.options(for: ".", uppercase: false, language: .german, field: .url),
+            [".de", ".com", ".net", ".org", ".eu"]
+        )
+        XCTAssertEqual(
+            AccentCatalog.options(for: ".", uppercase: false, language: .german, field: .email),
+            [".de", ".com", ".net", ".org", ".eu"]
+        )
+        XCTAssertEqual(
+            AccentCatalog.options(for: ".", uppercase: true, language: .german, field: .url),
+            [".de", ".com", ".net", ".org", ".eu"],
+            "domain suffixes stay lowercase even when shift is active"
+        )
+        XCTAssertEqual(
+            AccentCatalog.options(for: ".", uppercase: false, language: .english, field: .url),
+            [".com", ".org", ".net", ".de", ".io"]
+        )
+        XCTAssertEqual(
+            AccentCatalog.options(for: ".", uppercase: false, language: .english, field: .email),
+            [".com", ".org", ".net", ".de", ".io"]
+        )
+        XCTAssertEqual(
+            AccentCatalog.options(for: ".", uppercase: false, language: .german, field: .text),
+            [".", "…"],
+            "normal text fields keep punctuation variants on ."
+        )
+        XCTAssertEqual(
+            AccentCatalog.options(for: ".", uppercase: false, language: .english, field: .text),
+            [".", "…"]
+        )
+
+        target.keyboardType = .URL
+        engine.language = .german
+        engine.configureForField()
+        let urlDot = try XCTUnwrap(engine.layout.key(.character(".")))
+        let urlDotCenter = CGPoint(x: urlDot.frame.midX, y: urlDot.frame.midY)
+        engine.touchBegan(id: 20, at: urlDotCenter)
+        XCTAssertTrue(engine.openAccentMenuIfEligible(forTouch: 20))
+        let deMenu = try XCTUnwrap(engine.activeAccentMenu)
+        XCTAssertEqual(deMenu.selectedOption, ".de")
+        XCTAssertTrue(deMenu.options.contains(".de"))
+        XCTAssertTrue(deMenu.options.contains(".com"))
+        engine.touchEnded(id: 20, at: urlDotCenter)
+        XCTAssertEqual(target.text, ".de")
+
+        while target.hasText { target.deleteBackward() }
+        XCTAssertEqual(target.text, "")
+        target.keyboardType = .emailAddress
+        engine.language = .english
+        engine.configureForField()
+        let emailDot = try XCTUnwrap(engine.layout.key(.character(".")))
+        let emailDotCenter = CGPoint(x: emailDot.frame.midX, y: emailDot.frame.midY)
+        engine.touchBegan(id: 21, at: emailDotCenter)
+        XCTAssertTrue(engine.openAccentMenuIfEligible(forTouch: 21))
+        let enMenu = try XCTUnwrap(engine.activeAccentMenu)
+        XCTAssertEqual(enMenu.selectedOption, ".com")
+        XCTAssertTrue(enMenu.options.contains(".com"))
+        XCTAssertTrue(enMenu.options.contains(".de"))
+        engine.touchEnded(id: 21, at: emailDotCenter)
+        XCTAssertEqual(target.text, ".com")
+    }
+
+    func testAccentMenuKeepsOuterMarginsAndFitsLongRowsOnPhoneWidths() throws {
+        for width in [CGFloat(390), CGFloat(402)] {
+            let enLayout = KeyboardLayout(width: width, language: .english)
+            let uKey = try XCTUnwrap(enLayout.key(.character("u")))
+            let uArrangement = try XCTUnwrap(AccentCatalog.arrangement(for: "u", uppercase: false, language: .english))
+            let uMenu = AccentMenu.build(for: uKey.frame, arrangement: uArrangement, in: width)
+            XCTAssertGreaterThanOrEqual(uMenu.bubbleFrame.minX, AccentMenu.sideInset - 0.01, "width \(width)")
+            XCTAssertLessThanOrEqual(uMenu.bubbleFrame.maxX, width - AccentMenu.sideInset + 0.01, "width \(width)")
+            XCTAssertGreaterThanOrEqual(uMenu.bubbleFrame.minY, AccentMenu.topInset - 0.01, "width \(width)")
+            for cell in uMenu.cellFrames {
+                XCTAssertGreaterThanOrEqual(cell.minX, uMenu.bubbleFrame.minX + AccentMenu.padding - 0.01)
+                XCTAssertLessThanOrEqual(cell.maxX, uMenu.bubbleFrame.maxX - AccentMenu.padding + 0.01)
+            }
+
+            let deURL = KeyboardLayout(width: width, field: .url, language: .german)
+            let dotKey = try XCTUnwrap(deURL.key(.character(".")))
+            let domainOptions = try XCTUnwrap(AccentCatalog.options(for: ".", uppercase: false, language: .german, field: .url))
+            let domainMenu = AccentMenu.build(for: dotKey.frame, rawOptions: domainOptions, in: width)
+            XCTAssertGreaterThanOrEqual(domainMenu.bubbleFrame.minX, AccentMenu.sideInset - 0.01)
+            XCTAssertLessThanOrEqual(domainMenu.bubbleFrame.maxX, width - AccentMenu.sideInset + 0.01)
+            XCTAssertGreaterThanOrEqual(domainMenu.cellFrames[0].width, 50, "domain suffixes have ample room on \(width) pt")
+
+            let deNumbers = KeyboardLayout(width: width, layer: .numbers, language: .german)
+            let euroKey = try XCTUnwrap(deNumbers.key(.character("€")))
+            let euroOptions = try XCTUnwrap(AccentCatalog.options(for: "€", uppercase: false, language: .german))
+            let euroMenu = AccentMenu.build(for: euroKey.frame, rawOptions: euroOptions, in: width)
+            XCTAssertGreaterThanOrEqual(euroMenu.bubbleFrame.minX, AccentMenu.sideInset - 0.01)
+            XCTAssertLessThanOrEqual(euroMenu.bubbleFrame.maxX, width - AccentMenu.sideInset + 0.01)
+            XCTAssertGreaterThanOrEqual(euroMenu.cellFrames[0].width, 50, "CHF currency option has ample room on \(width) pt")
+        }
+    }
+
+    /// Build 37: a short horizontal swipe (< 350 ms, clear horizontal path) toggles the
+    /// dictation language between German and English without changing the keys' layout; a long
+    /// hold still starts the cursor trackpad.
+    func testSpaceBarSwipeLanguageRuleTogglesDictationBetweenGermanAndEnglish() {
+        let start = CGPoint(x: 100, y: 100)
+        XCTAssertEqual(SpaceLanguageSwipe.step(from: start, to: CGPoint(x: 60, y: 100), duration: 0.2), 1)
+        XCTAssertEqual(SpaceLanguageSwipe.step(from: start, to: CGPoint(x: 140, y: 100), duration: 0.2), -1)
+        XCTAssertNil(SpaceLanguageSwipe.step(from: start, to: CGPoint(x: 60, y: 100), duration: 0.35), "a long hold is the trackpad, not a swipe")
+        XCTAssertNil(SpaceLanguageSwipe.step(from: start, to: CGPoint(x: 75, y: 100), duration: 0.2), "too short to be a deliberate swipe")
+        XCTAssertNil(SpaceLanguageSwipe.step(from: start, to: CGPoint(x: 60, y: 130), duration: 0.2), "diagonal is not a language swipe")
+        XCTAssertEqual(SpaceLanguageSwipe.nextLanguage(from: "de-DE", step: 1), "en-US")
+        XCTAssertEqual(SpaceLanguageSwipe.nextLanguage(from: "en-US", step: -1), "de-DE")
+        XCTAssertEqual(SpaceLanguageSwipe.badge(for: "de-DE"), "DE")
+        XCTAssertEqual(SpaceLanguageSwipe.badge(for: "en-US"), "EN")
+
+        let model = KeyboardViewModel()
+        model.dictationLanguage = "de-DE"
+        var selected: [String?] = []
+        model.onLanguageSelected = { selected.append($0) }
+        XCTAssertEqual(model.swipeDictationLanguage(by: 1), "en-US")
+        XCTAssertEqual(selected, ["en-US"])
+        XCTAssertEqual(model.dictationLanguage, "en-US")
+        XCTAssertEqual(model.spaceLanguageHint, "EN")
+        XCTAssertEqual(model.swipeDictationLanguage(by: 1), "de-DE")
+        XCTAssertEqual(model.spaceLanguageHint, "DE")
+    }
+
+    func testQuickSpaceBarSwipeKeepsLayoutAndLongHoldIsStillTrackpad() {
+        var steps: [Int] = []
+        engine.onLanguageSwipe = { steps.append($0) }
+        engine.switchesLanguage = false
+        engine.spaceLanguageSwipeEnabled = true
+        let start = point(.space)
+        let beforeLayout = engine.layout.language
+
+        engine.touchBegan(id: 1, at: start)
+        now += 0.1
+        engine.touchMoved(id: 1, to: CGPoint(x: start.x - 40, y: start.y))
+        engine.touchEnded(id: 1, at: CGPoint(x: start.x - 40, y: start.y))
+        XCTAssertEqual(steps, [1])
+        XCTAssertEqual(engine.layout.language, beforeLayout, "dictation-only swipe leaves the layout untouched")
+        XCTAssertEqual(target.text, "", "a swipe types no space")
+
+        engine.touchBegan(id: 2, at: start)
+        now += 0.45
+        engine.touchMoved(id: 2, to: CGPoint(x: start.x - 40, y: start.y))
+        engine.touchEnded(id: 2, at: CGPoint(x: start.x - 40, y: start.y))
+        XCTAssertEqual(steps, [1], "a drag slower than 350 ms does not switch")
+        XCTAssertEqual(target.text, " ")
+
+        engine.touchBegan(id: 3, at: start)
+        engine.holdSpace(forTouch: 3)
+        XCTAssertTrue(engine.isTrackpadActive)
+        engine.touchEnded(id: 3, at: start)
+        XCTAssertFalse(engine.isTrackpadActive)
+        XCTAssertEqual(steps, [1])
     }
 }

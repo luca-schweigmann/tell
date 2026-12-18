@@ -1,6 +1,6 @@
 import CoreML
 import CryptoKit
-import FluidAudio
+import TellShared
 import Foundation
 
 /// Parakeet Ultra: Moondream's post-training of NVIDIA Parakeet TDT 0.6B v3 (25 European
@@ -8,11 +8,7 @@ import Foundation
 /// FluidAudio 0.18.3 supports `.ultra` natively (matching Tell Mac's `LocalSTT`); Tell keeps
 /// its own resumable SHA-256-verified download so failed loads never wipe the App Group folder.
 nonisolated enum ParakeetUltraModel {
-    struct File: Sendable, Equatable {
-        let path: String
-        let size: Int64
-        let sha256: String
-    }
+    typealias File = SpeechModelFile
 
     enum DownloadError: Error, Equatable {
         case badStatus(Int)

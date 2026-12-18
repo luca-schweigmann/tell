@@ -37,7 +37,8 @@ cleanup() {
 since=$(date '+%F %T')
 trap cleanup EXIT
 
-step "Pakete bauen (0.1.0 und 0.2.0, Testschlüssel)"
+v1=$(sed -n 's/^version = "\(.*\)"$/\1/p' "$repo/crossplatform/tell-core-rs/Cargo.toml" | head -n 1)
+step "Pakete bauen ($v1 und 0.2.0, Testschlüssel)"
 openssl genpkey -algorithm ed25519 -out "$work/key.pem" 2>/dev/null
 export TELL_UPDATE_PUBLIC_KEY=$(openssl pkey -in "$work/key.pem" -pubout -outform DER | tail -c 32 | base64)
 (cd "$repo" && TELL_SIGN_KEY=$work/key.pem crossplatform/linux/package.sh --dry-run) > "$out/package.log" 2>&1 || { tail -30 "$out/package.log"; exit 1; }
@@ -46,7 +47,7 @@ cp -R "$repo/crossplatform/linux/dist" "$work/v1"
 mkdir -p "$work/next/app"
 cp "$repo/app/sparkle-public-key.txt" "$work/next/app/"
 (cd "$repo" && git archive HEAD crossplatform) | tar -x -C "$work/next"
-sed -i '/^name = "tell-core"/{n;s/0.1.0/0.2.0/}' "$work"/next/crossplatform/tell-core-rs/Cargo.{toml,lock}
+sed -i '/^name = "tell-core"/{n;s/"[0-9.]*"/"0.2.0"/}' "$work"/next/crossplatform/tell-core-rs/Cargo.{toml,lock}
 TELL_SIGN_KEY=$work/key.pem "$work/next/crossplatform/linux/package.sh" --dry-run >> "$out/package.log" 2>&1 || { tail -30 "$out/package.log"; exit 1; }
 server=$work/next/crossplatform/linux/dist
 
@@ -54,7 +55,7 @@ step "Virtuelles Mikrofon"
 mkfifo "$work/mic"
 mic=$(pactl load-module module-pipe-source source_name=tell_e2e file="$work/mic" format=s16le rate=16000 channels=1)
 pactl set-default-source tell_e2e
-curl -sSfL -o "$work/de.wav" https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8/resolve/main/test_wavs/de.wav
+curl -sSfL -o "$work/de.wav" https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8/resolve/ed5d745623472f97cfc2e6c2916ee248798fc5a8/test_wavs/de.wav
 length() { python3 -I -c 'import sys, wave; w = wave.open(sys.argv[1]); print(w.getnframes() / 16000 + 1)' "$1"; }
 # im Sprechtempo: was schneller ankommt, verwirft die Pipe-Quelle
 speak() {
@@ -83,9 +84,9 @@ tar -xzf "$work/v1/tell-linux-x86_64.tar.gz" -C "$HOME/unpack"
 step "Schwache Hardware: 2 Kerne (taskset -c 0,1), 2 GB Deckel ohne Swap, kurzes und langes Diktat"
 two="taskset -c 0,1"
 systemd-run --user --quiet --unit=tell-mem -p MemoryMax=2G -p MemorySwapMax=0 -p StandardError="file:$out/tell-mem.log" \
-  -E TELL_HOME="$HOME/.local/share/tell" $two "$HOME/unpack/tell-0.1.0/bin/tell" daemon
+  -E TELL_HOME="$HOME/.local/share/tell" $two "$HOME/unpack/tell-$v1/bin/tell" daemon
 export TELL_HOME=$HOME/.local/share/tell
-early=$HOME/unpack/tell-0.1.0/bin/tell
+early=$HOME/unpack/tell-$v1/bin/tell
 wait_for '[ -S $XDG_RUNTIME_DIR/tell/tell.sock ]'
 grep -q 'Erkennung mit 2 Threads' "$out/tell-mem.log" || fail "Dienst wählt nicht 2 Threads: $(grep Threads "$out/tell-mem.log")"
 echo "Dienst: $(grep -o 'Erkennung mit [0-9]* Threads' "$out/tell-mem.log"), CPU-Liste $(taskset -cp "$(pid tell-mem)" | cut -d: -f2)"
@@ -113,7 +114,7 @@ systemctl --user stop tell-mem
 unset TELL_HOME
 
 step "Installieren mit install.sh"
-XDG_CONFIG_HOME=$XDG_RUNTIME_DIR "$HOME/unpack/tell-0.1.0/install.sh" 2>&1 | tail -6
+XDG_CONFIG_HOME=$XDG_RUNTIME_DIR "$HOME/unpack/tell-$v1/install.sh" 2>&1 | tail -6
 
 if [ "$desktop" = hyprland ]; then
   step "Unsichtbares Hyprland mit hyprland.lua"
@@ -201,15 +202,15 @@ cp -R "$server" "$work/good"
 sed -i 's/0.2.0/0.9.0/' "$server/manifest.json"; refuse "Manifest verändert"; cp "$work/good/manifest.json" "$server/"
 printf x >> "$server/tell-linux-x86_64.tar.gz"; refuse "Archiv verändert"; cp "$work/good/tell-linux-x86_64.tar.gz" "$server/"
 rm "$server/manifest.json.sig"; refuse "Signatur fehlt"; cp "$work/good/manifest.json.sig" "$server/"
-echo "Gegenprobe, laufende Datei überschreiben: $(cp "$work/good/tell-0.2.0/bin/tell" "$HOME/.local/share/tell/versions/0.1.0/bin/tell" 2>&1 | grep -o 'Text file busy' || true)"
+echo "Gegenprobe, laufende Datei überschreiben: $(cp "$work/good/tell-0.2.0/bin/tell" "$HOME/.local/share/tell/versions/$v1/bin/tell" 2>&1 | grep -o 'Text file busy' || true)"
 "$tell" dictate start >/dev/null; speak "$work/de.wav"
 "$tell" update
 echo "Dienst läuft weiter auf $(exe), neue Aufrufe: $("$tell" --version)"
-[ "$(exe)" = versions/0.1.0 ] || fail "Neustart mitten im Diktat"
+[ "$(exe)" = versions/$v1 ] || fail "Neustart mitten im Diktat"
 sleep "$clip"; "$tell" dictate stop --json | json ok text || true
 wait_for '[ "$(exe)" = versions/0.2.0 ] && [ -S $XDG_RUNTIME_DIR/tell/tell.sock ]'; echo "Nach dem Diktat von selbst: $(exe)"
 
-ln -sfn versions/0.1.0 "$HOME/.local/share/tell/current"; systemctl --user restart tell; sleep 1
+ln -sfn versions/$v1 "$HOME/.local/share/tell/current"; systemctl --user restart tell; sleep 1
 echo "Im Leerlauf, vorher $(exe):"; "$tell" update; sleep 1
 [ "$(exe)" = versions/0.2.0 ] || fail "Dienst startet nach dem Update nicht neu"; echo "danach $(exe)"
 

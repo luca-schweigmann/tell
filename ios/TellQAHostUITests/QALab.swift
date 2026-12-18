@@ -26,6 +26,20 @@ enum QALab {
         }
     }
 
+    /// Before anything that records: Tell must have said that it hears the host's file, not the
+    /// microphone. Only a Debug build does, so with any other build the test stops here.
+    @MainActor
+    static func requireDigitalAudio(_ listener: String, in host: XCUIApplication) throws {
+        let state = host.descendants(matching: .any)["qa-digital-audio"].firstMatch
+        let ready = NSPredicate(format: "label BEGINSWITH 'bereit' AND label CONTAINS %@", listener)
+        let waiting = XCTNSPredicateExpectation(predicate: ready, object: state)
+        guard XCTWaiter.wait(for: [waiting], timeout: 15) == .completed else {
+            throw NoDigitalAudio(state: state.exists ? state.label : "host not open")
+        }
+    }
+
+    struct NoDigitalAudio: Error { let state: String }
+
     @MainActor
     static func launchTell(fixture: String?) -> XCUIApplication {
         let app = XCUIApplication(bundleIdentifier: tellBundleID)

@@ -51,10 +51,13 @@ extension DictationController {
         preparationTask?.cancel()
         // A load beside the engine this replaces is dropped; the end of this one decides again.
         multilingualDownload.dropLoad()
+        cohereDownload.dropLoad()
         startMultilingualDownloadIfWanted()
+        startCohereNanoDownloadIfWanted()
         transition(model: .preparing)
         copied = false
         preparingMultilingualParakeet = false
+        preparingCohereNano = false
         modelPreparation = ModelPreparationProgress(
             fractionCompleted: 0,
             detail: String(localized: "Checking the speech model")
@@ -84,17 +87,26 @@ extension DictationController {
                 if self.preparingMultilingualParakeet {
                     self.multilingualParakeetLoaded()
                 }
+                if self.preparingCohereNano {
+                    self.cohereDownload.settle()
+                }
                 self.publishKeyboardSnapshot()
                 if self.pendingHandoff != nil {
                     self.activateWarmSessionAndRunHandoff()
                 }
                 self.syncMultilingualParakeet()
+                self.syncCohereNano()
             } catch {
                 guard self.modelPrepGeneration == prepGen else { return }
                 if self.preparingMultilingualParakeet, fallbacksLeft > 0, !(error is CancellationError) {
                     // Parakeet Ultra didn't load: the engine Hex uses without it dictates, and
                     // Hex says why, with Try again.
                     self.multilingualParakeetFailedToLoad(error)
+                    self.prepareModel(fallbacksLeft: fallbacksLeft - 1)
+                    return
+                }
+                if self.preparingCohereNano, fallbacksLeft > 0, !(error is CancellationError) {
+                    self.cohereNanoFailedToLoad(error)
                     self.prepareModel(fallbacksLeft: fallbacksLeft - 1)
                     return
                 }
@@ -183,6 +195,7 @@ extension DictationController {
         try Task.checkCancellation()
         engine = candidate.engine
         preparingMultilingualParakeet = candidate is ParakeetUltraTranscriber
+        preparingCohereNano = candidate is CohereNanoTranscriber
         try await candidate.prepare { [weak self] progress in
             Task { @MainActor [weak self] in
                 guard let self, self.modelPrepGeneration == generation else { return }
@@ -245,17 +258,20 @@ extension DictationController {
         autoWarmSuppressedInForeground = false
         autoWarmPendingAfterModelReady = false
         multilingualDownload.appMovedToBackground()
+        cohereDownload.appMovedToBackground()
+        releaseIdleSpeechModel()
     }
 
     /// Picks up a download that iOS cut off while Hex was in the background; FluidAudio
     /// resumes each file from the bytes it has.
     func appBecameActive() {
         isInBackground = false
-        reconcilePendingRecordings()
         resumeInterruptedWarmSessionIfPossible()
         autoWarmOnForegroundIfEligible()
         prepareColdStartIfEligible()
+        reconcilePendingRecordings()
         multilingualDownload.appBecameActive()
+        cohereDownload.appBecameActive()
         keepOnlyThePickedSpeechModel()
         if deferredBackgroundLaunchPreparation {
             deferredBackgroundLaunchPreparation = false
@@ -281,7 +297,7 @@ extension DictationController {
             setWarmSession(warmSession.clearingInterruption())
             publishKeyboardSnapshot()
         } catch {
-            audio.stopKeepalive()
+            audio.deactivateSession()
         }
     }
 

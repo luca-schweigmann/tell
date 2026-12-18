@@ -93,7 +93,44 @@ final class ClickStage {
         settle()
     }
 
-    var png: Data? { SettingsRenderer.png(of: window.contentView?.superview ?? host) }
+    // With the macOS 26 scroll-edge effect, cacheDisplay on the window can
+    // return transparent scroll areas. Capture the visible clip views at their
+    // actual window coordinates. Never expand, reorder, or scroll a document.
+    var png: Data? {
+        let view = window.contentView?.superview ?? host
+        guard #available(macOS 26, *) else { return SettingsRenderer.png(of: view) }
+        guard let bitmap = SettingsRenderer.bitmap(of: view),
+              let graphics = NSGraphicsContext(bitmapImageRep: bitmap) else { return nil }
+        NSGraphicsContext.saveGraphicsState()
+        defer { NSGraphicsContext.restoreGraphicsState() }
+        NSGraphicsContext.current = graphics
+
+        func drawClips(_ parent: NSView) {
+            for child in parent.subviews where !child.isHidden && child.alphaValue > 0 {
+                if let scroll = child as? NSScrollView {
+                    let clip = scroll.contentView
+                    let rect = view.convert(clip.bounds, from: clip)
+                    let visible = view.convert(clip.visibleRect, from: clip).intersection(view.bounds)
+                    guard !visible.isEmpty, let image = SettingsRenderer.bitmap(of: clip) else { continue }
+                    NSGraphicsContext.saveGraphicsState()
+                    visible.clip()
+                    image.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1,
+                               respectFlipped: false, hints: nil)
+                    NSGraphicsContext.restoreGraphicsState()
+                } else {
+                    drawClips(child)
+                }
+            }
+        }
+        drawClips(host)
+        // The window server normally supplies this backdrop. Otherwise Vision
+        // sees transparent pixels as black, including behind the black lettering.
+        view.effectiveAppearance.performAsCurrentDrawingAppearance {
+            NSColor.windowBackgroundColor.setFill()
+            view.bounds.fill(using: .destinationOver)
+        }
+        return bitmap.representation(using: .png, properties: [:])
+    }
 
     func save(_ url: URL) { try? png?.write(to: url) }
 

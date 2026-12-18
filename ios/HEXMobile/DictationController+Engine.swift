@@ -19,6 +19,7 @@ extension DictationController {
         parakeetLoads.noteLaunch()
         let parakeetInterrupted = parakeetLoads.lastLoadWasInterrupted
         KeyboardParakeetSettings.normalizeRouteBIfNeeded()
+        if prepareCohereNanoAtLaunch() { return }
         if prepareMultilingualParakeetAtLaunch() { return }
         guard #available(iOS 26.0, *) else {
             prepareBeforeAppleSpeechAtLaunch(hasCachedModel: hasCachedModel)
@@ -39,8 +40,11 @@ extension DictationController {
                 self.prepareModel()
             } else {
                 self.engine = .parakeetV2
-                if hasCachedModel {
+                if hasCachedModel, parakeetInterrupted {
+                    // Only a load that actually ended Hex is set aside with that notice.
                     self.failModel(ParakeetLoadGuard.message)
+                } else if hasCachedModel {
+                    self.prepareModel()
                 }
             }
         }
@@ -143,7 +147,10 @@ extension DictationController {
         case .download:
             startMultilingualDownloadIfWanted()
         case .loadBeside, .dictate:
-            if engine == .parakeetUltra, isModelReady {
+            // Cohere dictates in the app: Ultra isn't loaded over it, only kept on disk.
+            if Self.cohereNanoTakesDictation {
+                multilingualDownload.settle()
+            } else if engine == .parakeetUltra, isModelReady {
                 multilingualDownload.settle()
             } else if let language {
                 loadMultilingualParakeetBeside(language: language)
@@ -173,7 +180,7 @@ extension DictationController {
         let hexModel: KeyboardParakeetPlan.Model? = switch engine {
         case .parakeetV2: .parakeetV2
         case .parakeetUltra: .parakeetUltra
-        case .undecided, .appleSpeech, .onDeviceRecognizer: nil
+        case .undecided, .appleSpeech, .onDeviceRecognizer, .cohereNano: nil
         }
         guard let removed = SpeechModelChoice.unpicked(
             picked: .current,
@@ -277,6 +284,19 @@ extension DictationController {
     }
 
     static func defaultTranscriber() async -> any LocalTranscribing {
+        // Settings › Dictation › Model: Cohere, once it's downloaded and compiled.
+        if let language = cohereNanoLanguage(),
+           multilingualStep(
+               language: language,
+               downloaded: CohereNanoModel.hasCachedModel(),
+               compiled: CohereNanoTranscriber.isCompiled
+           ) == .dictate {
+            return cohereNanoTranscriber(language: language)
+        }
+        return await transcriberWithoutCohere()
+    }
+
+    static func transcriberWithoutCohere() async -> any LocalTranscribing {
         // Settings › Dictation › Model: Multilingual, for its languages once it's downloaded and
         // compiled; until then (and off) the engine Hex uses without it.
         if let language = ParakeetUltraTranscriber.chosenLanguage(),

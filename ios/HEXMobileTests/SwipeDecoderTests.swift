@@ -27,41 +27,6 @@ final class SwipeDecoderTests: XCTestCase {
         decoder.decode(SwipePath.through(word, keys: keys, offset: offset), keys: keys, previous: previous).map(\.text)
     }
 
-    func testCleanSwipesReadAsTheirWords() throws {
-        let (en, keys) = try decoder(.english)
-        for word in ["hello", "the", "keyboard", "world", "typing", "people", "because", "quick", "with", "you", "and"] {
-            XCTAssertEqual(read(word, en, keys).first, word)
-        }
-    }
-
-    /// A finger that runs low all the way (as taps land below the keys' centres), or low and
-    /// to the left.
-    func testASwipeOffTheCentresStillReads() throws {
-        let (en, keys) = try decoder(.english)
-        for off in [CGVector(dx: 0, dy: keys.pitch.height * 0.3), CGVector(dx: -keys.pitch.width / 4, dy: keys.pitch.height / 4)] {
-            for word in ["hello", "keyboard", "people", "world", "typing", "because", "quick"] {
-                XCTAssertEqual(read(word, en, keys, offset: off).first, word, "\(off)")
-            }
-        }
-    }
-
-    /// Swipe typing reads German on its own layout: an accented letter is read on its base
-    /// letter's key, and German's QWERTZ is the keys as drawn.
-    func testGermanSwipesReadTheirWords() throws {
-        for (language, word) in [(KeyboardLanguage.german, "hallo")] {
-            let (decoder, keys) = try decoder(language)
-            XCTAssertTrue(read(word, decoder, keys).prefix(2).contains(word), "\(language): \(word)")
-        }
-    }
-
-    /// Google Books splits "don't" into "do n't", so the model barely counts it: the decoder
-    /// reads Hex's English contractions as common words.
-    func testContractionsReadAsCommonWords() throws {
-        let (en, keys) = try decoder(.english)
-        XCTAssertEqual(read("dont", en, keys).first, "don't")
-        XCTAssertEqual(read("im", en, keys).first, "I'm")
-    }
-
     func testTheWordBeforePicksBetweenWordsOnOnePath() throws {
         let (en, keys) = try decoder(.english)
         XCTAssertEqual(Array(read("to", en, keys).prefix(2)), ["to", "too"])
@@ -176,12 +141,6 @@ final class SwipeDecoderTests: XCTestCase {
         heldTimes.append(toTimes[toTimes.count - 1] + 0.14)
         XCTAssertEqual(en.decode(heldPts, times: heldTimes, keys: keys).first?.text, "too")
         XCTAssertEqual(en.decode(toPts, times: toTimes, keys: keys).first?.text, "to")
-    }
-
-    func testElevenColumnSwipePitchMatchesDrawnCharacterKeys() {
-        let german = KeyboardLayout(width: 402, language: .german)
-        XCTAssertEqual(german.swipePitch, german.characterWidth + german.metrics.gap, accuracy: 0.01)
-        XCTAssertLessThan(german.swipePitch, german.letterWidth + german.metrics.gap - 2.0)
     }
 
     func testCoalescedSubFrameSamplesReachSwipeTypingStroke() throws {

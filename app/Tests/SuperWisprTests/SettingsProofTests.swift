@@ -41,7 +41,7 @@ final class SettingsProofTests: XCTestCase {
     private let home = FileManager.default.temporaryDirectory.appendingPathComponent("tell-proof-\(UUID().uuidString)", isDirectory: true)
     private let program = OneTimeProgram()
     private static let deviceOnly = "Alles nur auf diesem Mac"
-    /// Die Zeile erscheint nur, solange der Schutz aus ist
+    /// Immer sichtbar, damit sich der Schutz auch wieder abschalten lässt
     private static let airPods = "AirPods-Ton schützen"
 
     override func setUp() async throws {
@@ -61,7 +61,7 @@ final class SettingsProofTests: XCTestCase {
         XCTAssertEqual(on.count, SettingsProof.switches.count)
         for (title, r) in on.sorted(by: { $0.key < $1.key }) where title != Self.deviceOnly {
             XCTAssertTrue(r.works, "\(title) an: keine Wirkung")
-            XCTAssertEqual(r.shown, title == Self.airPods ? nil : true, "\(title) an: Anzeige")
+            XCTAssertEqual(r.shown, true, "\(title) an: Anzeige")
         }
         XCTAssertEqual(on[Self.deviceOnly], .init(shown: false, works: false))
         XCTAssertEqual(try phase("read"), on, "an: nach Neustart anders")
@@ -72,6 +72,7 @@ final class SettingsProofTests: XCTestCase {
             XCTAssertFalse(r.works, "\(title) aus: wirkt weiter")
             XCTAssertNotEqual(r.shown, true, "\(title) aus: Anzeige")
         }
+        XCTAssertEqual(off[Self.airPods], .init(shown: false, works: false))
         XCTAssertEqual(off[Self.deviceOnly], .init(shown: true, works: true))
         XCTAssertEqual(try phase("read"), off, "aus: nach Neustart anders")
         XCTAssertEqual(try agentsSee(), [])

@@ -3,10 +3,23 @@ import SwiftUI
 
 /// Design-Tokens aus `DESIGN.md` (Quiet Precision). Einzige Stelle für Markenfarben und Bewegung.
 enum DS {
-    /// Signal Vermilion: ausschließlich aktives Aufnehmen
-    static let vermilion = Color(red: 1.0, green: 0x52 / 255, blue: 0x32 / 255)
+    /// Signal Vermilion (#D63A24): ausschließlich Stimme, Aufnahme und Treffer.
+    /// Hell #D63A24, dunkel #FF5232 wie auf iOS; weiße Schrift liegt immer auf `vermilionFill` (#D63A24, ≥ 4,6:1).
+    static let vermilionLightHex: UInt32 = 0xD63A24
+    static let vermilionDarkHex: UInt32 = 0xFF5232
+    static let signalVermilionFillHex: UInt32 = 0xD63A24
+    static let vermilionNS = NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+            ? NSColor(srgbRed: 1.0, green: 0x52 / 255, blue: 0x32 / 255, alpha: 1)
+            : NSColor(srgbRed: 0xD6 / 255, green: 0x3A / 255, blue: 0x24 / 255, alpha: 1)
+    }
+    static let vermilion = Color(nsColor: vermilionNS)
+    static let signalVermilion = vermilion
+    static let vermilionFillNS = NSColor(srgbRed: 0xD6 / 255, green: 0x3A / 255, blue: 0x24 / 255, alpha: 1)
+    static let vermilionFill = Color(nsColor: vermilionFillNS)
+    static let signalVermilionFill = vermilionFill
+    /// Helle Akzentspitze auf dunklem Glas (Wellenform, Kamera-Schalter)
     static let vermilionBright = Color(red: 1.0, green: 0x74 / 255, blue: 0x48 / 255)
-    static let vermilionNS = NSColor(srgbRed: 1.0, green: 0x52 / 255, blue: 0x32 / 255, alpha: 1)
     /// Elfenbein des Apfel-Zeichens (App-Icon `#F4EFE6`): bereit, Pfeil und Stiel auf Obsidian
     static let markIvory = Color(red: 0xF4 / 255, green: 0xEF / 255, blue: 0xE6 / 255)
     /// App-Kachel Variante A „Vermilion & Obsidian“ (gleich wie das App-Icon): Signal-Vermilion-Lack von links oben
@@ -23,7 +36,14 @@ enum DS {
                                         startPoint: .top, endPoint: .bottom)
     /// Rewrite Indigo: ausschließlich aktiver Umschreib-Modus
     static let rewriteIndigo = Color(red: 0xB6 / 255, green: 0xAB / 255, blue: 1.0)
-    /// T3-Ziel-Chip („Direkt an T3“): gleiches Indigo, 20 % Fläche – nur in der T3-Pille
+    /// Rewrite-Indigo für Text auf Glas: hell dunkles Indigo (#4B3BD9), dunkel weiches Indigo (#B6ABFF)
+    static let rewriteIndigoTextNS = NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+            ? NSColor(srgbRed: 0xB6 / 255, green: 0xAB / 255, blue: 1.0, alpha: 1)
+            : NSColor(srgbRed: 0x4B / 255, green: 0x3B / 255, blue: 0xD9 / 255, alpha: 1)
+    }
+    static let rewriteIndigoText = Color(nsColor: rewriteIndigoTextNS)
+    /// T3-Ziel-Chip („Direkt an T3“): gleiches Indigo, 20 % Fläche, nur in der T3-Pille
     static let t3Indigo = Color(red: 0x84 / 255, green: 0x74 / 255, blue: 1.0)
     static let t3ChipOpacity: Double = 0.20
     /// T3-Bestätigung bleibt kurz stehen
@@ -66,7 +86,40 @@ enum DS {
     static let pillSpacing: CGFloat = 8
     static let pillFont = Typo.pillLabel
 
+    static let pillInk = Color(white: 0.09)
+    static let meterGap: CGFloat = 7
+    static let aboutTop: CGFloat = 32
+    static let aboutBottom: CGFloat = 24
+    static let aboutGap: CGFloat = 8
+
+    enum History {
+        static let inset: CGFloat = 8
+        static let rowGap: CGFloat = 10
+        static let bannerBottom: CGFloat = 12
+        static let dayBottom: CGFloat = 5
+        static let listTop: CGFloat = 2
+        static let listBottom: CGFloat = 24
+        static let iconTop: CGFloat = 1
+        static let editorInset: CGFloat = 26
+        static func initial(_ size: CGFloat) -> Font { .system(size: size * 0.58, weight: .semibold) }
+        static func waveform(_ size: CGFloat) -> Font { .system(size: size * 0.54, weight: .medium) }
+    }
+
+    #if DEBUG
+    enum GlassSample {
+        static let neutral = Color(white: 0.5)
+        static let dark = Color(white: 0.10)
+        static let light = Color(white: 0.96)
+        static let columnGap: CGFloat = 32
+        static let rowGap: CGFloat = 17
+    }
+    #endif
+
     enum Motion {
+        static let confirmationReturn = Animation.easeOut(duration: 0.1)
+        /// Kurzer Treffer-Abschluss: Text erscheint sofort (0 ms), der Treffer bestätigt in 150 ms.
+        static let hitDuration: TimeInterval = 0.15
+        static let hit = Animation.easeOut(duration: hitDuration)
         /// Snap-Andocken, Klicks in den Einstellungen
         static let snappy = Animation.spring(response: 0.22, dampingFraction: 0.92)
         /// Federwerte als Zahlen: Animationen, Varianten-Render und Selftest lesen dieselbe Quelle.
@@ -119,7 +172,7 @@ enum MenuBarIcon {
             return true
         }
         img.isTemplate = !recording
-        img.accessibilityDescription = recording ? "Tell – Aufnahme läuft" : "Tell"
+        img.accessibilityDescription = recording ? "Tell: Aufnahme läuft" : "Tell"
         return img
     }
 }
@@ -137,7 +190,7 @@ extension DS {
                                  dark: NSColor(srgbRed: 0.114, green: 0.114, blue: 0.122, alpha: 1))
     /// Karte: klares Weiß / leicht angehobene dunkle Fläche
     static let card = adaptive(light: .white, dark: NSColor(white: 1, alpha: 0.045))
-    /// 1-px-Haarlinie um Karten (dunkel: oben heller, wie von oben beleuchtet – s. `TellCard`)
+    /// 1-px-Haarlinie um Karten (dunkel: oben heller, wie von oben beleuchtet, s. `TellCard`)
     static let hairline = adaptive(light: NSColor(white: 0, alpha: 0.075), dark: NSColor(white: 1, alpha: 0.08))
     /// Trennlinie zwischen Zeilen einer Karte
     static let rowSeparator = adaptive(light: NSColor(white: 0, alpha: 0.065), dark: NSColor(white: 1, alpha: 0.065))
@@ -203,7 +256,7 @@ extension DS {
         /// Tageskopf in Listen (`Heute`, `Gestern`, Datum)
         static let dayHeader = Font.system(size: 12, weight: .semibold)
         /// Diktat-Text in der dichten Verlaufsliste
-        static let historyText = Font.system(size: 13)
+        static let historyText = Font.system(size: 15)
     }
 }
 
@@ -415,7 +468,7 @@ struct TellSwitch: View {
 }
 
 /// Der eine Primär-Knopf je Ansicht: hell Obsidian-Tinte mit weißer Schrift, dunkel Platin mit Obsidian-Schrift,
-/// beide mit feiner Specular-Kante – echte Farbe auch offscreen (kein grauer Inaktiv-Zustand).
+/// beide mit feiner Specular-Kante, echte Farbe auch offscreen (kein grauer Inaktiv-Zustand).
 struct TellPrimaryButtonStyle: ButtonStyle {
     @Environment(\.isEnabled) private var enabled
     @Environment(\.colorScheme) private var scheme
@@ -494,6 +547,19 @@ struct TellFieldStyle: ViewModifier {
 // MARK: - Clips (D-012): Foto/Video-Schalter, Clip-Aufnahme, Clip im Verlauf
 
 extension DS {
+    /// Miniaturen der gemachten Bilder über der App-Shot-Pille
+    enum Shots {
+        static let minimumWidth: CGFloat = 52
+        static let maxChipWidth: CGFloat = 210
+        static let stripRadius: CGFloat = 14
+        static let tileRadius: CGFloat = 8
+        static let gap: CGFloat = 8
+        static let badgeSide: CGFloat = 5
+        static let badgeTop: CGFloat = 1
+        static let badgeMargin: CGFloat = 4
+        static let closeFont = Font.system(size: 8, weight: .bold)
+    }
+
     enum Clip {
         /// Abstände: eng in Steuerleisten, ruhig in Karten
         static let hair: CGFloat = 1
@@ -529,8 +595,8 @@ extension DS {
         static let primaryInk = DS.pillBottom
         static let primaryRim = LinearGradient(colors: [.white.opacity(0.90), .white.opacity(0.20)],
                                                startPoint: .top, endPoint: .bottom)
-        /// Chip-Füllung auf Obsidian (Zeichnen-Modus ruhig neutral statt Vermilion)
-        static let neutralChipFill = Color.white.opacity(0.18)
+        /// Neutrale Fläche für den Zeichenmodus auf hellem und dunklem Grund
+        static let neutralChipFill = Color.primary.opacity(0.10)
         /// Kompakte Einstellungs-Sheets (Ausgeschlossene Apps, Lokale Etiketten, App-Shot-Optionen)
         static let sheetWidth: CGFloat = 460
         /// Schrift
@@ -565,7 +631,8 @@ extension DS {
         static let tickWidth: CGFloat = 2
         static let tickHeight: CGFloat = 6
         static let playGlyph = Font.system(size: 18, weight: .semibold)
-        static let trimRim = Color.primary.opacity(0.85)
+        static let trimRim = Color.primary
+        static let trimContour = DS.adaptive(light: .white, dark: .black)
         static let stripFill = Color.primary.opacity(0.06)
         static let clickTick = Color.primary.opacity(0.55)
         /// Share-Link-Zeile: Adresse in Monospace, ruhige Fläche; Fehler in leichtem Orange
@@ -641,6 +708,16 @@ struct TellTextAreaStyle: ViewModifier {
 // MARK: - Einstellungs-Sheets (gemeinsamer Rahmen) und Geräte-Sync
 
 extension DS {
+    /// Kompaktes Popover „Wie schreibt man das Wort?“ im Verlauf.
+    enum WordFix {
+        static let width: CGFloat = 320
+        static let padding: CGFloat = 16
+        static let gap: CGFloat = 12
+        static let fieldGap: CGFloat = 8
+        static let fieldHeight: CGFloat = 28
+        static let fieldRadius: CGFloat = 6
+    }
+
     /// Gemeinsamer Rahmen aller Einstellungs-Sheets: Kopf mit „Fertig“, Inhalt wächst bis zur Obergrenze, dann scrollt er
     enum Sheet {
         static let padding: CGFloat = 20

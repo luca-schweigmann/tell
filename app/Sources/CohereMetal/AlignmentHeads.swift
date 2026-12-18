@@ -19,6 +19,7 @@ final class AlignmentHeads {
     let config: Config
     private let model: Model
     private let library: MTLLibrary
+    private let alignCache: MetalBinaryCache
     private let capturePipe, lsePipe, expandPipe, melColsPipe, statsPartialPipe, statsFinalPipe, normColsPipe, geluPipe,
                 classifyPipe: MTLComputePipelineState
 
@@ -51,11 +52,11 @@ final class AlignmentHeads {
         config = align
         self.model = model
         let device = gpu.device
-        guard let url = KernelSource.url("Alignment") else { throw EngineError.missingKernels }
-        let library = try device.makeLibrary(source: String(contentsOf: url, encoding: .utf8), options: GPU.metal4Options())
+        let (library, alignCache) = try gpu.makeLibraryWithCache(named: "Alignment")
         self.library = library
+        self.alignCache = alignCache
         func pipe(_ name: String) throws -> MTLComputePipelineState {
-            try device.makeComputePipelineState(function: library.makeFunction(name: name)!)
+            try alignCache.makeComputePipelineState(function: library.makeFunction(name: name)!)
         }
         capturePipe = try pipe("align_capture")
         lsePipe = try pipe("align_lse")
@@ -66,6 +67,7 @@ final class AlignmentHeads {
         normColsPipe = try pipe("align_norm_cols")
         geluPipe = try pipe("align_gelu")
         classifyPipe = try pipe("align_classify")
+        alignCache.scheduleFlush()
 
         // EPI_FLOAT = 5, EPI_RESIDUAL = 4 (Kernels.metal); every multiply here has a bias.
         func gemm(_ tm: Int, _ tn: Int, _ sgs: Int, epi: Int32) throws -> Gemm {
@@ -77,6 +79,7 @@ final class AlignmentHeads {
         melGemm = (try gemm(16, 32, 2, epi: 4), try gemm(64, 64, 8, epi: 4))
         convGemm = (try gemm(16, 32, 4, epi: 5), try gemm(64, 64, 8, epi: 5))
         pwGemm = (try gemm(16, 32, 2, epi: 4), try gemm(64, 64, 8, epi: 4))
+        gpu.binaryCache.scheduleFlush()
 
         let maxFrames = Int(Engine.maxClipSeconds * 16000) / model.config.mel.hop + 1
         let maxT3 = (maxFrames + 7) / 8 + 1

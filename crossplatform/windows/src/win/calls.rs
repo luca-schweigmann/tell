@@ -8,6 +8,13 @@
 //! fragt nur, ob Luca ein Meeting starten will.
 
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+/// Abfrage-Intervall, solange ein Call oder ein Meeting-Kandidat offen ist
+pub const POLL_ACTIVE: Duration = Duration::from_secs(3);
+/// Abfrage-Intervall im echten Leerlauf (kein Call, kein Kandidaten-Fenster)
+pub const POLL_IDLE: Duration = Duration::from_secs(10);
 
 /// Ein sichtbares Hauptfenster
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -193,6 +200,112 @@ fn teams_meeting_title(head: &str) -> bool {
     )
 }
 
+/// Schneller Vorfilter über Fenstertitel und -klasse, bevor `OpenProcess` aufgerufen wird.
+/// Lässt jeden möglichen Call-Kandidaten (alle 8 Anbieter, nativ und Browser) durch und verwirft gewöhnliche Fenster
+/// sowie offensichtliche Lobbys ohne Prozess-Abfrage.
+pub fn is_call_candidate(title: &str, class_name: &str) -> bool {
+    let title = title.trim();
+    if title.is_empty() {
+        return false;
+    }
+    if class_name == "ZPContentViewWndClass" {
+        return true;
+    }
+    let class_lower = class_name.to_lowercase();
+    if has_any(&class_lower, &["webex", "cisco", "wbx"]) {
+        return true;
+    }
+    let lower = title.to_lowercase();
+    if has_any(
+        &lower,
+        &[
+            "meeting",
+            "besprechung",
+            "call with",
+            "anruf mit",
+            "meet now",
+            "sofortbesprechung",
+            "compact meeting view",
+            "kompaktansicht",
+            "webinar",
+            "town hall",
+            "live event",
+            "liveereignis",
+            "im anruf",
+            "in call",
+            "huddle",
+            "voice connected",
+            "sprachverbindung hergestellt",
+            "im sprachkanal",
+            "in voice",
+            "persönlicher raum",
+            "personal room",
+            "webex",
+        ],
+    ) {
+        return true;
+    }
+    let tab = strip_browser_suffix(title).to_lowercase();
+    if tab.starts_with("meet – ") || tab.starts_with("meet - ") || tab.starts_with("meet — ") {
+        return true;
+    }
+    if tab.contains("meet") && tab.split_whitespace().any(is_meet_code) {
+        return true;
+    }
+    has_any(&tab, &["whereby", "jitsi"])
+}
+
+/// Kurzzeitiger PID→EXE-Pfad-Cache mit Größenlimit und TTL, damit wiederholte Polls `OpenProcess` sparen.
+#[derive(Debug)]
+pub struct ProcessPathCache {
+    entries: HashMap<u32, (String, Instant)>,
+    ttl: Duration,
+    max_entries: usize,
+}
+
+impl Default for ProcessPathCache {
+    fn default() -> Self {
+        Self::new(Duration::from_secs(60), 128)
+    }
+}
+
+impl ProcessPathCache {
+    pub fn new(ttl: Duration, max_entries: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            ttl,
+            max_entries: max_entries.max(1),
+        }
+    }
+
+    pub fn get_or_resolve(&mut self, pid: u32, now: Instant, resolve: impl FnOnce(u32) -> String) -> String {
+        if let Some((path, at)) = self.entries.get(&pid) {
+            if now.saturating_duration_since(*at) < self.ttl {
+                return path.clone();
+            }
+        }
+        let path = resolve(pid);
+        if self.entries.len() >= self.max_entries && !self.entries.contains_key(&pid) {
+            self.entries.retain(|_, (_, at)| now.saturating_duration_since(*at) < self.ttl);
+            if self.entries.len() >= self.max_entries {
+                if let Some(&oldest_pid) = self.entries.iter().min_by_key(|(_, (_, at))| *at).map(|(k, _)| k) {
+                    self.entries.remove(&oldest_pid);
+                }
+            }
+        }
+        self.entries.insert(pid, (path.clone(), now));
+        path
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
 fn classify(w: &WindowInfo) -> Option<(CallProvider, String)> {
     let process = w.process_name();
     let title = w.title.trim();
@@ -316,12 +429,21 @@ impl CallWatcher {
         }
         None
     }
+
+    /// Adaptives Poll-Intervall: 3 s bei aktivem Call oder sichtbarem Kandidaten, sonst 10 s im Leerlauf.
+    pub fn next_poll_interval(&self, has_candidates: bool) -> Duration {
+        if has_candidates || self.seen.is_some() || self.announced.is_some() {
+            POLL_ACTIVE
+        } else {
+            POLL_IDLE
+        }
+    }
 }
 
-/// Sichtbare Hauptfenster (ohne Besitzer) mit Titel, Klasse, PID und EXE-Pfad
+/// Sichtbare Hauptfenster (ohne Besitzer), vorgefiltert auf Call-Kandidaten, mit gecachter PID→EXE-Auflösung.
 #[cfg(windows)]
 pub fn enumerate_top_windows() -> Vec<WindowInfo> {
-    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
     use windows_sys::Win32::{
         Foundation::{CloseHandle, HWND, LPARAM},
         System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION},
@@ -330,6 +452,8 @@ pub fn enumerate_top_windows() -> Vec<WindowInfo> {
             IsWindowVisible, GW_OWNER,
         },
     };
+
+    static PID_CACHE: OnceLock<Mutex<ProcessPathCache>> = OnceLock::new();
 
     unsafe extern "system" fn collect(hwnd: HWND, lparam: LPARAM) -> windows_sys::core::BOOL {
         let out = &mut *(lparam as *mut Vec<(HWND, String, String, u32)>);
@@ -346,6 +470,10 @@ pub fn enumerate_top_windows() -> Vec<WindowInfo> {
         let mut cls = [0u16; 256];
         let c = GetClassNameW(hwnd, cls.as_mut_ptr(), cls.len() as i32);
         let class = String::from_utf16_lossy(&cls[..c.max(0) as usize]);
+        // Vorfilter: gewöhnliche Desktop-Fenster und Lobbys berühren weder GetWindowThreadProcessId noch OpenProcess
+        if !is_call_candidate(&title, &class) {
+            return 1;
+        }
         let mut pid = 0u32;
         GetWindowThreadProcessId(hwnd, &mut pid);
         out.push((hwnd, title, class, pid));
@@ -373,10 +501,15 @@ pub fn enumerate_top_windows() -> Vec<WindowInfo> {
     unsafe {
         EnumWindows(Some(collect), &mut raw as *mut _ as LPARAM);
     }
-    let mut paths: HashMap<u32, String> = HashMap::new();
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    let now = Instant::now();
+    let cache = PID_CACHE.get_or_init(|| Mutex::new(ProcessPathCache::default()));
+    let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
     raw.into_iter()
         .map(|(hwnd, title, class_name, pid)| WindowInfo {
-            process_path: paths.entry(pid).or_insert_with(|| image_path(pid)).clone(),
+            process_path: cache.get_or_resolve(pid, now, image_path),
             title,
             class_name,
             pid,
@@ -471,5 +604,83 @@ mod tests {
         assert!(watcher.poll(&windows).is_some(), "nach echter Pause wieder bereit");
         assert_eq!(serde_json::to_value(CallProvider::GoogleMeet).unwrap(), "google-meet");
         assert!(enumerate_top_windows().len() < 100_000);
+    }
+
+    #[test]
+    fn prefilter_accepts_every_real_call_and_skips_ordinary_desktop_windows() {
+        // Jeder echte Call muss den Vorfilter passieren, damit OpenProcess dafür aufgerufen wird
+        for (title, class) in [
+            ("Zoom Meeting", ""),
+            ("Zoom", "ZPContentViewWndClass"),
+            ("Meeting with Sam | Microsoft Teams", ""),
+            ("Besprechung in „Allgemein“ | Microsoft Teams", ""),
+            ("Meet – abc-defg-hij - Google Chrome", ""),
+            ("Meet - Wochenrunde - Microsoft Edge", ""),
+            ("team-sync | Whereby - Google Chrome", ""),
+            ("Projektrunde | Jitsi Meet - Google Chrome", ""),
+            ("Huddle: #design - Acme - Slack", ""),
+            ("Voice Connected - Discord", ""),
+            ("Cisco Webex Meetings", ""),
+        ] {
+            assert!(is_call_candidate(title, class), "echter Call darf nicht vorgefiltert werden: {title:?} ({class:?})");
+        }
+        // Gewöhnliche Fenster und Lobbys werden vor OpenProcess verworfen
+        for title in [
+            "",
+            "Zoom",
+            "Zoom Workplace",
+            "Chat | Sam | Microsoft Teams",
+            "Kalender | Microsoft Teams",
+            "Google Meet - Google Chrome",
+            "Inbox (3) - Gmail - Google Chrome",
+            "#allgemein - Acme - Slack",
+            "#general | Server - Discord",
+            "main.rs - Visual Studio Code",
+            "Dokument1 - Word",
+        ] {
+            assert!(!is_call_candidate(title, ""), "Leerlauf-Fenster sollte vorgefiltert werden: {title:?}");
+        }
+    }
+
+    #[test]
+    fn process_path_cache_respects_ttl_and_capacity_and_watcher_adapts_interval() {
+        let mut cache = ProcessPathCache::new(Duration::from_secs(30), 2);
+        let t0 = Instant::now();
+        let mut calls = 0usize;
+        let p1 = cache.get_or_resolve(10, t0, |_| {
+            calls += 1;
+            "zoom.exe".into()
+        });
+        assert_eq!((p1.as_str(), calls), ("zoom.exe", 1));
+        // Treffer innerhalb der TTL -> kein zweiter Resolve-Aufruf
+        let p2 = cache.get_or_resolve(10, t0 + Duration::from_secs(15), |_| {
+            calls += 1;
+            "neu.exe".into()
+        });
+        assert_eq!((p2.as_str(), calls), ("zoom.exe", 1));
+        // Nach Ablauf der TTL -> neu aufgelöst
+        let p3 = cache.get_or_resolve(10, t0 + Duration::from_secs(31), |_| {
+            calls += 1;
+            "frisch.exe".into()
+        });
+        assert_eq!((p3.as_str(), calls), ("frisch.exe", 2));
+        // Kapazitätsgrenze (2 Einträge) wird eingehalten
+        cache.get_or_resolve(20, t0 + Duration::from_secs(32), |_| "chrome.exe".into());
+        cache.get_or_resolve(30, t0 + Duration::from_secs(33), |_| "teams.exe".into());
+        assert_eq!(cache.len(), 2);
+
+        // Adaptives Poll-Intervall: Leerlauf 10 s, Kandidat/Call aktiv 3 s, nach Release wieder 10 s
+        let mut watcher = CallWatcher::default();
+        assert_eq!(watcher.next_poll_interval(false), POLL_IDLE);
+        assert_eq!(watcher.next_poll_interval(true), POLL_ACTIVE);
+        let call = [w("zoom.exe", "Zoom Meeting")];
+        watcher.poll(&call);
+        assert_eq!(watcher.next_poll_interval(true), POLL_ACTIVE);
+        watcher.poll(&call);
+        assert_eq!(watcher.next_poll_interval(false), POLL_ACTIVE, "solange Call aktiv/entprellt bleibt 3 s");
+        for _ in 0..3 {
+            watcher.poll(&[]);
+        }
+        assert_eq!(watcher.next_poll_interval(false), POLL_IDLE, "im echten Leerlauf wieder 10 s");
     }
 }

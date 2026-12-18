@@ -120,7 +120,8 @@ struct KeyboardClipboardTracker {
     static var allowPasteNotice: KeyboardStripNotice {
         KeyboardStripNotice(
             title: String(localized: "Paste without asking"),
-            detail: allowPasteHint
+            detail: allowPasteHint,
+            dismissible: true
         )
     }
 

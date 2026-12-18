@@ -15,7 +15,8 @@
 //! 3000 Zeichen werden nie nach einer festen Frist abgeschnitten.
 
 use super::runner::{CmdOutput, CommandRunner, RunOptions, SelectionOwner};
-use std::sync::{Arc, Mutex};
+use std::collections::VecDeque;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 /// Höchstens so viele Zeichen je `wtype`-/`xdotool`-Aufruf
@@ -79,12 +80,46 @@ pub enum InjectError {
     Spawn { program: String, #[source] source: std::io::Error },
     #[error("Einfügen auf dieser Plattform nicht verfügbar: {0}")]
     Unsupported(String),
+    /// Vor jedem Effekt abgebrochen (z. B. Fokus gewechselt): ein zweites Werkzeug darf nicht blind hinterhertippen.
+    #[error("{0}")]
+    Aborted(String),
+    /// Nach einem schon erfolgreichen Teilschritt gescheitert: ein Ersatzwerkzeug würde Text doppeln.
+    #[error("Einfügen wurde unterbrochen ({0}); ein Teil kann bereits geschrieben sein")]
+    MaybePartial(String),
+}
+
+impl InjectError {
+    /// Nur ein sauberer Start- oder Verfügbarkeitsfehler von `wtype` vor jedem Effekt erlaubt den Wechsel auf `ydotool`.
+    /// Timeouts, Fokuswechsel oder Fehler nach begonnenem Tippen sind unsicher und dürfen nicht erneut einfügen.
+    pub fn safe_to_fallback(&self) -> bool {
+        match self {
+            InjectError::ToolMissing(program) => *program == "wtype",
+            InjectError::Spawn { program, source } => {
+                matches!(program.as_str(), "wtype" | "ydotool")
+                    && matches!(source.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied)
+            }
+            // `wtype` beendet sich mit Fehler vor dem Senden von Tasten (z. B. Compositor kennt das virtuelle Tastatur-Protokoll
+            // nicht); ein Fehler nach einem erfolgreichen Stück wird als `MaybePartial` gekapselt. Bei `ydotool` ist der
+            // Fallback nur die Zwischenablage (nie Tippen), also ebenfalls ohne Doppelungsgefahr.
+            InjectError::Command { program, status, .. } => matches!(program.as_str(), "wtype" | "ydotool") && *status > 0,
+            InjectError::Aborted(_) | InjectError::MaybePartial(_) | InjectError::Unsupported(_) => false,
+        }
+    }
 }
 
 pub trait TextInjector: Send + Sync {
     fn name(&self) -> &'static str;
     /// Text an die Cursor-Position der fokussierten App einfügen
     fn insert(&self, text: &str) -> Result<(), InjectError>;
+    /// Ziel-Fenster am Loslassen der Diktat-Taste erfassen; `None`, wo der Desktop keine stabile Kennung liefert.
+    fn capture_focus(&self) -> Option<String> {
+        None
+    }
+    /// Wie `insert`, prüft aber vor jedem Effekt, ob noch das beim Loslassen erfasste Fenster den Fokus hat.
+    fn insert_at(&self, text: &str, expected_focus: Option<&str>) -> Result<(), InjectError> {
+        let _ = expected_focus;
+        self.insert(text)
+    }
     /// Hinweis vom letzten Einfügen, das trotzdem geklappt hat (z. B. Zwischenablage ließ sich nicht wiederherstellen). Der
     /// Aufrufer meldet ihn dem Nutzer; nie still verschlucken.
     fn take_warning(&self) -> Option<String> {
@@ -115,6 +150,45 @@ impl PasteChord {
             Self::CtrlV => &["-M", "ctrl", "-k", "v", "-m", "ctrl"],
             Self::CtrlShiftV => &["-M", "ctrl", "-M", "shift", "-k", "v", "-m", "shift", "-m", "ctrl"],
             Self::ShiftInsert => &["-M", "shift", "-k", "Insert", "-m", "shift"],
+        }
+    }
+
+    fn ydotool_args(self) -> &'static [&'static str] {
+        // Linux-Tastencodes: 29 Strg, 42 Umschalt, 47 V, 110 Einfg
+        match self {
+            Self::CtrlV => &["key", "29:1", "47:1", "47:0", "29:0"],
+            Self::CtrlShiftV => &["key", "29:1", "42:1", "47:1", "47:0", "42:0", "29:0"],
+            Self::ShiftInsert => &["key", "42:1", "110:1", "110:0", "42:0"],
+        }
+    }
+}
+
+/// Was ein Tasten-Adapter kann. `ydotool` kann nur bekannte Tastenkombinationen drücken, niemals Text tippen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyCapabilities {
+    pub paste_shortcut: bool,
+    pub type_text: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum KeyBackend {
+    Wtype,
+    Ydotool,
+}
+
+impl KeyBackend {
+    fn program(self) -> &'static str {
+        match self {
+            Self::Wtype => "wtype",
+            Self::Ydotool => "ydotool",
+        }
+    }
+
+    pub fn capabilities(self) -> KeyCapabilities {
+        match self {
+            Self::Wtype => KeyCapabilities { paste_shortcut: true, type_text: true },
+            // Bewusst kein `type_text`: `ydotool type` kennt keine Umlaute und darf nie versehentlich als Paste enden.
+            Self::Ydotool => KeyCapabilities { paste_shortcut: true, type_text: false },
         }
     }
 }
@@ -293,6 +367,85 @@ impl Drop for ClipboardGuard {
     }
 }
 
+struct RestoreTask {
+    delay: Duration,
+    run: Box<dyn FnOnce() + Send>,
+}
+
+#[derive(Default)]
+struct RestoreState {
+    queue: VecDeque<RestoreTask>,
+    /// Ein Hintergrund-Restore rechnet gerade (auch während seiner Wartezeit)
+    processing: bool,
+    worker: bool,
+}
+
+/// Geordnete Hintergrund-Wiederherstellung der Zwischenablage. Ein Diktat kehrt sofort zurück; jeder neue
+/// Zwischenablage-Schreibvorgang wartet vorher auf noch offene Restores dieses Diktats, damit ein schneller zweiter
+/// Paste den ersten nie überschreibt oder als alten Inhalt sichert.
+#[derive(Default)]
+pub(crate) struct RestoreCoordinator {
+    state: Mutex<RestoreState>,
+    wake: Condvar,
+}
+
+impl RestoreCoordinator {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    fn schedule(self: &Arc<Self>, delay: Duration, run: Box<dyn FnOnce() + Send>) {
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        st.queue.push_back(RestoreTask { delay, run });
+        let spawn = !st.worker;
+        if spawn {
+            st.worker = true;
+            let me = self.clone();
+            if std::thread::Builder::new().name("tell-clipboard-restore".into()).spawn(move || me.worker()).is_err() {
+                // Kein Thread verfügbar: sofort synchron abarbeiten, statt das Diktat zu verlieren
+                st.worker = false;
+                let task = st.queue.pop_front();
+                drop(st);
+                if let Some(task) = task {
+                    (task.run)();
+                }
+                return;
+            }
+        }
+        self.wake.notify_all();
+    }
+
+    fn worker(&self) {
+        loop {
+            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(task) = st.queue.pop_front() else {
+                st.worker = false;
+                self.wake.notify_all();
+                return;
+            };
+            st.processing = true;
+            self.wake.notify_all();
+            drop(st);
+            if !task.delay.is_zero() {
+                std::thread::sleep(task.delay);
+            }
+            (task.run)();
+            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            st.processing = false;
+            self.wake.notify_all();
+        }
+    }
+
+    /// Wartet, bis kein Restore mehr aussteht oder läuft. Wird nur vor dem Schreiben eines neuen Diktats in die
+    /// Zwischenablage gerufen, nicht im Leerlauf nach dem Einfügen.
+    fn wait_idle(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        while !st.queue.is_empty() || st.processing {
+            st = self.wake.wait(st).unwrap_or_else(|p| p.into_inner());
+        }
+    }
+}
+
 pub struct WtypeInjector {
     runner: Arc<dyn CommandRunner>,
     pub paste_chord: PasteChord,
@@ -302,7 +455,12 @@ pub struct WtypeInjector {
     pub before_paste: Duration,
     /// Pause nach der Einfügen-Taste, bevor die Zwischenablage zurückkommt (die Ziel-App liest sie asynchron)
     pub after_paste: Duration,
-    warning: Mutex<Option<String>>,
+    warning: Arc<Mutex<Option<String>>>,
+    /// Best-effort-Fokusabfrage des Compositors (nur gesetzt, wo abfragbar)
+    focus_probe: Option<Arc<dyn Fn() -> Option<String> + Send + Sync>>,
+    expected_focus: Option<String>,
+    backend: KeyBackend,
+    restore: Arc<RestoreCoordinator>,
 }
 
 impl WtypeInjector {
@@ -313,8 +471,27 @@ impl WtypeInjector {
             restore_clipboard: true,
             before_paste: Duration::from_millis(30),
             after_paste: PASTE_RESTORE_DELAY,
-            warning: Mutex::new(None),
+            warning: Arc::new(Mutex::new(None)),
+            focus_probe: None,
+            expected_focus: None,
+            backend: KeyBackend::Wtype,
+            restore: RestoreCoordinator::new(),
         }
+    }
+
+    pub(crate) fn with_backend(mut self, backend: KeyBackend) -> Self {
+        self.backend = backend;
+        self
+    }
+
+    pub(crate) fn with_warning(mut self, warning: Arc<Mutex<Option<String>>>) -> Self {
+        self.warning = warning;
+        self
+    }
+
+    pub(crate) fn with_restore(mut self, restore: Arc<RestoreCoordinator>) -> Self {
+        self.restore = restore;
+        self
     }
 
     /// Ohne Wartezeiten (Tests)
@@ -324,10 +501,131 @@ impl WtypeInjector {
         self
     }
 
-    fn type_direct(&self, text: &str) -> Result<(), InjectError> {
+    /// Vor dem Einfügen und vor jedem Tastenstück prüfen, ob noch dasselbe Fenster den Fokus hat.
+    #[allow(dead_code)] // wird nur vom Linux-Modul gesetzt
+    pub(crate) fn set_focus_guard(&mut self, probe: Arc<dyn Fn() -> Option<String> + Send + Sync>, expected: Option<String>) {
+        if expected.is_some() {
+            self.focus_probe = Some(probe);
+            self.expected_focus = expected;
+        }
+    }
+
+    fn check_focus(&self, override_expected: Option<&str>) -> Result<(), InjectError> {
+        let expected = override_expected.or(self.expected_focus.as_deref());
+        let (Some(probe), Some(expected)) = (&self.focus_probe, expected) else { return Ok(()) };
+        match probe() {
+            Some(now) if now == expected => Ok(()),
+            Some(_) => Err(InjectError::Aborted(
+                "Das Zielfenster hat den Fokus gewechselt; der Text wurde nicht eingefügt und bleibt im Verlauf gesichert.".into(),
+            )),
+            None => Err(InjectError::Aborted(
+                "Das Zielfenster ist nicht mehr bestimmbar; der Text wurde nicht eingefügt und bleibt im Verlauf gesichert.".into(),
+            )),
+        }
+    }
+
+    fn type_direct(&self, text: &str, override_expected: Option<&str>) -> Result<(), InjectError> {
+        if !self.backend.capabilities().type_text {
+            return Err(InjectError::Unsupported(
+                "ydotool kann Text nicht sicher direkt tippen. Dein Diktat ist gesichert und im Verlauf kopierbar; die Zwischenablage bleibt unverändert.".into(),
+            ));
+        }
+        let mut typed = false;
         for chunk in type_chunks(text, TYPE_CHUNK_CHARS) {
-            let opts = RunOptions { timeout: typing_timeout(chunk.chars().count()), ..Default::default() };
-            check("wtype", self.runner.run("wtype", &["--", chunk], &opts).map_err(spawn_err("wtype"))?)?;
+            if let Err(e) = self.check_focus(override_expected) {
+                return Err(if typed { InjectError::MaybePartial(e.to_string()) } else { e });
+            }
+            // `wtype -` liest den Text über stdin: kein Diktat in der Prozessliste und kein ARG_MAX-Limit bei langen Texten.
+            let opts = RunOptions { stdin: Some(chunk.as_bytes().to_vec()), timeout: typing_timeout(chunk.chars().count()), ..Default::default() };
+            let res = self.runner.run("wtype", &["-"], &opts).map_err(spawn_err("wtype")).and_then(|out| check("wtype", out));
+            match res {
+                Ok(_) => typed = true,
+                Err(e) if typed => return Err(InjectError::MaybePartial(e.to_string())),
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    fn paste_key(&self) -> Result<(), InjectError> {
+        let (program, args) = match self.backend {
+            KeyBackend::Wtype => ("wtype", self.paste_chord.wtype_args()),
+            KeyBackend::Ydotool => ("ydotool", self.paste_chord.ydotool_args()),
+        };
+        check(program, self.runner.run(program, args, &RunOptions::default()).map_err(spawn_err(program))?).map(|_| ())
+    }
+
+    fn insert_inner(&self, text: &str, override_expected: Option<&str>) -> Result<(), InjectError> {
+        let key_tool = self.backend.program();
+        for tool in ["wl-copy", "wl-paste", key_tool] {
+            if !self.runner.exists(tool) {
+                return Err(InjectError::ToolMissing(match tool {
+                    "wl-copy" => "wl-copy (Paket wl-clipboard)",
+                    "wl-paste" => "wl-paste (Paket wl-clipboard)",
+                    "ydotool" => "ydotool",
+                    _ => "wtype",
+                }));
+            }
+        }
+        if text.is_empty() {
+            return Ok(());
+        }
+        *self.warning.lock().unwrap() = None;
+        self.check_focus(override_expected)?;
+        // Ein noch laufender Restore muss fertig sein, bevor wir die Zwischenablage für dieses Diktat lesen:
+        // sonst sähen wir das vorige Diktat als „alten Inhalt“ und würden den echten Inhalt verlieren.
+        self.restore.wait_idle();
+        let rich = self.restore_clipboard && self.runner.serves_formats();
+        let Some(backup) = backup(&*self.runner, rich)? else { return self.type_direct(text, override_expected) };
+        let owner = if self.restore_clipboard {
+            self.runner
+                .own_selection("wl-copy", &["--foreground", "--type", "text/plain;charset=utf-8"], text.as_bytes())
+                .map_err(spawn_err("wl-copy"))?
+        } else {
+            None
+        };
+        if owner.is_none() {
+            let copy = RunOptions { stdin: Some(text.as_bytes().to_vec()), capture: false, ..Default::default() };
+            check("wl-copy", self.runner.run("wl-copy", &["--type", "text/plain;charset=utf-8"], &copy).map_err(spawn_err("wl-copy"))?)?;
+        }
+        // ab hier ist die Zwischenablage verändert: der Guard stellt sie in jedem Fall wieder her
+        let mut guard = ClipboardGuard { runner: self.runner.clone(), backup, inserted: text.into(), owner, armed: self.restore_clipboard };
+        // Auch wenn der eigene Anbieter bereit ist, bleibt die konfigurierte Pause (Standard 30 ms) als Nutzer-Schutzfenster:
+        // eine Kopie genau in dieser Lücke wird unmittelbar danach vor dem Tastendruck erkannt und nie eingefügt.
+        if !self.before_paste.is_zero() {
+            std::thread::sleep(self.before_paste);
+        }
+        if let Err(e) = self.check_focus(override_expected) {
+            return Err(e);
+        }
+        // Unmittelbar vor der Einfügen-Taste prüfen, dass Tell die Auswahl noch besitzt: eine Kopie des Nutzers in der
+        // Wartezeit darf niemals in die Ziel-App eingefügt werden.
+        if let Some(owner) = guard.owner.as_mut() {
+            if !owner.still_owned() {
+                guard.armed = false;
+                return Err(InjectError::Aborted(
+                    "Die Zwischenablage wurde inzwischen geändert; der Text wurde nicht eingefügt und bleibt im Verlauf gesichert.".into(),
+                ));
+            }
+        }
+        self.paste_key()?;
+        if self.restore_clipboard {
+            if self.after_paste.is_zero() {
+                if let Err(e) = guard.restore() {
+                    *self.warning.lock().unwrap() = Some(format!("Zwischenablage nicht wiederhergestellt: {e}"));
+                }
+            } else {
+                let warning = self.warning.clone();
+                let delay = self.after_paste;
+                self.restore.schedule(
+                    delay,
+                    Box::new(move || {
+                        if let Err(e) = guard.restore() {
+                            *warning.lock().unwrap() = Some(format!("Zwischenablage nicht wiederhergestellt: {e}"));
+                        }
+                    }),
+                );
+            }
         }
         Ok(())
     }
@@ -343,54 +641,241 @@ impl TextInjector for WtypeInjector {
     }
 
     fn insert(&self, text: &str) -> Result<(), InjectError> {
-        for tool in ["wl-copy", "wl-paste", "wtype"] {
-            if !self.runner.exists(tool) {
-                return Err(InjectError::ToolMissing(match tool {
-                    "wl-copy" => "wl-copy (Paket wl-clipboard)",
-                    "wl-paste" => "wl-paste (Paket wl-clipboard)",
-                    _ => "wtype",
-                }));
+        self.insert_inner(text, None)
+    }
+
+    fn insert_at(&self, text: &str, expected_focus: Option<&str>) -> Result<(), InjectError> {
+        self.insert_inner(text, expected_focus)
+    }
+}
+
+/// X11: schneller Weg über die X11-Zwischenablage (`xclip`) mit Fokus- und Besitzprüfung; fällt bei geschützter oder
+/// ungeeigneter Zwischenablage sicher auf `xdotool type` zurück.
+pub struct XdotoolInjector {
+    runner: Arc<dyn CommandRunner>,
+    pub paste_chord: PasteChord,
+    pub restore_clipboard: bool,
+    /// Wartezeit nach dem Einfügen, bevor der alte X11-Clipboard-Inhalt zurückkommt (Restore läuft im Hintergrund)
+    pub after_paste: Duration,
+    warning: Arc<Mutex<Option<String>>>,
+}
+
+/// Kurze Pause, damit die Ziel-App die Auswahl nach der X11-Tastenkombination gelesen hat, bevor der alte Inhalt zurückkommt.
+const X11_RESTORE_DELAY: Duration = Duration::from_millis(20);
+const X11_TERMINALS: [&str; 13] = [
+    "alacritty", "foot", "footclient", "kitty", "com.mitchellh.ghostty", "org.wezfurlong.wezterm", "org.kde.konsole",
+    "org.gnome.terminal", "gnome-terminal-server", "org.gnome.ptyxis", "xfce4-terminal", "terminator", "xterm",
+];
+
+enum FastPaste {
+    Done,
+    Fallback,
+}
+
+fn x11_clipboard_empty(out: &CmdOutput) -> bool {
+    let err = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
+    err.contains("no selection") || err.contains("no owner") || err.contains("not available") || err.contains("cannot")
+}
+
+fn x11_owns(runner: &dyn CommandRunner, text: &str) -> bool {
+    let budget = RunOptions { max_output: Some(text.len() + 1), ..Default::default() };
+    let args = ["-selection", "clipboard", "-o"];
+    matches!(runner.run("xclip", &args, &budget), Ok(o) if o.success() && o.stdout == text.as_bytes())
+}
+
+fn write_x11_clipboard(runner: &dyn CommandRunner, bytes: &[u8]) -> bool {
+    let opts = RunOptions { stdin: Some(bytes.to_vec()), capture: false, ..Default::default() };
+    runner.run("xclip", &["-selection", "clipboard", "-i"], &opts).is_ok_and(|o| o.success())
+}
+
+fn restore_x11_clipboard(runner: &dyn CommandRunner, inserted: &str, backup: Backup) -> Result<(), String> {
+    if !x11_owns(runner, inserted) {
+        return Ok(()); // der Nutzer oder eine andere App besitzt die Auswahl inzwischen
+    }
+    let bytes: Vec<u8> = match backup {
+        Backup::Empty => Vec::new(),
+        Backup::Text(bytes) => bytes,
+        Backup::Formats(_) => return Ok(()), // auf X11 nie angenommen
+    };
+    let opts = RunOptions { stdin: Some(bytes), capture: false, ..Default::default() };
+    let out = runner.run("xclip", &["-selection", "clipboard", "-i"], &opts).map_err(|e| e.to_string())?;
+    if out.success() {
+        Ok(())
+    } else {
+        Err(format!("xclip fehlgeschlagen (Status {}): {}", out.status, String::from_utf8_lossy(&out.stderr).trim()))
+    }
+}
+
+impl XdotoolInjector {
+    pub fn new(runner: Arc<dyn CommandRunner>) -> Self {
+        Self {
+            runner,
+            paste_chord: PasteChord::CtrlV,
+            restore_clipboard: true,
+            after_paste: X11_RESTORE_DELAY,
+            warning: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// Ohne Wartezeiten (Tests)
+    pub fn without_delays(mut self) -> Self {
+        self.after_paste = Duration::ZERO;
+        self
+    }
+
+    /// Aktives X11-Fenster (numerische Fenster-ID), falls `xdotool` sie meldet
+    fn active_window(&self) -> Option<String> {
+        let out = self.runner.run("xdotool", &["getactivewindow"], &RunOptions::default()).ok()?;
+        if !out.success() {
+            return None;
+        }
+        let id = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        (!id.is_empty()).then_some(id)
+    }
+
+    fn check_focus(&self, expected: &Option<String>) -> Result<(), InjectError> {
+        let Some(expected) = expected else { return Ok(()) };
+        match self.active_window() {
+            Some(now) if now == *expected => Ok(()),
+            Some(_) => Err(InjectError::Aborted(
+                "Das Zielfenster hat den Fokus gewechselt; der Text wurde nicht eingefügt und bleibt im Verlauf gesichert.".into(),
+            )),
+            None => Err(InjectError::Aborted(
+                "Das Zielfenster ist nicht mehr bestimmbar; der Text wurde nicht eingefügt und bleibt im Verlauf gesichert.".into(),
+            )),
+        }
+    }
+
+    fn window_class(&self, window: &str) -> Option<String> {
+        let out = self.runner.run("xdotool", &["getwindowclassname", window], &RunOptions::default()).ok()?;
+        out.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_ascii_lowercase())
+    }
+
+    fn chord_for(&self, window: Option<&str>) -> PasteChord {
+        let class = window.and_then(|w| self.window_class(w));
+        match class.as_deref() {
+            Some("xterm") | Some("uxterm") => PasteChord::ShiftInsert,
+            Some(c) if X11_TERMINALS.contains(&c) => PasteChord::CtrlShiftV,
+            _ => self.paste_chord,
+        }
+    }
+
+    fn x11_backup(&self) -> Option<Backup> {
+        let out = match self
+            .runner
+            .run("xclip", &["-selection", "clipboard", "-t", "TARGETS", "-o"], &RunOptions::default())
+        {
+            Ok(o) => o,
+            Err(_) => return None,
+        };
+        if !out.success() {
+            return x11_clipboard_empty(&out).then_some(Backup::Empty);
+        }
+        let lines: Vec<String> = String::from_utf8_lossy(&out.stdout).lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
+        if lines.is_empty() {
+            return Some(Backup::Empty);
+        }
+        if lines.iter().any(|t| t == SECRET_HINT) {
+            return None; // Passwortmanager: nicht anfassen, sicher tippen
+        }
+        let content: Vec<&String> = lines.iter().filter(|t| !META_TARGETS.contains(&t.as_str())).collect();
+        if content.is_empty() {
+            return Some(Backup::Empty);
+        }
+        if !content.iter().all(|t| is_plain_text_mime(t)) {
+            return None; // Bild/HTML/Dateien: nicht verdrängen, tippen
+        }
+        let budget = RunOptions { max_output: Some(MAX_BACKUP_BYTES), ..Default::default() };
+        let body = match self.runner.run("xclip", &["-selection", "clipboard", "-o"], &budget) {
+            Ok(b) => b,
+            Err(_) => return None, // zu groß oder unlesbar: tippen
+        };
+        if !body.success() {
+            return x11_clipboard_empty(&body).then_some(Backup::Empty);
+        }
+        Some(Backup::Text(body.stdout))
+    }
+
+    fn try_fast_paste(&self, text: &str, expected: &Option<String>) -> Result<FastPaste, InjectError> {
+        if !self.runner.exists("xclip") {
+            return Ok(FastPaste::Fallback);
+        }
+        let Some(backup) = self.x11_backup() else { return Ok(FastPaste::Fallback) };
+        if let Err(e) = self.check_focus(expected) {
+            return Err(e);
+        }
+        if !write_x11_clipboard(&*self.runner, text.as_bytes()) {
+            return Ok(FastPaste::Fallback);
+        }
+        if !x11_owns(&*self.runner, text) {
+            return Ok(FastPaste::Fallback);
+        }
+        if let Err(e) = self.check_focus(expected) {
+            if self.restore_clipboard {
+                let _ = restore_x11_clipboard(&*self.runner, text, backup);
             }
+            return Err(e);
+        }
+        // Unmittelbar vor der Tastenkombination: besitzt Tell die Auswahl noch mit genau diesem Text?
+        if !x11_owns(&*self.runner, text) {
+            return Ok(FastPaste::Fallback);
+        }
+        let chord = self.chord_for(expected.as_deref());
+        let args: &[&str] = match chord {
+            PasteChord::CtrlV => &["key", "--clearmodifiers", "ctrl+v"],
+            PasteChord::CtrlShiftV => &["key", "--clearmodifiers", "ctrl+shift+v"],
+            PasteChord::ShiftInsert => &["key", "--clearmodifiers", "shift+Insert"],
+        };
+        check("xdotool", self.runner.run("xdotool", args, &RunOptions::default()).map_err(spawn_err("xdotool"))?)?;
+        if self.restore_clipboard {
+            if !self.after_paste.is_zero() {
+                std::thread::sleep(self.after_paste);
+            }
+            if let Err(e) = restore_x11_clipboard(&*self.runner, text, backup) {
+                *self.warning.lock().unwrap() = Some(format!("Zwischenablage nicht wiederhergestellt: {e}"));
+            }
+        }
+        Ok(FastPaste::Done)
+    }
+
+    fn insert_inner(&self, text: &str, expected_override: Option<&str>) -> Result<(), InjectError> {
+        if !self.runner.exists("xdotool") {
+            return Err(InjectError::ToolMissing("xdotool"));
         }
         if text.is_empty() {
             return Ok(());
         }
         *self.warning.lock().unwrap() = None;
-        let rich = self.restore_clipboard && self.runner.serves_formats();
-        let Some(backup) = backup(&*self.runner, rich)? else { return self.type_direct(text) };
-        let owner = if self.restore_clipboard {
-            self.runner
-                .own_selection("wl-copy", &["--foreground", "--type", "text/plain;charset=utf-8"], text.as_bytes())
-                .map_err(spawn_err("wl-copy"))?
-        } else {
-            None
+        let expected = match expected_override {
+            Some(e) => Some(e.to_string()),
+            None => self.active_window(),
         };
-        if owner.is_none() {
-            let copy = RunOptions { stdin: Some(text.as_bytes().to_vec()), capture: false, ..Default::default() };
-            check("wl-copy", self.runner.run("wl-copy", &["--type", "text/plain;charset=utf-8"], &copy).map_err(spawn_err("wl-copy"))?)?;
+        if self.runner.exists("xclip") {
+            match self.try_fast_paste(text, &expected)? {
+                FastPaste::Done => return Ok(()),
+                FastPaste::Fallback => {}
+            }
         }
-        // ab hier ist die Zwischenablage verändert: der Guard stellt sie in jedem Fall wieder her
-        let mut guard = ClipboardGuard { runner: self.runner.clone(), backup, inserted: text.into(), owner, armed: self.restore_clipboard };
-        std::thread::sleep(self.before_paste);
-        check("wtype", self.runner.run("wtype", self.paste_chord.wtype_args(), &RunOptions::default()).map_err(spawn_err("wtype"))?)?;
-        std::thread::sleep(self.after_paste);
-        if self.restore_clipboard {
-            if let Err(e) = guard.restore() {
-                *self.warning.lock().unwrap() = Some(format!("Zwischenablage nicht wiederhergestellt: {e}"));
+        let mut typed = false;
+        for chunk in type_chunks(text, TYPE_CHUNK_CHARS) {
+            // Vor jedem Stück prüfen, dass noch dasselbe Fenster den Fokus hat; sonst hört Tell auf, statt in eine fremde
+            // App weiterzutippen.
+            if let Err(e) = self.check_focus(&expected) {
+                return Err(if typed { InjectError::MaybePartial(e.to_string()) } else { e });
+            }
+            let o = RunOptions { stdin: Some(chunk.as_bytes().to_vec()), timeout: typing_timeout(chunk.chars().count()), ..Default::default() };
+            let res = self
+                .runner
+                .run("xdotool", &["type", "--clearmodifiers", "--delay", XDOTOOL_DELAY_MS, "--file", "-"], &o)
+                .map_err(spawn_err("xdotool"))
+                .and_then(|out| check("xdotool", out));
+            match res {
+                Ok(_) => typed = true,
+                Err(e) if typed => return Err(InjectError::MaybePartial(e.to_string())),
+                Err(e) => return Err(e),
             }
         }
         Ok(())
-    }
-}
-
-/// X11: der Text wird direkt getippt (`xdotool type`), die Zwischenablage bleibt unberührt
-pub struct XdotoolInjector {
-    runner: Arc<dyn CommandRunner>,
-}
-
-impl XdotoolInjector {
-    pub fn new(runner: Arc<dyn CommandRunner>) -> Self {
-        Self { runner }
     }
 }
 
@@ -399,22 +884,24 @@ impl TextInjector for XdotoolInjector {
         "xdotool"
     }
 
+    fn capture_focus(&self) -> Option<String> {
+        self.active_window()
+    }
+
     fn insert(&self, text: &str) -> Result<(), InjectError> {
-        if !self.runner.exists("xdotool") {
-            return Err(InjectError::ToolMissing("xdotool"));
-        }
-        if text.is_empty() {
-            return Ok(());
-        }
-        for chunk in type_chunks(text, TYPE_CHUNK_CHARS) {
-            let o = RunOptions { stdin: Some(chunk.as_bytes().to_vec()), timeout: typing_timeout(chunk.chars().count()), ..Default::default() };
-            check("xdotool", self.runner.run("xdotool", &["type", "--clearmodifiers", "--delay", XDOTOOL_DELAY_MS, "--file", "-"], &o).map_err(spawn_err("xdotool"))?)?;
-        }
-        Ok(())
+        self.insert_inner(text, None)
+    }
+
+    fn insert_at(&self, text: &str, expected_focus: Option<&str>) -> Result<(), InjectError> {
+        self.insert_inner(text, expected_focus)
+    }
+
+    fn take_warning(&self) -> Option<String> {
+        self.warning.lock().unwrap().take()
     }
 }
 
-/// Zwischenablage, die sich wie `wl-copy` und `wl-paste` verhält
+/// X11 braucht zum Einfügen eine Zwischenablage, die sich wie `wl-copy` und `wl-paste` verhält
 #[cfg(test)]
 pub(super) mod fake {
     use super::*;
@@ -668,7 +1155,8 @@ mod tests {
                 w.restore_clipboard = restore;
                 w.insert("Hallo").unwrap();
                 assert!(r.lines().iter().all(|l| !l.starts_with("wl-copy")), "{:?}", r.lines());
-                assert_eq!(r.lines().last().unwrap(), "wtype -- Hallo");
+                let last = r.calls().pop().unwrap();
+                assert_eq!((last.program.as_str(), last.args, last.stdin.as_deref()), ("wtype", vec!["-".to_string()], Some("Hallo")));
             }
         }
     }
@@ -749,8 +1237,8 @@ mod tests {
         assert!(r.lines().contains(&"wtype -M ctrl -M shift -k v -m shift -m ctrl".to_string()));
         let x = Arc::new(ScriptedRunner::ok(&["xdotool"]));
         XdotoolInjector::new(x.clone()).insert("äö").unwrap();
-        assert_eq!(x.lines(), vec!["xdotool type --clearmodifiers --delay 12 --file -"]);
-        assert_eq!(x.calls()[0].stdin.as_deref(), Some("äö"));
+        assert_eq!(x.lines(), vec!["xdotool getactivewindow", "xdotool type --clearmodifiers --delay 12 --file -"]);
+        assert_eq!(x.calls()[1].stdin.as_deref(), Some("äö"));
     }
 
     #[test]
@@ -777,7 +1265,7 @@ mod tests {
         let r = rich_runner(&clip, works);
         WtypeInjector::new(r.clone()).without_delays().insert("Hallo").unwrap();
         assert!(r.lines().iter().all(|l| !l.starts_with("wl-copy") && !l.contains("--type text/plain")), "{:?}", r.lines());
-        assert_eq!(r.lines().last().unwrap(), "wtype -- Hallo");
+        assert_eq!(r.calls().last().unwrap().stdin.as_deref(), Some("Hallo"));
         // Ein Format lässt sich nicht lesen: lieber tippen als etwas verlieren
         let clip = Clipboard::new("text/html\nimage/png\n", "Inhalt");
         let (c2, c3) = (clip.clone(), clip.clone());
@@ -789,7 +1277,7 @@ mod tests {
         );
         WtypeInjector::new(r.clone()).without_delays().insert("Hallo").unwrap();
         assert_eq!(clip.get(), ("text/html\nimage/png\n".into(), "Inhalt".into()));
-        assert_eq!(r.lines().last().unwrap(), "wtype -- Hallo");
+        assert_eq!(r.calls().last().unwrap().stdin.as_deref(), Some("Hallo"));
         // Nutzer kopiert während des Einfügens: seins bleibt
         let clip = Clipboard::new("text/html\n", "alt");
         let r = rich_runner(&clip, |c| {
@@ -806,11 +1294,18 @@ mod tests {
         let text: String = (0..400).map(|i| format!("Wort{i:03} ")).collect::<String>() + "Ende äöü ß € 👍🏽 e\u{0301}";
         assert!(text.chars().count() > 3000);
         let check = |r: &ScriptedRunner, program: &str| {
-            let calls: Vec<_> = r.calls().into_iter().filter(|c| c.program == program).collect();
+            let calls: Vec<_> = r
+                .calls()
+                .into_iter()
+                .filter(|c| c.program == program && (program == "wtype" || c.args.first().map(String::as_str) == Some("type")))
+                .collect();
             assert!(calls.len() >= 15, "{} Aufrufe", calls.len());
             let mut typed = String::new();
             for c in &calls {
-                let chunk = if program == "wtype" { c.args[1].clone() } else { c.stdin.clone().unwrap() };
+                if program == "wtype" {
+                    assert_eq!(c.args, vec!["-".to_string()], "Text geht über stdin, nicht als argv: {:?}", c.args);
+                }
+                let chunk = c.stdin.clone().expect("Text auf stdin");
                 let n = chunk.chars().count();
                 assert!(n <= TYPE_CHUNK_CHARS, "{n}");
                 assert!(c.timeout >= typing_timeout(n) && c.timeout > Duration::from_secs(5), "keine feste 5-s-Grenze: {:?}", c.timeout);
@@ -870,14 +1365,16 @@ mod tests {
         assert_eq!(reads[0].max_output, Some(MAX_BACKUP_BYTES));
         assert_eq!(reads[1].max_output, Some(MAX_BACKUP_BYTES - (20 << 20)), "Restbudget für das zweite Format");
         assert!(r.lines().iter().all(|l| !l.starts_with("wl-copy")), "Zwischenablage nie angefasst: {:?}", r.lines());
-        assert_eq!(r.lines().last().unwrap(), "wtype -- Diktat");
+        let last = r.calls().pop().unwrap();
+        assert_eq!((last.program.as_str(), last.stdin.as_deref()), ("wtype", Some("Diktat")));
         // auch reiner Text über dem Budget: tippen statt laden
         let big = "t".repeat(MAX_BACKUP_BYTES + 1);
         let r = Arc::new(ScriptedRunner::new(&["wl-copy", "wl-paste", "wtype"], move |call| {
             Ok(if call.args.first().map(String::as_str) == Some("--list-types") { CmdOutput::ok(TEXT) } else if call.program == "wl-paste" { CmdOutput::ok(&big) } else { CmdOutput::default() })
         }));
         WtypeInjector::new(r.clone()).without_delays().insert("Diktat").unwrap();
-        assert_eq!(r.lines().last().unwrap(), "wtype -- Diktat");
+        let last = r.calls().pop().unwrap();
+        assert_eq!((last.program.as_str(), last.stdin.as_deref()), ("wtype", Some("Diktat")));
         assert!(r.lines().iter().all(|l| !l.starts_with("wl-copy")));
     }
 
@@ -900,6 +1397,290 @@ mod tests {
         assert_eq!(w.take_warning(), None, "kein Fehler: der Nutzer hat selbst kopiert");
         let served = r.calls().into_iter().find(|c| c.program == "tell").unwrap();
         assert_eq!(served.stdin.as_deref(), Some("Diktat"), "der Anbieter bekommt den erwarteten Text zum Prüfen");
+    }
+
+    #[test]
+    fn wtype_focus_change_aborts_before_touching_clipboard() {
+        let clip = Clipboard::new(TEXT, "alt");
+        let r = rich_runner(&clip, works);
+        let mut w = WtypeInjector::new(r.clone()).without_delays();
+        w.set_focus_guard(Arc::new(|| Some("window-b".into())), Some("window-a".into()));
+        let err = w.insert("Diktat").unwrap_err();
+        assert!(matches!(&err, InjectError::Aborted(_)), "{err}");
+        assert!(r.calls().is_empty(), "kein Werkzeug gestartet: {:?}", r.lines());
+        assert_eq!(clip.get().1, "alt", "Zwischenablage unberührt");
+    }
+
+    #[test]
+    fn wtype_timeout_after_first_typed_chunk_is_partial_and_not_safe_to_fallback() {
+        let long = "a".repeat(TYPE_CHUNK_CHARS + 5);
+        let seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = seen.clone();
+        let r = Arc::new(ScriptedRunner::new(&["wl-copy", "wl-paste", "wtype"], move |c| {
+            if c.program == "wl-paste" {
+                return Ok(CmdOutput::ok("image/png\n"));
+            }
+            if c.program == "wtype" {
+                let n = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if n > 0 {
+                    return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "wtype hängt"));
+                }
+            }
+            Ok(CmdOutput::default())
+        }));
+        let err = WtypeInjector::new(r.clone()).without_delays().insert(&long).unwrap_err();
+        assert!(matches!(&err, InjectError::MaybePartial(_)), "{err}");
+        assert!(!err.safe_to_fallback(), "nach begonnenem Tippen kein zweites Werkzeug");
+        let calls: Vec<_> = r.calls().into_iter().filter(|c| c.program == "wtype").collect();
+        assert_eq!(calls.len(), 2);
+        assert!(calls.iter().all(|c| c.args == ["-"] && c.stdin.is_some()), "Text nur über stdin, nie in argv");
+    }
+
+    #[test]
+    fn xdotool_stops_when_focus_changes_between_chunks() {
+        let long = "a".repeat(TYPE_CHUNK_CHARS + 5);
+        let seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = seen.clone();
+        let r = Arc::new(ScriptedRunner::new(&["xdotool"], move |c| {
+            if c.args.first().map(String::as_str) == Some("getactivewindow") {
+                let n = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                return Ok(CmdOutput::ok(if n < 2 { "101\n" } else { "202\n" }));
+            }
+            Ok(CmdOutput::default())
+        }));
+        let err = XdotoolInjector::new(r.clone()).insert(&long).unwrap_err();
+        assert!(matches!(&err, InjectError::MaybePartial(_)), "{err}");
+        assert!(!err.safe_to_fallback(), "nach getipptem ersten Stück kein Fallback");
+        let calls = r.calls();
+        let typed: Vec<_> = calls.iter().filter(|c| c.args.first().map(String::as_str) == Some("type")).collect();
+        assert_eq!(typed.len(), 1, "nach dem Fokuswechsel wird nicht weitergetippt: {:?}", r.lines());
+        assert!(calls.iter().filter(|c| c.args.first().map(String::as_str) == Some("getactivewindow")).count() >= 3);
+    }
+
+    #[test]
+    fn xdotool_focus_change_before_first_chunk_is_aborted_and_error_after_first_chunk_is_maybe_partial() {
+        // Fokuswechsel vor dem ersten Stück -> Aborted, 0 Tipp-Aufrufe
+        let seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = seen.clone();
+        let r = Arc::new(ScriptedRunner::new(&["xdotool"], move |c| {
+            if c.args.first().map(String::as_str) == Some("getactivewindow") {
+                let n = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                return Ok(CmdOutput::ok(if n == 0 { "101\n" } else { "202\n" }));
+            }
+            Ok(CmdOutput::default())
+        }));
+        let err = XdotoolInjector::new(r.clone()).insert("kurz").unwrap_err();
+        assert!(matches!(&err, InjectError::Aborted(_)), "{err}");
+        assert!(!err.safe_to_fallback());
+        assert!(r.calls().iter().all(|c| c.args.first().map(String::as_str) != Some("type")));
+
+        // Ausführungsfehler nach dem ersten getippten Stück -> MaybePartial
+        let long = "b".repeat(TYPE_CHUNK_CHARS + 5);
+        let typed_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let tc = typed_calls.clone();
+        let r = Arc::new(ScriptedRunner::new(&["xdotool"], move |c| {
+            if c.args.first().map(String::as_str) == Some("getactivewindow") {
+                return Ok(CmdOutput::ok("101\n"));
+            }
+            if tc.fetch_add(1, std::sync::atomic::Ordering::SeqCst) > 0 {
+                return Ok(CmdOutput::fail(1, "X11 Fehler"));
+            }
+            Ok(CmdOutput::default())
+        }));
+        let err = XdotoolInjector::new(r).insert(&long).unwrap_err();
+        assert!(matches!(&err, InjectError::MaybePartial(_)), "{err}");
+        assert!(!err.safe_to_fallback());
+    }
+
+    #[test]
+    fn wtype_focus_change_after_first_typed_chunk_is_maybe_partial_and_not_safe_to_fallback() {
+        let long = "c".repeat(TYPE_CHUNK_CHARS + 5);
+        let clip = Clipboard::new("image/png\n", "Bild");
+        let r = runner(&clip, works);
+        let probes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let p = probes.clone();
+        let mut w = WtypeInjector::new(r.clone()).without_delays();
+        // Probe 0 (vor backup) und Probe 1 (vor Stück 1): gleiches Fenster; Probe 2 (vor Stück 2): Fokus gewechselt
+        w.set_focus_guard(
+            Arc::new(move || {
+                let n = p.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Some(if n < 2 { "window-a".into() } else { "window-b".into() })
+            }),
+            Some("window-a".into()),
+        );
+        let err = w.insert(&long).unwrap_err();
+        assert!(matches!(&err, InjectError::MaybePartial(_)), "{err}");
+        assert!(!err.safe_to_fallback());
+        let typed: Vec<_> = r.calls().into_iter().filter(|c| c.program == "wtype").collect();
+        assert_eq!(typed.len(), 1, "genau ein Stück vor dem Fokuswechsel getippt: {:?}", r.lines());
+    }
+
+    #[test]
+    fn clipboard_owner_is_checked_immediately_before_the_paste_key() {
+        // Der Nutzer kopiert in der Pause zwischen wl-copy und Einfügen-Taste: die Auswahl gehört nicht mehr Tell.
+        let clip = Clipboard::new(TEXT, "alt");
+        let r = rich_runner(&clip, works);
+        let mut w = WtypeInjector::new(r.clone());
+        w.before_paste = Duration::from_millis(30);
+        w.after_paste = Duration::ZERO;
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let c = calls.clone();
+        let clip_p = clip.clone();
+        w.set_focus_guard(
+            Arc::new(move || {
+                // zweiter Check ist unmittelbar nach der Pause, direkt vor der Einfügen-Taste
+                if c.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+                    clip_p.set(TEXT, "gerade kopiert");
+                }
+                Some("window-a".into())
+            }),
+            Some("window-a".into()),
+        );
+        let err = w.insert("Diktat").unwrap_err();
+        assert!(matches!(err, InjectError::Aborted(_)), "{err}");
+        assert!(r.calls().iter().all(|c| !(c.program == "wtype" && c.args.contains(&"-M".to_string()))), "keine Einfügen-Taste: {:?}", r.lines());
+        assert_eq!(clip.get().1, "gerade kopiert", "die Nutzerkopie bleibt");
+    }
+
+    #[test]
+    fn x11_fast_paste_uses_xclip_and_restores_the_old_clipboard() {
+        #[derive(Default)]
+        struct Board {
+            types: String,
+            content: String,
+            writes: usize,
+            keys: usize,
+            typed: usize,
+        }
+        let board = Arc::new(Mutex::new(Board { types: "TARGETS\ntext/plain\nUTF8_STRING\n".into(), content: "alt".into(), ..Default::default() }));
+        let b = board.clone();
+        let r = Arc::new(ScriptedRunner::new(&["xdotool", "xclip"], move |c| {
+            Ok(match c.program.as_str() {
+                "xdotool" => match c.args.first().map(String::as_str) {
+                    Some("getactivewindow") => CmdOutput::ok("101\n"),
+                    Some("getwindowclassname") => CmdOutput::ok("firefox\n"),
+                    Some("key") => {
+                        b.lock().unwrap().keys += 1;
+                        CmdOutput::default()
+                    }
+                    Some("type") => {
+                        b.lock().unwrap().typed += 1;
+                        CmdOutput::default()
+                    }
+                    _ => CmdOutput::default(),
+                },
+                "xclip" => {
+                    let mut b = b.lock().unwrap();
+                    if c.args.iter().any(|a| a == "TARGETS") {
+                        CmdOutput::ok(&b.types)
+                    } else if c.args.iter().any(|a| a == "-i") {
+                        b.content = c.stdin.clone().unwrap_or_default();
+                        b.writes += 1;
+                        CmdOutput::default()
+                    } else {
+                        CmdOutput::ok(&b.content)
+                    }
+                }
+                _ => CmdOutput::default(),
+            })
+        }));
+        let text: String = (1..=401).map(|i| char::from(b'a' + (i % 26) as u8)).collect();
+        XdotoolInjector::new(r).without_delays().insert(&text).unwrap();
+        {
+            let b = board.lock().unwrap();
+            assert_eq!(b.typed, 0, "nicht Zeichen für Zeichen getippt");
+            assert_eq!(b.keys, 1, "genau eine Einfügen-Tastenkombination");
+            assert_eq!(b.writes, 2, "Diktat setzen und alten Inhalt zurücklegen");
+            assert_eq!(b.content, "alt", "alter Inhalt wieder da");
+        }
+    }
+
+    #[test]
+    fn x11_fast_paste_falls_back_to_typing_for_password_clipboard_and_aborts_on_focus_loss() {
+        #[derive(Default)]
+        struct Board {
+            types: String,
+            content: String,
+            writes: usize,
+            typed: usize,
+            active: usize,
+        }
+        let board = Arc::new(Mutex::new(Board { types: "text/plain\nx-kde-passwordManagerHint\n".into(), content: "geheim".into(), active: 101, ..Default::default() }));
+        let b = board.clone();
+        let r = Arc::new(ScriptedRunner::new(&["xdotool", "xclip"], move |c| {
+            Ok(match c.program.as_str() {
+                "xdotool" => match c.args.first().map(String::as_str) {
+                    Some("getactivewindow") => {
+                        b.lock().unwrap().active += 1;
+                        CmdOutput::ok(&format!("{}\n", b.lock().unwrap().active))
+                    }
+                    Some("getwindowclassname") => CmdOutput::ok("firefox\n"),
+                    Some("type") => {
+                        b.lock().unwrap().typed += 1;
+                        CmdOutput::default()
+                    }
+                    _ => CmdOutput::default(),
+                },
+                "xclip" => {
+                    let mut b = b.lock().unwrap();
+                    if c.args.iter().any(|a| a == "TARGETS") {
+                        CmdOutput::ok(&b.types)
+                    } else if c.args.iter().any(|a| a == "-i") {
+                        b.writes += 1;
+                        CmdOutput::default()
+                    } else {
+                        CmdOutput::ok(&b.content)
+                    }
+                }
+                _ => CmdOutput::default(),
+            })
+        }));
+        let _ = r;
+        let _ = b;
+        let inj = XdotoolInjector::new(Arc::new(ScriptedRunner::new(&["xdotool", "xclip"], {
+            let b = board.clone();
+            move |c| {
+                Ok(match c.program.as_str() {
+                    "xdotool" if c.args.first().map(String::as_str) == Some("type") => {
+                        b.lock().unwrap().typed += 1;
+                        CmdOutput::default()
+                    }
+                    "xdotool" if c.args.first().map(String::as_str) == Some("getactivewindow") => CmdOutput::ok("101\n"),
+                    "xdotool" if c.args.first().map(String::as_str) == Some("getwindowclassname") => CmdOutput::ok("firefox\n"),
+                    "xclip" if c.args.iter().any(|a| a == "TARGETS") => CmdOutput::ok(&b.lock().unwrap().types),
+                    "xclip" if c.args.iter().any(|a| a == "-i") => {
+                        b.lock().unwrap().writes += 1;
+                        CmdOutput::default()
+                    }
+                    "xclip" => CmdOutput::ok(&b.lock().unwrap().content),
+                    _ => CmdOutput::default(),
+                })
+            }
+        })));
+        inj.without_delays().insert("Hallo").unwrap();
+        assert!(board.lock().unwrap().typed >= 1, "geschütztes Clipboard: sicher tippen");
+        assert_eq!(board.lock().unwrap().writes, 0, "geschütztes Clipboard nie überschreiben");
+        assert_eq!(board.lock().unwrap().content, "geheim");
+
+        // Fokuswechsel vor der Einfügen-Taste: keine Auswahl schreiben, keine Taste
+        let board2 = Arc::new(Mutex::new(Board { types: "text/plain\n".into(), content: "alt".into(), active: 202, ..Default::default() }));
+        let b2 = board2.clone();
+        let r2 = Arc::new(ScriptedRunner::new(&["xdotool", "xclip"], move |c| {
+            Ok(match c.program.as_str() {
+                "xdotool" if c.args.first().map(String::as_str) == Some("getactivewindow") => CmdOutput::ok(&format!("{}\n", b2.lock().unwrap().active)),
+                "xclip" if c.args.iter().any(|a| a == "TARGETS") => CmdOutput::ok("TARGETS\ntext/plain\n"),
+                "xclip" if c.args.iter().any(|a| a == "-i") => {
+                    b2.lock().unwrap().writes += 1;
+                    CmdOutput::default()
+                }
+                "xclip" => CmdOutput::ok("alt"),
+                _ => CmdOutput::default(),
+            })
+        }));
+        let err = XdotoolInjector::new(r2).without_delays().insert_at("Diktat", Some("101")).unwrap_err();
+        assert!(matches!(err, InjectError::Aborted(_)), "{err}");
+        assert_eq!(board2.lock().unwrap().writes, 0);
+        assert_eq!(board2.lock().unwrap().content, "alt");
     }
 
     #[test]

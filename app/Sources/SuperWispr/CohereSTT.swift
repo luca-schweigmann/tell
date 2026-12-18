@@ -93,6 +93,11 @@ struct CohereModelPaths: Sendable {
     var installed: Bool { metalComplete || coreMLComplete }
     /// Wortzeiten gibt es nur mit den Ausrichtungsköpfen des Metal-Pakets
     var metalHasAlignment: Bool { FileManager.default.fileExists(atPath: metalDir.appendingPathComponent("alignment.json").path) }
+    /// Optionales Core-ML-Encoder-Modell für die Neural Engine. Keine Pflichtdatei im `metalManifest`:
+    /// fehlt es, läuft der Metal-Encoder wie bisher auf der GPU.
+    var metalHasANEEncoder: Bool {
+        FileManager.default.fileExists(atPath: metalDir.appendingPathComponent("encoder.mlmodelc").path)
+    }
 }
 
 /// Ergebnis eines Cohere-Laufs
@@ -112,9 +117,18 @@ struct CohereWord: Equatable, Sendable {
 /// Hinter `LocalSTT`; im Selftest durch eine Attrappe ersetzt
 protocol CohereRecognizing: Sendable {
     func recognize(_ samples: [Float], config: CohereConfig, loadTimeout: TimeInterval) async throws -> CohereResult
+    /// `timestamps`: Wortzeiten ausdrücklich angefordert (Streaming langer Diktate); normale Diktate brauchen nur Text.
+    func recognize(_ samples: [Float], config: CohereConfig, loadTimeout: TimeInterval, timestamps: Bool) async throws -> CohereResult
     var loadedBackend: CohereBackend? { get async }
     var hasWordTimes: Bool { get async }
     func warmUp() async
+}
+
+extension CohereRecognizing {
+    func recognize(_ samples: [Float], config: CohereConfig, loadTimeout: TimeInterval, timestamps: Bool) async throws -> CohereResult {
+        _ = timestamps
+        return try await recognize(samples, config: config, loadTimeout: loadTimeout)
+    }
 }
 
 /// Ein absichtlich entladenes Modell ist lokal verfügbar. Ein Ladefehler ist das nicht.
@@ -293,6 +307,24 @@ actor CohereSTT: CohereResidency {
         lastError = nil
     }
 
+    /// Encoder-Wahl fürs Metal-Paket: ANE nur, wenn `encoder.mlmodelc` optional daneben liegt; sonst GPU.
+    nonisolated static func metalEncoder(hasANEEncoder: Bool) -> Engine.EncoderBackend {
+        hasANEEncoder ? .neuralEngine : .gpu
+    }
+
+    /// Baut den Metal-Transcriber mit bevorzugtem Encoder. Scheitert die optionale ANE-Initialisierung
+    /// (z. B. kaputtes/inkompatibles `encoder.mlmodelc`), läuft derselbe Ordner sauber auf der GPU weiter.
+    nonisolated static func makeMetalTranscriber<Value>(
+        encoder: Engine.EncoderBackend,
+        make: (Engine.EncoderBackend) throws -> Value
+    ) throws -> Value {
+        do { return try make(encoder) } catch {
+            guard encoder == .neuralEngine else { throw error }
+            NSLog("Tell: Cohere ANE-Encoder nicht nutzbar (%@), Metal-Encoder auf der GPU", error.localizedDescription)
+            return try make(.gpu)
+        }
+    }
+
     /// Wege der Reihe nach; scheitert Metal (Datei kaputt, GPU), kommt CoreML dran
     private static func load(_ order: [CohereBackend], paths: CohereModelPaths) async throws -> Loaded {
         var last: Error = Failure.noModel
@@ -300,7 +332,10 @@ actor CohereSTT: CohereResidency {
             do {
                 switch backend {
                 case .metal:
-                    let t = try CohereTranscriber(folder: paths.metalDir)
+                    let encoder = Self.metalEncoder(hasANEEncoder: paths.metalHasANEEncoder)
+                    let t = try Self.makeMetalTranscriber(encoder: encoder) { encoder in
+                        try CohereTranscriber(folder: paths.metalDir, encoder: encoder)
+                    }
                     try await t.keepWarm()
                     return Loaded(backend: .metal, metal: t, wordTimes: paths.metalHasAlignment)
                 case .coreML:
@@ -327,6 +362,10 @@ actor CohereSTT: CohereResidency {
     static func deadline(audioSeconds: Double) -> TimeInterval { 10 + 0.1 * audioSeconds }
 
     func recognize(_ samples: [Float], config: CohereConfig, loadTimeout: TimeInterval) async throws -> CohereResult {
+        try await recognize(samples, config: config, loadTimeout: loadTimeout, timestamps: false)
+    }
+
+    func recognize(_ samples: [Float], config: CohereConfig, loadTimeout: TimeInterval, timestamps: Bool) async throws -> CohereResult {
         users += 1
         defer { users -= 1 }
         do { _ = try await prepare(timeout: loadTimeout) }
@@ -338,7 +377,7 @@ actor CohereSTT: CohereResidency {
         let t0 = Date()
         let seconds = Double(samples.count) / 16_000
         let res = await LocalSTT.withBudget(ms: Self.deadline(audioSeconds: seconds) * 1000) { () async -> Result<CohereResult, Error> in
-            do { return .success(try await Self.run(model, samples, config)) } catch { return .failure(error) }
+            do { return .success(try await Self.run(model, samples, config, timestamps: timestamps)) } catch { return .failure(error) }
         }
         switch res {
         case .done(.success(var r)):
@@ -356,11 +395,17 @@ actor CohereSTT: CohereResidency {
         }
     }
 
-    private static func run(_ model: Loaded, _ samples: [Float], _ config: CohereConfig) async throws -> CohereResult {
+    /// Nur wer Wortzeiten wirklich braucht (Streaming, erzwungene Ausrichtung), zahlt die Ausrichtungsköpfe; ein
+    /// normales Kurz-Diktat braucht nur Text und überspringt sie. Japanisch/Chinesisch bleiben ohne Wortzeiten.
+    nonisolated static func usesWordTimestamps(requested: Bool, available: Bool, language: CohereLanguage) -> Bool {
+        requested && available && language != .ja && language != .zh
+    }
+
+    private static func run(_ model: Loaded, _ samples: [Float], _ config: CohereConfig, timestamps: Bool) async throws -> CohereResult {
         if let metal = model.metal {
             let mode: Engine.Mode = config.mode == .clean ? .clean : .verbatim
             let language = config.language.rawValue
-            let timed = model.wordTimes && config.language != .ja && config.language != .zh
+            let timed = usesWordTimestamps(requested: timestamps, available: model.wordTimes, language: config.language)
             let r = try await metal.transcribe(samples, mode: mode, language: language, timestamps: timed)
             return CohereResult(text: r.text, ms: 0, backend: .metal,
                                 words: r.words.map { CohereWord(text: $0.text, start: $0.start, end: $0.end) })

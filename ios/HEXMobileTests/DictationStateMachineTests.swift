@@ -3,105 +3,7 @@ import XCTest
 @testable import Tell
 
 @MainActor
-private final class StateTestAudioCapture: ActiveAudioCapture {
-    let url: URL
-    var isRecording = true
-    var currentTime: TimeInterval
-    var power: Float = 0.5
-
-    init(url: URL, initialDuration: TimeInterval = 1.2) {
-        self.url = url
-        self.currentTime = initialDuration
-        FileManager.default.createFile(atPath: url.path, contents: Data("wav".utf8))
-    }
-
-    func normalizedPowerLevel() -> Float { power }
-    func stop() { isRecording = false }
-}
-
-@MainActor
-private final class StateTestAudioManager: AudioManaging {
-    var isKeepaliveRunning = false
-    var permissionGranted = true
-    var keepaliveShouldThrow = false
-    var captureShouldThrow = false
-    var nextCaptureDuration: TimeInterval = 1.2
-    var deactivateCount = 0
-    var createdCaptures: [StateTestAudioCapture] = []
-
-    var onSystemEvent: ((AudioSystemEvent) -> Void)?
-    var onUnexpectedCaptureEnd: ((URL, Bool) -> Void)?
-
-    func requestPermission() async -> Bool { permissionGranted }
-
-    func startKeepalive() throws {
-        if keepaliveShouldThrow {
-            isKeepaliveRunning = false
-            throw CocoaError(.coderInvalidValue)
-        }
-        isKeepaliveRunning = true
-    }
-
-    func stopKeepalive() {
-        isKeepaliveRunning = false
-    }
-
-    func deactivateSession() {
-        isKeepaliveRunning = false
-        deactivateCount += 1
-    }
-
-    func beginCapture(
-        at url: URL,
-        maxDuration: TimeInterval,
-        microphone: MicrophoneChoice
-    ) throws -> any ActiveAudioCapture {
-        isKeepaliveRunning = false
-        if captureShouldThrow {
-            throw CocoaError(.fileWriteUnknown)
-        }
-        let capture = StateTestAudioCapture(url: url, initialDuration: nextCaptureDuration)
-        createdCaptures.append(capture)
-        return capture
-    }
-}
-
-private actor StateTestTranscriber: LocalTranscribing {
-    nonisolated let engine: DictationEngine = .appleSpeech
-    let languageName = "English"
-    var nextError: Error?
-
-    func setNextError(_ error: Error?) { nextError = error }
-
-    func prepare(progressHandler: @escaping @Sendable (ModelPreparationProgress) -> Void) async throws {
-        progressHandler(ModelPreparationProgress(fractionCompleted: 1, detail: "Ready"))
-    }
-
-    func transcribe(_ audioURL: URL) async throws -> String {
-        if let error = nextError {
-            nextError = nil
-            throw error
-        }
-        return "verified"
-    }
-}
-
-@MainActor
-final class DictationStateMachineTests: XCTestCase {
-    private var suiteName = ""
-    private var defaults: UserDefaults!
-
-    override func setUp() async throws {
-        suiteName = "hex.ism.tests.\(UUID().uuidString)"
-        defaults = UserDefaults(suiteName: suiteName)!
-    }
-
-    override func tearDown() async throws {
-        defaults.removePersistentDomain(forName: suiteName)
-    }
-
-    // MARK: - DictationController.KeepaliveBackoff
-
+final class DictationStateMachineTests: DictationControllerTestCase {
     func testKeepaliveBackoffDoublesUpToCapAndResetsAfterSteadyUptime() {
         var backoff = DictationController.KeepaliveBackoff()
         let t0 = 10_000.0
@@ -137,8 +39,8 @@ final class DictationStateMachineTests: XCTestCase {
 
     func testWarmSessionStateTransitionsKeepTripleInSyncAcrossAllTeardownPaths() async throws {
         var now = 20_000.0
-        let audio = StateTestAudioManager()
-        let transcriber = StateTestTranscriber()
+        let audio = FakeAudioManager()
+        let transcriber = ControlledTranscriber()
         let bridge = KeyboardBridge(defaults: defaults)
         let controller = DictationController(
             audio: audio,
@@ -146,10 +48,11 @@ final class DictationStateMachineTests: XCTestCase {
             transcriber: transcriber,
             transcriberFactory: { transcriber },
             now: { now },
-            autoPrepareOnInit: false
+            autoPrepareOnInit: false,
+            recordings: .forTest()
         )
         controller.prepareModel()
-        try await settle()
+        try await waitUntil { controller.phase == .ready }
 
         // 1. Cold at start.
         XCTAssertEqual(controller.warmSession, .cold)
@@ -160,7 +63,7 @@ final class DictationStateMachineTests: XCTestCase {
 
         // 2. Warm session activates with consistent expiry and display remaining.
         controller.selectWarmDuration(.fifteenMinutes)
-        try await settle()
+        try await waitUntil { controller.warmSession.isWarm }
         XCTAssertEqual(controller.warmSession, .warm(expiresAt: now + 900, suspendedOnInterruption: false))
         XCTAssertTrue(controller.keyboardSessionEnabled)
         XCTAssertEqual(controller.warmSession.expiresAt, now + 900)
@@ -180,10 +83,10 @@ final class DictationStateMachineTests: XCTestCase {
 
         // 4. Keepalive failure during restoreAudioAfterCapture tears down the entire warm triple atomically.
         controller.selectWarmDuration(.fifteenMinutes)
-        try await settle()
+        try await waitUntil { controller.warmSession.isWarm }
         XCTAssertTrue(controller.warmSession.isWarm)
         controller.startRecording(keyboardJobID: "job-restore-fail")
-        try await settle()
+        try await waitUntil { controller.phase == .recording }
         XCTAssertEqual(controller.phase, .recording)
         XCTAssertNotNil(controller.capture.activeSession)
 
@@ -201,10 +104,39 @@ final class DictationStateMachineTests: XCTestCase {
 
     // MARK: - DictationController.Capture & Derived Phase Invariants
 
+    func testLeavingOnboardingDismissesOnlyItsOwnAttemptEvenIfItFailsLater() async throws {
+        let audio = FakeAudioManager()
+        let transcriber = ControlledTranscriber()
+        let controller = DictationController(
+            audio: audio, keyboardBridge: KeyboardBridge(defaults: defaults), transcriber: transcriber,
+            transcriberFactory: { transcriber }, autoPrepareOnInit: false, recordings: .forTest()
+        )
+        controller.prepareModel()
+        try await waitUntil { controller.phase == .ready }
+        audio.permissionGranted = true
+        await transcriber.failNext(with: CocoaError(.fileReadCorruptFile))
+        controller.startRecording()
+        try await waitUntil { controller.phase == .recording }
+        let first = controller.attemptID
+        controller.finishRecording()
+        XCTAssertEqual(controller.phase, .transcribing)
+        controller.dismissOnboardingFailure(for: first)
+        try await waitUntil { controller.phase == .ready }
+        XCTAssertNil(controller.capture.failureMessage)
+
+        audio.captureShouldThrow = true
+        controller.startRecording()
+        try await waitUntil { controller.capture.failureMessage != nil }
+        controller.dismissOnboardingFailure(for: first)
+        XCTAssertNotNil(controller.capture.failureMessage, "A newer failure must remain visible")
+        controller.dismissOnboardingFailure(for: controller.attemptID)
+        XCTAssertEqual(controller.phase, .ready)
+    }
+
     func testCaptureEnumDerivesPhaseAndEnforcesRetryAndFailureInvariants() async throws {
         var now = 30_000.0
-        let audio = StateTestAudioManager()
-        let transcriber = StateTestTranscriber()
+        let audio = FakeAudioManager()
+        let transcriber = ControlledTranscriber()
         let bridge = KeyboardBridge(defaults: defaults)
         let controller = DictationController(
             audio: audio,
@@ -212,20 +144,21 @@ final class DictationStateMachineTests: XCTestCase {
             transcriber: transcriber,
             transcriberFactory: { transcriber },
             now: { now },
-            autoPrepareOnInit: false
+            autoPrepareOnInit: false,
+            recordings: .forTest()
         )
         XCTAssertEqual(controller.modelState, .required)
         XCTAssertEqual(controller.phase, .modelRequired)
 
         controller.prepareModel()
-        try await settle()
+        try await waitUntil { controller.phase == .ready }
         XCTAssertEqual(controller.modelState, .ready)
         XCTAssertEqual(controller.phase, .ready)
 
         // Permission denial is NOT keyboard-retryable even when model is ready.
         audio.permissionGranted = false
         controller.startRecording(keyboardJobID: "job-denied")
-        try await settle()
+        try await waitUntil { controller.capture.failureMessage != nil }
         XCTAssertFalse(controller.capture.allowsKeyboardRetry)
         XCTAssertNil(controller.capture.keyboardJobID)
         if case .failed = controller.phase {} else { XCTFail("Expected failed phase, got \(controller.phase)") }
@@ -235,7 +168,7 @@ final class DictationStateMachineTests: XCTestCase {
         audio.captureShouldThrow = true
         now += 5
         controller.startRecording(keyboardJobID: "job-mic-fail")
-        try await settle()
+        try await waitUntil { controller.capture.failureMessage?.at == now }
         XCTAssertTrue(controller.capture.allowsKeyboardRetry)
         XCTAssertEqual(controller.capture.failureMessage?.at, now)
         XCTAssertNil(controller.capture.keyboardJobID)
@@ -245,7 +178,7 @@ final class DictationStateMachineTests: XCTestCase {
         audio.captureShouldThrow = false
         now += 5
         controller.startRecording(keyboardJobID: "job-unexpected")
-        try await settle()
+        try await waitUntil { controller.phase == .recording }
         XCTAssertEqual(controller.phase, .recording)
         let activeURL = try XCTUnwrap(controller.capture.activeSession?.capture.url)
         XCTAssertEqual(controller.capture.keyboardJobID, "job-unexpected")
@@ -260,18 +193,18 @@ final class DictationStateMachineTests: XCTestCase {
         audio.onUnexpectedCaptureEnd?(activeURL, false)
         XCTAssertNil(controller.capture.activeSession)
         XCTAssertEqual(controller.phase, .transcribing)
-        for _ in 0..<100 where controller.phase == .transcribing { try await settle() }
+        try await waitUntil { controller.phase != .transcribing }
         XCTAssertNil(controller.capture.keyboardJobID)
         XCTAssertEqual(controller.phase, .ready)
 
         // Transcription error with model ready is also retryable and clears active job.
-        await transcriber.setNextError(CocoaError(.fileReadCorruptFile))
+        await transcriber.failNext(with: CocoaError(.fileReadCorruptFile))
         now += 5
         controller.startRecording(keyboardJobID: "job-tx-fail")
-        try await settle()
+        try await waitUntil { controller.phase == .recording }
         XCTAssertEqual(controller.phase, .recording)
         controller.finishRecording()
-        try await settle()
+        try await waitUntil { controller.phase != .transcribing }
         XCTAssertNil(controller.capture.activeSession)
         XCTAssertNil(controller.capture.keyboardJobID)
         XCTAssertTrue(controller.capture.allowsKeyboardRetry)
@@ -280,7 +213,7 @@ final class DictationStateMachineTests: XCTestCase {
         // Model re-preparation clears capture failure so phase reflects preparing -> ready.
         controller.prepareModel()
         XCTAssertEqual(controller.phase, .preparingModel)
-        try await settle()
+        try await waitUntil { controller.phase == .ready }
         XCTAssertEqual(controller.phase, .ready)
         XCTAssertFalse(controller.capture.allowsKeyboardRetry)
     }
@@ -390,9 +323,5 @@ final class DictationStateMachineTests: XCTestCase {
         XCTAssertEqual(watch.page(resumed, at: t0 + 9.0), .resumed(after: 5.0))
         XCTAssertNil(watch.interruptedSince)
         XCTAssertFalse(watch.isStalled(now: t0 + 9.0 + KeyboardJobWatchdog.captureSilence))
-    }
-
-    private func settle() async throws {
-        try await Task.sleep(for: .milliseconds(25))
     }
 }

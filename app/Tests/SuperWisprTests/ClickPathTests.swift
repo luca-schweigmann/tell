@@ -3,7 +3,7 @@ import XCTest
 @testable import SuperWispr
 
 /// Bedient die echten Ansichten mit Klicks in einem nie gezeigten Fenster (`--click-probe`, eigener Prozess).
-/// Die Sandbox sperrt die Zwischenablage: Der Lauf kann weder die echte Kopie lesen noch überschreiben.
+/// Die Sandbox sperrt die Zwischenablage: Der Lauf kann weder Lucas Kopie lesen noch überschreiben.
 @MainActor
 final class ClickPathTests: XCTestCase {
     func testClicksNeverHideOrOverlapText() throws {
@@ -38,7 +38,7 @@ final class ClickPathTests: XCTestCase {
         XCTAssertEqual(shown(" genau, also los"), "Genau, also los")
         XCTAssertEqual(shown("über uns"), "Über uns")
         XCTAssertEqual(shown(" iPhone laden"), "iPhone laden")
-        XCTAssertEqual(shown("name@example.com"), "name@example.com")
+        XCTAssertEqual(shown("luca@example.com"), "luca@example.com")
         XCTAssertEqual(shown(" git status", mode: "code"), "git status")
         XCTAssertEqual(shown("git status", app: "com.mitchellh.ghostty"), "git status")
         XCTAssertEqual(shown(" alt", corrected: "so gewollt"), "so gewollt")

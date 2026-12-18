@@ -28,7 +28,7 @@ actor LocalSTT {
         var errorDescription: String? {
             switch self {
             case .notReady: return "Spracherkennung lädt noch"
-            case .timedOut: return "Erkennung hängt – Aufnahme ist gesichert"
+            case .timedOut: return "Erkennung hängt. Aufnahme ist gesichert"
             case .loadTimedOut: return "Sprachmodell lädt nicht (Zeitüberschreitung)"
             case .modelsMissing(let p): return "Erkennungsmodell fehlt in \(p)"
             }
@@ -46,7 +46,7 @@ actor LocalSTT {
         var boostSkipped: String?
         /// verworfene Ersetzungen (kleingeschriebenes Original)
         var boostRejected = 0
-        /// Parakeet: Gesamt-Konfidenz und je Token (Start, Ende, Konfidenz) – für das Sprach-Gate
+        /// Parakeet: Gesamt-Konfidenz und je Token (Start, Ende, Konfidenz), für das Sprach-Gate
         var confidence: Float = 0
         var tokens: [(start: Double, end: Double, conf: Float)] = []
         /// Token-Text je Token (Wortanfang = führendes Leerzeichen), parallel zu `tokens`; ohne Boosting-Ersetzungen
@@ -60,14 +60,31 @@ actor LocalSTT {
 
     static let parakeetName = "parakeet"
 
+    /// Sprachhinweis für Parakeet aus der gewählten Cohere/App-Sprache statt fest deutsch. `auto` und Sprachen ohne
+    /// passenden Parakeet-Skriptfilter bleiben ohne Hinweis (nil).
+    nonisolated static func parakeetLanguage(for language: CohereLanguage) -> Language? {
+        switch language {
+        case .de: return .german
+        case .en: return .english
+        case .es: return .spanish
+        case .fr: return .french
+        case .it: return .italian
+        case .nl: return .dutch
+        case .pl: return .polish
+        case .pt: return .portuguese
+        case .el: return .greek
+        case .auto, .ar, .ja, .ko, .vi, .zh: return nil
+        }
+    }
+
     private var readinessChanged: (@Sendable () -> Void)?
     func observeReadiness(_ notify: @escaping @Sendable () -> Void) { readinessChanged = notify }
 
     private var asr: AsrManager? {
         didSet { if (oldValue == nil) != (asr == nil) { readinessChanged?() } }
     }
-    /// Überbrückung: Nach einem Update übersetzt CoreML das Modell neu für die Neural Engine (gemessen 8–24 s). So lange
-    /// erkennt dasselbe Modell auf der CPU (lädt in 1,4–2,5 s, sonst 80 ms; Text identisch, 82 statt 39 ms je Satz).
+    /// Überbrückung: Nach einem Update übersetzt CoreML das Modell neu für die Neural Engine (gemessen 8 bis 24 s). So lange
+    /// erkennt dasselbe Modell auf der CPU (lädt in 1,4 bis 2,5 s, sonst 80 ms; Text identisch, 82 statt 39 ms je Satz).
     /// Immer zuerst laden: CoreML übersetzt nur ein Modell zur Zeit, ein zweiter Ladevorgang wartet hinter dem ersten.
     private var bridge: AsrManager? {
         didSet { if (oldValue == nil) != (bridge == nil) { readinessChanged?() } }
@@ -207,6 +224,19 @@ actor LocalSTT {
         return await cohere.loadedBackend
     }
 
+    /// Darf ein langes Diktat streamen? Umschreiben braucht immer den ganzen Text. Parakeet-Boosting braucht
+    /// Wortzeiten des ganzen Clips, Cohere überspringt Boosting ohnehin (`boostSkipped = "Cohere"`); Glossar-Aliase
+    /// und Begriffe wendet die Pipeline am Ende auf den ganzen Text an. Ein aktives Glossar darf Cohere-Streaming
+    /// deshalb nicht abschalten (sonst rechnet ein 20-min-Diktat nach dem Loslassen komplett von vorne).
+    nonisolated static func allowsStreaming(rewrite: Bool, boostTerms: [String], engine: ASREngine) -> Bool {
+        !rewrite && (boostTerms.isEmpty || engine == .cohereNano)
+    }
+
+    /// Wie `allowsStreaming` mit der aktuell konfigurierten Erkennung (auch für Selftest/Probe).
+    func allowsStreaming(rewrite: Bool, boostTerms: [String]) -> Bool {
+        Self.allowsStreaming(rewrite: rewrite, boostTerms: boostTerms, engine: engineConfig().engine)
+    }
+
     /// Streaming langer Diktate braucht Wortzeiten: Parakeet immer, Cohere nur auf Metal mit `alignment.json`
     var streamingReady: Bool {
         get async {
@@ -216,11 +246,12 @@ actor LocalSTT {
     }
 
     /// Cohere-Durchgang; nil = Parakeet übernimmt (kein Modell, Ladefehler, Frist, Fehler, leer)
-    private func cohereOutput(_ samples: [Float], _ config: CohereConfig) async -> Output? {
+    private func cohereOutput(_ samples: [Float], _ config: CohereConfig, timestamps: Bool) async -> Output? {
         guard !samples.isEmpty else { return nil }
         do {
             let r = try await cohere.recognize(samples, config: config,
-                                               loadTimeout: asr == nil ? Self.loadTimeout : CohereSTT.loadPatience)
+                                               loadTimeout: asr == nil ? Self.loadTimeout : CohereSTT.loadPatience,
+                                               timestamps: timestamps)
             let text = r.text.trimmingCharacters(in: .whitespacesAndNewlines)
             if text.isEmpty {
                 // Echte Sprache ohne Text: Fehler → Parakeet übernimmt. Reine Stille (z. B. Warmup): ruhig leer zurück.
@@ -351,7 +382,8 @@ actor LocalSTT {
                 asr = loaded.asr
                 modelDir = loaded.dir
                 var state = TdtDecoderState.make(decoderLayers: await loaded.asr.decoderLayerCount)
-                _ = try? await loaded.asr.transcribe([Float](repeating: 0, count: 16_000), decoderState: &state, language: .german)  // ANE-Pipeline anwärmen
+                _ = try? await loaded.asr.transcribe([Float](repeating: 0, count: 16_000), decoderState: &state,
+                                                      language: Self.parakeetLanguage(for: engineConfig().language))  // ANE-Pipeline anwärmen
                 bridge = nil
                 loadMs = Date().timeIntervalSince(loaded.started) * 1000
             }
@@ -370,7 +402,10 @@ actor LocalSTT {
     /// `gate`: Sprach-Gate (Standard an). `.postOnly`, wenn der Aufrufer die Pegelprüfung schon gemacht hat.
     enum Gate: Sendable { case off, full, postOnly }
 
-    func transcribe(samples: [Float], boostTerms: [String] = [], gate: Gate = SpeechGate.enabled ? .full : .off) async throws -> Output {
+    /// `timestamps`: Wortzeiten ausdrücklich anfordern (Streaming langer Diktate, Meetings). Normale kurze Diktate
+    /// brauchen nur Text; Cohere überspringt dann die Word-Alignment-Köpfe.
+    func transcribe(samples: [Float], boostTerms: [String] = [], gate: Gate = SpeechGate.enabled ? .full : .off,
+                    timestamps: Bool = false) async throws -> Output {
         jobs += 1
         defer { endJob() }
         let config = engineConfig()
@@ -379,7 +414,7 @@ actor LocalSTT {
         if gate == .full, let reason = SpeechGate.pre(samples) {
             var o = Output(text: "", ms: 0); o.gated = reason; return o
         }
-        if useCohere, var out = await cohereOutput(samples, config) {
+        if useCohere, var out = await cohereOutput(samples, config, timestamps: timestamps) {
             // Vokabel-Boosting rechnet mit Parakeets Wortzeiten, bei Cohere greift nur das Wörterbuch danach
             Self.streamTimings?.noteStreamEngine(out.engine)
             if !boostTerms.isEmpty { out.boostSkipped = "Cohere" }
@@ -396,7 +431,7 @@ actor LocalSTT {
         guard let asr = parakeet else { throw STTError.notReady }
         var state = TdtDecoderState.make(decoderLayers: await asr.decoderLayerCount)
         let t = Date()
-        let r = try await asr.transcribe(samples, decoderState: &state, language: .german)
+        let r = try await asr.transcribe(samples, decoderState: &state, language: Self.parakeetLanguage(for: config.language))
         Self.streamTimings?.noteStreamEngine(Self.parakeetName)
         var out = Output(text: r.text, ms: 0)
         out.confidence = r.confidence
@@ -631,7 +666,8 @@ actor LocalSTT {
         }
         guard let asr else { return }
         var state = TdtDecoderState.make(decoderLayers: await asr.decoderLayerCount)
-        _ = try? await asr.transcribe([Float](repeating: 0, count: 8_000), decoderState: &state, language: .german)
+        _ = try? await asr.transcribe([Float](repeating: 0, count: 8_000), decoderState: &state,
+                                      language: Self.parakeetLanguage(for: engineConfig().language))
     }
 
     /// SIMD-Umrechnung Int16 → Float32 via Accelerate (bitidentisch zu `Float($0) / 32768`, da 32768 = 2^15 exakt).

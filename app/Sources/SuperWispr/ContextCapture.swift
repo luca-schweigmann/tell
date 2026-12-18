@@ -3,6 +3,7 @@ import ApplicationServices
 import Carbon.HIToolbox
 import Foundation
 import IOKit
+import os
 
 /// Mausposition + UI-Element direkt unter dem Mauszeiger zum Zeitpunkt des App-Shots („wo habe ich hingezeigt?“).
 struct MouseTarget: Sendable, Equatable {
@@ -13,6 +14,10 @@ struct MouseTarget: Sendable, Equatable {
     var role: String?
     var label: String?
     var parentLabel: String?
+    /// Inhalt eines Felds (nie Passwort), DOM-Kennung bzw. AX-Kennung und Linkziel ohne Query
+    var value: String?
+    var selector: String?
+    var link: String?
 
     /// Kompakte einzeilige Beschreibung für den App-Shot-Kopf, z. B. `Button "Speichern" (64 %, 42 %)`.
     var summary: String? {
@@ -34,7 +39,7 @@ struct MouseTarget: Sendable, Equatable {
         return parts.isEmpty ? nil : parts.joined(separator: " ")
     }
 
-    private static func friendlyRole(_ raw: String?) -> String {
+    static func friendlyRole(_ raw: String?) -> String {
         guard let raw, !raw.isEmpty else { return "" }
         switch raw {
         case "AXButton": return "Button"
@@ -419,19 +424,15 @@ enum ContextCapture {
             }
             cur = p
         }
-        return MouseTarget(cgPoint: cgPoint, relX: relX, relY: relY, role: role, label: label, parentLabel: parentLabel)
-    }
-
-    /// Liest die UI-Elemente unter allen gezeichneten Pins/Markierungen aus (gezielt im echten Fenster darunter, nie Tell-Overlay).
-    static func captureMarkedTargets(_ points: [(tag: String, point: CGPoint)], referenceBounds: CGRect?, pid: pid_t? = nil) -> [MarkedElement] {
-        guard AXIsProcessTrusted(), !points.isEmpty else { return [] }
-        var out: [MarkedElement] = []
-        for item in points {
-            let pointPID = windowOwnerPID(at: item.point) ?? pid
-            if let mt = captureMouseTarget(cgPoint: item.point, referenceBounds: referenceBounds, pid: pointPID), mt.summary != nil {
-                out.append(MarkedElement(tag: item.tag, target: mt))
-            }
+        var out = MouseTarget(cgPoint: cgPoint, relX: relX, relY: relY, role: role, label: label, parentLabel: parentLabel)
+        if ["AXTextField", "AXTextArea", "AXComboBox", "AXCheckBox", "AXPopUpButton", "AXSlider"].contains(role), let v = copy(el, kAXValueAttribute) {
+            let s = ((v as? String) ?? (v as? NSNumber)?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !s.isEmpty, s != label { out.value = DeepAppContext.scrubSecrets(String(s.prefix(300))) }
         }
+        if let id = (copy(el, "AXDOMIdentifier") as? String), !id.isEmpty { out.selector = "#" + id }
+        else if let cls = copy(el, "AXDOMClassList") as? [String], !cls.isEmpty { out.selector = "." + cls.prefix(3).joined(separator: ".") }
+        else if let id = copy(el, kAXIdentifierAttribute) as? String, !id.isEmpty, !id.hasPrefix("_NS:") { out.selector = id }
+        if let u = parseURL(copy(el, kAXURLAttribute)) { out.link = AsideBridge.sanitizeURL(u.absoluteString) }
         return out
     }
 
@@ -593,6 +594,9 @@ enum ContextCapture {
             var out = t
             out.label = r(t.label)
             out.parentLabel = r(t.parentLabel)
+            out.value = r(t.value)
+            out.selector = r(t.selector)
+            out.link = r(t.link)
             return out
         }
         ctx.screenSnippet = r(ctx.screenSnippet)
@@ -620,8 +624,7 @@ enum ContextCapture {
     private static func readableLabel(of el: AXUIElement) -> String? {
         for attr in [kAXTitleAttribute, kAXValueAttribute, kAXDescriptionAttribute, kAXHelpAttribute] {
             if let s = copy(el, attr) as? String {
-                let clean = s.trimmingCharacters(in: .whitespacesAndNewlines)
-                    .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+                let clean = normalizeWhitespace(s)
                 if clean.count >= 2 { return String(clean.prefix(120)) }
             }
         }
@@ -894,9 +897,75 @@ enum ContextCapture {
         }
     }
 
+    /// Begrenzter, kurzlebiger Cache für `gitRepoRoot` (vermeidet bis zu 9 `fileExists`-Aufrufe je Diktat).
+    final class GitRepoRootCache: Sendable {
+        private struct Entry: Sendable {
+            let root: String?
+            let expiresAt: TimeInterval
+        }
+
+        private let state = OSAllocatedUnfairLock(initialState: [String: Entry]())
+        let ttl: TimeInterval
+        let maxEntries: Int
+
+        init(ttl: TimeInterval = 60, maxEntries: Int = 64) {
+            self.ttl = ttl
+            self.maxEntries = max(1, maxEntries)
+        }
+
+        private enum Lookup: Sendable {
+            case miss
+            case hit(String?)
+        }
+
+        func lookup(_ key: String, now: TimeInterval = ProcessInfo.processInfo.systemUptime,
+                    resolve: () -> String?) -> String? {
+            let cached: Lookup = state.withLock { entries in
+                guard let entry = entries[key] else { return .miss }
+                if now >= entry.expiresAt {
+                    entries.removeValue(forKey: key)
+                    return .miss
+                }
+                return .hit(entry.root)
+            }
+            if case .hit(let value) = cached {
+                return value
+            }
+            let resolved = resolve()
+            state.withLock { entries in
+                if entries.count >= maxEntries, entries[key] == nil {
+                    entries = entries.filter { now < $0.value.expiresAt }
+                    if entries.count >= maxEntries,
+                       let oldest = entries.min(by: { $0.value.expiresAt < $1.value.expiresAt })?.key {
+                        entries.removeValue(forKey: oldest)
+                    }
+                }
+                entries[key] = Entry(root: resolved, expiresAt: now + ttl)
+            }
+            return resolved
+        }
+
+        func clear() {
+            state.withLock { $0.removeAll() }
+        }
+
+        var count: Int {
+            state.withLock { $0.count }
+        }
+    }
+
+    static let gitRepoRootCache = GitRepoRootCache()
+
     /// Sucht ausgehend von einem Dateipfad den nächsten übergeordneten Ordner mit `.git` (max. 8 Ebenen, rein lokal).
     static func gitRepoRoot(for filePath: String) -> String? {
-        var dir = URL(fileURLWithPath: filePath)
+        let key = URL(fileURLWithPath: filePath).path
+        return gitRepoRootCache.lookup(key) {
+            resolveGitRepoRoot(for: key)
+        }
+    }
+
+    private static func resolveGitRepoRoot(for normalizedPath: String) -> String? {
+        var dir = URL(fileURLWithPath: normalizedPath)
         var isDir: ObjCBool = false
         if FileManager.default.fileExists(atPath: dir.path, isDirectory: &isDir), !isDir.boolValue {
             dir.deleteLastPathComponent()
@@ -908,6 +977,11 @@ enum ContextCapture {
             dir = parent
         }
         return nil
+    }
+
+    /// Normalisiert Whitespace (Trim + Mehrfach-Whitespace/Zeilenumbrüche → einzelnes Leerzeichen) ohne Regex-Kompilierung.
+    static func normalizeWhitespace(_ text: some StringProtocol) -> String {
+        text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
     }
 
     private static let collectRoles: Set<String> = ["AXStaticText", "AXHeading", "AXLink", "AXTextArea"]
@@ -933,8 +1007,7 @@ enum ContextCapture {
                     var text = (vals[3] as? String) ?? ""
                     if text.isEmpty { text = (vals[4] as? String) ?? "" }
                     if text.isEmpty, role != "AXStaticText" { text = (vals[5] as? String) ?? "" }
-                    text = text.prefix(role == "AXTextArea" ? 300 : 200).trimmingCharacters(in: .whitespacesAndNewlines)
-                        .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+                    text = normalizeWhitespace(text.prefix(role == "AXTextArea" ? 300 : 200))
                     if text.count >= 2, seen.insert(text).inserted {
                         let room = maxChars - chars
                         let piece = String(text.prefix(room))

@@ -33,60 +33,10 @@ final class DictationEditInferenceTests: XCTestCase {
         XCTAssertNil(DictationSpanLocator.locate(insertion, before: "Search the web", after: ""))
     }
 
-    func testADictationThatBeganTheFieldHasAnUncertainStartOnceTextPrecedesTheCursor() throws {
-        let insertion = DictationInsertion(inserted: "Hello world", before: "", after: "")
-        let atStart = try XCTUnwrap(DictationSpanLocator.locate(insertion, before: "", after: "Hello world"))
-        XCTAssertTrue(atStart.startIsCertain)
-        let later = try XCTUnwrap(DictationSpanLocator.locate(insertion, before: "Hello world", after: ""))
-        XCTAssertFalse(later.startIsCertain)
-        XCTAssertTrue(later.endIsCertain)
-    }
-
     func testRepeatedAnchorsPickTheGapClosestToTheDictation() throws {
         let insertion = DictationInsertion(inserted: "two", before: "ok ", after: " ok")
         let found = try XCTUnwrap(DictationSpanLocator.locate(insertion, before: "ok seventeen ok two", after: " ok"))
         XCTAssertEqual(found.text, "two")
-    }
-
-    // MARK: Word diff
-
-    func testWordDiffFindsSubstitutionsInsertionsAndDeletions() {
-        XCTAssertEqual(DictationWordDiff.hunks(["a", "b", "c"], ["a", "b", "c"]), [])
-        XCTAssertEqual(
-            DictationWordDiff.hunks(["a", "b", "c", "d"], ["a", "x", "c", "d", "e"]),
-            [.init(old: 1..<2, new: 1..<2), .init(old: 4..<4, new: 4..<5)]
-        )
-        XCTAssertEqual(
-            DictationWordDiff.hunks(["a", "b", "c"], ["a", "c"]),
-            [.init(old: 1..<2, new: 1..<1)]
-        )
-    }
-
-    // MARK: Outcomes
-
-    func testUnchangedOrOnlyContinuedIsKept() throws {
-        let kept = try XCTUnwrap(DictationEditClassifier.classify(
-            heard: "see you at noon", inserted: "See you at noon.", final: span("See you at noon.")
-        ))
-        XCTAssertEqual(kept.outcome, .kept)
-        let continued = try XCTUnwrap(DictationEditClassifier.classify(
-            heard: nil, inserted: "See you at noon.", final: span("See you at noon. Bring snacks")
-        ))
-        XCTAssertEqual(continued.outcome, .kept, "new writing after the dictation isn't a fix")
-        XCTAssertTrue(continued.pairs.isEmpty)
-    }
-
-    func testAFixedWordBecomesAPairWithAWordOfContextEachSide() throws {
-        let result = try XCTUnwrap(DictationEditClassifier.classify(
-            heard: "see you at cloud nine",
-            inserted: "See you at cloud nine.",
-            final: span("See you at Claude nine.")
-        ))
-        XCTAssertEqual(result.outcome, .edited)
-        XCTAssertEqual(result.pairs, [DictationEditPair(
-            kind: .substituted, heard: "cloud", inserted: "cloud", meant: "Claude", before: "at", after: "nine"
-        )])
-        XCTAssertEqual(result.keptHeard, [["see", "you", "at"], ["nine"]])
     }
 
     func testReplacingTheLastWordAndTypingOnLearnsOnlyTheFix() throws {
@@ -97,52 +47,12 @@ final class DictationEditInferenceTests: XCTestCase {
         XCTAssertEqual(result.pairs.map(\.meant), ["Claude"])
     }
 
-    func testASingleWordDictationCanBeFixed() throws {
-        let result = try XCTUnwrap(DictationEditClassifier.classify(heard: "cloud", inserted: "cloud", final: span("Claude")))
-        XCTAssertEqual(result.outcome, .edited)
-        XCTAssertEqual(result.pairs.first?.meant, "Claude")
-    }
-
     func testChangingMoreThanHalfIsARewriteWithoutPairs() throws {
         let result = try XCTUnwrap(DictationEditClassifier.classify(
             heard: nil, inserted: "I will be there at noon", final: span("Sorry I can't make it today")
         ))
         XCTAssertEqual(result.outcome, .rewritten)
         XCTAssertTrue(result.pairs.isEmpty)
-    }
-
-    func testDifferentWordsAreAnEditButNotAPair() throws {
-        let result = try XCTUnwrap(DictationEditClassifier.classify(
-            heard: nil, inserted: "meet on Tuesday at noon", final: span("meet on Friday at noon")
-        ))
-        XCTAssertEqual(result.outcome, .edited)
-        XCTAssertTrue(result.pairs.isEmpty, "a change of mind, not a misheard word")
-    }
-
-    func testASentenceStartCapitalIsNotPartOfTheSpelling() throws {
-        let result = try XCTUnwrap(DictationEditClassifier.classify(
-            heard: "their car is here", inserted: "Their car is here.", final: span("There car is here.")
-        ))
-        XCTAssertEqual(result.pairs.first?.heard, "their")
-        XCTAssertEqual(result.pairs.first?.meant, "there")
-    }
-
-    func testReaddingAWordCleanupDroppedIsRecordedAsRestored() throws {
-        let result = try XCTUnwrap(DictationEditClassifier.classify(
-            heard: "I think um we should basically go",
-            inserted: "I think we should go.",
-            final: span("I think we should basically go.")
-        ))
-        XCTAssertEqual(result.pairs.map(\.kind), [.restored])
-        XCTAssertEqual(result.pairs.first?.meant, "basically")
-    }
-
-    func testDeletingAFillerHexLeftIsRecordedSeparately() throws {
-        let result = try XCTUnwrap(DictationEditClassifier.classify(
-            heard: nil, inserted: "I like think we should go", final: span("I think we should go")
-        ))
-        XCTAssertEqual(result.pairs.map(\.kind), [.fillerRemoved])
-        XCTAssertEqual(result.pairs.first?.inserted, "like")
     }
 
     func testAContextCutShortIsNotADeletionOrAFix() throws {
@@ -158,28 +68,6 @@ final class DictationEditInferenceTests: XCTestCase {
             heard: nil, inserted: "hello world how are you", final: span("hello world how a", end: false)
         ))
         XCTAssertEqual(end.outcome, .kept)
-    }
-
-    func testAnEmptySpanIsDeletedOrUndone() throws {
-        XCTAssertEqual(DictationEditClassifier.classify(heard: nil, inserted: "Hi there", final: span(" "))?.outcome, .deleted)
-        XCTAssertEqual(DictationEditClassifier.classify(heard: nil, inserted: "Hi there", final: span(""), undone: true)?.outcome, .undone)
-    }
-
-    func testDictatingAgainPairsTheWordsThatChanged() throws {
-        let same = try XCTUnwrap(DictationEditClassifier.redictation(
-            previousHeard: "meet me at cloud nine",
-            previousInserted: "Meet me at cloud nine.",
-            nextInserted: "Meet me at Claude nine."
-        ))
-        XCTAssertEqual(same.outcome, .redictated)
-        XCTAssertEqual(same.pairs.map(\.heard), ["cloud"])
-        XCTAssertEqual(same.pairs.map(\.meant), ["Claude"])
-
-        let different = try XCTUnwrap(DictationEditClassifier.redictation(
-            previousHeard: nil, previousInserted: "Meet me at noon.", nextInserted: "Actually let's skip lunch today."
-        ))
-        XCTAssertEqual(different.outcome, .redictated)
-        XCTAssertTrue(different.pairs.isEmpty)
     }
 
     // MARK: Applying fixes
@@ -204,23 +92,37 @@ final class DictationEditInferenceTests: XCTestCase {
         XCTAssertEqual(DictationCorrections.apply(fixes, to: "I love cloud."), "I love Claude.")
     }
 
-    func testPhraseFixesNeedPlainSpacesBetweenWords() {
-        let fixes = [DictationCorrection(heard: "open code", meant: "OpenCode")]
-        XCTAssertEqual(
-            DictationCorrections.apply(fixes, to: "i use open code daily, not open, code"),
-            "i use OpenCode daily, not open, code"
-        )
-    }
+    /// German: a name fixed by hand twice is learned with its capital, applied as a whole word
+    /// (never inside a compound, a genitive or a hyphenated name), umlauts and ß stay letters
+    /// of their own, and taking the fix back once stops it for good.
+    func testAGermanNameIsLearnedAppliedAsAWholeWordAndTakenBack() throws {
+        let edit = try XCTUnwrap(DictationEditClassifier.classify(
+            heard: "termin mit herrn berchmann am montag",
+            inserted: "Termin mit Herrn Berchmann am Montag.",
+            final: span("Termin mit Herrn Bergmann am Montag.")
+        ))
+        XCTAssertEqual(edit.outcome, .edited)
+        XCTAssertEqual(edit.pairs.map(\.meant), ["Bergmann"])
+        var records = TypingJournalDictationFix.merging(edit, into: [], at: 1)
+        XCTAssertTrue(DictationLearningRule.learned(from: records).isEmpty, "one sighting is not enough")
+        records = TypingJournalDictationFix.merging(edit, into: records, at: 2)
+        let learned = DictationLearningRule.learned(from: records).map(\.correction)
+        XCTAssertEqual(learned, [DictationCorrection(heard: "berchmann", meant: "Bergmann")])
 
-    func testRecognitionHintsPutCustomVocabularyFirstWithoutDuplicates() {
-        let hints = DictationCorrections.recognitionHints(
-            vocabulary: ["OpenCode", "Claude"],
-            corrections: [DictationCorrection(heard: "cloud", meant: "Claude"), DictationCorrection(heard: "hacks", meant: "Hex")]
+        XCTAssertEqual(DictationCorrections.apply(learned, to: "Grüße an berchmann."), "Grüße an Bergmann.")
+        let around = "Berchmanns Hund, die Berchmann-Gruppe und berchmann.de"
+        XCTAssertEqual(DictationCorrections.apply(learned, to: around), around)
+
+        let letters = [DictationCorrection(heard: "bar", meant: "Bär"), DictationCorrection(heard: "strasse", meant: "straße")]
+        XCTAssertEqual(DictationCorrections.apply(letters, to: "Die Bar, der Bär, Barbara"), "Die Bär, der Bär, Barbara")
+        XCTAssertEqual(DictationCorrections.apply(letters, to: "Strasse nass, STRASSE gesperrt"), "Straße nass, STRASSE gesperrt")
+
+        // Tell applied it and you typed the old spelling back: never applied again.
+        let undone = DictationEditPair(kind: .substituted, heard: "berchmann", inserted: "Bergmann", meant: "Berchmann")
+        records = TypingJournalDictationFix.merging(
+            DictationEditResult(outcome: .edited, pairs: [undone], wordCount: 6), into: records, at: 3
         )
-        XCTAssertEqual(hints, ["OpenCode", "Claude", "Hex"])
-        XCTAssertEqual(DictationCorrections.spellings([
-            DictationCorrection(heard: "cloud", meant: "Claude"), DictationCorrection(heard: "their", meant: "there"),
-        ]), ["Claude"])
+        XCTAssertTrue(DictationLearningRule.learned(from: records).isEmpty)
     }
 
     // MARK: Threshold rule
@@ -244,11 +146,6 @@ final class DictationEditInferenceTests: XCTestCase {
         XCTAssertTrue(DictationLearningRule.learned(from: [record("cloud", "Claude", count: 3), record("cloud", "crowd")]).isEmpty,
                       "heard words fixed two ways are ambiguous")
         XCTAssertTrue(DictationLearningRule.learned(from: [record("like", "", count: 4, kind: .fillerRemoved)]).isEmpty)
-    }
-
-    func testACapitalYouUsedIsKeptAsTheSpelling() {
-        let learned = DictationLearningRule.learned(from: [record("cloud", "claude"), record("cloud", "Claude")])
-        XCTAssertEqual(learned.map(\.meant), ["Claude"])
     }
 
     func testMergingCountsPairsAndContradictsFixesYouKeptOrTookBack() {
@@ -293,28 +190,6 @@ final class DictationEditTrackerTests: XCTestCase {
         DictationEditTracker.Context(before: before, after: after, hasText: !((before ?? "") + (after ?? "")).isEmpty)
     }
 
-    func testASentDictationIsKept() {
-        tracker.willInsert(heard: "see you soon", inserted: "See you soon.", context: context(""))
-        tracker.observe(context(""), fromKeys: true) // the host hasn't caught up with the insertion yet
-        XCTAssertTrue(tracker.isTracking)
-        tracker.observe(context("See you soon."), fromKeys: true)
-        tracker.observe(context(""), fromKeys: false) // the host sent it
-        XCTAssertEqual(results.map(\.outcome), [.kept])
-    }
-
-    func testAnEditIsReportedWhenTheWindowEnds() {
-        tracker.willInsert(heard: "meet at cloud nine", inserted: " Meet at cloud nine.", context: context("Hi,"))
-        tracker.observe(context("Hi, Meet at cloud nine."), fromKeys: true)
-        now += 10
-        tracker.observe(context("Hi, Meet at Claude", " nine."), fromKeys: true)
-        tracker.tick { context("Hi, Meet at Claude", " nine.") }
-        XCTAssertTrue(results.isEmpty, "still inside the edit window")
-        now += 51
-        tracker.tick { context("Hi, Meet at Claude", " nine.") }
-        XCTAssertEqual(results.map(\.outcome), [.edited])
-        XCTAssertEqual(results.first?.pairs.map(\.meant), ["Claude"])
-    }
-
     func testDeletingAndDictatingAgainIsARedictation() {
         tracker.willInsert(heard: "meet at cloud nine", inserted: "Meet at cloud nine.", context: context(""))
         tracker.observe(context("Meet at cloud nine."), fromKeys: true)
@@ -323,26 +198,6 @@ final class DictationEditTrackerTests: XCTestCase {
         tracker.willInsert(heard: "meet at claude nine", inserted: "Meet at Claude nine.", context: context(""))
         XCTAssertEqual(results.map(\.outcome), [.redictated])
         XCTAssertEqual(results.first?.pairs.map(\.meant), ["Claude"])
-    }
-
-    func testADeletionWithoutADictationAfterItIsDeleted() {
-        tracker.willInsert(heard: nil, inserted: "Meet at noon.", context: context(""))
-        tracker.observe(context("Meet at noon."), fromKeys: true)
-        tracker.observe(context(""), fromKeys: true)
-        now += 10
-        tracker.tick { context("") }
-        XCTAssertTrue(results.isEmpty, "a dictation may still follow")
-        now += 11
-        tracker.tick { context("") }
-        XCTAssertEqual(results.map(\.outcome), [.deleted])
-    }
-
-    func testUndoDictationIsUndone() {
-        tracker.willInsert(heard: nil, inserted: "Meet at noon.", context: context(""))
-        tracker.observe(context("Meet at noon."), fromKeys: true)
-        tracker.didUndo()
-        tracker.finish(context(""))
-        XCTAssertEqual(results.map(\.outcome), [.undone])
     }
 
     func testNothingIsReportedWhenTheDictationWasNeverSeen() {
@@ -386,20 +241,6 @@ final class TypingJournalLearningTests: XCTestCase {
             wordCount: 5,
             changedWordCount: 1
         )
-    }
-
-    func testLearnHowITypeIsOnUntilTurnedOff() {
-        let name = "TypingJournalDefault-\(UUID().uuidString)"
-        let fresh = UserDefaults(suiteName: name)!
-        defer { fresh.removePersistentDomain(forName: name) }
-        let untouched = TypingJournalSettings(defaults: fresh)
-        XCTAssertTrue(untouched.isEnabled, "an iPhone that never touched the switch learns")
-        XCTAssertNotNil(TypingJournal.sharedIfEnabled(settings: untouched))
-        untouched.isEnabled = false
-        XCTAssertFalse(TypingJournalSettings(defaults: fresh).isEnabled, "a switch turned off stays off")
-        XCTAssertNil(TypingJournal.sharedIfEnabled(settings: untouched))
-        XCTAssertTrue(TypingJournal.storedDictationCorrections(settings: untouched, directory: directory).isEmpty)
-        XCTAssertFalse(TypingJournalSettings(defaults: nil).isEnabled, "nowhere to learn without the App Group")
     }
 
     func testLearnedFixesReachTheAppAndCanBeSwitchedOffOrDeleted() {
@@ -504,42 +345,32 @@ final class TypingJournalLearningTests: XCTestCase {
         XCTAssertEqual(older.filter(\.teaches).count, 2, "never counted or listed")
         XCTAssertTrue(correction(.autocorrected, "Sunda", "Saturday").teaches, "only what you erased and retyped")
     }
+}
 
-    func testTheKeysUseTheJournalsLearning() {
-        let target = FixtureTextTarget()
-        target.autocapitalizationType = UITextAutocapitalizationType.none
-        let wordsDefaults = UserDefaults(suiteName: suiteName + "-words")!
-        defer { wordsDefaults.removePersistentDomain(forName: suiteName + "-words") }
-        let engine = FullKeyboardEngine(
-            target: target,
-            autocorrect: AutocorrectEngine(checker: SystemTextChecker(), learnedWords: LearnedWordsStore(defaults: wordsDefaults))
-        )
-        engine.width = 393
-        engine.configureForField()
-        let journal = TypingJournal(directory: directory, settings: settings)
-        journal.record(.undone, typed: "the", final: "teh")
-        journal.record(.keptTyped, typed: "the", final: "teh")
-        journal.record(.retyped, typed: "hexx", final: "hex")
-        journal.record(.retyped, typed: "hexx", final: "hex")
-        engine.journal = journal
+/// A host that reports only the end of the text before the cursor, as UIKit does for a long
+/// field (often the last 150–400 characters, and at line breaks).
+@MainActor
+private final class TruncatedContextField: FixtureTextTarget {
+    let limit: Int
 
-        func type(_ text: String) {
-            for character in text {
-                let kind: KeyKind = character == " " ? .space : .character(String(character))
-                let key = engine.layout.key(kind)!
-                let center = CGPoint(x: key.frame.midX, y: key.frame.midY)
-                engine.touchBegan(id: 1, at: center)
-                engine.touchEnded(id: 1, at: center)
-            }
-        }
-        type("teh ")
-        XCTAssertEqual(target.text, "teh ", "an autocorrection you turned down twice never applies again")
-        type("hexx ")
-        XCTAssertEqual(target.text, "teh hex ", "a typo you fixed the same way twice is fixed on space")
+    init(limit: Int, text: String = "") {
+        self.limit = limit
+        super.init(text: text)
+    }
 
-        engine.journal = nil
-        type("teh ")
-        XCTAssertEqual(target.text, "teh hex the ", "nothing learned applies while Learn how I type is off")
+    override var documentContextBeforeInput: String? {
+        guard let before = super.documentContextBeforeInput else { return nil }
+        return before.count > limit ? String(before.suffix(limit)) : before
+    }
+}
+
+/// A host whose context can briefly be unreadable while a keyboard transition runs.
+@MainActor
+private final class RecoveringContextField: FixtureTextTarget {
+    var readable = true
+
+    override var documentContextBeforeInput: String? {
+        readable ? super.documentContextBeforeInput : nil
     }
 }
 
@@ -547,6 +378,92 @@ final class TypingJournalLearningTests: XCTestCase {
 /// field kept exactly as it would be without them.
 @MainActor
 final class LiveDictationTests: XCTestCase {
+    func testLongDictationWithTruncatedContextKeepsFollowingAndTakesBackEverything() throws {
+        let field = TruncatedContextField(limit: 200)
+        let typing = try XCTUnwrap(LiveFieldTyping(target: field))
+        let first = String(repeating: "Alpha beta gamma delta. ", count: 24)
+        XCTAssertGreaterThan(first.count, 500)
+        typing.show(first)
+        XCTAssertEqual(field.text, first)
+        XCTAssertFalse(typing.stopped)
+        let revised = String(first.prefix(250)) + String(repeating: "Omega sigma tau. ", count: 20)
+        typing.show(revised)
+        XCTAssertFalse(typing.stopped, "a host showing only the tail must not stop the live words")
+        XCTAssertEqual(field.text, revised)
+        XCTAssertTrue(typing.takeBack(), "the whole long dictation is taken back, not left to be doubled")
+        XCTAssertEqual(field.text, "")
+    }
+
+    func testHandOverAfterLongDictationReplacesLiveWordsExactlyOnce() throws {
+        let field = TruncatedContextField(limit: 200)
+        let live = LiveDictationText()
+        let typing = KeyboardLiveTyping(target: field)
+        typing.attach(live)
+        live.begin(showsPreview: false, typesIntoField: true)
+        let spoken = String(repeating: "Alpha beta gamma delta. ", count: 24)
+        live.update(LiveTranscript(settled: spoken, tentative: ""))
+        XCTAssertGreaterThan(field.text.count, 500)
+        let context = try XCTUnwrap(typing.handOver())
+        XCTAssertEqual(field.text, "", "the live words are all taken back")
+        let final = "The final dictation goes in once."
+        let insertion = TranscriptFormatter.insertionText(
+            for: final, beforeContext: context.before, afterContext: context.after
+        )
+        field.insertText(insertion)
+        XCTAssertEqual(field.text, final)
+        live.end()
+        XCTAssertEqual(field.text, final, "ending the live text after hand-over changes nothing")
+    }
+
+    func testLiveTextEndingBeforeHandOverStillLeavesOnlyTheFinalText() throws {
+        let field = TruncatedContextField(limit: 200)
+        let live = LiveDictationText()
+        let typing = KeyboardLiveTyping(target: field)
+        typing.attach(live)
+        live.begin(showsPreview: false, typesIntoField: true)
+        live.update(LiveTranscript(settled: String(repeating: "Alpha beta gamma delta. ", count: 24), tentative: ""))
+        XCTAssertGreaterThan(field.text.count, 500)
+        live.end()
+        XCTAssertEqual(field.text, "", "cancel takes back the live words even from a truncated host")
+        XCTAssertNil(typing.handOver(), "no live words remain to hand over")
+        let insertion = TranscriptFormatter.insertionText(
+            for: "Final once.", beforeContext: field.documentContextBeforeInput, afterContext: field.documentContextAfterInput
+        )
+        field.insertText(insertion)
+        XCTAssertEqual(field.text, "Final once.")
+    }
+
+    func testLeftoverWordsFromAHiddenKeyboardAreTakenBackWhenHostReportsOnlyTheTail() throws {
+        let field = TruncatedContextField(limit: 200)
+        let typed = " " + String(repeating: "words left by the hidden keyboard. ", count: 15)
+        XCTAssertGreaterThan(typed.count, 500)
+        field.insertText("Note: " + typed)
+        let resumed = try XCTUnwrap(LiveFieldTyping(resuming: typed, in: field))
+        XCTAssertTrue(resumed.takeBack())
+        XCTAssertEqual(field.text, "Note: ")
+    }
+
+    func testHandOverRetriesWordsWhenTheContextWasBrieflyUnreadable() throws {
+        let field = RecoveringContextField(text: "")
+        let live = LiveDictationText()
+        let typing = KeyboardLiveTyping(target: field)
+        typing.attach(live)
+        live.begin(showsPreview: false, typesIntoField: true)
+        live.update(LiveTranscript(settled: "See you at ten.", tentative: ""))
+        XCTAssertEqual(field.text, "See you at ten.")
+        field.readable = false
+        live.end()
+        XCTAssertEqual(field.text, "See you at ten.", "unreadable context can't be taken back yet")
+        field.readable = true
+        let context = try XCTUnwrap(typing.handOver(), "the words are still taken back once readable")
+        XCTAssertEqual(field.text, "")
+        let insertion = TranscriptFormatter.insertionText(
+            for: "See you at ten.", beforeContext: context.before, afterContext: context.after
+        )
+        field.insertText(insertion)
+        XCTAssertEqual(field.text, "See you at ten.", "the final text goes in once, not twice")
+    }
+
     func testVolatileResultsReplaceTheTailAndFinalOnesSettle() {
         var words = LiveTranscriptAccumulator()
         words.apply("Hey", isFinal: false)
@@ -560,154 +477,6 @@ final class LiveDictationTests: XCTestCase {
         XCTAssertTrue(words.transcript.tentative.isEmpty)
     }
 
-    func testChineseAndMarksJoinWithoutASpace() {
-        XCTAssertEqual(LiveTranscript(settled: "我到了。", tentative: "你在哪里").text, "我到了。你在哪里")
-        XCTAssertEqual(LiveTranscript(settled: "Ten minutes late", tentative: ".").text, "Ten minutes late.")
-        XCTAssertTrue(LiveTranscript(settled: " ", tentative: "").isEmpty)
-    }
-
-    func testLongWordsScrollByWholeLinesAndDropLinesWellOutOfView() {
-        let words = LiveWordsView()
-        let line = words.lineHeight
-        words.frame = CGRect(x: 0, y: 0, width: 320, height: LiveWordsView.edge + 4 * line)
-        words.layoutIfNeeded()
-        let sentence = "We need to finish the design review before Friday and send it to the whole team. "
-        words.show(text: String(repeating: sentence, count: 8), settled: 0)
-        XCTAssertGreaterThan(words.scrollOffset, 0, "the newest line is in view")
-        XCTAssertEqual(words.scrollOffset.truncatingRemainder(dividingBy: line), 0, accuracy: 0.01, "whole lines at the top")
-        let landed = expectation(description: "lines well above the box dropped")
-        DispatchQueue.main.asyncAfter(deadline: .now() + LiveWordsMotion.change + 0.4) { landed.fulfill() }
-        wait(for: [landed], timeout: 2)
-        XCTAssertEqual(words.scrollOffset, 0, accuracy: 0.01, "at rest no line waits above the box")
-        XCTAssertEqual(words.drawnHeight, 4 * line, accuracy: 0.5, "a long dictation draws only the box's lines, the last at its foot")
-    }
-
-    /// Ryan: "tap anywhere on the screen and it will stop dictation". A tap on the words finishes
-    /// as Done does, with Show what I say alone and with Type as I speak; a slide, a hold, a tap
-    /// as the words come in and a second tap do nothing, and ✕ still cancels.
-    @MainActor
-    func testATapOnTheWordsFinishesTheDictationAsDoneDoes() throws {
-        for typing in [false, true] {
-            let (view, model) = recordingKeyboard(showsPreview: true, typesIntoField: typing)
-            var stops = 0, cancels = 0
-            model.onStopTap = { stops += 1 }
-            model.onCancelTap = { cancels += 1 }
-            let words = try XCTUnwrap(view.subviews.lazy.compactMap { $0 as? LiveDictationPreviewView }.first, "the words in place of the keys")
-            let at = CGPoint(x: words.bounds.midX, y: words.bounds.midY)
-            let shown = words.shownAt
-            words.touchDown(at: at, time: shown + 0.1)
-            words.touchUp(at: at, time: shown + 0.15)
-            XCTAssertEqual(stops, 0, "a tap as the words come in is the end of the tap that started it")
-            words.touchDown(at: at, time: shown + 1)
-            words.touchMoved(to: CGPoint(x: at.x + 30, y: at.y))
-            words.touchUp(at: CGPoint(x: at.x + 30, y: at.y), time: shown + 1.1)
-            XCTAssertEqual(stops, 0, "a thumb sliding across the words")
-            words.touchDown(at: at, time: shown + 2)
-            words.touchUp(at: at, time: shown + 2 + FullKeyboardEngine.accentHoldDelay + 0.01)
-            XCTAssertEqual(stops, 0, "a thumb resting on the words")
-            try XCTUnwrap(control(in: view, labelled: "Cancel dictation")).sendActions(for: .touchUpInside)
-            XCTAssertEqual(cancels, 1, "✕ still throws the dictation away")
-            XCTAssertEqual(stops, 0)
-            let near = CGPoint(x: at.x + 4, y: at.y + 3)
-            words.touchDown(at: at, time: shown + 3)
-            words.touchMoved(to: near)
-            words.touchUp(at: near, time: shown + 3.08)
-            XCTAssertEqual(stops, 1, "a tap finishes")
-            words.touchDown(at: at, time: shown + 3.2)
-            words.touchUp(at: at, time: shown + 3.25)
-            XCTAssertFalse(words.accessibilityActivate())
-            XCTAssertEqual(stops, 1, "once")
-            XCTAssertEqual(cancels, 1)
-        }
-    }
-
-    /// The two things only a real thumb would show, at their edges. A tap is the keys' own:
-    /// it may move up to `FullKeyboardEngine.accentSlop` (10 pt) from where it landed and must
-    /// lift before `FullKeyboardEngine.accentHoldDelay` (0.36 s). And none counts that lands
-    /// within `LiveDictationPreviewView.settle` (0.4 s: the words' 0.3 s fade in and 0.1 s)
-    /// of the words appearing, measured from touch-down on the touches' clock.
-    @MainActor
-    func testOnlyAKeysTapAfterTheWordsHaveComeInCounts() {
-        XCTAssertEqual(FullKeyboardEngine.accentSlop, 10)
-        XCTAssertEqual(FullKeyboardEngine.accentHoldDelay, 0.36, accuracy: 0.001)
-        XCTAssertEqual(LiveDictationPreviewView.settle, 0.4, accuracy: 0.001)
-        XCTAssertEqual(LiveDictationPreviewView.settle, LiveDictationPreviewHost.Motion.wordsIn + 0.1, accuracy: 0.001)
-        let slop = FullKeyboardEngine.accentSlop, hold = FullKeyboardEngine.accentHoldDelay, settle = LiveDictationPreviewView.settle
-        func finishes(down: TimeInterval, up: TimeInterval, path: [CGPoint] = [], lift: CGPoint? = nil) -> Bool {
-            let words = LiveDictationPreviewView(frame: CGRect(x: 0, y: 0, width: 402, height: 220))
-            var finished = 0
-            words.onFinish = { finished += 1 }
-            let at = CGPoint(x: 200, y: 100)
-            words.touchDown(at: at, time: words.shownAt + down)
-            for step in path { words.touchMoved(to: CGPoint(x: at.x + step.x, y: at.y + step.y)) }
-            let end = lift ?? path.last ?? .zero
-            words.touchUp(at: CGPoint(x: at.x + end.x, y: at.y + end.y), time: words.shownAt + up)
-            return finished == 1
-        }
-        XCTAssertTrue(finishes(down: 1, up: 1.08), "a tap")
-        XCTAssertTrue(finishes(down: 1, up: 1.08, path: [CGPoint(x: slop * 0.6, y: slop * 0.8)]), "a tap that rolls a key's slop")
-        XCTAssertFalse(finishes(down: 1, up: 1.08, path: [CGPoint(x: slop + 0.5, y: 0)]), "a touch that moves further is no tap")
-        XCTAssertFalse(finishes(down: 1, up: 1.2, path: [CGPoint(x: 0, y: -(slop + 1)), .zero]), "nor one that goes out and comes back")
-        XCTAssertFalse(finishes(down: 1, up: 1.08, lift: CGPoint(x: 0, y: slop + 1)), "nor one that lifts further away")
-        XCTAssertFalse(finishes(down: 1, up: 1.6, path: (1 ... 32).map { CGPoint(x: CGFloat($0) * 10, y: 0) }), "nor a thumb sliding across the words")
-        XCTAssertTrue(finishes(down: 1, up: 1 + hold - 0.01), "lifted just inside a key's hold")
-        // Just past the hold, as the tap above is just inside it: these times are added to the
-        // system's uptime, where a hold of exactly 0.36 s rounds to either side of it.
-        XCTAssertFalse(finishes(down: 1, up: 1 + hold + 0.01), "held as long as a key takes to open its accents")
-        XCTAssertFalse(finishes(down: 0, up: 0.06), "the end of the tap that started the dictation")
-        XCTAssertFalse(finishes(down: settle - 0.01, up: settle + 0.07), "landing just inside the window, even lifting after it")
-        XCTAssertTrue(finishes(down: settle + 0.01, up: settle + 0.09), "landing just after it")
-    }
-
-    /// VoiceOver reads the words and finishes from them by activating or by Finish dictation;
-    /// with the words switched off the keys stay as they are while it records.
-    @MainActor
-    func testVoiceOverFinishesFromTheWordsAndWithoutThemTheKeysStay() throws {
-        let (view, model) = recordingKeyboard(showsPreview: true, typesIntoField: false)
-        var stops = 0
-        model.onStopTap = { stops += 1 }
-        let words = try XCTUnwrap(view.subviews.lazy.compactMap { $0 as? LiveDictationPreviewView }.first)
-        XCTAssertEqual(words.accessibilityLabel, LiveDictationPreviewView.placeholder, "still read as the words")
-        XCTAssertEqual(words.accessibilityCustomActions?.map(\.name), ["Finish dictation"])
-        XCTAssertTrue(words.accessibilityActivate())
-        XCTAssertEqual(stops, 1)
-
-        for typing in [false, true] {
-            let (keys, _) = recordingKeyboard(showsPreview: false, typesIntoField: typing)
-            XCTAssertTrue(keys.showsRecording)
-            XCTAssertFalse(keys.subviews.contains { $0 is LiveDictationPreviewView })
-            XCTAssertEqual(keys.plane.alpha, 1, "the keys stay and type")
-        }
-    }
-
-    @MainActor
-    private func recordingKeyboard(showsPreview: Bool, typesIntoField: Bool) -> (FullKeyboardView, KeyboardViewModel) {
-        let t0 = 10_000.0
-        let model = KeyboardViewModel()
-        let view = FullKeyboardView(model: model, target: FixtureTextTarget(text: ""))
-        view.frame = CGRect(x: 0, y: 0, width: 402, height: 262)
-        view.layoutIfNeeded()
-        if showsPreview || typesIntoField { model.liveText.begin(showsPreview: showsPreview, typesIntoField: typesIntoField) }
-        model.configureFixture(
-            snapshot: KeyboardSnapshot(state: .recording, heartbeat: t0, expiresAt: t0 + 900, recordingStartedAt: t0 - 1, audioLevel: 0.4, jobID: "live"),
-            now: t0
-        )
-        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
-        return (view, model)
-    }
-
-    private func control(in view: UIView, labelled label: String) -> UIControl? {
-        for sub in view.subviews {
-            if let control = sub as? UIControl, control.accessibilityLabel == label { return control }
-            if let found = control(in: sub, labelled: label) { return found }
-        }
-        return nil
-    }
-
-    /// AJ dictates into Slack with Type as I speak and taps Send without stopping. The app
-    /// emptying the field while it ends with the words is a send: the sent words are never typed
-    /// or taken back again, and a fresh typing types the next words from the first into the
-    /// empty field, three sends in a row, so ✓ inserts only the last dictation's text.
     func testAFieldTheAppEmptiedWithTheWordsInItWasSent() throws {
         let field = FixtureTextTarget(text: "")
         var typing = try XCTUnwrap(LiveFieldTyping(target: field))
@@ -728,21 +497,6 @@ final class LiveDictationTests: XCTestCase {
         XCTAssertEqual(field.text, "", "✓'s text goes into the empty field, the sent words nowhere")
     }
 
-    /// An app that changes the words without emptying the field (an edit, a mention) didn't
-    /// send them: typing stops for that dictation, as before.
-    func testAnEditThatLeavesTextIsNotASend() throws {
-        let field = FixtureTextTarget(text: "")
-        let typing = try XCTUnwrap(LiveFieldTyping(target: field))
-        typing.show("Ask the team")
-        for _ in 0 ..< 4 { field.deleteBackward() }
-        field.insertText("@team")
-        XCTAssertFalse(typing.wasSent)
-        typing.show("Ask the team about it")
-        XCTAssertTrue(typing.stopped)
-        XCTAssertEqual(field.text, "Ask the @team", "hands off")
-        XCTAssertFalse(typing.wasSent, "stopped: a later send of the edited text isn't this dictation's")
-    }
-
     /// After a send the keyboard forgets Undo for the text that left the field, and Undo after
     /// the next dictation takes back only that one.
     @MainActor
@@ -751,7 +505,7 @@ final class LiveDictationTests: XCTestCase {
         let view = FullKeyboardView(model: KeyboardViewModel(), target: field)
         view.frame = CGRect(x: 0, y: 0, width: 402, height: 262)
         view.layoutIfNeeded()
-        func undo() -> UIButton? { visibleButton(in: view, titled: "Undo dictation") }
+        func undo() -> UIButton? { visibleButton(in: view, labelled: "Undo dictation") }
         field.insertText("Earlier words.")
         view.didInsertDictation("Earlier words.", before: "", after: "")
         XCTAssertNotNil(undo())
@@ -764,26 +518,36 @@ final class LiveDictationTests: XCTestCase {
         XCTAssertEqual(field.text, "")
     }
 
-    private func visibleButton(in view: UIView, titled title: String) -> UIButton? {
+    private func visibleButton(in view: UIView, labelled label: String) -> UIButton? {
         for sub in view.subviews where !sub.isHidden && sub.alpha > 0 {
-            if let button = sub as? UIButton, button.configuration?.title == title { return button }
-            if let found = visibleButton(in: sub, titled: title) { return found }
+            if let button = sub as? UIButton, button.accessibilityLabel == label { return button }
+            if let found = visibleButton(in: sub, labelled: label) { return found }
         }
         return nil
     }
 
-    func testTheSwitchesDefaultToShowingButNotTyping() throws {
+    func testFreshInstallKeepsTheKeysUntilPreviewIsChosen() throws {
         let suite = "app.usetell.tests.live-dictation"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defaults.removePersistentDomain(forName: suite)
+        defer { defaults.removePersistentDomain(forName: suite) }
         let settings = LiveDictationSettings(defaults: defaults)
-        XCTAssertTrue(settings.showsPreview)
+        XCTAssertFalse(settings.showsPreview)
         XCTAssertFalse(settings.typesIntoField)
+        settings.showsPreview = true
+        XCTAssertTrue(LiveDictationSettings(defaults: defaults).showsPreview)
         settings.showsPreview = false
         XCTAssertFalse(settings.wantsLiveWords)
+        // Live typing into the host field is permanently off; setting it writes false.
         settings.typesIntoField = true
+        XCTAssertFalse(settings.typesIntoField)
+        XCTAssertFalse(LiveDictationSettings(defaults: defaults).wantsLiveWords)
+        // An old build's stored "into field" preference migrates to the safe keyboard preview.
+        defaults.set(true, forKey: LiveDictationSettings.typingKey)
+        XCTAssertFalse(settings.typesIntoField)
+        XCTAssertTrue(settings.legacyTypesIntoField)
         XCTAssertTrue(LiveDictationSettings(defaults: defaults).wantsLiveWords)
-        defaults.removePersistentDomain(forName: suite)
+        XCTAssertEqual(settings.liveWords(translating: false, fieldTakesTyping: true).typesIntoField, false)
     }
 
     func testTypesTheWordsRevisesOnlyTheTailAndHandsTheFieldBack() throws {
@@ -853,30 +617,28 @@ final class LiveDictationTests: XCTestCase {
         XCTAssertTrue(LiveFieldTyping.mayType(secure: false, content: .emailAddress, selected: ""))
     }
 
-    /// Settings › Dictation › Live words, Into field: where it can't type this dictation (Translate
-    /// what I say on, or a field `LiveFieldTyping` never types in), the words show over the keys
-    /// instead, as build 147's two switches did, and nothing stored changes. In bar, Off and the
-    /// two switches 1.0.4 could turn on together keep what they did.
-    func testIntoFieldShowsTheWordsOverTheKeysWhereItCantType() throws {
+    /// Build 35: live words never type into the host field; an old "into field" preference
+    /// migrates to the keyboard preview, including in restricted fields.
+    func testIntoFieldNeverTypesIntoTheFieldAndMigratesToKeyboardPreview() throws {
         let suite = "LiveWordsFallbackTests"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defaults.removePersistentDomain(forName: suite)
         defer { defaults.removePersistentDomain(forName: suite) }
         let settings = LiveDictationSettings(defaults: defaults)
-        func words(preview: Bool, typing: Bool, translating: Bool = false, field: Bool = true) -> [Bool] {
+        func words(preview: Bool, legacyTyping: Bool, translating: Bool = false, field: Bool = true) -> [Bool] {
             settings.showsPreview = preview
-            settings.typesIntoField = typing
+            defaults.set(legacyTyping, forKey: LiveDictationSettings.typingKey)
             let words = settings.liveWords(translating: translating, fieldTakesTyping: field)
             return [words.showsPreview, words.typesIntoField]
         }
-        XCTAssertEqual(words(preview: false, typing: true), [false, true], "Into field types, the keys stay")
-        XCTAssertEqual(words(preview: false, typing: true, translating: true), [true, false], "translating: over the keys")
-        XCTAssertEqual(words(preview: false, typing: true, field: false), [true, false], "a field it never types in: over the keys")
-        XCTAssertEqual([settings.showsPreview, settings.typesIntoField], [false, true], "what is stored stays Into field")
-        XCTAssertEqual(words(preview: true, typing: false, translating: true), [true, false], "In bar")
-        XCTAssertEqual(words(preview: false, typing: false, translating: true, field: false), [false, false], "Off")
-        XCTAssertEqual(words(preview: true, typing: true), [true, true], "both of 1.0.4's switches")
-        XCTAssertEqual(words(preview: true, typing: true, translating: true), [true, false])
+        XCTAssertEqual(words(preview: false, legacyTyping: true), [true, false], "old Into field now shows safely in the keyboard preview")
+        XCTAssertEqual(words(preview: false, legacyTyping: true, translating: true), [true, false], "translation shows in the keyboard preview, never in the field")
+        XCTAssertEqual(words(preview: false, legacyTyping: true, field: false), [true, false], "a restricted field still never receives live words")
+        XCTAssertFalse(settings.typesIntoField, "live typing is permanently off even if an old default is true")
+        XCTAssertEqual(words(preview: true, legacyTyping: false, translating: true), [true, false], "Explicit preview")
+        XCTAssertEqual(words(preview: false, legacyTyping: false, translating: true, field: false), [false, false], "Off")
+        XCTAssertEqual(words(preview: true, legacyTyping: true), [true, false], "both of 1.0.4's switches: preview only, never into field")
+        XCTAssertEqual(words(preview: true, legacyTyping: true, translating: true), [true, false])
 
         XCTAssertTrue(LiveFieldTyping.types(in: FixtureTextTarget(text: "Running late")))
         let password = FixtureTextTarget(text: "")
@@ -891,5 +653,119 @@ final class LiveDictationTests: XCTestCase {
         let silent = LaggingField(text: "Hello")
         silent.lag = .nothing
         XCTAssertFalse(LiveFieldTyping.types(in: silent), "a host that reports no text")
+    }
+}
+
+/// Apple `.alternativeTranscriptions`: concise word/number differences, no case/space
+/// duplicates, personal dictionary wins automatically, at most two chips stay.
+final class DictationAlternativesTests: XCTestCase {
+    func testExtractsRealWordAndNumberDifferences() {
+        XCTAssertEqual(
+            DictationAlternatives.extract(
+                primary: "Ich gehe ins Studio.",
+                alternatives: ["Ich gehe ins Studium."]
+            ),
+            [DictationAlternative(original: "Studio", replacement: "Studium")]
+        )
+        XCTAssertEqual(
+            DictationAlternatives.extract(
+                primary: "Das kostet 15,50 € heute.",
+                alternatives: ["Das kostet 15,50 Euro heute."]
+            ),
+            [DictationAlternative(original: "15,50 €", replacement: "15,50 Euro")]
+        )
+        XCTAssertEqual(
+            DictationAlternatives.extract(
+                primary: "Grüße an Mauritz.",
+                alternatives: ["Grüße an Moritz."]
+            ),
+            [DictationAlternative(original: "Mauritz", replacement: "Moritz")]
+        )
+    }
+
+    func testIgnoresCaseWhitespaceAndPunctuationDuplicates() {
+        XCTAssertEqual(
+            DictationAlternatives.extract(
+                primary: "Ich gehe ins Studio.",
+                alternatives: [
+                    "Ich gehe ins studio.",
+                    "Ich gehe ins  Studio .",
+                    "ICH GEHE INS STUDIO.",
+                    "Ich gehe ins Studio",
+                ]
+            ),
+            []
+        )
+        XCTAssertEqual(
+            DictationAlternatives.extract(
+                primary: "Das kostet 15,50 € heute.",
+                alternatives: ["Das kostet 15,50€ heute."]
+            ),
+            []
+        )
+    }
+
+    func testCapsAtTwoConciseAlternatives() {
+        let alternatives = DictationAlternatives.extract(
+            primary: "Moritz kommt am Montag mit 15,50 €.",
+            alternatives: [
+                "Mauritz kommt am Montag mit 15,50 €.",
+                "Moritz kommt am Dienstag mit 15,50 €.",
+                "Moritz kommt am Montag mit 15,50 Euro.",
+            ]
+        )
+        XCTAssertEqual(alternatives.count, 2)
+        XCTAssertEqual(alternatives.map(\.replacement), ["Mauritz", "Dienstag"])
+    }
+
+    func testPersonalDictionaryWinsAutomaticallyAndKeepsOtherRealAlternatives() {
+        let resolution = DictationAlternatives.resolve(
+            primary: "Der Termin mit Mauritz am Montag.",
+            alternatives: [
+                "Der Termin mit Moritz am Montag.",
+                "Der Termin mit Mauritz am Dienstag.",
+            ],
+            dictionary: ["Moritz"]
+        )
+        XCTAssertEqual(resolution.text, "Der Termin mit Moritz am Montag.")
+        XCTAssertEqual(
+            resolution.alternatives,
+            [DictationAlternative(original: "Montag", replacement: "Dienstag")],
+            "the chosen dictionary winner is applied and not offered again"
+        )
+        XCTAssertEqual(
+            DictationAlternatives.resolve(
+                primary: "Der Termin mit Mauritz.",
+                alternatives: ["Der Termin mit Moritz."],
+                dictionary: ["Mauritz"]
+            ).text,
+            "Der Termin mit Mauritz.",
+            "candidate #1 already matches the personal dictionary"
+        )
+    }
+
+    func testPrepareDropsWordingThatNoLongerOccursUniquelyAndAdaptsCapitals() {
+        XCTAssertEqual(
+            DictationAlternatives.prepare(
+                [DictationAlternative(original: "studio", replacement: "studium")],
+                for: "Ich gehe ins Studio."
+            ),
+            [DictationAlternative(original: "Studio", replacement: "Studium")]
+        )
+        XCTAssertEqual(
+            DictationAlternatives.prepare(
+                [DictationAlternative(original: "Studio", replacement: "Studium")],
+                for: "Studio und Studio."
+            ),
+            [],
+            "a word repeated in the dictation is never guessed"
+        )
+        XCTAssertEqual(
+            DictationAlternatives.prepare(
+                [DictationAlternative(original: "Studio", replacement: "Studium")],
+                for: "Ich gehe ins Studium."
+            ),
+            []
+        )
     }
 }

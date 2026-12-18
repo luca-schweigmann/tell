@@ -45,6 +45,10 @@ enum SettingsRenderer {
 
     /// Ansicht als PNG in doppelter Auflösung (scharf auf Retina, unabhängig vom Bildschirm, an dem gerendert wird).
     static func png(of view: NSView, scale: CGFloat = 2) -> Data? {
+        bitmap(of: view, scale: scale)?.representation(using: .png, properties: [:])
+    }
+
+    static func bitmap(of view: NSView, scale: CGFloat = 2) -> NSBitmapImageRep? {
         let b = view.bounds
         guard b.width > 0, b.height > 0,
               let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(b.width * scale), pixelsHigh: Int(b.height * scale),
@@ -52,7 +56,7 @@ enum SettingsRenderer {
                                          colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0) else { return nil }
         rep.size = b.size
         view.cacheDisplay(in: b, to: rep)
-        return rep.representation(using: .png, properties: [:])
+        return rep
     }
 
     static func sampleState() -> AppState {
@@ -350,19 +354,21 @@ enum SettingsRenderer {
         return draw(sync)
     }
 
-    /// Geräte-Sync-Sheet: aus, aus mit „Koppeln“ offen, verbunden mit QR-Code, verbunden mit „Erweitert“ offen
-    /// (Wörter verborgen) und mit sichtbaren Wiederherstellungs-Wörtern; hell und dunkel
+    /// Geräte-Sync-Sheet: aus, aus mit „Koppeln“ offen, eingerichtet ohne QR, mit „Gerät hinzufügen“ (QR auf Abruf),
+    /// mit „Erweitert“ offen (Wörter verborgen) und mit sichtbaren Wiederherstellungs-Wörtern; hell und dunkel
     static func syncSheetJobs() -> [Job] {
-        let status = "An (Tell Relay und WLAN). Zuletzt 07:53: aktuell."
+        let status = "Zuletzt abgeglichen vor 2 Minuten"
         // „-voll“: dieselbe Ansicht ohne Höhengrenze, damit die Abnahme auch die gescrollten Zeilen sieht
         let full: (DeviceSyncSheet) -> AnyView = { AnyView($0.environment(\.sheetMaxBodyHeight, .infinity)) }
         let cases: [(String, Bool, (DeviceSync) -> AnyView)] = [
             ("11-sync-aus", false, { AnyView(DeviceSyncSheet(sync: $0) {}) }),
             ("12-sync-aus-koppeln", false, { AnyView(DeviceSyncSheet(sync: $0, showPairing: true) {}) }),
-            ("13-sync-verbunden-qr", true, { AnyView(DeviceSyncSheet(sync: $0, statusOverride: status) {}) }),
-            ("14-sync-verbunden-erweitert", true, { AnyView(DeviceSyncSheet(sync: $0, statusOverride: status, showAdvanced: true) {}) }),
-            ("14-sync-verbunden-erweitert-voll", true, { full(DeviceSyncSheet(sync: $0, statusOverride: status, showAdvanced: true) {}) }),
-            ("15-sync-verbunden-woerter-voll", true,
+            ("13-sync-eingerichtet", true, { AnyView(DeviceSyncSheet(sync: $0, statusOverride: status) {}) }),
+            ("13b-sync-geraet-hinzufuegen", true,
+             { AnyView(DeviceSyncSheet(sync: $0, statusOverride: status, showDeviceAdder: true) {}) }),
+            ("14-sync-eingerichtet-erweitert", true, { AnyView(DeviceSyncSheet(sync: $0, statusOverride: status, showAdvanced: true) {}) }),
+            ("14-sync-eingerichtet-erweitert-voll", true, { full(DeviceSyncSheet(sync: $0, statusOverride: status, showAdvanced: true) {}) }),
+            ("15-sync-eingerichtet-woerter-voll", true,
              { full(DeviceSyncSheet(sync: $0, statusOverride: status, showAdvanced: true, showWords: true) {}) }),
         ]
         return cases.flatMap { name, enabled, make in

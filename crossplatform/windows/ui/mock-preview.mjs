@@ -15,6 +15,7 @@
 //   empty       no data at all (empty states)
 //   offline     every /api call fails with 503
 //   update      an update is ready
+//   store       friendly everyday content for the Microsoft Store images (store/render.mjs)
 // Theme: ?theme=light|dark|system sets config.theme (default "system" follows prefers-color-scheme).
 
 import { createServer } from "node:http";
@@ -70,6 +71,11 @@ function clipImage(c) {
 
 // Kleine App-Icons (Stand-ins für die echten, gecachten EXE-Icons)
 const APP_ICONS = {
+  mail: ["#D9480F", "#F2711C", '<rect x="7" y="10" width="18" height="13" rx="2.6" fill="#fff"/><path d="M8.6 12.4L16 18l7.4-5.6" stroke="#D9480F" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round"/>'],
+  chat: ["#2B8A3E", "#40A857", '<path d="M10 8.5h12a3.5 3.5 0 0 1 3.5 3.5v5a3.5 3.5 0 0 1-3.5 3.5h-5.6L12 24.5v-4h-2A3.5 3.5 0 0 1 6.5 17v-5A3.5 3.5 0 0 1 10 8.5z" fill="#fff"/>'],
+  web: ["#364FC7", "#5C7CFA", '<g stroke="#fff" stroke-width="1.8" fill="none"><circle cx="16" cy="16" r="8.6"/><ellipse cx="16" cy="16" rx="3.8" ry="8.6"/><path d="M7.4 16h17.2"/></g>'],
+  doc: ["#495057", "#6C757D", '<rect x="9" y="7" width="14" height="18" rx="2.4" fill="#fff"/><path d="M12.4 12.5h7.2M12.4 16h7.2M12.4 19.5h4.4" stroke="#495057" stroke-width="1.7" stroke-linecap="round"/>'],
+  note: ["#E67700", "#FAB005", '<path d="M8 9.5A2.5 2.5 0 0 1 10.500 7h11A2.500 2.500 0 0 1 24 9.500V18l-6.500 7h-7A2.500 2.500 0 0 1 8 22.500z" fill="#fff"/><path d="M17.500 25v-4.500a2.500 2.500 0 0 1 2.500-2.500h4z" fill="#FFE3A3"/>'],
   outlook: ["#0F6CBD", "#28A8EA", '<rect x="7" y="9" width="11" height="14" rx="2" fill="#fff" opacity=".95"/><circle cx="12.5" cy="16" r="3" fill="none" stroke="#0F6CBD" stroke-width="2"/><path d="M19 11h8v10h-8" fill="#fff" opacity=".55"/>'],
   slack: ["#3F0F3F", "#611F69", '<g stroke-width="3.2" stroke-linecap="round"><path d="M13 9v7" stroke="#36C5F0"/><path d="M23 13h-7" stroke="#2EB67D"/><path d="M19 23v-7" stroke="#ECB22E"/><path d="M9 19h7" stroke="#E01E5A"/></g>'],
   chrome: ["#FFFFFF", "#F1F3F4", '<circle cx="16" cy="16" r="10" fill="#DB4437"/><path d="M16 16 L7.4 21 A10 10 0 0 0 16 26z" fill="#0F9D58"/><path d="M16 16 L16 26 A10 10 0 0 0 24.6 11z" fill="#F4B400"/><circle cx="16" cy="16" r="4.6" fill="#fff"/><circle cx="16" cy="16" r="3.4" fill="#4285F4"/>'],
@@ -201,7 +207,7 @@ function baseState() {
       { trigger: "Kalender-Link", text: "https://cal.example.com/30min" },
       { trigger: "Signatur", text: "Viele Grüße\nDein Team" },
     ],
-    sync: { ok: true, enabled: true, phase: "idle", relayUrl: "https://relay.usetell.app", lastSync: ago(2 * MIN), lastSummary: "5 Wörter, 3 Snippets, 2 Meetings", pairingUri: "tell-sync://pair?k=Qm9va2VkLWtleS1mb3ItcHJldmlldw&r=relay.usetell.app", qrSvg: qrSvg(42), words: WORDS },
+    sync: { ok: true, enabled: true, phase: "idle", relayUrl: "https://relay.usetell.app", lastSync: ago(2 * MIN), lastSummary: "5 Wörter, 3 Snippets, 2 Meetings", pairingUri: "tell-sync://pair?k=Qm9va2VkLWtleS1mb3ItcHJldmlldw&r=relay.usetell.app", qrSvg: qrSvg(42), hasRecoveryKey: true },
     feedback: [],
     glossaryPosts: [],
     hudPreviews: 0,
@@ -210,10 +216,12 @@ function baseState() {
 }
 
 let S = baseState();
-const SYNC_OFF = () => ({ ok: true, enabled: false, phase: "off", relayUrl: "https://relay.usetell.app", lastSync: null, lastSummary: null, pairingUri: null, qrSvg: null, words: null });
+let onboardingEngineTimer = null;
+const SYNC_OFF = () => ({ ok: true, enabled: false, phase: "off", relayUrl: "https://relay.usetell.app", lastSync: null, lastSummary: null, pairingUri: null, qrSvg: null, hasRecoveryKey: false });
 function scenario(name) {
+  clearTimeout(onboardingEngineTimer);
   S = baseState();
-  if (name === "onboarding") { S.config.onboardingDone = false; S.status.engineReady = false; setTimeout(() => (S.status.engineReady = true), 6000); S.sync = SYNC_OFF(); S.status.syncEnabled = false; S.glossary = []; S.detectedCall = null; }
+  if (name === "onboarding") { S.config.onboardingDone = false; S.status.engineReady = false; onboardingEngineTimer = setTimeout(() => (S.status.engineReady = true), 6000); S.sync = SYNC_OFF(); S.status.syncEnabled = false; S.glossary = []; S.detectedCall = null; }
   if (name === "recording") {
     S.detectedCall = null;
     startMeeting({ privacy: "standard", title: "Abstimmung Release 0.3.0" }); S.active.startedAt = epochAgo(4 * MIN + 12_000);
@@ -225,7 +233,48 @@ function scenario(name) {
   if (name === "syncoff") { S.sync = SYNC_OFF(); S.status.syncEnabled = false; }
   if (name === "empty") { S.history = []; S.meetings = []; S.clips = []; S.glossary = []; S.snippets = []; S.detectedCall = null; }
   if (name === "offline") S.offline = true;
+  if (name === "store") storeState();
   if (name === "update") S.status.update = { state: "ready", version: "0.3.1" };
+}
+
+/* Inhalte für die Store-Bilder: Alltag statt Entwicklerbeispiele, alles erfunden */
+function storeState() {
+  const now = Date.now();
+  const H = (min, app, text, dur) => ({ id: "rec-" + Math.round(now / 1000 - min * 60), timestamp: Math.round(now - min * MIN), app: app ? app[0] : null, iconKey: app ? app[1] : null, appExe: app ? app[2] : null, text, rawText: "", durationSec: dur, status: "done", state: "delivered" });
+  // Erfundene, neutrale Programme: der Store verbietet fremde Logos in den Bildern
+  const MAIL = ["E-Mail", "mail", "mail.exe"], CHAT = ["Chat", "chat", "chat.exe"], WEB = ["Browser", "web", "browser.exe"], DOC = ["Dokument", "doc", "text.exe"], NOTE = ["Notizen", "note", "notizen.exe"];
+  S.history = [
+    H(3, MAIL, "Hallo Frau Müller, danke für die schnelle Rückmeldung. Passt Donnerstag um 14 Uhr für ein kurzes Gespräch?", 6.1),
+    H(17, CHAT, "Ich bin gleich da, ihr könnt schon anfangen. Die Folien liegen im Ordner von gestern.", 4.9),
+    H(41, DOC, "Im zweiten Abschnitt fehlt noch die Quelle für die Zahlen aus dem letzten Quartal.", 4.4),
+    H(66, WEB, "Suche ein ruhiges Hotel in der Nähe vom Bahnhof, zwei Nächte, mit Frühstück.", 4.8),
+    H(95, CHAT, "Passt, dann machen wir das so.", 1.6),
+    H(133, NOTE, "Für morgen: Rechnung schicken, Angebot für den Workshop nachfassen und das Geschenk für Papa abholen.", 7.2),
+    H(24 * 60 + 70, MAIL, "Vielen Dank für das nette Gespräch heute. Ich schicke Ihnen bis Freitag zwei Vorschläge mit Preisen.", 6.6),
+    H(24 * 60 + 190, DOC, "Wir treffen uns künftig alle zwei Wochen, immer dienstags um zehn. Das Protokoll übernimmt reihum jemand anderes.", 7.9),
+    H(24 * 60 + 260, WEB, "Grüße aus Köln, bis nächste Woche!", 2.3),
+    H(24 * 60 + 330, CHAT, "Können wir den Termin um eine halbe Stunde nach hinten schieben?", 3.4),
+  ];
+  // Gespräch und Auswertung kommen aus der echten Synthese (examples/render-store-assets.rs)
+  const real = JSON.parse(readFileSync(join(here, "../store/meeting.json"), "utf8"));
+  const seg = real.segments.map(s => ({ ts: s.ts_sec, speaker: s.speaker === "Du" ? "you" : "them", text: s.text }));
+  S.meetings = [
+    { id: "m1", title: "Planung Sommerfest", startedAt: epochAgo(DAY + 3 * HOUR), durationSec: 1860, privacy: "standard", segmentCount: seg.length, summary: "", finished: true },
+    { id: "m2", title: "Gespräch mit dem Steuerberater", startedAt: epochAgo(2 * DAY + 5 * HOUR), durationSec: 1320, privacy: "local", segmentCount: 3, summary: "", finished: true },
+    { id: "m3", title: "Wochenstart im Team", startedAt: epochAgo(5 * DAY), durationSec: 940, privacy: "standard", segmentCount: 1, summary: "", finished: true },
+  ];
+  real.synthesis.todos[0].done = true;
+  S.meetingDetail = { m1: { segments: seg, markers: [], notes: real.notes, synthesis: real.synthesis } };
+  S.glossary = [
+    { term: "Müller-Lüdenscheidt", aliases: ["müller lüdenscheid"] },
+    { term: "Jannik", aliases: ["yannick", "janick"] },
+    { term: "Sankt Augustin", aliases: ["sankt augustine"] },
+    { term: "GraphQL", aliases: ["graph ql", "graf kuel"] },
+    { term: "Kita Sonnenblume", aliases: [] },
+    { term: "Café Lieblingsplatz", aliases: ["cafe lieblings platz"] },
+  ];
+  S.detectedCall = null; S.mcp.sharedMeetings = [];
+  S.status.version = "1.4.0"; S.status.update = { state: "store" };
 }
 
 function startMeeting({ privacy = "standard", title } = {}) {
@@ -353,6 +402,13 @@ async function handleApi(req, res, url) {
     return json(res, 200, { ok: true, recovered: n });
   }
   if ((mm = p.match(/^\/api\/history\/([^/]+)\/copy$/)) && m === "POST") { const ok = S.history.some(h => h.id === mm[1]); return json(res, ok ? 200 : 404, { ok }); }
+  if ((mm = p.match(/^\/api\/history\/([^/]+)\/text$/)) && m === "POST") {
+    const h = S.history.find(x => x.id === decodeURIComponent(mm[1]));
+    const text = typeof body.text === "string" ? body.text.trim() : "";
+    if (!h) return json(res, 404, { ok: false, error: "Text nicht gefunden." });
+    if (!text) return json(res, 400, { ok: false, error: "Ungültiger Text." });
+    h.text = text; return json(res, 200, { ok: true, id: h.id, text });
+  }
   if ((mm = p.match(/^\/api\/history\/([^/]+)$/)) && m === "DELETE") { S.history = S.history.filter(h => h.id !== decodeURIComponent(mm[1])); return json(res, 200, { ok: true }); }
 
   if (p === "/api/search" && m === "GET") return json(res, 200, { ok: true, ...search(url.searchParams.get("q") || "") });
@@ -551,7 +607,7 @@ async function handleApi(req, res, url) {
     if (m === "GET") return json(res, 200, { ...S.config });
     if (m === "POST") {
       // wie server.rs: erst alles prüfen, dann schreiben; unbekannte Schlüssel → 400
-      const allowed = ["hotkey", "mic", "avoidBluetooth", "style", "preRollMs", "autostart", "onboardingDone", "hudAnchor", "pillStyle", "theme"];
+      const allowed = ["hotkey", "mic", "avoidBluetooth", "style", "preRollMs", "autostart", "onboardingDone", "hudAnchor", "pillStyle", "theme", "autoLearn"];
       for (const [k, v] of Object.entries(body)) {
         if (k === "ok") continue;
         if (!allowed.includes(k)) return json(res, 400, { ok: false, error: `Unknown or invalid setting: ${k}` });
@@ -580,6 +636,8 @@ async function handleApi(req, res, url) {
     return json(res, 200, { ok: true, started: !busy, ...(busy ? S.updateRun : { state: "checking" }) });
   }
   if (p === "/api/update/status" && m === "GET") return json(res, 200, { ok: true, ...(S.updateRun || { state: "idle" }) });
+  if (p === "/api/privacy/open" && m === "POST") return json(res, 200, { ok: true });
+  if (p === "/api/system/open-mic-settings" && m === "POST") return json(res, 200, { ok: true });
   if (p === "/api/feedback" && m === "POST") {
     await delay(600);
     if (!["bug", "idea"].includes(body.kind) || !body.title || !body.body) return json(res, 400, { ok: false, error: "Titel oder Beschreibung sind noch zu kurz." });
@@ -602,9 +660,16 @@ const server = createServer(async (req, res) => {
     if (url.pathname.startsWith("/api/")) return await handleApi(req, res, url);
     if (url.pathname === "/__mock") { scenario(url.searchParams.get("scenario") || "default"); return json(res, 200, { ok: true }); }
     if (url.pathname === "/__mock/dictate") { simulateDictation(); return json(res, 200, { ok: true }); }
+    if (url.pathname === "/__mock/engine") {
+      clearTimeout(onboardingEngineTimer);
+      S.status.engineReady = url.searchParams.get("ready") === "1";
+      return json(res, 200, { ok: true, engineReady: S.status.engineReady });
+    }
     if (url.pathname === "/__mock/state") return json(res, 200, { config: S.config, configPosts: S.configPosts, hudPreviews: S.hudPreviews, mcp: S.mcp, feedback: S.feedback, glossaryPosts: S.glossaryPosts, notes: Object.fromEntries(Object.entries(S.meetingDetail).map(([k, v]) => [k, v.notes])), activeNotes: S.active?.notes || null, todos: S.meetingDetail.m1?.synthesis?.todos?.map(t => t.done) });
     if (url.pathname === "/" || url.pathname === "/index.html") {
       if (url.searchParams.has("mock")) scenario(url.searchParams.get("mock"));
+      const eng = url.searchParams.get("engine");
+      if (eng === "loading" || eng === "ready") { clearTimeout(onboardingEngineTimer); S.status.engineReady = eng === "ready"; }
       if (url.searchParams.has("theme")) S.config.theme = ENUMS.theme.includes(url.searchParams.get("theme")) ? url.searchParams.get("theme") : "system";
       const html = readFileSync(join(here, "index.html"), "utf8").replace("__TELL_TOKEN__", TOKEN);
       res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", "Content-Security-Policy": CSP });

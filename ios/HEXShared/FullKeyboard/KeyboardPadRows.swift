@@ -3,8 +3,8 @@ import CoreGraphics
 /// The docked iPad's own rows: Apple's iPad mini keyboard (iPadOS 27.2 simulator, black box),
 /// on every iPad until the 11- and 13-inch get their own. Delete ends row 1 and return row 2,
 /// a shift key opens and closes row 3, with Apple's two-symbol keys after the letters, and
-/// the bottom row is the globe, 123, the Hex key where Apple's dictation key is, the space bar,
-/// 123 (or emoji) and the hide-keyboard key. Key heights and rows come from `KeyboardMetrics.pad`;
+/// the bottom row starts with 123, emoji, the requested globe, the Hex key and space,
+/// then a second page key and the hide-keyboard key. Key heights and rows come from `KeyboardMetrics.pad`;
 /// widths follow Apple's: letter keys as wide as fits the longest row with its delete or return
 /// at least 1.236 and 1.24 letters wide (English 54.5 pt, French 53.25 pt on the mini upright),
 /// row 2 set in 0.4 of a key pitch (0.2 where it holds as many letters as row 1, as AZERTY's
@@ -37,9 +37,11 @@ extension KeyboardLayout {
             let rows = language.letterRows(letters)
             return (rows[0], rows[1], padPairs(letters: rows[2], layer: .letters))
         case .numbers:
-            return (digits, ["@", "#", "$", "&", "*", "(", ")", "'", "\""], padPairs(letters: [], layer: .numbers))
+            let currency = language == .german ? "€" : "$"
+            return (digits, ["@", "#", currency, "&", "*", "(", ")", "'", "\""], padPairs(letters: [], layer: .numbers))
         case .symbols:
-            return (digits, ["€", "£", "¥", "_", "^", "[", "]", "{", "}"], padPairs(letters: [], layer: .symbols))
+            let alternateCurrency = language == .german ? "$" : "€"
+            return (digits, [alternateCurrency, "£", "¥", "_", "^", "[", "]", "{", "}"], padPairs(letters: [], layer: .symbols))
         }
     }
 
@@ -113,8 +115,8 @@ extension KeyboardLayout {
         for (ch, upper) in rows.bottom { add(.character(ch), 2, x, lw, ch, shifted: upper); x += pitch }
         add(page.0, 2, x, right - x, page.1)
 
-        // Row 4: globe, 123 or ABC, the Hex key (Apple's dictation key), space, the field's
-        // extras, 123/ABC or emoji, and hide. Apple's small keys are 1.046 letters wide upright
+        // Row 4: 123 or ABC, optional emoji and globe, the Hex key (Apple's dictation key), space, the field's
+        // extras, 123/ABC and hide. Apple's small keys are 1.046 letters wide upright
         // and 1.02 turned, its right two 1.679 and 1.61.
         // The same in every language: from row 1's letter with ten letters and delete.
         let reference = (innerWidth - 2 * m.side - 10 * g) / (10 + padDeleteRatio)
@@ -123,12 +125,13 @@ extension KeyboardLayout {
         let wide = (landscape ? 1.61 : 1.679) * reference
         let pageKey: (KeyKind, String) = layer == .letters ? (.layerSwitch(.numbers), "123") : (.layerSwitch(.letters), language.lettersKeyLabel)
         var lead: [(KeyKind, CGFloat, String)] = []
-        if showsGlobe { lead.append((.globe, small, "globe")) }
         lead.append((pageKey.0, small, pageKey.1))
+        if showsEmoji { lead.append((.emoji, small, "emoji")) }
+        if showsGlobe { lead.append((.globe, small * 0.8, "globe")) }
         lead.append((.hex, small, "hex"))
         // Apple's docked web search row is its text row, `.` staying on row 3 (iPad mini, iOS 27.2).
         var trail = field == .webSearch ? [] : field.keysRightOfSpace(width: lw)
-        trail.append(showsEmoji && layer == .letters ? (.emoji, wide, "emoji") : (pageKey.0, wide, pageKey.1))
+        trail.append((pageKey.0, wide, pageKey.1))
         trail.append((.dismiss, wide, "dismiss"))
         x = left
         for (kind, w, label) in lead { add(kind, 3, x, w, label); x += w + g }
@@ -149,7 +152,7 @@ extension KeyboardLayout {
                 let x0 = i == 0 ? 0 : (rowKeys[i - 1].frame.maxX + item.frame.minX) / 2
                 let x1 = i == rowKeys.count - 1 ? width : (item.frame.maxX + rowKeys[i + 1].frame.minX) / 2
                 var hit = CGRect(x: x0, y: y0, width: x1 - x0, height: y1 - y0)
-                if item.kind == .emoji {
+                if item.kind == .emoji && !showsGlobe {
                     hit = CGRect(x: item.frame.minX + 6, y: item.frame.minY + 7.5, width: item.frame.width - 12, height: y1 - item.frame.minY - 7.5)
                 }
                 keys.append(KeyboardKey(kind: item.kind, row: row, frame: item.frame, hitFrame: hit, label: item.label, shifted: item.shifted))

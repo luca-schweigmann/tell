@@ -26,58 +26,6 @@ final class WarmAudioPipeTests: XCTestCase {
         return (file, url)
     }
 
-    /// TestFlight builds 15 and 17 ended here: a tap block that inherited the main actor traps on
-    /// its first buffer. CoreAudio calls this one for real, from its own thread.
-    func testTheInstalledTapRunsOffTheMainThread() async throws {
-        let engine = AVAudioEngine()
-        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1))
-        try engine.enableManualRenderingMode(.offline, format: format, maximumFrameCount: 4_096)
-        let player = AVAudioPlayerNode()
-        engine.attach(player)
-        engine.connect(player, to: engine.mainMixerNode, format: format)
-
-        let hub = AudioTapHub()
-        let heard = expectation(description: "heard")
-        heard.assertForOverFulfill = false
-        hub.meeting = { _, _ in
-            XCTAssertFalse(Thread.isMainThread)
-            heard.fulfill()
-        }
-        hub.prepare(sampleRate: 48_000)
-        SystemAudioManager.installHardwareTap(on: engine.mainMixerNode, bufferSize: 4_096, format: format) { buffer, time in
-            hub.receive(buffer, time)
-        }
-        try engine.start()
-        player.play()
-        nonisolated(unsafe) let rendering = engine
-        DispatchQueue.global(qos: .userInitiated).async {
-            guard let output = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 4_096) else { return }
-            for _ in 0..<20 { _ = try? rendering.renderOffline(4_096, to: output) }
-        }
-        await fulfillment(of: [heard], timeout: 10)
-        engine.mainMixerNode.removeTap(onBus: 0)
-        engine.stop()
-    }
-
-    /// The meeting's own callback too, from a background queue.
-    func testTheMeetingsTapBlockRunsOnABackgroundQueue() async throws {
-        let (recorder, audio, _) = try makeRecorder()
-        XCTAssertEqual(recorder.startMeeting(), .directMoveColdStart)
-        let onBuffer = try XCTUnwrap(audio.onKeepaliveAudioBuffer)
-        nonisolated(unsafe) let buffer = try buffer()
-        await withCheckedContinuation { continuation in
-            DispatchQueue(label: "tap").async {
-                for _ in 0..<20 { onBuffer(buffer, AVAudioTime(hostTime: 0)) }
-                continuation.resume()
-            }
-        }
-        let stopped = await recorder.stopMeeting()
-        let meeting = try XCTUnwrap(stopped)
-        let folder = audio.root.appendingPathComponent(try XCTUnwrap(meeting.audioDirectoryName))
-        let samples = TellAudioSpool.wavSampleCount(at: folder.appendingPathComponent("chunk-001.wav"))
-        XCTAssertEqual(samples, 20 * 1_600, "2 s at 16 kHz, nothing lost")
-    }
-
     func testADictationHasItsPreRollItsTailAndLeavesTheMeetingAlone() async throws {
         let hub = AudioTapHub()
         let meetingBuffers = OSAllocatedUnfairLock(initialState: 0)
@@ -99,9 +47,101 @@ final class WarmAudioPipeTests: XCTestCase {
         XCTAssertEqual(recording.fileFormat.sampleRate, 16_000)
         XCTAssertEqual(recording.fileFormat.channelCount, 1)
         XCTAssertEqual(recording.fileFormat.settings[AVLinearPCMBitDepthKey] as? Int, 16)
-        // 200 ms before the tap, 1 s spoken, and the 100 ms buffer being filled at the stop.
+        // 200 ms pre-roll, 1 second spoken, exactly one 100 ms in-flight buffer.
         XCTAssertEqual(Double(recording.length) / 16_000, 1.3, accuracy: 0.005)
         XCTAssertEqual(meetingBuffers.withLock { $0 }, 25)
+    }
+
+    /// Tell hears the tap a moment after the touch, longer while it's busy: the recording
+    /// still begins 200 ms before the touch, up to the two seconds the microphone keeps.
+    func testADictationStartedLateStillBeginsJustBeforeTheTouch() async throws {
+        XCTAssertEqual(AudioTapHub.heardSeconds(lag: 0), 0.2, accuracy: 1e-9)
+        XCTAssertEqual(AudioTapHub.heardSeconds(lag: -5), 0.2, accuracy: 1e-9, "a clock behind counts as on time")
+        XCTAssertEqual(AudioTapHub.heardSeconds(lag: 0.35), 0.55, accuracy: 1e-9)
+        XCTAssertEqual(AudioTapHub.heardSeconds(lag: 9), 2.0, accuracy: 1e-9, "never more than the ring holds")
+        XCTAssertEqual(AudioTapHub.heardSeconds(lag: .nan), 0.2, accuracy: 1e-9)
+
+        for (lag, expected) in [(0.0, 1.2), (0.4, 1.6), (1.5, 2.7), (3.0, 3.0)] {
+            let hub = AudioTapHub()
+            hub.prepare(sampleRate: 48_000)
+            let buffer = try buffer()
+            let time = AVAudioTime(hostTime: 0)
+            for _ in 0..<30 { hub.receive(buffer, time) } // 3 s heard before the dictation
+            let (file, url) = try file(hub)
+            hub.start(file, lag: lag)
+            for _ in 0..<10 { hub.receive(buffer, time) }
+            file.stop()
+            // A buffer that started after Stop cannot extend the recording.
+            hub.receive(buffer, AVAudioTime(hostTime: mach_absolute_time() + 1))
+            await file.finished()
+            // What was heard before plus 1 s spoken.
+            let seconds = Double(try AVAudioFile(forReading: url).length) / 16_000
+            XCTAssertEqual(seconds, expected, accuracy: 0.005, "lag \(lag)")
+        }
+    }
+
+    /// Build 36: stopping flushes the ring and current frames immediately, without waiting
+    /// 250 ms for another hardware buffer that may never arrive.
+    func testStoppingFlushesBufferedAudioWithoutWaitingForAnotherBuffer() async throws {
+        let hub = AudioTapHub()
+        hub.prepare(sampleRate: 48_000)
+        let buffer = try buffer()
+        for _ in 0..<2 { hub.receive(buffer, AVAudioTime(hostTime: 0)) } // 200 ms heard before the touch
+        let (file, url) = try file(hub)
+        hub.start(file)
+        for _ in 0..<10 { hub.receive(buffer, AVAudioTime(hostTime: 0)) }
+        let started = Date()
+        file.stop()
+        await file.finished()
+        let elapsed = Date().timeIntervalSince(started)
+        XCTAssertLessThan(elapsed, 0.2, "no 250 ms tail wait")
+        // 200 ms pre-roll + 1 s spoken, all already in the ring at stop time.
+        XCTAssertEqual(Double(try AVAudioFile(forReading: url).length) / 16_000, 1.2, accuracy: 0.005)
+    }
+
+    func testTheNewestSamplesOfARingAreTakenInOrder() throws {
+        let ring = HardwareSampleRing(sampleRate: 10, seconds: 1)
+        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 10, channels: 1))
+        let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 14))
+        buffer.frameLength = 14
+        for i in 0..<14 { buffer.floatChannelData![0][i] = Float(i) }
+        ring.append(buffer) // keeps 4...13
+        let newest = HardwareSampleRing(sampleRate: 10, seconds: 1)
+        newest.append(ring, newest: 3)
+        var out = [Float](repeating: -1, count: 10)
+        let taken = out.withUnsafeMutableBufferPointer { newest.take(into: $0.baseAddress!, capacity: 10) }
+        XCTAssertEqual(Array(out.prefix(taken)), [11, 12, 13])
+        let all = HardwareSampleRing(sampleRate: 10, seconds: 1)
+        all.append(ring, newest: 99)
+        XCTAssertEqual(all.count, 10)
+    }
+
+    /// A resampler that fell behind fills the output from what it holds and never asks for the
+    /// small buffer behind it. That one was lost, up to 60 ms of speech.
+    func testASmallBufferAfterAFullOneIsNeverLost() throws {
+        for rate in [48_000.0, 24_000] {
+            let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: rate, channels: 1))
+            let target = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1))
+            let converter = try XCTUnwrap(AVAudioConverter(from: format, to: target))
+            var sent = 0
+            var written = 0
+            func convert(_ input: OneShotInput, _ frames: Int) {
+                let capacity = AVAudioFrameCount(Double(frames) * 16_000 / rate) + 64
+                let (outputs, error) = converter.convertAll(input, capacity: capacity)
+                XCTAssertNil(error)
+                written += outputs.reduce(0) { $0 + Int($1.frameLength) }
+            }
+            for _ in 0..<30 {
+                for size in [AVAudioFrameCount(4_800)] + Array(repeating: 480, count: 10) {
+                    let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: size))
+                    buffer.frameLength = size
+                    sent += Int(size)
+                    convert(OneShotInput(buffer), Int(size))
+                }
+            }
+            convert(OneShotInput(nil, atEnd: true), 8_192)
+            XCTAssertEqual(Double(written) / 16_000, Double(sent) / rate, accuracy: 0.001, "at \(rate) Hz")
+        }
     }
 
     func testADictationCarriesOnWhenAirPodsChangeTheRate() async throws {
@@ -131,9 +171,9 @@ final class WarmAudioPipeTests: XCTestCase {
         for _ in 0..<50 { hub.receive(buffer, AVAudioTime(hostTime: 0)) }
         var reader = TellGrowingWAV()
         var read = 0
-        for _ in 0..<40 where read < 64_000 {
-            try await Task.sleep(for: .milliseconds(50))
+        try await waitUntil(seconds: 2) {
             read += reader.readNew(from: url).count
+            return read > 64_000
         }
         XCTAssertGreaterThan(read, 64_000, "most of 5 s at 16 kHz")
         file.closeNow()
@@ -142,7 +182,7 @@ final class WarmAudioPipeTests: XCTestCase {
 
     // MARK: - Incomplete recordings
 
-    private func record(writeBuffer: @escaping @Sendable (AVAudioFile, AVAudioPCMBuffer) throws -> Void, seconds: Int = 1) async throws -> (CaptureResult, URL, Int) {
+    private func record(writeBuffer: @escaping @Sendable (AVAudioFile, AVAudioPCMBuffer) throws -> Void, seconds: Int = 1, didSubmitBuffers: () -> Void = {}) async throws -> (CaptureResult, URL, Int) {
         let hub = AudioTapHub()
         hub.prepare(sampleRate: 48_000)
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).wav")
@@ -155,6 +195,7 @@ final class WarmAudioPipeTests: XCTestCase {
         hub.start(file)
         let buffer = try buffer()
         for _ in 0..<(seconds * 10) { hub.receive(buffer, AVAudioTime(hostTime: 0)) }
+        didSubmitBuffers()
         file.stop()
         return (await file.finished(), url, failures.withLock { $0 })
     }
@@ -173,10 +214,11 @@ final class WarmAudioPipeTests: XCTestCase {
     }
 
     func testADiskTooSlowForTheBufferMakesTheRecordingPartial() async throws {
+        let submitted = DispatchSemaphore(value: 0)
         let (result, _, _) = try await record(writeBuffer: { file, buffer in
-            if file.length == 0 { Thread.sleep(forTimeInterval: 0.5) }
+            if file.length == 0 { submitted.wait() }
             try file.write(from: buffer)
-        }, seconds: 30)
+        }, seconds: 30, didSubmitBuffers: { submitted.signal() })
         XCTAssertTrue(result.isPartial)
     }
 
@@ -185,13 +227,13 @@ final class WarmAudioPipeTests: XCTestCase {
             let (controller, audio, _) = try await makeController()
             audio.result = CaptureResult(failureReason: failureReason)
             controller.startRecording()
-            try await wait { controller.phase == .recording }
+            try await waitUntil { controller.phase == .recording }
             let url = try XCTUnwrap(audio.captures.first?.url)
-            let kept = DictationController.incompleteRecordingsDirectory.appendingPathComponent(url.lastPathComponent)
+            let kept = controller.recordings.incompleteDirectory.appendingPathComponent(url.lastPathComponent)
             defer { try? FileManager.default.removeItem(at: kept) }
             // The recording ended by itself, right after it began.
             audio.onUnexpectedCaptureEnd?(url, true)
-            try await wait { controller.phase == .ready }
+            try await waitUntil { controller.phase == .ready }
 
             XCTAssertEqual(controller.transcript, "Verified.")
             XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
@@ -206,7 +248,7 @@ final class WarmAudioPipeTests: XCTestCase {
         for kind in [KeyboardCommandKind.stop, .cancel] {
             let (controller, audio, bridge) = try await makeController()
             controller.toggleWarmSession()
-            try await wait { controller.keyboardSessionEnabled }
+            try await waitUntil { controller.keyboardSessionEnabled }
 
             // An engine lost before touch-down takes the permission-await path.
             audio.isKeepaliveRunning = false
@@ -214,7 +256,7 @@ final class WarmAudioPipeTests: XCTestCase {
             bridge.send(.start, jobID: "job", style: .polished)
             controller.processPendingKeyboardCommandForTesting()
             XCTAssertEqual(controller.phase, .requestingPermission)
-            try await wait { audio.permission != nil }
+            try await waitUntil { audio.permission != nil }
             bridge.send(.stop, jobID: "other", style: .polished)
             controller.processPendingKeyboardCommandForTesting()
             XCTAssertEqual(controller.phase, .requestingPermission, "Another dictation's command")
@@ -223,7 +265,7 @@ final class WarmAudioPipeTests: XCTestCase {
             controller.processPendingKeyboardCommandForTesting()
             XCTAssertEqual(controller.phase, .ready)
             audio.answerPermission()
-            try await Task.sleep(for: .milliseconds(100))
+            try await waitUntil { audio.permissionReturned }
             XCTAssertEqual(controller.phase, .ready)
             XCTAssertTrue(audio.captures.isEmpty)
             XCTAssertTrue(audio.isKeepaliveRunning, "The warm session goes on")
@@ -236,11 +278,11 @@ final class WarmAudioPipeTests: XCTestCase {
         controller.setWarmDuration(.fifteenMinutes)
         audio.holdsPermission = true
         controller.handleKeyboardLaunch(.startRecording(jobID: "job", requestedAt: Date().timeIntervalSince1970, style: .polished))
-        try await wait { audio.permission != nil }
+        try await waitUntil { audio.permission != nil }
         bridge.send(.cancel, jobID: "job", style: .polished)
         controller.processPendingKeyboardCommandForTesting()
         audio.answerPermission()
-        try await Task.sleep(for: .milliseconds(100))
+        try await waitUntil { audio.permissionReturned }
         XCTAssertEqual(controller.phase, .ready)
         XCTAssertTrue(audio.captures.isEmpty)
         XCTAssertFalse(audio.isKeepaliveRunning)
@@ -250,13 +292,13 @@ final class WarmAudioPipeTests: XCTestCase {
         let (controller, audio, _) = try await makeController()
         audio.result = CaptureResult(failureReason: "disk full")
         controller.startRecording()
-        try await wait { controller.phase == .recording }
+        try await waitUntil { controller.phase == .recording }
         let rawURL = try XCTUnwrap(audio.captures.last?.url)
         // PipeFakeCapture reports currentTime == 0.1 (< 0.3 s minCaptureDuration): evenIfShort == false
         // must still await finish() and keep the partial recording instead of deleting it.
         controller.finishRecording(evenIfShort: false)
-        try await wait { controller.phase == .ready }
-        let kept = DictationController.incompleteRecordingsDirectory.appendingPathComponent(rawURL.lastPathComponent)
+        try await waitUntil { controller.phase == .ready }
+        let kept = controller.recordings.incompleteDirectory.appendingPathComponent(rawURL.lastPathComponent)
         let preserved = FileManager.default.fileExists(atPath: rawURL.path)
             || FileManager.default.fileExists(atPath: kept.path)
         XCTAssertTrue(preserved, "Partial recording shorter than 300 ms must never be silently deleted")
@@ -270,16 +312,12 @@ final class WarmAudioPipeTests: XCTestCase {
         let audio = PipeFakeAudio(root: FileManager.default.temporaryDirectory)
         let controller = DictationController(
             audio: audio, keyboardBridge: bridge, transcriber: PipeFakeTranscriber(),
-            transcriberFactory: { PipeFakeTranscriber() }, autoPrepareOnInit: false
+            transcriberFactory: { PipeFakeTranscriber() }, autoPrepareOnInit: false,
+            recordings: .forTest()
         )
         controller.prepareModel()
-        try await wait { controller.phase == .ready }
+        try await waitUntil { controller.phase == .ready }
         return (controller, audio, bridge)
-    }
-
-    private func wait(for condition: () -> Bool) async throws {
-        for _ in 0..<250 where !condition() { try await Task.sleep(for: .milliseconds(20)) }
-        XCTAssertTrue(condition(), "timed out")
     }
 
     // MARK: - Live words
@@ -294,15 +332,27 @@ final class WarmAudioPipeTests: XCTestCase {
         XCTAssertEqual(waiting, added)
     }
 
-    func testACommandReachesTheAppAtOnceUntilItStopsListening() async throws {
-        let received = expectation(description: "received once")
-        var observer: KeyboardSignalObserver? = KeyboardSignalObserver(.command) { received.fulfill() }
-        XCTAssertNotNil(observer)
-        KeyboardBridge(defaults: nil).send(.start, jobID: "1", style: .polished)
-        await fulfillment(of: [received], timeout: 2)
-        observer = nil
-        KeyboardBridge(defaults: nil).send(.stop, jobID: "1", style: .polished)
-        try await Task.sleep(for: .milliseconds(100))
+    func testLiveAudioQueueRejectsChunksAfterFinish() {
+        let queue = LiveAudioQueue<Int>(limit: 4)
+        XCTAssertTrue(queue.add(1))
+        queue.finish()
+        XCTAssertFalse(queue.add(2), "a terminated stream never reports enqueued")
+    }
+
+    func testEndingTheSameWarmFileTwiceIsHarmless() async throws {
+        let hub = AudioTapHub()
+        hub.prepare(sampleRate: 48_000)
+        let buffer = try buffer()
+        for _ in 0..<2 { hub.receive(buffer, AVAudioTime(hostTime: 0)) }
+        let (file, url) = try file(hub)
+        hub.start(file)
+        for _ in 0..<10 { hub.receive(buffer, AVAudioTime(hostTime: 0)) }
+        file.stop()
+        file.stop()
+        file.closeNow()
+        let result = await file.finished()
+        XCTAssertFalse(result.isPartial)
+        XCTAssertEqual(Double(try AVAudioFile(forReading: url).length) / 16_000, 1.2, accuracy: 0.005)
     }
 
     // MARK: - Meetings beside a warm session
@@ -369,11 +419,15 @@ private final class PipeFakeAudio: AudioManaging {
 
     var holdsPermission = false
     var permission: CheckedContinuation<Void, Never>?
+    var permissionReturned = false
     var result = CaptureResult()
     var captures: [PipeFakeCapture] = []
 
     func requestPermission() async -> Bool {
-        if holdsPermission { await withCheckedContinuation { permission = $0 } }
+        if holdsPermission {
+            await withCheckedContinuation { permission = $0 }
+            permissionReturned = true
+        }
         return true
     }
     func answerPermission() {

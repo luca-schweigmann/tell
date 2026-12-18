@@ -522,6 +522,7 @@ enum TellCLI {
             boolKey("expressive-voice", "Energie und Dehnung aus der Stimme übernehmen", \.expressiveVoice),
             boolKey("vocabulary-boost", "Fachbegriffe genauer erkennen", \.vocabularyBoost),
             boolKey("incognito", "Kein Verlauf, keine Audio-Dateien", \.incognitoMode),
+            boolKey("leave-dictation-out-of-meetings", "Diktate nicht in der Meeting-Mikrofonspur mitschreiben", \.leaveDictationOutOfMeetings),
             boolKey("arrow-shot", "Experiment: Pfeil schießt an die Einfügestelle", \.arrowShot),
             boolKey("shift-sends", "Shift beim Stoppen fügt ein und drückt Enter", \.triggers.shiftSends),
             boolKey("enter-sends", "Return während der Aufnahme stoppt und sendet", \.triggers.enterSends),

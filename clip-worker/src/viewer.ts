@@ -74,7 +74,7 @@ export const FALLBACK_POSTER =
   "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 9'%3E%3Crect width='16' height='9' fill='%2314161D'/%3E%3C/svg%3E";
 
 /**
- * TellMark: the Variante A app icon (Vermilion & Obsidian) as a 64×64 px continuous squircle, shown at
+ * TellMark: the small Variante C drawing (Glanzlicht) as a transparent 64×64 px image, shown at
  * 20 CSS px (3.2× pixels, crisp on retina). Inline data: URI, so zero extra requests; the CSP allows
  * `img-src 'self' data:`. Regenerate with `swift clip-worker/scripts/gen-tell-mark.swift`.
  * Decorative: the link text next to it already says "Tell", so alt="" keeps screen readers quiet.

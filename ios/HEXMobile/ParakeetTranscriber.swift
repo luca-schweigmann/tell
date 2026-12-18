@@ -1,4 +1,4 @@
-import FluidAudio
+import TellShared
 import Foundation
 
 struct ModelPreparationProgress: Sendable {
@@ -22,6 +22,8 @@ protocol LocalTranscribing: Actor {
 
     /// Loads what the next `transcribe` needs, once prepared.
     func prewarm() async
+    /// Frees what `prepare` loaded, while Tell is idle; the next use loads it again.
+    func unload() async
     func transcribe(_ audioURL: URL) async throws -> String
     func transcribe(_ audioURL: URL, vocabulary: [String]) async throws -> String
 }
@@ -33,6 +35,8 @@ extension LocalTranscribing {
     var languageIdentifier: String { "en-US" }
 
     func prewarm() async {}
+
+    func unload() async {}
 
     /// Engines without a recognition hint ignore the list and transcribe exactly as before.
     nonisolated func transcribe(_ audioURL: URL, vocabulary: [String]) async throws -> String {
@@ -228,9 +232,9 @@ actor ParakeetTranscriber: LocalTranscribing {
             audioURL,
             decoderState: &decoderState
         )
-        let text = result.text.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines)
+        let text = await SpeechCheck.heard(result.text.trimmingCharacters(in: .whitespacesAndNewlines), in: audioURL)
         guard !text.isEmpty else {
-            throw TranscriberError.emptyTranscript
+            throw await SpeechCheck.emptyError(TranscriberError.emptyTranscript, for: audioURL)
         }
         return text
     }

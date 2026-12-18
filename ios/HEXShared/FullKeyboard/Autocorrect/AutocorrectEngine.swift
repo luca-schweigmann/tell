@@ -40,6 +40,8 @@ final class LearnedWordsStore {
     nonisolated static let scopedPrefix = defaultsKey + "."
     static let maxWords = 2_000
     static let maxBytes = 64 * 1024
+    /// How often a non-forced refresh may read `erasedAt` from the App Group.
+    static let erasedAtCheckInterval: TimeInterval = 2
 
     private let defaults: UserDefaults?
     /// The language this list belongs to (`Learn each language separately`); nil is the
@@ -48,17 +50,27 @@ final class LearnedWordsStore {
     private var storage: [String] = []
     private var wordSet: Set<String> = []
     private var sessionKeepCounts: [String: Int] = [:]
-    private var loadedAt = Date().timeIntervalSince1970
+    private let now: () -> TimeInterval
+    private var loadedAt: TimeInterval
+    private var lastErasedCheck: TimeInterval
 
-    init(defaults: UserDefaults? = UserDefaults(suiteName: KeyboardBridge.appGroup), language: String? = nil) {
+    init(
+        defaults: UserDefaults? = FullKeyboardSettings.sharedGroupDefaults,
+        language: String? = nil,
+        now: @escaping () -> TimeInterval = { Date().timeIntervalSince1970 }
+    ) {
         self.defaults = defaults
         self.language = language
+        self.now = now
+        let time = now()
+        loadedAt = time
+        lastErasedCheck = time
         load()
     }
 
     /// This list's words for one language, made on first use and seeded from the shared list.
     func scoped(to language: String) -> LearnedWordsStore {
-        LearnedWordsStore(defaults: defaults, language: language)
+        LearnedWordsStore(defaults: defaults, language: language, now: now)
     }
 
     nonisolated static func key(for language: String) -> String {
@@ -75,18 +87,23 @@ final class LearnedWordsStore {
     }
 
     var words: [String] {
-        dropIfErased()
+        refreshIfErased(force: true)
         return storage
     }
 
+    /// Hot-path lookup: an O(1) set read in memory, never a `UserDefaults` round trip.
     func contains(_ word: String) -> Bool {
-        dropIfErased()
-        return wordSet.contains(word.lowercased())
+        wordSet.contains(word.lowercased())
+    }
+
+    /// Case-sensitive membership for callers comparing exact spellings, also in-memory.
+    func containsExact(_ word: String) -> Bool {
+        wordSet.contains(word)
     }
 
     /// Records an explicit keep (via `"quoted"` chip or Backspace-revert). Two keeps persist the word.
     func recordExplicitKeep(_ raw: String) {
-        dropIfErased()
+        refreshIfErased(force: true)
         let key = raw.lowercased()
         guard key.count >= 2, key.count <= 40 else { return }
         let count = (sessionKeepCounts[key] ?? 0) + 1
@@ -97,7 +114,7 @@ final class LearnedWordsStore {
     }
 
     func learn(_ raw: String) {
-        dropIfErased()
+        refreshIfErased(force: true)
         let key = raw.lowercased()
         guard !key.isEmpty, !wordSet.contains(key) else { return }
         storage.append(key)
@@ -109,7 +126,13 @@ final class LearnedWordsStore {
         save()
     }
 
-    private func dropIfErased() {
+    /// Checks the App Group for "Delete what Hex learned" (`erasedAt`) and drops what this
+    /// instance still holds if another process erased it. Non-forced calls read at most once
+    /// per `erasedAtCheckInterval`; the keyboard calls this on settings sync.
+    func refreshIfErased(force: Bool = false) {
+        let time = now()
+        guard force || time - lastErasedCheck >= Self.erasedAtCheckInterval else { return }
+        lastErasedCheck = time
         let erasedAt = TypingJournalSettings(defaults: defaults).erasedAt
         guard erasedAt > loadedAt else { return }
         storage = []
@@ -571,6 +594,13 @@ final class AutocorrectEngine {
         // The partner never learns this keep itself; it only drops its copy of your words.
         partner?.suppressedInSession.insert(word.lowercased())
         partner?.userWordsRevision += 1
+    }
+
+    /// Drops learned word lists still held from before "Delete what Hex learned" ran elsewhere.
+    func refreshLearnedWordsIfErased(force: Bool = false) {
+        sharedLearnedWords.refreshIfErased(force: force)
+        if learnedWords !== sharedLearnedWords { learnedWords.refreshIfErased(force: force) }
+        partner?.refreshLearnedWordsIfErased(force: force)
     }
 
     // MARK: - Token inspection
@@ -1221,7 +1251,7 @@ final class AutocorrectEngine {
     /// common word ("Will", "World") stays lowercase mid-sentence either way.
     func isOwnSpelling(_ word: String) -> Bool {
         lexiconShortcuts.values.contains(word)
-            || ((lexiconTerms.contains(word) || learning.typos.values.contains(word) || learnedWords.words.contains(word))
+            || ((lexiconTerms.contains(word) || learning.typos.values.contains(word) || learnedWords.containsExact(word))
                 && withoutStrayCapital(word, typed: "") == word)
     }
 

@@ -23,9 +23,8 @@ extension FullKeyboardEngine {
         var hasSlid = false
         /// True once a spacebar press is held `trackpadHoldDelay` (`holdSpace`).
         var isTrackpad = false
-        /// True once a spacebar press slides before its hold (`holdSpace`) while it switches
-        /// language: letting go far enough along switches instead of typing a space.
-        var isLanguageSwipe = false
+        /// A swipe is decided on lift only. Overlapping fingers always mean typing.
+        var allowsLanguageSwipe = false
         /// The trackpad finger's last few moves, for its speed (`TrackpadCursor.speed(along:)`).
         var trackpadPath: [TrackpadCursor.Sample] = []
         /// The text the trackpad moves the cursor through (`TrackpadCursor.State`).
@@ -35,6 +34,8 @@ extension FullKeyboardEngine {
         /// True when the likelier next letter claimed this touch from the key under it; a
         /// small move then keeps it rather than sliding back (`letterReach`).
         var claimed = false
+        /// When the finger went down (UIKit timestamp, or the test clock), so a space swipe can require a quick path.
+        var startedAt: TimeInterval = 0
         /// Where the finger went down, before a strip touch moved onto row 1 (Adaptive touch).
         var downPoint: CGPoint = .zero
         /// A docked iPad key pulled down (`KeyboardFlicks`): how far its character has come, 0 to 1;
@@ -46,13 +47,6 @@ extension FullKeyboardEngine {
     /// go back to), and shift.
     static func slidesToType(_ touch: ActiveTouch) -> Bool {
         touch.returnLayer != nil || touch.key.kind == .shift
-    }
-
-    /// A language swipe's direction, or nil when it was too short or more up than along.
-    static func languageSwipeStep(from start: CGPoint, to end: CGPoint) -> Int? {
-        let dx = end.x - start.x
-        guard abs(dx) >= languageSwipeDistance, abs(dx) >= abs(end.y - start.y) else { return nil }
-        return dx < 0 ? 1 : -1
     }
 
     /// How far `point` is from `rect`: zero inside it.

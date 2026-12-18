@@ -7,6 +7,7 @@ pub mod config;
 pub mod context;
 #[cfg(unix)]
 pub mod daemon;
+pub mod fingerprint;
 pub mod fsutil;
 pub mod glossary;
 pub mod history;

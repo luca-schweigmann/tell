@@ -11,6 +11,9 @@ if TellCLI.isInvocation(args) {
     exit(MainActor.assumeIsolated { TellCLI.main(args) })
 }
 #if DEBUG || TELL_DEV
+#if DEBUG
+if Bundle.main.bundleIdentifier == "dev.tell.GlassProduct" { GlassLab.run() }
+#endif
 DevCommands.run(args)
 #endif
 

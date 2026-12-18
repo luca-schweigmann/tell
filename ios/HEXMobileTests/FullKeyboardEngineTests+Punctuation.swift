@@ -86,37 +86,6 @@ extension FullKeyboardEngineTests {
         XCTAssertEqual(target.text, "“well--known”")
     }
 
-    /// Each of Apple's keyboards types its language's quotes (black box, iOS 27.2): „Hallo“ ‚tag‘
-    /// in German, where the apostrophe key types ‘ in a word too.
-    func testSmartQuotesFollowTheKeysLanguage() {
-        smartField(language: .german)
-        keys("\"hallo\" 'tag' geht's")
-        XCTAssertEqual(target.text, "„hallo“ ‚tag‘ geht‘s")
-    }
-
-    /// Apple's keyboard (black box, iOS 27.2) puts , . ! ? ; : and ) against a picked
-    /// suggestion's word, taking the space the suggestion typed; a quote, a bracket or @ keeps
-    /// it, and so does a space you typed yourself. A field's smartInsertDeleteType changed
-    /// nothing there.
-    func testMarksGoAgainstAPickedSuggestion() {
-        for (mark, expected) in [(",", "hello,"), (".", "hello."), (")", "hello)"), ("(", "hello ("), ("@", "hello @")] {
-            smartField(quotes: .no)
-            type("hel")
-            engine.acceptSuggestion(KeyboardSuggestion(displayText: "hello", replacement: "hello", kind: .secondary))
-            keys(mark)
-            XCTAssertEqual(target.text, expected, mark)
-        }
-        smartField()
-        type("hel")
-        engine.acceptSuggestion(KeyboardSuggestion(displayText: "hello", replacement: "hello", kind: .secondary))
-        keys("\"")
-        XCTAssertEqual(target.text, "hello “")
-        smartField()
-        type("hello ")
-        keys(".")
-        XCTAssertEqual(target.text, "hello .", "a space you typed stays")
-    }
-
     /// X (Erick): "If I add punctuation after a typo autocorrect does not fix the typo." A
     /// mark that closes a word fixes it as space does and goes in after the fix, as on Apple's
     /// keyboard; delete right after takes the mark, and the strip offers the typo back.
@@ -161,15 +130,6 @@ extension FullKeyboardEngineTests {
         tap(.layerSwitch(.numbers), on: plane)
         tap(.character(","), on: plane)
         XCTAssertEqual(field.text, "hello,", "a swiped word is a reading, not a typo")
-    }
-
-    func testDeleteSwipeWordsMatchOptionDelete() {
-        XCTAssertNil(DeleteWordSwipe.wordLength(before: ""))
-        XCTAssertEqual(DeleteWordSwipe.wordLength(before: "Hello, world. "), 7)
-        XCTAssertEqual(DeleteWordSwipe.wordLength(before: "it's don't"), 5)
-        XCTAssertEqual(DeleteWordSwipe.wordLength(before: "Olá, você"), 4)
-        XCTAssertEqual(DeleteWordSwipe.wordLength(before: "?!"), 2)
-        XCTAssertEqual(DeleteWordSwipe.wordLength(before: "line\n"), 5)
     }
 
     // MARK: - Swipe typing

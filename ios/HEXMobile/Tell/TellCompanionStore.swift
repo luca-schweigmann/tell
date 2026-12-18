@@ -1,8 +1,6 @@
 import Foundation
 import Observation
-import TellCore
-import TellMeetings
-import TellSync
+import TellShared
 import UIKit
 
 /// Central companion store for Tell iOS Build 13:
@@ -24,7 +22,11 @@ final class TellCompanionStore {
     private(set) var searchRevision = 0
 
     var history: [TellHistoryEntry] = [] {
-        didSet { regroupHistory(); searchRevision &+= 1 }
+        didSet {
+            regroupHistory()
+            searchRevision &+= 1
+            publishRecentDictationsIfNeeded()
+        }
     }
     /// `history` by day, made only when `history` or the day changes (never per frame in `TellVerlaufView.body`).
     private(set) var historyGroups: [TellDayGroup<TellHistoryEntry>] = []
@@ -33,11 +35,22 @@ final class TellCompanionStore {
     /// The clock the day titles follow (tests move it past midnight).
     @ObservationIgnored var now: () -> Date = Date.init
     @ObservationIgnored nonisolated(unsafe) private var dayChangeObservers: [NSObjectProtocol] = []
-    var meetings: [TellMeeting] = [] { didSet { searchRevision &+= 1 } }
+    var meetings: [TellMeeting] = [] {
+        didSet {
+            meetingLookup = Dictionary(meetings.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
+            searchRevision &+= 1
+        }
+    }
+    /// Meeting lookup by ID for detail views and sync (O(1) instead of scanning the whole list
+    /// on every `body` access).
+    @ObservationIgnored private var meetingLookup: [String: TellMeeting] = [:]
     var glossary: TellGlossary = TellGlossary() { didSet { searchRevision &+= 1 } }
     var snippets: TellSnippetBook = TellSnippetBook() { didSet { searchRevision &+= 1 } }
     /// Set to `true` during `--snap-state build13-*` so demo fixtures never overwrite user files.
     private(set) var isSnapshotFixture = false
+    /// Mirrors the newest three dictations into the App Group for the keyboard's long-press
+    /// history. Unit tests turn this off so they never write the real App Group defaults.
+    @ObservationIgnored private var publishesRecentDictations = true
     /// Meetings being summarized right now.
     private(set) var summarizingMeetingIDs: Set<String> = []
 
@@ -96,6 +109,7 @@ final class TellCompanionStore {
             isTesting ? TellMeetingSummarizer(enricher: ExtractiveEnricher()) : TellMeetingSummarizer()
         }
 
+        publishesRecentDictations = !isTesting
         if !isTesting {
             reloadAll()
         }
@@ -109,6 +123,11 @@ final class TellCompanionStore {
 
     deinit {
         for observer in dayChangeObservers { NotificationCenter.default.removeObserver(observer) }
+    }
+
+    private func publishRecentDictationsIfNeeded() {
+        guard publishesRecentDictations, !isSnapshotFixture else { return }
+        KeyboardRecentDictations.publish(history)
     }
 
     private func regroupHistory() {
@@ -125,6 +144,10 @@ final class TellCompanionStore {
 
     var words: [TellWordEntry] {
         TellWordEntry.list(glossary)
+    }
+
+    func meeting(id: String) -> TellMeeting? {
+        meetingLookup[id] ?? meetings.first { $0.id == id }
     }
 
     func reloadAll() {
@@ -148,7 +171,12 @@ final class TellCompanionStore {
         // A copy that belongs to a `Lokal` meeting, or one the Mac removed, leaves the syncable file right away.
         if standardMeetings == .loaded, meetings.filter({ !$0.isLocalOnly }).count != rawStandard.count { persistMeetings() }
         retryPendingFolderDeletions()
-        glossary = glossaryStore.load()
+        let storedGlossary = glossaryStore.load()
+        // Words the keyboard added on its own join the glossary first, so the mirror below never drops them.
+        glossary = glossaryStore.adoptingKeyboardWords(storedGlossary)
+        if glossary != storedGlossary {
+            try? glossaryStore.save(glossary, defaults: glossaryStore.vocabularySuite.flatMap(UserDefaults.init(suiteName:)))
+        }
         // „Wörter“ a sync or an older build wrote reach dictation without waiting for a save.
         TellGlossaryStore.mirrorToCustomVocabulary(glossary)
         snippets = snippetStore.load()
@@ -212,6 +240,29 @@ final class TellCompanionStore {
             return false
         }
         return true
+    }
+
+    /// Changes the text of one Verlauf entry (a word fixed by tapping it). `false` when `history.json` could not be
+    /// read or written; the shown entry then stays as it was.
+    @discardableResult
+    func correctHistoryText(_ entry: TellHistoryEntry, to text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        if isSnapshotFixture {
+            guard let idx = history.firstIndex(where: { $0.id == entry.id }) else { return false }
+            history[idx].text = trimmed
+            return true
+        }
+        do {
+            var entries = try historyStore.loadForMutation()
+            guard let idx = entries.firstIndex(where: { $0.id == entry.id }) else { return false }
+            entries[idx].text = trimmed
+            try historyStore.save(entries)
+            history = entries
+            return true
+        } catch {
+            return false
+        }
     }
 
     func copyHistoryText(_ text: String) {
@@ -435,7 +486,7 @@ final class TellCompanionStore {
         case failed(String)
     }
 
-    static let summaryFailedMessage = "Die Zusammenfassung ist gerade nicht gelungen. Versuch es gleich noch einmal."
+    static let summaryFailedMessage = "Die Zusammenfassung ist gerade nicht gelungen. Versuche es gleich noch einmal."
     static let summarySaveFailedMessage = "Die Zusammenfassung ließ sich nicht sichern. Bitte freien Speicher prüfen."
 
     /// Writes structured notes for a meeting on this iPhone. Returns `false` when nothing was saved.
@@ -699,7 +750,7 @@ final class TellCompanionStore {
         if completed {
             meetings[idx].needsTranscription = false
         }
-        persistMeetings()
+        persistMeetingsSoon()
     }
 
     // MARK: - Sync Merge (Never touches Lokal meetings!)
@@ -1032,9 +1083,35 @@ final class TellCompanionStore {
         try? persistMeetingsThrowing()
     }
 
-    private func persistMeetingsThrowing() throws {
+    /// Non-blocking save for transcript edits/bursts: the meeting truth is already updated in
+    /// memory; the serial background writer encodes and atomically replaces the archive.
+    private func persistMeetingsSoon() {
         guard !isSnapshotFixture else { return }
-        let registryIsReadable = refreshLockRegistry() != nil && removedOnMacIDsReadable
+        do {
+            let flags = try prepareMeetingsForSave(refreshRegistry: false)
+            meetingStore.saveAllCoalesced(
+                meetings,
+                keepingLocalFile: flags.keepingLocalFile,
+                keepingPendingFile: flags.keepingPendingFile,
+                keepingUnloadedStandard: flags.keepingUnloadedStandard
+            )
+            noteLocalChange()
+        } catch {
+            // Best effort like `persistMeetings()`: memory keeps the edit and the next save retries.
+        }
+    }
+
+    private func prepareMeetingsForSave(refreshRegistry: Bool = true) throws -> (
+        keepingLocalFile: Bool,
+        keepingPendingFile: Bool,
+        keepingUnloadedStandard: Bool
+    ) {
+        let registryIsReadable: Bool
+        if refreshRegistry {
+            registryIsReadable = refreshLockRegistry() != nil && removedOnMacIDsReadable
+        } else {
+            registryIsReadable = lockedIDs != nil && removedOnMacIDsReadable
+        }
         // `meetings-standard.json` exists but couldn't be read: replacing it would lose what it holds.
         if registryIsReadable && standardMeetings != .loaded {
             throw TellMeetingStoreError.localStorageUnavailable
@@ -1051,13 +1128,43 @@ final class TellCompanionStore {
                 meetings = TellMeetingStore.resolvingDuplicates(restored.filter { !deletedMeetingIDs.contains($0.id) } + meetings)
             }
         }
+        return (localMeetings != .loaded, pendingLocalMeetings != .loaded, !registryIsReadable)
+    }
+
+    private func persistMeetingsThrowing() throws {
+        guard !isSnapshotFixture else { return }
+        let flags = try prepareMeetingsForSave()
         try meetingStore.saveAll(
             meetings,
-            keepingLocalFile: localMeetings != .loaded,
-            keepingPendingFile: pendingLocalMeetings != .loaded,
-            keepingUnloadedStandard: !registryIsReadable
+            keepingLocalFile: flags.keepingLocalFile,
+            keepingPendingFile: flags.keepingPendingFile,
+            keepingUnloadedStandard: flags.keepingUnloadedStandard
         )
         noteLocalChange()
+    }
+}
+
+/// Where a search hit should jump: a meeting and, when a transcript turn matched, that turn.
+nonisolated struct TellSearchTarget: Equatable, Sendable {
+    let meetingID: String
+    let turnID: String?
+}
+
+nonisolated enum TellSearchNavigation {
+    /// The direct-jump target for a hit. Meeting hits carry `(meetingID, turnID?)`; a transcript
+    /// match names the exact turn to scroll to and mark, other meeting fields only the meeting.
+    static func target(for hit: TellSearch.Hit) -> TellSearchTarget? {
+        guard case .meeting(let meeting) = hit.item else { return nil }
+        guard let target = hit.target, target.meetingID == meeting.id else {
+            return TellSearchTarget(meetingID: meeting.id, turnID: nil)
+        }
+        return target
+    }
+
+    /// The turn to mark in `TellMeetingDetailView`, nil when the match was in title, notes,
+    /// quotes or people rather than the transcript.
+    static func focusTurnID(for hit: TellSearch.Hit) -> String? {
+        target(for: hit)?.turnID
     }
 }
 
@@ -1079,6 +1186,7 @@ nonisolated enum TellSearch {
         let after: String
         let rank: Int
         let date: Date
+        let target: TellSearchTarget?
     }
 
     struct Results {
@@ -1099,7 +1207,14 @@ nonisolated enum TellSearch {
         let label: String
         let text: String
         let rank: Int
-        init(_ label: String, _ text: String, _ rank: Int) { self.label = label; self.text = text; self.rank = rank }
+        /// For a meeting transcript turn, its stable `TellTranscriptTurn.id`.
+        let turnID: String?
+        init(_ label: String, _ text: String, _ rank: Int, turnID: String? = nil) {
+            self.label = label
+            self.text = text
+            self.rank = rank
+            self.turnID = turnID
+        }
     }
 
     static func run(_ query: String, history: [TellHistoryEntry], meetings: [TellMeeting],
@@ -1125,7 +1240,15 @@ nonisolated enum TellSearch {
         }
         let patterns = ([phrase] + tokens).map(pattern)
         var hits: [Hit] = []
-        func add(_ id: String, _ scope: Scope, _ item: Item, _ title: String, _ date: Date, _ fields: [Field]) {
+        func add(
+            _ id: String,
+            _ scope: Scope,
+            _ item: Item,
+            _ title: String,
+            _ date: Date,
+            _ fields: [Field],
+            meetingID: String? = nil
+        ) {
             guard !Task.isCancelled else { return }
             let normalized = fields.map { normalize($0.text) }
             guard tokens.allSatisfy({ token in normalized.contains { $0.contains(token) } }) else { return }
@@ -1149,7 +1272,8 @@ nonisolated enum TellSearch {
                 .map { right[..<$0.lowerBound] } ?? right[...]
             hits.append(Hit(id: id, scope: scope, item: item, title: title, context: best.field.label,
                             before: String(before).replacingOccurrences(of: "^\\s+", with: "", options: .regularExpression),
-                            match: String(source[range]), after: String(after), rank: best.rank, date: date))
+                            match: String(source[range]), after: String(after), rank: best.rank, date: date,
+                            target: meetingID.map { TellSearchTarget(meetingID: $0, turnID: best.field.turnID) }))
         }
         for x in history {
             add("h"+x.id, .history, .history(x), "Diktat", x.createdAt, [Field("Im Diktat", x.text, 4), Field("Quelle", x.source.label, 5)])
@@ -1157,9 +1281,10 @@ nonisolated enum TellSearch {
         for x in meetings {
             let fields = [Field("Titel", x.title, 2)] + x.notes.map { Field("In Notizen", $0, 3) }
                 + x.quotes.map { Field("Im Zitat", $0.quote, 3) }
-                + x.transcript.map { Field("Im Transkript", $0.text, 4) }
+                + x.transcript.map { Field("Im Transkript", $0.text, 4, turnID: $0.id) }
             add("m"+x.id, .meetings, .meeting(x), x.title, x.start,
-                fields + (x.people + [x.privacyDisplayLabel]).map { Field("Im Meeting", $0, 5) })
+                fields + (x.people + [x.privacyDisplayLabel]).map { Field("Im Meeting", $0, 5) },
+                meetingID: x.id)
         }
         for x in words {
             add("w"+x.id, .words, .word(x), x.written, .distantPast,

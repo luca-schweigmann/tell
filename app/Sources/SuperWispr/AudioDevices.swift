@@ -48,25 +48,16 @@ enum AudioDevices {
         var overrideID: AudioDeviceID? { fellBack && avoidedBluetooth == nil ? nil : device.map(\.id) }
     }
 
-    /// Rein, testbar: `preferredUID` nil/leer = Systemstandard.
-    /// `avoidBluetooth` (AirPods-Schutz): Ist der Systemstandard ein Bluetooth-Headset und steht Tell auf Systemstandard
-    /// oder fehlt das gewählte Mikrofon, nimmt Tell das eingebaute, sonst ein USB-Mikrofon. Sonst schaltet macOS die
-    /// AirPods beim Diktieren vom Stereo-Profil (A2DP) ins Telefonprofil (HFP) und Musik oder Serie stocken.
-    /// Eine ausdrückliche Wahl gilt immer, auch ein Bluetooth-Mikrofon. Eine Logik für App, Onboarding und `tell mic`.
+    /// Rein, testbar: eine Logik über `CaptureRoute` für App, Onboarding und `tell mic`.
+    /// `preferredUID` nil/leer = automatische Wahl. `avoidBluetooth`: siehe `CaptureRoute.resolve`.
     static func resolve(preferredUID: String?, devices: [Device], systemDefault: Device?, avoidBluetooth: Bool = false) -> Choice {
-        let fallback = avoidBluetooth ? avoidingBluetooth(systemDefault, devices: devices) : systemDefault
-        let avoided = fallback != systemDefault ? systemDefault : nil
-        guard let uid = preferredUID, !uid.isEmpty else { return Choice(device: fallback, fellBack: false, avoidedBluetooth: avoided) }
-        if let d = devices.first(where: { $0.uid == uid }) { return Choice(device: d, fellBack: false) }
-        return Choice(device: fallback, fellBack: true, avoidedBluetooth: avoided)
+        CaptureRoute.resolve(preferredUID: preferredUID, devices: devices, systemDefault: systemDefault,
+                             avoidBluetooth: avoidBluetooth)
     }
 
-    /// Ersatz für einen Bluetooth-Systemstandard: eingebaut, dann USB, dann ein anderes echtes (nicht virtuelles) Gerät.
-    /// Gibt es keins, bleibt der Systemstandard (lieber Telefonprofil als gar kein Mikrofon).
+    /// Ersatz für einen Bluetooth-Systemstandard über den gemeinsamen Entscheider (`CaptureRoute`).
     static func avoidingBluetooth(_ systemDefault: Device?, devices: [Device]) -> Device? {
-        guard let sd = systemDefault, sd.bluetooth else { return systemDefault }
-        let real = devices.filter { !$0.bluetooth && $0.transport != .virtual && $0.transport != .aggregate }
-        return real.first { $0.transport == .builtIn } ?? real.first { $0.transport == .usb } ?? real.first ?? sd
+        CaptureRoute.automaticDevice(devices: devices, systemDefault: systemDefault)
     }
 
     static let defaultsKey = "inputDeviceUID"
@@ -76,11 +67,10 @@ enum AudioDevices {
     static var preferredUID: String? { UserDefaults.standard.string(forKey: defaultsKey).flatMap { $0.isEmpty ? nil : $0 } }
     static var avoidBluetooth: Bool { UserDefaults.standard.object(forKey: avoidBluetoothKey) as? Bool ?? true }
 
-    static func current() -> Choice {
-        let snapshot = hardware()
-        return resolve(preferredUID: preferredUID, devices: snapshot.inputs, systemDefault: snapshot.systemDefault,
-                       avoidBluetooth: avoidBluetooth)
-    }
+    static func current() -> Choice { CaptureRoute.current() }
+
+    /// Frischer Hardware-Stand (Geräteliste + Systemstandard) für den gemeinsamen Entscheider.
+    static func hardwareSnapshot() -> Snapshot { hardware() }
 
     // MARK: CoreAudio
 

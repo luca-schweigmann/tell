@@ -1,40 +1,21 @@
 import SwiftUI
 
-/// The home screen's three settings pages.
-enum SettingsPage: String, Hashable, CaseIterable {
-    case dictation
-    case keyboard
-    case privacy
-
-    var title: String {
-        switch self {
-        case .dictation: String(localized: "Diktat")
-        case .keyboard: String(localized: "Tastatur")
-        case .privacy: String(localized: "Datenschutz")
-        }
-    }
-
-    var icon: String {
-        switch self {
-        case .dictation: "waveform"
-        case .keyboard: "keyboard"
-        case .privacy: "lock"
-        }
-    }
-}
-
 /// A settings page: a short scrolling column of cards under an inline title.
 struct SettingsPageScaffold<Content: View>: View {
     let title: LocalizedStringKey
     /// The `id` of a row to start at instead of the top.
     var startsAt: String?
     @ViewBuilder var content: Content
+    private static var end: String { "settings-page-end" }
 
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView(.vertical) {
                 VStack(alignment: .leading, spacing: 12) {
                     content
+                    if SettingsSnapshotFixture.scrollsToEnd {
+                        Color.clear.frame(height: 1).id(Self.end).accessibilityHidden(true)
+                    }
                 }
                 .frame(maxWidth: 500)
                 .padding(.horizontal, HexTheme.pageMargin)
@@ -46,10 +27,19 @@ struct SettingsPageScaffold<Content: View>: View {
                 guard let startsAt else { return }
                 DispatchQueue.main.async { proxy.scrollTo(startsAt, anchor: .top) }
             }
+            .task {
+                // `-end` scenes: rows a page adds once it appears (Erweitert's) grow it after the
+                // first offset, so go to the real end once they are there.
+                guard SettingsSnapshotFixture.scrollsToEnd else { return }
+                try? await Task.sleep(for: .milliseconds(400))
+                proxy.scrollTo(Self.end, anchor: .bottom)
+            }
         }
         .scrollBounceBehavior(.basedOnSize)
         .scrollDismissesKeyboard(.interactively)
-        .defaultScrollAnchor(SettingsSnapshotFixture.scrollsToEnd ? .bottom : .top)
+        // Only the first offset starts at the end: a page shorter than the screen stays at the top
+        // instead of sinking to the bottom with an empty space above it.
+        .defaultScrollAnchor(SettingsSnapshotFixture.scrollsToEnd ? .bottom : .top, for: .initialOffset)
         .background(HexTheme.bgDeep.ignoresSafeArea())
         .navigationTitle(title)
         .navigationBarTitleDisplayMode(.inline)
@@ -72,7 +62,7 @@ struct SettingsCard<Content: View>: View {
     }
 }
 
-/// A small label above a card, such as Privacy's "Advanced".
+/// A small label above a card, such as Erweitert's "Tastatur".
 struct SettingsSectionHeader: View {
     let title: LocalizedStringKey
 
@@ -87,12 +77,14 @@ struct SettingsSectionHeader: View {
 
 struct SettingsDivider: View {
     var leading: CGFloat = 16
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     var body: some View {
         Rectangle()
             .fill(HexTheme.borderWeak)
             .frame(height: 0.5)
-            .padding(.leading, leading)
+            // The rows drop their icon at the largest text sizes.
+            .padding(.leading, dynamicTypeSize.isAccessibilitySize ? 16 : leading)
     }
 }
 
@@ -142,10 +134,11 @@ struct SettingsLinkLabel: View {
     var trailingIcon = "chevron.right"
     @ScaledMetric(relativeTo: .body) private var iconWidth: CGFloat = 24
     @ScaledMetric(relativeTo: .body) private var minHeight: CGFloat = 54
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     var body: some View {
         HStack(spacing: 12) {
-            if let icon {
+            if let icon, !dynamicTypeSize.isAccessibilitySize {
                 Image(systemName: icon)
                     .font(.body)
                     .foregroundStyle(HexTheme.textMuted)
@@ -166,6 +159,88 @@ struct SettingsLinkLabel: View {
     }
 }
 
+/// A row with one choice out of several in a menu. `icon` for the rows of the first page.
+struct SettingsMenuRow<Item: Hashable>: View {
+    var icon: String?
+    let title: String
+    var detail: String?
+    let items: [Item]
+    let selected: Item
+    let label: KeyPath<Item, String>
+    let onSelect: (Item) -> Void
+
+    var body: some View {
+        SettingsIconRow(icon: icon) {
+            SettingsAdaptiveRow(stacksFrom: .accessibility1) {
+                SettingsRowLabel(title: title, detail: detail)
+            } control: {
+                Menu {
+                    ForEach(items, id: \.self) { item in
+                        Button {
+                            onSelect(item)
+                        } label: {
+                            if item == selected {
+                                Label(item[keyPath: label], systemImage: "checkmark")
+                            } else {
+                                Text(item[keyPath: label])
+                            }
+                        }
+                    }
+                } label: {
+                    SettingsMenuValue(value: selected[keyPath: label])
+                }
+                .accessibilityLabel(title)
+                .accessibilityValue(selected[keyPath: label])
+            }
+        }
+    }
+}
+
+/// A row's content, with the first page's leading icon when it has one.
+struct SettingsIconRow<Content: View>: View {
+    var icon: String?
+    @ViewBuilder var content: Content
+    @ScaledMetric(relativeTo: .body) private var iconWidth: CGFloat = 24
+    @ScaledMetric(relativeTo: .body) private var minHeight: CGFloat = 54
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
+    var body: some View {
+        HStack(spacing: 12) {
+            // The largest text sizes need the icon's width for the text.
+            if let icon, !dynamicTypeSize.isAccessibilitySize {
+                Image(systemName: icon)
+                    .font(.body)
+                    .foregroundStyle(HexTheme.textMuted)
+                    .frame(width: iconWidth)
+                    .accessibilityHidden(true)
+            }
+            content
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+        .frame(minHeight: minHeight)
+    }
+}
+
+/// A red row that asks before it deletes something.
+struct SettingsDeleteRow: View {
+    let title: String
+    let action: () -> Void
+
+    var body: some View {
+        Button(role: .destructive, action: action) {
+            Text(title)
+                .font(.body)
+                .foregroundStyle(HexTheme.danger)
+                .frame(maxWidth: .infinity, minHeight: 50, alignment: .leading)
+                .padding(.horizontal, 16)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+}
+
 /// A menu's current value with the up-down chevron.
 struct SettingsMenuValue: View {
     let value: String
@@ -177,9 +252,13 @@ struct SettingsMenuValue: View {
                 .font(.body)
                 .foregroundStyle(HexTheme.textMuted)
                 .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
+                // Report the value's full width so `SettingsAdaptiveRow` stacks it under
+                // the label instead of clipping it on narrow iPhones (390 pt).
+                .fixedSize(horizontal: !dynamicTypeSize.isAccessibilitySize, vertical: false)
             Image(systemName: "chevron.up.chevron.down")
                 .font(.caption.weight(.medium))
                 .foregroundStyle(HexTheme.textMuted)
+                .accessibilityHidden(true)
         }
         .padding(.vertical, 6)
         .contentShape(Rectangle())
@@ -272,7 +351,7 @@ struct SettingsAdaptiveRow<Label: View, Control: View>: View {
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 12) {
                     label
-                    Spacer(minLength: 8)
+                    Spacer(minLength: 0)   // the 12 pt spacing on both sides already keeps 24 pt clear
                     control
                 }
                 .environment(\.settingsRowSideBySide, true)
@@ -356,17 +435,16 @@ struct SettingsSegments<Item: Hashable>: View {
     }
 }
 
-/// Simulator scenes for the home screen and its pages (`--snap-state <name>`):
+/// Simulator scenes for the home screen and the settings (`--snap-state <name>`):
 ///
 /// - `settings-home`: home, everything ready. `setup`: home, keyboard added but Full Access
 ///   not confirmed yet. `setup-sheet`: the same, with the setup sheet open;
 ///   `setup-sheet-microphone`: the sheet before iOS has asked for the microphone.
-///   A scene with `-noaccess` (`setup-sheet-noaccess`, `settings-keyboard-noaccess`) has the
-///   keyboard report Full Access off.
-/// - `settings-<page>` opens a page (`dictation`, `keyboard`, `privacy`) with
-///   every switch at its default; `-on` turns the switches on, `-end` starts scrolled to the end.
-///   `settings-keyboard-languages[-on]` opens Keyboard › Languages.
-///   `settings-privacy-confirm` opens Record typing logs' consent dialog.
+///   A scene with `-noaccess` (`setup-sheet-noaccess`) has the keyboard report Full Access off.
+/// - `settings-start`, `settings-languages`, `settings-help`, `settings-advanced` open that
+///   page with everything as Tell ships it; `-changed` as someone who changed a lot before,
+///   `-end` starts scrolled to the end. `settings-advanced-confirm` opens Record typing logs'
+///   consent dialog. `settings-languages-cohere` is an iPhone that gets `CohereOffer`.
 ///
 /// `KeyboardSetupMonitor.refresh` and `DictationController` supply the matching state.
 enum SettingsSnapshotFixture {
@@ -374,20 +452,40 @@ enum SettingsSnapshotFixture {
         let args = ProcessInfo.processInfo.arguments
         guard let idx = args.firstIndex(of: "--snap-state"), idx + 1 < args.count else { return nil }
         let value = args[idx + 1]
-        return value.hasPrefix("settings-") || value.hasPrefix("setup-sheet") ? value : nil
+        return value.hasPrefix("settings-") || value.hasPrefix("setup-sheet") || value.hasPrefix("model-card-") ? value : nil
     }()
 
-    static var initialPath: [SettingsPage] {
-        guard let scene else { return [] }
-        let name = scene.dropFirst("settings-".count).split(separator: "-").first.map(String.init)
-        return name.flatMap(SettingsPage.init(rawValue:)).map { [$0] } ?? []
+    /// `settings-dictation-model-*` and `model-card-*` (Home's model card is gone): Erweitert at
+    /// Spracherkennung, where the speech recognition and its download show. Only
+    /// `settings-dictation-model-multilingual-downloading` stays on the Verlauf, with its banner.
+    static var startsAtSpeechRecognition: Bool {
+        guard let scene, scene != "settings-dictation-model-multilingual-downloading" else { return false }
+        return scene.hasPrefix("settings-dictation-model-") || scene.hasPrefix("model-card-")
+    }
+
+    /// The settings path a scene opens, or nil when it leaves the settings closed.
+    static var initialPath: [TellSettingsDestination]? {
+        if startsAtSpeechRecognition { return [.advanced(atTranslation: false)] }
+        return path(for: scene)
+    }
+
+    /// `settings-home` and `settings-start` both open the settings' first page.
+    static func path(for scene: String?) -> [TellSettingsDestination]? {
+        guard let scene, scene.hasPrefix("settings-") else { return nil }
+        switch scene.dropFirst("settings-".count).split(separator: "-").first {
+        case "start", "home": return []
+        case "languages": return [.languages]
+        case "help": return [.help]
+        case "advanced": return [.advanced(atTranslation: false)]
+        default: return nil
+        }
     }
 
     static var showsSetupSheet: Bool {
         scene?.hasPrefix("setup-sheet") == true
     }
 
-    /// `settings-privacy-confirm`: Record typing logs' consent dialog, open.
+    /// `settings-advanced-confirm`: Record typing logs' consent dialog, open.
     static var confirmsTypingLogs: Bool {
         scene?.hasSuffix("-confirm") == true
     }
@@ -396,65 +494,68 @@ enum SettingsSnapshotFixture {
         scene?.hasSuffix("-end") == true
     }
 
-    /// `settings-keyboard-languages[-on]`: Keyboard › Languages, open (Automatic, or with
-    /// `-on` English on QWERTZ and Deutsch with Switch dictation too).
-    static var opensKeyboardLanguages: Bool {
-        scene?.hasPrefix("settings-keyboard-languages") == true
-    }
-
     /// Writes the page's switches to the App Group so every run renders the same.
     @MainActor
     static func applyDefaults() {
         guard let scene, scene.hasPrefix("settings-") else { return }
-        let on = scene.contains("-on")
+        let changed = scene.contains("-changed")
+        for setting in ChangedSetting.allCases {
+            setting.set(setting.standard)
+        }
+        if changed {
+            CleanupTaggerSettings().isEnabled = false
+            DictationNumberSettings().isEnabled = false
+        }
+        KeyboardBridge().warmDuration = .fifteenMinutes
+        #if DEBUG
+        CohereNanoSettings().isEnabled = false
+        let shared = UserDefaults(suiteName: KeyboardBridge.appGroup)
+        shared?.removeObject(forKey: CohereOffer.answeredKey)
+        shared?.set(
+            scene.contains("-cohere") ? KeyboardParakeetBudget.requiredLimit : nil,
+            forKey: KeyboardParakeetSettings.keyboardLimitKey
+        )
+        #endif
         let keyboard = FullKeyboardSettings()
-        keyboard.isEnabled = on || opensKeyboardLanguages
-        keyboard.autoCapitalization = true
+        keyboard.isEnabled = true
         // `--hex-key left` renders the page with the Hex key on the left.
         let args = ProcessInfo.processInfo.arguments
         keyboard.hexKeyOnLeft = args.firstIndex(of: FullKeyboardSettings.hexKeyLaunchArgument)
             .flatMap { $0 + 1 < args.count ? args[$0 + 1] : nil } == "left"
-        keyboard.numberRow = on
+        keyboard.numberRow = changed
         keyboard.autocorrect = true
-        keyboard.spatialAutocorrect = true
-        keyboard.germanSpatialAutocorrect = on
-        keyboard.commaPeriodKeys = on
-        keyboard.quickAccents = on
-        keyboard.emojiShortcodes = on
-        keyboard.emojiLettersUnderEmojiKey = on
+        keyboard.germanSpatialAutocorrect = true
+        keyboard.commaPeriodKeys = false
+        keyboard.quickAccents = false
+        keyboard.emojiShortcodes = false
+        keyboard.emojiLettersUnderEmojiKey = false
         keyboard.keyboardThemesEnabled = false
         keyboard.keyboardTheme = .automatic
-        keyboard.suggestSwearWords = on
-        keyboard.keyPopups = true
+        keyboard.suggestSwearWords = changed
         keyboard.haptics = true
-        keyboard.emojiKey = true
-        keyboard.emojiSuggestions = true
-        keyboard.swipeTyping = true
         let emojiUsage = EmojiUsageStore()
         emojiUsage.clear()
-        if on {
+        if changed {
             emojiUsage.record("🎉")
         }
-        LanguageSettings().keyboardLanguages = on ? [.english, .german] : []
-        LanguageSettings().setLetterLayout(on ? .qwertz : .qwerty, for: .english)
+        LanguageSettings().keyboardLanguages = changed ? [.german, .english] : []
+        LanguageSettings().setLetterLayout(.qwerty, for: .english)
         LanguageSettings().currentKeyboardLanguage = nil
-        LanguageSettings().dictationFollowsKeyboard = on
-        CleanupTaggerSettings().isEnabled = on
+        LanguageSettings().dictationFollowsKeyboard = changed
         AppleIntelligenceCleanupSettings().isEnabled = false
-        CustomVocabularySettings().isEnabled = on
-        CustomVocabularySettings().terms = on ? ["OpenCode", "SwiftUI", "TestFlight"] : []
-        DictationTranslationSettings().isEnabled = on
-        LiveDictationSettings().showsPreview = true
-        LiveDictationSettings().typesIntoField = on
-        DictationTranslationSettings().targetLanguage = "ja"
-        TypingJournalSettings().isEnabled = on
-        TypingJournalSettings().learnsPerLanguage = on
-        TypingLogSettings().isEnabled = on
-        HinglishSettings().isEnabled = on
-        GreeklishSettings().isEnabled = on
-        TwoLanguageDictationSettings().isEnabled = on
-        AdaptiveTouchSettings().isEnabled = on
-        // Settings scenes skip preparing a model, so this only draws the switch.
-        MultilingualParakeetSettings().isEnabled = on || scene.contains("-multilingual-")
+        CustomVocabularySettings().terms = []
+        DictationTranslationSettings().isEnabled = changed
+        LiveDictationSettings().showsPreview = changed
+        LiveDictationSettings().typesIntoField = false
+        DictationTranslationSettings().targetLanguage = "en"
+        TypingJournalSettings().isEnabled = true
+        TypingJournalSettings().learnsPerLanguage = false
+        TypingLogSettings().isEnabled = false
+        HinglishSettings().isEnabled = false
+        GreeklishSettings().isEnabled = false
+        TwoLanguageDictationSettings().isEnabled = false
+        AdaptiveTouchSettings().isEnabled = false
+        // Settings scenes skip preparing a model, so this only draws the choice.
+        MultilingualParakeetSettings().isEnabled = false
     }
 }

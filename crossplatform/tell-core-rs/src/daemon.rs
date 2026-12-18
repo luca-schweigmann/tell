@@ -15,22 +15,28 @@
 use crate::asr::{AsrEngine, AsrError, Continued, DecodeGate, Early, Gated, SharedEngine, Watchdog};
 use crate::platform::linux::OnBlock;
 use crate::platform::{HotkeyEvent, InjectError, TextInjector, TriggerId};
-use crate::recorder::{DeliverError, Recording, RecordingStore, SafeRecorder, SessionState};
+use crate::recorder::{CaughtUp, DeliverError, Recording, RecordingStore, SafeRecorder, SessionState};
 use serde_json::{json, Value};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 const RATE: u32 = 16_000;
-/// Kürzer ist kein Wort, nur ein versehentlicher Tastendruck
-const MIN_SAMPLES: u64 = RATE as u64 / 4;
+/// Kürzeste brauchbare Aufnahme: die 100-ms-ONNX-Grenze (1600 Samples bei 16 kHz). Kürzeres ist ein versehentlicher
+/// Tastendruck; kurze echte Antworten („Ja“) und Fehlerfragmente ab 100 ms bleiben erhalten.
+const MIN_SAMPLES: u64 = crate::asr::MIN_DECODE_SAMPLES as u64;
+/// Erst ab dieser Haltedauer und mit Sprache gilt ein mehrdeutiger Modifier-Abbruch (AltGr+Q) als rettungswürdig.
+const CANCEL_RESCUE_MIN_HELD: Duration = Duration::from_secs(1);
+const SPEECH_RMS_THRESHOLD: f32 = 0.008;
 const MAX_CONNECTIONS: usize = 16;
+/// Mindestabstand für Pegel-Updates über den `watch`-Socket (~30 Hz statt 50 Hz pro 20-ms-Block)
+const LEVEL_UPDATE_INTERVAL: Duration = Duration::from_millis(33);
 
 /// Wird mit (ID, Text) aufgerufen, sobald ein Diktat erkannt und gespeichert ist, nach der Antwort an `dictate` und ohne zu
 /// blockieren (Webhooks). Ohne gesetzten Hook kostet es nichts.
@@ -80,7 +86,7 @@ pub enum DaemonError {
 }
 
 /// Hinweis, wenn die Erkennung hing und die Aufnahme sich nicht zurückstellen ließ
-const STUCK_MESSAGE: &str = "Die Erkennung hing, und Tell konnte die Aufnahme nicht zurückstellen (Speicher voll?). Sie ist gesichert (tell recover). Tell hält an, damit es nicht bei jedem Neustart wieder an ihr hängt: Platz schaffen, dann systemctl --user start tell";
+const STUCK_MESSAGE: &str = "Die Erkennung hing, und Tell konnte die Aufnahme nicht zurückstellen (Speicher voll?). Die Aufnahme ist gesichert. Schaffe etwas Platz und starte den Dienst neu (systemctl --user start tell).";
 
 /// Exit-Code, nach dem systemd den Dienst nicht neu startet (`RestartPreventExitStatus` in `tell.service`)
 pub const NO_RESTART_EXIT: i32 = 74;
@@ -111,6 +117,8 @@ struct State {
     level: f32,
     /// Aufnahmen, deren Text noch nicht eingefügt ist
     delivering: usize,
+    /// angestoßene Recovery-Aufnahmen (zählen nicht als „transcribing“ für die Pille)
+    recovering: usize,
     /// zählt jede Änderung, damit `watch` nichts doppelt meldet
     version: u64,
     connections: usize,
@@ -127,11 +135,15 @@ struct State {
 struct Live {
     /// Eindeutige Nummer dieser Aufnahme (`start` meldet sie zurück): nur wer sie kennt, darf genau diese beenden
     seq: u64,
+    /// Aufnahme-ID des Recorders (Basisname, vor einem eventuellen `-teil`)
+    rec_id: String,
     started: Instant,
     recorder: Arc<Mutex<Option<SafeRecorder>>>,
     stop: StopCapture,
     /// Samples Vorpuffer am Anfang
     pre_roll: u64,
+    /// mindestens ein Block mit sprachlicher Energie (für die AltGr-Rettung)
+    speech: Arc<AtomicBool>,
     early: JoinHandle<Early>,
 }
 
@@ -140,6 +152,8 @@ struct Pending {
     result: Receiver<Value>,
     /// meldet, dass der Zustell-Thread jetzt wirklich an diesem Diktat arbeitet (die Zeitgrenze zählt erst ab da)
     begun: Receiver<()>,
+    /// meldet den Übergang zur Eingabe: ab hier gilt keine Erkennungs-Zeitgrenze mehr, langsames Tippen ist kein Hänger
+    pasting: Receiver<()>,
     limit: Duration,
 }
 
@@ -147,15 +161,68 @@ struct Job {
     recording: Recording,
     early: JoinHandle<Early>,
     released: Instant,
+    /// beim Loslassen erfasstes Zielfenster
+    focus: Option<String>,
     begun: Sender<()>,
+    paste_started: Sender<()>,
     reply: Sender<Value>,
 }
 
-/// Arbeit für den Zustell-Thread, der Reihe nach
+/// Eine Nachhol-Anfrage mit bereits bei der Annahme festgeschriebenen IDs. Je Schritt wird genau eine alte Aufnahme
+/// erkannt; danach wird der Rest wieder hinten eingereiht, damit neue Live-Diktate dazwischen vorgezogen werden.
+struct RecoveryJob {
+    mark_done: bool,
+    ids: Vec<String>,
+    index: usize,
+    results: Vec<crate::recorder::CaughtUp>,
+    reply: Sender<Value>,
+    dog: Option<Arc<Watchdog>>,
+}
+
 enum Work {
     Dictation(Job),
-    /// Offene Aufnahmen erkennen, nie einfügen (`only`: nur diese IDs)
-    CatchUp { mark_done: bool, only: Option<Vec<String>>, reply: Sender<Value> },
+    Recovery(RecoveryJob),
+}
+
+#[derive(Default)]
+struct QueueState {
+    live: std::collections::VecDeque<Job>,
+    recovery: std::collections::VecDeque<RecoveryJob>,
+}
+
+/// Zweistufige Warteschlange: Live-Diktate haben Vorrang vor dem nächsten alten Recovery-Stück.
+struct WorkQueue {
+    state: Mutex<QueueState>,
+    wake: Condvar,
+}
+
+impl WorkQueue {
+    fn new() -> Arc<Self> {
+        Arc::new(Self { state: Mutex::new(QueueState::default()), wake: Condvar::new() })
+    }
+
+    fn push_live(&self, job: Job) {
+        self.state.lock().unwrap_or_else(|p| p.into_inner()).live.push_back(job);
+        self.wake.notify_one();
+    }
+
+    fn push_recovery(&self, job: RecoveryJob) {
+        self.state.lock().unwrap_or_else(|p| p.into_inner()).recovery.push_back(job);
+        self.wake.notify_one();
+    }
+
+    fn pop(&self) -> Work {
+        let mut s = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        loop {
+            if let Some(job) = s.live.pop_front() {
+                return Work::Dictation(job);
+            }
+            if let Some(job) = s.recovery.pop_front() {
+                return Work::Recovery(job);
+            }
+            s = self.wake.wait(s).unwrap_or_else(|p| p.into_inner());
+        }
+    }
 }
 
 struct Shared {
@@ -169,7 +236,9 @@ struct Shared {
     state: Mutex<State>,
     changed: Condvar,
     live: Mutex<Option<Live>>,
-    jobs: Sender<Work>,
+    /// IDs laufender und eingereihter Live-Diktate: Recovery fasst sie nie an und benennt sie nie vorzeitig um.
+    live_ids: Mutex<HashSet<String>>,
+    work: Arc<WorkQueue>,
     gate: Arc<DecodeGate>,
     next_recording: AtomicU64,
     on_dictation: OnceLock<DictationHook>,
@@ -240,14 +309,54 @@ impl Shared {
         }
     }
 
+    fn mark_live_id(&self, id: &str) {
+        let mut set = self.live_ids.lock().unwrap_or_else(|p| p.into_inner());
+        set.insert(id.to_string());
+        if let Some(base) = id.strip_suffix("-teil") {
+            set.insert(base.to_string());
+        }
+    }
+
+    fn unmark_live_id(&self, id: &str) {
+        let mut set = self.live_ids.lock().unwrap_or_else(|p| p.into_inner());
+        set.remove(id);
+        if let Some(base) = id.strip_suffix("-teil") {
+            set.remove(base);
+        }
+    }
+
+    fn is_live_id(&self, id: &str) -> bool {
+        let set = self.live_ids.lock().unwrap_or_else(|p| p.into_inner());
+        set.contains(id) || id.strip_suffix("-teil").is_some_and(|base| set.contains(base))
+    }
+
     fn open_live(self: &Arc<Self>, seq: u64) -> Result<Live, String> {
-        let rec = self.store.start(RATE).map_err(|e| format!("Die Aufnahme lässt sich nicht speichern: {e}"))?;
+        let rec = self.store.start(RATE).map_err(|_| "Die Aufnahme lässt sich nicht speichern. Prüfe den freien Speicherplatz.".to_string())?;
+        let rec_id = rec.id().to_string();
+        self.mark_live_id(&rec_id);
         let recorder = Arc::new(Mutex::new(Some(rec)));
         let (blocks, pending) = channel::<Vec<i16>>();
         let (sink, shared) = (recorder.clone(), self.clone());
+        let speech = Arc::new(AtomicBool::new(false));
+        let speech_sink = speech.clone();
         let mut broken = false;
+        let mut last_level_push: Option<Instant> = None;
+        let mut pending_level = 0.0f32;
         let on_block: OnBlock = Box::new(move |pcm| {
             if broken {
+                return;
+            }
+            if pcm.is_empty() {
+                // Unerwartetes Ende des Audio-Readers (EOF/Fehler): sofort als Teilaufnahme markieren, melden und abschließen.
+                broken = true;
+                if let Some(r) = sink.lock().unwrap().as_mut() {
+                    r.mark_partial();
+                }
+                let shared = shared.clone();
+                std::thread::spawn(move || {
+                    (shared.notify)("Das Mikrofon ist während der Aufnahme ausgefallen. Der Text reicht bis dahin.");
+                    shared.finish(shared.release(Some(seq)));
+                });
                 return;
             }
             let saved = sink.lock().unwrap().as_mut().map(|r| r.write_block(pcm));
@@ -260,11 +369,22 @@ impl Shared {
             }
             let _ = blocks.send(pcm.to_vec());
             let power = pcm.iter().map(|s| (*s as f32 / 32_768.0).powi(2)).sum::<f32>() / pcm.len().max(1) as f32;
-            shared.update(|s| s.level = power.sqrt());
+            let rms = power.sqrt();
+            if rms >= SPEECH_RMS_THRESHOLD {
+                speech_sink.store(true, Ordering::SeqCst);
+            }
+            pending_level = pending_level.max(rms);
+            let now = Instant::now();
+            if last_level_push.is_none_or(|t| now.duration_since(t) >= LEVEL_UPDATE_INTERVAL) {
+                last_level_push = Some(now);
+                let level = std::mem::take(&mut pending_level);
+                shared.update(|s| s.level = level);
+            }
         });
         let started = match (self.capture)(on_block) {
             Ok(s) => s,
             Err(e) => {
+                self.unmark_live_id(&rec_id);
                 if let Some(r) = recorder.lock().unwrap().take() {
                     r.discard();
                 }
@@ -278,30 +398,29 @@ impl Shared {
         };
         let gate = self.gate.clone();
         let early = std::thread::spawn(move || Early::run(&ready, pending, RATE, Some(&gate)));
-        Ok(Live { seq, started: Instant::now(), recorder, stop: started.stop, pre_roll: started.pre_roll, early })
+        Ok(Live { seq, rec_id, started: Instant::now(), recorder, stop: started.stop, pre_roll: started.pre_roll, speech, early })
     }
 
     /// Aufnahme beenden und die WAV abschließen. `None`: es war kein Ton drin, der Text enthalten könnte.
     fn close_live(&self, live: Live) -> Result<Option<(Recording, JoinHandle<Early>)>, String> {
         let held = live.started.elapsed();
         let stopped = (live.stop)();
-        self.update(|s| (s.recording_since, s.level) = (None, 0.0));
-        let recorder = live.recorder.lock().unwrap().take().expect("nur close_live nimmt den Recorder");
+        let mut recorder = live.recorder.lock().unwrap().take().expect("nur close_live nimmt den Recorder");
         let failure = recorder.failure().map(str::to_string);
         // gesprochen = nach dem Tastendruck; der Vorpuffer allein ist kein Diktat
         let spoken = recorder.samples().saturating_sub(live.pre_roll);
-        if let Some(e) = failure {
+        if failure.is_some() {
             if recorder.samples() == 0 {
                 recorder.discard();
-                return Err(format!("Die Aufnahme lässt sich nicht speichern: {e}"));
+                return Err("Die Aufnahme lässt sich nicht speichern. Prüfe den freien Speicherplatz.".into());
             }
-            (self.notify)(&format!("Die Aufnahme wurde beendet, weil sie sich nicht weiter speichern ließ ({e}). Bis dahin ist sie gesichert."));
+            (self.notify)("Die Aufnahme wurde beendet, weil sie sich nicht weiter speichern ließ. Bis dahin ist sie gesichert.");
             if spoken < MIN_SAMPLES {
                 // Auch kurze Teilaufnahmen nach einem Schreibfehler nie löschen: abschließen oder als `.wav.part` stehen lassen.
                 let _ = recorder.finish();
-                return Err(format!("Die Aufnahme lässt sich nicht weiter speichern ({e}). Der bisherige Teil ist gesichert: tell recover"));
+                return Err("Die Aufnahme lässt sich nicht weiter speichern. Der bisherige Teil ist gesichert und bleibt erhalten.".into());
             }
-            let recording = recorder.finish().map_err(|fe| format!("Die Aufnahme ließ sich nicht abschließen ({fe}). Sie ist gesichert: tell recover"))?;
+            let recording = recorder.finish().map_err(|_| "Die Aufnahme ließ sich nicht abschließen. Sie ist gesichert und bleibt erhalten.".to_string())?;
             return Ok(Some((recording, live.early)));
         }
         if spoken < MIN_SAMPLES {
@@ -314,30 +433,49 @@ impl Shared {
             };
         }
         if stopped.is_err() {
+            recorder.mark_partial();
             (self.notify)("Das Mikrofon ist während der Aufnahme ausgefallen. Der Text reicht bis dahin.");
         }
-        let recording = recorder.finish().map_err(|e| format!("Die Aufnahme ließ sich nicht abschließen ({e}). Sie ist gesichert: tell recover"))?;
+        let recording = recorder.finish().map_err(|_| "Die Aufnahme ließ sich nicht abschließen. Sie ist gesichert und bleibt erhalten.".to_string())?;
         Ok(Some((recording, live.early)))
     }
 
     /// Aufnahme beenden (mit `only` nur die mit dieser Nummer) und zur Erkennung einreihen. Danach kann sofort die nächste beginnen.
     fn release(&self, only: Option<u64>) -> Result<Pending, Value> {
         let released = Instant::now();
+        let focus = self.injector.capture_focus();
         let mut live = self.live.lock().unwrap();
         let l = live.take_if(|l| only.is_none_or(|seq| l.seq == seq)).ok_or_else(|| fail("not_recording", "Es läuft keine Aufnahme"))?;
-        match self.close_live(l) {
+        let base = l.rec_id.clone();
+        // Aufnahme -> Verarbeitung in genau einer Zustandsänderung; kein Zwischen-Idle für die Pille.
+        self.update(|s| {
+            s.recording_since = None;
+            s.level = 0.0;
+            s.delivering += 1;
+        });
+        let closed = self.close_live(l);
+        match closed {
             Err(message) => {
+                self.unmark_live_id(&base);
+                self.update(|s| s.delivering -= 1);
                 (self.notify)(&message);
                 Err(fail("capture_failed", message))
             }
-            Ok(None) => Err(json!({"ok": true, "text": ""})),
+            Ok(None) => {
+                self.unmark_live_id(&base);
+                self.update(|s| s.delivering -= 1);
+                Err(json!({"ok": true, "text": ""}))
+            }
             Ok(Some((recording, early))) => {
+                // Kein Fenster zwischen Unmarkieren der laufenden und Markieren der eingereihten ID: Recovery darf das
+                // fertige Live-Diktat auch nicht in diesem Mikrosekunden-Fenster als „alt“ einordnen.
+                self.mark_live_id(&recording.id);
                 let (reply, result) = channel();
                 let (begun_tx, begun) = channel();
+                let (paste_tx, pasting) = channel();
                 let limit = self.patience + Duration::from_secs_f64(recording.seconds() * 2.0);
-                self.update(|s| s.delivering += 1);
-                let _ = self.jobs.send(Work::Dictation(Job { recording, early, released, begun: begun_tx, reply }));
-                Ok(Pending { result, begun, limit })
+                self.work.push_live(Job { recording, early, released, focus, begun: begun_tx, paste_started: paste_tx, reply });
+                Ok(Pending { result, begun, pasting, limit })
             }
         }
     }
@@ -354,38 +492,82 @@ impl Shared {
         // Die Zeitgrenze zählt ab Beginn der Erkennung dieses Diktats, nicht ab dem Einreihen: hinter einer langen Aufnahme oder
         // einem Nachhol-Stapel wartet ein kurzes Diktat sonst unverschuldet ab und würde als „hängend“ den gesunden Dienst beenden.
         // Hängt die Erkennung davor, beendet deren eigene Zeitgrenze den Dienst (`stopping`), dann gilt unsere sofort.
+        // Ab dem Übergang zur Eingabe (paste_started) gilt sie nicht mehr: langsames Tippen ist kein ASR-Hänger.
+        let mut begun = false;
+        let mut pasting = false;
+        let mut deadline: Option<Instant> = None;
         loop {
-            match pending.begun.recv_timeout(Duration::from_millis(250)) {
-                Err(RecvTimeoutError::Timeout) if !self.state().stopping => {}
-                _ => break,
+            if !begun && !matches!(pending.begun.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)) {
+                begun = true;
+            }
+            if !pasting && pending.pasting.try_recv().is_ok() {
+                pasting = true;
+            }
+            if begun && deadline.is_none() {
+                deadline = Some(Instant::now() + pending.limit);
+            }
+            if let Ok(answer) = pending.result.try_recv() {
+                return answer;
+            }
+            let timed_out = !pasting && deadline.is_some_and(|d| Instant::now() >= d) && !self.state().stopping;
+            if timed_out {
+                let message = "Die Erkennung hängt, Tell startet neu. Deine Aufnahme ist gesichert.";
+                (self.notify)(message);
+                let mut s = self.state();
+                s.hung = true;
+                self.shutdown(s);
+                return fail("hung", message);
+            }
+            match pending.result.recv_timeout(Duration::from_millis(25)) {
+                Ok(answer) => return answer,
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => {
+                    return fail("stopping", "Tell wurde beendet, bevor das Diktat fertig war. Die Aufnahme ist gesichert.");
+                }
             }
         }
-        pending.result.recv_timeout(pending.limit).unwrap_or_else(|_| {
-            let message = "Die Erkennung hängt, Tell startet neu. Deine Aufnahme ist gesichert: tell recover";
-            (self.notify)(message);
-            let mut s = self.state();
-            s.hung = true;
-            self.shutdown(s);
-            fail("hung", message)
-        })
     }
 
-    /// Die Taste war Teil einer Kombination (AltGr+Q für „@“): Aufnahme beenden und verwerfen (nur die mit dieser Nummer)
+    /// Die Taste war Teil einer Kombination (AltGr+Q für „@“): kurze Antippen verwerfen, längere sprachhaltige
+    /// Aufnahmen lokal retten und im Verlauf erkennen, ohne automatisch einzufügen.
     fn cancel(&self, only: u64) {
         let mut live = self.live.lock().unwrap();
         let Some(l) = live.take_if(|l| l.seq == only) else { return };
-        let _ = (l.stop)();
+        let base = l.rec_id.clone();
+        let held = l.started.elapsed();
+        let stopped = (l.stop)();
         self.update(|s| (s.recording_since, s.level) = (None, 0.0));
-        if let Some(r) = l.recorder.lock().unwrap().take() {
-            r.discard();
-        }
+        let recorder = l.recorder.lock().unwrap().take();
+        let speech = l.speech.load(Ordering::SeqCst);
+        let pre_roll = l.pre_roll;
         drop(live);
+        self.unmark_live_id(&base);
+        let Some(rec) = recorder else {
+            self.restart_if_idle();
+            return;
+        };
+        let spoken = rec.samples().saturating_sub(pre_roll);
+        if held >= CANCEL_RESCUE_MIN_HELD && spoken >= MIN_SAMPLES && speech {
+            match rec.finish() {
+                Ok(recording) => {
+                    if stopped.is_err() {
+                        (self.notify)("Das Mikrofon ist während der Aufnahme ausgefallen. Der Text reicht bis dahin.");
+                    }
+                    (self.notify)("Die Aufnahme nach der Tastenkombination wurde gesichert und wird im Verlauf erkannt (nicht eingefügt).");
+                    let _ = self.queue_catch_up(false, Some(vec![recording.id]));
+                }
+                Err(_) => (self.notify)("Die Aufnahme ließ sich nicht abschließen. Sie bleibt gesichert."),
+            }
+        } else {
+            rec.discard();
+        }
         self.restart_if_idle();
     }
 
     /// Offene Aufnahmen über die geladene Erkennung nachholen (`tell recover --transcribe`, Rückstand beim Start). Jedes Stück
     /// mit Zeitgrenze; hängt eins, kommt die Aufnahme in Quarantäne und der zweite Wert sagt, dass die Engine neu gehört.
     /// Antwort, hing die Erkennung, und ließ sich die Aufnahme dabei nicht zurückstellen
+    #[allow(dead_code)]
     fn catch_up(&self, mark_done: bool, only: Option<Vec<String>>) -> (Value, bool, bool) {
         let engine = match self.engine() {
             Ok(e) => e,
@@ -395,7 +577,7 @@ impl Shared {
         let items = self.store.catch_up(&Gated::new(&dog, &self.gate), &*self.post, mark_done, only.as_deref());
         let done = items.iter().filter(|i| i.text.is_some()).count();
         if !mark_done && done > 0 {
-            (self.notify)(&format!("{done} offene Diktate erkannt, der Text ist gesichert: tell recover"));
+            (self.notify)(&format!("{done} offene Diktate erkannt. Der Text ist gesichert und im Verlauf kopierbar."));
         }
         let stuck = items.iter().any(|i| i.stuck);
         if stuck {
@@ -420,14 +602,95 @@ impl Shared {
         self.shutdown(s);
     }
 
-    /// Nachholen in der Reihe der Diktate (nie gleichzeitig mit einer Erkennung)
-    fn queue_catch_up(&self, mark_done: bool, only: Option<Vec<String>>) -> Receiver<Value> {
-        let (reply, result) = channel();
-        self.update(|s| s.delivering += 1);
-        if self.jobs.send(Work::CatchUp { mark_done, only, reply }).is_err() {
-            self.update(|s| s.delivering -= 1);
+    /// IDs für eine Recovery-Anfrage genau jetzt festlegen: laufende und eingereihte Live-Diktate sind strikt ausgeschlossen,
+    /// älteste zuerst, Quarantäne zuletzt.
+    fn recovery_ids(&self, only: Option<Vec<String>>) -> Vec<String> {
+        let pending = self.store.pending();
+        let mut items: Vec<(bool, String)> = pending
+            .iter()
+            .filter(|p| !self.is_live_id(&p.id) && only.as_ref().is_none_or(|ids| ids.contains(&p.id)))
+            .map(|p| (p.quarantined, p.id.clone()))
+            .collect();
+        items.reverse();
+        items.sort_by_key(|(quarantined, _)| *quarantined);
+        items.into_iter().map(|(_, id)| id).collect()
+    }
+
+    /// Nachholen annehmen. Liefert `None`, wenn der Dienst gerade beendet wird.
+    fn queue_catch_up(&self, mark_done: bool, only: Option<Vec<String>>) -> Option<Receiver<Value>> {
+        if self.state().stopping {
+            return None;
         }
-        result
+        let ids = self.recovery_ids(only);
+        let (reply, result) = channel();
+        self.update(|s| s.recovering += 1);
+        self.work.push_recovery(RecoveryJob { mark_done, ids, index: 0, results: Vec::new(), reply, dog: None });
+        Some(result)
+    }
+
+    /// Ein altes Diktat abarbeiten und den Rest wieder hinten einreihen: dazwischen kommen neue Live-Diktate dran.
+    fn recovery_step(&self, mut job: RecoveryJob) {
+        if job.ids.is_empty() {
+            self.update(|st| st.recovering -= 1);
+            let _ = job.reply.send(json!({"ok": true, "count": 0, "transcribed": 0, "sessions": []}));
+            self.restart_if_idle();
+            return;
+        }
+        if job.dog.is_none() {
+            match self.engine() {
+                Ok(engine) => job.dog = Some(Arc::new(Watchdog::new(engine, self.patience))),
+                Err(e) => {
+                    self.update(|st| st.recovering -= 1);
+                    let _ = job.reply.send(fail("model_unavailable", e.to_string()));
+                    self.restart_if_idle();
+                    return;
+                }
+            }
+        }
+        let dog = job.dog.as_ref().expect("gerade gesetzt").clone();
+        let id = job.ids[job.index].clone();
+        let result = match self.store.pending().into_iter().find(|p| p.id == id) {
+            Some(p) => self.store.open(&p).map_err(DeliverError::Io).and_then(|rec| {
+                let gated = Gated::new(&*dog, &self.gate);
+                let text = self.store.transcribe_only(&rec, &gated, &*self.post)?;
+                if job.mark_done {
+                    self.store.mark_done(&rec)?;
+                }
+                Ok(text)
+            }),
+            None => Err(DeliverError::Io(io::Error::new(io::ErrorKind::NotFound, format!("Aufnahme {id} ist nicht mehr offen")))),
+        };
+        let hung = result.as_ref().is_err_and(DeliverError::hung);
+        job.results.push(match result {
+            Ok(text) => CaughtUp { id: id.clone(), text: Some(text), error: None, stuck: false },
+            Err(e) => CaughtUp { id: id.clone(), text: None, stuck: matches!(e, DeliverError::Stuck { .. }), error: Some(e.to_string()) },
+        });
+        job.index += 1;
+        if !hung && job.index < job.ids.len() {
+            self.work.push_recovery(job);
+            return;
+        }
+        let items = job.results;
+        let done = items.iter().filter(|i| i.text.is_some()).count();
+        if !job.mark_done && done > 0 {
+            (self.notify)(&format!("{done} offene Diktate erkannt. Der Text ist gesichert und im Verlauf kopierbar."));
+        }
+        let stuck = items.iter().any(|i| i.stuck);
+        if stuck {
+            (self.notify)(STUCK_MESSAGE);
+        } else if dog.hung() {
+            (self.notify)("Die Erkennung hing an einer offenen Aufnahme. Sie bleibt gesichert und wird nicht mehr von selbst wiederholt; Tell startet mit frischer Erkennung neu.");
+        }
+        let answer = json!({"ok": true, "count": items.len(), "transcribed": done, "sessions": items});
+        self.update(|st| {
+            st.recovering -= 1;
+            st.stuck |= stuck;
+        });
+        let _ = job.reply.send(answer);
+        if dog.hung() || stuck {
+            self.give_up_hung_engine(stuck);
+        }
+        self.restart_if_idle();
     }
 
     fn toggle(self: &Arc<Self>) -> Value {
@@ -435,19 +698,54 @@ impl Shared {
         if recording { self.finish(self.release(None)) } else { self.start() }
     }
 
+    /// „Letztes Diktat hier einfügen“: den zuletzt gespeicherten Text (auch gescheitert/teilweise) bewusst an der
+    /// Cursor-Position einfügen.
+    fn insert_last(&self) -> Value {
+        let Some((id, _raw, text)) = self.store.dictation_text(None) else {
+            return fail("nothing_saved", "Kein gespeichertes Diktat vorhanden");
+        };
+        let focus = self.injector.capture_focus();
+        match self.injector.insert_at(&text, focus.as_deref()) {
+            Ok(()) => {
+                if let Some(p) = self.store.pending().into_iter().find(|p| p.id == id) {
+                    if let Ok(rec) = self.store.open(&p) {
+                        let _ = self.store.mark_done(&rec);
+                    }
+                }
+                json!({"ok": true, "id": id, "text": text})
+            }
+            Err(e) => {
+                let message = match &e {
+                    InjectError::Unsupported(m) => m.clone(),
+                    _ => "Einfügen ging nicht. Dein Text ist gesichert und im Verlauf kopierbar.".to_string(),
+                };
+                (self.notify)(&message);
+                let mut v = fail("not_pasted", message);
+                (v["id"], v["text"]) = (json!(id), json!(text));
+                v
+            }
+        }
+    }
+
     // MARK: Zustellung
 
     fn deliver(&self, job: Job) {
+        let Job { recording, early, released, focus, begun, paste_started, reply } = job;
         let pasting = Mutex::new(None);
-        let injector = Timed { inner: &*self.injector, at: &pasting };
-        let _ = job.begun.send(());
-        let early = job.early.join().ok();
+        let paste_tx = Mutex::new(Some(paste_started));
+        let focused = FocusInjector { inner: &*self.injector, focus: focus.as_deref() };
+        // Teilaufnahmen nie blind ins fokussierte Fenster tippen: Text sichern und im Verlauf anbieten (wie Windows).
+        let store_only = StoreOnlyInjector { inner: &focused };
+        let chosen: &dyn TextInjector = if recording.partial() { &store_only } else { &focused };
+        let injector = Timed { inner: chosen, at: &pasting, paste_started: &paste_tx };
+        let _ = begun.send(());
+        let early = early.join().ok();
         // vor dem Loslassen schon erkannte Sekunden (zeigt, dass die Vorab-Erkennung lief)
         let early_seconds = early.as_ref().map(|e| e.samples() as f64 / RATE as f64).unwrap_or(0.0);
         let result = self.engine().map(|engine| {
             // Zeitgrenze je Stück um die innere Engine; das Tor hält die ganze Erkennung (Vorrang vor der Vorab-Erkennung)
             let asr = Continued::new(Arc::new(Watchdog::new(engine, self.patience)), early);
-            self.store.deliver(&job.recording, &Gated::new(&asr, &self.gate), &*self.post, &injector)
+            self.store.deliver(&recording, &Gated::new(&asr, &self.gate), &*self.post, &injector)
         });
         let (hung, stuck) = match &result {
             Ok(Err(e)) => (e.hung(), matches!(e, DeliverError::Stuck { .. })),
@@ -460,46 +758,49 @@ impl Shared {
         // Text gespeichert (eingefügt oder nur im Verlauf): Ereignis für Webhooks
         let saved = match &result {
             Ok(Ok(d)) => Some((d.id.clone(), d.text.clone())),
-            Ok(Err(DeliverError::Inject { text, .. })) => Some((job.recording.id.clone(), text.clone())),
+            Ok(Err(DeliverError::Inject { text, .. })) => Some((recording.id.clone(), text.clone())),
             _ => None,
         };
-        let text_ms = pasting.lock().unwrap().map(|t| t.duration_since(job.released).as_millis() as u64);
-        let seconds = job.recording.seconds();
+        // Zustellzeit bis NACH der Eingabe (nicht bis zum Erkennungsende)
+        let text_ms = pasting.lock().unwrap().map(|t| t.duration_since(released).as_millis() as u64);
+        let seconds = recording.seconds();
         let mut answer = match result {
             Ok(Ok(d)) => json!({"ok": true, "id": d.id, "text": d.text, "seconds": seconds, "text_ms": text_ms, "early_seconds": early_seconds}),
             Ok(Err(DeliverError::Inject { text, source, .. })) => {
                 let message = match source {
                     InjectError::Unsupported(m) => m,
-                    other => format!("Einfügen ging nicht ({other}). Dein Text ist gesichert: tell recover"),
+                    _ => "Einfügen ging nicht. Dein Text ist gesichert und im Verlauf kopierbar.".into(),
                 };
                 (self.notify)(&message);
                 let mut v = fail("not_pasted", message);
-                (v["text"], v["seconds"], v["text_ms"]) = (json!(text), json!(seconds), json!(text_ms));
+                (v["text"], v["seconds"], v["text_ms"], v["early_seconds"]) = (json!(text), json!(seconds), json!(text_ms), json!(early_seconds));
                 v
             }
-            Ok(Err(DeliverError::NothingRecognized { wav })) => {
+            Ok(Err(DeliverError::NothingRecognized { .. })) => {
                 (self.notify)("Nichts erkannt. Die Aufnahme ist gesichert.");
-                fail("nothing_recognized", format!("Nichts erkannt. Die Aufnahme liegt unter {}", wav.display()))
+                fail("nothing_recognized", "Nichts erkannt. Die Aufnahme ist gesichert.")
             }
-            Ok(Err(e)) if hung => {
-                let message = if stuck { STUCK_MESSAGE } else { "Die Erkennung hing. Deine Aufnahme ist gesichert (tell recover), Tell startet mit frischer Erkennung neu." };
+            Ok(Err(_)) if hung => {
+                let message = if stuck { STUCK_MESSAGE } else { "Die Erkennung hing. Deine Aufnahme ist gesichert, Tell startet mit frischer Erkennung neu." };
                 (self.notify)(message);
-                fail("hung", format!("{message} ({e})"))
+                fail("hung", message)
             }
-            Ok(Err(e)) => self.unrecognized(&job.recording, &e.to_string()),
-            Err(e) => self.unrecognized(&job.recording, &e.to_string()),
+            Ok(Err(e)) => self.unrecognized(&recording, &e.to_string()),
+            Err(e) => self.unrecognized(&recording, &e.to_string()),
         };
-        if job.recording.partial() {
+        if recording.partial() {
             answer["partial"] = json!(true);
         }
         let outcome = answer["error"]["code"].as_str().unwrap_or("eingefügt");
-        eprintln!("tell: Diktat {} ({seconds:.1} s, davon {early_seconds:.1} s vorab erkannt): {outcome}, Text nach {} ms", job.recording.id, text_ms.unwrap_or(0));
+        let timing = text_ms.map(|ms| format!("Text nach {ms} ms")).unwrap_or_else(|| "Textzeit nicht gemessen".into());
+        eprintln!("tell: Diktat {} ({seconds:.1} s, davon {early_seconds:.1} s vorab erkannt): {outcome}, {timing}", recording.id);
+        self.unmark_live_id(&recording.id);
         // `stuck` im selben Schritt wie das Ende der Zustellung: `run` wartet darauf und entscheidet danach über den Neustart
         self.update(|s| {
             s.delivering -= 1;
             s.stuck |= stuck;
         });
-        let _ = job.reply.send(answer);
+        let _ = reply.send(answer);
         if let (Some((id, text)), Some(hook)) = (saved, self.on_dictation.get()) {
             hook(&id, &text);
         }
@@ -509,9 +810,9 @@ impl Shared {
         self.restart_if_idle();
     }
 
-    fn unrecognized(&self, rec: &Recording, detail: &str) -> Value {
-        (self.notify)("Das Diktat ist fehlgeschlagen. Deine Aufnahme ist gesichert: tell recover");
-        fail("transcribe_failed", format!("{detail}. Aufnahme: {}", rec.wav.display()))
+    fn unrecognized(&self, _rec: &Recording, _detail: &str) -> Value {
+        (self.notify)("Das Diktat ist fehlgeschlagen. Deine Aufnahme ist gesichert.");
+        fail("transcribe_failed", "Das Diktat ist fehlgeschlagen. Die Aufnahme ist gesichert.")
     }
 
     // MARK: Socket
@@ -539,7 +840,7 @@ impl Shared {
     fn restart_if_idle(&self) -> bool {
         let live = self.live.lock().unwrap();
         let s = self.state();
-        let now = s.restart && live.is_none() && s.delivering == 0;
+        let now = s.restart && live.is_none() && s.delivering == 0 && s.recovering == 0;
         if now {
             self.shutdown(s);
         }
@@ -562,11 +863,22 @@ impl Shared {
             Some("toggle") => self.toggle(),
             Some("restart") => self.restart(),
             Some("recover") => {
-                stream.set_write_timeout(None)?;
-                self.queue_catch_up(true, None).recv().unwrap_or_else(|_| fail("stopping", "Tell wird gerade beendet"))
+                if request["queued"].as_bool() == Some(true) {
+                    match self.queue_catch_up(true, None) {
+                        Some(_) => json!({"ok": true, "queued": true, "pending": self.store.pending().len()}),
+                        None => fail("stopping", "Tell wird gerade beendet"),
+                    }
+                } else {
+                    stream.set_write_timeout(None)?;
+                    match self.queue_catch_up(true, None) {
+                        Some(rx) => rx.recv().unwrap_or_else(|_| fail("stopping", "Tell wird gerade beendet")),
+                        None => fail("stopping", "Tell wird gerade beendet"),
+                    }
+                }
             }
+            Some("insert_last") => self.insert_last(),
             Some("watch") => return self.watch(&stream),
-            _ => fail("bad_request", "Erwartet: {\"cmd\": \"status|start|stop|toggle|restart|recover|watch\"}"),
+            _ => fail("bad_request", "Erwartet: {\"cmd\": \"status|start|stop|toggle|restart|recover|insert_last|watch\"}"),
         };
         writeln!(&stream, "{answer}")
     }
@@ -610,10 +922,45 @@ impl Drop for Connection {
     }
 }
 
-/// Merkt sich, wann der Text fertig war (vor dem Einfügen)
+/// Prüft vor der Eingabe gegen das beim Loslassen erfasste Zielfenster.
+struct FocusInjector<'a> {
+    inner: &'a dyn TextInjector,
+    focus: Option<&'a str>,
+}
+
+impl TextInjector for FocusInjector<'_> {
+    fn name(&self) -> &'static str {
+        self.inner.name()
+    }
+    fn insert(&self, text: &str) -> Result<(), InjectError> {
+        self.inner.insert_at(text, self.focus)
+    }
+    fn take_warning(&self) -> Option<String> {
+        self.inner.take_warning()
+    }
+}
+
+/// Teilaufnahmen werden nur gespeichert, nie automatisch eingefügt.
+struct StoreOnlyInjector<'a> {
+    inner: &'a dyn TextInjector,
+}
+
+impl TextInjector for StoreOnlyInjector<'_> {
+    fn name(&self) -> &'static str {
+        self.inner.name()
+    }
+    fn insert(&self, _text: &str) -> Result<(), InjectError> {
+        Err(InjectError::Unsupported(
+            "Die Aufnahme ist unvollständig. Dein Text wurde gesichert und ist im Verlauf kopierbar.".into(),
+        ))
+    }
+}
+
+/// Meldet den Übergang zur Eingabe (beendet die ASR-Zeitgrenze) und merkt sich das Ende der Eingabe für die Zustellzeit.
 struct Timed<'a> {
     inner: &'a dyn TextInjector,
     at: &'a Mutex<Option<Instant>>,
+    paste_started: &'a Mutex<Option<Sender<()>>>,
 }
 
 impl TextInjector for Timed<'_> {
@@ -621,8 +968,13 @@ impl TextInjector for Timed<'_> {
         self.inner.name()
     }
     fn insert(&self, text: &str) -> Result<(), InjectError> {
+        if let Some(tx) = self.paste_started.lock().unwrap().take() {
+            let _ = tx.send(());
+        }
+        let result = self.inner.insert(text);
+        // auch bei einem Fehler nach begonnenem Einfügen ist der Zeitpunkt gemessen (nie als 0 ms ausgeben)
         *self.at.lock().unwrap() = Some(Instant::now());
-        self.inner.insert(text)
+        result
     }
 }
 
@@ -682,7 +1034,7 @@ impl Daemon {
         let listener = UnixListener::bind(socket).map_err(err)?;
         crate::fsutil::set_mode(socket, 0o600);
 
-        let (jobs, queue) = channel::<Work>();
+        let work = WorkQueue::new();
         // Rückstand von vor dem Start (Absturz, fehlendes Modell): nach dem Laden erkennen, nie einfügen
         // Aufnahmen in Quarantäne (die Erkennung hing an ihnen) nie automatisch: jeder Neustart hinge sonst wieder
         let backlog: Vec<String> = RecordingStore::new(services.recordings.clone())
@@ -703,7 +1055,8 @@ impl Daemon {
             state: Mutex::default(),
             changed: Condvar::new(),
             live: Mutex::new(None),
-            jobs,
+            live_ids: Mutex::default(),
+            work,
             gate: Arc::default(),
             next_recording: AtomicU64::new(0),
             on_dictation: OnceLock::new(),
@@ -716,7 +1069,7 @@ impl Daemon {
             let model = match load().and_then(|e| e.transcribe(&vec![0.0; RATE as usize], RATE).map(|_| e)) {
                 Ok(e) => Model::Ready(e),
                 Err(e) => {
-                    (s.notify)(&format!("Die Spracherkennung startet nicht: {e}"));
+                    (s.notify)("Die Spracherkennung konnte nicht geladen werden. Aufnahmen bleiben gesichert.");
                     Model::Failed(e.to_string())
                 }
             };
@@ -727,23 +1080,11 @@ impl Daemon {
             }
         });
         let s = shared.clone();
-        std::thread::spawn(move || {
-            for work in queue {
-                match work {
-                    Work::Dictation(job) => s.deliver(job),
-                    Work::CatchUp { mark_done, only, reply } => {
-                        let (answer, hung, stuck) = s.catch_up(mark_done, only);
-                        s.update(|st| {
-                            st.delivering -= 1;
-                            st.stuck |= stuck;
-                        });
-                        let _ = reply.send(answer);
-                        if hung {
-                            s.give_up_hung_engine(stuck);
-                        }
-                        s.restart_if_idle();
-                    }
-                }
+        let queue = shared.work.clone();
+        std::thread::spawn(move || loop {
+            match queue.pop() {
+                Work::Dictation(job) => s.deliver(job),
+                Work::Recovery(job) => s.recovery_step(job),
             }
         });
         Ok(Self { shared, listener })
@@ -772,7 +1113,11 @@ impl Daemon {
             let mut held: HashMap<TriggerId, u64> = HashMap::new();
             for e in events.into_iter().filter(|e| e.trigger != TriggerId::Appshot) {
                 if e.pressed {
-                    held.remove(&e.trigger);
+                    // Wiederholtes Press derselben aktiven Bindung ignorieren: sonst ginge die Zuordnung zum Loslassen verloren
+                    // und das Mikrofon bliebe offen.
+                    if held.contains_key(&e.trigger) {
+                        continue;
+                    }
                     if let Some(id) = s.start()["recording_id"].as_u64() {
                         held.insert(e.trigger, id);
                     }
@@ -808,12 +1153,15 @@ impl Daemon {
         }
         let _ = std::fs::remove_file(&s.socket);
         let open = s.live.lock().unwrap().take();
+        if open.is_some() {
+            s.update(|st| (st.recording_since, st.level) = (None, 0.0));
+        }
         if let Some(Ok(Some(_))) = open.map(|l| s.close_live(l)) {
-            (s.notify)("Tell wurde beendet. Deine Aufnahme ist gesichert: tell recover");
+            (s.notify)("Tell wurde beendet. Deine Aufnahme ist gesichert.");
         }
         // auch nach einem Hänger: die Zustellung stellt die Aufnahme noch in Quarantäne (ihre Zeitgrenze läuft mit der des
         // Wartenden ab); endete der Dienst vorher, stieße der Neustart dieselbe Aufnahme wieder an
-        let _ = s.changed.wait_timeout_while(s.state(), Duration::from_secs(10), |st| st.delivering > 0);
+        let _ = s.changed.wait_timeout_while(s.state(), Duration::from_secs(10), |st| st.delivering > 0 || st.recovering > 0);
         // fertige Antworten noch abschicken
         let (st, _) = s.changed.wait_timeout_while(s.state(), Duration::from_secs(1), |st| st.connections > 0).unwrap();
         match &*st {

@@ -37,7 +37,7 @@ case "$(physical "$OUT")/" in /Applications/*) refuse_applications "--out" ;; es
 # Ein externer Scratch-Pfad (z. B. andere Platte) kommt über TELL_BUILD_SCRATCH.
 SCRATCH="${TELL_BUILD_SCRATCH:-$PWD/.build}"
 
-swift build -c release --scratch-path "$SCRATCH"
+scripts/build-mac.sh -c release --scratch-path "$SCRATCH"
 BIN_DIR="$(swift build -c release --scratch-path "$SCRATCH" --show-bin-path)"
 BIN="$BIN_DIR/SuperWispr"
 if [ "$TELL_DEV_TOOLS" = 0 ]; then
@@ -100,8 +100,8 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
     <key>CFBundleIconFile</key><string>AppIcon</string>
     <key>CFBundleIconName</key><string>AppIcon</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>5.9.1</string>
-    <key>CFBundleVersion</key><string>48</string>
+    <key>CFBundleShortVersionString</key><string>5.10.0</string>
+    <key>CFBundleVersion</key><string>49</string>
     <key>CFBundleURLTypes</key>
     <array>
         <dict>

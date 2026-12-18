@@ -1,5 +1,5 @@
 import Foundation
-import TellCore
+import TellShared
 
 /// Deterministic, zero-network, SQLite-free TellCore postprocessing for iOS dictations
 /// (both in-app and in-keyboard):
@@ -9,29 +9,27 @@ import TellCore
 ///    `Ausrufezeichen`, `Neuer Absatz`, `Neue Zeile`, German number + unit normalization).
 /// 3. `TellSnippetBook` expansion (triggers → multi-line or formatted replacement text).
 nonisolated enum TellPostprocessor {
-    private static let germanSpokenPunctuationRules: [(regex: NSRegularExpression, replacement: String, trimsPrecedingSpace: Bool)] = [
-        (try! NSRegularExpression(pattern: #"(?i)(?:^|\s+)neuer\s+absatz(?:\s*[.,;:!?])?(?=\s|$)"#), "\n\n", true),
-        (try! NSRegularExpression(pattern: #"(?i)(?:^|\s+)neue\s+zeile(?:\s*[.,;:!?])?(?=\s|$)"#), "\n", true),
-        (try! NSRegularExpression(pattern: #"(?i)\s+fragezeichen(?=\s|[.,!?]|$)"#), "?", true),
-        (try! NSRegularExpression(pattern: #"(?i)\s+ausrufezeichen(?=\s|[.,!?]|$)"#), "!", true),
-        (try! NSRegularExpression(pattern: #"(?i)\s+doppelpunkt(?=\s|[.,!?]|$)"#), ":", true),
-        (try! NSRegularExpression(pattern: #"(?i)\s+semikolon(?=\s|[.,!?]|$)"#), ";", true),
-        (try! NSRegularExpression(pattern: #"(?i)\s+komma(?=\s|$)"#), ",", true),
+    private struct SpokenRule {
+        let trigger: String
+        let regex: NSRegularExpression
+        let replacement: String
+    }
+
+    private static let germanLineBreakRules: [SpokenRule] = [
+        SpokenRule(trigger: "absatz", regex: try! NSRegularExpression(pattern: #"(?i)(?:^|\s+)neuer\s+absatz(?:\s*[.,;:!?])?(?=\s|$)"#), replacement: "\n\n"),
+        SpokenRule(trigger: "zeile", regex: try! NSRegularExpression(pattern: #"(?i)(?:^|\s+)neue\s+zeile(?:\s*[.,;:!?])?(?=\s|$)"#), replacement: "\n"),
     ]
 
-    private static let germanNumberWords: [String: String] = [
-        "null": "0", "eins": "1", "zwei": "2", "zwo": "2", "drei": "3", "vier": "4",
-        "fünf": "5", "sechs": "6", "sieben": "7", "acht": "8", "neun": "9",
-        "zehn": "10", "elf": "11", "zwölf": "12", "dreizehn": "13", "vierzehn": "14",
-        "fünfzehn": "15", "sechzehn": "16", "siebzehn": "17", "achtzehn": "18", "neunzehn": "19",
-        "zwanzig": "20", "dreißig": "30", "vierzig": "40", "fünfzig": "50",
-        "sechzig": "60", "siebzig": "70", "achtzig": "80", "neunzig": "90",
-        "hundert": "100", "tausend": "1000",
+    private static let germanSpokenPunctuationRules: [SpokenRule] = [
+        SpokenRule(trigger: "fragezeichen", regex: try! NSRegularExpression(pattern: #"(?i)\s+fragezeichen(?=\s|[.,!?]|$)"#), replacement: "?"),
+        SpokenRule(trigger: "ausrufezeichen", regex: try! NSRegularExpression(pattern: #"(?i)\s+ausrufezeichen(?=\s|[.,!?]|$)"#), replacement: "!"),
+        SpokenRule(trigger: "doppelpunkt", regex: try! NSRegularExpression(pattern: #"(?i)\s+doppelpunkt(?=\s|[.,!?]|$)"#), replacement: ":"),
+        SpokenRule(trigger: "semikolon", regex: try! NSRegularExpression(pattern: #"(?i)\s+semikolon(?=\s|[.,!?]|$)"#), replacement: ";"),
+        SpokenRule(trigger: "komma", regex: try! NSRegularExpression(pattern: #"(?i)\s+komma(?=\s|$)"#), replacement: ","),
     ]
 
-    private static let germanUnitNumberRegex = try! NSRegularExpression(
-        pattern: #"(?i)\b(null|eins|zwei|zwo|drei|vier|fünf|sechs|sieben|acht|neun|zehn|elf|zwölf|dreizehn|vierzehn|fünfzehn|sechzehn|siebzehn|achtzehn|neunzehn|zwanzig|dreißig|vierzig|fünfzig|sechzig|siebzig|achtzig|neunzig|hundert|tausend)\s+(prozent|euro|minuten|minute|stunden|stunde|uhr|grad|meter|kilometer|kilogramm|gramm)\b"#
-    )
+    private static let newlineSpacesRegex = try! NSRegularExpression(pattern: #"[ \t]*\n[ \t]*"#)
+    private static let extraNewlinesRegex = try! NSRegularExpression(pattern: #"\n{3,}"#)
 
     static func isGerman(_ language: String) -> Bool {
         Locale(identifier: language).language.languageCode?.identifier == "de"
@@ -39,17 +37,29 @@ nonisolated enum TellPostprocessor {
 
     /// Stage 1 (pre-formatter): TellCore deterministic cleanup — fillers, stutter loops,
     /// context disambiguation, aliases, exact term casing, and German spoken punctuation/numbers.
+    /// The last four follow their switches (Erweitert › „Von dir geändert“).
     static func preFormat(
         _ text: String,
         language: String,
         terms: [String] = [],
-        aliases: [String: String] = [:]
+        aliases: [String: String] = [:],
+        trimsFillers: Bool = true,
+        numbers: Bool = true,
+        lineBreaks: Bool = true,
+        punctuation: Bool = true,
+        livePreview: String? = nil
     ) -> String {
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return text }
-        var result = LocalPostprocess.process(text, terms: terms, aliases: aliases)
+        // `LocalPostprocess.process` already repairs hybrid German numbers and strips fillers;
+        // only the live-preview match needs a second pass, and only when a preview exists.
+        var result = LocalPostprocess.process(text, terms: terms, aliases: aliases, fillers: trimsFillers)
         if isGerman(language) {
-            result = applyGermanNumbers(result)
-            result = applyGermanSpokenPunctuation(result)
+            if let livePreview {
+                result = GermanHybridNumberRepair.repair(result, livePreview: livePreview)
+            }
+            if numbers { result = applyGermanNumbers(result) }
+            let rules = (lineBreaks ? germanLineBreakRules : []) + (punctuation ? germanSpokenPunctuationRules : [])
+            if !rules.isEmpty { result = applyGermanSpoken(rules, to: result) }
         }
         return result
     }
@@ -79,46 +89,39 @@ nonisolated enum TellPostprocessor {
         language: String = "de-DE",
         terms: [String] = [],
         aliases: [String: String] = [:],
-        snippets: [TellSnippet] = []
+        snippets: [TellSnippet] = [],
+        livePreview: String? = nil
     ) -> String {
-        let pre = preFormat(text, language: language, terms: terms, aliases: aliases)
+        let pre = preFormat(text, language: language, terms: terms, aliases: aliases, livePreview: livePreview)
         return postFormat(pre, terms: terms, aliases: aliases, snippets: snippets)
     }
 
-    static func applyGermanSpokenPunctuation(_ text: String) -> String {
+    private static func applyGermanSpoken(_ rules: [SpokenRule], to text: String) -> String {
         var out = text
-        for rule in germanSpokenPunctuationRules {
+        var lowered = out.lowercased()
+        for rule in rules where lowered.contains(rule.trigger) {
             let ns = out as NSString
             let range = NSRange(location: 0, length: ns.length)
             out = rule.regex.stringByReplacingMatches(in: out, range: range, withTemplate: rule.replacement)
+            lowered = out.lowercased()
         }
-        // Clean stray spaces around newlines and punctuation after spoken commands.
-        out = out.replacingOccurrences(of: #"[ \t]*\n[ \t]*"#, with: "\n", options: .regularExpression)
-        out = out.replacingOccurrences(of: #"\n{3,}"#, with: "\n\n", options: .regularExpression)
-        return LocalPostprocess.stripFillers(out)
+        // Clean stray spaces around newlines and collapse blank-line runs.
+        if out.contains("\n") {
+            out = newlineSpacesRegex.stringByReplacingMatches(
+                in: out, range: NSRange(location: 0, length: (out as NSString).length), withTemplate: "\n"
+            )
+            out = extraNewlinesRegex.stringByReplacingMatches(
+                in: out, range: NSRange(location: 0, length: (out as NSString).length), withTemplate: "\n\n"
+            )
+        }
+        return out
     }
 
+    /// Konvertiert vollständige deutsche Zahlenspannen vor Einheiten wertbasiert
+    /// („drei Komma fünf Euro“ → „3,50 €“, „zwei hundert Euro“ → „200 €“).
+    /// Läuft vor den gesprochenen Satzzeichen, damit das `Komma` in Dezimalzahlen
+    /// als Dezimalkomma erkannt und nicht zuerst zu `, ` wird.
     static func applyGermanNumbers(_ text: String) -> String {
-        let ns = text as NSString
-        let matches = germanUnitNumberRegex.matches(in: text, range: NSRange(location: 0, length: ns.length))
-        guard !matches.isEmpty else { return text }
-
-        var out = ""
-        var cursor = 0
-        for match in matches {
-            let word = ns.substring(with: match.range(at: 1)).lowercased()
-            let unit = ns.substring(with: match.range(at: 2))
-            guard let digits = germanNumberWords[word] else { continue }
-            let formattedUnit: String
-            switch unit.lowercased() {
-            case "prozent": formattedUnit = "%"
-            case "euro": formattedUnit = "€"
-            default: formattedUnit = unit
-            }
-            out += ns.substring(with: NSRange(location: cursor, length: match.range.location - cursor))
-            out += "\(digits) \(formattedUnit)"
-            cursor = match.range.location + match.range.length
-        }
-        return out + ns.substring(from: cursor)
+        GermanNumberNormalizer.normalize(text)
     }
 }

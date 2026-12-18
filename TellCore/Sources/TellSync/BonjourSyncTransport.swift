@@ -382,7 +382,8 @@ public final class BonjourSyncServer: @unchecked Sendable {
     static func coveredNames(in mirror: FolderTransport, key: SyncKey) -> Set<String> {
         var state = RemoteSyncState()
         let names = Set((try? mirror.list()) ?? [])
-        SyncReplicator.inspect(mirror: mirror, names: names, state: &state, key: key)
+        var opened: [String: (digest: Data, bundle: ChangeBundle)] = [:]
+        SyncReplicator.inspect(mirror: mirror, names: names, state: &state, key: key, cache: &opened)
         return Set(state.inspected.values.filter { !$0.covers.isEmpty && $0.parts.allSatisfy(names.contains) }.flatMap(\.covers))
             .subtracting(state.inspected.filter { !$0.value.covers.isEmpty }.keys)
     }

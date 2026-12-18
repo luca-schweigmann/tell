@@ -119,24 +119,26 @@ public struct SequenceMatcher<Element: Hashable> {
 
     /// `find_longest_match` ohne Junk: früheste längste Übereinstimmung in a[alo..<ahi] / b[blo..<bhi].
     /// Gleiche Suchreihenfolge wie Python (i aufsteigend, j aufsteigend, nur echtes `>` ersetzt), also gleiche Blöcke.
-    private func longestMatch(_ alo: Int, _ ahi: Int, _ blo: Int, _ bhi: Int, _ prev: inout [Int], _ cur: inout [Int]) -> (Int, Int, Int) {
+    /// Ein einzelner Zeilenpuffer genügt: `diag` hält den Wert der Vorzeile links, während `row` in-place aktualisiert wird.
+    private func longestMatch(_ alo: Int, _ ahi: Int, _ blo: Int, _ bhi: Int, _ row: inout [Int]) -> (Int, Int, Int) {
         var besti = alo, bestj = blo, bestsize = 0
         let width = bhi - blo
-        for x in 0...width { prev[x] = 0 }
+        for x in 0...width { row[x] = 0 }
         for i in alo..<ahi {
             let ai = a[i]
-            cur[0] = 0
+            var diag = 0
             for j in blo..<bhi {
                 let x = j - blo + 1
+                let old = row[x]
                 if b[j] == ai {
-                    let k = prev[x - 1] + 1
-                    cur[x] = k
+                    let k = diag + 1
+                    row[x] = k
                     if k > bestsize { besti = i - k + 1; bestj = j - k + 1; bestsize = k }
                 } else {
-                    cur[x] = 0
+                    row[x] = 0
                 }
+                diag = old
             }
-            swap(&prev, &cur)
         }
         return (besti, bestj, bestsize)
     }
@@ -144,9 +146,9 @@ public struct SequenceMatcher<Element: Hashable> {
     public func matchingBlocks() -> [(Int, Int, Int)] {
         var queue = [(0, a.count, 0, b.count)]
         var blocks: [(Int, Int, Int)] = []
-        var prev = [Int](repeating: 0, count: b.count + 1), cur = prev
+        var row = [Int](repeating: 0, count: b.count + 1)
         while let (alo, ahi, blo, bhi) = queue.popLast() {
-            let (i, j, k) = longestMatch(alo, ahi, blo, bhi, &prev, &cur)
+            let (i, j, k) = longestMatch(alo, ahi, blo, bhi, &row)
             if k > 0 {
                 blocks.append((i, j, k))
                 if alo < i && blo < j { queue.append((alo, i, blo, j)) }
@@ -167,10 +169,39 @@ public struct SequenceMatcher<Element: Hashable> {
         return merged
     }
 
+    /// Summe der Längen aller gleichen Blöcke, ohne Sortieren/Zusammenführen (für `ratio` irrelevant).
+    private func matchedCount(using scratch: inout SequenceMatcherScratch) -> Int {
+        let width = b.count + 1
+        if scratch.row.count < width {
+            scratch.row = [Int](repeating: 0, count: width)
+        }
+        scratch.queue.removeAll(keepingCapacity: true)
+        scratch.queue.append((0, a.count, 0, b.count))
+        var matched = 0
+        while let (alo, ahi, blo, bhi) = scratch.queue.popLast() {
+            let (i, j, k) = longestMatch(alo, ahi, blo, bhi, &scratch.row)
+            if k > 0 {
+                matched += k
+                if alo < i && blo < j { scratch.queue.append((alo, i, blo, j)) }
+                if i + k < ahi && j + k < bhi { scratch.queue.append((i + k, ahi, j + k, bhi)) }
+            }
+        }
+        return matched
+    }
+
     public func ratio() -> Double {
         let total = a.count + b.count
         guard total > 0 else { return 1.0 }
-        let m = matchingBlocks().reduce(0) { $0 + $1.2 }
+        var scratch = SequenceMatcherScratch()
+        let m = matchedCount(using: &scratch)
+        return 2.0 * Double(m) / Double(total)
+    }
+
+    /// Wie `ratio()`, verwendet aber den Aufrufer-Puffer wieder (keine Array-Allokation je Kandidat).
+    func ratio(using scratch: inout SequenceMatcherScratch) -> Double {
+        let total = a.count + b.count
+        guard total > 0 else { return 1.0 }
+        let m = matchedCount(using: &scratch)
         return 2.0 * Double(m) / Double(total)
     }
 
@@ -192,4 +223,11 @@ extension SequenceMatcher where Element == Unicode.Scalar {
     public static func ratio(_ a: String, _ b: String) -> Double {
         SequenceMatcher(Array(a.unicodeScalars), Array(b.unicodeScalars)).ratio()
     }
+}
+
+/// Wiederverwendbare Puffer für `SequenceMatcher.ratio(using:)`: eine Zeile des LCS-Tableaus und die
+/// Block-Warteschlange. Gehört immer einem einzelnen Aufrufer (kein Zustand wird geteilt).
+struct SequenceMatcherScratch: Sendable {
+    var row: [Int] = []
+    var queue: [(Int, Int, Int, Int)] = []
 }

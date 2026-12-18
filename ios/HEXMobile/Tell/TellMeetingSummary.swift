@@ -1,5 +1,5 @@
 import Foundation
-import TellMeetings
+import TellShared
 
 /// Structured notes for one meeting, made on this iPhone. Never part of a `SyncSnapshot`.
 nonisolated struct TellMeetingSummary: Codable, Equatable, Sendable {
@@ -29,7 +29,7 @@ nonisolated struct TellMeetingSummarizer: Sendable {
     private static let sectionSeconds = 90.0
     /// Stands in for a typed note. It must not name the topic: `FoundationModelsEnricher` accepts nouns from
     /// the note as support, which can turn a repair price into the price of the machine.
-    private static let sectionNote = "Die wichtigsten Fakten, Zahlen, Termine und Beschlüsse"
+    private static let sectionNote = String(localized: "The most important facts, figures, dates and decisions")
 
     init(enricher: any NoteEnricher = FoundationModelsEnricher()) {
         self.enricher = enricher
@@ -165,15 +165,34 @@ nonisolated struct TellMeetingSummarizer: Sendable {
 
 /// Lines the recorder writes into `TellMeeting.notes` itself. They are status, not content.
 nonisolated enum TellMeetingStatusNote {
-    static let storageLimit = "Aufnahme wegen Speicherlimit automatisch als Teilaufnahme gesichert."
-    static let writeError = "Aufnahme nach Schreibfehler als Teilaufnahme gesichert."
-    static let finalizeError = "Aufnahme nicht vollständig abgeschlossen. Audio lokal gesichert."
-    static let recovered = "Aufnahme unterbrochen. Audio lokal gerettet."
-    /// The same lines as builds before 21 wrote them into meetings already on disk.
-    static let legacyFinalizeError = "Abschließender Audio-Write fehlgeschlagen – Rohaufnahme lokal gesichert."
-    static let legacyRecovered = "Aufnahme unterbrochen – Audio lokal gerettet."
+    static var storageLimit: String {
+        String(localized: "Recording saved automatically as a partial recording because of the storage limit.")
+    }
+    static var writeError: String {
+        String(localized: "Recording saved as a partial recording after a write error.")
+    }
+    static var finalizeError: String {
+        String(localized: "Recording not fully finished. Audio saved locally.")
+    }
+    static var recovered: String {
+        String(localized: "Recording interrupted. Audio saved locally.")
+    }
+    /// The same lines as earlier builds wrote them into meetings already on disk.
+    static let legacyStorageLimit = "Aufnahme wegen Speicherlimit automatisch als Teilaufnahme gesichert."
+    static let legacyWriteError = "Aufnahme nach Schreibfehler als Teilaufnahme gesichert."
+    static let legacyFinalizeError = "Abschließender Audio" + "-Write fehlgeschlagen \u{2013} Rohaufnahme lokal gesichert."
+    static let legacyRecovered = "Aufnahme unterbrochen \u{2013} Audio lokal gerettet."
+    static let legacyFinished = "Aufnahme nicht vollständig abgeschlossen. Audio lokal gesichert."
+    static let legacyRecoveredPlain = "Aufnahme unterbrochen. Audio lokal gerettet."
 
     static func preRoll(seconds: Int) -> String {
+        String(
+            format: String(localized: "Includes %lld s pre-roll from the readiness buffer."),
+            Int64(seconds)
+        )
+    }
+
+    static func legacyPreRoll(seconds: Int) -> String {
         "Inkl. \(seconds) s Vorlauf aus dem Bereitschaftspuffer."
     }
 
@@ -190,7 +209,10 @@ extension TellMeeting {
                 TellMeetingStatusNote.storageLimit, TellMeetingStatusNote.writeError,
                 TellMeetingStatusNote.finalizeError, TellMeetingStatusNote.recovered,
                 TellMeetingStatusNote.legacyFinalizeError, TellMeetingStatusNote.legacyRecovered,
+                TellMeetingStatusNote.legacyStorageLimit, TellMeetingStatusNote.legacyWriteError,
+                TellMeetingStatusNote.legacyFinished, TellMeetingStatusNote.legacyRecoveredPlain,
                 TellMeetingStatusNote.preRoll(seconds: includedPreRollSeconds),
+                TellMeetingStatusNote.legacyPreRoll(seconds: includedPreRollSeconds),
             ] + markers.map(TellMeetingStatusNote.marker)
         )
         return notes.filter { !status.contains($0) }

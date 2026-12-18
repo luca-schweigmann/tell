@@ -28,9 +28,14 @@ enum StreamBench {
                 let fullMs = Date().timeIntervalSince(t0) * 1000
 
                 var have = 0
+                let readRange: (Range<Int>) -> [Int16] = { range in
+                    let lo = max(0, range.lowerBound), hi = min(have, range.upperBound)
+                    return lo < hi ? Array(pcm[lo..<hi]) : []
+                }
                 let stream = StreamingASR(read: { off in off < have ? Array(pcm[off..<have]) : [] },
                                           ready: { true },
-                                          transcribe: { try await LocalSTT.shared.pieces(samples: $0) })
+                                          transcribe: { try await LocalSTT.shared.pieces(samples: $0) },
+                                          readRange: readRange)
                 while have < pcm.count {
                     have = min(pcm.count, have + 16_000 * 6 / 10)
                     await stream.tick()

@@ -420,12 +420,16 @@ enum SnippetEngine {
 
     // MARK: Anlegen per Stimme
 
+    /// Einmal kompiliert, nicht bei jedem Diktat neu (Regex-Aufbau kostet sonst mehrere hundert µs).
+    private static let saveCommandRegex = try! NSRegularExpression(
+        pattern: #"^(?:bitte\s+)?(?:speicher(?:e|n)?|sicher(?:e|n)?|merk(?:e)?\s+dir|leg(?:e)?)\s+(?:das|dies(?:es)?|den\s+text|die\s+auswahl)?\s*(?:als|unter)\s+(?:ein(?:en)?\s+)?(?:snippet|schnipsel|textbaustein|kürzel)\s*[:,]?\s+(.+?)(?:\s+an)?[.!?]*$"#,
+        options: [.caseInsensitive])
+
     /// „Speicher das als Snippet Kalender-Link“ (bei markiertem Text) → Auslöser „Kalender-Link“. nil = kein Befehl.
     static func saveCommand(_ spoken: String) -> String? {
         let s = spoken.trimmingCharacters(in: .whitespacesAndNewlines)
-        let pattern = #"^(?:bitte\s+)?(?:speicher(?:e|n)?|sicher(?:e|n)?|merk(?:e)?\s+dir|leg(?:e)?)\s+(?:das|dies(?:es)?|den\s+text|die\s+auswahl)?\s*(?:als|unter)\s+(?:ein(?:en)?\s+)?(?:snippet|schnipsel|textbaustein|kürzel)\s*[:,]?\s+(.+?)(?:\s+an)?[.!?]*$"#
-        guard let re = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]),
-              let m = re.firstMatch(in: s, range: NSRange(location: 0, length: (s as NSString).length)),
+        let re = saveCommandRegex
+        guard let m = re.firstMatch(in: s, range: NSRange(location: 0, length: (s as NSString).length)),
               m.numberOfRanges > 1 else { return nil }
         let name = cleanTrigger((s as NSString).substring(with: m.range(at: 1)))
         return name.isEmpty ? nil : name

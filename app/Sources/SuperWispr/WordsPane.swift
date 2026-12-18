@@ -105,7 +105,7 @@ struct WordsPane: View {
     private var dictionary: some View {
         VStack(alignment: .leading, spacing: 0) {
             WordsInputBar(addLabel: "Begriff hinzufügen", canAdd: !trimmed(newTerm).isEmpty, onAdd: add) {
-                TextField("Begriff", text: $newTerm, prompt: Text("Neuer Begriff, z. B. GraphQL"))
+                TextField("Begriff", text: $newTerm, prompt: Text("z. B. Gnocchi oder ein Name"))
                     .focused($firstField)
                     .onSubmit(add)
                 WordsInputDivider()
@@ -116,14 +116,22 @@ struct WordsPane: View {
             noteLine
             WordsList(ids: entries.map(\.id), highlight: $state.wordsHighlight, flash: $flash) {
                 if entries.isEmpty {
-                    WordsEmpty(symbol: "character.book.closed", title: "Noch keine Wörter",
-                               text: settings.autoLearn ? "Tell lernt neue Wörter, wenn du Text nachbesserst." : "Trag oben Begriffe ein, die Tell richtig schreiben soll.")
+                    WordsEmpty(symbol: "character.book.closed", title: "Noch keine Wörter", text: Self.emptyDictionaryCopy)
                 }
                 ForEach(entries) { e in
                     WordsRow(title: e.term, subtitle: e.heardLine, highlighted: flash == e.id,
                              removeLabel: "„\(e.term)“ entfernen") { remove(e) }
                         .id(e.id)
                 }
+            }
+            if let note = Self.learnedNote(autoLearn: settings.autoLearn, hasEntries: !entries.isEmpty) {
+                Text(note)
+                    .font(DS.Typo.rowSubtitle)
+                    .foregroundStyle(DS.detail)
+                    .frame(maxWidth: DS.contentMaxWidth, alignment: .leading)
+                    .padding(.horizontal, DS.pageHorizontal)
+                    .padding(.top, DS.Clip.gap)
+                    .frame(maxWidth: .infinity)
             }
         }
     }
@@ -145,7 +153,7 @@ struct WordsPane: View {
             noteLine
             WordsList(ids: state.snippets.map(\.id), highlight: $state.wordsHighlight, flash: $flash) {
                 if state.snippets.isEmpty {
-                    WordsEmpty(symbol: "text.quote", title: "Noch keine Snippets", text: Self.snippetHint)
+                    WordsEmpty(symbol: "text.quote", title: "Noch keine Snippets", text: Self.emptySnippetsCopy)
                 }
                 ForEach(state.snippets) { sn in
                     WordsRow(title: sn.trigger, subtitle: Self.preview(sn.text), subtitleHelp: sn.text, highlighted: flash == sn.id,
@@ -276,7 +284,15 @@ struct WordsPane: View {
 
     // MARK: Texte (rein, vom Selftest geprüft)
 
-    static let snippetHint = "Text markieren, Taste halten, „Speicher das als Snippet …“ sagen."
+    static let emptyDictionaryCopy = "Wie heißt jemand, den du oft erwähnst? Bring Tell die richtige Schreibweise bei."
+    static let emptySnippetsCopy = "Ein Wort für einen ganzen Text. Sage „Meine Adresse“ und Tell setzt sie ein."
+    static let snippetHint = emptySnippetsCopy
+
+    /// Gelerntes bleibt in der Liste sichtbar und löschbar, auch wenn automatisches Lernen aus ist.
+    static func learnedNote(autoLearn: Bool, hasEntries: Bool) -> String? {
+        guard hasEntries, !autoLearn else { return nil }
+        return "Automatisches Lernen ist aus. Gemerkte Wörter bleiben hier sichtbar und lassen sich jederzeit löschen."
+    }
 
     /// Eine Zeile Vorschau (Zeilenumbrüche als Leerzeichen)
     static func preview(_ text: String) -> String {
@@ -302,7 +318,7 @@ struct WordsPane: View {
 
     static func importNote(_ r: LocalGlossaryStore.MergeResult) -> String {
         var text = r.isEmpty ? "Nichts Neues in der Datei." : "Übernommen: \(summary(terms: r.terms, aliases: r.aliases))."
-        if r.skippedAliases > 0 { text += " Korrekturen lernt der Dienst selbst." }
+        if r.skippedAliases > 0 { text += " Korrekturen lernt Tell selbst." }
         return text
     }
 

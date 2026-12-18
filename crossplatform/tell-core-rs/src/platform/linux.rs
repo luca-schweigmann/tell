@@ -3,12 +3,12 @@
 //! Einfügen endet immer mit erreichbarem Text: Taste im Terminal `Strg+Umschalt+V`, sonst `Strg+V`; scheitert die Taste,
 //! liegt der Text in der Zwischenablage und der Fehler sagt, wie es weitergeht. Ein kopiertes Bild oder Dateien verdrängt er nie.
 
-use super::injector::{backup, Backup, InjectError, PasteChord, TextInjector, WtypeInjector, PASTE_RESTORE_DELAY};
-use super::mic::MicError;
+use super::injector::{backup, Backup, InjectError, KeyBackend, PasteChord, RestoreCoordinator, TextInjector, WtypeInjector, PASTE_RESTORE_DELAY};
 use super::runner::{CmdOutput, CommandRunner, RunOptions};
 use crate::preroll::{samples_for, Ring};
 use std::io::{self, Read};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -19,7 +19,7 @@ pub type OnBlock = Box<dyn FnMut(&[i16]) + Send>;
 
 pub use super::mic::{capture_command, CaptureCommand};
 
-/// Laufende Aufnahme. Jeder Block (höchstens 100 ms) geht sofort an `on_block`.
+/// Laufende Aufnahme. Jeder Block (höchstens 20 ms) geht sofort an `on_block`.
 pub struct Capture {
     child: Child,
     reader: JoinHandle<()>,
@@ -27,6 +27,10 @@ pub struct Capture {
     /// Aufnahme blockiert mitten im Diktat) und behält nur die letzten `STDERR_KEEP` Bytes
     stderr_tail: Arc<Mutex<Vec<u8>>>,
     stderr_reader: JoinHandle<()>,
+    /// So viele Samples wurden vom Leser schon an `on_block` übergeben (exakte Positionsgrenze beim Stopp)
+    samples: Arc<AtomicU64>,
+    /// Gesetzt, sobald `stop` das Programm selbst beendet: ein danach folgendes EOF ist kein unerwarteter Ausfall
+    stopping: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// So viel von der Fehlerausgabe des Aufnahmeprogramms bleibt für die Fehlermeldung erhalten
@@ -50,12 +54,14 @@ fn drain_tail(mut source: impl Read, tail: &Mutex<Vec<u8>>) {
 }
 
 impl Capture {
-    /// Was nach dem Loslassen noch im Puffer von Mikrofon und PipeWire steckt
-    pub const TAIL: Duration = Duration::from_millis(60);
-
     /// Läuft das Aufnahmeprogramm noch?
     pub fn alive(&mut self) -> bool {
         matches!(self.child.try_wait(), Ok(None))
+    }
+
+    /// Bisher gelesene Samples (für die exakte Stopp-Grenze der warmen Aufnahme)
+    fn samples(&self) -> u64 {
+        self.samples.load(Ordering::SeqCst)
     }
 
     pub fn start(cmd: &CaptureCommand, mut on_block: OnBlock) -> io::Result<Self> {
@@ -65,27 +71,63 @@ impl Capture {
         let stderr_tail = Arc::new(Mutex::new(Vec::new()));
         let sink = stderr_tail.clone();
         let stderr_reader = std::thread::spawn(move || drain_tail(stderr, &sink));
+        let samples = Arc::new(AtomicU64::new(0));
+        let counter = samples.clone();
+        let stopping = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stopped = stopping.clone();
         let reader = std::thread::spawn(move || {
-            let mut bytes = Vec::with_capacity(3200);
+            // 20 ms bei 16 kHz/mono/s16 – kurze Blöcke statt 100-ms-Lesevorgängen: der Stopp wartet nicht auf einen
+            // halbvollen Riesenblock, und das letzte Wort bleibt sauber an der Stopp-Grenze.
+            let mut buf = [0u8; 640];
+            let mut carry: Option<u8> = None;
+            let mut pcm: Vec<i16> = Vec::with_capacity(320);
             loop {
-                bytes.clear();
-                if stdout.by_ref().take(3200).read_to_end(&mut bytes).is_err() || bytes.len() < 2 {
-                    return;
+                let n = match stdout.read(&mut buf) {
+                    Ok(0) | Err(_) => {
+                        // Unerwartetes Ende sofort melden (leerer Block = Aufnahme weg); beim eigenen Stopp ist es normal.
+                        if !stopped.load(Ordering::SeqCst) {
+                            on_block(&[]);
+                        }
+                        return;
+                    }
+                    Ok(n) => n,
+                };
+                pcm.clear();
+                let data = &buf[..n];
+                let mut i = 0;
+                if let Some(lo) = carry.take() {
+                    if !data.is_empty() {
+                        pcm.push(i16::from_le_bytes([lo, data[0]]));
+                        i = 1;
+                    }
                 }
-                let pcm: Vec<i16> = bytes.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect();
-                on_block(&pcm);
+                while i + 1 < data.len() {
+                    pcm.push(i16::from_le_bytes([data[i], data[i + 1]]));
+                    i += 2;
+                }
+                if i < data.len() {
+                    carry = Some(data[i]);
+                }
+                if !pcm.is_empty() {
+                    counter.fetch_add(pcm.len() as u64, Ordering::SeqCst);
+                    on_block(&pcm);
+                }
             }
         });
-        Ok(Self { child, reader, stderr_tail, stderr_reader })
+        Ok(Self { child, reader, stderr_tail, stderr_reader, samples, stopping })
     }
 
     /// Beenden, ohne das letzte Wort abzuschneiden. `Err`, wenn das Aufnahmeprogramm schon vorher ausgefallen war.
     pub fn stop(mut self) -> Result<(), String> {
-        std::thread::sleep(Self::TAIL);
-        let died = self.child.try_wait().ok().flatten().is_some();
+        // Kein fester Warte-Block mehr: was das Programm beim SIGTERM noch in die Pipe schreibt, liest der Leser bis EOF.
+        let mut died = matches!(self.child.try_wait(), Ok(Some(_)));
         if !died {
             // SIGTERM statt kill(): das Programm leert seinen Puffer noch in die Pipe
-            unsafe { libc::kill(self.child.id() as libc::pid_t, libc::SIGTERM) };
+            self.stopping.store(true, Ordering::SeqCst);
+            let sent = unsafe { libc::kill(self.child.id() as libc::pid_t, libc::SIGTERM) };
+            if sent != 0 {
+                died = true; // schon vor dem Signal von selbst beendet
+            }
             let deadline = std::time::Instant::now() + Duration::from_secs(1);
             while self.child.try_wait().ok().flatten().is_none() {
                 if std::time::Instant::now() > deadline {
@@ -171,13 +213,65 @@ struct WarmState {
 struct Running {
     capture: Capture,
     cmd: CaptureCommand,
-    route: Arc<Mutex<Route>>,
+    route: Arc<RouteShared>,
 }
 
-/// Wohin die Blöcke gehen: während eines Diktats an die Aufnahme, sonst in den Vorpuffer
+/// Wohin die Blöcke gehen: während eines Diktats an die Aufnahme, sonst in den Vorpuffer. Jeder Block trägt seine
+/// absolute Sample-Position; eine Stopp-Grenze (`cutoff`) teilt einen Block exakt an der Grenze, sodass weder das Ende
+/// des alten Diktats in den nächsten Vorpuffer blutet noch ein Sample doppelt oder verloren geht.
 struct Route {
     ring: Ring,
     live: Option<OnBlock>,
+    position: u64,
+    cutoff: Option<u64>,
+}
+
+struct RouteShared {
+    state: Mutex<Route>,
+    wake: Condvar,
+}
+
+impl RouteShared {
+    fn new(capacity: usize) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(Route { ring: Ring::new(capacity), live: None, position: 0, cutoff: None }),
+            wake: Condvar::new(),
+        })
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Route> {
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Einen gelesenen Block an der aktuellen Sample-Position einsortieren. Nach einer Stopp-Grenze geht der Rest an
+    /// den Ring (Vorpuffer des nächsten Diktats), nicht mehr an die alte Aufnahme.
+    fn dispatch(&self, pcm: &[i16]) {
+        let mut r = self.lock();
+        let start = r.position;
+        let end = start + pcm.len() as u64;
+        r.position = end;
+        match r.cutoff {
+            Some(target) if end > target => {
+                let split = target.saturating_sub(start).min(pcm.len() as u64) as usize;
+                if split > 0 {
+                    match r.live.as_mut() {
+                        Some(live) => live(&pcm[..split]),
+                        None => r.ring.push(&pcm[..split]),
+                    }
+                }
+                if split < pcm.len() {
+                    r.ring.push(&pcm[split..]);
+                }
+            }
+            _ => match r.live.as_mut() {
+                Some(live) => live(pcm),
+                None => r.ring.push(pcm),
+            },
+        }
+        if r.cutoff.is_some() {
+            self.wake.notify_all();
+        }
+    }
 }
 
 impl WarmMic {
@@ -235,18 +329,9 @@ impl WarmMic {
     }
 
     fn spawn(cmd: &CaptureCommand, capacity: usize) -> io::Result<Running> {
-        let route = Arc::new(Mutex::new(Route { ring: Ring::new(capacity), live: None }));
+        let route = RouteShared::new(capacity);
         let sink = route.clone();
-        let capture = Capture::start(
-            cmd,
-            Box::new(move |pcm| {
-                let mut r = sink.lock().unwrap();
-                match r.live.as_mut() {
-                    Some(on_block) => on_block(pcm),
-                    None => r.ring.push(pcm),
-                }
-            }),
-        )?;
+        let capture = Capture::start(cmd, Box::new(move |pcm| sink.dispatch(pcm)))?;
         Ok(Running { capture, cmd: cmd.clone(), route })
     }
 
@@ -254,7 +339,36 @@ impl WarmMic {
     pub fn start(&self, mut on_block: OnBlock) -> Result<(StopMic, u64), String> {
         let settings = (self.settings)();
         let capacity = samples_for(settings.pre_roll_ms, RATE);
-        // außerhalb des Locks: fragt PipeWire/PulseAudio
+        // Die Sample-Grenze des Tastendrucks sofort festhalten, bevor pactl/probe laufen: Vorpuffer aus dem Ring nehmen und
+        // alle danach eintreffenden Blöcke in einem kleinen Sammler halten, damit die Vorlauf-Länge exakt dem Druck entspricht.
+        let collector: Arc<Mutex<Vec<i16>>> = Arc::new(Mutex::new(Vec::new()));
+        let hooked_route = {
+            let mut st = self.lock();
+            // Der Leerlauf-Timer darf die warme Aufnahme während der Geräteprüfung nicht unter dem Tastendruck schließen.
+            st.close_at = None;
+            if let Some(r) = st.running.as_mut() {
+                if r.capture.alive() {
+                    let route = r.route.clone();
+                    let mut rt = route.lock();
+                    rt.ring.set_capacity(capacity);
+                    let prefix = rt.ring.take();
+                    let coll = collector.clone();
+                    rt.cutoff = None;
+                    rt.live = Some(Box::new(move |pcm| coll.lock().unwrap().extend_from_slice(pcm)));
+                    drop(rt);
+                    Some((route, prefix))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        let (hooked_route, mut prefix) = match hooked_route {
+            Some((route, prefix)) => (Some(route), prefix),
+            None => (None, Vec::new()),
+        };
+        // außerhalb des Locks: fragt PipeWire/PulseAudio (gleichzeitig, nicht nacheinander)
         let fp = self.fingerprint.as_ref().and_then(|f| f());
         let mut st = self.lock();
         st.close_at = None;
@@ -292,15 +406,26 @@ impl WarmMic {
             st.running = Some(running);
         }
         let running = st.running.as_ref().expect("gerade gestartet");
+        let same_route = hooked_route.as_ref().is_some_and(|h| Arc::ptr_eq(h, &running.route));
+        if !same_route {
+            prefix.clear();
+            collector.lock().unwrap().clear();
+        }
         let pre_roll = {
-            let mut route = running.route.lock().unwrap();
-            route.ring.set_capacity(capacity);
-            let prefix = route.ring.take();
+            let route = running.route.clone();
+            let mut rt = route.lock();
+            rt.ring.set_capacity(capacity);
+            let collected = std::mem::take(&mut *collector.lock().unwrap());
+            let pre = prefix.len() as u64;
             if !prefix.is_empty() {
                 on_block(&prefix);
             }
-            route.live = Some(on_block);
-            prefix.len() as u64
+            if !collected.is_empty() {
+                on_block(&collected);
+            }
+            rt.cutoff = None;
+            rt.live = Some(on_block);
+            pre
         };
         st.generation += 1;
         let (shared, generation, warm_for) = (self.shared.clone(), st.generation, self.warm_for);
@@ -315,10 +440,19 @@ impl WarmMic {
         }
         let Some(r) = st.running.as_mut() else { return Ok(()) };
         if keep_warm && r.capture.alive() {
-            std::thread::sleep(Capture::TAIL);
-            let alive = r.capture.alive();
-            r.route.lock().unwrap().live = None;
-            if alive {
+            // Exakte Stopp-Grenze: alle bis hier gelesenen Samples gehen noch an die laufende Aufnahme; alles danach in den
+            // Ring für das nächste Diktat. Kein fester Sleep, der Stop kehrt nach dem Umschalten sofort zurück.
+            let route = r.route.clone();
+            let target = r.capture.samples();
+            let mut route_state = route.lock();
+            route_state.cutoff = Some(target);
+            while route_state.position < target {
+                route_state = route.wake.wait(route_state).unwrap_or_else(|p| p.into_inner());
+            }
+            route_state.live = None;
+            route_state.cutoff = None;
+            drop(route_state);
+            if r.capture.alive() {
                 st.close_at = Some((Instant::now() + warm_for, generation));
                 shared.wake.notify_all();
                 return Ok(());
@@ -327,7 +461,7 @@ impl WarmMic {
         let r = st.running.take().expect("oben geprüft");
         let route = r.route.clone();
         let result = r.capture.stop(); // der Rest im Puffer geht noch an die Aufnahme
-        route.lock().unwrap().live = None;
+        route.lock().live = None;
         if result.is_err() {
             st.choice = None; // beim nächsten Mal neu prüfen
         }
@@ -381,8 +515,14 @@ pub fn source_fingerprint(runner: &dyn CommandRunner) -> Option<String> {
     if !runner.exists("pactl") {
         return None;
     }
-    let default = runner.run("pactl", &["get-default-source"], &RunOptions::default()).ok().filter(CmdOutput::success)?.stdout_str();
-    let list = runner.run("pactl", &["list", "short", "sources"], &RunOptions::default()).ok().filter(CmdOutput::success)?.stdout_str();
+    // Beide Abfragen zugleich: die Latenz des Tastendrucks wartet höchstens auf einen pactl-Aufruf, nicht auf zwei.
+    let (default, list) = std::thread::scope(|s| {
+        let d = s.spawn(|| runner.run("pactl", &["get-default-source"], &RunOptions::default()));
+        let l = s.spawn(|| runner.run("pactl", &["list", "short", "sources"], &RunOptions::default()));
+        (d.join().ok().and_then(|r| r.ok()), l.join().ok().and_then(|r| r.ok()))
+    });
+    let default = default.filter(CmdOutput::success)?.stdout_str();
+    let list = list.filter(CmdOutput::success)?.stdout_str();
     let mut names: Vec<&str> = list.lines().filter_map(|l| l.split('\t').nth(1)).collect();
     names.sort_unstable();
     Some(format!("{}|{}", default.trim(), names.join(",")))
@@ -396,6 +536,33 @@ const TERMINALS: [&str; 12] = [
     "org.gnome.terminal", "gnome-terminal-server", "org.gnome.ptyxis", "xfce4-terminal", "terminator",
 ];
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ActiveWindow {
+    class: String,
+    /// stabile Kennung (Hyprland-Adresse, sonst Klassen-Fallback)
+    id: String,
+}
+
+fn parse_active_window(stdout: &[u8]) -> Option<ActiveWindow> {
+    let window: serde_json::Value = serde_json::from_slice(stdout).ok()?;
+    let class = window["class"].as_str().unwrap_or_default().to_lowercase();
+    let id = window["address"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| (!class.is_empty()).then(|| format!("class:{class}")))?;
+    Some(ActiveWindow { class, id })
+}
+
+/// Aktives Hyprland-Fenster, sofern `hyprctl` es meldet (für Fokusprüfung und Terminal-Erkennung)
+fn hyprland_active_window(runner: &dyn CommandRunner) -> Option<ActiveWindow> {
+    let out = runner.run("hyprctl", &["activewindow", "-j"], &RunOptions::default()).ok()?;
+    if !out.success() {
+        return None;
+    }
+    parse_active_window(&out.stdout)
+}
+
 pub struct WaylandInjector {
     runner: Arc<dyn CommandRunner>,
     hyprland: bool,
@@ -405,7 +572,8 @@ pub struct WaylandInjector {
     /// Wartezeit nach der Einfügen-Taste, bevor die alte Zwischenablage zurückkommt (`paste-restore-delay`)
     pub restore_delay: Duration,
     delays: bool,
-    warning: Mutex<Option<String>>,
+    warning: Arc<Mutex<Option<String>>>,
+    restore: Arc<RestoreCoordinator>,
 }
 
 impl WaylandInjector {
@@ -417,7 +585,8 @@ impl WaylandInjector {
             restore_clipboard: true,
             restore_delay: PASTE_RESTORE_DELAY,
             delays: true,
-            warning: Mutex::new(None),
+            warning: Arc::new(Mutex::new(None)),
+            restore: RestoreCoordinator::new(),
         }
     }
 
@@ -427,62 +596,71 @@ impl WaylandInjector {
         self
     }
 
-    fn terminal_focused(&self) -> bool {
-        if !self.hyprland {
-            return false;
-        }
-        let Ok(out) = self.runner.run("hyprctl", &["activewindow", "-j"], &RunOptions::default()) else { return false };
-        let window: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
-        let class = window["class"].as_str().unwrap_or_default().to_lowercase();
-        TERMINALS.contains(&class.as_str())
+    fn active_window(&self) -> Option<ActiveWindow> {
+        self.hyprland.then(|| hyprland_active_window(&*self.runner)).flatten()
     }
 
-    fn paste(&self, keys: Arc<dyn CommandRunner>, chord: PasteChord, text: &str) -> Result<(), InjectError> {
-        let mut w = WtypeInjector::new(keys);
+    fn paste(
+        &self,
+        backend: KeyBackend,
+        chord: PasteChord,
+        text: &str,
+        expected_focus: Option<String>,
+    ) -> Result<(), InjectError> {
+        let mut w = WtypeInjector::new(self.runner.clone())
+            .with_backend(backend)
+            .with_warning(self.warning.clone())
+            .with_restore(self.restore.clone());
         w.after_paste = self.restore_delay;
         if !self.delays {
             w = w.without_delays();
         }
         w.paste_chord = chord;
         w.restore_clipboard = self.restore_clipboard;
-        let result = w.insert(text);
-        if let Some(warning) = w.take_warning() {
-            *self.warning.lock().unwrap() = Some(warning);
+        if self.hyprland && expected_focus.is_some() {
+            let runner = self.runner.clone();
+            w.set_focus_guard(Arc::new(move || hyprland_active_window(&*runner).map(|w| w.id)), expected_focus.clone());
         }
-        result
-    }
-}
-
-impl TextInjector for WaylandInjector {
-    fn name(&self) -> &'static str {
-        "wayland"
+        w.insert_at(text, expected_focus.as_deref())
     }
 
-    fn take_warning(&self) -> Option<String> {
-        self.warning.lock().unwrap().take()
-    }
-
-    fn insert(&self, text: &str) -> Result<(), InjectError> {
+    fn insert_inner(&self, text: &str, captured_focus: Option<String>) -> Result<(), InjectError> {
         *self.warning.lock().unwrap() = None;
         if !self.runner.exists("wl-copy") {
-            return Err(InjectError::Unsupported("Zum Einfügen fehlt das Paket wl-clipboard. Dein Text ist gesichert: tell recover".into()));
+            return Err(InjectError::Unsupported("Zum Einfügen fehlt das Paket wl-clipboard. Dein Text ist gesichert und im Verlauf kopierbar.".into()));
         }
-        let chord = if self.terminal_focused() { PasteChord::CtrlShiftV } else { self.paste_chord };
-        if self.runner.exists("wtype") && self.paste(self.runner.clone(), chord, text).is_ok() {
-            return Ok(());
+        let active = self.active_window();
+        let chord = if active.as_ref().is_some_and(|w| TERMINALS.contains(&w.class.as_str())) {
+            PasteChord::CtrlShiftV
+        } else {
+            self.paste_chord
+        };
+        let expected_focus = captured_focus.or_else(|| active.map(|w| w.id));
+        if self.runner.exists("wtype") {
+            match self.paste(KeyBackend::Wtype, chord, text, expected_focus.clone()) {
+                Ok(()) => return Ok(()),
+                // Nur sauberer Start-/Verfügbarkeitsfehler vor Wirkung: dann darf ydotool übernehmen. Ein Timeout,
+                // Fokuswechsel oder Fehler nach begonnenem Tippen wird nicht blind wiederholt.
+                Err(e) if e.safe_to_fallback() => {}
+                Err(e) => return Err(e),
+            }
         }
-        if self.runner.exists("ydotool") && self.paste(Arc::new(Ydotool { inner: self.runner.clone(), chord }), chord, text).is_ok() {
-            return Ok(());
+        if self.runner.exists("ydotool") {
+            match self.paste(KeyBackend::Ydotool, chord, text, expected_focus) {
+                Ok(()) => return Ok(()),
+                Err(e) if e.safe_to_fallback() => {}
+                Err(e) => return Err(e),
+            }
         }
         let hint = if self.runner.exists("wtype") || self.runner.exists("ydotool") { "" } else { " Damit Tell selbst einfügt, installiere wtype oder ydotool." };
         // nur über leere oder reine Text-Zwischenablage legen: Bild, HTML oder Dateien verdrängt das Diktat nie
         if !matches!(backup(&*self.runner, false), Ok(Some(Backup::Empty | Backup::Text(_)))) {
-            return Err(InjectError::Unsupported(format!("Einfügen ging nicht. Dein Diktat ist im Verlauf gesichert (tell recover), deine Zwischenablage ist unverändert.{hint}")));
+            return Err(InjectError::Unsupported(format!("Einfügen ging nicht. Dein Diktat ist im Verlauf gesichert und dort kopierbar, deine Zwischenablage ist unverändert.{hint}")));
         }
         let copy = RunOptions { stdin: Some(text.as_bytes().to_vec()), capture: false, ..Default::default() };
         let copied = self.runner.run("wl-copy", &["--type", "text/plain;charset=utf-8"], &copy).is_ok_and(|o| o.success());
         if !copied {
-            return Err(InjectError::Unsupported("Einfügen ging nicht. Dein Text ist gesichert: tell recover".into()));
+            return Err(InjectError::Unsupported("Einfügen ging nicht. Dein Text ist gesichert und im Verlauf kopierbar.".into()));
         }
         let key = match chord {
             PasteChord::CtrlV => "Strg+V",
@@ -493,45 +671,25 @@ impl TextInjector for WaylandInjector {
     }
 }
 
-/// Lässt `WtypeInjector` (Zwischenablage sichern, einfügen, wiederherstellen) die Taste mit `ydotool` drücken. Nötig, wo der
-/// Compositor das virtuelle Tastatur-Protokoll von `wtype` nicht kennt (GNOME, KDE).
-struct Ydotool {
-    inner: Arc<dyn CommandRunner>,
-    chord: PasteChord,
-}
-
-impl CommandRunner for Ydotool {
-    fn run(&self, program: &str, args: &[&str], opts: &RunOptions) -> io::Result<CmdOutput> {
-        if program != "wtype" {
-            return self.inner.run(program, args, opts);
-        }
-        if args.first() == Some(&"--") {
-            // `ydotool type` kennt nur US-Tasten und würde Umlaute verfälschen
-            return Ok(CmdOutput::fail(1, "ydotool tippt keine Umlaute"));
-        }
-        // Linux-Tastencodes: 29 Strg, 42 Umschalt, 47 V, 110 Einfg
-        let keys: &[&str] = match self.chord {
-            PasteChord::CtrlV => &["key", "29:1", "47:1", "47:0", "29:0"],
-            PasteChord::CtrlShiftV => &["key", "29:1", "42:1", "47:1", "47:0", "42:0", "29:0"],
-            PasteChord::ShiftInsert => &["key", "42:1", "110:1", "110:0", "42:0"],
-        };
-        self.inner.run("ydotool", keys, opts)
+impl TextInjector for WaylandInjector {
+    fn name(&self) -> &'static str {
+        "wayland"
     }
 
-    fn exists(&self, program: &str) -> bool {
-        self.inner.exists(if program == "wtype" { "ydotool" } else { program })
+    fn capture_focus(&self) -> Option<String> {
+        self.active_window().map(|w| w.id)
     }
 
-    fn own_selection(&self, program: &str, args: &[&str], stdin: &[u8]) -> io::Result<Option<Box<dyn super::runner::SelectionOwner>>> {
-        self.inner.own_selection(program, args, stdin)
+    fn take_warning(&self) -> Option<String> {
+        self.warning.lock().unwrap().take()
     }
 
-    fn serves_formats(&self) -> bool {
-        self.inner.serves_formats()
+    fn insert(&self, text: &str) -> Result<(), InjectError> {
+        self.insert_inner(text, None)
     }
 
-    fn serve_formats(&self, formats: &[(String, Vec<u8>)], expect: Option<&[u8]>) -> io::Result<bool> {
-        self.inner.serve_formats(formats, expect)
+    fn insert_at(&self, text: &str, expected_focus: Option<&str>) -> Result<(), InjectError> {
+        self.insert_inner(text, expected_focus.map(str::to_string))
     }
 }
 
@@ -539,6 +697,7 @@ impl CommandRunner for Ydotool {
 mod tests {
     use super::*;
     use crate::platform::injector::fake::{Clipboard, TEXT};
+    use crate::platform::injector::TYPE_CHUNK_CHARS;
     use crate::platform::runner::ScriptedRunner;
     use std::sync::Mutex;
 
@@ -620,9 +779,9 @@ mod tests {
     #[test]
     fn missing_or_broken_clipboard_names_the_saved_text() {
         let msg = insert(&desktop(&[], "firefox", &[])).unwrap_err().to_string();
-        assert!(msg.contains("wl-clipboard") && msg.contains("tell recover"), "{msg}");
+        assert!(msg.contains("wl-clipboard") && msg.contains("gesichert") && !msg.contains("tell recover"), "{msg}");
         let msg = insert(&desktop(&["wl-copy", "wl-paste"], "firefox", &["wl-copy"])).unwrap_err().to_string();
-        assert!(msg.contains("tell recover"), "{msg}");
+        assert!(msg.contains("gesichert") && msg.contains("Verlauf") && !msg.contains("tell recover"), "{msg}");
     }
 
     #[test]
@@ -657,6 +816,77 @@ mod tests {
         assert_eq!((r, n), (Ok(()), 3000));
         let (r, n) = run("head -c 4000 /dev/zero; echo 'Gerät weg' >&2");
         assert_eq!((r, n), (Err("Gerät weg".into()), 2000));
+    }
+
+    #[test]
+    fn stop_boundary_splits_samples_exactly_between_recording_and_next_pre_roll() {
+        let route = RouteShared::new(4);
+        let live = Arc::new(Mutex::new(Vec::new()));
+        let sink = live.clone();
+        route.lock().live = Some(Box::new(move |pcm| sink.lock().unwrap().extend_from_slice(pcm)));
+        route.dispatch(&[1, 2, 3]);
+        route.lock().cutoff = Some(4);
+        route.dispatch(&[4, 5, 6]); // Grenze mitten im Block: 4 gehört noch zur Aufnahme, 5/6 in den Ring
+        route.dispatch(&[7, 8]);
+        let mut r = route.lock();
+        r.live = None;
+        let pre_roll = r.ring.take();
+        drop(r);
+        assert_eq!(*live.lock().unwrap(), vec![1, 2, 3, 4], "Wortende bleibt bei der alten Aufnahme");
+        assert_eq!(pre_roll, vec![5, 6, 7, 8], "Rest blutet nicht in den nächsten Vorpuffer");
+    }
+
+    #[test]
+    fn warm_mic_stop_returns_faster_than_the_old_60ms_floor() {
+        let settings = Arc::new(Mutex::new(MicSettings { key: "auto".into(), pre_roll_ms: 300 }));
+        let mic = warm_mic(talking(), settings, false, Duration::from_secs(60));
+        let (stop, _) = mic.start(sink().1).unwrap();
+        std::thread::sleep(Duration::from_millis(120));
+        let t = Instant::now();
+        stop().unwrap();
+        assert!(t.elapsed() < Duration::from_millis(50), "Stop-Floor entfernt: {:?}", t.elapsed());
+        assert!(mic.is_open(), "bleibt für den Vorpuffer warm");
+    }
+
+    #[test]
+    fn direct_follow_up_recording_gets_only_fresh_audio_in_its_pre_roll() {
+        // Aufnahmequelle: schreibt Wert 257, bis die Markierungsdatei entsteht, danach 514 (wie zwei verschiedene Wörter).
+        let dir = tempfile::tempdir().unwrap();
+        let flag = dir.path().join("zweiter");
+        let cmd = CaptureCommand {
+            program: "sh",
+            args: vec![
+                "-c".into(),
+                format!(
+                    r#"a=$(head -c 320 /dev/zero | tr '\0' '\1'); b=$(head -c 320 /dev/zero | tr '\0' '\2'); while [ ! -f '{}' ]; do printf '%s' "$a"; sleep 0.01; done; while :; do printf '%s' "$b"; sleep 0.01; done"#,
+                    flag.display()
+                ),
+            ],
+        };
+        let settings = Arc::new(Mutex::new(MicSettings { key: "auto".into(), pre_roll_ms: 300 }));
+        let mic = warm_mic(cmd, settings, false, Duration::from_secs(60));
+        let (first, first_block) = sink();
+        let (stop1, _) = mic.start(first_block).unwrap();
+        std::thread::sleep(Duration::from_millis(120));
+        std::fs::write(&flag, b"1").unwrap();
+        std::thread::sleep(Duration::from_millis(120));
+        let t = Instant::now();
+        stop1().unwrap();
+        assert!(t.elapsed() < Duration::from_millis(50), "auch der Stopp mit Grenze ist schnell: {:?}", t.elapsed());
+        // Der erste Aufnahme-Block der Folgeaufnahme ist reiner Vorpuffer nach der Grenze; kein Rest des ersten Worts.
+        std::thread::sleep(Duration::from_millis(120));
+        let (second, second_block) = sink();
+        let (stop2, pre) = mic.start(second_block).unwrap();
+        std::thread::sleep(Duration::from_millis(60));
+        stop2().unwrap();
+        let first = first.lock().unwrap().clone();
+        let second = second.lock().unwrap().clone();
+        assert!(first.iter().any(|s| *s == 257), "erste Aufnahme hatte das erste Wort");
+        assert!(first.iter().any(|s| *s == 514), "späte Samples vor der Grenze gehören noch zur ersten Aufnahme");
+        assert!(pre > 0, "Vorpuffer kam an");
+        // Der übergebene Prefix der zweiten Aufnahme (erste `pre` Samples) sowie alles danach ist frei vom alten Wert.
+        assert!(second[..pre as usize].iter().all(|s| *s == 514), "kein Rest-Audio des ersten Diktats im Vorpuffer");
+        assert!(second.iter().all(|s| *s == 514), "zweite Aufnahme bleibt sauber");
     }
 
     #[test]
@@ -885,6 +1115,146 @@ mod tests {
         assert_eq!(source_fingerprint(&r).unwrap(), a, "die eigene Aufnahme ändert nichts");
         assert_eq!(a, "usb-a|usb-a,usb-b");
         assert_eq!(source_fingerprint(&ScriptedRunner::ok(&[])), None);
+    }
+
+    #[test]
+    fn wayland_focus_change_restores_clipboard_and_never_presses_the_paste_key() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let clip = Clipboard::new(TEXT, "alt");
+        let seen = Arc::new(AtomicUsize::new(0));
+        let (c_run, c_own, c_serve) = (clip.clone(), clip.clone(), clip.clone());
+        let counter = seen.clone();
+        let r = Arc::new(
+            ScriptedRunner::new(&["wl-copy", "wl-paste", "wtype"], move |c| {
+                Ok(match c.program.as_str() {
+                    "hyprctl" => {
+                        let n = counter.fetch_add(1, Ordering::SeqCst);
+                        CmdOutput::ok(&format!("{{\"address\":\"0x{}\",\"class\":\"firefox\"}}", if n < 2 { 1 } else { 2 }))
+                    }
+                    _ => c_run.answer(c),
+                })
+            })
+            .with_owner(move |c| Ok(Some(c_own.claim(c.stdin.as_deref().unwrap_or_default()))))
+            .with_formats(move |f, expect| Ok(c_serve.serve(f, expect))),
+        );
+        let err = WaylandInjector::new(r.clone(), true).without_delays().insert("Grüße").unwrap_err();
+        assert!(matches!(&err, InjectError::Aborted(_)), "{err}");
+        assert!(
+            r.calls().iter().all(|c| !(c.program == "wtype" && c.args.iter().any(|a| a == "-M"))),
+            "keine Einfügen-Taste nach Fokuswechsel: {:?}",
+            r.lines()
+        );
+        assert_eq!(clip.get().1, "alt", "Zwischenablage wird zurückgelegt");
+    }
+
+    #[test]
+    fn ydotool_is_not_started_after_a_wtype_timeout_or_partial_typing() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        // Timeout beim Drücken der Einfügen-Taste: wtype könnte noch wirken -> kein ydotool-Fallback
+        let clip = Clipboard::new(TEXT, "alt");
+        let (c_run, c_own) = (clip.clone(), clip.clone());
+        let r = Arc::new(
+            ScriptedRunner::new(&["wl-copy", "wl-paste", "wtype", "ydotool"], move |c| {
+                Ok(match c.program.as_str() {
+                    "hyprctl" => CmdOutput::ok("{\"class\":\"firefox\"}"),
+                    "wtype" => return Err(io::Error::new(io::ErrorKind::TimedOut, "wtype hängt")),
+                    _ => c_run.answer(c),
+                })
+            })
+            .with_owner(move |c| Ok(Some(c_own.claim(c.stdin.as_deref().unwrap_or_default())))),
+        );
+        let err = WaylandInjector::new(r.clone(), true).without_delays().insert("Grüße").unwrap_err();
+        assert!(matches!(&err, InjectError::Spawn { program, .. } if program == "wtype"), "{err}");
+        assert!(r.calls().iter().all(|c| c.program != "ydotool"), "kein blindes ydotool nach Timeout: {:?}", r.lines());
+
+        // Fehler nach dem ersten getippten Stück: ydotool würde den ganzen Text doppeln
+        let long = "a".repeat(TYPE_CHUNK_CHARS + 5);
+        let seen = Arc::new(AtomicUsize::new(0));
+        let counter = seen.clone();
+        let r = Arc::new(ScriptedRunner::new(&["wl-copy", "wl-paste", "wtype", "ydotool"], move |c| {
+            match c.program.as_str() {
+                "hyprctl" => Ok(CmdOutput::ok("{\"class\":\"firefox\"}")),
+                "wl-paste" => {
+                    if c.args.first().map(String::as_str) == Some("--list-types") {
+                        Ok(CmdOutput::ok("image/png\n"))
+                    } else {
+                        Ok(CmdOutput::ok("Bild"))
+                    }
+                }
+                "wtype" => {
+                    let n = counter.fetch_add(1, Ordering::SeqCst);
+                    if n > 0 {
+                        Err(io::Error::new(io::ErrorKind::TimedOut, "wtype hängt"))
+                    } else {
+                        Ok(CmdOutput::default())
+                    }
+                }
+                _ => Ok(CmdOutput::default()),
+            }
+        }));
+        let err = WaylandInjector::new(r.clone(), true).without_delays().insert(&long).unwrap_err();
+        assert!(matches!(&err, InjectError::MaybePartial(_)), "{err}");
+        assert!(r.calls().iter().all(|c| c.program != "ydotool"), "kein ydotool nach begonnenem Tippen: {:?}", r.lines());
+        let typed: Vec<_> = r.calls().into_iter().filter(|c| c.program == "wtype").collect();
+        assert_eq!(typed.len(), 2, "genau ein erfolgreiches und ein abgebrochenes Stück");
+    }
+
+    #[test]
+    fn ydotool_only_with_protected_password_clipboard_never_presses_keys_and_keeps_text() {
+        let clip = Clipboard::new("text/plain\nx-kde-passwordManagerHint\n", "mein passwort");
+        let r = with_clipboard(&clip, &["wl-copy", "wl-paste", "ydotool"], "firefox", &[]);
+        let text: String = (0..401).map(|i| char::from(b'a' + (i % 26) as u8)).collect();
+        let err = WaylandInjector::new(r.clone(), true).without_delays().insert(&text).unwrap_err();
+        assert!(matches!(err, InjectError::Unsupported(_)), "{err}");
+        assert!(err.to_string().contains("gesichert"), "{err}");
+        assert_eq!(clip.get(), ("text/plain\nx-kde-passwordManagerHint\n".into(), "mein passwort".into()), "Zwischenablage unberührt");
+        assert!(r.calls().iter().all(|c| c.program != "ydotool"), "ydotool darf weder drücken noch tippen: {:?}", r.lines());
+        assert!(r.calls().iter().all(|c| c.program != "wl-copy" && c.program != "tell"), "keine Clipboard-Änderung: {:?}", r.lines());
+        assert!(r.calls().iter().all(|c| !(c.program == "wtype")), "kein wtype-Fallback: {:?}", r.lines());
+    }
+
+    #[test]
+    fn wayland_restore_false_does_not_wait_the_650ms_restore_delay() {
+        let clip = Clipboard::new(TEXT, "alt");
+        let r = with_clipboard(&clip, &["wl-copy", "wl-paste", "wtype"], "firefox", &[]);
+        let mut w = WaylandInjector::new(r, true);
+        w.restore_clipboard = false;
+        w.restore_delay = Duration::from_millis(650);
+        let t = Instant::now();
+        w.insert("Diktat").unwrap();
+        assert!(t.elapsed() < Duration::from_millis(120), "650 ms müssen komplett weg sein: {:?}", t.elapsed());
+        assert_eq!(clip.get().1, "Diktat", "ohne Restore bleibt das Diktat liegen");
+    }
+
+    #[test]
+    fn wayland_background_restore_returns_immediately_and_restores_in_order() {
+        let clip = Clipboard::new(TEXT, "alt");
+        let r = with_clipboard(&clip, &["wl-copy", "wl-paste", "wtype"], "firefox", &[]);
+        let mut w = WaylandInjector::new(r.clone(), true);
+        w.restore_delay = Duration::from_millis(200);
+        let t = Instant::now();
+        w.insert("Erstes Diktat").unwrap();
+        assert!(t.elapsed() < Duration::from_millis(120), "Worker wartet nicht auf Restore: {:?}", t.elapsed());
+        assert_eq!(clip.get().1, "Erstes Diktat", "Restore läuft im Hintergrund");
+        // zweites Diktat sofort: wartet vor dem Lesen des Backups auf den geordneten Abschluss des ersten
+        w.insert("Zweites Diktat").unwrap();
+        assert_eq!(clip.get().1, "Zweites Diktat");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while clip.get().1 != "alt" && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(clip.get().1, "alt", "nach beiden Diktaten steht der ursprüngliche Inhalt wieder da");
+        assert!(r.lines().iter().filter(|l| l.as_str() == "wtype -M ctrl -k v -m ctrl").count() == 2);
+    }
+
+    #[test]
+    fn vanished_wayland_focus_before_input_aborts_without_touching_clipboard() {
+        let clip = Clipboard::new(TEXT, "alt");
+        let r = with_clipboard(&clip, &["wl-copy", "wl-paste", "wtype"], "firefox", &[]);
+        let err = WaylandInjector::new(r.clone(), true).without_delays().insert_at("Diktat", Some("window-a")).unwrap_err();
+        assert!(matches!(err, InjectError::Aborted(_)), "{err}");
+        assert_eq!(clip.get().1, "alt", "Zwischenablage unberührt");
+        assert!(r.calls().iter().all(|c| !(c.program == "wtype")), "keine Taste bei fehlendes Ziel: {:?}", r.lines());
     }
 
     #[test]

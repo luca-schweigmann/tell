@@ -47,7 +47,7 @@ impl SherpaOnnxEngine {
 
 impl AsrEngine for SherpaOnnxEngine {
     fn name(&self) -> String {
-        format!("sherpa-onnx parakeet-tdt-0.6b-v3-{} ({} Threads)", self.variant.as_str(), self.threads)
+        format!("sherpa-onnx parakeet-tdt-0.6b-{} ({} Threads)", self.variant.as_str(), self.threads)
     }
 
     fn transcribe(&self, samples: &[f32], sample_rate: u32) -> Result<String, AsrError> {

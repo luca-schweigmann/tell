@@ -155,7 +155,7 @@ nonisolated struct KeyboardMetrics: Equatable, Sendable {
     /// How much shorter row 4's keycaps are than the others: where Apple's row 4 reaches
     /// below the bottom of a third-party keyboard's view, Hex's keeps Apple's top edge.
     var bottomRowTrim: CGFloat = 0
-    /// Row 4 on the letter columns, as Apple's is turned: the page key, the globe and emoji on
+    /// Row 4 on the letter columns, as Apple's is turned: the page key, emoji and the globe on
     /// row 1's columns from q, space after them, and return from this many letter pitches in
     /// (8, o's column). nil: the iPhone's portrait row.
     var bottomRowReturnColumn: CGFloat?
@@ -595,11 +595,29 @@ nonisolated struct KeyboardLayout: Equatable, Sendable {
         CGRect(x: horizontalInset, y: metrics.stripTop, width: width - 2 * horizontalInset, height: metrics.stripHeight)
     }
 
+    /// Bottom edge of the top strip's visible content (suggestion pills and the in-strip Dictate
+    /// trigger), in keyboard coordinates.
+    var stripVisualMaxY: CGFloat {
+        let contentHeight = max(metrics.stripPillHeight, metrics.appleBar ? KeyboardMetrics.barHexKeyHeight : 0)
+        return min(stripBarFrame.maxY, metrics.stripTop + metrics.stripTextCenter + contentHeight / 2)
+    }
+
+    /// Whether a floating key preview or callout rect (in keyboard coordinates) overlaps the top
+    /// suggestion/dictation strip's visible band.
+    func popupOverlapsStrip(_ popupFrame: CGRect) -> Bool {
+        popupFrame.minY < stripVisualMaxY && popupFrame.maxY > metrics.stripTop
+    }
+
+    /// Includes the touch padding above the visible bar.
+    func isInStripTouchBand(_ point: CGPoint) -> Bool {
+        point.y >= 0 && point.y < stripBarFrame.maxY
+    }
+
     /// Where the suggestion / undo strip sits.
     var stripFrame: CGRect {
         let full = stripBarFrame
         guard let hex = key(.hex), hex.row < 0 else { return full }
-        let reserved = metrics.appleBar ? KeyboardMetrics.appleIconCellWidth : hex.frame.width + metrics.side + metrics.gap
+        let reserved = metrics.appleBar ? hex.hitFrame.width : hex.frame.width + metrics.side + metrics.gap
         return hexOnLeading
             ? CGRect(x: full.minX + reserved, y: full.minY, width: full.width - reserved, height: full.height)
             : CGRect(x: full.minX, y: full.minY, width: full.width - reserved, height: full.height)
@@ -710,15 +728,17 @@ nonisolated struct KeyboardLayout: Equatable, Sendable {
         case .letters:
             return language.letterRows(language.offered(letters))
         case .numbers:
+            let currency = language == .german ? "€" : "$"
             return [
                 "1234567890".map(String.init),
-                ["-", "/", ":", ";", "(", ")", "$", "&", "@", "\""],
+                ["-", "/", ":", ";", "(", ")", currency, "&", "@", "\""],
                 punctuation,
             ]
         case .symbols:
+            let alternateCurrency = language == .german ? "$" : "€"
             return [
                 ["[", "]", "{", "}", "#", "%", "^", "*", "+", "="],
-                ["_", "\\", "|", "~", "<", ">", "€", "£", "¥", "•"],
+                ["_", "\\", "|", "~", "<", ">", alternateCurrency, "£", "¥", "•"],
                 punctuation,
             ]
         }
@@ -812,7 +832,7 @@ nonisolated struct KeyboardLayout: Equatable, Sendable {
         }
         add(.delete, row: 2, x: right - row3ModW, w: row3ModW, label: "delete")
 
-        // Row 4: 123/ABC, globe?, emoji?, space, field extras (@ . / . /), Hex, return.
+        // Row 4: 123/ABC, emoji?, globe?, space, field extras (@ . / . /), Hex, return.
         let isCompactBottomRow = showsGlobe || showsEmoji || field != .text
         // Docked on an iPad, the email and web rows' function keys are one letter wide, as Apple's
         // are there, so the hide-keyboard key fits beside them.
@@ -824,12 +844,8 @@ nonisolated struct KeyboardLayout: Equatable, Sendable {
                 ? (.layerSwitch(.numbers), switchW, "123")
                 : (.layerSwitch(.letters), switchW, language.lettersKeyLabel),
         ]
-        if showsGlobe {
-            leading.append((.globe, functionW, "globe"))
-        }
-        if showsEmoji {
-            leading.append((.emoji, functionW, "emoji"))
-        }
+        if showsEmoji { leading.append((.emoji, switchW, "emoji")) }
+        if showsGlobe { leading.append((.globe, max(36 - m.gap, functionW * 0.8), "globe")) }
         if placement == .leftOfSpace {
             leading.append((.hex, functionW, "hex"))
         }
@@ -843,20 +859,17 @@ nonisolated struct KeyboardLayout: Equatable, Sendable {
         }
 
         if field == .text, let returnColumn = m.bottomRowReturnColumn {
-            // Turned: the page key, the globe and emoji on row 1's columns, space up to return's
+            // Turned: the page key, emoji and the globe on row 1's columns, space up to return's
             // column and a Hex key right of space one pitch before return.
             let pitch = referenceW + m.gap
             let returnStart = left + returnColumn * pitch
             let kColumn = returnStart - pitch
-            var lead: [(KeyKind, String)] = [(leading[0].0, leading[0].2)]
-            if showsGlobe { lead.append((.globe, "globe")) }
-            if showsEmoji { lead.append((.emoji, "emoji")) }
-            if placement == .leftOfSpace { lead.append((.hex, "hex")) }
-            // One column each.
-            for (i, (kind, label)) in lead.enumerated() {
-                add(kind, row: 3, x: left + CGFloat(i) * pitch, w: referenceW, label: label)
+            var spaceStart = left
+            for (kind, _, label) in leading {
+                let w = kind == .globe ? max(36 - m.gap, referenceW * 0.8) : referenceW
+                add(kind, row: 3, x: spaceStart, w: w, label: label)
+                spaceStart += w + m.gap
             }
-            let spaceStart = left + CGFloat(lead.count) * pitch
             var spaceEnd = returnStart - m.gap
             if placement == .rightOfSpace {
                 add(.hex, row: 3, x: kColumn, w: returnStart - m.gap - kColumn, label: "hex")
@@ -866,33 +879,24 @@ nonisolated struct KeyboardLayout: Equatable, Sendable {
             add(.returnKey, row: 3, x: returnStart, w: right - returnStart, label: "return")
         } else if field == .text || field == .webSearch && m.bottomRowReturnColumn == nil,
                   m.keyHeight >= 40 || m.pad == .floating {
-            // Apple's portrait bottom row stands on row 3's letter columns: 123 (and emoji, or
-            // the globe on a Home-button iPhone) share the width from the edge to z's right edge,
-            // the space bar runs from x to n, and return from m to the edge. With no emoji key
-            // (Emoji not among the keyboards), Apple's 123 takes the whole first block. Hex's Hex
-            // key, left or right of space, comes out of the space bar. In a web search field
-            // Apple's return is 1.75 keys' pitch wide and a `.` one pitch wide stands before it
-            // (iPhone 17 Pro, iOS 26.5 and 27.2), so the space bar ends a quarter pitch sooner.
+            // Keep the 123 and emoji columns fixed across pages. Only a
+            // requested switcher takes one additional pitch from the space bar.
             let pitch = referenceW + m.gap
-            let blockEnd = left + 2.5 * pitch - m.gap
             let returnStart = left + (field == .webSearch ? 8.25 : 7.5) * pitch
             // Docked on an iPad, Apple's hide-keyboard key ends the row: one letter wide, after return.
             let dismissW = m.pad?.isDocked == true ? referenceW : 0
             let returnEnd = dismissW > 0 ? right - dismissW - m.gap : right
-            var block: [(KeyKind, String)] = [(leading[0].0, leading[0].2)]
-            if showsGlobe { block.append((.globe, "globe")) }
-            // Beside the globe, the emoji key takes x's column, where Apple's dictation key is.
-            let emojiInColumn = showsEmoji && showsGlobe
-            if showsEmoji, !emojiInColumn { block.append((.emoji, "emoji")) }
-            let blockW = (blockEnd - left - CGFloat(block.count - 1) * m.gap) / CGFloat(block.count)
-            var x = left
-            for (kind, label) in block {
-                add(kind, row: 3, x: x, w: blockW, label: label)
-                x += blockW + m.gap
+            let pageWidth = (showsEmoji || showsGlobe ? 1.25 : 2.5) * pitch - m.gap
+            add(leading[0].0, row: 3, x: left, w: pageWidth, label: leading[0].2)
+            var x = left + pageWidth + m.gap
+            if showsEmoji {
+                add(.emoji, row: 3, x: x, w: pageWidth, label: "emoji")
+                x += pageWidth + m.gap
             }
-            if emojiInColumn {
-                add(.emoji, row: 3, x: x, w: referenceW, label: "emoji")
-                x += referenceW + m.gap
+            if showsGlobe {
+                let globeWidth = max(36 - m.gap, referenceW)
+                add(.globe, row: 3, x: x, w: globeWidth, label: "globe")
+                x += globeWidth + m.gap
             }
             var spaceEnd = returnStart - m.gap
             if field == .webSearch {
@@ -969,7 +973,9 @@ nonisolated struct KeyboardLayout: Equatable, Sendable {
                     // Apple's emoji key takes taps only well inside its keycap, 6 pt in from each
                     // side and 7.5 pt below its top, and the margins around it type nothing:
                     // a finger aimed at 123 or space that lands near it doesn't switch keyboards.
-                    hit = CGRect(x: item.frame.minX + 6, y: item.frame.minY + 7.5, width: item.frame.width - 12, height: y1 - item.frame.minY - 7.5)
+                    let end = showsGlobe ? x1 : item.frame.maxX - 6
+                    hit = CGRect(x: item.frame.minX + 6, y: item.frame.minY + 7.5,
+                                 width: end - item.frame.minX - 6, height: y1 - item.frame.minY - 7.5)
                 }
                 var key = KeyboardKey(kind: item.kind, row: row, frame: item.frame, hitFrame: hit, label: item.label, shifted: item.shifted)
                 if item.kind == .space, row == 3, let band = spaceBand {

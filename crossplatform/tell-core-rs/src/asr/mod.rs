@@ -42,6 +42,19 @@ pub enum AsrError {
     /// Die Erkennung hat ihre Zeitgrenze überschritten und läuft womöglich noch: die Engine gehört neu geladen
     #[error("Erkennung hängt: {0}")]
     Hung(String),
+    /// Ein sprachhaltiger Abschnitt wurde abgeschnitten oder blieb trotz Nacherkennung leer: Audio und Teiltext bleiben gesichert
+    #[error("Erkennung unvollständig: {reason}")]
+    Incomplete { text: String, reason: String },
+}
+
+impl AsrError {
+    /// Bereits erkannter Teiltext einer unvollständigen Erkennung (bleibt neben dem Audio erhalten)
+    pub fn partial_text(&self) -> Option<&str> {
+        match self {
+            AsrError::Incomplete { text, .. } => Some(text),
+            _ => None,
+        }
+    }
 }
 
 pub trait AsrEngine: Send + Sync {
@@ -55,6 +68,26 @@ pub trait AsrEngine: Send + Sync {
     fn max_segment_seconds(&self) -> Option<f32> {
         None
     }
+
+    /// Segmentlänge für die Vorab-Erkennung während der Aufnahme (`Early`). Standard ist die Offline-Grenze aus
+    /// `max_segment_seconds`; Engines, die intern stückeln (Cohere), dürfen hier trotzdem eine Streaming-Grenze nennen,
+    /// ohne den Offline-Pfad `transcribe_long` zu verändern. `None` heißt: keine Vorab-Segmentierung.
+    fn stream_segment_seconds(&self) -> Option<f32> {
+        self.max_segment_seconds()
+    }
+
+    /// Optionaler Direktweg ohne erneutes Einlesen der WAV-Datei von Platte: liefert `Some(result)`, wenn die Engine
+    /// den kompletten noch unerkannten Rest der Aufnahme bereits im Speicher hält (`expected_samples` stimmt exakt).
+    /// Die WAV-Datei liegt da bereits abgeschlossen auf der Platte; bei Abweichung liefert `None` den normalen Plattenweg.
+    fn transcribe_in_memory(&self, _expected_samples: u64, _sample_rate: u32) -> Option<Result<String, AsrError>> {
+        None
+    }
+
+    /// Kommt `transcribe_in_memory` mit exakt diesen Samples ohne weitere Inferenz aus? (z. B. validierter
+    /// Spekulationstreffer). Zustellung darf dann am `DecodeGate` vorbeigehen.
+    fn in_memory_is_ready(&self, _expected_samples: u64, _sample_rate: u32) -> bool {
+        false
+    }
 }
 
 /// Aufnahme beliebiger Länge erkennen: passt sie in ein Stück, ein Aufruf; sonst Stücke bis `max_segment_seconds`, geschnitten
@@ -62,11 +95,16 @@ pub trait AsrEngine: Send + Sync {
 /// Gemessen 29.11. (Parakeet v3, 10 Clips): 2-s-Suchfenster schnitt im 103-s-Clip mitten ins Wort (WER 9,4 %), 5 s = 5,7 %.
 pub fn transcribe_long(asr: &dyn AsrEngine, samples: &[f32], sample_rate: u32) -> Result<String, AsrError> {
     let rate = sample_rate.max(1) as usize;
-    let Some(max) = asr.max_segment_seconds() else { return asr.transcribe(samples, sample_rate) };
+    let Some(max) = asr.max_segment_seconds() else {
+        let first = asr.transcribe(samples, sample_rate)?;
+        if !first.trim().is_empty() || !has_speech(samples, sample_rate) {
+            return Ok(first);
+        }
+        // Sprachhaltig, aber leer: einmal mit demselben (vollständigen) Kontext nacherkennen.
+        let retry = asr.transcribe(samples, sample_rate)?;
+        return Ok(if retry.trim().is_empty() { String::new() } else { retry });
+    };
     let max_len = ((max * rate as f32) as usize).max(rate);
-    if samples.len() <= max_len {
-        return asr.transcribe(samples, sample_rate);
-    }
     let window = rate / 10; // 100 ms
     let search = (5 * rate).min(max_len / 2);
     let mut parts: Vec<String> = Vec::new();
@@ -74,14 +112,39 @@ pub fn transcribe_long(asr: &dyn AsrEngine, samples: &[f32], sample_rate: u32) -
     while start < samples.len() {
         let remaining = samples.len() - start;
         let end = if remaining <= max_len { samples.len() } else { quietest_cut(samples, start + max_len - search, start + max_len, window) };
-        let text = asr.transcribe(&samples[start..end], sample_rate)?;
-        let t = text.trim();
-        if !t.is_empty() {
-            parts.push(t.to_string());
+        let piece = &samples[start..end];
+        let mut text = asr.transcribe(piece, sample_rate)?.trim().to_string();
+        if text.is_empty() && has_speech(piece, sample_rate) {
+            // Sprachhaltiger Abschnitt, aber das Modell lieferte keinen Text: einmal mit Kontext (bis zu 2 s davor,
+            // innerhalb der Segmentgrenze) nach erkennen, statt das Stück still zu verwerfen.
+            let context_room = max_len.saturating_sub(piece.len()).min(2 * rate);
+            let ctx_start = start.saturating_sub(context_room);
+            let retry = asr.transcribe(&samples[ctx_start..end], sample_rate)?.trim().to_string();
+            if retry.is_empty() {
+                let partial = parts.join(" ");
+                if partial.is_empty() {
+                    // Kein bereits erkannter Teiltext: der Aufrufer meldet „nichts erkannt“ und behält das Audio.
+                    return Ok(String::new());
+                }
+                return Err(AsrError::Incomplete { text: partial, reason: "ein sprachhaltiger Abschnitt blieb leer".into() });
+            }
+            text = retry;
+        }
+        if !text.is_empty() {
+            parts.push(text);
         }
         start = end;
     }
     Ok(parts.join(" "))
+}
+
+/// Enthält der Abschnitt überhaupt Sprache? (10-ms-Rahmen mit RMS über der Stille-Grenze; reine Stille bleibt erlaubt leer)
+pub(crate) fn has_speech(samples: &[f32], sample_rate: u32) -> bool {
+    let frame = ((sample_rate.max(1) as usize) * 10 / 1000).max(1);
+    samples.chunks(frame).any(|chunk| {
+        let sum: f32 = chunk.iter().map(|s| s * s).sum();
+        (sum / chunk.len().max(1) as f32).sqrt() >= 0.004
+    })
 }
 
 /// Schnittpunkt im Bereich [from, to): Anfang des leisesten 100-ms-Fensters

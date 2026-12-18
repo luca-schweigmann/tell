@@ -46,7 +46,7 @@ struct MeetingNotesModel: Equatable {
             guard let id else { return nil }
             if id == "owner" { return "Du" }
             if guests.count == 1, let first = guests[0].name.split(separator: " ").first { return String(first) }
-            return id == "room" ? "Raum" : "Call"
+            return id == "room" ? "Raum" : "Gegenüber"
         }
         func claimRow(_ c: EvidencedClaim, id: String, text: String? = nil) -> Row {
             let t = text ?? c.text

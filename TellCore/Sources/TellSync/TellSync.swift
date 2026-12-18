@@ -117,11 +117,12 @@ public enum SyncEnvelope {
     }
 
     static func pad(_ payload: Data) -> Data {
-        var out = Data(count: 4)
+        let total = paddedLength(payload.count)
+        var out = Data(capacity: total)
         let n = UInt32(payload.count).bigEndian
-        withUnsafeBytes(of: n) { out = Data($0) }
-        out += payload
-        out += Data(count: paddedLength(payload.count) - out.count)
+        withUnsafeBytes(of: n) { out.append(contentsOf: $0) }
+        out.append(payload)
+        if total > out.count { out.append(contentsOf: repeatElement(0, count: total - out.count)) }
         return out
     }
 
@@ -133,7 +134,14 @@ public enum SyncEnvelope {
         return Data(plain.dropFirst(4).prefix(n))
     }
 
-    static func aad(_ blobID: Data, _ key: SyncKey) -> Data { magic + blobID + Data(key.vaultID.utf8) }
+    static func aad(_ blobID: Data, _ key: SyncKey) -> Data {
+        let vid = key.vaultIDUTF8
+        var out = Data(capacity: 4 + blobID.count + vid.count)
+        out.append(magic)
+        out.append(blobID)
+        out.append(vid)
+        return out
+    }
 
     /// Rohe Nutzlast versiegeln. `blobID`/`nonce` nur für deterministische Testvektoren setzen.
     public static func sealPayload(_ payload: Data, key: SyncKey, blobID: Data? = nil, nonce: Data? = nil) throws -> Data {
@@ -154,6 +162,35 @@ public enum SyncEnvelope {
             plain = try AES.GCM.open(box, using: key.bundleKey, authenticating: aad(bid, key))
         } catch { throw Failure.tampered }
         do { return try unpad(plain) } catch { throw Failure.tampered }
+    }
+
+    private struct BundleMeta: Encodable {
+        let device: String
+        let id: String
+    }
+
+    /// Versiegelt ein `ChangeBundle` aus bereits JSON-kodierten `SyncRecord`-Bytes (spart doppeltes Encodieren).
+    static func sealPreencoded(id: String, device: String, encodedRecords: [Data],
+                               snapshot: ChangeBundle.Snapshot? = nil, key: SyncKey) throws -> Data {
+        let enc = JSONEncoder(); enc.outputFormatting = [.sortedKeys]
+        let meta = try enc.encode(BundleMeta(device: device, id: id))
+        guard meta.last == UInt8(ascii: "}") else { throw Failure.malformed }
+        let snapshotData = try snapshot.map { try enc.encode($0) }
+        let recordsBytes = encodedRecords.reduce(0) { $0 + $1.count + 1 }
+        var json = Data(capacity: meta.count + 16 + recordsBytes + (snapshotData.map { $0.count + 12 } ?? 0))
+        json.append(meta.dropLast())
+        json.append(contentsOf: ",\"records\":[".utf8)
+        for (idx, rec) in encodedRecords.enumerated() {
+            if idx > 0 { json.append(UInt8(ascii: ",")) }
+            json.append(rec)
+        }
+        json.append(UInt8(ascii: "]"))
+        if let snapshotData {
+            json.append(contentsOf: ",\"snapshot\":".utf8)
+            json.append(snapshotData)
+        }
+        json.append(UInt8(ascii: "}"))
+        return try sealPayload(json, key: key)
     }
 
     public static func seal(_ bundle: ChangeBundle, key: SyncKey) throws -> Data {
@@ -251,6 +288,43 @@ public struct RecentSet: Codable, Sendable, Equatable {
 
 // MARK: - Replikat
 
+/// Lokal verschärfte Datenschutzprofile (POINT/Kunde). Sie sind eine einseitige Sperre: ein älterer, offenerer
+/// Remote-Stand darf diese IDs nie wieder herabsetzen oder Inhalte dafür wiederbeleben.
+public struct PrivacyLocks: Codable, Sendable, Equatable {
+    public var meetings: [String: MeetingPrivacyProfile] = [:]
+    public var documents: [String: MeetingPrivacyProfile] = [:]
+
+    public init() {}
+
+    enum CodingKeys: String, CodingKey { case meetings, documents }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        meetings = try c.decodeIfPresent([String: MeetingPrivacyProfile].self, forKey: .meetings) ?? [:]
+        documents = try c.decodeIfPresent([String: MeetingPrivacyProfile].self, forKey: .documents) ?? [:]
+    }
+
+    public var isEmpty: Bool { meetings.isEmpty && documents.isEmpty }
+
+    func blocks(_ r: SyncRecord) -> Bool {
+        // Grabsteine sind leer und dürfen einen offenen Rest nur entfernen, nie Inhalt wiederbringen.
+        guard r.payload != nil else { return false }
+        switch r.key.kind {
+        case .meeting:
+            guard let lock = meetings[r.key.id] else { return false }
+            return (r.profile?.strictness ?? 0) < lock.strictness
+        case .document:
+            guard let lock = documents[r.key.id] else { return false }
+            return (r.profile?.strictness ?? 0) < lock.strictness
+        case .meetingNote:
+            guard let mid = SyncReplica.noteMeetingID(r), let lock = meetings[mid] else { return false }
+            return (r.profile?.strictness ?? 0) < lock.strictness
+        default:
+            return false
+        }
+    }
+}
+
 /// Zustand eines Geräts. Codable, damit die App ihn (versiegelt) sichern kann.
 public struct SyncReplica: Codable, Sendable {
     public static let appliedCap = 4096
@@ -274,8 +348,44 @@ public struct SyncReplica: Codable, Sendable {
     /// abdeckende Snapshots im Spiegel (Name → Kopf), bis alle Teile da sind und auch danach, damit später erneut
     /// eintreffende abgedeckte Blobs wieder wegfallen. Begrenzt auf die aktuellen Spiegel-Namen.
     public internal(set) var snapshotHeads: [String: ChangeBundle.Snapshot] = [:]
+    /// streng verschärfte lokale Profile, die kein offener Remote-Stand herabsetzen darf
+    public internal(set) var privacyLocks = PrivacyLocks()
+    /// Namen früherer Blobs, die durch `privacyLocks` gesperrte Einträge enthielten und auch auf Remotes gelöscht werden müssen
+    public internal(set) var blockedBlobs: Set<String> = []
 
     public init(device: String) { self.device = device }
+
+    enum CodingKeys: String, CodingKey {
+        case device, clock, records, pending, appliedBundles, seenBlobs, lastReceived, snapshotHeads, privacyLocks, blockedBlobs
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        device = try c.decode(String.self, forKey: .device)
+        clock = try c.decodeIfPresent(UInt64.self, forKey: .clock) ?? 0
+        records = try c.decodeIfPresent([SyncRecord.Key: SyncRecord].self, forKey: .records) ?? [:]
+        pending = try c.decodeIfPresent([SyncRecord.Key].self, forKey: .pending) ?? []
+        appliedBundles = try c.decodeIfPresent(RecentSet.self, forKey: .appliedBundles) ?? RecentSet(cap: SyncReplica.appliedCap)
+        seenBlobs = try c.decodeIfPresent(RecentSet.self, forKey: .seenBlobs) ?? RecentSet(cap: SyncReplica.seenCap)
+        lastReceived = try c.decodeIfPresent(Double.self, forKey: .lastReceived)
+        snapshotHeads = try c.decodeIfPresent([String: ChangeBundle.Snapshot].self, forKey: .snapshotHeads) ?? [:]
+        privacyLocks = try c.decodeIfPresent(PrivacyLocks.self, forKey: .privacyLocks) ?? PrivacyLocks()
+        blockedBlobs = try c.decodeIfPresent(Set<String>.self, forKey: .blockedBlobs) ?? []
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(device, forKey: .device)
+        try c.encode(clock, forKey: .clock)
+        try c.encode(records, forKey: .records)
+        try c.encode(pending, forKey: .pending)
+        try c.encode(appliedBundles, forKey: .appliedBundles)
+        try c.encode(seenBlobs, forKey: .seenBlobs)
+        try c.encodeIfPresent(lastReceived, forKey: .lastReceived)
+        try c.encode(snapshotHeads, forKey: .snapshotHeads)
+        try c.encode(privacyLocks, forKey: .privacyLocks)
+        try c.encode(blockedBlobs, forKey: .blockedBlobs)
+    }
 
     /// Profile, deren Inhalte nie einen Transport betreten
     public static func isSyncable(_ p: MeetingPrivacyProfile?) -> Bool {
@@ -284,6 +394,73 @@ public struct SyncReplica: Codable, Sendable {
     }
 
     public enum Refusal: Error, Equatable { case protectedProfile, clockExhausted }
+
+    // MARK: Datenschutz-Sperren
+
+    static func noteMeetingID(_ r: SyncRecord) -> String? {
+        guard r.key.kind == .meetingNote, let p = r.payload,
+              let n = try? JSONDecoder().decode(SyncMeetingNote.self, from: p) else { return nil }
+        return n.meetingID
+    }
+
+    mutating func lockPrivacy(meeting id: String, profile: MeetingPrivacyProfile) {
+        guard !Self.isSyncable(profile) else { return }
+        if let old = privacyLocks.meetings[id], old.strictness >= profile.strictness {
+            privacyLocks.meetings[id] = old
+        } else {
+            privacyLocks.meetings[id] = profile
+        }
+    }
+
+    mutating func lockPrivacy(document id: String, profile: MeetingPrivacyProfile) {
+        guard !Self.isSyncable(profile) else { return }
+        if let old = privacyLocks.documents[id], old.strictness >= profile.strictness {
+            privacyLocks.documents[id] = old
+        } else {
+            privacyLocks.documents[id] = profile
+        }
+    }
+
+    /// Ein Meeting (samt Notizen) wurde lokal auf POINT/Kunde verschärft: offene Einträge verlassen sofort die
+    /// Warteschlange und werden durch leere Grabsteine ersetzt (kein Inhalt, aber die Kopie verschwindet drüben);
+    /// der Sperreintrag verhindert später jede Herabstufung durch einen offeneren Remote-Stand.
+    mutating func protect(meeting id: String, profile: MeetingPrivacyProfile) {
+        guard !Self.isSyncable(profile) else { return }
+        lockPrivacy(meeting: id, profile: profile)
+        let affected = records.values.filter { rec in
+            (rec.key.kind == .meeting && rec.key.id == id) || (rec.key.kind == .meetingNote && Self.noteMeetingID(rec) == id)
+        }.sorted { $0.key < $1.key }
+        for rec in affected where !rec.isDeleted {
+            _ = try? put(rec.key.kind, rec.key.id, nil, profile: rec.profile)
+        }
+        let valid = Set(records.keys)
+        pending.removeAll { !valid.contains($0) }
+    }
+
+    mutating func protect(document id: String, profile: MeetingPrivacyProfile) {
+        guard !Self.isSyncable(profile) else { return }
+        lockPrivacy(document: id, profile: profile)
+        let key = SyncRecord.Key(kind: .document, id: id)
+        if let rec = records[key], !rec.isDeleted {
+            _ = try? put(.document, id, nil, profile: rec.profile)
+        }
+        let valid = Set(records.keys)
+        pending.removeAll { !valid.contains($0) }
+    }
+
+    mutating func releasePrivacyLock(meeting id: String) { privacyLocks.meetings.removeValue(forKey: id) }
+    mutating func releasePrivacyLock(document id: String) { privacyLocks.documents.removeValue(forKey: id) }
+
+    func isBlockedByPrivacy(_ r: SyncRecord) -> Bool { privacyLocks.blocks(r) }
+
+    /// Offene Reste, die einer lokalen Datenschutz-Sperre widersprechen, entfernen (und aus `pending` nehmen).
+    mutating func dropPrivacyBlockedRecords() {
+        let blocked = records.values.filter { isBlockedByPrivacy($0) }.map(\.key)
+        guard !blocked.isEmpty else { return }
+        for k in blocked { records.removeValue(forKey: k) }
+        let blockedSet = Set(blocked)
+        pending.removeAll { blockedSet.contains($0) }
+    }
 
     /// Lokal ändern. POINT/Kunde: verweigert (bleibt nur auf diesem Gerät).
     @discardableResult
@@ -337,6 +514,7 @@ public struct SyncReplica: Codable, Sendable {
         var changed = 0
         for r in incoming {
             clock = max(clock, r.version.counter)
+            if isBlockedByPrivacy(r) { continue }
             guard let cur = records[r.key] else { records[r.key] = r; changed += 1; continue }
             if cur.version == r.version || cur.descends(from: r) { continue }
             if r.key.kind.mergesText {
@@ -450,15 +628,52 @@ public struct SyncReplica: Codable, Sendable {
         v.device.hasPrefix("merge:") ? "Zusammenführung" : String(v.device.split(separator: "#").first ?? Substring(v.device))
     }
 
+    /// Gemeinsame, möglichst junge Basis beider Seiten. Eine Basis, die nur die ältere Seite kennt, kann einen
+    /// bewussten Revert auf den Basis-Text unsichtbar machen; eine Basis, die von beiden abstammt, ist dagegen sicher.
+    static func mergeBase(_ lo: SyncRecord, _ hi: SyncRecord) -> SyncBase? {
+        let lb = lo.base, hb = hi.base
+        if let lb, let hb {
+            if lb.version == hb.version {
+                if lb.text == hb.text { return lb }
+                return lb.text <= hb.text ? lb : hb
+            }
+            func loDescends(from v: SyncVersion) -> Bool {
+                lo.version == v || lo.base?.version == v || (lo.ancestry?.contains(v) ?? false)
+            }
+            func hiDescends(from v: SyncVersion) -> Bool {
+                hi.version == v || hi.base?.version == v || (hi.ancestry?.contains(v) ?? false)
+            }
+            let lbCommon = hiDescends(from: lb.version)
+            let hbCommon = loDescends(from: hb.version)
+            if lbCommon, hbCommon { return lb.version < hb.version ? hb : lb }
+            if lbCommon { return lb }
+            if hbCommon { return hb }
+            // Konkurrierende Basen ohne belegten gemeinsamen Vorfahren: deterministisch die ältere wählen
+            return lb.version < hb.version ? lb : hb
+        }
+        return lb ?? hb
+    }
+
     /// Zwei parallele Fassungen deterministisch zusammenführen (auf jedem Gerät derselbe Eintrag). nil = nicht möglich
     /// (Grabstein, fehlende Basis): dann gilt LWW.
     static func textMerge(_ x: SyncRecord, _ y: SyncRecord) -> SyncRecord? {
-        let (lo, hi) = x.version < y.version ? (x, y) : (y, x)
+        let (lo, hi): (SyncRecord, SyncRecord)
+        if x.version != y.version {
+            (lo, hi) = x.version < y.version ? (x, y) : (y, x)
+        } else if x.op <= y.op {
+            (lo, hi) = (x, y)
+        } else {
+            (lo, hi) = (y, x)
+        }
         guard !lo.isDeleted, !hi.isDeleted, let tl = text(of: lo), let th = text(of: hi) else { return nil }
-        // ältere Basis ist sicher (schlimmstenfalls ein sichtbarer Konflikt), eine zu junge könnte Text verlieren
-        let bases = [lo.base, hi.base].compactMap { $0 }
-        guard let base = bases.min(by: { $0.version < $1.version }) else { return nil }
-        let result = ParagraphMerge.merge(base: base.text, a: tl, b: th, labelA: label(lo.version), labelB: label(hi.version))
+        guard let base = mergeBase(lo, hi) else { return nil }
+        let loReverted = tl == base.text && lo.version != base.version
+            && (lo.base?.version == base.version || (lo.ancestry?.contains(base.version) ?? false))
+        let hiReverted = th == base.text && hi.version != base.version
+            && (hi.base?.version == base.version || (hi.ancestry?.contains(base.version) ?? false))
+        let result = ParagraphMerge.merge(base: base.text, a: tl, b: th,
+                                          labelA: label(lo.version), labelB: label(hi.version),
+                                          revertedA: loReverted, revertedB: hiReverted)
         guard let payload = replacingText(hi, with: result.text) else { return nil }
         let tag = Data(SHA256.hash(data: Data("\(lo.version)|\(hi.version)".utf8))).prefix(6).hex
         return SyncRecord(key: hi.key, version: SyncVersion(counter: hi.version.counter + 1, device: "merge:" + tag),
@@ -473,6 +688,16 @@ public struct SyncReplica: Codable, Sendable {
 public enum SyncEngine {
     /// Ab so vielen Blobs im Spiegel wird zu einem Snapshot verdichtet
     public static let compactionThreshold = 64
+
+    public enum Failure: Error, Equatable {
+        /// Ein Eintrag im Replikat lässt sich nicht (mehr) entschlüsseln/decodieren. Ein Snapshot würde sonst
+        /// stillschweigend unvollständig hochgeladen und die letzte intakte Remote-Kopie überschreiben.
+        case unreadableRecord(SyncRecord.Key)
+        /// Lokaler Eintrag lässt sich nicht kodieren; er darf nicht still als gelöscht gelten.
+        case unencodableRecord(SyncRecord.Key)
+        /// Geschriebene Snapshot-Teile stimmen nach dem Zurücklesen nicht mit dem erwarteten Bündel überein.
+        case snapshotVerificationFailed
+    }
 
     public struct Report: Sendable, Equatable {
         public var sent = 0
@@ -506,11 +731,13 @@ public enum SyncEngine {
     static func sendReporting(_ replica: inout SyncReplica, via store: any LocalBlobStore, key: SyncKey) throws -> (sent: Int, oversized: [SyncRecord.Key]) {
         guard let bundle = replica.takeBundle() else { return (0, []) }
         // große Runden (z. B. erster Abgleich vieler Meetings mit Transkript) in Teile unter der Blob-Grenze
-        let (chunks, oversized) = try split(bundle.records)
-        for chunk in chunks where !chunk.isEmpty {
-            let part = chunks.count == 1 && oversized.isEmpty ? bundle : ChangeBundle(id: UUID().uuidString, device: bundle.device, records: chunk)
+        let (chunks, oversized) = try splitEncoded(bundle.records)
+        for chunk in chunks where !chunk.records.isEmpty {
+            let part = chunks.count == 1 && oversized.isEmpty ? bundle : ChangeBundle(id: UUID().uuidString, device: bundle.device, records: chunk.records)
             let name = randomName()
-            try store.write(name, try SyncEnvelope.seal(part, key: key))
+            let sealed = try SyncEnvelope.sealPreencoded(id: part.id, device: part.device,
+                                                         encodedRecords: chunk.encoded, snapshot: part.snapshot, key: key)
+            try store.write(name, sealed)
             replica.seenBlobs.insert(name)
             _ = replica.apply(part)   // nur die Bündel-ID merken, der Inhalt steht schon im Replikat
         }
@@ -563,23 +790,50 @@ public enum SyncEngine {
         let names = try store.names()
         let covers = names.filter { replica.seenBlobs.contains($0) }
         guard names.count >= threshold, covers.count >= 2 else { return 0 }
-        guard try split(Array(replica.records.values), limit: partLimit).oversized.isEmpty else { return 0 }
-        replica.dropExpiredTombstones(now: now)
-        let records = replica.records.values.sorted { $0.key < $1.key }
-        let chunks = try chunked(records, limit: partLimit)
+        replica.dropPrivacyBlockedRecords()
+        let sortedAll = replica.records.values.sorted { $0.key < $1.key }
+        let encodedAll = try encodeRecords(sortedAll, limit: partLimit)
+        guard encodedAll.oversized.isEmpty else { return 0 }
+        // Erst vollständig prüfen, dann schreiben: ein unlesbarer Eintrag bricht ab, bevor irgendein Teil oder
+        // die letzte intakte Remote-Kopie angetastet wird.
+        try SyncExport.validateSnapshot(replica)
+        let dropped = replica.dropExpiredTombstones(now: now)
+        let keptPairs: [(record: SyncRecord, data: Data)]
+        if dropped > 0 {
+            let liveKeys = Set(replica.records.keys)
+            keptPairs = encodedAll.items.filter { liveKeys.contains($0.record.key) }
+        } else {
+            keptPairs = encodedAll.items
+        }
+        let chunks = packEncoded(keptPairs, limit: partLimit)
         var partNames: [String] = []
-        for (i, chunk) in chunks.enumerated() {
-            let name = randomName()
-            let last = i == chunks.count - 1
-            let bundle = ChangeBundle(id: UUID().uuidString, device: replica.device, records: chunk,
-                                      snapshot: last ? .init(covers: covers.sorted(), parts: partNames) : .init(covers: [], parts: []))
-            let blob = try SyncEnvelope.seal(bundle, key: key)
-            guard blob.count <= SyncBlobName.maxBytes else { throw SyncEnvelope.Failure.tooLarge }
-            try store.write(name, blob)
+        var staged: [(name: String, bundle: ChangeBundle)] = []
+        do {
+            for (i, chunk) in chunks.enumerated() {
+                let name = randomName()
+                let last = i == chunks.count - 1
+                let bundle = ChangeBundle(id: UUID().uuidString, device: replica.device, records: chunk.records,
+                                          snapshot: last ? .init(covers: covers.sorted(), parts: partNames) : .init(covers: [], parts: []))
+                let blob = try SyncEnvelope.sealPreencoded(id: bundle.id, device: bundle.device,
+                                                           encodedRecords: chunk.encoded, snapshot: bundle.snapshot, key: key)
+                guard blob.count <= SyncBlobName.maxBytes else { throw SyncEnvelope.Failure.tooLarge }
+                try store.write(name, blob)
+                partNames.append(name)
+                // Roundtrip-Lesetest: der Teil muss exakt so zurückkommen und mit dem Schlüssel öffnen
+                guard let readBack = try? store.read(name), readBack == blob,
+                      let opened = try? SyncEnvelope.open(readBack, key: key), opened == bundle else {
+                    throw Failure.snapshotVerificationFailed
+                }
+                staged.append((name, bundle))
+            }
+        } catch {
+            try? store.remove(partNames + staged.map(\.name))
+            throw error
+        }
+        for (name, bundle) in staged {
             replica.seenBlobs.insert(name)
             _ = replica.apply(bundle)
-            if last { replica.snapshotHeads[name] = bundle.snapshot }
-            partNames.append(name)
+            if let s = bundle.snapshot, !s.covers.isEmpty { replica.snapshotHeads[name] = s }
         }
         try store.remove(covers)
         replica.seenBlobs.remove(covers)
@@ -589,26 +843,59 @@ public enum SyncEngine {
     /// Größte JSON-Nutzlast eines Snapshot-Teils (Blob-Grenze minus Umschlag, Padding und Kopf)
     public static let partLimit = SyncBlobName.maxBytes - SyncEnvelope.overhead - 70_000
 
+    struct EncodedChunk {
+        var records: [SyncRecord]
+        var encoded: [Data]
+    }
+
+    static func encodeRecords(_ records: [SyncRecord], limit: Int = SyncEngine.partLimit) throws -> (items: [(record: SyncRecord, data: Data)], oversized: [SyncRecord.Key]) {
+        let enc = JSONEncoder(); enc.outputFormatting = [.sortedKeys]
+        var items: [(record: SyncRecord, data: Data)] = []
+        items.reserveCapacity(records.count)
+        var oversized: [SyncRecord.Key] = []
+        for r in records {
+            let encoded = try enc.encode(r)
+            guard encoded.count + 1 < limit else { oversized.append(r.key); continue }
+            items.append((r, encoded))
+        }
+        return (items, oversized)
+    }
+
+    static func packEncoded(_ items: [(record: SyncRecord, data: Data)], limit: Int = SyncEngine.partLimit) -> [EncodedChunk] {
+        var out: [EncodedChunk] = []
+        var curRecords: [SyncRecord] = []
+        var curEncoded: [Data] = []
+        var size = 256
+        for item in items {
+            let n = item.data.count + 1
+            if size + n > limit, !curRecords.isEmpty {
+                out.append(EncodedChunk(records: curRecords, encoded: curEncoded))
+                curRecords = []
+                curEncoded = []
+                size = 256
+            }
+            curRecords.append(item.record)
+            curEncoded.append(item.data)
+            size += n
+        }
+        out.append(EncodedChunk(records: curRecords, encoded: curEncoded))
+        return out
+    }
+
+    static func splitEncoded(_ records: [SyncRecord], limit: Int = SyncEngine.partLimit) throws -> (chunks: [EncodedChunk], oversized: [SyncRecord.Key]) {
+        let (items, oversized) = try encodeRecords(records, limit: limit)
+        return (packEncoded(items, limit: limit), oversized)
+    }
+
     /// Einträge so teilen, dass jeder versiegelte Teil unter der Blob-Grenze bleibt (Base64 der Nutzlast eingerechnet).
     /// Ein einzelner Eintrag über der Grenze wird übersprungen, statt die ganze Runde zu blockieren.
     static func chunked(_ records: [SyncRecord], limit: Int = SyncEngine.partLimit) throws -> [[SyncRecord]] {
-        try split(records, limit: limit).chunks
+        try splitEncoded(records, limit: limit).chunks.map(\.records)
     }
 
     static func split(_ records: [SyncRecord], limit: Int = SyncEngine.partLimit) throws -> (chunks: [[SyncRecord]], oversized: [SyncRecord.Key]) {
-        let enc = JSONEncoder(); enc.outputFormatting = [.sortedKeys]
-        var out: [[SyncRecord]] = []
-        var oversized: [SyncRecord.Key] = []
-        var cur: [SyncRecord] = []
-        var size = 256
-        for r in records {
-            let n = try enc.encode(r).count + 1
-            guard n < limit else { oversized.append(r.key); continue }
-            if size + n > limit, !cur.isEmpty { out.append(cur); cur = []; size = 256 }
-            cur.append(r); size += n
-        }
-        out.append(cur)
-        return (out, oversized)
+        let (chunks, oversized) = try splitEncoded(records, limit: limit)
+        return (chunks.map(\.records), oversized)
     }
 
     public static func randomName() -> String {

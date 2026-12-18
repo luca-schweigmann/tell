@@ -136,133 +136,11 @@ enum T3Bridge {
         return b.contains("t3code") || b.contains("t3-code")
     }
 
-    /// Einzeiliger Kontext-Kopf, z. B. `[Kontext: Safari · "Dashboard" (localhost)]`.
-    /// nil: kein Kontext, Passwortfeld/Secure Input, oder T3 Code selbst ist vorne.
-    static func contextHeader(_ ctx: DictationContext?) -> String? {
-        guard let ctx, !ctx.secure, !isT3App(ctx.bundleID) else { return nil }
-        let app = clean(ctx.appName ?? "")
-        guard !app.isEmpty else { return nil }
-        var parts = app
-        if let title = ctx.windowTitle.map(clean), !title.isEmpty, title != app {
-            let t = title.count > 80 ? String(title.prefix(79)).trimmingCharacters(in: .whitespaces) + "…" : title
-            parts += " · \"\(t)\""
-        }
-        if let u = safeURL(ctx).map(clean), !u.isEmpty {
-            let short = u.count > 120 ? String(u.prefix(119)) + "…" : u
-            parts += " (\(short))"
-        } else if let d = ctx.domain.map(clean), !d.isEmpty {
-            parts += " (\(d))"
-        } else if let doc = ctx.documentPath, !doc.isEmpty {
-            let name = URL(fileURLWithPath: doc).lastPathComponent
-            if !name.isEmpty, !(ctx.windowTitle ?? "").contains(name) { parts += " (\(name))" }
-        }
-        return "[Kontext: \(parts)]"
-    }
+    // MARK: Ablage der App-Shots
 
-    static func formatMessage(text: String, context: DictationContext?, screenshotPath: String?,
-                              contextPacketPath: String? = nil) -> String {
-        var blocks: [String] = []
-        if let h = contextHeader(context) { blocks.append(h) }
-        if let ctx = context, !ctx.secure, !isT3App(ctx.bundleID) {
-            if !ctx.markedTargets.isEmpty {
-                let list = ctx.markedTargets.compactMap { m in m.target.summary.map { "\(m.tag) = \($0)" } }
-                if !list.isEmpty { blocks.append("[Markiert im Bild: \(list.joined(separator: " · "))]") }
-            } else if let mouse = ctx.mouseTarget?.summary {
-                blocks.append("[Maus: \(mouse)]")
-            }
-            if let asideSummary = ctx.asideDiag?.compactSummary { blocks.append(asideSummary) }
-            if let deepSummary = ctx.deepContext?.compactSummary { blocks.append(deepSummary) }
-        }
-        if let ctx = context, !ctx.secure, !isT3App(ctx.bundleID),
-           let sel = ctx.selectedText?.trimmingCharacters(in: .whitespacesAndNewlines), !sel.isEmpty {
-            let clipped = sel.count > 800 ? String(sel.prefix(799)).trimmingCharacters(in: .whitespacesAndNewlines) + "…" : sel
-            blocks.append("[Auswahl]\n\(clipped)\n[/Auswahl]")
-        }
-        let body = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !body.isEmpty { blocks.append(body) }
-        var msg = blocks.joined(separator: "\n")
-        if let cp = contextPacketPath, !cp.isEmpty {
-            msg += "\n\nApp-Shot-Kontext (URL/Datei/Maus/Fenstertext, bei Bedarf mit read_file): \(cp)"
-        }
-        if let p = screenshotPath, !p.isEmpty { msg += "\n\nScreenshot (bitte mit read_file ansehen): \(p)" }
-        return msg
-    }
+    static let keepShots = 20
 
-    /// Schreibt das strukturierte App-Shot-Kontextpaket (URL, geöffnete Datei/Repo, Mausziel, Auswahl, AX-Fenstertext) lokal
-    /// nach `captures/appshot-*.md` (0600, max. 20 behalten). Nie für Passwortfelder oder T3 Code selbst.
-    static func writeContextPacket(context: DictationContext?, screenshotPath: String?, extraFramePaths: [String] = [],
-                                   zoomPath: String? = nil, dir: URL = capturesDir) -> URL? {
-        guard let ctx = context, !ctx.secure, !isT3App(ctx.bundleID) else { return nil }
-        let hasRich = !(ctx.fullURL ?? "").isEmpty || !(ctx.documentPath ?? "").isEmpty
-            || !(ctx.screenSnippet ?? "").isEmpty || !(ctx.selectedText ?? "").isEmpty
-            || ctx.mouseTarget?.summary != nil || !ctx.markedTargets.isEmpty || ctx.asideDiag?.isEmpty == false
-            || ctx.deepContext?.isEmpty == false || !extraFramePaths.isEmpty || zoomPath != nil
-        guard hasRich else { return nil }
-        var lines = ["# App-Shot-Kontext", ""]
-        if let app = ctx.appName, !app.isEmpty { lines.append("- **App:** \(clean(app))") }
-        if let bid = ctx.bundleID, !bid.isEmpty { lines.append("- **Bundle-ID:** `\(bid)`") }
-        if let title = ctx.windowTitle, !title.isEmpty { lines.append("- **Fenster:** \(clean(title))") }
-        if let url = safeURL(ctx), !url.isEmpty { lines.append("- **URL:** \(url)") }
-        else if let dom = ctx.domain, !dom.isEmpty { lines.append("- **Domain:** \(dom)") }
-        if let doc = ctx.documentPath, !doc.isEmpty { lines.append("- **Geöffnete Datei:** `\(doc)`") }
-        if let repo = ctx.repoRoot, !repo.isEmpty { lines.append("- **Git-Repo:** `\(repo)`") }
-        if let mt = ctx.mouseTarget {
-            if let s = mt.summary { lines.append("- **Maus beim Start:** \(s)") }
-            lines.append("- **Maus-Koordinaten (global):** x=\(Int(mt.cgPoint.x.rounded())), y=\(Int(mt.cgPoint.y.rounded()))")
-        }
-        if let shot = screenshotPath, !shot.isEmpty { lines.append("- **Screenshot:** `\(shot)`") }
-        if let zoomPath { lines.append("- **Detail-Lupe (2×):** `\(zoomPath)`") }
-        if !extraFramePaths.isEmpty {
-            lines += ["", "## Multi-Frame (Vorher / Nachher)", ""]
-            lines += extraFramePaths.map { "- `\($0)`" }
-        }
-        if !ctx.markedTargets.isEmpty {
-            lines += ["", "## Im Bild markierte Elemente (Live-Stift & Pins)", ""]
-            for m in ctx.markedTargets {
-                if let s = m.target.summary { lines.append("- **\(m.tag):** \(s)") }
-            }
-        }
-        if let sel = ctx.selectedText?.trimmingCharacters(in: .whitespacesAndNewlines), !sel.isEmpty {
-            lines += ["", "## Markierter Text", "", sel]
-        }
-        if let snip = ctx.screenSnippet?.trimmingCharacters(in: .whitespacesAndNewlines), !snip.isEmpty {
-            lines += ["", "## Sichtbarer Fenster- & Seiten-Text (Accessibility)", "", snip]
-        }
-        if let aside = ctx.asideDiag?.markdownSection { lines += ["", aside] }
-        if let deep = ctx.deepContext?.markdownSection { lines += ["", deep] }
-        let content = lines.joined(separator: "\n") + "\n"
-        let fm = FileManager.default
-        do {
-            try fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-            try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
-            let url = dir.appendingPathComponent(packetName())
-            try content.write(to: url, atomically: true, encoding: .utf8)
-            try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
-            prune(dir: dir)
-            return url
-        } catch {
-            return nil
-        }
-    }
-
-    /// Browser-Adressen verlassen die App nur ohne Query, Fragment, Zugangsdaten und Tokens.
-    private static func safeURL(_ ctx: DictationContext) -> String? {
-        ctx.fullURL.map(AsideBridge.sanitizeURL)
-    }
-
-    static func packetName(_ date: Date = Date()) -> String {
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "en_US_POSIX")
-        f.dateFormat = "yyyyMMdd-HHmmss"
-        return "appshot-\(f.string(from: date))-\(String(format: "%04X", UInt16.random(in: 0...UInt16.max))).md"
-    }
-
-    private static func clean(_ s: String) -> String {
-        s.replacingOccurrences(of: "\"", with: "'").components(separatedBy: .newlines).joined(separator: " ")
-            .trimmingCharacters(in: .whitespaces)
-    }
-
-    // MARK: Bildschirmfoto (Option 2)
+    static var capturesDir: URL { SuperWisprHome.url.appendingPathComponent("data/captures", isDirectory: true) }
 
     enum ShotResult: Equatable, Sendable {
         case saved(URL)
@@ -270,10 +148,6 @@ enum T3Bridge {
         case screenRecordingDenied
         case failed(String)
     }
-
-    static let keepShots = 20
-
-    static var capturesDir: URL { SuperWisprHome.url.appendingPathComponent("data/captures", isDirectory: true) }
 
     static func shotName(_ date: Date = Date()) -> String {
         let f = DateFormatter()
@@ -290,13 +164,14 @@ enum T3Bridge {
         return CGDisplayBounds(CGDirectDisplayID(n.uint32Value))
     }
 
-    /// Aktives Fenster (`-l <windowID> -o -x`) oder Bildschirm (`-x -R ...`), still, ~60 ms.
-    /// Schlägt das Fensterfoto fehl (Fenster geschlossen/verdeckt), automatischer Rückfall auf den aktiven Monitor.
-    /// Ohne Freigabe sofort `.screenRecordingDenied` (kein Systemdialog mitten im Diktat).
-    /// `onWindowFallback`: wird gerufen, wenn statt des Fensters doch `rect` aufgenommen wird (andere Bezugsfläche).
+    /// Aktives Fenster (`-l <windowID> -o -x`) oder die ausdrücklich gewünschte Fläche (`-x -R ...`), still, ~60 ms.
+    /// Schlägt das Fensterfoto fehl (Fenster geschlossen/verdeckt), wird nie heimlich auf Bildschirm/Vollbild vergrößert:
+    /// ein Fehler wird gemeldet. Ohne Freigabe sofort `.screenRecordingDenied` (kein Systemdialog mitten im Diktat).
     static func capture(rect: CGRect?, windowID: CGWindowID? = nil, dir: URL = capturesDir,
                         preflight: @Sendable () -> Bool = { CGPreflightScreenCaptureAccess() },
-                        onWindowFallback: (@Sendable () -> Void)? = nil) async -> ShotResult {
+                        runner: @escaping @Sendable (_ path: String, _ args: [String], _ timeout: TimeInterval) async -> RunResult = {
+                            await T3Bridge.run($0, $1, stdin: nil, timeout: $2)
+                        }) async -> ShotResult {
         guard preflight() else { return .screenRecordingDenied }
         let fm = FileManager.default
         do {
@@ -305,23 +180,26 @@ enum T3Bridge {
         } catch { return .failed("Ordner: \(error.localizedDescription)") }
         let url = dir.appendingPathComponent(shotName())
         if let windowID {
-            let wr = await run("/usr/sbin/screencapture", ["-l", "\(windowID)", "-o", "-x", "-t", "png", url.path], stdin: nil, timeout: 5)
+            let args = ["-l", "\(windowID)", "-o", "-x", "-t", "png", url.path]
+            let wr = await runner("/usr/sbin/screencapture", args, 5)
             if wr.status == 0, fm.fileExists(atPath: url.path) {
                 try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
                 prune(dir: dir)
                 return .saved(url)
             }
             try? fm.removeItem(at: url)
-            onWindowFallback?()
+            let why = wr.timedOut ? "Fensteraufnahme Zeitüberschreitung"
+                : (wr.stderr.isEmpty ? "Fensteraufnahme \(wr.status)" : wr.stderr)
+            return .failed(why)
         }
         var args = ["-x", "-t", "png"]
         if let r = rect?.integral, r.width > 0, r.height > 0 {
             args += ["-R", "\(Int(r.minX)),\(Int(r.minY)),\(Int(r.width)),\(Int(r.height))"]
         } else {
-            args += ["-m"]   // Hauptbildschirm statt aller Bildschirme
+            args += ["-m"]   // Hauptbildschirm wenn keine Fenster- oder Bereichsaufnahme gewünscht ist
         }
         args.append(url.path)
-        let r = await run("/usr/sbin/screencapture", args, stdin: nil, timeout: 5)
+        let r = await runner("/usr/sbin/screencapture", args, 5)
         guard r.status == 0, fm.fileExists(atPath: url.path) else {
             try? fm.removeItem(at: url)
             return .failed(r.stderr.isEmpty ? "screencapture \(r.status)" : r.stderr)
@@ -375,13 +253,15 @@ enum T3Bridge {
     /// Nur die neuesten 20 Bildschirmfotos und 20 Kontextpakete bleiben.
     static func prune(dir: URL = capturesDir, keep: Int = keepShots) {
         let fm = FileManager.default
-        guard let files = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.contentModificationDateKey]) else { return }
-        let shots = files.filter { $0.lastPathComponent.hasPrefix("shot-") && $0.pathExtension == "png" }
-            .sorted { $0.lastPathComponent > $1.lastPathComponent }   // Name enthält Datum+Uhrzeit
-        for f in shots.dropFirst(keep) { try? fm.removeItem(at: f) }
-        let packets = files.filter { $0.lastPathComponent.hasPrefix("appshot-") && $0.pathExtension == "md" }
-            .sorted { $0.lastPathComponent > $1.lastPathComponent }
-        for f in packets.dropFirst(keep) { try? fm.removeItem(at: f) }
+        guard let files = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.isDirectoryKey]) else { return }
+        func old(_ match: (URL, Bool) -> Bool) {
+            files.filter { match($0, (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true) }
+                .sorted { $0.lastPathComponent > $1.lastPathComponent }   // Name enthält Datum+Uhrzeit
+                .dropFirst(keep).forEach { try? fm.removeItem(at: $0) }
+        }
+        old { $0.lastPathComponent.hasPrefix("appshot-") && $1 }
+        old { $0.lastPathComponent.hasPrefix("shot-") && $0.pathExtension == "png" && !$1 }
+        old { $0.lastPathComponent.hasPrefix("appshot-") && $0.pathExtension == "md" && !$1 }
     }
 
     // MARK: In den T3-Composer legen (offizieller t3code://-Deep-Link, sendet nicht)
@@ -429,45 +309,6 @@ enum T3Bridge {
         }
         guard openURL(url) else { return .error("T3 Code konnte den Link nicht öffnen") }
         return tooLong ? .openedClipboardOnly : .opened
-    }
-
-    /// Wartet kurz, bis T3 Code nach dem Deep-Link vorne ist + Composer bereit steht, und fügt das PNG per ⌘V
-    /// als sichtbares Bild-Attachment in den Composer ein. Danach landet `restoreText` (falls gesetzt) ohne
-    /// Transient-Marker auf dem Pasteboard für Raycast Clipboard History.
-    @MainActor
-    @discardableResult
-    static func pasteImageIntoT3Composer(pngURL: URL, restoreText: String?) async -> Bool {
-        guard Paster.accessibilityTrusted, let png = try? Data(contentsOf: pngURL), !png.isEmpty else {
-            if let restoreText { _ = Paster.write(restoreText, to: NSPasteboard.general, transient: false) }
-            return false
-        }
-        // Bis zu 1,0 s warten, bis T3 Code wirklich vorne ist
-        let deadline = Date().addingTimeInterval(1.0)
-        var t3Front = isT3App(NSWorkspace.shared.frontmostApplication?.bundleIdentifier)
-        while !t3Front, Date() < deadline {
-            try? await Task.sleep(for: .milliseconds(40))
-            t3Front = isT3App(NSWorkspace.shared.frontmostApplication?.bundleIdentifier)
-        }
-        guard t3Front else {
-            if let restoreText { _ = Paster.write(restoreText, to: NSPasteboard.general, transient: false) }
-            return false
-        }
-        // Kurz setzen lassen, damit React/TipTap den Thread geladen & den Composer fokussiert hat
-        try? await Task.sleep(for: .milliseconds(280))
-        let pb = NSPasteboard.general
-        let initial = pb.changeCount
-        let snap = restoreText == nil ? Paster.originalSnapshot(pb, count: initial) : nil
-        guard isT3App(NSWorkspace.shared.frontmostApplication?.bundleIdentifier), pb.changeCount == initial else { return false }
-        let ours = Paster.writeImage(png, to: pb, transient: true)
-        guard ours >= 0, pb.changeCount == ours else { return false }
-        Paster.sendCommandV()
-        if let restoreText {
-            try? await Task.sleep(for: .milliseconds(240))
-            if pb.changeCount == ours { _ = Paster.write(restoreText, to: pb, transient: false) }
-        } else if let snap {
-            _ = await Paster.scheduleRestore(snap, to: pb, ours: ours, delayMs: 240).value
-        }
-        return true
     }
 
     // MARK: Senden über die offizielle T3-CLI

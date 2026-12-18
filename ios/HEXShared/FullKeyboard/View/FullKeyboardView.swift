@@ -1,5 +1,34 @@
 import Combine
+import SwiftUI
 import UIKit
+
+/// The strip's notices, in the one order they are drawn and dismissed. Rendering and the ✕
+/// both switch over this source, so no notice can appear without its dismissal path.
+enum StripNoticeSource: CaseIterable, Equatable {
+    /// Why the Hex key can't dictate here.
+    case dictationBlock
+    /// The microphone the keyboard keeps open after a dictation (`KeyboardMicHold`).
+    case micHold
+    /// Where to stop iOS asking Allow Paste.
+    case allowPaste
+    /// Add the word you held to the vocabulary.
+    case vocabulary
+    /// A dictation the keyboard closing cut short: where, and Paste.
+    case stopped
+    /// The last dictation went in as spoken while Translate was on.
+    case translation
+    /// The speech model the keyboard would dictate with isn't downloaded.
+    case model
+    /// A held dictation from another field: "Insert last dictation" with its own ✕.
+    case lastDictation
+
+    /// First present wins. The order matches the declaration, and `KeyboardStripView` gets
+    /// the chosen notice only after this resolution, so notice and suggestions stay exclusive.
+    static let priority: [StripNoticeSource] = [
+        .dictationBlock, .micHold, .allowPaste, .vocabulary, .stopped, .translation, .model,
+        .lastDictation,
+    ]
+}
 
 /// The experimental full keyboard: a 3-slot suggestion strip, QWERTY keys with the Hex key
 /// right of space, long-press accents, and the recording panel that replaces both while Hex records.
@@ -16,6 +45,9 @@ final class FullKeyboardView: UIView {
             if let reportedInputModeLanguage {
                 hostController?.primaryLanguage = reportedInputModeLanguage
             }
+            // Adaptive touch learned on disk needs Full Access, which only the attached
+            // controller knows; rebind without repeating the whole settings pass.
+            if hostController != nil { syncAdaptiveTouch() }
         }
     }
 
@@ -23,7 +55,14 @@ final class FullKeyboardView: UIView {
     var appearanceOverride: Bool? { didSet { applyAppearance() } }
     var orientationOverride: KeyboardOrientation? { didSet { setNeedsLayout() } }
     /// Haptics need Full Access.
-    var allowsHaptics: () -> Bool = { false }
+    var allowsHaptics: () -> Bool = { false } {
+        didSet {
+            if allowsHaptics() {
+                keyTicks.prepare()
+                selectionHaptics.prepare()
+            }
+        }
+    }
     /// Draws a stand-in backdrop where there is no system keyboard behind the view.
     var drawsBackdrop = false { didSet { applyAppearance() } }
     /// The keys typed, deleted, or pasted something (Learn how I type follows dictations).
@@ -46,12 +85,18 @@ final class FullKeyboardView: UIView {
     /// (`StripRevealMask`); only while the bar is coming, shown, or going.
     var wordsMask: StripRevealMask?
     var recordingPanel: HexKeyRecordingPanel?
+    /// While recording, the keyboard can collapse to a 52 pt mini bar so the chat stays readable.
+    var isRecordingCollapsed = false
+    var recordingMiniBar: RecordingMiniBar?
+    let recordingMinimizeButton = PanelKeyButton()
+    var didConfigureRecordingMinimizeButton = false
     /// The words so far over the keys while recording (Show words as you speak).
     let livePreview = LiveDictationPreviewHost()
     private var styleMenu: HexStyleMenuView?
     private(set) var palette = FullKeyboardPalette(isDark: false)
     private var didApplyPalette = false
     private var subscriptions: Set<AnyCancellable> = []
+    private var modelRefreshScheduled = false
     var showsRecording = false
     /// The Hex key's last tap or hold started a dictation here (not by opening Hex).
     private var dictatingFromHexKey = false
@@ -68,6 +113,19 @@ final class FullKeyboardView: UIView {
     private var barHoldTouch: UITouch?
     private var barHoldWork: DispatchWorkItem?
     private var lastDictation: DictationUndo?
+    /// The field (documentIdentifier) `lastDictation` was inserted into. Kept until Undo/the
+    /// correction completes; a document/field change within the 12 s window discards them.
+    private var lastDictationDocument: UUID?
+    /// One-tap alternatives for the dictation just inserted, valid only while its exact text is
+    /// still immediately before the cursor unchanged.
+    private var lastDictationAlternatives: [DictationAlternative] = []
+    private struct PendingCorrection {
+        let undo: DictationUndo
+        let alternatives: [DictationAlternative]
+        let document: UUID?
+        let deadline: TimeInterval
+    }
+    private var pendingCorrection: PendingCorrection?
     private let inputModeListTouch = InputModeListTouch()
     /// The model's stage last seen, for a selection's dictation ending
     /// (`FullKeyboardView+Selection`).
@@ -88,6 +146,7 @@ final class FullKeyboardView: UIView {
     /// How long the Full Access hint stays unless a key or the strip is used first.
     static let fullAccessHintDuration: TimeInterval = 8
     private let haptics = UIImpactFeedbackGenerator(style: .light)
+    private let dictationStartHaptics = UIImpactFeedbackGenerator(style: .rigid)
     /// Every key's touch-down tick (letters, space, delete and its repeats, shift, 123,
     /// return, suggestions), as hard as Settings › Keyboard › Strength asks. The Hex key's hold
     /// and its menu keep `haptics`' fuller thud.
@@ -168,6 +227,8 @@ final class FullKeyboardView: UIView {
 
     /// Exposed so unit tests can verify lazy allocation and teardown of the Metal recording panel.
     var hasAllocatedRecordingPanel: Bool { recordingPanel != nil }
+    /// Hosted SwiftUI overlay for the last three saved dictations (Hex key menu).
+    private var recentDictationsHost: UIHostingController<RecentDictationsOverlay>?
 
     init(model: KeyboardViewModel, target: KeyboardTextTarget, autocorrect: AutocorrectEngine? = nil) {
         self.model = model
@@ -197,19 +258,19 @@ final class FullKeyboardView: UIView {
         }
         stripView.onHoldSuggestion = { [weak self] suggestion in self?.offerVocabulary(suggestion) }
         stripView.onUndoDictation = { [weak self] in self?.undoDictation() }
+        stripView.onSelectAlternative = { [weak self] alternative in
+            guard let self else { return }
+            self.keyFeedback()
+            self.applyDictationAlternative(alternative)
+        }
+        stripView.onDismissAlternatives = { [weak self] in self?.dismissDictationCorrections() }
         stripView.onPaste = { [weak self] in self?.pasteFromClipboard() }
+        stripView.onDismissDictation = { [weak self] in self?.dismissStripNotice() }
         stripView.onDismissNotice = { [weak self] in self?.dismissStripNotice() }
         stripView.onOpenNotice = { [weak self] in
             guard let self else { return }
             self.keyFeedback()
-            if let word = self.vocabularyOffer {
-                self.addToVocabulary(word)
-                return
-            }
-            if self.stoppedNotice != nil {
-                self.model.onPasteDictation?()
-                self.refreshStrip()
-            }
+            self.performActiveNoticeAction()
         }
         stripView.onNextKeyboard = { [weak self] in
             guard let self else { return }
@@ -225,12 +286,14 @@ final class FullKeyboardView: UIView {
 
         globeButton.accessibilityLabel = String(localized: "Next keyboard")
         globeButton.isAccessibilityElement = true
+        globeButton.accessibilityIdentifier = "tell.row.globe"
         globeButton.addTarget(self, action: #selector(globeTapped), for: .touchUpInside)
 
         hexKey.onPress = { [weak self] at in self?.model.onHexKeyPress?(at) }
         hexKey.onPressAbandoned = { [weak self] in self?.model.onHexKeyAbandon?() }
         hexKey.onHold = { [weak self] in self?.hexKeyHeld() }
         hexKey.onHoldRelease = { [weak self] in self?.hexKeyReleased() }
+        hexKey.onRecentDictations = { [weak self] in self?.showRecentDictations() }
         hexKey.onMenuOpen = { [weak self] point in
             guard let self else { return }
             // Styles and languages are for dictation, which needs Full Access.
@@ -262,6 +325,10 @@ final class FullKeyboardView: UIView {
             self.hideFullAccessHint()
             self.hideAllowPasteHint()
             self.hideModelNotice()
+            // Typing means the interrupted dictation's note has been read: the recording stays
+            // in the history, the strip goes back to the words. The 60 s mic hold stays open:
+            // typing and sending never end it.
+            self.model.dismissStoppedNote()
             self.refreshReturnKey()
             self.refreshStrip()
             self.onTextEdit?()
@@ -272,12 +339,27 @@ final class FullKeyboardView: UIView {
         }
         engine.onEmojiKey = { [weak self] in self?.emojiKeyTapped() }
         engine.onDismissKey = { [weak self] in self?.hostController?.dismissKeyboard() }
-        engine.onLanguageSwipe = { [weak self] step in self?.switchLanguage(by: step) }
+        engine.onLanguageSwipe = { [weak self] step in
+            guard let self else { return }
+            if self.languages.switches {
+                self.switchLanguage(by: step)
+            } else {
+                self.swipeDictationLanguage(by: step)
+            }
+        }
         routedTarget.onSearchReturn = { [weak self] in self?.endEmojiSearch() }
 
+        // One bridge tick can change multiple @Published values. Read their final
+        // values once, after objectWillChange and the synchronous assignments.
         model.objectWillChange
-            .receive(on: RunLoop.main)
-            .sink { [weak self] _ in self?.refreshFromModel() }
+            .sink { [weak self] _ in
+                guard let self, !self.modelRefreshScheduled else { return }
+                self.modelRefreshScheduled = true
+                DispatchQueue.main.async { [weak self] in
+                    self?.modelRefreshScheduled = false
+                    self?.refreshFromModel()
+                }
+            }
             .store(in: &subscriptions)
 
         registerForTraitChanges([UITraitUserInterfaceStyle.self, UITraitVerticalSizeClass.self]) { (view: FullKeyboardView, _) in
@@ -285,28 +367,10 @@ final class FullKeyboardView: UIView {
             view.setNeedsLayout()
         }
 
-        engine.autocorrect.isEnabled = FullKeyboardSettings().autocorrect
-        engine.autocorrect.allowsSwearing = FullKeyboardSettings().suggestSwearWords
-        engine.autocorrect.setVocabulary(CustomVocabularySettings().terms)
-        engine.autoCapitalizes = FullKeyboardSettings().autoCapitalization
-        engine.showsKeyPopups = FullKeyboardSettings().keyPopups
-        engine.trackpadSelectionState.enabled = FullKeyboardSettings().twoThumbSelection
-        engine.trackpadSelectionState.hapticsEnabled = FullKeyboardSettings().trackpadHaptics
-        engine.deletesSwipedWordsLetterByLetter = FullKeyboardSettings().deletesSwipedWordsLetterByLetter
-        engine.quickAccentsEnabled = FullKeyboardSettings().quickAccents
-        syncEmojiShortcodes()
-        hidesWordSuggestions = FullKeyboardSettings().hideWordSuggestions
-        syncHexPlacement()
-        syncNumberRow()
-        syncCommaPeriodKeys()
-        refreshEmojiKey()
-        syncSpatialAutocorrect()
-        refreshLanguageSignals()
-        syncLanguage()
-        syncSwipeTyping()
-        engine.configureForField()
-        applyAppearance()
         livePreview.attach(to: self)
+        // One consolidated settings/language/model pass; a fresh mount is already prepared
+        // for its field (the controller skips its duplicate `prepareForField()`).
+        prepareForField()
         refreshFromModel()
     }
 
@@ -355,7 +419,8 @@ final class FullKeyboardView: UIView {
     private var padOrientation: KeyboardOrientation?
 
     var preferredHeight: CGFloat {
-        keysHeight + lift
+        if isRecordingCollapsed, showsRecording { return recordingCollapsedHeight }
+        return keysHeight + lift
     }
 
     /// The strip and the keys, without the lift.
@@ -445,6 +510,10 @@ final class FullKeyboardView: UIView {
 
     /// The languages the space bar switches between and the one typing now.
     private(set) var languages = KeyboardLanguageList(languages: [.english], current: .english)
+    /// With Automatic, a space-bar swipe toggles only dictation. The layout is
+    /// pinned to the language they showed before the swipe until the next field or an explicit
+    /// layout pick. That keeps the swipe free of a layout jump.
+    private var layoutLanguagePin: KeyboardLanguage?
     /// The input mode's language last reported to the host (`UIInputViewController.primaryLanguage`),
     /// so the host's spelling and autocorrection follow the language typing.
     private(set) var reportedInputModeLanguage: String?
@@ -463,10 +532,12 @@ final class FullKeyboardView: UIView {
         preferredLanguages = Locale.preferredLanguages
     }
 
-    private func syncLanguage() {
+    private func syncLanguage(_ fullSettings: FullKeyboardSettings = FullKeyboardSettings()) {
         let settings = languageSettings
         let list = if let languageOverride {
             KeyboardLanguageList(languages: [languageOverride], current: languageOverride)
+        } else if let pin = layoutLanguagePin, settings.keyboardLanguages.isEmpty {
+            KeyboardLanguageList(languages: [pin], current: pin)
         } else {
             KeyboardLanguageList.resolve(
                 chosen: settings.keyboardLanguages,
@@ -478,8 +549,7 @@ final class FullKeyboardView: UIView {
                 )
             )
         }
-        // The keys' language's layout: with English and Spanish, or German, on one keyboard, the first one's.
-        let letters = letterLayoutOverride.map(list.layout.offered) ?? settings.letterLayout(for: list.layout)
+        let letters = letterLayoutOverride.map(list.current.offered) ?? settings.letterLayout(for: list.current)
         // The host spells and autocorrects in the input mode's language, which supersedes the
         // Info.plist's `mul` (`primaryLanguage`): report every change, a space-bar switch too.
         let identifier = list.current.inputModeLanguage
@@ -487,16 +557,16 @@ final class FullKeyboardView: UIView {
             reportedInputModeLanguage = identifier
             hostController?.primaryLanguage = identifier
         }
+        engine.spaceLanguageSwipeEnabled = languageOverride == nil && (list.switches || model.hasFullAccess)
         guard list != languages || engine.language != list.current || engine.letterLayout != letters else { return }
         languages = list
         engine.switchesLanguage = list.switches
-        engine.layoutLanguage = list.layout == list.current ? nil : list.layout
         engine.letterLayout = letters
         engine.language = list.current
         engine.partnerLanguage = list.partner(available: Self.spellCheckLanguages)
-        syncSpatialAutocorrect()
+        syncSpatialAutocorrect(fullSettings)
         refreshSpaceLabel()
-        syncSwipeTyping()
+        syncSwipeTyping(fullSettings)
         setNeedsLayout()
     }
 
@@ -517,24 +587,49 @@ final class FullKeyboardView: UIView {
         model.onLanguageSelected?(nil)
     }
 
+    /// With one keyboard, a short horizontal swipe switches only the dictation
+    /// language (German/English), with a short tick. The keyboard's layout stays where it was.
+    func swipeDictationLanguage(by step: Int) {
+        guard languageOverride == nil, model.hasFullAccess else { return }
+        if layoutLanguagePin == nil { layoutLanguagePin = engine.language }
+        selectionFeedback()
+        guard let target = model.swipeDictationLanguage(by: step) else { return }
+        typingLog?.ui("dictation_language", [TypingLogField("language", .string(target))])
+        refreshSpaceLabel()
+    }
+
     /// With two or more languages the space bar names the keyboard's; otherwise, with Full
-    /// Access, the dictation language's.
-    private func refreshSpaceLabel() {
-        plane.spaceLabel = languages.spaceLabel ?? (model.hasFullAccess ? model.languageSummary : nil)
+    /// Access, the dictation language's. Right after a swipe it shows the new language's short
+    /// code for a moment, so the switch is visible on the space bar itself.
+    func refreshSpaceLabel() {
+        if let hint = model.spaceLanguageHint {
+            plane.spaceLabel = hint
+        } else {
+            plane.spaceLabel = languages.spaceLabel ?? (model.hasFullAccess ? model.languageSummary : nil)
+        }
     }
 
     /// Settings › Labs › Emoji shortcodes, in the App Group: cached for the strip, and
     /// the engine's closing ":" hook is set only while it is on, so an off keyboard types a
     /// colon exactly as it did before the experiment.
-    private func syncEmojiShortcodes() {
-        emojiShortcodesEnabled = FullKeyboardSettings().emojiShortcodes
+    private func syncEmojiShortcodes(_ settings: FullKeyboardSettings = FullKeyboardSettings()) {
+        emojiShortcodesEnabled = settings.emojiShortcodes
         engine.emojiShortcode = emojiShortcodesEnabled
             ? { [weak self] before in self?.emojiShortcodeReplacement(before: before) }
             : nil
     }
 
+    /// Adaptive touch keeps its averages on disk only with Full Access; without, in memory.
+    private func syncAdaptiveTouch() {
+        let adaptive = AdaptiveTouch.sharedIfEnabled(persistent: hostController?.hasFullAccess == true)
+        if engine.adaptiveTouch !== adaptive {
+            engine.adaptiveTouch = adaptive
+        }
+    }
+
     func syncSettings() {
-        syncLanguage()
+        let settings = FullKeyboardSettings()
+        syncLanguage(settings)
         // Learn each language separately: each keyboard language's own learned words, and the
         // partner's own; Learn how I type's journal filters its fixes the same way.
         let learnsPerLanguage = TypingJournalSettings().learnsPerLanguage
@@ -546,39 +641,36 @@ final class FullKeyboardView: UIView {
         if engine.journal !== journal {
             engine.journal = journal
         }
-        // Adaptive touch keeps its averages on disk only with Full Access; without, in memory.
-        let adaptive = AdaptiveTouch.sharedIfEnabled(persistent: hostController?.hasFullAccess == true)
-        if engine.adaptiveTouch !== adaptive {
-            engine.adaptiveTouch = adaptive
-        }
-        engine.showsKeyPopups = FullKeyboardSettings().keyPopups
-        engine.autoCapitalizes = FullKeyboardSettings().autoCapitalization
-        engine.deletesSwipedWordsLetterByLetter = FullKeyboardSettings().deletesSwipedWordsLetterByLetter
-        engine.quickAccentsEnabled = FullKeyboardSettings().quickAccents
-        syncEmojiShortcodes()
-        let selectionEnabled = FullKeyboardSettings().twoThumbSelection
+        syncAdaptiveTouch()
+        engine.autocorrect.refreshLearnedWordsIfErased()
+        engine.showsKeyPopups = settings.keyPopups
+        engine.autoCapitalizes = settings.autoCapitalization
+        engine.deletesSwipedWordsLetterByLetter = settings.deletesSwipedWordsLetterByLetter
+        engine.quickAccentsEnabled = settings.quickAccents
+        syncEmojiShortcodes(settings)
+        let selectionEnabled = settings.twoThumbSelection
         engine.trackpadSelectionState.enabled = selectionEnabled
-        engine.trackpadSelectionState.hapticsEnabled = FullKeyboardSettings().trackpadHaptics
+        engine.trackpadSelectionState.hapticsEnabled = settings.trackpadHaptics
         // Turned off mid-selection: end it now rather than let a thumb keep picking.
         if !selectionEnabled, engine.isSelectionActive {
             plane.cancelAllTouches()
         }
-        let hidesSuggestions = FullKeyboardSettings().hideWordSuggestions
+        let hidesSuggestions = settings.hideWordSuggestions
         if hidesSuggestions != hidesWordSuggestions {
             hidesWordSuggestions = hidesSuggestions
             refreshStrip()
         }
-        let theme = FullKeyboardSettings().effectiveKeyboardTheme
+        let theme = settings.effectiveKeyboardTheme
         if theme != keyboardTheme {
             keyboardTheme = theme
             applyAppearance()
         }
-        hapticStrength = FullKeyboardSettings().hapticStrength
+        hapticStrength = settings.hapticStrength
         syncHexPlacement()
         syncNumberRow()
         syncCommaPeriodKeys()
         refreshEmojiKey()
-        let wantsAutocorrect = FullKeyboardSettings().autocorrect
+        let wantsAutocorrect = settings.autocorrect
         if engine.autocorrect.isEnabled != wantsAutocorrect {
             engine.autocorrect.isEnabled = wantsAutocorrect
             engine.refreshSuggestions()
@@ -588,13 +680,13 @@ final class FullKeyboardView: UIView {
             engine.autocorrect.setVocabulary(vocabulary)
             engine.refreshSuggestions()
         }
-        let wantsSwearing = FullKeyboardSettings().suggestSwearWords
+        let wantsSwearing = settings.suggestSwearWords
         if engine.autocorrect.allowsSwearing != wantsSwearing {
             engine.autocorrect.allowsSwearing = wantsSwearing
             engine.refreshSuggestions()
         }
-        syncSpatialAutocorrect()
-        syncSwipeTyping()
+        syncSpatialAutocorrect(settings)
+        syncSwipeTyping(settings)
     }
 
     /// Fixtures pin where the Hex key sits; otherwise Settings › Keyboard › Hex key.
@@ -608,8 +700,7 @@ final class FullKeyboardView: UIView {
     /// with Settings › Labs › Swipe typing in more languages on also in every language
     /// that has one (`FullKeyboardSettings.swipesIn`). Off under VoiceOver, which has its own
     /// way to type. Elsewhere a drag stays a slide to another key.
-    private func syncSwipeTyping() {
-        let settings = FullKeyboardSettings()
+    private func syncSwipeTyping(_ settings: FullKeyboardSettings = FullKeyboardSettings()) {
         let on = (swipeOverride ?? settings.swipeTyping) && settings.swipesIn(engine.language)
             && !UIAccessibility.isVoiceOverRunning
         let model = on ? settings.typingModel(for: engine.language) : nil
@@ -626,8 +717,7 @@ final class FullKeyboardView: UIView {
     /// centres to where Learn how I type saw you tap. The same word list lets the likely next
     /// letter claim a few points of its neighbour's touch target whether or not Spatial
     /// autocorrect is on (`FullKeyboardEngine.letterOdds`; only while autocorrecting).
-    private func syncSpatialAutocorrect() {
-        let settings = FullKeyboardSettings()
+    private func syncSpatialAutocorrect(_ settings: FullKeyboardSettings = FullKeyboardSettings()) {
         let words = settings.typingModel(for: engine.language)
         if engine.letterOdds !== words {
             engine.letterOdds = words
@@ -669,8 +759,12 @@ final class FullKeyboardView: UIView {
         } else {
             engine.textDidChange()
         }
-        // Moved somewhere it can't take the dictation back from: no button that does nothing.
-        if let undo = lastDictation, undoPlan(undo) == nil {
+        resolvePendingCorrection()
+        if lastDictation != nil, lastDictationDocument != engine.target.documentIdentifier {
+            // Another document/field: never let Undo or a correction touch its text.
+            hideUndo()
+        } else if !clearCorrectionBarIfMoved(), let undo = lastDictation, undoPlan(undo) == nil {
+            // Moved somewhere it can't take the dictation back from: no button that does nothing.
             hideUndo()
         }
         refreshReturnKey()
@@ -679,7 +773,14 @@ final class FullKeyboardView: UIView {
 
     /// The keyboard came on screen for a (possibly new) field.
     func prepareForField() {
+        pendingCorrection = nil
+        if isRecordingCollapsed { setRecordingCollapsed(false) }
+        if lastDictation != nil, lastDictationDocument != engine.target.documentIdentifier {
+            hideUndo()
+        }
         stripView.appearing = true
+        layoutLanguagePin = nil
+        model.dismissRecentDictations()
         closeEmojiPanel()
         refreshLanguageSignals()
         syncSettings()
@@ -712,17 +813,47 @@ final class FullKeyboardView: UIView {
             EmojiLibrary.evictCached()
         }
         emojiPanel?.glyphs.purge()
-        if !showsRecording, let panel = recordingPanel {
-            panel.tearDown()
-            panel.removeFromSuperview()
-            recordingPanel = nil
+        if !showsRecording {
+            finishRecordingPresentation()
         }
     }
 
     /// Hex inserted a dictation between `before` and `after`; offer to take it back until the
-    /// next edit, or until it can't be found from the cursor.
-    func didInsertDictation(_ text: String, before: String = "", after: String = "") {
-        lastDictation = DictationUndo(text: text, before: before, after: after)
+    /// next edit, or until it can't be found from the cursor. `alternatives` are Apple's
+    /// concise correction chips; when omitted they are taken from the live transcriber's
+    /// pending result for this exact text.
+    func didInsertDictation(
+        _ text: String,
+        before: String = "",
+        after: String = "",
+        resultID: String? = nil,
+        alternatives: [DictationAlternative]? = nil
+    ) {
+        let undo = DictationUndo(text: text, before: before, after: after)
+        // Bridge already anchors pending alternatives; callers passing alternatives directly
+        // still get them prepared here, so prepare runs once per path.
+        let choices: [DictationAlternative]
+        if let alternatives {
+            choices = DictationAlternatives.prepare(alternatives, for: text)
+        } else {
+            choices = KeyboardBridge().takePendingDictationAlternatives(for: text, resultID: resultID)
+        }
+        pendingCorrection = nil
+        lastDictation = nil
+        lastDictationDocument = nil
+        lastDictationAlternatives = []
+        if choices.isEmpty {
+            lastDictation = undo
+            lastDictationDocument = engine.target.documentIdentifier
+        } else {
+            // A proxy can still report the pre-insert field for one or more callbacks.
+            // Don't flash Undo or chips until the entire insertion can be verified.
+            pendingCorrection = PendingCorrection(
+                undo: undo, alternatives: choices, document: engine.target.documentIdentifier,
+                deadline: engine.clock() + FullKeyboardEngine.typingContextLifetime
+            )
+            resolvePendingCorrection()
+        }
         engine.clearPendingSelectionDictation()
         refreshStrip()
         undoHideWork?.cancel()
@@ -739,41 +870,65 @@ final class FullKeyboardView: UIView {
     override func layoutSubviews() {
         super.layoutSubviews()
         syncPosture()
+        if isRecordingCollapsed, showsRecording {
+            plane.isHidden = true
+            layoutCollapsedRecording()
+            return
+        }
+        // The emoji panel covers the keys; only its search types on them. Showing the plane
+        // here would draw the letters through the panel on every layout pass.
+        plane.isHidden = emojiPanel != nil && !routedTarget.isSearching
+        if let panel = recordingPanel, showsRecording {
+            panel.isHidden = false
+        }
         let isLandscape = orientation == .landscape
         engine.typingLog?.viewGeometry(size: bounds.size, safeArea: safeAreaInsets)
         engine.orientation = orientation
         engine.horizontalInset = isLandscape ? max(safeAreaInsets.left, safeAreaInsets.right) : 0
         engine.width = bounds.width
         let lift = appliedLift
-        engine.availableHeight = bounds.height - lift
+        // iOS hands a keyboard the screen's full height for a moment each time it comes up. The
+        // plane and both callouts draw a bitmap of their size, so they never grow past the keys.
+        let height = min(bounds.height - lift, keysHeight)
+        engine.availableHeight = height
         engine.typingLog?.commitGeometry()
         let layout = engine.layout
 
-        let content = CGRect(x: 0, y: lift, width: bounds.width, height: bounds.height - lift)
+        let content = CGRect(x: 0, y: lift, width: bounds.width, height: height)
         plane.frame = content
-        callout.frame = content
+        callout.canvasOrigin = content.origin
         accentCallout.frame = content
-        stripView.frame = layout.stripFrame.offsetBy(dx: 0, dy: lift)
+        var trigger = layout.key(.hex)
+        var stripFrame = layout.stripFrame
+        if stripView.needsNoticeSpace, layout.metrics.appleBar, let normal = trigger, normal.row < 0 {
+            let compact = KeyboardLayout.stripHexKey(width: layout.width, metrics: layout.metrics,
+                                                    inset: layout.horizontalInset, placement: layout.hexPlacement, compact: true)
+            let extra = normal.hitFrame.width - compact.hitFrame.width
+            stripFrame.size.width += extra
+            if layout.hexOnLeading { stripFrame.origin.x -= extra }
+            trigger = compact
+        }
+        stripView.frame = stripFrame.offsetBy(dx: 0, dy: lift)
         selectionStrip.frame = stripView.frame
-        stripView.slotFrames = layout.stripSlotFrames.map { $0.offsetBy(dx: -layout.stripFrame.minX, dy: -layout.stripFrame.minY) }
+        stripView.slotFrames = layout.stripSlotFrames.map { $0.offsetBy(dx: -stripFrame.minX, dy: -stripFrame.minY) }
         stripView.pillInset = layout.metrics.stripInset
         stripView.textCenterY = layout.metrics.stripTextCenter
         stripView.chipHeight = layout.metrics.stripChipHeight
         stripView.appleBar = layout.metrics.appleBar
-        stripView.dividerBesideHex = layout.metrics.appleBar && layout.key(.hex).map { $0.row < 0 } == true
+        stripView.dividerBesideHex = false
         stripView.hexOnLeading = layout.hexOnLeading
-        stripView.barMidX = layout.stripBarFrame.midX - layout.stripFrame.minX
+        stripView.barMidX = layout.stripBarFrame.midX - stripFrame.minX
         // The bar from the keyboard's top to the strip's bottom, up to the Hex key beside it.
         var bar = CGRect(x: layout.stripBarFrame.minX, y: 0, width: layout.stripBarFrame.width, height: layout.stripBarFrame.maxY)
-        if let hex = layout.key(.hex), hex.row < 0 {
+        if let hex = trigger, hex.row < 0 {
             bar = layout.hexOnLeading
                 ? CGRect(x: hex.hitFrame.maxX, y: bar.minY, width: bar.maxX - hex.hitFrame.maxX, height: bar.height)
                 : CGRect(x: bar.minX, y: bar.minY, width: hex.hitFrame.minX - bar.minX, height: bar.height)
         }
-        stripView.barTouchFrame = bar.offsetBy(dx: -layout.stripFrame.minX, dy: -layout.stripFrame.minY)
+        stripView.barTouchFrame = bar.offsetBy(dx: -stripFrame.minX, dy: -stripFrame.minY)
 
         hexKey.cornerRadius = layout.metrics.cornerRadius
-        if let hex = layout.key(.hex) {
+        if let hex = trigger {
             hexKey.inStrip = hex.row < 0
             // Bounds and centre: the key may be mid-scale as the recording bar comes and goes.
             let hit = hex.hitFrame.offsetBy(dx: 0, dy: lift)
@@ -793,16 +948,20 @@ final class FullKeyboardView: UIView {
         if let panel = recordingPanel {
             panel.frame = recordingPanelFrame
             panel.horizontalInset = layout.horizontalInset
-            panel.metrics = layout.metrics
-            panel.sideKeyWidth = layout.modifierWidth
-            panel.hexOnLeading = layout.hexOnLeading
+            layoutRecordingMinimizeButton()
+        } else {
+            recordingMinimizeButton.isHidden = true
         }
         if let menu = styleMenu, let hex = layout.key(.hex) {
-            menu.frame = bounds
-            menu.anchor = hex.frame
+            if HexStyleMenuView.fits(anchor: hex.frame, in: bounds) {
+                menu.frame = bounds
+                menu.anchor = hex.frame
+            } else {
+                dismissStyleMenu()
+            }
         }
         livePreview.layout()
-        plane.setNeedsDisplay()
+        plane.refreshKeysIfNeeded()
         updateCallout()
     }
 
@@ -826,6 +985,9 @@ final class FullKeyboardView: UIView {
         accentCallout.palette = next
         hexKey.palette = next
         recordingPanel?.palette = next
+        recordingMinimizeButton.palette = next
+        recordingMinimizeButton.stageFill = TellRecordingCapsule.controlFill(dark: next.isDark, primary: false)
+        recordingMiniBar?.palette = next
         livePreview.palette = next
         styleMenu?.palette = next
         emojiPanel?.palette = next
@@ -849,6 +1011,9 @@ final class FullKeyboardView: UIView {
         if recording != showsRecording {
             setRecording(recording)
         }
+        if isRecordingCollapsed, model.stagePhase != .starting, model.stagePhase != .recording {
+            setRecordingCollapsed(false)
+        }
         livePreview.sync()
         refreshRecordingPanel()
         // A language picked in the switch changes the layout at once when it follows dictation.
@@ -860,6 +1025,48 @@ final class FullKeyboardView: UIView {
         }
         trackSelectionDictation()
         refreshStrip()
+        syncRecentDictationsOverlay()
+    }
+
+    /// Shows or removes the recent-dictations card over the keys, in the keyboard's Light or
+    /// Dark appearance. The card is solid and leaves the keys readable underneath.
+    private func syncRecentDictationsOverlay() {
+        guard model.showsRecentDictations else {
+            recentDictationsHost?.view.removeFromSuperview()
+            recentDictationsHost = nil
+            return
+        }
+        let host: UIHostingController<RecentDictationsOverlay>
+        if let existing = recentDictationsHost {
+            host = existing
+        } else {
+            host = UIHostingController(
+                rootView: RecentDictationsOverlay(entries: [], compactLayout: false, onSelect: { _ in }, onDismiss: {})
+            )
+            host.view.backgroundColor = .clear
+            host.view.isOpaque = false
+            addSubview(host.view)
+            recentDictationsHost = host
+        }
+        host.rootView = RecentDictationsOverlay(
+            entries: model.recentDictations,
+            compactLayout: false,
+            palette: palette,
+            onSelect: { [weak self] entry in
+                guard let self else { return }
+                _ = self.model.selectRecentDictation(id: entry.id)
+                self.refreshFromModel()
+            },
+            onDismiss: { [weak self] in
+                guard let self else { return }
+                self.model.dismissRecentDictations()
+                self.refreshFromModel()
+            }
+        )
+        host.overrideUserInterfaceStyle = palette.isDark ? .dark : .light
+        host.view.frame = bounds
+        host.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        bringSubviewToFront(host.view)
     }
 
     private func applyLanguages(to menu: HexStyleMenuView) {
@@ -889,7 +1096,7 @@ final class FullKeyboardView: UIView {
         }
         // Without Full Access the strip suggests and corrects like any keyboard's; what
         // dictation needs shows only once the Hex key is tapped (`showFullAccessHint`).
-        let status = model.failureMessage
+        let status = model.failureMessage ?? model.recoveryStatusText
         var clipboardOffer = clipboard.offer(
             textContentType: engine.target.textContentType,
             keyboardType: engine.target.keyboardType,
@@ -913,14 +1120,23 @@ final class FullKeyboardView: UIView {
         if hidesWordSuggestions {
             suggestions = suggestions.filter { $0.kind == .revert }
         }
+        // Recovery status ("Transcribing…") always takes the strip, even if a word suggestion
+        // would otherwise stay beside it.
+        if status != nil {
+            suggestions = []
+        }
+        let wasCompact = stripView.needsNoticeSpace
         stripView.update(
             suggestions: suggestions,
             showsUndo: lastDictation != nil,
             statusText: status,
             clipboard: clipboardOffer,
+            dictationIsHeld: model.offeredDictationIsHeld,
             fullAccessHint: showsFullAccessHint && !model.hasFullAccess,
-            notice: dictationBlockNotice ?? allowPasteNotice ?? vocabularyNotice ?? stoppedNotice ?? translationNotice ?? modelNotice
+            notice: activeStripNotice,
+            alternatives: lastDictation == nil ? [] : lastDictationAlternatives
         )
+        if wasCompact != stripView.needsNoticeSpace { setNeedsLayout() }
     }
 
     /// Why the Hex key can't dictate here (`KeyboardDictationBlock`): one line and ✕.
@@ -929,20 +1145,118 @@ final class FullKeyboardView: UIView {
         return KeyboardStripNotice(title: block.line, detail: "", dismissible: true)
     }
 
-    /// The notice's ✕ puts away the notice that shows.
-    func dismissStripNotice() {
-        if dictationBlockNotice != nil { return model.dismissDictationBlock() }
-        if (allowPasteNotice ?? vocabularyNotice ?? stoppedNotice) == nil, translationNotice != nil {
-            model.onDismissTranslationNote?()
-            return
-        }
-        dismissModelNotice()
+    /// The microphone the keyboard keeps open after a dictation (`KeyboardMicHold`): that it is
+    /// open, for how long, and ✕, which closes it. The dictation's Undo stays on it as its chip.
+    var micHoldNotice: KeyboardStripNotice? {
+        guard model.hasFullAccess, !showsRecording, let seconds = model.micHoldSecondsLeft else { return nil }
+        return KeyboardStripNotice(
+            title: String(localized: "Microphone open"),
+            detail: String(localized: "Closes in \(seconds) s · tap Tell to talk"),
+            button: lastDictation == nil ? "" : String(localized: "Undo"),
+            dismissible: true
+        )
     }
 
-    /// A dictation the keyboard closing cut short: where it stopped, why, and Paste.
+    /// The source whose notice shows now: the first one with something to say, resolved once
+    /// for both the strip and its ✕.
+    var activeNoticeSource: StripNoticeSource? {
+        StripNoticeSource.priority.first { source in
+            source == .lastDictation ? lastDictationOfferActive : notice(for: source) != nil
+        }
+    }
+
+    /// The offered held dictation of another field is a first-class strip state, not a notice
+    /// view: the strip draws its chip from `KeyboardStripContent.heldDictation`.
+    private var lastDictationOfferActive: Bool {
+        model.hasFullAccess && model.offeredDictation != nil && model.offeredDictationIsHeld
+            && stripOffer == .dictation && lastDictation == nil
+            && model.failureMessage == nil && model.recoveryStatusText == nil
+    }
+
+    /// What `source` says now. `dismissStripNotice()` switches over the same source, so the
+    /// compiler keeps rendering and dismissal complete together.
+    func notice(for source: StripNoticeSource) -> KeyboardStripNotice? {
+        switch source {
+        case .dictationBlock: dictationBlockNotice
+        case .micHold: micHoldNotice
+        case .allowPaste: allowPasteNotice
+        case .vocabulary: vocabularyNotice
+        case .stopped: stoppedNotice
+        case .translation: translationNotice
+        case .model: modelNotice
+        case .lastDictation:
+            KeyboardStripNotice(
+                title: String(localized: "Insert last dictation"),
+                detail: "",
+                dismissible: true
+            )
+        }
+    }
+
+    /// The one notice the strip may draw, or nil for the words (and for the held dictation
+    /// chip, which has its own `KeyboardStripContent.heldDictation` case).
+    var activeStripNotice: KeyboardStripNotice? {
+        guard let source = activeNoticeSource, source != .lastDictation else { return nil }
+        return notice(for: source)
+    }
+
+    /// The notice's ✕ puts away exactly the notice that shows.
+    func dismissStripNotice() {
+        guard let source = activeNoticeSource else { return }
+        switch source {
+        case .dictationBlock:
+            model.dismissDictationBlock()
+        case .micHold:
+            model.onEndMicHold?("closed with ✕")
+        case .allowPaste:
+            hideAllowPasteHint()
+        case .vocabulary:
+            vocabularyOffer = nil
+            refreshStrip()
+        case .stopped:
+            model.dismissStoppedNote()
+            refreshStrip()
+        case .translation:
+            model.onDismissTranslationNote?()
+        case .model:
+            dismissModelNotice()
+        case .lastDictation:
+            model.onDismissOfferedDictation?()
+            refreshStrip()
+        }
+    }
+
+    /// The action chip of the notice that shows now, resolved from the same source as the
+    /// notice itself so a stale offer can never take another notice's tap.
+    func performActiveNoticeAction() {
+        guard let source = activeNoticeSource else { return }
+        switch source {
+        case .dictationBlock, .allowPaste, .translation, .model:
+            break
+        case .micHold:
+            // The open microphone's notice carries the dictation's Undo; the microphone stays open.
+            undoDictation()
+        case .vocabulary:
+            if let word = vocabularyOffer { addToVocabulary(word) }
+        case .stopped:
+            model.onPasteDictation?()
+            refreshStrip()
+        case .lastDictation:
+            model.onPasteDictation?()
+            refreshStrip()
+        }
+    }
+
+    /// A dictation the keyboard closing cut short: where it stopped, why, and Paste. Its ✕
+    /// puts the note away; the recording itself stays in the history.
     private var stoppedNotice: KeyboardStripNotice? {
         guard let note = model.stoppedNote else { return nil }
-        return KeyboardStripNotice(title: note.title, detail: note.detail, button: String(localized: "Paste"))
+        return KeyboardStripNotice(
+            title: note.title,
+            detail: note.detail,
+            button: String(localized: "Paste"),
+            dismissible: true
+        )
     }
 
     /// The last dictation went in as spoken while Translate what I say was on: what happened
@@ -953,11 +1267,17 @@ final class FullKeyboardView: UIView {
     }
 
     func refreshRecordingPanel() {
-        guard let panel = recordingPanel, showsRecording else { return }
-        panel.update(
-            phase: model.dotScopePhase,
-            style: model.style
-        )
+        guard showsRecording else {
+            recordingMinimizeButton.isHidden = true
+            recordingMiniBar?.isHidden = true
+            return
+        }
+        let phase = model.dotScopePhase
+        recordingPanel?.update(phase: phase)
+        recordingMiniBar?.update(phase: phase)
+        recordingMinimizeButton.palette = palette
+        recordingMinimizeButton.stageFill = TellRecordingCapsule.controlFill(dark: palette.isDark, primary: false)
+        recordingMinimizeButton.isHidden = isRecordingCollapsed || recordingPanel == nil
     }
 
     /// The snapshot stage's motion scenes press the Hex key the way a finger would before recording.
@@ -989,6 +1309,7 @@ final class FullKeyboardView: UIView {
     func makeRecordingPanel() -> HexKeyRecordingPanel {
         let panel = HexKeyRecordingPanel(loudness: { [weak model] in model?.liveLoudnessDB ?? -62 })
         panel.alpha = 0
+        panel.bindClock(model.clock)
         panel.onDone = { [weak self] in
             self?.typingLog?.ui("dictation_stop")
             self?.model.onStopTap?()
@@ -997,15 +1318,9 @@ final class FullKeyboardView: UIView {
             self?.typingLog?.ui("dictation_cancel")
             self?.model.onCancelTap?()
         }
-        panel.onCycleStyle = { [weak self] in
-            guard let self else { return }
-            self.typingLog?.ui("style", [
-                TypingLogField("style", .string(self.model.style.next.rawValue)),
-                TypingLogField("from", .string("recording_panel")),
-            ])
-            self.model.onStyleSelected?(self.model.style.next)
-        }
-        panel.hexOnLeading = engine.layout.hexOnLeading
+        panel.horizontalInset = engine.layout.horizontalInset
+        // Room for the collapse button from the first layout on (`layoutRecordingMinimizeButton`).
+        panel.trailingAccessorySize = 44
         insertSubview(panel, belowSubview: callout)
         recordingPanel = panel
         setNeedsLayout()
@@ -1018,26 +1333,61 @@ final class FullKeyboardView: UIView {
         }
         // A new selection replaces any Dictate still waiting on its words.
         if engine.isSelectionActive { engine.clearPendingSelectionDictation() }
-        plane.syncKeyPlaneRoll()
-        plane.setNeedsDisplay()
+        plane.refreshKeysIfNeeded()
         updateCallout()
+        if engine.isTrackpadActive || engine.isSelectionActive {
+            clearCorrectionBarIfMoved()
+        }
         refreshStrip()
-        if globeButton.isHidden != (engine.layout.key(.globe) == nil) || hexKey.frame != engine.layout.key(.hex)?.hitFrame {
+        let hexFrame = engine.layout.key(.hex)?.hitFrame.offsetBy(dx: 0, dy: appliedLift)
+        if globeButton.isHidden != (engine.layout.key(.globe) == nil)
+            || (!stripView.needsNoticeSpace && !showsRecording && hexFrame != nil && hexKey.frame != hexFrame) {
             setNeedsLayout()
         }
     }
 
+    private var shownPreviewKind: KeyKind?
+    private var calloutLingerWork: DispatchWorkItem?
+
+    /// Only the accent picker is modal. The balloon intercepts just its painted
+    /// part of the bar, including during the short linger after lift.
+    private func popupBlocksBar(at point: CGPoint) -> Bool {
+        let canvasPoint = callout.canvasPoint(fromParent: point)
+        guard engine.layout.isInStripTouchBand(canvasPoint) else { return false }
+        if accentCallout.menu != nil { return true }
+        guard let balloon = callout.balloon else { return false }
+        return KeyCalloutView.path(for: balloon).contains(canvasPoint)
+    }
+
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        guard let hit = super.hitTest(point, with: event) else { return nil }
+        if !showsRecording, emojiPanel == nil, styleMenu == nil, recentDictationsHost == nil,
+           popupBlocksBar(at: point) {
+            return self
+        }
+        return hit
+    }
+
+    var isKeyPopupOverlappingStrip: Bool {
+        if accentCallout.menu != nil { return true }
+        if let balloon = callout.balloon {
+            return engine.layout.popupOverlapsStrip(balloon.bubble)
+        }
+        return false
+    }
+
     private func updateCallout() {
         if let menu = engine.activeAccentMenu {
-            endCalloutLinger()
+            endCalloutLinger(syncStrip: false)
             callout.show(nil, label: "")
             accentCallout.show(menu)
+            syncStripPopupVisibility()
             return
         }
         accentCallout.show(nil)
         let layout = engine.layout
         if engine.showsKeyPopups, let key = engine.previewKey, let balloon = layout.balloon(for: key) {
-            endCalloutLinger()
+            endCalloutLinger(syncStrip: false)
             let label = KeyboardKeyPlaneView.keycapLabel(engine.displayLabel(for: key))
             callout.show(balloon, label: label, style: KeyCalloutView.style(for: label))
             shownPreviewKind = key.kind
@@ -1052,21 +1402,26 @@ final class FullKeyboardView: UIView {
             shownPreviewKind = nil
             callout.show(nil, label: "")
         }
+        syncStripPopupVisibility()
     }
 
-    /// The key whose pop-up is up, or lingering after the finger lifted.
-    private var shownPreviewKind: KeyKind?
-    private var calloutLingerWork: DispatchWorkItem?
-
-    private func endCalloutLinger() {
+    func endCalloutLinger(syncStrip: Bool = true) {
         calloutLingerWork?.cancel()
         calloutLingerWork = nil
-        guard plane.lingeringKind != nil || shownPreviewKind != nil else { return }
-        plane.lingeringKind = nil
-        if engine.previewKey == nil {
-            shownPreviewKind = nil
-            callout.show(nil, label: "")
+        if plane.lingeringKind != nil || shownPreviewKind != nil {
+            plane.lingeringKind = nil
+            if engine.previewKey == nil {
+                shownPreviewKind = nil
+                callout.show(nil, label: "")
+            }
         }
+        if syncStrip { syncStripPopupVisibility() }
+    }
+
+    func syncStripPopupVisibility() {
+        let modal = accentCallout.menu != nil && !showsRecording && emojiPanel == nil
+        stripView.isUserInteractionEnabled = !modal
+        hexKey.isUserInteractionEnabled = !modal || !hexKey.inStrip
     }
 
     // MARK: - Actions
@@ -1092,12 +1447,37 @@ final class FullKeyboardView: UIView {
         }
     }
 
-    /// A tap or still hold on the Hex key, or a hold on the bar where no word is (`from`).
+    /// The slide already abandoned the provisional capture. VoiceOver can open
+    /// history directly without arming a capture at all.
+    private func showRecentDictations() {
+        dismissStyleMenu()
+        guard model.hasFullAccess else {
+            showFullAccessHint()
+            return
+        }
+        engine.clearPendingSelectionDictation()
+        model.dismissStoppedNote()
+        if allowsHaptics() {
+            haptics.impactOccurred()
+            haptics.prepare()
+        }
+        typingLog?.ui("recent_dictations_open")
+        model.onShowRecentDictations?()
+        refreshFromModel()
+    }
+
+    /// A tap or still hold on the bar where no word is (`from`): push to talk.
     func hexKeyHeld(from source: String = "hex_key") {
         // Any dictation the person starts themselves replaces a selection Dictate still
-        // waiting on its words.
-        if source != "selection_dictate" { engine.clearPendingSelectionDictation() }
-        if allowsHaptics() { haptics.impactOccurred() }
+        // waiting on its words, and puts an earlier interrupted dictation's note away.
+        if source != "selection_dictate" {
+            engine.clearPendingSelectionDictation()
+            model.dismissStoppedNote()
+        }
+        if allowsHaptics() {
+            dictationStartHaptics.impactOccurred(intensity: 0.65)
+            dictationStartHaptics.prepare()
+        }
         dismissStyleMenu()
         switch model.route {
         case .setUp:
@@ -1109,15 +1489,26 @@ final class FullKeyboardView: UIView {
             typingLog?.ui(source, [TypingLogField("dictation", .string("warm"))])
             dictatingFromHexKey = true
             model.onDictateTap?()
+            showStageNow()
         case .inKeyboard:
             typingLog?.ui(source, [TypingLogField("dictation", .string("keyboard"))])
             dictatingFromHexKey = true
             model.onLocalDictateTap?()
+            showStageNow()
         case .needsModel, .opensHex:
             typingLog?.ui(source, [TypingLogField("dictation", .string("blocked"))])
             dictatingFromHexKey = false
             model.dictateWhereUnavailable()
         }
+    }
+
+    /// Build 44: the tap's own frame shows the recording surface. The start sets `.starting`
+    /// on the model at once; waiting for `objectWillChange`'s next main-queue turn let the
+    /// keyboard's start-up work run first, and the capsule came up to a second after the tap.
+    func showStageNow() {
+        let phase = model.stagePhase
+        guard phase == .starting || phase == .recording, !showsRecording else { return }
+        refreshFromModel()
     }
 
     /// Push to talk: lifting the finger after a hold finishes the dictation the hold started,
@@ -1138,12 +1529,11 @@ final class FullKeyboardView: UIView {
     /// reach here (an empty slot, beside the Hex key, a bar with no words); a word's slot,
     /// the Hex key and the keys take their own. Not while the bar shows the Full Access hint
     /// or a notice, or a dictation, the emoji panel or the style menu is up.
-    private func takesBarHold(at point: CGPoint) -> Bool {
+    func takesBarHold(at point: CGPoint) -> Bool {
         let m = engine.layout.metrics
         let bar = CGRect(x: 0, y: appliedLift, width: bounds.width, height: m.stripTop + m.stripHeight)
-        guard bar.contains(point), !showsRecording, emojiPanel == nil, styleMenu == nil,
-              !(showsFullAccessHint && !model.hasFullAccess), vocabularyNotice == nil, stoppedNotice == nil, translationNotice == nil,
-              modelNotice == nil
+        guard bar.contains(point), !popupBlocksBar(at: point), !showsRecording, emojiPanel == nil, styleMenu == nil,
+              !(showsFullAccessHint && !model.hasFullAccess), activeNoticeSource == nil
         else { return false }
         return model.stagePhase == .idle || model.stagePhase == .failed
     }
@@ -1231,9 +1621,11 @@ final class FullKeyboardView: UIView {
         menu.palette = palette
         menu.style = model.style
         applyLanguages(to: menu)
+        menu.onRecentDictations = { [weak self] in self?.showRecentDictations() }
         menu.onHoverChanged = { [weak self] in self?.selectionFeedback() }
         menu.onLanguage = { [weak self] language in
             self?.typingLog?.ui("dictation_language", [TypingLogField("language", .string(language ?? "automatic"))])
+            self?.layoutLanguagePin = nil
             self?.model.onLanguageSelected?(language)
             self?.dismissStyleMenu()
         }
@@ -1272,6 +1664,9 @@ final class FullKeyboardView: UIView {
         styleMenu = nil
     }
 
+    /// Tests: the open style menu.
+    var debugStyleMenu: HexStyleMenuView? { styleMenu }
+
     /// Fixtures: open the menu without a long press, optionally on another page.
     func debugShowStyleMenu(page: HexStyleMenuView.Page = .styles) {
         showStyleMenu()
@@ -1294,8 +1689,10 @@ final class FullKeyboardView: UIView {
         let before = target.documentContextBeforeInput ?? ""
         let after = target.documentContextAfterInput ?? ""
         // Right before the cursor, with what followed it when it went in still after the cursor.
+        // Only the complete dictation counts as proof: a short suffix of it in the field is not
+        // enough to delete `text.count` characters that may belong to someone else.
         if after.hasPrefix(undo.after) || undo.after.hasPrefix(after),
-           before.hasSuffix(text) || (!before.isEmpty && before.count < text.count && text.hasSuffix(before)) {
+           before.hasSuffix(text) {
             return DictationUndo.Plan(toEnd: 0, delete: text.count, back: 0)
         }
         return undo.plan(before: before, after: after, selected: selected)
@@ -1303,6 +1700,10 @@ final class FullKeyboardView: UIView {
 
     private func undoDictation() {
         guard let undo = lastDictation else { return }
+        guard lastDictationDocument == engine.target.documentIdentifier else {
+            hideUndo()
+            return
+        }
         let text = undo.text
         let before = engine.target.documentContextBeforeInput ?? ""
         if let plan = undoPlan(undo) {
@@ -1327,13 +1728,151 @@ final class FullKeyboardView: UIView {
         refreshReturnKey()
     }
 
+    private func resolvePendingCorrection() {
+        guard let pending = pendingCorrection else { return }
+        let target = engine.target
+        let before = target.documentContextBeforeInput
+        let after = target.documentContextAfterInput
+        let undo = pending.undo
+        guard pending.document == target.documentIdentifier, (target.selectedText ?? "").isEmpty,
+              engine.clock() <= pending.deadline else {
+            pendingCorrection = nil
+            return
+        }
+        if before?.hasSuffix(undo.text) == true, undoPlan(undo) != nil {
+            lastDictation = undo
+            lastDictationDocument = pending.document
+            lastDictationAlternatives = pending.alternatives
+            pendingCorrection = nil
+        } else if (before != nil && before != undo.before) || (after != nil && after != undo.after) {
+            pendingCorrection = nil
+        }
+    }
+
+    /// Hides the whole correction bar (Undo and alternatives) as soon as the exact inserted
+    /// text is no longer immediately before the cursor or anything is selected. Returns true
+    /// when it cleared the correction bar.
+    @discardableResult
+    private func clearCorrectionBarIfMoved() -> Bool {
+        guard lastDictation != nil || !lastDictationAlternatives.isEmpty else { return false }
+        if lastDictation != nil, lastDictationDocument != engine.target.documentIdentifier {
+            hideUndo()
+            return true
+        }
+        guard !lastDictationAlternatives.isEmpty, let undo = lastDictation else { return false }
+        let selected = engine.target.selectedText
+        let before = engine.target.documentContextBeforeInput
+        let intact = (selected?.isEmpty ?? true) && before?.hasSuffix(undo.text) == true
+        guard !intact || undoPlan(undo) == nil else { return false }
+        hideUndo()
+        return true
+    }
+
+    /// ✕ on the correction bar: put Undo and alternatives away without touching the field.
+    func dismissDictationCorrections() {
+        guard lastDictation != nil || !lastDictationAlternatives.isEmpty else { return }
+        hideUndo()
+    }
+
+    /// One-tap correction from the strip. Only replaces the affected word when the complete
+    /// inserted dictation is still immediately before the cursor (`before.hasSuffix(text)`),
+    /// never from a guessed short suffix or after the cursor moved; the choice is learned
+    /// straight away for the next dictation.
+    func applyDictationAlternative(_ alternative: DictationAlternative) {
+        guard let undo = lastDictation else { return }
+        guard lastDictationDocument == engine.target.documentIdentifier else {
+            hideUndo()
+            return
+        }
+        let target = engine.target
+        let text = undo.text
+        guard (target.selectedText?.isEmpty ?? true),
+              let before = target.documentContextBeforeInput,
+              before.hasSuffix(text),
+              let range = DictationAlternatives.uniqueRange(of: alternative.original, in: text) else {
+            typingLog?.ui("dictation_alternative", [TypingLogField("applied", .bool(false))])
+            dismissDictationCorrections()
+            return
+        }
+        let actualOriginal = String(text[range])
+        let actualReplacement = actualOriginal == alternative.original
+            ? alternative.replacement
+            : DictationCorrections.matchCase(alternative.replacement, like: actualOriginal)
+        guard actualOriginal != actualReplacement,
+              let replacementRange = DictationAlternatives.uniqueRange(of: actualOriginal, in: text) else {
+            dismissDictationCorrections()
+            return
+        }
+        let suffix = String(text[replacementRange.upperBound...])
+        if !suffix.isEmpty {
+            target.adjustTextPosition(byCharacterOffset: -suffix.utf16.count)
+        }
+        for _ in 0..<actualOriginal.count {
+            target.deleteBackward()
+        }
+        target.insertText(actualReplacement)
+        if !suffix.isEmpty {
+            target.adjustTextPosition(byCharacterOffset: suffix.utf16.count)
+        }
+        let updatedText = String(text[..<replacementRange.lowerBound]) + actualReplacement + suffix
+        lastDictation = DictationUndo(text: updatedText, before: undo.before, after: undo.after)
+        lastDictationAlternatives = []
+        learnDictationAlternative(original: actualOriginal, replacement: actualReplacement)
+        typingLog?.edit("dictation_alternative", [TypingLogField("applied", .bool(true))])
+        engine.forgetTextAroundKeys()
+        engine.textDidChange()
+        refreshReturnKey()
+        refreshStrip()
+    }
+
+    /// Saves a chosen correction in the personal vocabulary (used immediately for hints and
+    /// spelling) and records it with dictation learning for later automatic fixes.
+    private func learnDictationAlternative(original: String, replacement: String) {
+        let term = replacement.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard VocabularySpelling.normalizedKey(term).count >= 2 else { return }
+        let settings = CustomVocabularySettings()
+        let terms = CustomVocabularySettings.sanitize(settings.terms + engine.autocorrect.vocabulary + [term])
+        if terms != settings.terms {
+            settings.terms = terms
+        }
+        if engine.autocorrect.vocabulary != terms {
+            engine.autocorrect.setVocabulary(terms)
+        }
+        vocabularyOffer = nil
+        if let journal = TypingJournal.sharedIfEnabled() {
+            let language = LanguageLearning.dictationCode(LanguageSettings().effectiveDictationLanguage)
+            let pair = DictationEditPair(
+                kind: .substituted,
+                heard: original,
+                inserted: original,
+                meant: term,
+                before: nil,
+                after: nil
+            )
+            journal.recordDictation(
+                DictationEditResult(
+                    outcome: .edited,
+                    pairs: [pair],
+                    wordCount: max(1, original.split(whereSeparator: { $0.isWhitespace }).count),
+                    changedWordCount: 1
+                ),
+                language: language
+            )
+            journal.record(.picked, typed: original, final: term, language: language)
+        }
+        engine.refreshSuggestions()
+    }
+
     func hideUndo() {
+        pendingCorrection = nil
         undoHideWork?.cancel()
         undoHideWork = nil
-        if lastDictation != nil {
-            lastDictation = nil
-            refreshStrip()
-        }
+        let hadUndo = lastDictation != nil
+        let hadAlternatives = !lastDictationAlternatives.isEmpty
+        if hadUndo { lastDictation = nil }
+        lastDictationDocument = nil
+        if hadAlternatives { lastDictationAlternatives = [] }
+        if hadUndo || hadAlternatives { refreshStrip() }
     }
 
     /// The globe's touches go to UIKit's keyboard list (`InputModeListTouch`).

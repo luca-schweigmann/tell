@@ -369,17 +369,17 @@ nonisolated struct AdaptiveTouchModel: Equatable, Sendable {
         guard data.count == Self.byteCount else { return nil }
         let parsed: AdaptiveTouchModel? = data.withUnsafeBytes { raw in
             guard raw.count == Self.byteCount else { return nil }
-            func u8(_ at: Int) -> UInt8 { raw.load(fromByteOffset: at, as: UInt8.self) }
+            func u8(_ at: Int) -> UInt8 { raw[at] }
             func i8(_ at: Int) -> Int8 { Int8(bitPattern: u8(at)) }
             func u16(_ at: Int) -> UInt16 {
-                UInt16(u8(at)) | (UInt16(u8(at + 1)) << 8)
+                UInt16(littleEndian: raw.loadUnaligned(fromByteOffset: at, as: UInt16.self))
             }
             func i16(_ at: Int) -> Int16 { Int16(bitPattern: u16(at)) }
             func u32(_ at: Int) -> UInt32 {
-                UInt32(u16(at)) | (UInt32(u16(at + 2)) << 16)
+                UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: at, as: UInt32.self))
             }
             func u64(_ at: Int) -> UInt64 {
-                UInt64(u32(at)) | (UInt64(u32(at + 4)) << 32)
+                UInt64(littleEndian: raw.loadUnaligned(fromByteOffset: at, as: UInt64.self))
             }
 
             guard u32(0) == Self.magic,
@@ -460,11 +460,15 @@ nonisolated struct AdaptiveTouchModel: Equatable, Sendable {
     /// FNV-1a 32 over header bytes `0..<24` and payload bytes `32..<1728`.
     private static func checksum(_ raw: UnsafeRawBufferPointer) -> UInt32 {
         var h: UInt32 = 0x811C_9DC5
-        for i in 0..<24 {
-            h = (h ^ UInt32(raw.load(fromByteOffset: i, as: UInt8.self))) &* 0x0100_0193
-        }
-        for i in 32..<byteCount {
-            h = (h ^ UInt32(raw.load(fromByteOffset: i, as: UInt8.self))) &* 0x0100_0193
+        // Both ranges are multiples of four. Load each word once, keeping the
+        // original FNV step for each byte in file order, including for slices.
+        for offset in stride(from: 0, to: byteCount, by: 4) {
+            if offset == 24 || offset == 28 { continue }
+            let word = UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: offset, as: UInt32.self))
+            h = (h ^ (word & 0xff)) &* 0x0100_0193
+            h = (h ^ ((word >> 8) & 0xff)) &* 0x0100_0193
+            h = (h ^ ((word >> 16) & 0xff)) &* 0x0100_0193
+            h = (h ^ (word >> 24)) &* 0x0100_0193
         }
         return h
     }

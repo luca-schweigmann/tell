@@ -65,6 +65,10 @@ dem Bundle bei.
 
 - **Modell:** Parakeet TDT 0.6B v3 als sherpa-onnx-Export (`csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8`,
   Encoder-SHA256 `1afbe69c1ffdabee…`, auf allen drei Maschinen identisch) und FP32 (`csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3`).
+  Unter Linux wird seit 14.12.2026 der korrigierte INT8-Encoder `269c3819b33395c9…` ausgeliefert (29 Faltungen bleiben FP32,
+  k2-fsa/sherpa-onnx#4510), unter Windows Parakeet Ultra aus `windows/packaging/build-ultra-int8.py`: 6,2 statt 12,5 %
+  Wortfehler auf 465 Diktaten, keine englischen Passagen. Die Tabellen unten stammen noch vom alten Encoder, der bei
+  Pausen ganze Sätze ausließ.
   Ein offizielles FP16-Export für sherpa-onnx gibt es nicht (das HF-Repo `…-v3-fp16` ist leer); auf CPU wäre FP16 in
   ONNX Runtime ohnehin langsamer als INT8, weil x86 ohne AVX512-FP16 intern auf FP32 hochrechnet.
 - **Laufzeit:** `sherpa-onnx` 2.0.3 (Python-Wheel, bündelt ONNX Runtime CPU), Greedy-Decoding, `provider=cpu`.

@@ -176,19 +176,20 @@ enum AppShotComposer {
         guard !primary.isEmpty,
               !merged.contains(where: { $0.width * $0.height >= zoomMaxAreaShare * imageArea }),
               primary.reduce(0, { $0 + $1.width * $1.height }) < zoomMaxAreaShare * imageArea else { return [] }
-        return primary.map { $0.insetBy(dx: -28 * scale, dy: -28 * scale).integral.intersection(full) }
+        // Um einen Punkt herum die ganze Zeile zeigen, nicht nur ein paar Buchstaben
+        return primary.map { r in
+            let dx = max(28 * scale, (280 * scale - r.width) / 2), dy = max(28 * scale, (100 * scale - r.height) / 2)
+            return r.insetBy(dx: -dx, dy: -dy).integral.intersection(full)
+        }
             .filter { $0.width >= 8 && $0.height >= 8 }
     }
 
-    /// Hängt die Lupen-Karten **unter** das annotierte Bild (nichts wird verdeckt).
-    /// Ausgeschnitten wird ausschließlich aus `annotatedImage` (Markierungen sichtbar, Verpixelung bleibt erhalten);
-    /// `rawImage` kann Ungeschwärztes enthalten und wird bewusst nie gezeichnet.
-    static func makeDetailZoom(from annotatedImage: CGImage, rawImage: CGImage, focusRects: [CGRect],
-                               captureBounds: CGRect, saveZoomTo: URL? = nil) -> (composite: CGImage, zoomURL: URL?) {
-        let unchanged: (CGImage, URL?) = (annotatedImage, nil)
+    /// Die markierten Stellen vergrößert nebeneinander, als eigenes Bild. nil, wenn sich keine Vergrößerung lohnt.
+    /// Ausgeschnitten wird ausschließlich aus dem fertigen Bild (Markierungen sichtbar, Verpixelung bleibt erhalten).
+    static func detailStrip(from annotatedImage: CGImage, focusRects: [CGRect], captureBounds: CGRect) -> CGImage? {
         let w = annotatedImage.width, h = annotatedImage.height
         let regions = zoomRegions(imageWidth: w, imageHeight: h, focusRects: focusRects, captureBounds: captureBounds)
-        guard !regions.isEmpty, let s = scales(annotatedImage, captureBounds) else { return unchanged }
+        guard !regions.isEmpty, let s = scales(annotatedImage, captureBounds) else { return nil }
 
         // Oberflächen-Maße wachsen mit der Retina-Dichte, bleiben aber im Verhältnis zur Bildbreite
         let u = max(1, min(min(s.x, s.y), CGFloat(w) / 450))
@@ -206,12 +207,12 @@ enum AppShotComposer {
             cards.append(Card(crop: crop, size: CGSize(width: (cw * factor).rounded(), height: (ch * factor).rounded()),
                               factor: factor, number: i + 1))
         }
-        guard !cards.isEmpty else { return unchanged }
+        guard !cards.isEmpty else { return nil }
 
         let cardHeight = header + (cards.map(\.size.height).max() ?? 0) + inset
         let stripHeight = Int(pad * 2 + cardHeight)
         let space = colorSpace(for: annotatedImage)
-        guard let strip = makeContext(width: w, height: stripHeight, space: space) else { return unchanged }
+        guard let strip = makeContext(width: w, height: stripHeight, space: space) else { return nil }
         strip.setFillColor(footerColor)
         strip.fill(CGRect(x: 0, y: 0, width: w, height: stripHeight))
         strip.setFillColor(hairline)
@@ -227,7 +228,7 @@ enum AppShotComposer {
             strokeRounded(strip, frame.insetBy(dx: line / 2, dy: line / 2), radius: 10 * u, color: hairline, width: line)
 
             var label = "\(factorLabel(card.factor))× Detail"
-            if cards.count > 1 { label += " · \(card.number)" }
+            if cards.count > 1 { label += " \(card.number)" }
             let font = NSFont.systemFont(ofSize: 11.5 * u, weight: .semibold)
             let textWidth = measure(label, font: font).width
             let pill = CGRect(x: frame.minX + inset, y: frame.maxY - header + 6 * u,
@@ -244,16 +245,7 @@ enum AppShotComposer {
             strip.stroke(imageRect.insetBy(dx: -line / 2, dy: -line / 2))
             x += cardWidth + gutter
         }
-        guard let stripImage = strip.makeImage(),
-              let out = makeContext(width: w, height: h + stripHeight, space: space) else { return unchanged }
-        out.interpolationQuality = .none
-        out.draw(annotatedImage, in: CGRect(x: 0, y: stripHeight, width: w, height: h))
-        out.draw(stripImage, in: CGRect(x: 0, y: 0, width: w, height: stripHeight))
-        guard let composite = out.makeImage() else { return unchanged }
-
-        var saved: URL?
-        if let saveZoomTo, encodePNG(stripImage, to: saveZoomTo) != nil { saved = saveZoomTo }
-        return (composite, saved)
+        return strip.makeImage()
     }
 
     private static func factorLabel(_ f: CGFloat) -> String {
@@ -269,7 +261,7 @@ enum AppShotComposer {
     static let multiFrameHeader = 52
 
     /// 2 Bilder nebeneinander in gleicher Höhe, 3–4 Bilder als 2×2-Raster. Andere Anzahlen: nil.
-    static func composeMultiFrame(_ frames: [(label: String, image: CGImage)]) -> CGImage? {
+    static func composeMultiFrame(_ frames: [(number: Int, label: String, image: CGImage)]) -> CGImage? {
         guard (2...4).contains(frames.count), frames.allSatisfy({ $0.image.width > 0 && $0.image.height > 0 }) else { return nil }
         let pad = CGFloat(multiFramePadding), gutter = CGFloat(multiFrameGutter), header = CGFloat(multiFrameHeader)
         let space = colorSpace(for: frames[0].image)
@@ -316,7 +308,7 @@ enum AppShotComposer {
         ctx.interpolationQuality = .high
         func flip(_ r: CGRect) -> CGRect { CGRect(x: r.minX, y: height - r.maxY, width: r.width, height: r.height) }
 
-        for (i, (frame, tile)) in zip(frames, tiles).enumerated() {
+        for (frame, tile) in zip(frames, tiles) {
             let card = flip(tile.card)
             ctx.setFillColor(rgb(0x0B0C0E))
             ctx.fill(card)
@@ -331,8 +323,8 @@ enum AppShotComposer {
             let dot = CGRect(x: bar.minX + 14, y: bar.midY - 15, width: 30, height: 30)
             ctx.setFillColor(vermilion)
             ctx.fillEllipse(in: dot)
-            drawText(ctx, "\(i + 1)", in: dot, font: .systemFont(ofSize: 17, weight: .bold), color: .white, centered: true)
-            let title = frameTitle(frame.label, index: i, count: frames.count)
+            drawText(ctx, "\(frame.number)", in: dot, font: .systemFont(ofSize: 17, weight: .bold), color: .white, centered: true)
+            let title = frame.label
             if !title.isEmpty {
                 drawText(ctx, title, in: CGRect(x: dot.maxX + 12, y: bar.minY, width: max(0, bar.maxX - dot.maxX - 24), height: header),
                          font: .systemFont(ofSize: 21, weight: .semibold), color: NSColor(white: 0.95, alpha: 1), centered: false)
@@ -341,14 +333,40 @@ enum AppShotComposer {
         return ctx.makeImage()
     }
 
-    /// Titel neben dem Nummern-Punkt: eine führende Nummer (`1 · Vorher`) steht schon im Punkt.
-    /// Leere Beschriftung: erstes Bild „Vorher“, letztes „Nachher“.
-    static func frameTitle(_ label: String, index: Int, count: Int) -> String {
-        let clean = label.components(separatedBy: .newlines).joined(separator: " ")
-            .replacingOccurrences(of: #"^\s*\d+\s*(?:[·.:)\-–]\s*|$)"#, with: "", options: .regularExpression)
-            .trimmingCharacters(in: .whitespaces)
-        if !clean.isEmpty { return clean }
-        return index == 0 ? "Vorher" : (index == count - 1 ? "Nachher" : "")
+    // MARK: - Nummer und Mausring
+
+    /// Schmaler Streifen „Bild 2“ UNTER dem Bild: Viele Agenten sehen keine Dateinamen. Unten, damit Positionen im Bild
+    /// unverändert gelten. Kein Fenstertitel, der könnte geschwärzt sein.
+    static func numbered(_ image: CGImage, number: Int, scale: CGFloat, suffix: String? = nil) -> CGImage {
+        let u = max(1, scale), bar = (26 * u).rounded()
+        guard let ctx = makeContext(width: image.width, height: image.height + Int(bar), space: colorSpace(for: image)) else { return image }
+        ctx.setFillColor(barColor)
+        ctx.fill(CGRect(x: 0, y: 0, width: CGFloat(image.width), height: bar))
+        ctx.interpolationQuality = .none
+        ctx.draw(image, in: CGRect(x: 0, y: bar, width: CGFloat(image.width), height: CGFloat(image.height)))
+        drawText(ctx, "Bild \(number)" + (suffix.map { ", \($0)" } ?? ""), in: CGRect(x: 10 * u, y: 0, width: CGFloat(image.width) - 20 * u, height: bar),
+                 font: .systemFont(ofSize: 14 * u, weight: .semibold), color: .white, centered: false)
+        return ctx.makeImage() ?? image
+    }
+
+    /// Dezenter Ring an der Mausposition, wenn nichts markiert ist
+    static func cursorRing(on image: CGImage, bounds: CGRect, at mouse: CGPoint) -> CGImage {
+        guard bounds.contains(mouse), let s = scales(image, bounds),
+              let ctx = makeContext(width: image.width, height: image.height, space: colorSpace(for: image)) else { return image }
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+        let u = max(1, min(s.x, s.y))
+        let c = CGPoint(x: (mouse.x - bounds.minX) * s.x, y: CGFloat(image.height) - (mouse.y - bounds.minY) * s.y)
+        func circle(_ r: CGFloat) -> CGRect { CGRect(x: c.x - r * u, y: c.y - r * u, width: 2 * r * u, height: 2 * r * u) }
+        ctx.setFillColor(vermilion.copy(alpha: 0.18) ?? vermilion)
+        ctx.fillEllipse(in: circle(18))
+        for (color, width) in [(CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.9), 4.0), (vermilion, 2.4)] {
+            ctx.setStrokeColor(color)
+            ctx.setLineWidth(CGFloat(width) * u)
+            ctx.strokeEllipse(in: circle(14))
+        }
+        ctx.setFillColor(vermilion)
+        ctx.fillEllipse(in: circle(3.2))
+        return ctx.makeImage() ?? image
     }
 
     // MARK: - Zeichnen & PNG
@@ -394,7 +412,7 @@ enum AppShotComposer {
         return writePrivately(data, to: url) ? data : nil
     }
 
-    private static func writePrivately(_ data: Data, to url: URL) -> Bool {
+    static func writePrivately(_ data: Data, to url: URL) -> Bool {
         let tmp = url.deletingLastPathComponent().appendingPathComponent(".\(url.lastPathComponent).\(UUID().uuidString).tmp").path
         let fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, S_IRUSR | S_IWUSR)
         guard fd >= 0 else { return false }

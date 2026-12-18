@@ -79,6 +79,12 @@ public final class Engine {
     var alignment: (heads: AlignmentHeads, tokenizer: AlignmentTokenizer)?
     /// Lazy research state for word-gated micro-beam search (--beam, OFF by default).
     var beamState: BeamState?
+    /// Low-priority background warmup for infrequent M-tile buckets; cancelled on deinit.
+    private var backgroundWarmupTask: Task<Void, Never>?
+
+    deinit {
+        backgroundWarmupTask?.cancel()
+    }
 
     /// `int4`: decoder roles stored at 4 bits; the rest are int8. All 4-bit scores the same as fp16 (see README, Accuracy)
     /// and reads 37% fewer bytes per token than int8.
@@ -202,11 +208,12 @@ public final class Engine {
         }
         encCosSin = ropeTablePacked(maxT3 + 8, D / cfg.encoder.heads, cfg.encoder.rope_theta)
         decCosSin = ropeTablePacked(maxLen + 8, cfg.decoder.head_dim, cfg.decoder.rope_theta)
-        try warmPipelines()
         guard cfg.decoder.dim == 1024 else { throw EngineError.badModel("dec_next expects a decoder width of 1024") }
         guard cfg.prompts.values.allSatisfy({ $0.values.allSatisfy { $0.count <= Engine.maxRows } }) else { throw EngineError.badModel("prompt longer than \(Engine.maxRows)") }
-        encRefs = try resolveEncoder(subConv0W: subConv0WOff, subDw1W: subDw1WOff, subDw2W: subDw2WOff, encDwW: encDwWOffs)
+        let (refs, families) = try resolveEncoder(subConv0W: subConv0WOff, subDw1W: subDw1WOff, subDw2W: subDw2WOff, encDwW: encDwWOffs)
+        encRefs = refs
         try quantizeDecoder(int4: int4, rows: rows)
+        try warmPipelines(families: families, encoder: encoder)
     }
 
     /// The decoder's matrices, by role. Each is stored as int8 (a scale per row) or 4-bit (a scale and offset per group
@@ -364,23 +371,93 @@ public final class Engine {
             selfAttnOneThreads: 256, selfAttnOneGroups: dc.heads)
     }
 
+    /// M-tile buckets for encoder GEMM kernel selection.
+    enum GemmBucket: Int, CaseIterable, Hashable, Sendable {
+        case xs = 0, s, m, ml, l, xl
+
+        var representativeM: Int {
+            switch self {
+            case .xs: 38
+            case .s: 75
+            case .m: 138
+            case .ml: 213
+            case .l: 400
+            case .xl: 4600
+            }
+        }
+
+        static func forM(_ M: Int) -> GemmBucket {
+            if M <= 50 { return .xs }
+            if M <= 110 { return .s }
+            if M <= 190 { return .m }
+            if M <= 250 { return .ml }
+            if M <= 2000 { return .l }
+            return .xl
+        }
+    }
+
     /// Pre-resolved pipelines and offsets for one encoder GEMM across the M-tile buckets.
     enum GemmOp {
         case single(MTLComputePipelineState, tm: Int, tn: Int, sgs: Int)
         case splitK(split: MTLComputePipelineState, reduce: MTLComputePipelineState, tm: Int, tn: Int, sgs: Int, sk: Int)
     }
 
+    /// Thread-safe, per-shape cache of M-bucket pipelines shared across all encoder layers with the same GEMM shape.
+    final class GemmFamily: @unchecked Sendable {
+        let gpu: GPU
+        let N: Int, K: Int, epi: Epi, hasBias: Bool, isQ8: Bool
+        private let lock = NSLock()
+        private var ops: [GemmOp?] = Array(repeating: nil, count: GemmBucket.allCases.count)
+
+        init(gpu: GPU, N: Int, K: Int, epi: Epi, hasBias: Bool, isQ8: Bool) {
+            self.gpu = gpu
+            self.N = N
+            self.K = K
+            self.epi = epi
+            self.hasBias = hasBias
+            self.isQ8 = isQ8
+        }
+
+        func resolve(_ bucket: GemmBucket) throws -> GemmOp {
+            let idx = bucket.rawValue
+            lock.lock()
+            if let existing = ops[idx] {
+                lock.unlock()
+                return existing
+            }
+            lock.unlock()
+
+            let M = bucket.representativeM
+            let prefix = isQ8 ? "gemm_q8" : "gemm"
+            let built: GemmOp
+            if let sk = Engine.gemmSplitK(profile: gpu.profile, isQ8: isQ8, M: M, N: N, K: K, epi: epi) {
+                let pSplit = try gpu.pipeline("\(prefix)_splitk\(sk.sk)_\(sk.tm)x\(sk.tn)_\(sk.sgs)", ints: [0: epi.rawValue], bools: [1: hasBias])
+                let pRed = try gpu.pipeline("gemm_splitk\(sk.sk)_reduce", ints: [0: epi.rawValue], bools: [1: hasBias, 8: isQ8])
+                built = .splitK(split: pSplit, reduce: pRed, tm: sk.tm, tn: sk.tn, sgs: sk.sgs, sk: sk.sk)
+            } else {
+                let paired = epi == .swiglu || epi == .glu
+                let t = Engine.gemmTile(profile: gpu.profile, isQ8: isQ8, M: M, N: N, K: K, paired: paired)
+                let p = try gpu.pipeline("\(prefix)_\(t.0)x\(t.1)_\(t.2)", ints: [0: epi.rawValue], bools: [1: hasBias])
+                built = .single(p, tm: t.0, tn: t.1, sgs: t.2)
+            }
+
+            lock.lock()
+            if let existing = ops[idx] {
+                lock.unlock()
+                return existing
+            }
+            ops[idx] = built
+            lock.unlock()
+            return built
+        }
+    }
+
     struct GemmMat {
         let wBuf: MTLBuffer, w: Int, b: Int, s: Int  // s >= 0 when weights are int8 (per-row fp32 scales at offset s)
-        let opXS, opS, opM, opML, opL, opXL: GemmOp
+        let family: GemmFamily
 
-        func pick(_ M: Int) -> GemmOp {
-            if M <= 50 { return opXS }
-            if M <= 110 { return opS }
-            if M <= 190 { return opM }
-            if M <= 250 { return opML }
-            if M <= 2000 { return opL }
-            return opXL
+        func pick(_ M: Int) throws -> GemmOp {
+            try family.resolve(.forM(M))
         }
     }
 
@@ -411,43 +488,46 @@ public final class Engine {
         return copy
     }
 
-    private func resolveEncoder(subConv0W: Int, subDw1W: Int, subDw2W: Int, encDwW: [Int]) throws -> EncoderRefs {
+    private func resolveEncoder(subConv0W: Int, subDw1W: Int, subDw2W: Int, encDwW: [Int]) throws
+        -> (refs: EncoderRefs, families: [(family: GemmFamily, isCrossKV: Bool)]) {
         let c = cfg.encoder, D = c.dim, F = c.ffn, dc = cfg.decoder, DD = dc.dim
-        func gmat(_ wt: String, copy: MTLBuffer? = nil, _ bias: String?, N: Int, K: Int, epi: Epi) throws -> GemmMat {
-            let paired = epi == .swiglu || epi == .glu
+        struct ShapeKey: Hashable {
+            let N: Int, K: Int, epi: Int32, hasBias: Bool, isQ8: Bool
+        }
+        var familyMap: [ShapeKey: GemmFamily] = [:]
+        var orderedFamilies: [(family: GemmFamily, isCrossKV: Bool)] = []
+        func gmat(_ wt: String, copy: MTLBuffer? = nil, _ bias: String?, N: Int, K: Int, epi: Epi, isCrossKV: Bool = false) -> GemmMat {
             let hasBias = bias != nil
             let isQ8 = model.entries[wt]?.dtype == "i8"
             let scaleOff = isQ8 ? model.offset(wt + ".s") : -1
-            let prefix = isQ8 ? "gemm_q8" : "gemm"
-            func makeOp(_ M: Int) throws -> GemmOp {
-                if let sk = Engine.gemmSplitK(profile: gpu.profile, isQ8: isQ8, M: M, N: N, K: K, epi: epi) {
-                    let pSplit = try gpu.pipeline("\(prefix)_splitk\(sk.sk)_\(sk.tm)x\(sk.tn)_\(sk.sgs)", ints: [0: epi.rawValue], bools: [1: hasBias])
-                    let pRed = try gpu.pipeline("gemm_splitk\(sk.sk)_reduce", ints: [0: epi.rawValue], bools: [1: hasBias, 8: isQ8])
-                    return .splitK(split: pSplit, reduce: pRed, tm: sk.tm, tn: sk.tn, sgs: sk.sgs, sk: sk.sk)
-                }
-                let t = Engine.gemmTile(profile: gpu.profile, isQ8: isQ8, M: M, N: N, K: K, paired: paired)
-                let p = try gpu.pipeline("\(prefix)_\(t.0)x\(t.1)_\(t.2)", ints: [0: epi.rawValue], bools: [1: hasBias])
-                return .single(p, tm: t.0, tn: t.1, sgs: t.2)
+            let key = ShapeKey(N: N, K: K, epi: epi.rawValue, hasBias: hasBias, isQ8: isQ8)
+            let family: GemmFamily
+            if let existing = familyMap[key] {
+                family = existing
+            } else {
+                let created = GemmFamily(gpu: gpu, N: N, K: K, epi: epi, hasBias: hasBias, isQ8: isQ8)
+                familyMap[key] = created
+                orderedFamilies.append((created, isCrossKV))
+                family = created
             }
             return GemmMat(wBuf: copy ?? model.buffer, w: copy == nil ? model.offset(wt) : 0,
-                           b: bias.map { model.offset($0) } ?? 0, s: scaleOff,
-                           opXS: try makeOp(38), opS: try makeOp(75), opM: try makeOp(138), opML: try makeOp(213), opL: try makeOp(400), opXL: try makeOp(4600))
+                           b: bias.map { model.offset($0) } ?? 0, s: scaleOff, family: family)
         }
-        let layers = try (0..<c.layers).map { i in
+        let layers = (0..<c.layers).map { i in
             let o = "enc.\(i)."
             return EncoderRefs.Layer(
                 normFF1: model.offset(o + "norm_feed_forward1"),
                 normSelfAtt: model.offset(o + "norm_self_att"),
                 normConv: model.offset(o + "norm_conv"),
                 normFF2: model.offset(o + "norm_feed_forward2"),
-                ff1Gu: try gmat(o + "ff1.gu.w", o + "ff1.gu.b", N: F, K: D, epi: .swiglu),
-                ff1Down: try gmat(o + "ff1.down.w", o + "ff1.down.b", N: D, K: F, epi: .residual),
-                attnQkv: try gmat(o + "attn.qkv.w", nil, N: 3 * D, K: D, epi: .store),
-                attnO: try gmat(o + "attn.o.w", o + "attn.o.b", N: D, K: D, epi: .residual),
-                convPw1: try gmat(o + "conv.pw1.w", o + "conv.pw1.b", N: D, K: D, epi: .glu),
-                convPw2: try gmat(o + "conv.pw2.w", o + "conv.pw2.b", N: D, K: D, epi: .residual),
-                ff2Gu: try gmat(o + "ff2.gu.w", o + "ff2.gu.b", N: F, K: D, epi: .swiglu),
-                ff2Down: try gmat(o + "ff2.down.w", o + "ff2.down.b", N: D, K: F, epi: .residual),
+                ff1Gu: gmat(o + "ff1.gu.w", o + "ff1.gu.b", N: F, K: D, epi: .swiglu),
+                ff1Down: gmat(o + "ff1.down.w", o + "ff1.down.b", N: D, K: F, epi: .residual),
+                attnQkv: gmat(o + "attn.qkv.w", nil, N: 3 * D, K: D, epi: .store),
+                attnO: gmat(o + "attn.o.w", o + "attn.o.b", N: D, K: D, epi: .residual),
+                convPw1: gmat(o + "conv.pw1.w", o + "conv.pw1.b", N: D, K: D, epi: .glu),
+                convPw2: gmat(o + "conv.pw2.w", o + "conv.pw2.b", N: D, K: D, epi: .residual),
+                ff2Gu: gmat(o + "ff2.gu.w", o + "ff2.gu.b", N: F, K: D, epi: .swiglu),
+                ff2Down: gmat(o + "ff2.down.w", o + "ff2.down.b", N: D, K: F, epi: .residual),
                 attnQn: model.offset(o + "attn.qn"),
                 attnKn: model.offset(o + "attn.kn"),
                 convDwW: encDwW[i],
@@ -455,7 +535,7 @@ public final class Engine {
         }
         let kvOffsets = (0..<dc.layers).map { model.offset("dec.\($0).cross.kv.w") }
         let kvCopy = try Self.copyInterleavedCrossKV(model.buffer, offsets: kvOffsets, layerBytes: 2 * DD * D * 2)
-        return EncoderRefs(
+        let refs = EncoderRefs(
             melFrames: try gpu.pipeline("mel_frames"),
             melStats: try gpu.pipeline("mel_stats"),
             subConv0: try gpu.pipeline("sub_conv0"),
@@ -473,12 +553,13 @@ public final class Engine {
             subDw1B: model.offset("sub.dw1.b"),
             subDw2W: subDw2W,
             subDw2B: model.offset("sub.dw2.b"),
-            subPw1: try gmat("sub.pw1.w", "sub.pw1.b", N: 256, K: 256, epi: .silu),
-            subPw2: try gmat("sub.pw2.w", "sub.pw2.b", N: 256, K: 256, epi: .silu),
-            subOut: try gmat("sub.out.w", "sub.out.b", N: D, K: 4096, epi: .float),
+            subPw1: gmat("sub.pw1.w", "sub.pw1.b", N: 256, K: 256, epi: .silu),
+            subPw2: gmat("sub.pw2.w", "sub.pw2.b", N: 256, K: 256, epi: .silu),
+            subOut: gmat("sub.out.w", "sub.out.b", N: D, K: 4096, epi: .float),
             encOutNorm: model.offset("enc.out_norm"),
             layers: layers,
-            crossKV: try gmat("dec.0.cross.kv.w", copy: kvCopy, nil, N: dc.layers * 2 * DD, K: D, epi: .store))
+            crossKV: gmat("dec.0.cross.kv.w", copy: kvCopy, nil, N: dc.layers * 2 * DD, K: D, epi: .store, isCrossKV: true))
+        return (refs, orderedFamilies)
     }
 
     // MARK: - public API
@@ -505,14 +586,17 @@ public final class Engine {
         return (texts.joined(separator: Engine.separator(language)), timing)
     }
 
-    /// Runs the model once on a second of silence and drops the text. `transcribe` skips silence, so this is the way
-    /// to keep the GPU's clocks up: call it every 200 ms or so while someone is speaking, and the real transcription is
-    /// fast when they stop (README, "Latency after idle").
+    /// Runs the model once on a short buffer of silence and drops the text. `transcribe` skips silence, so this is
+    /// the way to keep the GPU's clocks up: call it every 200 ms or so while someone is speaking, and the real
+    /// transcription is fast when they stop (README, "Latency after idle"). 200 ms (3,200 samples, T >= 2 frames)
+    /// is enough for the GPU clock wake-up and is 5× shorter than the old one-second buffer.
     public func keepWarm() throws {
-        _ = try transcribeChunk(Engine.oneSecondOfSilence[...], mode: .clean, language: "en")
+        _ = try transcribeChunk(Engine.keepWarmSilence[...], mode: .clean, language: "en")
     }
 
-    private static let oneSecondOfSilence = [Float](repeating: 0, count: 16000)
+    /// Length of the silence buffer used by `keepWarm()`; above the encoder's minimum of 2 mel frames.
+    public static let keepWarmSamples = 3_200
+    private static let keepWarmSilence = [Float](repeating: 0, count: keepWarmSamples)
 
     /// Chunk texts join with a space, except in languages written without spaces between words.
     static func separator(_ language: String) -> String { language == "zh" || language == "ja" ? "" : " " }
@@ -682,7 +766,7 @@ public final class Engine {
         let t1 = Date()
         let d = try decode(T3: T3, cross: enc, mode: mode, language: language) { pass in
             encodeMel(pass, samples: audio.count, T: T, audio: audioBuf, mel: melBuf, stats: melStats)
-            encodeEncoder(pass, T: T, T1: T1, T2: T2, T3: T3, heads: heads)
+            try encodeEncoder(pass, T: T, T1: T1, T2: T2, T3: T3, heads: heads)
             heads?.encode(pass, T: T, T3: T3, mel: melBuf, melStats: melStats)
         }
         timing.encoder = d.cb.gpuEndTime - d.cb.gpuStartTime  // GPU time of the encoder
@@ -708,7 +792,7 @@ public final class Engine {
         let cb = gpu.queue.makeCommandBuffer()!
         let pass = Pass(cb, profiler: profiler)
         encodeMel(pass, samples: audio.count, T: T, audio: audioBuf, mel: melBuf, stats: melStats)
-        encodeEncoder(pass, T: T, T1: T1, T2: T2, T3: T3, heads: heads)
+        try encodeEncoder(pass, T: T, T1: T1, T2: T2, T3: T3, heads: heads)
         heads.encode(pass, T: T, T3: T3, mel: melBuf, melStats: melStats)
         pass.end()
         cb.commit()
@@ -739,7 +823,7 @@ public final class Engine {
         let cb = gpu.queue.makeCommandBuffer()!
         let pass = Pass(cb, profiler: profiler)
         try prefix(pass)
-        encodeCrossKV(pass, from: cross, T3: T3)
+        try encodeCrossKV(pass, from: cross, T3: T3)
         encodeEmbedding(pass, rows: prompt.count)
         pass.end()
         cb.commit()
@@ -1116,9 +1200,9 @@ public final class Engine {
 
 
     func gemm(_ pass: Pass, _ label: String, x: (MTLBuffer, Int), mat: GemmMat, out: (MTLBuffer, Int),
-                      M: Int, N: Int, K: Int, scale: Float = 1) {
+                      M: Int, N: Int, K: Int, scale: Float = 1) throws {
         var params = (Int32(M), Int32(N), Int32(K), scale)
-        switch mat.pick(M) {
+        switch try mat.pick(M) {
         case let .splitK(pSplit, pRed, tm, tn, sgs, sk):
             var e = pass.begin(label)
             e.setComputePipelineState(pSplit)
@@ -1256,7 +1340,7 @@ public final class Engine {
     }
 
     /// The encoder on the GPU: melBuf and melStats in, `enc` out.
-    func encodeEncoder(_ pass: Pass, T: Int, T1: Int, T2: Int, T3: Int, heads: AlignmentHeads? = nil) {
+    func encodeEncoder(_ pass: Pass, T: Int, T1: Int, T2: Int, T3: Int, heads: AlignmentHeads? = nil) throws {
         let c = cfg.encoder, D = c.dim, F = c.ffn
         // subsampler
         var e = pass.begin("sub_conv0")
@@ -1282,10 +1366,10 @@ public final class Engine {
             e.dispatchThreadgroups(MTLSize(width: 1, height: (Fi / 2) / 4, depth: To), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
         }
         dw(sub0, sub1, Ti: T1, To: T2, Fi: 64, wOff: encRefs.subDw1W, bOff: encRefs.subDw1B)
-        gemm(pass, "gemm silu 256x256", x: (sub1, 0), mat: encRefs.subPw1, out: (sub1p, 0), M: T2 * 32, N: 256, K: 256)
+        try gemm(pass, "gemm silu 256x256", x: (sub1, 0), mat: encRefs.subPw1, out: (sub1p, 0), M: T2 * 32, N: 256, K: 256)
         dw(sub1p, sub2, Ti: T2, To: T3, Fi: 32, wOff: encRefs.subDw2W, bOff: encRefs.subDw2B)
-        gemm(pass, "gemm silu 256x256", x: (sub2, 0), mat: encRefs.subPw2, out: (sub2p, 0), M: T3 * 16, N: 256, K: 256)
-        gemm(pass, "gemm float \(D)x4096", x: (sub2p, 0), mat: encRefs.subOut, out: (x, 0), M: T3, N: D, K: 4096)
+        try gemm(pass, "gemm silu 256x256", x: (sub2, 0), mat: encRefs.subPw2, out: (sub2p, 0), M: T3 * 16, N: 256, K: 256)
+        try gemm(pass, "gemm float \(D)x4096", x: (sub2p, 0), mat: encRefs.subOut, out: (x, 0), M: T3, N: D, K: 4096)
 
         var tBytes = Int32(T3)
         for (i, l) in encRefs.layers.enumerated() {
@@ -1295,11 +1379,11 @@ public final class Engine {
             }
             // feed-forward 1 (half step)
             rmsnorm(pass, x: x, wOff: l.normFF1, y: xn, rows: T3, D: D, eps: c.eps)
-            gemm(pass, "gemm swiglu \(F)x\(D)", x: (xn, 0), mat: l.ff1Gu, out: (h, 0), M: T3, N: F, K: D)
-            gemm(pass, "gemm residual \(D)x\(F)", x: (h, 0), mat: l.ff1Down, out: (x, 0), M: T3, N: D, K: F, scale: 0.5)
+            try gemm(pass, "gemm swiglu \(F)x\(D)", x: (xn, 0), mat: l.ff1Gu, out: (h, 0), M: T3, N: F, K: D)
+            try gemm(pass, "gemm residual \(D)x\(F)", x: (h, 0), mat: l.ff1Down, out: (x, 0), M: T3, N: D, K: F, scale: 0.5)
             // self-attention
             rmsnorm(pass, x: x, wOff: l.normSelfAtt, y: xn, rows: T3, D: D, eps: c.eps)
-            gemm(pass, "gemm store \(3 * D)x\(D)", x: (xn, 0), mat: l.attnQkv, out: (qkv, 0), M: T3, N: 3 * D, K: D)
+            try gemm(pass, "gemm store \(3 * D)x\(D)", x: (xn, 0), mat: l.attnQkv, out: (qkv, 0), M: T3, N: 3 * D, K: D)
             normRope(pass, buf: (qkv, 0), rows: T3, rowStride: 3 * D, qHeads: c.heads, kHeads: c.heads, qOff: 0, kOff: D,
                        qwOff: l.attnQn, kwOff: l.attnKn, rope: true, eps: c.eps)
             e = pass.begin("attn_enc")
@@ -1308,10 +1392,10 @@ public final class Engine {
             e.setBuffer(ah, offset: 0, index: 1)
             e.setBytes(&tBytes, length: 4, index: 2)
             e.dispatchThreadgroups(MTLSize(width: (T3 + 31) / 32, height: c.heads, depth: 1), threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
-            gemm(pass, "gemm residual \(D)x\(D)", x: (ah, 0), mat: l.attnO, out: (x, 0), M: T3, N: D, K: D)
+            try gemm(pass, "gemm residual \(D)x\(D)", x: (ah, 0), mat: l.attnO, out: (x, 0), M: T3, N: D, K: D)
             // convolution module
             rmsnorm(pass, x: x, wOff: l.normConv, y: xn, rows: T3, D: D, eps: c.eps)
-            gemm(pass, "gemm glu \(D)x\(D)", x: (xn, 0), mat: l.convPw1, out: (g, 0), M: T3, N: D, K: D)
+            try gemm(pass, "gemm glu \(D)x\(D)", x: (xn, 0), mat: l.convPw1, out: (g, 0), M: T3, N: D, K: D)
             e = pass.begin("dwconv_silu")
             e.setComputePipelineState(encRefs.dwconvSilu)
             e.setBuffer(g, offset: 0, index: 0)
@@ -1320,11 +1404,11 @@ public final class Engine {
             e.setBuffer(g2, offset: 0, index: 3)
             e.setBytes(&tBytes, length: 4, index: 4)
             e.dispatchThreadgroups(MTLSize(width: D / 256, height: (T3 + 3) / 4, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
-            gemm(pass, "gemm residual \(D)x\(D)", x: (g2, 0), mat: l.convPw2, out: (x, 0), M: T3, N: D, K: D)
+            try gemm(pass, "gemm residual \(D)x\(D)", x: (g2, 0), mat: l.convPw2, out: (x, 0), M: T3, N: D, K: D)
             // feed-forward 2 (half step)
             rmsnorm(pass, x: x, wOff: l.normFF2, y: xn, rows: T3, D: D, eps: c.eps)
-            gemm(pass, "gemm swiglu \(F)x\(D)", x: (xn, 0), mat: l.ff2Gu, out: (h, 0), M: T3, N: F, K: D)
-            gemm(pass, "gemm residual \(D)x\(F)", x: (h, 0), mat: l.ff2Down, out: (x, 0), M: T3, N: D, K: F, scale: 0.5)
+            try gemm(pass, "gemm swiglu \(F)x\(D)", x: (xn, 0), mat: l.ff2Gu, out: (h, 0), M: T3, N: F, K: D)
+            try gemm(pass, "gemm residual \(D)x\(F)", x: (h, 0), mat: l.ff2Down, out: (x, 0), M: T3, N: D, K: F, scale: 0.5)
             heads?.capture(pass, layer: i, x: x, rows: T3)
         }
         rmsnorm(pass, x: x, wOff: encRefs.encOutNorm, y: enc, rows: T3, D: D, eps: c.eps)
@@ -1332,9 +1416,9 @@ public final class Engine {
 
     /// Cross-attention keys and values for every decoder layer from the encoder's output in `enc` (T3 rows), once per
     /// clip: one merged GEMM, then the key norm and a transpose into the head-first layout the decoder reads.
-    func encodeCrossKV(_ pass: Pass, from enc: MTLBuffer, T3: Int) {
+    func encodeCrossKV(_ pass: Pass, from enc: MTLBuffer, T3: Int) throws {
         let D = cfg.encoder.dim, dc = cfg.decoder, DD = dc.dim
-        gemm(pass, "gemm store \(dc.layers * 2 * DD)x\(D)", x: (enc, 0), mat: encRefs.crossKV, out: (sub0, 0), M: T3, N: dc.layers * 2 * DD, K: D)
+        try gemm(pass, "gemm store \(dc.layers * 2 * DD)x\(D)", x: (enc, 0), mat: encRefs.crossKV, out: (sub0, 0), M: T3, N: dc.layers * 2 * DD, K: D)
         let e = pass.begin("cross_kv_norm_transpose")
         e.setComputePipelineState(encRefs.crossKVNormTranspose)
         e.setBuffer(sub0, offset: 0, index: 0)
@@ -1511,33 +1595,49 @@ public final class Engine {
             : ("qk_norm_rope160", "attn_enc160", "dwconv_silu1280")
     }
 
-    /// Compiles every pipeline up front so the first transcription doesn't pay for it.
-    private func warmPipelines() throws {
-        let encQ8 = model.entries["enc.0.ff1.gu.w"]?.dtype == "i8"
-        let D = cfg.encoder.dim, F = cfg.encoder.ffn
-        let shapes: [(N: Int, K: Int, epi: Epi, bias: Bool, q8: Bool)] = [
-            (256, 256, .silu, true, false), (D, 4096, .float, true, false),
-            (F, D, .swiglu, true, encQ8), (D, F, .residual, true, encQ8), (3 * D, D, .store, false, encQ8),
-            (D, D, .residual, true, encQ8), (D, D, .glu, true, encQ8),
-            (cfg.decoder.layers * 2 * cfg.decoder.dim, D, .store, false, false),
-        ]
-        for shape in shapes {
-            let prefix = shape.q8 ? "gemm_q8" : "gemm"
-            for M in [38, 75, 138, 213, 400, 4600] {
-                if let sk = Engine.gemmSplitK(profile: gpu.profile, isQ8: shape.q8, M: M, N: shape.N, K: shape.K, epi: shape.epi) {
-                    _ = try gpu.pipeline("\(prefix)_splitk\(sk.sk)_\(sk.tm)x\(sk.tn)_\(sk.sgs)", ints: [0: shape.epi.rawValue], bools: [1: shape.bias])
-                    _ = try gpu.pipeline("gemm_splitk\(sk.sk)_reduce", ints: [0: shape.epi.rawValue], bools: [1: shape.bias, 8: shape.q8])
-                } else {
-                    let (tm, tn, sgs) = Engine.gemmTile(profile: gpu.profile, isQ8: shape.q8, M: M, N: shape.N, K: shape.K, paired: shape.epi == .swiglu || shape.epi == .glu)
-                    _ = try gpu.pipeline("\(prefix)_\(tm)x\(tn)_\(sgs)", ints: [0: shape.epi.rawValue], bools: [1: shape.bias])
-                }
+    /// Splits a shape's reachable M-tile buckets into synchronous startup warmup (`initial`) vs low-priority
+    /// background warmup (`background`). Only `(256, 256)` subsampler pointwise multiplies can exceed `M = 2000`;
+    /// all other encoder GEMMs run at `M = T3 <= 439` for clips up to 35 s, so `.xl` is never needed eagerly.
+    static func warmupBuckets(N: Int, K: Int, encoder: EncoderBackend, isCrossKV: Bool)
+        -> (initial: [GemmBucket], background: [GemmBucket]) {
+        if N == 256 && K == 256 {
+            switch encoder {
+            case .gpu: return ([.xs, .xl], [.s, .m, .ml, .l])
+            case .neuralEngine: return ([.xs], [.s, .m, .ml, .l, .xl])
             }
         }
-        for name in ["rmsnorm_rows", encoderKernels.rope, encoderKernels.attention, encoderKernels.convolution, "sub_conv0", "sub_dw",
-                     "mel_frames", "mel_stats", "cross_kv_norm_transpose", "quantize_rows", "quantize_rows_q4",
-                     "dec_prep", "dec_self_attn", "dec_self_attn_one",
-                     "dec_cross_attn", "dec_next", "dec_embed"] {
-            _ = try gpu.pipeline(name)
+        if isCrossKV || encoder == .gpu {
+            return ([.xs, .s], [.m, .ml, .l])
+        }
+        return ([.xs], [.s, .m, .ml, .l])
+    }
+
+    /// Compiles only the startup/first-dictation M-tile buckets synchronously and warms remaining reachable buckets
+    /// in a low-priority background task. Any bucket requested before background warmup completes compiles on demand
+    /// safely via `GemmFamily.resolve`.
+    private func warmPipelines(families: [(family: GemmFamily, isCrossKV: Bool)], encoder: EncoderBackend) throws {
+        var deferred: [(family: GemmFamily, buckets: [GemmBucket])] = []
+        for entry in families {
+            let plan = Self.warmupBuckets(N: entry.family.N, K: entry.family.K, encoder: encoder, isCrossKV: entry.isCrossKV)
+            for bucket in plan.initial {
+                _ = try entry.family.resolve(bucket)
+            }
+            if !plan.background.isEmpty {
+                deferred.append((entry.family, plan.background))
+            }
+        }
+        gpu.binaryCache.scheduleFlush()
+        guard !deferred.isEmpty else { return }
+        backgroundWarmupTask = Task.detached(priority: .utility) { [weak self] in
+            for item in deferred {
+                for bucket in item.buckets {
+                    if Task.isCancelled { return }
+                    guard self != nil else { return }
+                    _ = try? item.family.resolve(bucket)
+                }
+            }
+            guard let self, !Task.isCancelled else { return }
+            self.gpu.binaryCache.scheduleFlush()
         }
     }
 }

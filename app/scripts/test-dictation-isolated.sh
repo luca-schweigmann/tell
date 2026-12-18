@@ -27,6 +27,7 @@ if [[ $# != 0 ]]; then
     checksum=$(cd "$fixture" && cat {0,1,2,3,4,5}.{wav,reference} | shasum -a 256)
     [[ "$checksum" == "6046efda60982c31742d4e9bed55ce36f2c87dc3b79b6ef7c72f3267bd538d98  -" ]] || exit 2
     classes=(RapidVoiceProbe)
+    launcher=(voice-mlrun env)
 fi
 selected=$(IFS=,; echo "${classes[*]/#/SuperWisprTests.}")
 policy='(version 1)(allow default)

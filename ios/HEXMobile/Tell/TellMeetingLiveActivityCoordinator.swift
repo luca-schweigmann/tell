@@ -2,7 +2,8 @@ import ActivityKit
 import Foundation
 import UIKit
 
-/// Manages the Lock-Screen & Dynamic Island Live Activity for both:
+/// Manages the Lock-Screen & Dynamic Island Live Activity for both (every state goes through
+/// `TellMeetingActivityAttributes.lockScreenState`, which never carries a local customer label):
 /// - **Warm Ready**: legacy only. Build 20 never shows a meeting activity for the warm session;
 ///   `endWarmReady()` still clears orphaned pre-Build-20 warm activities.
 /// - **Active Meeting**: Signal Vermilion dot, live duration timer, `"+60s"` pre-roll badge,
@@ -59,14 +60,13 @@ final class TellMeetingLiveActivityCoordinator: TellMeetingActivityManaging {
         if currentStage == .recording || currentStage == .interrupted {
             return
         }
-        let state = TellMeetingActivityAttributes.ContentState(
+        let state = TellMeetingActivityAttributes.lockScreenState(
             stage: .warmReady,
             startedAt: Date(),
             warmExpiresAt: expiresAt,
             includedPreRollSeconds: 0,
             markerCount: 0,
             isLocalOnly: isLocalOnly,
-            localLabel: isLocalOnly ? localLabel : nil,
             statusText: "Tell · Bereit"
         )
         currentStage = .warmReady
@@ -86,14 +86,13 @@ final class TellMeetingLiveActivityCoordinator: TellMeetingActivityManaging {
         localLabel: String?
     ) {
         guard ActivityAuthorizationInfo().areActivitiesEnabled else { return }
-        let state = TellMeetingActivityAttributes.ContentState(
+        let state = TellMeetingActivityAttributes.lockScreenState(
             stage: .recording,
             startedAt: startedAt,
             warmExpiresAt: nil,
             includedPreRollSeconds: includedPreRollSeconds,
             markerCount: 0,
             isLocalOnly: isLocalOnly,
-            localLabel: isLocalOnly ? localLabel : nil,
             statusText: "Aufnahme"
         )
         currentStage = .recording
@@ -112,14 +111,13 @@ final class TellMeetingLiveActivityCoordinator: TellMeetingActivityManaging {
     ) {
         guard let id = currentActivityID else { return }
         currentStage = stage
-        let state = TellMeetingActivityAttributes.ContentState(
+        let state = TellMeetingActivityAttributes.lockScreenState(
             stage: stage,
             startedAt: startedAt,
             warmExpiresAt: nil,
             includedPreRollSeconds: includedPreRollSeconds,
             markerCount: markerCount,
             isLocalOnly: isLocalOnly,
-            localLabel: isLocalOnly ? localLabel : nil,
             statusText: statusText
         )
         Task.detached {
@@ -141,14 +139,13 @@ final class TellMeetingLiveActivityCoordinator: TellMeetingActivityManaging {
         }
         currentActivityID = nil
         let others = Self.activityIDs().filter { $0 != id }
-        let state = TellMeetingActivityAttributes.ContentState(
+        let state = TellMeetingActivityAttributes.lockScreenState(
             stage: .saved,
             startedAt: startedAt,
             warmExpiresAt: nil,
             includedPreRollSeconds: includedPreRollSeconds,
             markerCount: markerCount,
             isLocalOnly: isLocalOnly,
-            localLabel: isLocalOnly ? localLabel : nil,
             statusText: "Gesichert"
         )
         runEnding {
@@ -176,14 +173,13 @@ final class TellMeetingLiveActivityCoordinator: TellMeetingActivityManaging {
         }
         currentActivityID = nil
         let others = Self.activityIDs().filter { $0 != id }
-        let state = TellMeetingActivityAttributes.ContentState(
+        let state = TellMeetingActivityAttributes.lockScreenState(
             stage: .unsaved,
             startedAt: startedAt,
             warmExpiresAt: nil,
             includedPreRollSeconds: includedPreRollSeconds,
             markerCount: markerCount,
             isLocalOnly: isLocalOnly,
-            localLabel: isLocalOnly ? localLabel : nil,
             statusText: Self.unsavedStatus
         )
         runEnding {
@@ -287,14 +283,13 @@ final class TellMeetingLiveActivityCoordinator: TellMeetingActivityManaging {
     /// Ends activities without proof that their meeting was committed (orphans after a crash, the
     /// old activity under a new one), so never as "gesichert": a neutral ended state, dismissed at once.
     nonisolated private static func endActivities(ids: [String]) async {
-        let state = TellMeetingActivityAttributes.ContentState(
+        let state = TellMeetingActivityAttributes.lockScreenState(
             stage: .unsaved,
             startedAt: Date(),
             warmExpiresAt: nil,
             includedPreRollSeconds: 0,
             markerCount: 0,
             isLocalOnly: false,
-            localLabel: nil,
             statusText: "Beendet"
         )
         for activity in Activity<TellMeetingActivityAttributes>.activities where ids.contains(activity.id) {

@@ -6,15 +6,19 @@ import SwiftUI
 enum SpeechModelChoice: String, CaseIterable, Hashable {
     case english
     case multilingual
+    /// Cohere Transcribe 2.0 Nano; eligible keyboards can use the same cache.
+    case cohereNano
 
     static var current: SpeechModelChoice {
-        MultilingualParakeetSettings().isEnabled ? .multilingual : .english
+        if CohereNanoSettings().isEnabled { return .cohereNano }
+        return MultilingualParakeetSettings().isEnabled ? .multilingual : .english
     }
 
     var label: String {
         switch self {
         case .english: String(localized: "English")
         case .multilingual: String(localized: "Multilingual")
+        case .cohereNano: String(localized: "Standard (Recommended)")
         }
     }
 
@@ -27,6 +31,8 @@ enum SpeechModelChoice: String, CaseIterable, Hashable {
             String(localized: "A \(KeyboardParakeetDownload.format(KeyboardParakeetDownload.bytes)) download on Wi-Fi")
         case .multilingual:
             String(localized: "25 European languages, even mixed in one sentence. A \(ParakeetUltraTranscriber.downloadSize) download on Wi-Fi.")
+        case .cohereNano:
+            String(localized: "14 languages, detected by itself. Runs on this iPhone. A \(CohereNanoDownload.downloadSize) download on Wi-Fi.")
         }
     }
 
@@ -38,6 +44,11 @@ enum SpeechModelChoice: String, CaseIterable, Hashable {
     @MainActor
     func select() {
         guard self != Self.current else { return }
+        guard self != .cohereNano else {
+            DictationController.shared.setCohereNano(enabled: true)
+            return
+        }
+        DictationController.shared.setCohereNano(enabled: false)
         SpeechModelDownloadNetwork.shared.forgetMobileData()
         MultilingualParakeetSettings().isEnabled = self == .multilingual
         DictationController.shared.multilingualParakeetChanged()
@@ -65,37 +76,9 @@ extension SpeechModelChoice {
         case .english:
             guard multilingualDownloaded, englishDownloaded, englishLoaded, hexDictatesWith != .parakeetUltra else { return nil }
             return .parakeetUltra
+        case .cohereNano:
+            // Both Parakeet models stay: they dictate whatever Cohere can't.
+            return nil
         }
-    }
-}
-
-/// The Model row in the speech model card: English · Multilingual, what the picked one means,
-/// and that a downloaded model stays.
-struct SpeechModelChoiceRow: View {
-    let choice: SpeechModelChoice
-    let onSelect: (SpeechModelChoice) -> Void
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            SettingsAdaptiveRow(title: String(localized: "Model")) {
-                SettingsSegments(
-                    items: SpeechModelChoice.allCases,
-                    selected: choice,
-                    label: \.label,
-                    onSelect: onSelect
-                )
-            }
-            Text(choice.detail)
-                .font(.subheadline)
-                .foregroundStyle(HexTheme.textMuted)
-                .fixedSize(horizontal: false, vertical: true)
-                .accessibilityIdentifier("speech-model-choice-detail")
-            Text("Other languages use Apple's speech recognition. Switching models downloads the new one and removes the old.")
-                .font(.footnote)
-                .foregroundStyle(HexTheme.textFaint)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 12)
     }
 }

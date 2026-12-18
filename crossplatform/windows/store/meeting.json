@@ -1,0 +1,186 @@
+{
+  "notes": [
+    {
+      "anchor_sec": 24.0,
+      "id": "d1a4a32f-ab3c-4bd1-a19e-d56121a4b04c",
+      "text": "Band vom letzten Jahr"
+    },
+    {
+      "anchor_sec": 45.0,
+      "id": "315618be-5eb0-40a9-82ba-54b3530ad351",
+      "text": "Essen: mehr vegetarisch"
+    },
+    {
+      "anchor_sec": 76.0,
+      "id": "82e7ef35-6e1d-4a4d-8ffc-d8f63f28fe47",
+      "text": "Was bei Regen?"
+    }
+  ],
+  "segments": [
+    {
+      "end_sec": 11.0,
+      "speaker": "Du",
+      "text": "Okay, dann fangen wir an. Wie weit sind wir mit dem Sommerfest?",
+      "ts_sec": 4.0
+    },
+    {
+      "end_sec": 19.0,
+      "speaker": "Gegenüber",
+      "text": "Der Platz ist reserviert, am 20. Juni geht es los. Die Musik fehlt noch.",
+      "ts_sec": 12.0
+    },
+    {
+      "end_sec": 29.0,
+      "speaker": "Gegenüber",
+      "text": "Die Band vom letzten Jahr hätte Zeit, sie kostet aber 200 Euro mehr.",
+      "ts_sec": 22.0
+    },
+    {
+      "end_sec": 38.0,
+      "speaker": "Du",
+      "text": "Das ist okay, wir nehmen die Band wieder.",
+      "ts_sec": 31.0
+    },
+    {
+      "end_sec": 50.0,
+      "speaker": "Gegenüber",
+      "text": "Gut. Und das Essen? Letztes Mal war zu wenig Vegetarisches da.",
+      "ts_sec": 43.0
+    },
+    {
+      "end_sec": 59.0,
+      "speaker": "Du",
+      "text": "Ich frage diese Woche zwei Caterer an.",
+      "ts_sec": 52.0
+    },
+    {
+      "end_sec": 68.0,
+      "speaker": "Gegenüber",
+      "text": "Ich schreibe bis Freitag die Einladung.",
+      "ts_sec": 61.0
+    },
+    {
+      "end_sec": 81.0,
+      "speaker": "Gegenüber",
+      "text": "Offen ist noch, was wir bei Regen machen.",
+      "ts_sec": 74.0
+    },
+    {
+      "end_sec": 90.0,
+      "speaker": "Du",
+      "text": "Ich kläre bis Dienstag, ob die Halle dann frei ist.",
+      "ts_sec": 83.0
+    }
+  ],
+  "synthesis": {
+    "enriched_notes": [
+      {
+        "additions": [
+          {
+            "evidence": [
+              {
+                "quote": "Die Band vom letzten Jahr hätte Zeit, sie kostet aber 200 Euro mehr.",
+                "segment_index": 2,
+                "speaker": "Gegenüber",
+                "ts_sec": 22.0
+              }
+            ],
+            "kind": "detail",
+            "text": "Die Band vom letzten Jahr hätte Zeit, sie kostet aber 200 Euro mehr."
+          }
+        ],
+        "anchor_sec": 24.0,
+        "note_id": "d1a4a32f-ab3c-4bd1-a19e-d56121a4b04c",
+        "note_text": "Band vom letzten Jahr"
+      },
+      {
+        "additions": [
+          {
+            "evidence": [
+              {
+                "quote": "Letztes Mal war zu wenig Vegetarisches da.",
+                "segment_index": 4,
+                "speaker": "Gegenüber",
+                "ts_sec": 43.0
+              }
+            ],
+            "kind": "detail",
+            "text": "Letztes Mal war zu wenig Vegetarisches da."
+          }
+        ],
+        "anchor_sec": 45.0,
+        "note_id": "315618be-5eb0-40a9-82ba-54b3530ad351",
+        "note_text": "Essen: mehr vegetarisch"
+      },
+      {
+        "additions": [
+          {
+            "evidence": [
+              {
+                "quote": "Offen ist noch, was wir bei Regen machen.",
+                "segment_index": 7,
+                "speaker": "Gegenüber",
+                "ts_sec": 74.0
+              }
+            ],
+            "kind": "detail",
+            "text": "Offen ist noch, was wir bei Regen machen."
+          }
+        ],
+        "anchor_sec": 76.0,
+        "note_id": "82e7ef35-6e1d-4a4d-8ffc-d8f63f28fe47",
+        "note_text": "Was bei Regen?"
+      }
+    ],
+    "missed_points": [
+      {
+        "evidence": {
+          "quote": "Das ist okay, wir nehmen die Band wieder.",
+          "segment_index": 3,
+          "speaker": "Du",
+          "ts_sec": 31.0
+        },
+        "excerpt": "Das ist okay, wir nehmen die Band wieder.",
+        "heading": "Beschluss"
+      }
+    ],
+    "omitted_unverified_count": 0,
+    "source": "local",
+    "title_suggestion": "Planung Sommerfest",
+    "todos": [
+      {
+        "done": false,
+        "evidence": {
+          "quote": "Ich frage diese Woche zwei Caterer an.",
+          "segment_index": 5,
+          "speaker": "Du",
+          "ts_sec": 52.0
+        },
+        "owner": "Du",
+        "text": "Ich frage diese Woche zwei Caterer an."
+      },
+      {
+        "done": false,
+        "evidence": {
+          "quote": "Ich schreibe bis Freitag die Einladung.",
+          "segment_index": 6,
+          "speaker": "Gegenüber",
+          "ts_sec": 61.0
+        },
+        "owner": "Gegenüber",
+        "text": "Ich schreibe bis Freitag die Einladung."
+      },
+      {
+        "done": false,
+        "evidence": {
+          "quote": "Ich kläre bis Dienstag, ob die Halle dann frei ist.",
+          "segment_index": 8,
+          "speaker": "Du",
+          "ts_sec": 83.0
+        },
+        "owner": "Du",
+        "text": "Ich kläre bis Dienstag, ob die Halle dann frei ist."
+      }
+    ]
+  }
+}

@@ -166,10 +166,16 @@ final class TellVoiceWaveView: UIView {
 
     /// When true, outer host handles enter/exit alpha (e.g. `HexKeyRecordingPanel` + `StripRevealMask`).
     var hostFades: Bool = false
+    /// The keyboard can show the first recording frame before the signal engine springs in.
+    var onKeyboard = false
     var useDemoVoice: Bool = false
     var loudnessProvider: (() -> Float)?
 
     var debugIsPaused: Bool { displayLink?.isPaused ?? true }
+    /// The tallest bar's level (0...1) before the bell shape and gain-free drawing, for tests.
+    var debugTallestBar: Float { engine.barHeights.max() ?? 0 }
+    /// The voice envelope (0...1) the bars follow, for tests.
+    var debugVoiceEnvelope: Float { engine.bodyEnv }
     var debugPose: TellVoiceWaveDebugPose {
         TellVoiceWaveDebugPose(
             opacity: engine.opacity,
@@ -292,6 +298,10 @@ final class TellVoiceWaveView: UIView {
         if old == .hidden, next != .hidden, engine.isHiddenSettled {
             engine.reset(shown: hostFades || reduceMotion)
         }
+        // Build 44: the tap shows `.starting` until WebKit's first audio, up to about a second.
+        // It breathes from its first frame instead of fading up out of a flat line, so the
+        // keyboard never looks as if the tap went unheard.
+        if next == .starting { engine.primeStarting() }
         if next == .idle, reduceMotion || window == nil {
             engine.settleIdle()
         }
@@ -331,7 +341,7 @@ final class TellVoiceWaveView: UIView {
     private func ensureDisplayLink() {
         guard displayLink == nil else { return }
         let link = CADisplayLink(target: proxy, selector: #selector(TellWaveDisplayLinkProxy.tick(_:)))
-        link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
+        link.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
         link.isPaused = true
         link.add(to: .main, forMode: .common)
         displayLink = link
@@ -407,7 +417,7 @@ final class TellVoiceWaveView: UIView {
         let activeMaxX = min(bounds.width - 2, bounds.width - trailingInset - (look == .strip ? 4 : 8))
         guard activeMaxX - activeMinX > 16 else { return }
 
-        let colors = WavePalette(isDark: isDark)
+        let colors = isDark ? WavePalette.dark : WavePalette.light
         let activeRect = CGRect(x: activeMinX, y: 0, width: activeMaxX - activeMinX, height: bounds.height)
 
         ctx.saveGState()
@@ -429,42 +439,33 @@ final class TellVoiceWaveView: UIView {
 
     private func drawHarmonicBars(in ctx: CGContext, activeRect: CGRect, colors: WavePalette) {
         let isStrip = look == .strip
-        let barW: CGFloat = isStrip ? 2.2 : 2.5
+        // Build 45: fuller glass capsules, kin to the app's `TellGlassVoiceWave`.
+        let barW: CGFloat = isStrip ? 4.0 : 4.2
         let targetPitch: CGFloat = isStrip ? 6.0 : 7.0
-        let rawCount = Int(floor((activeRect.width + (targetPitch - barW)) / targetPitch))
-        let clamped = max(11, min(27, max(23, rawCount)))
-        let count = min(27, clamped.isMultiple(of: 2) ? clamped - 1 : clamped)
-        let effectiveCount = activeRect.width < 120 ? (max(9, (Int(activeRect.width / 5.5) | 1))) : count
-        let barCount = min(SignalEngine.maxBars, effectiveCount)
+        // A wide landscape bar samples the same measured envelope more densely.
+        // No extra history, oscillators or timers are needed.
+        let capacity = activeRect.width > 300 ? 53 : SignalEngine.maxBars
+        let barCount = min(capacity, max(9, Int(activeRect.width / targetPitch) | 1))
         let midIndex = Float(barCount - 1) * 0.5
         let spanW = activeRect.width - barW
         let stepX = barCount > 1 ? spanW / CGFloat(barCount - 1) : 0
         let midY = activeRect.midY
-        let minH: CGFloat = isStrip ? 3.4 : 4.2
-        let maxH: CGFloat = min(activeRect.height * (isStrip ? 0.78 : 0.64), isStrip ? 22 : 28)
+        let minH: CGFloat = isStrip ? 4.5 : 4
+        let maxH: CGFloat = min(activeRect.height * 0.94, isStrip ? 32 : 40)
 
-        // Subtle Tell Signal Vermilion core glow behind central bars (single radial gradient, 0 per-bar shadow).
-        let glowStrength = CGFloat(engine.live * engine.bodyEnv * (1 - engine.cool) * (1 - engine.fail))
-        if glowStrength > 0.06 {
-            let glowR = min(activeRect.width * 0.28, isStrip ? 42 : 58)
-            let glowColors = [
-                colors.vermilion.withAlphaComponent((isDark ? 0.24 : 0.16) * glowStrength).cgColor,
-                colors.vermilion.withAlphaComponent(0).cgColor,
-            ] as CFArray
-            if let grad = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: glowColors, locations: [0, 1]) {
-                ctx.saveGState()
-                ctx.translateBy(x: activeRect.midX, y: midY)
-                ctx.scaleBy(x: 1.45, y: 0.55)
-                ctx.drawRadialGradient(
-                    grad,
-                    startCenter: .zero,
-                    startRadius: 0,
-                    endCenter: .zero,
-                    endRadius: glowR,
-                    options: []
-                )
-                ctx.restoreGState()
-            }
+        // A single cached wash, driven by syllable energy. Silence has no halo.
+        let darkKeyboard = onKeyboard && isDark && phase == .recording
+        if !darkKeyboard, phase == .recording, !reduceMotion, engine.bodyEnv > 0.04, let glow = colors.glow {
+            let energy = CGFloat(engine.bodyEnv * engine.live)
+            let radius = min(activeRect.width * 0.46, 88) * (0.72 + 0.28 * energy)
+            ctx.saveGState()
+            ctx.clip(to: activeRect)
+            ctx.setAlpha(energy * CGFloat(engine.opacity))
+            ctx.translateBy(x: activeRect.midX, y: midY)
+            ctx.scaleBy(x: 1, y: min(1, activeRect.height * 0.62 / max(1, radius)))
+            ctx.drawRadialGradient(glow, startCenter: .zero, startRadius: 0,
+                                   endCenter: .zero, endRadius: radius, options: [])
+            ctx.restoreGState()
         }
 
         // Traveling light wave position in .processing (0...1 across strip).
@@ -477,14 +478,21 @@ final class TellVoiceWaveView: UIView {
             let x = activeRect.minX + CGFloat(i) * stepX
             let edgeAlpha = edgeEnvelope(x: x + barW * 0.5, minX: activeRect.minX, maxX: activeRect.maxX)
 
-            let liveLevel = engine.barHeights[i] * (0.16 + 0.84 * bell)
+            let position = s * Float(SignalEngine.maxBars - 1)
+            let index = Int(position)
+            let sample = engine.barHeights[index]
+            let next = engine.barHeights[min(index + 1, SignalEngine.maxBars - 1)]
+            let level = sample + (next - sample) * (position - Float(index))
+            // No extra gain: the level already spans idle to emphasis (`TellVoiceLevel`).
+            // Build 45: a gentler edge taper, so speech breathes across the whole width.
+            let liveLevel = Self.harmonicLiveLevel(level: level, u: u)
             // Calm traveling shimmer in .processing.
             let scanDist = s - scanCenter
             let scanWave = exp(-32.0 * scanDist * scanDist)
             let procLevel = (0.12 + 0.36 * scanWave) * (0.35 + 0.65 * bell)
             // Unmistakable Tell bar silhouette at rest (taller in center, tapering at edges — never flat dots).
             let idleSilhouette: Float = isStrip ? (0.06 + 0.14 * bell) : (0.08 + 0.22 * bell)
-            let startLevel: Float = 0.08 + 0.08 * bell * (0.5 + 0.5 * sin(engine.time * 3.1 - u * 3.0))
+            let startLevel = Self.startingBreath(time: engine.time, bell: bell, u: u, isStrip: isStrip, reduceMotion: reduceMotion)
 
             let heightNorm =
                 liveLevel * engine.live
@@ -497,8 +505,14 @@ final class TellVoiceWaveView: UIView {
             let rect = CGRect(x: x, y: midY - h * 0.5, width: barW, height: h)
 
             // Color discipline (DESIGN.md §2): center blooms Signal Vermilion while recording, edges blend to System Ink.
-            let vermilionWeight = CGFloat(pow(max(0, 1 - u), 1.45) * engine.live * (1 - engine.cool) * (1 - engine.fail) * (0.36 + 0.64 * min(1, liveLevel * 1.35)))
-            let peakWeight = CGFloat(max(0, (liveLevel - 0.62) * 2.2) * pow(max(0, 1 - u), 1.2) * engine.live)
+            // The core identifies recording even between words. Only measured energy
+            // changes the height and spreads the colour out toward the edges.
+            let core = min(1, max(0, (0.68 - u) * 3.5 + liveLevel))
+            // Build 45: Signal Vermilion from the first `.starting` frame, so every tap reads as Tell.
+            let vermilionWeight = CGFloat(Self.harmonicVermilionWeight(
+                phase: phase, core: core, starting: engine.starting, u: u
+            ))
+            let peakWeight = phase == .recording ? CGFloat(max(0, liveLevel - 0.68) * 3) : 0
             let baseColor: UIColor
             if engine.fail > 0.02 {
                 baseColor = WavePalette.mix(colors.ink, colors.warning, CGFloat(engine.fail))
@@ -508,19 +522,58 @@ final class TellVoiceWaveView: UIView {
             }
 
             let baseAlpha: CGFloat = {
-                let recA = 0.34 + 0.64 * CGFloat(min(1, liveLevel * 1.25 + bell * 0.28))
+                let recA = 0.70 + 0.30 * CGFloat(core)
                 let procA = 0.30 + 0.58 * CGFloat(scanWave)
                 let restA: CGFloat = isDark ? 0.34 : 0.30
-                return restA * CGFloat(max(0, 1 - engine.live - engine.cool))
+                // `.starting` carries its warm core at near-recording strength, not rest grey.
+                let startA = 0.52 + 0.42 * min(1, vermilionWeight)
+                return restA * CGFloat(max(0, 1 - engine.live - engine.cool - engine.starting))
                     + recA * CGFloat(engine.live)
                     + procA * CGFloat(engine.cool)
+                    + startA * CGFloat(engine.starting)
             }()
 
-            ctx.setFillColor(baseColor.withAlphaComponent(min(1, baseAlpha * edgeAlpha)).cgColor)
+            // Keep the #FF5232 core opaque even between words. Preserve the
+            // tapered silhouette with lighter outer ink instead of fading to black.
+            let alpha = darkKeyboard ? max(0.65, CGFloat(core), baseAlpha * edgeAlpha) : baseAlpha * edgeAlpha
+            ctx.setFillColor(baseColor.withAlphaComponent(min(1, alpha)).cgColor)
             let path = CGPath(roundedRect: rect, cornerWidth: barW * 0.5, cornerHeight: barW * 0.5, transform: nil)
             ctx.addPath(path)
             ctx.fillPath()
+
+            // Glass sheen: a fine upper light edge on the vermilion capsules only.
+            let sheen = Self.harmonicSheenAlpha(vermilionWeight: Float(vermilionWeight), isDark: isDark)
+                * Float(min(1, alpha))
+            if sheen > 0.01, h > barW * 1.6, engine.fail < 0.02 {
+                let lineW = max(1, barW * 0.38)
+                let inset = barW * 0.18
+                let sheenH = max(lineW, (h - inset * 2) * 0.46)
+                let sheenRect = CGRect(x: x + inset, y: rect.minY + inset, width: lineW, height: sheenH)
+                ctx.setFillColor(UIColor.white.withAlphaComponent(CGFloat(sheen)).cgColor)
+                ctx.addPath(CGPath(roundedRect: sheenRect, cornerWidth: lineW * 0.5, cornerHeight: lineW * 0.5, transform: nil))
+                ctx.fillPath()
+            }
         }
+    }
+
+    /// Build 45: how much a harmonic bar carries Signal Vermilion (0...1). Recording keeps its
+    /// measured core; `.starting` already shows a warm centre from its first frame.
+    nonisolated static func harmonicVermilionWeight(phase: DotScopePhase, core: Float, starting: Float, u: Float) -> Float {
+        let recording = phase == .recording ? core : 0
+        let warmStart = starting * max(0, (0.76 - u) * 2.4) * 0.88
+        return min(1, max(0, max(recording, warmStart)))
+    }
+
+    /// Build 45: the edge taper of live speech (centre 1, edge 0.28 + 0.72 · e^−1.55).
+    nonisolated static func harmonicLiveLevel(level: Float, u: Float) -> Float {
+        let bell = exp(-1.55 * u * u)
+        return min(1, max(0, level)) * (0.28 + 0.72 * bell)
+    }
+
+    /// Build 45: the glass light edge's opacity on a capsule of this vermilion weight.
+    nonisolated static func harmonicSheenAlpha(vermilionWeight: Float, isDark: Bool) -> Float {
+        let weight = min(1, max(0, vermilionWeight))
+        return weight * (isDark ? 0.30 : 0.40)
     }
 
     // MARK: Variante B — Bowstring („Tell Bogensehne“, Wilhelm-Tell-Signatur)
@@ -576,7 +629,7 @@ final class TellVoiceWaveView: UIView {
             ctx.restoreGState()
         }
 
-        let live = engine.live
+        let live: Float = phase == .recording ? engine.live : 0
         let cool = engine.cool
         let t = reduceMotion ? 0 : engine.time
         let m1 = engine.mode1.x
@@ -619,10 +672,10 @@ final class TellVoiceWaveView: UIView {
         let activeMix = CGFloat(live * (1 - cool) * (1 - engine.fail))
         let primaryBase = engine.fail > 0.02
             ? WavePalette.mix(colors.ink, colors.warning, CGFloat(engine.fail))
-            : WavePalette.mix(colors.ink, colors.vermilion, activeMix)
+            : WavePalette.mix(colors.ink, colors.vermilion, max(activeMix, 0.45 * CGFloat(engine.starting)))
         let primaryAlpha = CGFloat(
             0.34 * max(0, 1 - live - cool - engine.starting)
-            + 0.48 * engine.starting
+            + 0.66 * engine.starting
             + (0.76 + 0.24 * sustain) * live
             + 0.82 * cool
         )
@@ -638,7 +691,7 @@ final class TellVoiceWaveView: UIView {
                 + sin(3 * .pi * s) * m3 * 0.20
             )
             let procY = pin * sin(3.0 * .pi * s - t * 4.2) * (reduceMotion ? 0.0 : 0.42)
-            let startY = pin * sin(.pi * s) * (reduceMotion ? 0.0 : 0.08 * sin(t * 2.8))
+            let startY = pin * sin(.pi * s) * (reduceMotion ? 0.12 : 0.12 + 0.10 * sin(t * 2.8))
             return maxAmp * CGFloat(recY * live + procY * cool + startY * engine.starting)
         }
     }
@@ -656,7 +709,7 @@ final class TellVoiceWaveView: UIView {
         let maxAmp = min(activeRect.height * (isStrip ? 0.41 : 0.34), isStrip ? 11.0 : 16.0)
         let samples = 40
         let t = reduceMotion ? 0 : engine.time
-        let live = engine.live
+        let live: Float = phase == .recording ? engine.live : 0
         let cool = engine.cool
 
         func sampleCurve(phaseShift: Float, lagScale: Float, ampScale: Float) -> [CGPoint] {
@@ -761,23 +814,44 @@ final class TellVoiceWaveView: UIView {
 
 // MARK: - Signal & Asymmetric Spring Engine
 
+extension TellVoiceWaveView {
+    /// The bars' height while the microphone opens (`.starting`): never below the resting
+    /// silhouette, swelling from the centre at about half a breath per second, so the tap
+    /// reads as heard from the first frame. Reduce Motion holds a still, raised silhouette.
+    nonisolated static func startingBreath(time: Float, bell: Float, u: Float, isStrip: Bool, reduceMotion: Bool) -> Float {
+        let rest: Float = isStrip ? (0.06 + 0.14 * bell) : (0.08 + 0.22 * bell)
+        guard !reduceMotion else { return rest + 0.06 * bell }
+        let swell = 0.5 + 0.5 * sin(time * 3.1 - u * 3.0)
+        return rest + (0.04 + 0.16 * swell) * bell
+    }
+
+    /// How far the wave shows `.starting` (0 to 1), for tests.
+    var startingMix: Float { engine.starting }
+}
+
 private extension TellVoiceWaveView {
-    struct WavePalette {
+    @MainActor struct WavePalette {
         let vermilion: UIColor
         let vermilionPeak: UIColor
         let ink: UIColor
         let warning: UIColor
+        let glow: CGGradient?
+        static let dark = WavePalette(isDark: true)
+        static let light = WavePalette(isDark: false)
 
         init(isDark: Bool) {
             if isDark {
-                self.vermilion = UIColor(red: 1.000, green: 0.271, blue: 0.227, alpha: 1)     // #FF453A
+                self.vermilion = UIColor(red: 1.000, green: 0.322, blue: 0.196, alpha: 1)     // #FF5232
                 self.vermilionPeak = UIColor(red: 1.000, green: 0.455, blue: 0.345, alpha: 1) // #FF7458
                 self.ink = UIColor(red: 0.945, green: 0.953, blue: 0.973, alpha: 1)           // Platinum
             } else {
-                self.vermilion = UIColor(red: 0.878, green: 0.243, blue: 0.176, alpha: 1)     // #E03E2D
+                self.vermilion = UIColor(red: 0.780, green: 0.204, blue: 0.110, alpha: 1)     // #C7341C
                 self.vermilionPeak = UIColor(red: 1.000, green: 0.322, blue: 0.196, alpha: 1) // #FF5232
                 self.ink = UIColor(red: 0.086, green: 0.094, blue: 0.114, alpha: 1)           // Obsidian Ink
             }
+            let stops = [vermilion.withAlphaComponent(isDark ? 0.46 : 0.32).cgColor,
+                         vermilion.withAlphaComponent(0).cgColor] as CFArray
+            glow = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: stops, locations: [0, 1])
             self.warning = UIColor(red: 1.000, green: 0.624, blue: 0.039, alpha: 1)           // #FF9F0A
         }
 
@@ -814,9 +888,12 @@ private extension TellVoiceWaveView {
         static let maxBars = 27
         static let historySize = 28
 
-        // Asymmetric attack (~45 ms) / decay (~160 ms) time constants.
-        private static let bodyAttack: Float = 0.045
-        private static let bodyDecay: Float = 0.160
+        // Asymmetric attack (~45 ms) / release (~140 ms), shared with every Tell meter (`TellVoiceLevel`).
+        private static let bodyAttack = Float(TellVoiceLevel.attack)
+        private static let bodyDecay = Float(TellVoiceLevel.release)
+        /// Anti-jitter only: the bars ride `bodyEnv`, which already carries the shared curve.
+        static let barAttack: Float = 0.012
+        static let barDecay: Float = 0.030
         private static let fastAttack: Float = 0.028
         private static let fastDecay: Float = 0.095
         private static let slowAttack: Float = 0.115
@@ -839,7 +916,6 @@ private extension TellVoiceWaveView {
         var mode2 = HarmonicOscillator()
         var mode3 = HarmonicOscillator()
 
-        private var autoLevel = DotScopeAutoLevel()
         private var history: [Float] = Array(repeating: 0, count: historySize)
         private var historyCursor = 0
         private var historyAccum: Float = 0
@@ -875,6 +951,11 @@ private extension TellVoiceWaveView {
             mode1 = HarmonicOscillator()
             mode2 = HarmonicOscillator()
             mode3 = HarmonicOscillator()
+        }
+
+        /// `.starting` shows at once, not after the phase blend (`phaseTau`).
+        mutating func primeStarting() {
+            starting = 1
         }
 
         mutating func settleIdle() {
@@ -925,7 +1006,7 @@ private extension TellVoiceWaveView {
             time += dt
             scanPhase += dt * 0.78
 
-            let phaseTau: Float = reduceMotion ? 0.09 : 0.12
+            let phaseTau: Float = reduceMotion ? 0.09 : 0.075
             let targetOpacity: Float = phase == .hidden ? 0 : 1
             let targetLive: Float = phase == .recording ? 1 : 0
             let targetCool: Float = phase == .processing ? 1 : 0
@@ -942,12 +1023,11 @@ private extension TellVoiceWaveView {
             fail = follow(fail, target: targetFail, tau: phaseTau, dt: dt)
             starting = follow(starting, target: targetStart, tau: phaseTau, dt: dt)
 
-            // Blend Tell Mac perceptual dB curve with adaptive noise-floor tracking.
+            // One absolute dB curve with a soft knee (`TellVoiceLevel`). No auto-level: stretching each
+            // take to its own maximum held normal speech at the top (Build 39).
             let rawEnergy: Float
             if phase == .recording {
-                let perceptual = pow(max(0, min(1, (loudnessDB + 48.0) / 36.0)), 0.82)
-                let adaptive = autoLevel.step(loudness: loudnessDB, dt: dt, release: 2.8, noiseFloor: -58.0)
-                rawEnergy = max(0, min(1, perceptual * 0.58 + adaptive * 0.42))
+                rawEnergy = TellVoiceLevel.normalized(dBFS: loudnessDB)
             } else {
                 rawEnergy = 0
             }
@@ -972,11 +1052,14 @@ private extension TellVoiceWaveView {
                 let delayed = historySample(distanceNormalized: u * 0.72)
                 let harmonicRipple: Float = reduceMotion ? 1.0 : (0.86 + 0.14 * cos(Float(i) * 1.15 - time * 7.2))
                 let targetBar = min(1, max(0, delayed * harmonicRipple + (1 - u) * fastEnv * 0.16))
+                // Build 45: `delayed` is already `bodyEnv` (the `TellVoiceLevel` attack/release).
+                // A second follow with the same constants doubled the lag (about 90 ms up,
+                // 280 ms down) and flattened syllables; only a light anti-jitter pass stays.
                 barHeights[i] = followAsymmetric(
                     barHeights[i],
                     target: targetBar,
-                    attack: Self.bodyAttack,
-                    decay: Self.bodyDecay,
+                    attack: Self.barAttack,
+                    decay: Self.barDecay,
                     dt: dt
                 )
             }

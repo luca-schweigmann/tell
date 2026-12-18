@@ -21,53 +21,100 @@ case $version in
   ''|*[!0-9.]*|.*|*.|*..*) echo "Unerwartete Version von tell: \"$out\"" >&2; exit 1 ;;
 esac
 
-mkdir -p -m 700 "$home"
+mkdir -p "$home"
 chmod 700 "$home"
-mkdir -p -m 700 "$home/versions" "$home/data"
+mkdir -p "$home/versions" "$home/data"
+chmod 700 "$home/versions" "$home/data"
 mkdir -p "$HOME/.local/bin"
-new="$home/versions/$version"
-if [ "$(readlink "$home/current" 2>/dev/null)" != "versions/$version" ]; then
-  rm -rf "$new"
-  cp -R "$here" "$new"
-  ln -s "versions/$version" "$home/current.neu"
-  mv -T "$home/current.neu" "$home/current"
+
+tmp=
+cleanup() {
+  if [ -n "$tmp" ]; then rm -rf -- "$tmp"; fi
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+
+# Neue Version zuerst vollständig in einem eindeutigen Staging-Ordner prüfen; `current` bleibt bis zum Modell-Download unverändert.
+need_switch=0
+if [ "$(readlink "$home/current" 2>/dev/null)" != "versions/$version" ] || [ ! -x "$home/current/bin/tell" ]; then
+  need_switch=1
+  tmp=$(mktemp -d "$home/.install.XXXXXX")
+  cp -R "$here/." "$tmp/version"
+  staged=$("$tmp/version/bin/tell" --version 2>&1) || {
+    echo "Die kopierte Binärdatei startet nicht. Meldung des Systems:" >&2
+    echo "$staged" >&2
+    exit 1
+  }
+  if [ "$staged" != "$out" ]; then
+    echo "Unerwartete Version der kopierten Binärdatei: \"$staged\"" >&2
+    exit 1
+  fi
+fi
+
+# Sprachmodell von fester Revision, jede Datei gegen ihre Prüfsumme (Revision und Summen: share/fetch-model.sh).
+# Erst wenn Binary und Modell vollständig geprüft sind, wird atomar auf die neue Version umgeschaltet.
+"$here/share/fetch-model.sh" "$home"
+
+if [ "$need_switch" = 1 ]; then
+  new="$home/versions/$version"
+  rm -rf -- "$new"
+  mv -- "$tmp/version" "$new"
+  # Eindeutiger Temp-Link (im selben Dateisystem wie current) + ln -sfnT: ein abgebrochener Lauf kann nie im alten Ziel landen.
+  ln -sfnT "versions/$version" "$tmp/current"
+  mv -T -- "$tmp/current" "$home/current"
+  rm -rf -- "$tmp"
+  tmp=
 fi
 ln -sf "$home/current/bin/tell" "$HOME/.local/bin/tell"
 
-# Parakeet TDT 0.6B v3 (INT8, 640 MB), jede Datei gegen ihre Prüfsumme
-model="$home/models/parakeet-tdt-0.6b-v3-int8"
-mkdir -p -m 700 "$home/models" "$model"
-while read -r sum file; do
-  echo "$sum  $model/$file" | sha256sum --check --status 2>/dev/null && continue
-  echo "Lade Sprachmodell: $file"
-  curl --fail --location --progress-bar --output "$model/$file.neu" \
-    "https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8/resolve/main/$file"
-  echo "$sum  $model/$file.neu" | sha256sum --check --status || { rm "$model/$file.neu"; echo "Prüfsumme von $file stimmt nicht" >&2; exit 1; }
-  mv "$model/$file.neu" "$model/$file"
-done <<'SUMS'
-0222a86147299d4dee90edf95b6d13827edb42ad8b7c9cf0b2582f030937c0b5 decoder.int8.onnx
-1afbe69c1ffdabee94755f42e4daf1d93549131a3da11356bda84fcef0f2c479 encoder.int8.onnx
-cbd02f3696e9944970111fb439d9c3fd365a80374565f13f2b9c7007d253fc98 joiner.int8.onnx
-d58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d tokens.txt
-SUMS
-
+# Pfad in systemd-Unit-Werten (die Template-Zeilen sind gequotet): \ und " escapen, % als Specifier verdoppeln.
+home_sd=$(printf '%s' "$home" | sed -e 's/[\\"]/\\&/g' -e 's/%/%%/g')
 units="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 mkdir -p "$units"
 for unit in tell.service tell-pill.service; do
-  sed "s|%h/.local/share/tell|$home|g" "$home/current/share/$unit" > "$units/$unit"
+  TELL_SD_HOME="$home_sd" awk '
+    BEGIN { old = "%h/.local/share/tell"; rep = ENVIRON["TELL_SD_HOME"] }
+    {
+      line = $0
+      out = ""
+      while ((i = index(line, old)) > 0) {
+        out = out substr(line, 1, i - 1) rep
+        line = substr(line, i + length(old))
+      }
+      print out line
+    }
+  ' "$home/current/share/$unit" > "$units/$unit"
 done
 # Starter im Anwendungsmenü: öffnet die Oberfläche (`tell ui`). Der Pfad ist absolut, weil Menüs ~/.local/bin oft nicht im PATH haben.
 apps="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
 mkdir -p "$apps"
-sed "s|^Exec=tell |Exec=$HOME/.local/bin/tell |; s|^Icon=tell\$|Icon=$home/current/share/tell.png|" "$home/current/share/tell.desktop" > "$apps/tell.desktop"
+tell_bin_desktop=$(printf '%s' "$HOME/.local/bin/tell" | sed -e 's/[\\"`$]/\\&/g' -e 's/%/%%/g')
+TELL_DESKTOP_BIN="\"$tell_bin_desktop\"" TELL_ICON="$home/current/share/tell.png" awk '
+  /^Exec=tell / { print "Exec=" ENVIRON["TELL_DESKTOP_BIN"] " " substr($0, 11); next }
+  /^Icon=tell$/ { print "Icon=" ENVIRON["TELL_ICON"]; next }
+  { print }
+' "$home/current/share/tell.desktop" > "$apps/tell.desktop"
 chmod 644 "$apps/tell.desktop"
-command -v update-desktop-database >/dev/null && update-desktop-database "$apps" 2>/dev/null || true
-systemctl --user daemon-reload
-systemctl --user enable tell.service tell-pill.service
-systemctl --user restart tell.service
+if command -v update-desktop-database >/dev/null; then
+  update-desktop-database "$apps" 2>/dev/null || true
+fi
+# Ohne systemd-Benutzersitzung (Container, WSL, manche Minimal-Systeme) ist Tell trotzdem vollständig installiert;
+# nur der Dienst startet nicht von selbst.
+if systemctl --user show-environment >/dev/null 2>&1; then
+  systemctl --user daemon-reload
+  systemctl --user enable tell.service tell-pill.service
+  if [ "$need_switch" = 1 ]; then
+    systemctl --user restart tell.service
+  elif ! systemctl --user is-active --quiet tell.service; then
+    systemctl --user start tell.service
+  fi
+  state="läuft"
+else
+  state="ist installiert. Ohne systemd-Benutzersitzung startet der Dienst nicht selbst: tell daemon"
+fi
 
 echo
-echo "Tell $version läuft. Für die Diktiertaste unter Hyprland ans Ende von ~/.config/hypr/hyprland.lua:"
+echo "Tell $version $state. Für die Diktiertaste unter Hyprland ans Ende von ~/.config/hypr/hyprland.lua:"
 echo "  dofile(\"$home/current/share/hyprland.lua\")"
 echo "Auf anderen Oberflächen eine Taste auf diesen Befehl legen: tell dictate toggle"
 echo "Oberfläche (Status, Verlauf, Wörterbuch, Einstellungen): im Anwendungsmenü \"Tell\" oder tell ui"

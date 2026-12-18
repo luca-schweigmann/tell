@@ -257,6 +257,90 @@ fn history_carries_app_and_icon_key_and_icons_route_serves_png() {
 }
 
 #[test]
+fn word_correction_route_updates_history_text_and_glossary_and_survives_auto_learn_off() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = Paths::new(tmp.path()).recordings();
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("rec-0001.txt"), "Hallo Moritz, wie geht es dir?").unwrap();
+    fs::write(dir.join("rec-0001.raw.txt"), "hallo moritz wie geht es dir").unwrap();
+    let c = Client::start(App::new(tmp.path(), Arc::new(Fake), Extensions::default()));
+
+    let v = c.ok(
+        "POST",
+        "/api/history/rec-0001/text",
+        Some(json!({"text": "Hallo Mauritz, wie geht es dir?"})),
+    );
+    assert_eq!(v["ok"], true);
+    assert_eq!(fs::read_to_string(dir.join("rec-0001.txt")).unwrap(), "Hallo Mauritz, wie geht es dir?");
+    let items = c.ok("GET", "/api/history", None)["items"].as_array().unwrap().clone();
+    assert_eq!(items[0]["text"], "Hallo Mauritz, wie geht es dir?");
+    assert_eq!(c.call("POST", "/api/history/rec-0001/text", Some(json!({"text": " "}))).status, 400);
+    assert_eq!(c.call("POST", "/api/history/rec-0404/text", Some(json!({"text": "Text"}))).status, 404);
+    assert_eq!(c.call("POST", "/api/history/../text", Some(json!({"text": "Text"}))).status, 400);
+
+    // „Korrigieren und merken“ über den bestehenden Glossar-Endpunkt
+    c.ok("POST", "/api/glossary", Some(json!({"heard": "Moritz", "fixed": "Mauritz"})));
+    let g = c.ok("GET", "/api/glossary", None);
+    assert!(g["terms"].as_array().unwrap().iter().any(|t| t["term"] == "Mauritz" && t["aliases"] == json!(["moritz"])));
+
+    // Lernen aus, Gelerntes bleibt sichtbar und löschbar
+    assert_eq!(c.ok("POST", "/api/config", Some(json!({"autoLearn": false})))["autoLearn"], false);
+    let removed = c.ok("DELETE", "/api/glossary", Some(json!({"heard": "moritz"})));
+    assert!(removed["terms"].as_array().unwrap().iter().any(|t| t["term"] == "Mauritz" && t["aliases"] == json!([])));
+}
+
+#[test]
+fn shared_ui_copy_and_word_correction_wiring_on_windows() {
+    let html = include_str!("../ui/index.html");
+    for needle in [
+        "Wie schreibt man das Wort?",
+        "Korrigieren und merken",
+        "Nur diesmal ändern",
+        "Auf diesem Gerät eingerichtet",
+        "Weiteres Gerät koppeln",
+        "Gerät hinzufügen",
+        "Dein erstes Diktat.",
+        "Dein erstes Meeting.",
+        "Wie heißt jemand, den du oft erwähnst?",
+        "Ein Wort für einen ganzen Text.",
+        "Was hast du gesagt?",
+        "/api/history/${encodeURIComponent(it.id)}/text",
+    ] {
+        assert!(html.contains(needle), "Oberfläche fehlt: {needle}");
+    }
+    assert!(!html.contains("Geräte verbunden"));
+    assert!(!html.contains("Supabase") && !html.contains("Figma"));
+}
+
+#[test]
+fn xplat_video_qa_polish_wiring() {
+    let html = include_str!("../ui/index.html");
+
+    // P1: Wortkorrektur-Dialog breit genug, Footer darf umbrechen
+    assert!(html.contains(".corr-dialog{width:min(520px,calc(100vw - 40px))}"));
+    assert!(html.contains(".dlg-f{display:flex;justify-content:flex-end;align-items:center;gap:8px;padding:16px 20px 18px;flex-wrap:wrap}"));
+
+    // P2: Stimmband auch im Meeting-Zweig der Statusanzeige
+    let meet_start = html.find("else if (st.meetingActive) {").expect("meetingActive-Zweig fehlt");
+    let meet_end = html[meet_start..].find("else if (!st.engineReady").expect("Ende des meetingActive-Zweigs fehlt");
+    let meet_branch = &html[meet_start..meet_start + meet_end];
+    assert!(
+        meet_branch.contains("mark = el(\"span\", { class: \"voice-band\", \"aria-hidden\": \"true\" }, el(\"i\"), el(\"i\"), el(\"i\"), el(\"i\"));"),
+        "voice-band fehlt im meetingActive-Zweig: {meet_branch}"
+    );
+
+    // P2: just-fixed markiert Einzel- und Mehrwort-Korrekturen und pulst sichtbar (550ms, reduced-motion-Fallback)
+    assert!(html.contains("function markFixedWords(corrected, markFixed)"));
+    assert!(html.contains("if (parts.length <= 1)"));
+    assert!(html.contains("if (!parts.every(p => wordsInText.has(p))) return;"));
+    assert!(html.contains("if (markFixed) markFixedWords(it.text, markFixed);"));
+    assert!(html.contains(".h-text .hit-word.just-fixed{background:rgba(214,58,36,.28);"));
+    assert!(html.contains("animation:wordFixed .55s var(--ease)"));
+    assert!(html.contains("@keyframes wordFixed{0%{background:rgba(214,58,36,.28);"));
+    assert!(html.contains(".voice-band i,.proc-arrow,.h-text .hit-word.just-fixed{animation:none!important}"));
+}
+
+#[test]
 fn mcp_access_route_shares_standard_and_rejects_local_meetings() {
     let tmp = tempfile::tempdir().unwrap();
     let store = MeetingStore::new(tmp.path());
@@ -446,4 +530,91 @@ fn theme_hud_anchor_pill_style_and_mouse_triggers_over_http() {
     assert_eq!(c.call("POST", "/api/config", Some(json!({"hotkey": "mouse9"}))).status, 400);
     // das Theme blieb über alle anderen Speichervorgänge erhalten
     assert_eq!(c.ok("GET", "/api/config", None)["theme"], "dark");
+}
+
+struct RecordingUrlPlatform(std::sync::Mutex<Vec<String>>);
+impl Platform for RecordingUrlPlatform {
+    fn open_url(&self, url: &str) -> Result<(), tell_win::server::RpcError> {
+        self.0.lock().unwrap().push(url.to_string());
+        Ok(())
+    }
+}
+
+#[test]
+fn store_mcp_command_uses_alias_and_mic_settings_and_style_sync_to_config() {
+    assert_eq!(
+        tell_win::server::mcp_command_for(Path::new(r"C:\Program Files\WindowsApps\LucaSchweigmann.Tell_1.4.3.0_x64__abc\tell.exe")),
+        "tell.exe mcp"
+    );
+    assert_eq!(
+        tell_win::server::mcp_command_for(Path::new(r"C:\Users\Luca\AppData\Local\Tell\current\tell.exe")),
+        r"C:\Users\Luca\AppData\Local\Tell\current\tell.exe mcp"
+    );
+    assert_eq!(
+        tell_win::server::mcp_command_for(Path::new(r"C:\Program Files\Tell\tell.exe")),
+        "\"C:\\Program Files\\Tell\\tell.exe\" mcp"
+    );
+
+    let tmp = tempfile::tempdir().unwrap();
+    let plat = Arc::new(RecordingUrlPlatform(std::sync::Mutex::default()));
+    let c = Client::start(App::new(tmp.path(), plat.clone(), Extensions::default()));
+
+    // 1-Klick Windows-Mikrofon-Einstellungen: streng auf ms-settings:privacy-microphone beschränkt
+    c.ok("POST", "/api/system/open-mic-settings", None);
+    assert_eq!(*plat.0.lock().unwrap(), vec![tell_win::server::MIC_SETTINGS_URL.to_string()]);
+
+    // Stil über HTTP setzen landet kanonisch in config.json und wirkt in finish_text
+    assert_eq!(c.ok("POST", "/api/config", Some(json!({"style": "light"})))["style"], "light");
+    assert_eq!(tell_core::config::Config::load(&Paths::new(tmp.path()).config()).string("style"), "light");
+    assert_eq!(c.call("POST", "/api/config", Some(json!({"style": "fantasy"}))).status, 400);
+}
+
+#[test]
+fn wave_r1_onboarding_real_dictation_and_support_card_wiring() {
+    let html = include_str!("../ui/index.html");
+
+    // 1. Onboarding Schritt 3: „Sitzt.“ nur nach echtem Diktat, reines Tippen bekommt den ruhigen Hinweis
+    let try_start = html.find("function stepTry(b) {").expect("stepTry fehlt");
+    let try_end = html[try_start..].find("function stepReady(b) {").expect("Ende stepTry fehlt");
+    let try_fn = &html[try_start..try_start + try_end];
+    assert!(try_fn.contains("let sawRecording = false, sawBusy = false, historyNew = false, historyBaseline;"), "{try_fn}");
+    assert!(try_fn.contains("const latestHistoryId = async () =>"), "Verlauf wird nicht geprüft");
+    assert!(try_fn.contains("const dictated = () => sawRecording || sawBusy || historyNew;"), "Diktat-Bedingung fehlt");
+    assert!(try_fn.contains("ok.classList.toggle(\"yes\", has && dict);"), "Erfolg darf nicht allein am Feldinhalt hängen");
+    assert!(try_fn.contains("`Probier es mit deiner Taste (${hk}) — genau so tippt Tell in jeder App.`"), "Tipp-Hinweis fehlt");
+    assert!(try_fn.contains("`Sitzt. Und „${word.saved}“ stimmt auf Anhieb.`"), "Glossar-Erfolg fehlt");
+    assert!(try_fn.contains("\"Sitzt. So einfach geht das.\""), "Erfolgstext fehlt");
+    assert!(try_fn.contains("if (st.recording) sawRecording = true;"), "Recording wird nicht getrackt");
+    // kein vorschnelles „Sitzt.“ mehr bei input ohne Diktat-Prüfung
+    assert!(!try_fn.contains("ok.classList.toggle(\"yes\", has)"), "reines Tippen darf kein Häkchen setzen");
+
+    // 2. Onboarding Schritt 1: natürlicher Beispielsatz + Signal-Vermilion für aktive Pegel
+    let mic_start = html.find("function stepMic(b) {").expect("stepMic fehlt");
+    let mic_fn = &html[mic_start..mic_start + try_start - mic_start];
+    assert!(mic_fn.contains("Sag kurz zum Test: ‚Ich bringe die Unterlagen morgen mit.‘"), "Beispielsatz fehlt in stepMic");
+    assert!(mic_fn.contains("x.classList.toggle(\"hot\", v > .35)"), "Pegel-Balken reagieren nicht auf Stimme");
+    assert!(html.contains(".wave i.hot{background:var(--signal-live);opacity:1}"), "aktive Welle nicht in Signal-Vermilion");
+
+    // 4. Onboarding Schritt 4: kostenlos/lokal/Open Source ohne Betteln oder Zahlungslink
+    let ready_start = html.find("function stepReady(b) {").expect("stepReady fehlt");
+    let ready_end = html[ready_start..].find("function render(dir) {").expect("Ende stepReady fehlt");
+    let ready_fn = &html[ready_start..ready_start + ready_end];
+    assert!(ready_fn.contains("Tell ist kostenlos, lokal und Open Source"), "Open-Source-Satz fehlt in stepReady");
+    assert!(!ready_fn.contains("usetell.app/support"), "kein Zahlungs-/Support-Link im Onboarding");
+    assert!(!ready_fn.contains("Kaffee"), "kein Betteln im Onboarding");
+
+    // 3. Einstellungen: ruhige, echt erreichbare Open-Source-Karte direkt nach „Start und Updates“ (kein toter Anker)
+    let set_start = html.find("function tabGeneral(mics) {").expect("tabGeneral fehlt");
+    let set_end = html[set_start..].find("const CODE_NAMES =").expect("Ende tabGeneral fehlt");
+    let set_fn = &html[set_start..set_start + set_end];
+    assert!(set_fn.contains("row(\"Open Source & kostenlos\", \"Tell läuft komplett lokal auf deinem Gerät — ohne Abo, ohne Konto und ohne Werbung.\""), "Open-Source-Karte fehlt");
+    assert!(set_fn.contains("href: \"https://github.com/luca-schweigmann/tell\""), "GitHub-Link fehlt");
+    assert!(!set_fn.contains("usetell.app/support#unterstuetzen"), "toter #unterstuetzen-Anker darf nicht aktiv sein");
+    assert!(set_fn.contains("target: \"_blank\""), "Link öffnet nicht im neuen Tab");
+    assert!(set_fn.contains("rel: \"noopener noreferrer\""), "rel-Schutz fehlt");
+    assert!(set_fn.contains("GitHub öffnen ↗"), "Linktext fehlt");
+    let sys_pos = set_fn.find("\"Start und Updates\"), sysCard").expect("Start-und-Updates-Karte fehlt");
+    let sup_pos = set_fn.find("\"Open Source\"), supportCard").expect("Open-Source-Sektion fehlt");
+    assert!(sup_pos > sys_pos, "Support-Karte muss nach „Start und Updates“ stehen");
+    assert!(!set_fn.contains("window.open(\"https://usetell.app/support"), "kein Popup im Hintergrund");
 }

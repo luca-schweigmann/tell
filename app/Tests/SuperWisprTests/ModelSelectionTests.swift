@@ -96,8 +96,13 @@ extension ModelSelectionTests {
         XCTAssertEqual(AppState.activeEngine(selected: .cohereNano, backend: nil, parakeetReady: true), "parakeet")
         let unready = CohereRows.engineLine(selected: .cohereNano, installed: false, active: nil, failed: false, last: nil)
         XCTAssertFalse(unready.contains("übernimmt"))
+        XCTAssertFalse(unready.contains("Parakeet") || unready.contains("Cohere"))
         let fallback = CohereRows.engineLine(selected: .cohereNano, installed: true, active: "parakeet", failed: true, last: nil)
-        XCTAssertTrue(fallback.contains("Parakeet übernimmt"))
+        XCTAssertTrue(fallback.contains("läuft"))
+        XCTAssertFalse(fallback.contains("Parakeet") || fallback.contains("Cohere"))
+        let lastParakeet = CohereRows.engineLine(selected: .cohereNano, installed: true, active: "cohere-nano-metal", failed: false, last: "parakeet")
+        XCTAssertTrue(lastParakeet.contains("bisherigen Erkennung"))
+        XCTAssertFalse(lastParakeet.contains("Parakeet") || lastParakeet.contains("Cohere"))
         XCTAssertEqual(ASREngine.parakeet.title, "Parakeet")
     }
 
@@ -216,5 +221,46 @@ extension ModelSelectionTests {
             XCTAssertEqual(CohereConfig.current(defaults, paths: paths, metal4Available: false, parakeetInstalled: true).engine, .parakeet)
             XCTAssertEqual(Settings(defaults: defaults).asrEngine, .parakeet)
         }
+    }
+}
+
+
+private actor TimestampProbe: CohereRecognizing {
+    private(set) var requested: [Bool] = []
+    var loadedBackend: CohereBackend? { .metal }
+    var hasWordTimes: Bool { true }
+    func warmUp() async {}
+    func recognize(_ samples: [Float], config: CohereConfig, loadTimeout: TimeInterval) async throws -> CohereResult {
+        try await recognize(samples, config: config, loadTimeout: loadTimeout, timestamps: false)
+    }
+    func recognize(_ samples: [Float], config: CohereConfig, loadTimeout: TimeInterval, timestamps: Bool) async throws -> CohereResult {
+        requested.append(timestamps)
+        return CohereResult(text: "Hallo", ms: 1, backend: .metal,
+                            words: timestamps ? [CohereWord(text: "Hallo", start: 0.1, end: 0.4)] : [])
+    }
+}
+
+extension ModelSelectionTests {
+    /// Word-Alignment auf Metal läuft nur, wenn Wortzeiten wirklich angefordert sind (Streaming), nicht bei jedem
+    /// normalen Kurz-Diktat; ohne alignment.json oder für ja/zh bleibt es aus.
+    func testCohereWordAlignmentOnlyWhenRequested() async throws {
+        XCTAssertFalse(CohereSTT.usesWordTimestamps(requested: false, available: true, language: .de))
+        XCTAssertTrue(CohereSTT.usesWordTimestamps(requested: true, available: true, language: .de))
+        XCTAssertTrue(CohereSTT.usesWordTimestamps(requested: true, available: true, language: .auto))
+        XCTAssertFalse(CohereSTT.usesWordTimestamps(requested: true, available: false, language: .de))
+        XCTAssertFalse(CohereSTT.usesWordTimestamps(requested: true, available: true, language: .ja))
+        XCTAssertFalse(CohereSTT.usesWordTimestamps(requested: true, available: true, language: .zh))
+
+        let probe = TimestampProbe()
+        let stt = LocalSTT()
+        await stt.configure(engine: { CohereConfig(engine: .cohereNano, mode: .clean, language: .de) }, cohere: probe)
+        let plain = try await stt.transcribe(samples: [0.1], gate: .off)
+        XCTAssertTrue(plain.tokens.isEmpty && plain.pieces.isEmpty)
+        let pieces = try await stt.pieces(samples: [Int16](repeating: 0, count: 1_600))
+        XCTAssertEqual(pieces.map(\.text), [" Hallo"])
+        let timed = try await stt.transcribe(samples: [0.1], gate: .off, timestamps: true)
+        XCTAssertEqual(timed.tokens.count, 1)
+        let requests = await probe.requested
+        XCTAssertEqual(requests, [false, true, true])
     }
 }

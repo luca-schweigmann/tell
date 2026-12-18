@@ -279,7 +279,56 @@ fn is_note_todo(text: &str) -> bool {
     NOTE_TODO_PREFIXES.iter().any(|p| l.starts_with(p))
 }
 
-/// Zahlen eines Texts ohne Tausender-/Dezimaltrenner („1.500“ = „1500“), für den Zahlen-Abgleich
+fn trim_leading_zeros(digits: &str) -> String {
+    let trimmed = digits.trim_start_matches('0');
+    if trimmed.is_empty() { "0".into() } else { trimmed.into() }
+}
+
+/// Normalisiert eine Zahl auf ihren Wert: Tausenderpunkte/-kommas fallen weg („1.500“ = „1500“),
+/// Dezimaltrenner bleiben als Punkt erhalten („3,5“ = „3.5“).
+fn normalize_number(raw: &str) -> String {
+    let mut groups = Vec::new();
+    let mut seps = Vec::new();
+    let mut cur = String::new();
+    for ch in raw.chars() {
+        if ch == '.' || ch == ',' {
+            groups.push(std::mem::take(&mut cur));
+            seps.push(ch);
+        } else {
+            cur.push(ch);
+        }
+    }
+    groups.push(cur);
+    if seps.is_empty() {
+        return trim_leading_zeros(raw);
+    }
+    let has_dot = seps.contains(&'.');
+    let has_comma = seps.contains(&',');
+    let decimal_pos = if has_dot && has_comma {
+        // Rechts steht das Dezimaltrennzeichen, links die Tausendergruppen („1.234,56“ / „1,234.56“).
+        Some(seps.len() - 1)
+    } else if seps.len() == 1 {
+        let frac = &groups[1];
+        let integer = &groups[0];
+        let thousands = frac.len() == 3 && (1..=3).contains(&integer.len()) && integer != "0";
+        if thousands { None } else { Some(0) }
+    } else if groups[1..].iter().all(|g| g.len() == 3) {
+        None
+    } else {
+        Some(seps.len() - 1)
+    };
+    match decimal_pos {
+        None => trim_leading_zeros(&groups.concat()),
+        Some(pos) => {
+            let integer = trim_leading_zeros(&groups[..=pos].concat());
+            let frac = groups[pos + 1..].concat();
+            let frac = frac.trim_end_matches('0');
+            if frac.is_empty() { integer } else { format!("{integer}.{frac}") }
+        }
+    }
+}
+
+/// Zahlen eines Texts, auf ihren Wert normalisiert („1.500“ = „1500“, „3,5“ = „3.5“), für den Zahlen-Abgleich
 fn numbers(s: &str) -> Vec<String> {
     let mut out = vec![];
     let mut cur = String::new();
@@ -288,13 +337,13 @@ fn numbers(s: &str) -> Vec<String> {
         if c.is_ascii_digit() {
             cur.push(c);
         } else if (c == '.' || c == ',') && !cur.is_empty() && chars.peek().is_some_and(|n| n.is_ascii_digit()) {
-            continue;
+            cur.push(c);
         } else if !cur.is_empty() {
-            out.push(std::mem::take(&mut cur));
+            out.push(normalize_number(&std::mem::take(&mut cur)));
         }
     }
     if !cur.is_empty() {
-        out.push(cur);
+        out.push(normalize_number(&cur));
     }
     out
 }
@@ -864,8 +913,22 @@ mod tests {
         assert!(is_decision("Das ist fixed."));
         assert!(is_commitment("Action item: Slides an Sam"));
         assert!(!is_commitment("Wir reden über Musik"));
-        assert_eq!(numbers("1.500 Euro, 12. Mai, 3,5 %"), vec!["1500", "12", "35"]);
+        assert_eq!(numbers("1.500 Euro, 12. Mai, 3,5 %"), vec!["1500", "12", "3.5"]);
         assert_eq!(sentences("Am 12. Januar. Dann 1.500 Euro! Ok"), vec!["Am 12. Januar.", "Dann 1.500 Euro!", "Ok"]);
+    }
+
+    #[test]
+    fn decimal_numbers_keep_their_value_in_backing_check() {
+        assert_eq!(numbers("3,5 %"), vec!["3.5"]);
+        assert_eq!(numbers("3.5 %"), vec!["3.5"]);
+        assert_eq!(numbers("1,50 €"), vec!["1.5"], "nachlaufende Nullen sind wertgleich");
+        assert_eq!(numbers("1.234,56 €"), vec!["1234.56"]);
+        assert_eq!(numbers("1,234.56 €"), vec!["1234.56"]);
+        assert_eq!(numbers("1.500.000"), vec!["1500000"]);
+        assert!(!numbers_backed("35 %", &["3,5 %"]), "35 % ist nicht 3,5 %");
+        assert!(numbers_backed("3,5 %", &["Der Anteil liegt bei 3,5 %"]));
+        assert!(numbers_backed("3.5 %", &["Der Anteil liegt bei 3,5 %"]));
+        assert!(!numbers_backed("3,5 %", &["Der Anteil liegt bei 35 %"]));
     }
 
     #[test]

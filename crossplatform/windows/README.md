@@ -39,8 +39,8 @@ Im Datenordner liegen `config.json`, `data\recordings\` (der Verlauf: je Diktat 
    Energiesparmodus, bei gesperrter Sitzung, dunklem Bildschirm und im Ruhezustand geht das Mikrofon direkt nach dem
    Diktat zu (`src/power.rs`, wie macOS 5.5.6), damit Windows im Leerlauf in den Standby geht; eine laufende Aufnahme
    bricht das nie ab. Bluetooth-Mikrofone wählt Tell nie von selbst und hält sie nie offen.
-3. **Erkennung** mit Parakeet TDT 0.6B v3 über sherpa-onnx (Threads: physische Kerne, höchstens 8, `num-threads`
-   überschreibt). Lange Diktate werden schon während des Sprechens stückweise erkannt, nach dem Loslassen bleibt nur das
+3. **Erkennung** mit Parakeet Ultra (nachtrainiertes Parakeet TDT 0.6B v3, Lizenzhinweis `packaging/MODEL-NOTICE.txt`)
+   über sherpa-onnx (Threads: physische Kerne, höchstens 8, `num-threads` überschreibt). Lange Diktate werden schon während des Sprechens stückweise erkannt, nach dem Loslassen bleibt nur das
    letzte Stück. Hängt die Erkennung länger als 2 Minuten plus doppelte Aufnahmelänge, gibt Tell auf, lädt das Modell neu
    und das nächste Diktat läuft normal; die Aufnahme bleibt offen. Danach die Nachbearbeitung des Kerns (Platzhalter
    `{datum}`, `{uhrzeit}`, `{wochentag}` aus der Ortszeit). Der Text wird als `<id>.txt` gespeichert, bevor irgendetwas

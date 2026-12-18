@@ -35,8 +35,12 @@ extension FullKeyboardView {
         if stripOffer == .dictation {
             keyFeedback()
             typingLog?.ui("paste_dictation")
-            model.onPasteDictation?()
-            refreshStrip()
+            if activeNoticeSource == .lastDictation {
+                performActiveNoticeAction()
+            } else {
+                model.onPasteDictation?()
+                refreshStrip()
+            }
             return
         }
         let pasteboard = UIPasteboard.general

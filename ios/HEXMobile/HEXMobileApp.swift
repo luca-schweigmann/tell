@@ -9,7 +9,7 @@ struct HEXMobileApp: App {
     @State private var meetingRecorder = TellMeetingRecorder.shared
     @State private var openedFromKeyboard = Self.initialOpenedFromKeyboard
     @State private var showSetup = SettingsSnapshotFixture.showsSetupSheet
-    @State private var openPage: SettingsPage?
+    @State private var openPage: [TellSettingsDestination]?
     @State private var openSyncSheet = TellBuild13Fixture.current?.opensSyncSheet ?? false
     /// Counts the keyboard's Open Tell taps from the Tell key menu: each one shows Verlauf.
     @State private var homeRequests = 0
@@ -40,10 +40,8 @@ struct HEXMobileApp: App {
         // Wire TellMeetingRecorder synchronously so Lock-Screen StartMeetingIntent (Move 37 + Direct Move)
         // is immediately ready even on cold background audio activation.
         let recorder = TellMeetingRecorder.shared
+        // Wiring already recovers orphaned recordings before registering commands.
         recorder.wireSystemCommandBus()
-        // Immediately end any orphaned Meeting Live Activities / finalize leftover inflight.pcm
-        // from a prior crash so a stuck meeting can never survive app relaunch.
-        recorder.cleanupOrphanedStateOnLaunch()
         DictationController.shared.onWarmSessionChanged = { isWarm, expiresAt in
             recorder.updateWarmSessionState(isWarm: isWarm, expiresAt: expiresAt)
         }
@@ -121,14 +119,14 @@ struct HEXMobileApp: App {
                         showSetup = true
                     } else if case .translationSettings = request {
                         openedFromKeyboard = false
-                        openPage = .dictation
+                        openPage = [.advanced(atTranslation: true)]
                     } else if case .home = request {
                         openedFromKeyboard = false
                         showSetup = false
                         homeRequests += 1
                     } else if case .pasteSettings = request {
                         openedFromKeyboard = false
-                        openPage = .keyboard
+                        openPage = []
                         if let settingsURL = URL(string: UIApplication.openSettingsURLString) {
                             UIApplication.shared.open(settingsURL)
                         }
@@ -146,15 +144,16 @@ struct HEXMobileApp: App {
                         openedFromKeyboard = false
                         dictation.appMovedToBackground()
                     } else if phase == .active {
+                        // Ready audio before the history and meeting directory scans.
+                        dictation.endStaleLiveActivities()
+                        dictation.appBecameActive()
                         companion.drainKeyboardSpool()
                         Task.detached(priority: .utility) { DictationRecordings.shared.pruneKeptPartials() }
                         companion.restoreLockedMeetingsIfPossible()
-                        dictation.endStaleLiveActivities()
                         meetingRecorder.cleanupOrphanedStateOnLaunch()
                         if meetingRecorder.hasUnsavedMeeting {
                             Task { await meetingRecorder.retryUnsavedMeetings() }
                         }
-                        dictation.appBecameActive()
                         if !meetingRecorder.isMeetingActive {
                             companion.sync.autoSyncIfDue(companion: companion)
                         }

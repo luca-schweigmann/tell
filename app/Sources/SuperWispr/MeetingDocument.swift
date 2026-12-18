@@ -189,7 +189,7 @@ struct MeetingHeaderView: View {
             if meetings.videoState.isRecording { RecVideoBadge() }
             HStack(spacing: 12) {
                 MeetingLevelMeter(label: "Du", level: meetings.micLevel, warn: meetings.micHealth.isProblem, now: meetings.monotonic)
-                MeetingLevelMeter(label: "Call", level: meetings.systemLevel, warn: meetings.callSilent, now: meetings.monotonic)
+                MeetingLevelMeter(label: "Gegenüber", level: meetings.systemLevel, warn: meetings.callSilent, now: meetings.monotonic)
             }
             HStack(spacing: 6) {
                 let live = meetings.liveSignal && !meetings.finishing

@@ -3,13 +3,13 @@ import SwiftUI
 import TellClips
 import TellCore
 
-// MARK: - Share-Link über den eigenen clip-worker (D-012/D-013)
+// MARK: - Share-Link über den eigenen Video-Server (D-012/D-013)
 //
 // „Link erstellen“ exportiert den Ausschnitt (share.mp4) und lädt Video, Vorschaubild und meta.json in den eigenen
-// Worker. POINT und Kunde sehen den Knopf nie; selbst ein direkter Aufruf endet in `ClipUploader` vor dem ersten Request.
+// Video-Server. POINT und Kunde sehen den Knopf nie; selbst ein direkter Aufruf endet in `ClipUploader` vor dem ersten Request.
 // Jeder Fehler lässt den Clip lokal unverändert und bietet, wo es Sinn hat, „Erneut versuchen“.
 
-/// Wo die Worker-Zugangsdaten liegen (Schlüsselbund; Render und Selftest tauschen auf Speicher)
+/// Wo die Zugangsdaten des Video-Servers liegen (Schlüsselbund; Render und Selftest tauschen auf Speicher)
 @MainActor
 enum ClipWorkerAccess {
     static var credentials: any ClipWorkerCredentialStore = KeychainClipWorkerCredentials()
@@ -61,7 +61,7 @@ final class ClipLinkModel: ObservableObject {
         }
     }
 
-    /// Ausschnitt exportieren und hochladen. Ohne Worker: erst die Einrichtung, danach geht es von selbst weiter.
+    /// Ausschnitt exportieren und hochladen. Ohne Video-Server: erst die Einrichtung, danach geht es von selbst weiter.
     func create(_ pkg: ClipPackage, store: ClipStore) {
         guard pkg.allows(.cloudLink), !isWorking else { return }
         guard let config = ClipWorkerAccess.credentials.load() else {
@@ -94,7 +94,8 @@ final class ClipLinkModel: ObservableObject {
             } catch is CancellationError {
                 settleCancelled(pkg)
             } catch let e as ClipShareError {
-                state = .failed(message: e.description, canRetry: e.canRetry, tokenProblem: e == .unauthorized || e == .notConfigured)
+                state = .failed(message: Self.message(for: e), canRetry: e.canRetry,
+                                 tokenProblem: e == .unauthorized || e == .notConfigured)
                 pendingLink = pkg.shareLink().flatMap { $0.state == .pending ? $0 : nil }
             } catch {
                 // auch ein Export, der wegen des Abbruchs mit eigenem Fehler endet, gilt als ruhiger Abbruch
@@ -102,7 +103,7 @@ final class ClipLinkModel: ObservableObject {
                     settleCancelled(pkg)
                     return
                 }
-                state = .failed(message: "Export fehlgeschlagen: \(error). Das Video bleibt lokal.", canRetry: true, tokenProblem: false)
+                state = .failed(message: "Export hat nicht geklappt. Das Video bleibt lokal.", canRetry: true, tokenProblem: false)
                 pendingLink = pkg.shareLink().flatMap { $0.state == .pending ? $0 : nil }
             }
         }
@@ -142,7 +143,7 @@ final class ClipLinkModel: ObservableObject {
                 state = .idle
             } catch {
                 state = previous
-                revokeError = "Widerruf hat nicht geklappt: \(error) \(live != nil ? "Der Link ist noch aktiv." : "Erneut widerrufen.")"
+                revokeError = "Widerruf hat nicht geklappt. \(live != nil ? "Der Link ist noch aktiv." : "Bitte erneut widerrufen.")"
             }
         }
     }
@@ -155,6 +156,33 @@ final class ClipLinkModel: ObservableObject {
         Task {
             try? await Task.sleep(for: .seconds(1.6))
             copied = false
+        }
+    }
+
+    /// Ruhige Meldung für die Oberfläche: „Video-Server“ und „Zugangsschlüssel“ statt roher Fehlertexte.
+    static func message(for error: ClipShareError) -> String {
+        let keep = "Das Video bleibt lokal."
+        switch error {
+        case .privacyLocalOnly(let reason): return "\(reason) Kein Upload."
+        case .notConfigured: return "Kein Video-Server eingerichtet. Adresse und Zugangsschlüssel eintragen, dann erneut teilen."
+        case .insecureWorker: return "Der Video-Server braucht eine https-Adresse. \(keep)"
+        case .missingFile(let name): return "\(name) fehlt im Video-Paket. \(keep)"
+        case .linkNotSaved(_): return "Link-Status ließ sich nicht sichern. Kein Link ist aktiv. \(keep)"
+        case .metaTooLarge(_): return "Metadaten sind zu groß. \(keep)"
+        case .unauthorized: return "Zugangsschlüssel passt nicht zum Video-Server. Zugangsschlüssel prüfen und erneut versuchen. \(keep)"
+        case .rejectedByWorker: return "Der Video-Server lehnt dieses Video ab (Schutzprofil). \(keep)"
+        case .tooLarge: return "Der Video-Server nimmt so große Daten nicht an. \(keep)"
+        case .quotaExceeded: return "Tageslimit des Video-Servers erreicht. Morgen erneut versuchen. \(keep)"
+        case .gone: return "Upload-Sitzung ist abgelaufen oder wurde widerrufen. Bitte erneut teilen. \(keep)"
+        case .badRequest(let code): return "Der Video-Server versteht die Anfrage nicht (\(code)). \(keep)"
+        case .server(let status): return "Der Video-Server meldet einen Fehler (\(status)). Gleich noch einmal versuchen. \(keep)"
+        case .offline: return "Keine Verbindung zum Video-Server. Erneut versuchen, sobald du online bist. \(keep)"
+        case .timeout: return "Der Video-Server antwortet nicht rechtzeitig. Erneut versuchen. \(keep)"
+        case .network: return "Upload abgebrochen. \(keep)"
+        case .badResponse: return "Unerwartete Antwort vom Video-Server. \(keep)"
+        case .otherWorker(let host): return "Der Link liegt auf \(host), eingerichtet ist ein anderer Video-Server."
+        case .linkUnreadable(_): return "Die Link-Datei des Videos ist nicht lesbar. Tell widerruft oder ersetzt keinen Link, den es nicht sicher lesen kann. Im Video-Server prüfen. \(keep)"
+        case .exportMismatch: return "Export passt nicht zum Video. Bitte erneut teilen."
         }
     }
 
@@ -184,7 +212,8 @@ struct ClipLinkButton: View {
         switch model.state {
         case .idle, .failed:
             Button(action: create) { Label("Link erstellen", systemImage: "link") }
-                .help("Eigenen Clip-Worker: Video, Vorschaubild, Kapitel und Transkript, widerrufbar mit einem Klick")
+                .buttonStyle(TellSecondaryButtonStyle())
+                .help("Eigenen Video-Server nutzen: Video, Vorschaubild, Kapitel und Transkript, widerrufbar mit einem Klick")
         case .working(let text):
             HStack(spacing: DS.Clip.gap) {
                 Label(text, systemImage: "icloud.and.arrow.up")
@@ -192,7 +221,8 @@ struct ClipLinkButton: View {
                     .foregroundStyle(.secondary)
                 if model.uploadTask != nil {
                     Button("Abbrechen", action: model.cancel)
-                        .help("Bricht das Teilen ab. Schon Hochgeladenes wird im eigenen Worker gelöscht, das Video bleibt hier.")
+                        .buttonStyle(TellSecondaryButtonStyle(height: DS.Clip.iconButtonSize - 4))
+                        .help("Bricht das Teilen ab. Schon Hochgeladenes wird im eigenen Video-Server gelöscht, das Video bleibt hier.")
                 }
             }
         case .live:
@@ -222,10 +252,12 @@ struct ClipLinkRow: View {
                     Button { model.copy(link) } label: {
                         Label(model.copied ? "Kopiert" : "Kopieren", systemImage: "doc.on.doc")
                     }
+                    .buttonStyle(TellSecondaryButtonStyle(height: DS.Clip.iconButtonSize - 4))
                     Button(role: .destructive, action: revoke) {
                         Label("Widerrufen", systemImage: "xmark.circle")
                     }
-                    .help("Löscht Video, Vorschaubild und Metadaten im eigenen Worker. Der Link ist sofort tot, das Video bleibt hier.")
+                    .buttonStyle(TellSecondaryButtonStyle(height: DS.Clip.iconButtonSize - 4))
+                    .help("Löscht Video, Vorschaubild und Metadaten im eigenen Video-Server. Der Link ist sofort tot, das Video bleibt hier.")
                 }
                 .padding(.horizontal, DS.Clip.gap)
                 .padding(.vertical, DS.Clip.rowPadding)
@@ -242,14 +274,17 @@ struct ClipLinkRow: View {
                         .fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: DS.Clip.gap)
                     if tokenProblem {
-                        Button("Worker ändern") { model.showSetup = true }
+                        Button("Video-Server ändern") { model.showSetup = true }
+                            .buttonStyle(TellSecondaryButtonStyle(height: DS.Clip.iconButtonSize - 4))
                     }
                     if canRetry {
                         Button(action: retry) { Label("Erneut versuchen", systemImage: "arrow.clockwise") }
+                            .buttonStyle(TellSecondaryButtonStyle(height: DS.Clip.iconButtonSize - 4))
                     }
                     if model.pendingLink != nil {
                         Button(role: .destructive, action: revoke) { Label("Widerrufen", systemImage: "xmark.circle") }
-                            .help("Löscht alles, was vom abgebrochenen Upload im eigenen Worker liegen könnte.")
+                            .buttonStyle(TellSecondaryButtonStyle(height: DS.Clip.iconButtonSize - 4))
+                            .help("Löscht alles, was vom abgebrochenen Upload im eigenen Video-Server liegen könnte.")
                     }
                 }
                 .padding(.horizontal, DS.Clip.gap)
@@ -266,8 +301,8 @@ struct ClipLinkRow: View {
     }
 }
 
-/// Einmal einrichten: Adresse des eigenen Workers und Upload-Token (landet im Schlüsselbund dieses Macs).
-/// „Verbindung testen“ prüft Adresse und Token mit einem Request, der nichts speichert oder löscht (`testConnection`).
+/// Einmal einrichten: Adresse des eigenen Video-Servers und Zugangsschlüssel (landet im Schlüsselbund dieses Macs).
+/// „Verbindung testen“ prüft Adresse und Zugangsschlüssel mit einem Request, der nichts speichert oder löscht (`testConnection`).
 struct ClipWorkerSetupView: View {
     var onSaved: () -> Void = {}
     var onCancel: () -> Void = {}
@@ -289,31 +324,35 @@ struct ClipWorkerSetupView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: DS.Clip.section) {
             VStack(alignment: .leading, spacing: DS.Clip.tight) {
-                Text("Eigener Clip-Worker").font(DS.Clip.title)
-                Text("Das Video liegt dann in deinem eigenen Cloudflare-Speicher. Adresse und Token bekommst du von deinem Clip-Worker.")
+                Text("Eigener Videoserver").font(DS.Clip.title)
+                Text("Das Video liegt dann in deinem eigenen Cloudflare-Speicher. Adresse und Zugangsschlüssel bekommst du von deinem Video-Server.")
                     .font(DS.Typo.rowSubtitle)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
             VStack(alignment: .leading, spacing: DS.Clip.gap) {
-                TextField("Adresse, z. B. clips.example.com", text: $address)
-                SecureField("Upload-Token", text: $token)
+                TextField("Adresse, z. B. clips.example.com", text: $address).tellField()
+                SecureField("Zugangsschlüssel", text: $token).tellField()
             }
-            .textFieldStyle(.roundedBorder)
             .onChange(of: address) { _, _ in test = nil }
             .onChange(of: token) { _, _ in test = nil }
             VStack(alignment: .leading, spacing: DS.Clip.gap) {
                 Button(action: runTest) { Label("Verbindung testen", systemImage: "antenna.radiowaves.left.and.right") }
+                    .buttonStyle(TellSecondaryButtonStyle())
                     .disabled(address.isEmpty || token.isEmpty || testing)
-                    .help("Ein Request an deinen Worker mit dem Token. Es wird nichts gespeichert oder gelöscht.")
+                    .help("Ein Request an deinen Video-Server mit dem Zugangsschlüssel. Es wird nichts gespeichert oder gelöscht.")
                 status
             }
-            HStack {
+            HStack(spacing: DS.Clip.gap) {
                 Spacer()
                 Button("Abbrechen", action: onCancel)
+                    .buttonStyle(TellSecondaryButtonStyle(height: 30))
+                    .fixedSize()
                 Button("Sichern und teilen", action: save)
+                    .buttonStyle(TellPrimaryButtonStyle())
                     .keyboardShortcut(.defaultAction)
                     .disabled(address.isEmpty || token.isEmpty)
+                    .fixedSize()
             }
         }
         .lineLimit(nil)   // die Knopfzeile, an der das Fenster hängt, vererbt sonst „eine Zeile“ und schneidet den Text ab
@@ -338,7 +377,7 @@ struct ClipWorkerSetupView: View {
             }
             .font(DS.Typo.rowSubtitle)
         } else {
-            Text("Das Token liegt nur im Schlüsselbund dieses Macs.").font(DS.Typo.rowSubtitle).foregroundStyle(.secondary)
+            Text("Der Zugangsschlüssel liegt nur im Schlüsselbund dieses Macs.").font(DS.Typo.rowSubtitle).foregroundStyle(.secondary)
         }
     }
 
@@ -358,11 +397,11 @@ struct ClipWorkerSetupView: View {
 
     private func save() {
         guard let config = ClipWorkerConfig(base: address, token: token) else {
-            error = "Nur https-Adressen, Token darf nicht leer sein."
+            error = "Nur https-Adressen, Zugangsschlüssel darf nicht leer sein."
             return
         }
         guard ClipWorkerAccess.credentials.save(config) else {
-            error = "Schlüsselbund nimmt das Token nicht an."
+            error = "Schlüsselbund nimmt den Zugangsschlüssel nicht an."
             return
         }
         error = nil

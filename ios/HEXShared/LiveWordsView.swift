@@ -40,6 +40,7 @@ final class LiveWordsView: UIView {
     /// Characters of `text` dropped from the top, whole lines that left the box.
     private var dropped = 0
     private var scrolled: CGFloat = 0
+    private var lastLayoutSize = CGSize.zero
     private var trimWork: DispatchWorkItem?
     /// Changes with every new layout, so a trim begun before it never lands after it.
     private var generation = 0
@@ -47,7 +48,7 @@ final class LiveWordsView: UIView {
     private var updates = 0
     private var updateTime: CFTimeInterval = 0
     private var slowestUpdate: CFTimeInterval = 0
-    private let reduceMotion = UIAccessibility.isReduceMotionEnabled
+    private var reduceMotion: Bool { UIAccessibility.isReduceMotionEnabled }
 
     var lineHeight: CGFloat { (font.lineHeight * 1.08).rounded(.up) }
 
@@ -104,7 +105,10 @@ final class LiveWordsView: UIView {
         scroller.bounds.size = bounds.size
         scroller.center = CGPoint(x: bounds.midX, y: bounds.midY)
         CATransaction.commit()
-        if canvas.bounds.width != bounds.width { relayout(animated: false) }
+        if lastLayoutSize != bounds.size {
+            lastLayoutSize = bounds.size
+            relayout(animated: false)
+        }
     }
 
     /// Draws the words as they are now. Animated: the change cross-fades, and the block moves
@@ -145,7 +149,7 @@ final class LiveWordsView: UIView {
     }
 
     private func attributedWords() -> NSAttributedString {
-        let shown = Array(text).dropFirst(dropped)
+        let shown = text.dropFirst(dropped)
         let paragraph = NSMutableParagraphStyle()
         paragraph.minimumLineHeight = lineHeight
         paragraph.maximumLineHeight = lineHeight
@@ -156,7 +160,7 @@ final class LiveWordsView: UIView {
         }
         let ink = max(0, min(shown.count, settled - dropped))
         let result = NSMutableAttributedString(string: String(shown.prefix(ink)), attributes: base.merging([.foregroundColor: palette.textBase]) { $1 })
-        result.append(NSAttributedString(string: String(shown.dropFirst(ink)), attributes: base.merging([.foregroundColor: palette.textMuted]) { $1 }))
+        result.append(NSAttributedString(string: String(shown.dropFirst(ink)), attributes: base.merging([.foregroundColor: palette.textBase.withAlphaComponent(0.72)]) { $1 }))
         return result
     }
 

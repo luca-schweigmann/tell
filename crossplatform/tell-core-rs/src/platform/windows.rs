@@ -4,6 +4,7 @@
 //! getestet; die Win32-Aufrufe stehen unter `cfg(windows)` und werden per `cargo check --target x86_64-pc-windows-gnu` geprüft.
 
 use super::chord::{is_modifier, Chord, ChordMatcher, KeyEvent};
+use super::hotkey::TriggerId;
 
 /// Windows-Tastencode (VK) für einen Normalnamen (`leftctrl`, `a`, `f5`, `space` …)
 pub fn vk_for(name: &str) -> Option<u16> {
@@ -160,7 +161,8 @@ pub fn is_altgr_shadow_ctrl(vk: u32, scan: u32) -> bool {
 }
 
 /// Eine allein gehaltene Alt- oder Windows-Taste öffnet beim Loslassen Menüleiste bzw. Startmenü. Liegt die Diktat-Taste
-/// nur auf solchen Tasten, schickt der Hook beim Drücken eine wirkungslose Maskentaste hinterher.
+/// nur auf solchen Tasten, schickt der Hook direkt vor dem Loslassen eine wirkungslose Maskentaste. Beim Drücken reicht nicht:
+/// auf Layouts ohne AltGr (US) öffnete die Menüleiste trotzdem und schluckte den ersten Buchstaben des Diktats.
 pub fn needs_menu_mask(chord: &Chord) -> bool {
     chord.is_modifier_only() && chord.tokens().iter().any(|t| t.ends_with("alt") || t.ends_with("super"))
 }
@@ -190,11 +192,12 @@ pub struct TalkKey {
     engaged: bool,
     locked: bool,
     since_ms: u32,
+    unmasked: bool,
 }
 
 impl TalkKey {
     pub fn new(chord: Chord) -> Self {
-        Self { matcher: ChordMatcher::new(chord.clone()), chord, engaged: false, locked: false, since_ms: 0 }
+        Self { matcher: ChordMatcher::new(chord.clone()), chord, engaged: false, locked: false, since_ms: 0, unmasked: false }
     }
 
     pub fn chord(&self) -> &Chord {
@@ -203,6 +206,13 @@ impl TalkKey {
 
     fn owns(&self, key: &str) -> bool {
         self.chord.tokens().iter().any(|t| t == key || (is_modifier(t) && (key == format!("left{t}") || key == format!("right{t}"))))
+    }
+
+    /// Gehört vor dieses Ereignis die Maskentaste? Nur beim Loslassen der eigenen Alt-/Windows-Taste und nur, wenn sie seit dem
+    /// letzten Mal ein Diktat ausgelöst hat: ein bloßes Alt öffnet die Menüleiste weiterhin.
+    pub fn mask_before(&mut self, ev: &KeyEvent) -> bool {
+        let opens_menu = ev.key.ends_with("alt") || ev.key.ends_with("super");
+        !ev.down && opens_menu && self.owns(&ev.key) && std::mem::take(&mut self.unmasked)
     }
 
     /// `now_ms` ist die Zeit des Ereignisses (Millisekunden, darf überlaufen).
@@ -221,6 +231,7 @@ impl TalkKey {
         if !self.engaged {
             if change == Some(true) {
                 self.engaged = true;
+                self.unmasked = needs_menu_mask(&self.chord);
                 self.since_ms = now_ms;
                 return Some(TalkEvent::Pressed);
             }
@@ -274,11 +285,83 @@ pub fn plan_keystrokes(text: &str) -> Vec<Stroke> {
 }
 
 /// Wandelt ein `TalkEvent` in ein `HotkeyEvent`, das den Abbruch selbst in der Warteschlange mitträgt.
-pub fn to_hotkey_event(trigger: crate::platform::hotkey::TriggerId, event: TalkEvent) -> crate::platform::hotkey::HotkeyEvent {
+pub fn to_hotkey_event(trigger: TriggerId, event: TalkEvent) -> crate::platform::hotkey::HotkeyEvent {
     crate::platform::hotkey::HotkeyEvent {
         trigger,
         pressed: event == TalkEvent::Pressed,
         cancelled: event == TalkEvent::Cancelled,
+    }
+}
+
+/// Angereichertes Windows-Tastenereignis: jedes Drücken bekommt im Hook eine monoton steigende `recording_id`, und
+/// Loslassen/Abbruch tragen genau die Kennung ihres Drucks. Vordergrundfenster und Hook-Zeitstempel werden direkt beim
+/// Auslösen erfasst, nicht erst verspätet beim Abholen im Hotkey-Thread.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowsHotkeyEvent {
+    pub trigger: TriggerId,
+    pub recording_id: u64,
+    pub pressed: bool,
+    pub cancelled: bool,
+    /// HWND (als Zahl) im Vordergrund beim Drücken
+    pub foreground: Option<isize>,
+    /// Zeitstempel aus KBDLLHOOKSTRUCT/MSLLHOOKSTRUCT (`time`, Millisekunden seit Systemstart, darf überlaufen)
+    pub time_ms: u32,
+}
+
+impl WindowsHotkeyEvent {
+    /// Kombination `(trigger_id, recording_id)`, an die Start, Release und Cancel gebunden werden
+    pub fn binding(&self) -> (TriggerId, u64) {
+        (self.trigger, self.recording_id)
+    }
+}
+
+/// Ein registrierter Windows-Auslöser: `TalkKey` plus Bindung an die monotone Aufnahme-Kennung. Ein verspätetes
+/// Loslassen/Abbruch eines älteren Drucks trägt dessen alte Kennung und kann so nie die nächste Aufnahme treffen.
+pub struct TriggerKey {
+    trigger: TriggerId,
+    key: TalkKey,
+    recording_id: Option<u64>,
+}
+
+impl TriggerKey {
+    pub fn new(trigger: TriggerId, chord: Chord) -> Self {
+        Self { trigger, key: TalkKey::new(chord), recording_id: None }
+    }
+
+    pub fn trigger(&self) -> TriggerId {
+        self.trigger
+    }
+
+    pub fn chord(&self) -> &Chord {
+        self.key.chord()
+    }
+
+    pub fn mask_before(&mut self, ev: &KeyEvent) -> bool {
+        self.key.mask_before(ev)
+    }
+
+    /// `next_id` ist der globale, monotone Zähler (0 = noch keine Aufnahme). `foreground` wird beim Drücken übernommen.
+    pub fn feed(&mut self, ev: &KeyEvent, now_ms: u32, next_id: &mut u64, foreground: Option<isize>) -> Option<WindowsHotkeyEvent> {
+        let talk = self.key.feed(ev, now_ms)?;
+        let recording_id = match talk {
+            TalkEvent::Pressed => {
+                *next_id = next_id.wrapping_add(1);
+                if *next_id == 0 {
+                    *next_id = 1; // 0 bleibt für „keine Kennung“
+                }
+                self.recording_id = Some(*next_id);
+                *next_id
+            }
+            TalkEvent::Released | TalkEvent::Cancelled => self.recording_id.take().unwrap_or(0),
+        };
+        Some(WindowsHotkeyEvent {
+            trigger: self.trigger,
+            recording_id,
+            pressed: talk == TalkEvent::Pressed,
+            cancelled: talk == TalkEvent::Cancelled,
+            foreground: if talk == TalkEvent::Pressed { foreground } else { None },
+            time_ms: now_ms,
+        })
     }
 }
 
@@ -297,8 +380,9 @@ mod win {
         SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, VK_RETURN, VK_SHIFT,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CallNextHookEx, GetMessageW, PeekMessageW, PostThreadMessageW, SetWindowsHookExW, UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT, LLKHF_INJECTED,
-        LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
+        CallNextHookEx, GetForegroundWindow, GetMessageW, PeekMessageW, PostThreadMessageW, SetWindowsHookExW, UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT,
+        LLKHF_INJECTED, LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN,
+        WM_SYSKEYUP,
     };
 
     /// Thread-Nachrichten an den Hook-Thread: Maus-Hook an/aus (nur solange ein Auslöser eine Maustaste nutzt)
@@ -357,9 +441,18 @@ mod win {
 
     // MARK: Tastatur-Hook
 
+    fn foreground_window() -> Option<isize> {
+        // SAFETY: reine Abfrage des Vordergrundfensters; 0 bedeutet kein Fenster (z. B. Sperrbildschirm).
+        let hwnd = unsafe { GetForegroundWindow() } as isize;
+        (hwnd != 0).then_some(hwnd)
+    }
+
     struct HookState {
-        keys: Vec<(TriggerId, TalkKey)>,
-        tx: Sender<HotkeyEvent>,
+        keys: Vec<TriggerKey>,
+        /// Nur im vollständigen Modus offen; der Tray-Modus nutzt ausschließlich `win_tx` (kein zweiter, ungenutzter Kanal).
+        tx: Option<Sender<HotkeyEvent>>,
+        win_tx: Sender<WindowsHotkeyEvent>,
+        next_recording_id: u64,
         mouse: MouseSwallow,
     }
 
@@ -382,12 +475,20 @@ mod win {
                 if let Ok(mut guard) = state().lock() {
                     if let Some(st) = guard.as_mut() {
                         let ev = KeyEvent { key: name, down };
-                        for (id, key) in st.keys.iter_mut() {
-                            let Some(event) = key.feed(&ev, info.time) else { continue };
-                            let he = to_hotkey_event(*id, event);
-                            mask |= he.pressed && needs_menu_mask(key.chord());
-                            let _ = st.tx.send(he);
+                        let mut next = st.next_recording_id;
+                        for key in st.keys.iter_mut() {
+                            mask |= key.mask_before(&ev);
+                            // Vordergrundfenster genau im Hook-Auslöser erfassen, nicht erst beim späteren Abholen.
+                            let Some(mut event) = key.feed(&ev, info.time, &mut next, None) else { continue };
+                            if event.pressed {
+                                event.foreground = foreground_window();
+                            }
+                            if let Some(tx) = &st.tx {
+                                let _ = tx.send(HotkeyEvent { trigger: event.trigger, pressed: event.pressed, cancelled: event.cancelled });
+                            }
+                            let _ = st.win_tx.send(event);
                         }
+                        st.next_recording_id = next;
                     }
                 }
                 if mask {
@@ -412,12 +513,20 @@ mod win {
                         if let Some(st) = guard.as_mut() {
                             let ev = KeyEvent { key: name.to_string(), down };
                             let mut pressed = false;
+                            let mut next = st.next_recording_id;
                             // Nur Auslöser mit Maustaste hören Mausereignisse: ein Klick bricht kein AltGr-Diktat ab.
-                            for (id, key) in st.keys.iter_mut().filter(|(_, k)| k.chord().uses_mouse()) {
-                                let Some(event) = key.feed(&ev, info.time) else { continue };
-                                pressed |= event == TalkEvent::Pressed;
-                                let _ = st.tx.send(to_hotkey_event(*id, event));
+                            for key in st.keys.iter_mut().filter(|k| k.chord().uses_mouse()) {
+                                let Some(mut event) = key.feed(&ev, info.time, &mut next, None) else { continue };
+                                if event.pressed {
+                                    event.foreground = foreground_window();
+                                }
+                                pressed |= event.pressed;
+                                if let Some(tx) = &st.tx {
+                                    let _ = tx.send(HotkeyEvent { trigger: event.trigger, pressed: event.pressed, cancelled: event.cancelled });
+                                }
+                                let _ = st.win_tx.send(event);
                             }
+                            st.next_recording_id = next;
                             swallow = st.mouse.on_event(name, down, pressed);
                         }
                     }
@@ -439,22 +548,37 @@ mod win {
 
     pub struct WindowsHotkey {
         rx: Option<Receiver<HotkeyEvent>>,
+        win_rx: Option<Receiver<WindowsHotkeyEvent>>,
         thread_id: Option<u32>,
         join: Option<std::thread::JoinHandle<()>>,
+        legacy_events: bool,
     }
 
     impl WindowsHotkey {
         pub fn new() -> Self {
-            Self { rx: None, thread_id: None, join: None }
+            Self { rx: None, win_rx: None, thread_id: None, join: None, legacy_events: true }
+        }
+
+        /// Tray-Modus: nur der reichhaltige Ereigniskanal mit Bindung/Vordergrund/Zeitstempel wird angelegt; der
+        /// ungenutzte zweite Kanal bleibt geschlossen.
+        pub fn tray() -> Self {
+            Self { rx: None, win_rx: None, thread_id: None, join: None, legacy_events: false }
+        }
+
+        /// Angereicherte Ereignisse mit `(trigger_id, recording_id)`, Vordergrundfenster und Hook-Zeitstempel. Nur einmal abholbar.
+        pub fn trigger_events(&mut self) -> Option<Receiver<WindowsHotkeyEvent>> {
+            self.win_rx.take()
         }
 
         fn ensure_hook(&mut self) -> Result<(), HotkeyError> {
             if self.thread_id.is_some() {
                 return Ok(());
             }
-            let (tx, rx) = channel();
-            *state().lock().unwrap() = Some(HookState { keys: vec![], tx, mouse: MouseSwallow::default() });
-            self.rx = Some(rx);
+            let (tx, rx) = if self.legacy_events { let (tx, rx) = channel(); (Some(tx), Some(rx)) } else { (None, None) };
+            let (win_tx, win_rx) = channel();
+            *state().lock().unwrap() = Some(HookState { keys: vec![], tx, win_tx, next_recording_id: 0, mouse: MouseSwallow::default() });
+            self.rx = rx;
+            self.win_rx = Some(win_rx);
             let (ready_tx, ready_rx) = channel::<Result<u32, String>>();
             let join = std::thread::spawn(move || {
                 // SAFETY: Hook und Nachrichtenschleife leben in diesem Thread; `hook_proc` ist eine gültige HOOKPROC.
@@ -503,7 +627,7 @@ mod win {
         /// Maus-Hook nur, solange ein Auslöser eine Maustaste nutzt (jeder Mausklick läuft sonst unnötig durch Tell)
         fn sync_mouse_hook(&self) {
             let Some(id) = self.thread_id else { return };
-            let wanted = state().lock().unwrap().as_ref().is_some_and(|st| st.keys.iter().any(|(_, k)| k.chord().uses_mouse()));
+            let wanted = state().lock().unwrap().as_ref().is_some_and(|st| st.keys.iter().any(|k| k.chord().uses_mouse()));
             // SAFETY: Thread-Nachricht an den eigenen Hook-Thread; scheitert sie, bleibt der Zustand unverändert.
             unsafe {
                 PostThreadMessageW(id, if wanted { WM_MOUSE_HOOK_ON } else { WM_MOUSE_HOOK_OFF }, 0, 0);
@@ -529,8 +653,8 @@ mod win {
             self.ensure_hook()?;
             let mut guard = state().lock().unwrap();
             let st = guard.as_mut().expect("Hook-Zustand");
-            st.keys.retain(|(id, _)| *id != trigger);
-            st.keys.push((trigger, TalkKey::new(chord.clone())));
+            st.keys.retain(|k| k.trigger() != trigger);
+            st.keys.push(TriggerKey::new(trigger, chord.clone()));
             drop(guard);
             self.sync_mouse_hook();
             Ok(())
@@ -538,7 +662,7 @@ mod win {
 
         fn unregister(&mut self, trigger: TriggerId, _chord: &Chord) -> Result<(), HotkeyError> {
             if let Some(st) = state().lock().unwrap().as_mut() {
-                st.keys.retain(|(id, _)| *id != trigger);
+                st.keys.retain(|k| k.trigger() != trigger);
             }
             self.sync_mouse_hook();
             Ok(())
@@ -641,6 +765,29 @@ mod tests {
     }
 
     #[test]
+    fn menu_mask_comes_right_before_the_dictation_key_goes_up() {
+        let mut key = talk("rightalt");
+        let mut feed = |ev: KeyEvent, t| (key.mask_before(&ev), key.feed(&ev, t));
+        assert_eq!(feed(KeyEvent::down("rightalt"), 0), (false, Some(TalkEvent::Pressed)));
+        assert_eq!(feed(KeyEvent::down("rightalt"), 500), (false, None), "Tastenwiederholung");
+        assert_eq!(feed(KeyEvent::up("rightalt"), 900), (true, Some(TalkEvent::Released)));
+        assert_eq!(feed(KeyEvent::down("leftalt"), 1000), (false, None));
+        assert_eq!(feed(KeyEvent::up("leftalt"), 1100), (false, None), "das andere Alt öffnet Menüs wie immer");
+
+        // Strg zuerst losgelassen: die Maske gehört trotzdem vor das Alt; ein Alt ohne Diktat bleibt unberührt
+        let mut key = talk("ctrl+alt");
+        for ev in [KeyEvent::down("leftctrl"), KeyEvent::down("leftalt"), KeyEvent::up("leftctrl")] {
+            assert!(!key.mask_before(&ev));
+            key.feed(&ev, 0);
+        }
+        for expected in [true, false] {
+            assert_eq!(key.mask_before(&KeyEvent::up("leftalt")), expected);
+            key.feed(&KeyEvent::up("leftalt"), 10);
+            key.feed(&KeyEvent::down("leftalt"), 20);
+        }
+    }
+
+    #[test]
     fn altgr_plus_character_held_half_a_second_never_becomes_a_dictation() {
         let mut key = talk("rightalt");
         assert_eq!(key.feed(&KeyEvent::down("rightalt"), 1000), Some(TalkEvent::Pressed));
@@ -733,6 +880,43 @@ mod tests {
                 Stroke::Unit(0xDE00),
             ]
         );
+    }
+
+    #[test]
+    fn trigger_keys_bind_each_press_to_a_monotonic_recording_id_and_capture_the_target_at_press_time() {
+        let mut key = TriggerKey::new(TriggerId::Primary, Chord::parse("rightalt").unwrap());
+        let mut next = 0u64;
+        let press = key.feed(&KeyEvent::down("rightalt"), 1000, &mut next, Some(0x1234)).unwrap();
+        assert_eq!(press.binding(), (TriggerId::Primary, 1));
+        assert!(press.pressed && !press.cancelled);
+        assert_eq!((press.foreground, press.time_ms), (Some(0x1234), 1000), "Ziel und Zeit direkt am Trigger");
+        let cancel = key.feed(&KeyEvent::down("q"), 1050, &mut next, Some(0x9999)).unwrap();
+        assert_eq!(cancel.binding(), (TriggerId::Primary, 1), "Abbruch trägt dieselbe Kennung");
+        assert!(cancel.cancelled && cancel.foreground.is_none());
+        assert_eq!(cancel.time_ms, 1050);
+        // Nächster Druck (nach dem gesperrten AltGr+Q) bekommt eine höhere Kennung.
+        assert!(key.feed(&KeyEvent::up("q"), 1100, &mut next, None).is_none());
+        assert!(key.feed(&KeyEvent::up("rightalt"), 1150, &mut next, None).is_none());
+        let second = key.feed(&KeyEvent::down("rightalt"), 3000, &mut next, Some(0x5678)).unwrap();
+        assert_eq!(second.binding(), (TriggerId::Primary, 2));
+        assert_eq!((second.foreground, second.time_ms), (Some(0x5678), 3000));
+        let release = key.feed(&KeyEvent::up("rightalt"), 4000, &mut next, Some(0xffff)).unwrap();
+        assert_eq!(release.binding(), (TriggerId::Primary, 2));
+        assert!(!release.pressed && !release.cancelled && release.foreground.is_none());
+    }
+
+    #[test]
+    fn trigger_keys_with_a_main_key_only_emit_ids_for_pressed_released_pairs() {
+        let mut key = TriggerKey::new(TriggerId::Secondary, Chord::parse("ctrl+alt+space").unwrap());
+        let mut next = 0u64;
+        assert!(key.feed(&KeyEvent::down("leftctrl"), 0, &mut next, None).is_none());
+        assert!(key.feed(&KeyEvent::down("leftalt"), 10, &mut next, None).is_none());
+        let press = key.feed(&KeyEvent::down("space"), 20, &mut next, Some(42)).unwrap();
+        assert_eq!(press.binding(), (TriggerId::Secondary, 1));
+        assert!(key.feed(&KeyEvent::down("x"), 30, &mut next, None).is_none(), "fremde Taste beendet laufendes Diktat nicht");
+        let release = key.feed(&KeyEvent::up("space"), 500, &mut next, None).unwrap();
+        assert_eq!(release.binding(), (TriggerId::Secondary, 1));
+        assert!(!release.pressed && !release.cancelled);
     }
 
     #[test]

@@ -200,8 +200,13 @@ impl GlobalHotkey for HyprlandHotkey {
     }
 
     fn register(&mut self, trigger: TriggerId, chord: &Chord) -> Result<(), HotkeyError> {
-        for cmd in self.bind_commands(trigger, chord)? {
-            self.hyprctl(&cmd)?;
+        let [press, release] = self.bind_commands(trigger, chord)?;
+        self.hyprctl(&press)?;
+        if let Err(e) = self.hyprctl(&release) {
+            // Unvollständige Bindung nie stehen lassen: sonst käme „Drücken“ ohne „Loslassen“ an und die Aufnahme bliebe offen.
+            let (mods, key) = chord.to_hyprland()?;
+            let _ = self.hyprctl(&["keyword".into(), "unbind".into(), format!("{mods},{key}")]);
+            return Err(e);
         }
         Ok(())
     }
@@ -295,6 +300,22 @@ mod tests {
                 "hyprctl keyword unbind SHIFT_SUPER,d",
             ]
         );
+    }
+
+    #[test]
+    fn hyprland_release_bind_failure_rolls_back_the_press_binding() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let n = Arc::new(AtomicUsize::new(0));
+        let c = n.clone();
+        let r = Arc::new(ScriptedRunner::new(&["hyprctl"], move |_| {
+            let i = c.fetch_add(1, Ordering::SeqCst);
+            Ok(if i == 1 { CmdOutput::ok("error: bindr failed") } else { CmdOutput::ok("ok") })
+        }));
+        let mut h = HyprlandHotkey::new(r.clone(), "/usr/bin/tell", None);
+        assert!(h.register(TriggerId::Primary, &Chord::parse("super+shift+d").unwrap()).is_err());
+        let lines = r.lines();
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert!(lines[2].starts_with("hyprctl keyword unbind SHIFT_SUPER,d"), "Rückrollung: {lines:?}");
     }
 
     #[test]

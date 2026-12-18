@@ -59,7 +59,6 @@ fn terms_of(o: &Map<String, Value>) -> Vec<String> {
             a.iter()
                 .filter_map(Value::as_str)
                 .filter(|t| valid_term(t) && seen.insert(t.to_string()))
-                .take(MAX_TERMS)
                 .map(str::to_string)
                 .collect()
         })

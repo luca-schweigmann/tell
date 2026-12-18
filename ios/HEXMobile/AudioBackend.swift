@@ -54,6 +54,9 @@ protocol AudioManaging: AnyObject {
     func deactivateSession()
     /// Records from `microphone`'s input for this route (`MicrophoneRoute.capture`).
     func beginCapture(at url: URL, maxDuration: TimeInterval, microphone: MicrophoneChoice) throws -> any ActiveAudioCapture
+    /// The same, for a dictation Tell starts `lag` seconds after the touch on Dictate: a warm
+    /// microphone's recording then begins just before the touch (`AudioTapHub.heardSeconds`).
+    func beginCapture(at url: URL, maxDuration: TimeInterval, microphone: MicrophoneChoice, lag: TimeInterval) throws -> any ActiveAudioCapture
     /// Starts a continuous `AVAudioEngine` input tap for cold-start / resumed meeting capture
     /// using `MicrophoneRoute.categoryOptions` (`.mixWithOthers`, no `.duckOthers`).
     func startMeetingTap(
@@ -67,6 +70,15 @@ protocol AudioManaging: AnyObject {
     /// Zero-Friction cold start (1.0.2): readies what a tap needs without claiming the audio
     /// session, so other apps' music never notices; the tap then only activates it.
     func prepareColdCapture(microphone: MicrophoneChoice)
+    /// Whether Bluetooth is in play, or Tell can't tell. Never activates the audio session.
+    func mayInvolveBluetooth() -> Bool
+    /// Whether another app's music already plays from this iPhone through Bluetooth
+    /// headphones. They are here then, so nothing can be pulled over from another device.
+    /// Never activates the audio session.
+    func musicPlaysOverBluetoothHere() -> Bool
+    /// Whether another app plays audio right now (music, a podcast, a video). Read-only:
+    /// never sets the category or activates the session, so the music never stutters.
+    var isOtherAudioPlaying: Bool { get }
     /// Whether the microphone is already allowed, read without prompting: a tap then opens the
     /// capture in the same run-loop turn instead of awaiting `requestPermission()`.
     var hasRecordPermission: Bool { get }
@@ -74,6 +86,13 @@ protocol AudioManaging: AnyObject {
 
 extension AudioManaging {
     func prepareColdCapture(microphone: MicrophoneChoice) {}
+    func mayInvolveBluetooth() -> Bool { false }
+    func musicPlaysOverBluetoothHere() -> Bool { false }
+    var isOtherAudioPlaying: Bool { false }
+
+    func beginCapture(at url: URL, maxDuration: TimeInterval, microphone: MicrophoneChoice, lag: TimeInterval) throws -> any ActiveAudioCapture {
+        try beginCapture(at: url, maxDuration: maxDuration, microphone: microphone)
+    }
     var hasRecordPermission: Bool { false }
 
     var onKeepaliveAudioBuffer: (@Sendable (AVAudioPCMBuffer, AVAudioTime) -> Void)? {
@@ -250,16 +269,25 @@ final class SystemAudioManager: AudioManaging {
     private static let rebuildDelays: [Duration] = [
         .milliseconds(50), .milliseconds(200), .milliseconds(500), .seconds(1), .seconds(2), .seconds(4),
     ]
+    /// Build 36: 1024 frames at 48 kHz is ~21 ms instead of 4096 frames (~85 ms), so a warm
+    /// dictation starts and stops without a long hardware-buffer tail.
+    nonisolated static let hardwareTapBufferFrames: AVAudioFrameCount = 1_024
 
     private let session: any AudioSessionControlling
     private let voiceIsolation: VoiceIsolationSettings
     private let hub = AudioTapHub()
     private var engine: AVAudioEngine?
+    /// The node the engine's tap sits on: the microphone.
+    private var tappedNode: AVAudioNode?
     /// What the engine records from: a meeting's choice, or the keepalive's microphone (nil).
     private var engineMicrophone: MicrophoneChoice?
     private var holders: Set<Holder> = []
     private var dictationURL: URL?
     private var rebuild: Task<Void, Never>?
+    /// The explicit music state of the app's capture. The app's warm/stereo session
+    /// (`WarmHexKeyboardIntent`, `TellWarmControl`) always records with `.mixWithOthers`, so it
+    /// stays `.mixed` and never claims playback or interrupts another app.
+    private(set) var musicState: TellAudio.MusicState = .none
     nonisolated(unsafe) private var observers: [NSObjectProtocol] = []
 
     var onSystemEvent: ((AudioSystemEvent) -> Void)?
@@ -281,6 +309,9 @@ final class SystemAudioManager: AudioManaging {
         self.session = session
         self.voiceIsolation = voiceIsolation
         installNotifications()
+        #if DEBUG
+        DebugAudioInput.noteReady(.app)
+        #endif
     }
 
     deinit {
@@ -290,13 +321,19 @@ final class SystemAudioManager: AudioManaging {
     }
 
     var hasRecordPermission: Bool {
-        AVAudioApplication.shared.recordPermission == .granted
+        #if DEBUG
+        if DebugAudioInput.isOn { return true }
+        #endif
+        return AVAudioApplication.shared.recordPermission == .granted
     }
 
     func requestPermission() async -> Bool {
+        #if DEBUG
+        if DebugAudioInput.isOn { return true }
+        #endif
         // Never the variant with a block: written here it would inherit the main actor, and iOS may
         // call it on another thread.
-        await AVAudioApplication.requestRecordPermission()
+        return await AVAudioApplication.requestRecordPermission()
     }
 
     func startKeepalive() throws {
@@ -338,7 +375,13 @@ final class SystemAudioManager: AudioManaging {
     func deactivateSession() {
         release(.warm)
         guard holders.isEmpty else { return }
-        try? session.setActive(false, options: .notifyOthersOnDeactivation)
+        musicState = .none
+        do {
+            try session.setActive(false, options: .notifyOthersOnDeactivation)
+        } catch {
+            try? session.setActive(false, options: [])
+            KeyboardProbeLog.shared.write("app audio deactivation failed: \((error as NSError).code)")
+        }
         KeyboardProbeLog.shared.write(
             "\(TellAudioRoute.current().line("app-deactivate")) otherAudio=\(session.isOtherAudioPlaying)"
         )
@@ -364,6 +407,9 @@ final class SystemAudioManager: AudioManaging {
         // format, and installTap raises an Objective-C exception Swift can't catch, so build a
         // fresh engine for the current route and tap with the format the hardware reports.
         let engine = AVAudioEngine()
+        #if DEBUG
+        if DebugAudioInput.isOn { return try startEngine(engine, playingInto: microphone) }
+        #endif
         let input = engine.inputNode
         let format = input.inputFormat(forBus: 0)
         guard format.sampleRate > 0, format.channelCount > 0,
@@ -374,7 +420,7 @@ final class SystemAudioManager: AudioManaging {
 
         hub.prepare(sampleRate: format.sampleRate)
         let hub = hub
-        Self.installHardwareTap(on: input, bufferSize: 4_096, format: format) { buffer, time in
+        Self.installHardwareTap(on: input, bufferSize: Self.hardwareTapBufferFrames, format: format) { buffer, time in
             hub.receive(buffer, time)
         }
         let outputFormat = engine.outputNode.outputFormat(forBus: 0)
@@ -385,6 +431,7 @@ final class SystemAudioManager: AudioManaging {
             engine.connect(mixer, to: engine.outputNode, format: nil)
         }
         self.engine = engine
+        tappedNode = input
         engineMicrophone = microphone
         engine.prepare()
         do {
@@ -397,11 +444,48 @@ final class SystemAudioManager: AudioManaging {
         KeyboardProbeLog.shared.write("engine start: sr=\(Int(format.sampleRate)) ch=\(format.channelCount)")
     }
 
+    #if DEBUG
+    /// `DebugAudioInput`'s file in the microphone's place: never touches the input node, so no
+    /// microphone opens, and stays silent on the speaker.
+    private func startEngine(_ engine: AVAudioEngine, playingInto microphone: MicrophoneChoice?) throws {
+        guard let url = DebugAudioInput.url, let file = try? AVAudioFile(forReading: url) else {
+            throw DebugAudioInput.Unreadable()
+        }
+        let format = file.processingFormat
+        hub.prepare(sampleRate: format.sampleRate)
+        let hub = hub
+        let player = AVAudioPlayerNode()
+        engine.attach(player)
+        Self.installHardwareTap(on: player, bufferSize: Self.hardwareTapBufferFrames, format: format) { hub.receive($0, $1) }
+        engine.mainMixerNode.outputVolume = 0
+        engine.connect(player, to: engine.mainMixerNode, format: format)
+        self.engine = engine
+        tappedNode = player
+        engineMicrophone = microphone
+        do {
+            try engine.start()
+        } catch {
+            stopEngine()
+            throw error
+        }
+        // Over and over: a warm session waits longer than the file lasts before a dictation starts.
+        guard let heard = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(file.length)),
+              (try? file.read(into: heard)) != nil else {
+            stopEngine()
+            throw DebugAudioInput.Unreadable()
+        }
+        player.scheduleBuffer(heard, at: nil, options: .loops)
+        player.play()
+        KeyboardProbeLog.shared.write("engine start: test audio file, no microphone")
+    }
+    #endif
+
     private func stopEngine() {
         hub.forgetPreRoll()
         guard let engine else { return }
         self.engine = nil
-        engine.inputNode.removeTap(onBus: 0)
+        tappedNode?.removeTap(onBus: 0)
+        tappedNode = nil
         engine.stop()
         engine.reset()
     }
@@ -456,7 +540,7 @@ final class SystemAudioManager: AudioManaging {
         return session.currentInputs.contains(wanted)
     }
 
-    private func beginWarmCapture(at url: URL, sampleRate: Double) throws -> any ActiveAudioCapture {
+    private func beginWarmCapture(at url: URL, sampleRate: Double, lag: TimeInterval = 0) throws -> any ActiveAudioCapture {
         let hub = hub
         let file = try WarmDictationFile(
             url: url,
@@ -466,7 +550,7 @@ final class SystemAudioManager: AudioManaging {
                 Task { @MainActor in self?.onUnexpectedCaptureEnd?(url, true) }
             }
         )
-        hub.start(file)
+        hub.start(file, lag: lag)
         holders.insert(.dictation)
         dictationURL = url
         return WarmCapture(url: url, file: file) { [weak self] in
@@ -480,15 +564,30 @@ final class SystemAudioManager: AudioManaging {
         maxDuration: TimeInterval,
         microphone: MicrophoneChoice
     ) throws -> any ActiveAudioCapture {
+        try beginCapture(at: url, maxDuration: maxDuration, microphone: microphone, lag: 0)
+    }
+
+    func beginCapture(
+        at url: URL,
+        maxDuration: TimeInterval,
+        microphone: MicrophoneChoice,
+        lag: TimeInterval
+    ) throws -> any ActiveAudioCapture {
         if holders.contains(.meeting), !isKeepaliveRunning {
             // Between two engines (AirPods in or out): the meeting's microphone comes first.
             try startEngine(recordingFrom: engineMicrophone)
             rebuild?.cancel()
         }
         if recordsAlready(from: microphone), let sampleRate = hub.sampleRate {
-            return try beginWarmCapture(at: url, sampleRate: sampleRate)
+            return try beginWarmCapture(at: url, sampleRate: sampleRate, lag: lag)
         }
         rebuild?.cancel()
+        #if DEBUG
+        if DebugAudioInput.isOn {
+            try startEngine(recordingFrom: microphone)
+            return try beginWarmCapture(at: url, sampleRate: hub.sampleRate ?? 48_000)
+        }
+        #endif
         stopEngine()
         try configureAudioSession(recordingFrom: microphone)
 
@@ -535,10 +634,8 @@ final class SystemAudioManager: AudioManaging {
     /// at its end. The hardware keeps its own rate: the recorder writes 16 kHz itself, and the
     /// keepalive taps whatever format the hardware reports.
     ///
-    /// Labs › Voice isolation is the one exception to `.measurement`: with it on the
-    /// session records in `.voiceChat` mode, whose voice processing lets Control Center's Mic
-    /// Mode offer Voice Isolation while Hex records. Off, the mode and every option are exactly
-    /// as before, so Hex records as it always has.
+    /// Always `.measurement`: `.voiceChat` put AirPods into call quality and ducked other audio
+    /// (D-020), so Build 36 never selects it even if an old build stored voice isolation on.
     ///
     /// The category is set only when it changes: on iOS 27 setting it again, even unchanged,
     /// while Hex is in the background asks iOS to interrupt others, which it refuses there
@@ -553,24 +650,44 @@ final class SystemAudioManager: AudioManaging {
         let input = choice.map { MicrophoneRoute.capture($0, from: inputs) } ?? MicrophoneRoute.keepalive(from: inputs)
         try? session.prefer(input)
         try session.setActive(true, options: [])
-        KeyboardProbeLog.shared.write(
-            "\(TellAudioRoute.current().line("app-activate")) choice=\(choice?.rawValue ?? "keepalive") pref=\(input?.name ?? "none") otherBefore=\(otherAudioBefore) otherAfter=\(session.isOtherAudioPlaying)"
-        )
+        // Build 36: activating with AirPods connected can bounce the input to hands-free HFP.
+        // Re-assert the chosen input (the iPhone's built-in mic for the warm session) after
+        // activation so music stays in full A2DP stereo and never drops to call quality.
+        let activeInputs = session.microphones
+        let activeInput = choice.map { MicrophoneRoute.capture($0, from: activeInputs) } ?? MicrophoneRoute.keepalive(from: activeInputs)
+        try? session.prefer(activeInput ?? input)
+        // All app captures mix with others; record that explicitly so nothing ever claims a
+        // playback interruption here, especially the warm/stereo session from the widgets.
+        musicState = TellAudio.musicState(for: session.categoryOptions)
+        // Keep diagnostic audio-server and disk I/O off the recorder's startup path.
+        if session is AVAudioSession {
+            DispatchQueue.global(qos: .utility).async {
+                let session = AVAudioSession.sharedInstance()
+                KeyboardProbeLog.shared.write(
+                    "\(TellAudioRoute.current(session).line("app-activate")) choice=\(choice?.rawValue ?? "keepalive") pref=\(input?.name ?? "none") otherBefore=\(otherAudioBefore) otherAfter=\(session.isOtherAudioPlaying)"
+                )
+            }
+        }
     }
 
     /// The category, mode and options a capture records with, set only when they change.
     /// Setting them never activates the session: other apps keep playing untouched until
     /// `setActive(true)`.
     private func applyCaptureCategory(recordingFrom choice: MicrophoneChoice?) throws {
+        // Warm readiness (`choice == nil`) and automatic/iOS dictation stay on the built-in mic
+        // in `.measurement` with A2DP allowed and no hands-free options, so Spotify/Music keeps
+        // playing in full stereo. Only an explicit Bluetooth microphone choice asks for HFP.
         let options = MicrophoneRoute.categoryOptions(allowingBluetooth: choice?.allowsBluetooth ?? false)
-        let mode: AVAudioSession.Mode = voiceIsolation.isEnabled ? .voiceChat : .measurement
-        // `.voiceChat` adds `.allowBluetoothHFP` itself, so comparing the raw
-        // options would see a change on every recording and set the category
-        // again — the TestFlight 129 background cannotInterruptOthers failure.
-        let implicit: AVAudioSession.CategoryOptions = mode == .voiceChat ? [.allowBluetoothHFP] : []
+        let mode: AVAudioSession.Mode = .measurement
         if session.category != .playAndRecord || session.mode != mode
-            || session.categoryOptions.subtracting(implicit) != options.subtracting(implicit) {
-            try session.setCategory(.playAndRecord, mode: mode, options: options)
+            || session.categoryOptions != options {
+            do {
+                try session.setCategory(.playAndRecord, mode: mode, options: options)
+            } catch {
+                // Build 45: only the explicit Bluetooth choice can get here with a fallback.
+                guard let fallback = MicrophoneRoute.fallbackOptions(options) else { throw error }
+                try session.setCategory(.playAndRecord, mode: mode, options: fallback)
+            }
         }
         // Hex #3292: keep key haptics & system sounds active while recording/warm.
         if let avSession = session as? AVAudioSession {
@@ -582,8 +699,16 @@ final class SystemAudioManager: AudioManaging {
     /// first dictation tens of milliseconds. Done here ahead, in the foreground and while
     /// nothing holds the session, so the tap is left with `setActive(true)` and the recorder.
     /// Never activates the session, so no orange dot and nothing ducked or paused.
+    ///
+    /// Build 42: skipped while another app plays audio. Even an unchanged-looking `setCategory`
+    /// beside running music made it stutter when Tell was opened; the tap then sets the
+    /// category itself (`configureAudioSession`).
     func prepareColdCapture(microphone: MicrophoneChoice) {
         guard holders.isEmpty, !isKeepaliveRunning else { return }
+        if session.isOtherAudioPlaying {
+            KeyboardProbeLog.shared.write("cold capture not prepared: other audio playing")
+            return
+        }
         let started = DispatchTime.now().uptimeNanoseconds
         do {
             try applyCaptureCategory(recordingFrom: microphone)
@@ -594,6 +719,41 @@ final class SystemAudioManager: AudioManaging {
         let micros = (DispatchTime.now().uptimeNanoseconds - started) / 1_000
         KeyboardProbeLog.shared.write("cold capture prepared in \(micros) µs (session stays inactive)")
     }
+
+    /// An open microphone can pull AirPods over from the Mac or iPad they play from. iOS lists
+    /// Bluetooth microphones only in a category that allows them, so that one is set for the look.
+    func mayInvolveBluetooth() -> Bool {
+        guard holders.isEmpty, !isKeepaliveRunning else { return false }
+        // An existing Bluetooth output already answers the question. Probing for an
+        // HFP input would temporarily change the category while music is playing.
+        // The caller still checks for local playback before starting readiness.
+        if session.playsOverBluetooth { return true }
+        // Build 42: never switch the category while another app plays audio, not even for a
+        // moment: that made the music stutter when Tell was opened. Only read the live route.
+        if session.isOtherAudioPlaying {
+            let ports = session.currentInputs.map(\.port)
+            return ports.contains(.bluetoothHFP) || ports.contains(.bluetoothLE)
+        }
+        defer { try? applyCaptureCategory(recordingFrom: nil) }
+        do {
+            try applyCaptureCategory(recordingFrom: .bluetooth)
+        } catch {
+            return true
+        }
+        let ports = session.microphones.map(\.port)
+        return ports.isEmpty || ports.contains(.bluetoothHFP) || ports.contains(.bluetoothLE)
+            || session.playsOverBluetooth
+    }
+
+    /// Music playing from this iPhone through Bluetooth means the headphones are already
+    /// here. The warm session records from the iPhone's microphone without hands-free and
+    /// mixes (`MicrophoneRoute.keepalive`), so the music keeps playing over A2DP through it.
+    func musicPlaysOverBluetoothHere() -> Bool {
+        guard holders.isEmpty, !isKeepaliveRunning else { return false }
+        return session.isOtherAudioPlaying && session.playsOverBluetooth
+    }
+
+    var isOtherAudioPlaying: Bool { session.isOtherAudioPlaying }
 
     /// Whether an `.oldDeviceUnavailable` route change actually removed an active input device.
     /// Disconnecting A2DP headphones while recording from the iPhone's built-in microphone leaves

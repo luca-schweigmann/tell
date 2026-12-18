@@ -46,7 +46,7 @@ pub fn defs() -> Vec<KeyDef> {
     vec![
         KeyDef { key: "avoid-bluetooth-mic", ty: ValueType::Bool, default: json!(true), description: "Bluetooth-Mikrofone nie automatisch wählen" },
         KeyDef { key: "pre-roll", ty: ValueType::Int { min: 0, max: 2000 }, default: json!(300), description: "Vorpuffer vor dem Tastendruck in ms; das Mikrofon bleibt dafür nach einem Diktat offen (Linux 10 min, Windows 60 s; 0 = aus)" },
-        KeyDef { key: "style", ty: ValueType::Enum { values: vec!["auto", "light", "raw"] }, default: json!("auto"), description: "Stilpräferenz (gespeichert; ändert die Nachbearbeitung im Rust-Kern noch nicht)" },
+        KeyDef { key: "style", ty: ValueType::Enum { values: vec!["auto", "light", "raw"] }, default: json!("auto"), description: "Nachbearbeitung: auto (voll), light (ohne Füllwort-/Schleifen-Löschung), raw (wörtlich)" },
         KeyDef { key: "auto-learn", ty: ValueType::Bool, default: json!(true), description: "Aus Korrekturen nach dem Einfügen lernen" },
         KeyDef { key: "hud-anchor", ty: ValueType::Enum { values: HUD_ANCHORS.to_vec() }, default: json!("topCenter"), description: "Ecke der Aufnahme-Anzeige" },
         KeyDef { key: "pill-style", ty: ValueType::Enum { values: PILL_STYLES.to_vec() }, default: json!("compact"), description: "Form der Aufnahme-Pille (compact 32 pt, sculpted 38 pt, ambient 40 pt mit Unterlicht)" },

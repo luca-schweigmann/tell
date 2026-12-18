@@ -8,6 +8,17 @@ final class KeyboardViewController: UIInputViewController {
     private let viewModel = KeyboardViewModel()
     private let localDictation = KeyboardLocalDictation()
     private var pollTimer: Timer?
+    private var levelTimer: Timer?
+    private var pollInterval: TimeInterval = 0
+    /// Gates `FullKeyboardView.syncSettings()` so settings and vocabulary are not re-read on
+    /// every poll tick.
+    private var settingsSyncGate = KeyboardSettingsSyncGate()
+    /// Gates the 4 Hz bridge poll's non-signal-critical settings/language reads to 3 s.
+    private var sideWorkGate = KeyboardSettingsSyncGate()
+    /// Cached Settings › Keyboard › Emoji key, read with the 3 s side work.
+    private var emojiKeySetting = true
+    /// A freshly mounted FullKeyboardView already ran its single `prepareForField()` pass.
+    private var fieldPreparedInMount = false
     private var snapshotSignal: KeyboardSignalObserver?
     private var lastRemountBucket = 0
     private var lastFullAccessReport: KeyboardFullAccessReport?
@@ -22,6 +33,8 @@ final class KeyboardViewController: UIInputViewController {
     private var heightConstraint: NSLayoutConstraint?
     /// The dictation bar's top edge, `barTopInset` below the keyboard's.
     private var barTopConstraint: NSLayoutConstraint?
+    /// Whether the last applied keyboard height was the collapsed recording mini bar.
+    private var appliedRecordingCollapsed = false
     /// A thin material under the surface, mounted only when iOS kept an earlier Hex keyboard on
     /// screen in this field (`KeyboardsOnScreen`): then Apple's keys may be under this one, and
     /// through the material they have no shapes. Otherwise Hex allocates no blur view and sits
@@ -46,14 +59,12 @@ final class KeyboardViewController: UIInputViewController {
         KeyboardViewController.lastKeyboardID += 1
         return KeyboardViewController.lastKeyboardID
     }()
+    private var presencePublication = KeyboardPresence.Publication()
     private let presenceInstanceID = UUID().uuidString
-    private var pollInterval: TimeInterval = 0
     private var didWarmLexicon = false
     /// Learn how I type: what becomes of each dictation Hex inserts.
     private let dictationEdits = DictationEditTracker()
     private lazy var documentTarget = DocumentProxyTextTarget { [weak self] in self?.textDocumentProxy }
-    /// Type as I speak: the live words in the field while recording.
-    private lazy var liveTyping = KeyboardLiveTyping(target: documentTarget)
     /// Record typing logs: the process's logger while the experiment is on.
     private var typingLog: TypingLogger?
     /// The field the current typing log session is for.
@@ -92,10 +103,15 @@ final class KeyboardViewController: UIInputViewController {
     }
     /// The dictation bar's selection ticks, as the full keyboard's.
     private lazy var barSelectionHaptics = UISelectionFeedbackGenerator()
+    private lazy var recordingHaptics = UIImpactFeedbackGenerator(style: .rigid)
+    private lazy var insertionHaptics = UINotificationFeedbackGenerator()
     /// The Hex key's last touch-down (wall clock), where a start's probe timeline begins.
     private var hexKeyPressedAt: TimeInterval?
     private var armedWarmJobID: String?
     private var armedWarmTimer: Task<Void, Never>?
+    /// The warm job this keyboard committed (confirmed), kept while Tell starts, records or
+    /// transcribes it so the route stays `.warm` instead of falling back to `.inKeyboard`.
+    private var warmDictationJobID: String?
     private var warmStartTimeline: WarmStartTimeline?
     /// What `scheduleLaunchWork` will still run once the keys are up.
     private var launchWork: [DispatchWorkItem] = []
@@ -137,18 +153,15 @@ final class KeyboardViewController: UIInputViewController {
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        bridge.recordKeyboardBuild(
-            version: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?",
-            build: Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "?"
-        )
         reportFullAccess(force: true)
         // Before any typing log or ASR engine choice starts: the keyboard may update before Tell is opened.
         TypingLogSettings().turnOffOnce()
         KeyboardParakeetSettings.normalizeRouteBIfNeeded()
         KeyboardLocalDictation.allowHapticsWhileRecording()
         _ = Self.hostLeaveObserver
+        // The first complete bridge sync belongs in viewWillAppear, once the
+        // document proxy is attached. It also recovers interrupted recordings.
         configureView()
-        syncFromBridge(animated: false)
     }
 
     override func viewWillAppear(_ animated: Bool) {
@@ -159,29 +172,54 @@ final class KeyboardViewController: UIInputViewController {
         // The keyboard may come back for another field: settle on where the dictation was last seen.
         dictationEdits.finish(nil)
         mountSurface()
-        fullKeyboard?.prepareForField()
+        if fullKeyboard != nil {
+            if !fieldPreparedInMount {
+                fullKeyboard?.prepareForField()
+            }
+            fieldPreparedInMount = false
+            settingsSyncGate.markSynced(at: Date().timeIntervalSince1970)
+        }
+        sideWorkGate.reset()
         isShown = true
         Self.onScreen.appeared(keyboardID, in: currentDocument)
         updateBackdrop()
         beginTypingLogSession(trigger: "appear")
+        // Reopening the keyboard: look for a held dictation/left recording now, not after
+        // the idle poll's 5 s cadence. The poll stays throttled afterwards.
+        if dictationAccess(now: Date().timeIntervalSince1970) {
+            localDictation.checkLeftRecordingsNow()
+        }
         syncFromBridge(animated: false)
         schedulePoll(force: true)
     }
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
+        // The extension is now connected to the host field and its system keyboard bar.
+        hasDictationKey = true
         // iOS holds back touches near the screen's side edges in a keyboard's window while it
         // waits to see whether they start a system gesture: on an iPhone they reached the keys
         // about 80 ms late (Record typing logs), so q, a, p, l, shift and delete lagged and
         // could land after the next key. Apple's own keyboard has no such delay.
         view.window?.gestureRecognizers?.forEach { $0.delaysTouchesBegan = false }
         fullKeyboard?.keyboardDidAppear()
+        if fullKeyboard == nil, allowsKeyHaptics { recordingHaptics.prepare() }
         fullKeyboard?.offerModelNotice()
         // Onboarding's practice tells Hex's keyboard on screen from another one, or iOS's
         // dictation, by these.
-        bridge.recordKeyboardShown(at: Date().timeIntervalSince1970, document: currentDocument, instanceID: presenceInstanceID)
+        publishPresence(force: true)
         scheduleLaunchWork()
+        _ = Self.reportBuild
     }
+
+    // Build metadata is diagnostic only. Publish once per extension process,
+    // after UIKit has presented the first keyboard.
+    private static let reportBuild: Void = {
+        KeyboardBridge().recordKeyboardBuild(
+            version: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?",
+            build: Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "?"
+        )
+    }()
 
     /// The work a keyboard needs only once its keys are up waits for its first frame
     /// (`KeyboardLaunchWork`): the text checker and lexicon, then, while memory allows, Apple
@@ -193,6 +231,11 @@ final class KeyboardViewController: UIInputViewController {
         let lexicon = DispatchWorkItem { [weak self] in
             guard let self, self.isShown else { return }
             self.warmFullKeyboardLexiconIfNeeded()
+            // Settings › Dictation › Speech model in keyboard: loads off the main thread.
+            // After a memory warning it loads nothing, and says so.
+            if self.hasFullAccess { KeyboardTranscription.warmUp(memoryWarned: self.memoryWarned) }
+            // Build 44: the job's disk reads happen here, not on the Hex key's touch-down.
+            if self.hasFullAccess, self.viewModel.route == .inKeyboard { self.localDictation.warmJobInputs() }
         }
         let optional = DispatchWorkItem { [weak self] in
             guard let self, self.isShown,
@@ -200,23 +243,23 @@ final class KeyboardViewController: UIInputViewController {
                       headroom: os_proc_available_memory(),
                       memoryWarned: self.memoryWarned
                   ) else { return }
+            self.prepareLocalDictationIfNeeded()
+            if self.autoStartPending, self.viewModel.route == .inKeyboard,
+               !self.localDictation.hasPreparedCapture {
+                self.autoStartPending = false
+            }
+            self.autoStartLocalIfPending()
             self.mayRunOptionalWork = true
             self.listDictationLanguagesIfNeeded()
             self.listTranslationLanguagesIfNeeded()
-            self.prepareLocalDictationIfNeeded()
         }
-        // After the optional work's turn: opening the microphone is the heaviest thing the
-        // keyboard does, and iOS gives up on a keyboard slow to draw.
-        let autoStart = DispatchWorkItem { [weak self] in
-            self?.autoStartDictationIfPending()
-            // Settings › Dictation › Speech model in keyboard: last, and it loads off the main thread.
-            // After a memory warning it loads nothing, and says so.
-            if let self, self.isShown, self.hasFullAccess { KeyboardParakeet.shared.warmUp(memoryWarned: self.memoryWarned) }
-        }
-        launchWork = [lexicon, optional, autoStart]
+        // `.warm` starts at once on the first frame; `.inKeyboard` starts as soon as the
+        // prepared capture page reports `.loaded` (`onCaptureReady`), with no fixed delay.
+        let warmAutoStart = DispatchWorkItem { [weak self] in self?.autoStartWarmIfPending() }
+        launchWork = [lexicon, optional, warmAutoStart]
         DispatchQueue.main.asyncAfter(deadline: .now() + KeyboardLaunchWork.afterFirstFrame, execute: lexicon)
         DispatchQueue.main.asyncAfter(deadline: .now() + KeyboardLaunchWork.optionalWorkDelay, execute: optional)
-        DispatchQueue.main.asyncAfter(deadline: .now() + KeyboardLaunchWork.autoStartDelay, execute: autoStart)
+        DispatchQueue.main.async(execute: warmAutoStart)
     }
 
     /// Settings › Keyboard › Auto-start for this appearance: Always, or When switching if you
@@ -229,23 +272,36 @@ final class KeyboardViewController: UIInputViewController {
         }
     }
 
-    /// Starts dictating as Dictate's tap would, only on the dictation bar, idle, and where it
-    /// dictates without leaving the field: a warm Hex session or in-keyboard dictation, never
-    /// anywhere else.
-    private func autoStartDictationIfPending() {
+    /// Whether Auto-start may begin now: on the dictation bar, idle, and in a field where
+    /// dictation works without leaving it.
+    private func autoStartAllowedNow() -> Bool {
+        wantsAutoStart() && fullKeyboard == nil && barEmojiPanel == nil && viewModel.hasFullAccess
+            && viewModel.stagePhase == .idle
+            && !KeyboardFieldRouting.route(for: textDocumentProxy.keyboardType).field.isNumberPad
+    }
+
+    /// `.warm` Auto-start on the first frame, with no fixed delay.
+    private func autoStartWarmIfPending() {
         guard autoStartPending, isShown else { return }
+        if viewModel.route == .inKeyboard { return }
         autoStartPending = false
-        guard wantsAutoStart(), fullKeyboard == nil, barEmojiPanel == nil, viewModel.hasFullAccess,
-              viewModel.stagePhase == .idle,
-              !KeyboardFieldRouting.route(for: textDocumentProxy.keyboardType).field.isNumberPad
-        else { return }
+        guard autoStartAllowedNow(), viewModel.route == .warm else { return }
+        startWarmDictation()
+    }
+
+    /// `.inKeyboard` Auto-start as soon as the prepared capture page is ready (`onCaptureReady`).
+    private func autoStartLocalIfPending() {
+        guard autoStartPending, isShown else { return }
         switch viewModel.route {
         case .warm:
-            startWarmDictation()
+            autoStartWarmIfPending()
         case .inKeyboard:
+            guard localDictation.isCaptureReady else { return }
+            autoStartPending = false
+            guard autoStartAllowedNow() else { return }
             viewModel.onLocalDictateTap?()
         case .setUp, .needsModel, .opensHex:
-            break
+            autoStartPending = false
         }
     }
 
@@ -265,13 +321,19 @@ final class KeyboardViewController: UIInputViewController {
         launchWork.forEach { $0.cancel() }
         launchWork = []
         viewModel.dismissDictationBlock()
+        viewModel.dismissRecentDictations()
         closeBarEmojiPanel()
         // A dictation under way finishes without the keyboard, and the next one delivers it.
-        liveTyping.keyboardWillHide()
-        localDictation.keyboardWillHide()
+        // Build 42: a host app pushing the keyboard (or its mini bar) away mid-recording gets a
+        // warning haptic, so the user feels the stop instead of talking on into nothing.
+        if localDictation.keyboardWillHide(), allowsKeyHaptics {
+            insertionHaptics.notificationOccurred(.warning)
+        }
         endTypingLogSession(reason: "disappear", settleDictation: editContext)
         pollTimer?.invalidate()
         pollTimer = nil
+        levelTimer?.invalidate()
+        levelTimer = nil
     }
 
     override func viewDidDisappear(_ animated: Bool) {
@@ -294,15 +356,18 @@ final class KeyboardViewController: UIInputViewController {
     override func viewWillLayoutSubviews() {
         super.viewWillLayoutSubviews()
         if let fullKeyboard {
-            applyHeight(fullKeyboard.preferredHeight)
+            let collapsed = fullKeyboard.isRecordingCollapsed && fullKeyboard.showsRecording
+            applyHeight(fullKeyboard.preferredHeight, animated: collapsed != appliedRecordingCollapsed)
+            appliedRecordingCollapsed = collapsed
         } else {
+            appliedRecordingCollapsed = false
             applyBarInset()
         }
     }
 
-    /// The dictation bar's own height, under `barTopInset`: 4 pt top padding, the 40 pt
+    /// The dictation bar's own height, under `barTopInset`: 2 pt top padding, the 44 pt
     /// top row (44 pt tap areas around 26 pt pills), a 2 pt gap, the 44 pt stage well, an
-    /// 8 pt gap, the 42 pt keys, and 6 pt bottom padding.
+    /// 8 pt gap, the 42 pt keys, and 4 pt bottom padding.
     private static let barHeight: CGFloat = 146
 
     /// On an iPad, iPadOS adds its shortcut bar (undo, redo, paste, and the app's own buttons)
@@ -327,9 +392,10 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     /// The keyboard's height. Set once before the first layout (the surface's own height), then
-    /// only when the surface asks for another (the emoji search's row), and never animated:
-    /// iOS sizes the panel from it while it swaps keyboards.
-    private func applyHeight(_ height: CGFloat) {
+    /// when the surface asks for another (the emoji search's row or the recording mini bar).
+    /// Collapsing to the 52 pt mini bar and expanding back animate gently; otherwise the height
+    /// changes without animation as iOS sizes the panel while it swaps keyboards.
+    private func applyHeight(_ height: CGFloat, animated: Bool = false) {
         guard let heightConstraint else {
             let constraint = view.heightAnchor.constraint(equalToConstant: height)
             constraint.priority = UILayoutPriority(999)
@@ -339,20 +405,36 @@ final class KeyboardViewController: UIInputViewController {
             return
         }
         guard heightConstraint.constant != height else { return }
-        UIView.performWithoutAnimation {
-            heightConstraint.constant = height
+        if animated, view.window != nil, !UIAccessibility.isReduceMotionEnabled {
             preferredContentSize.height = height
+            UIView.animate(withDuration: 0.22, delay: 0, options: [.curveEaseInOut, .allowUserInteraction, .beginFromCurrentState]) {
+                heightConstraint.constant = height
+                self.view.layoutIfNeeded()
+            }
+        } else {
+            UIView.performWithoutAnimation {
+                heightConstraint.constant = height
+                preferredContentSize.height = height
+            }
         }
+    }
+
+    private func publishPresence(force: Bool = false) {
+        let now = Date().timeIntervalSince1970
+        let document = currentDocument
+        guard presencePublication.shouldPublish(
+            at: now, document: document, field: textDocumentProxy.keyboardType?.rawValue, force: force
+        ) else { return }
+        bridge.recordKeyboardShown(at: now, document: document, instanceID: presenceInstanceID)
     }
 
     override func textDidChange(_ textInput: UITextInput?) {
         super.textDidChange(textInput)
         if isShown || isRetired { Self.onScreen.moved(keyboardID, to: currentDocument) }
-        if isShown { bridge.recordKeyboardShown(at: Date().timeIntervalSince1970, document: currentDocument, instanceID: presenceInstanceID) }
+        if isShown { publishPresence() }
         updateKeyboardTraits()
         followTypingLogField()
         fullKeyboard?.textDidChange()
-        liveTyping.checkSent()
         observeDictationEdits(fromKeys: false)
         noteHostTextChange()
     }
@@ -515,24 +597,6 @@ final class KeyboardViewController: UIInputViewController {
         if dictationEdits.isTracking { dictationEdits.observe(context, fromKeys: fromKeys) }
     }
 
-    /// Type as I speak's words went out with the app's Send: a dictation kept as typed (the host
-    /// emptying the field, as `DictationEditTracker` reads a send), out of Undo's reach, and
-    /// the capture goes on as a fresh dictation.
-    private func liveWordsSent(_ sent: KeyboardLiveTyping.Sent?) {
-        guard let sent else { return localDictation.releaseSend(sent: false) }
-        if learnsFromDictation {
-            let before = sent.before ?? ""
-            dictationEdits.willInsert(heard: sent.heard, inserted: sent.typed, context: .init(before: before, after: "", hasText: !before.isEmpty))
-            dictationEdits.observe(.init(before: before + sent.typed, after: "", hasText: true), fromKeys: true)
-            dictationEdits.observe(.init(before: "", after: "", hasText: false), fromKeys: false)
-        }
-        if !sent.typed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            bridge.recordSuccessfulDictation()
-        }
-        fullKeyboard?.hideUndo()
-        localDictation.releaseSend(sent: true)
-    }
-
     /// A return key labelled Send ends the dictation's edit window: what is there is sent.
     private func returnKeyWillInsert() {
         guard textDocumentProxy.returnKeyType == .send else { return }
@@ -600,10 +664,13 @@ final class KeyboardViewController: UIInputViewController {
         surface?.removeFromSuperview()
         surface = nil
         fullKeyboard = nil
+        fieldPreparedInMount = false
         barTopConstraint = nil
+        appliedRecordingCollapsed = false
         didWarmLexicon = false
         backdrop?.removeFromSuperview()
         backdrop = nil
+        settingsSyncGate.reset()
         (viewIfLoaded as? KeyboardInputView)?.unmountHexViews()
     }
 
@@ -618,11 +685,12 @@ final class KeyboardViewController: UIInputViewController {
         isRetired = true
         launchWork.forEach { $0.cancel() }
         launchWork = []
-        liveTyping.keyboardWillHide()
         localDictation.keyboardWillHide()
         endTypingLogSession(reason: "superseded", settleDictation: nil)
         pollTimer?.invalidate()
         pollTimer = nil
+        levelTimer?.invalidate()
+        levelTimer = nil
         tearDownSurface()
     }
 
@@ -630,9 +698,16 @@ final class KeyboardViewController: UIInputViewController {
         isRetired = false
         autoStartPending = false
         mountSurface()
-        fullKeyboard?.prepareForField()
+        if fullKeyboard != nil {
+            if !fieldPreparedInMount {
+                fullKeyboard?.prepareForField()
+            }
+            fieldPreparedInMount = false
+            settingsSyncGate.markSynced(at: Date().timeIntervalSince1970)
+        }
+        sideWorkGate.reset()
         isShown = true
-        bridge.recordKeyboardShown(at: Date().timeIntervalSince1970, document: currentDocument, instanceID: presenceInstanceID)
+        publishPresence(force: true)
         syncFromBridge(animated: false)
         schedulePoll(force: true)
         if viewIfLoaded?.window != nil {
@@ -651,9 +726,10 @@ final class KeyboardViewController: UIInputViewController {
             self.syncFromBridge(animated: true)
         }
         viewModel.inputViewController = self
-        dictationEdits.onResult = { result in
+        dictationEdits.onResult = { [weak self] result in
             let language = LanguageLearning.dictationCode(LanguageSettings().effectiveDictationLanguage)
             TypingJournal.sharedIfEnabled()?.recordDictation(result, language: language)
+            self?.localDictation.invalidateJobInputs()
         }
         logDictationEdits.onResult = { [weak self] result in
             self?.typingLog?.dictationOutcome(result)
@@ -663,26 +739,31 @@ final class KeyboardViewController: UIInputViewController {
             return TypingJournal.sharedIfEnabled()?.dictationCorrections(language: language) ?? []
         }
         localDictation.currentDocument = { [weak self] in self?.currentDocument }
+        localDictation.contextBeforeInput = { [weak self] in self?.textDocumentProxy.documentContextBeforeInput }
         localDictation.liveText = viewModel.liveText
         localDictation.onPhaseChange = { [weak self] in
             guard let self, self.isShown, !self.isSyncingFromBridge else { return }
             self.syncFromBridge(animated: true)
+            // Build 44: the capsule shows in this frame, not on the model's next main-queue turn.
+            self.fullKeyboard?.showStageNow()
         }
-        liveTyping.attach(viewModel.liveText)
-        liveTyping.mayType = { [weak self] in self?.fullKeyboard?.engine.hasPendingSelectionDictation != true }
-        viewModel.liveText.fieldTakesTyping = { [weak self] in self?.liveTyping.takesTyping ?? true }
-        liveTyping.didEdit = { [weak self] in
-            self?.fullKeyboard?.engine.forgetTextAroundKeys()
-            self?.fullKeyboard?.engine.textDidChange()
-        }
-        liveTyping.willSend = { [weak self] in self?.localDictation.holdForSend() }
-        liveTyping.didSettleSend = { [weak self] sent in self?.liveWordsSent(sent) }
+        // Build 35: live words never type into the host field (truncated host contexts and
+        // cursor moves could delete or duplicate text); they stay in the keyboard preview and
+        // the final text goes in once through `insertText()`.
+        viewModel.liveText.fieldTakesTyping = { false }
+        localDictation.onCaptureReady = { [weak self] in self?.autoStartLocalIfPending() }
         viewModel.onPasteDictation = { [weak self] in self?.pasteOfferedDictation() }
+        viewModel.onDismissOfferedDictation = { [weak self] in self?.dismissOfferedDictation() }
+        viewModel.onShowRecentDictations = { [weak self] in self?.showRecentDictations() }
+        viewModel.onRecentDictationSelected = { [weak self] entry in self?.insertRecentDictation(entry) }
         viewModel.onDictateTap = { [weak self] in self?.startWarmDictation() }
         viewModel.onHexKeyPress = { [weak self] at in self?.hexKeyPressed(at: at) }
         viewModel.onHexKeyAbandon = { [weak self] in
-            self?.abandonWarmDictation()
-            self?.localDictation.discard()
+            guard let self else { return }
+            self.abandonWarmDictation()
+            // Only an armed touch-down is dropped; a running local WebKit capture is never
+            // discarded by a warm-session transition.
+            if self.localDictation.isArmed { self.localDictation.discard() }
         }
         viewModel.onKeyFeedback = { [weak self] in
             UIDevice.current.playInputClick()
@@ -697,6 +778,10 @@ final class KeyboardViewController: UIInputViewController {
         }
         viewModel.onStopTap = { [weak self] in
             guard let self else { return }
+            if self.viewModel.stagePhase == .recording || self.viewModel.stagePhase == .starting {
+                self.viewModel.onSelectionStep?()
+                if self.allowsKeyHaptics { self.insertionHaptics.prepare() }
+            }
             if self.localDictation.isActive {
                 self.localDictation.stop()
                 // Loading the cleanup model while recording starts ran older iPhones out of
@@ -713,7 +798,12 @@ final class KeyboardViewController: UIInputViewController {
             guard let self else { return }
             if self.localDictation.isActive { self.localDictation.cancel() } else { self.cancelWarmDictation() }
         }
-        syncLocalDictationAvailability(access: dictationAccess(now: Date().timeIntervalSince1970))
+        viewModel.onEndMicHold = { [weak self] reason in
+            self?.localDictation.endMicHold(reason)
+        }
+        localDictation.onMicHoldChange = { [weak self] in
+            self?.syncMicHold(now: Date().timeIntervalSince1970)
+        }
         viewModel.onStyleSelected = { [weak self] style in
             guard let self else { return }
             self.bridge.style = style
@@ -747,6 +837,7 @@ final class KeyboardViewController: UIInputViewController {
             self?.syncLanguageState()
         }
         viewModel.onSpace = { [weak self] in
+            self?.clearOfferedDictationAfterTyping()
             self?.typingLog?.edit("insert", [
                 TypingLogField("inserted", .string(" ")),
                 TypingLogField("src", .string("bar")),
@@ -763,6 +854,7 @@ final class KeyboardViewController: UIInputViewController {
             self?.textDocumentProxy.adjustTextPosition(byCharacterOffset: offset)
         }
         viewModel.onInsertText = { [weak self] text in
+            self?.clearOfferedDictationAfterTyping()
             self?.typingLog?.edit("insert", [
                 TypingLogField("inserted", .string(text)),
                 TypingLogField("src", .string("bar")),
@@ -772,6 +864,7 @@ final class KeyboardViewController: UIInputViewController {
         }
         viewModel.onEmojiTap = { [weak self] in self?.openBarEmojiPanel() }
         viewModel.onDelete = { [weak self] in
+            self?.clearOfferedDictationAfterTyping()
             if let self, let log = self.typingLog {
                 let deleted = self.textDocumentProxy.documentContextBeforeInput?.last.map { String($0) }
                 log.edit("delete", [
@@ -783,6 +876,7 @@ final class KeyboardViewController: UIInputViewController {
             self?.observeDictationEdits(fromKeys: true)
         }
         viewModel.onReturn = { [weak self] in
+            self?.clearOfferedDictationAfterTyping()
             if let self {
                 self.typingLog?.edit("return", [
                     TypingLogField("inserted", .string("\n")),
@@ -809,6 +903,7 @@ final class KeyboardViewController: UIInputViewController {
         guard surface == nil || wantsFull != (fullKeyboard != nil) else { return }
         guard surface == nil || viewModel.stagePhase == .idle || viewModel.stagePhase == .failed else { return }
         closeBarEmojiPanel()
+        settingsSyncGate.reset()
 
         // Hex's own views only (UIKit may keep views of its own here): the surface, and any
         // keyboard or bar an earlier mount left behind.
@@ -819,6 +914,7 @@ final class KeyboardViewController: UIInputViewController {
         }
         surface?.removeFromSuperview()
         fullKeyboard = nil
+        fieldPreparedInMount = false
         barTopConstraint = nil
         didWarmLexicon = false
 
@@ -837,13 +933,17 @@ final class KeyboardViewController: UIInputViewController {
             keyboard.allowsHaptics = { [weak self] in
                 self?.allowsKeyHaptics ?? false
             }
-            keyboard.onTextEdit = { [weak self] in self?.observeDictationEdits(fromKeys: true) }
+            keyboard.onTextEdit = { [weak self] in
+                self?.observeDictationEdits(fromKeys: true)
+                self?.clearOfferedDictationAfterTyping()
+            }
             keyboard.onUndoDictation = { [weak self] in
                 self?.dictationEdits.didUndo()
                 self?.logDictationEdits.didUndo()
             }
             keyboard.onReturnKey = { [weak self] in self?.returnKeyWillInsert() }
             fullKeyboard = keyboard
+            fieldPreparedInMount = true
             mounted = keyboard
             applyHeight(keyboard.preferredHeight)
         } else {
@@ -878,24 +978,70 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     /// Tell signals its changes (`KeyboardSignal.snapshot`); this catches a missed one. The
-    /// keyboard's own dictation is read here too, at 30 Hz for its levels.
+    /// bridge fallback runs at 4 Hz during an active dictation and 1 Hz while idle, while the
+    /// local level meter has its own 30 Hz in-memory timer.
     private func schedulePoll(force: Bool) {
-        let interval: TimeInterval = localDictation.isActive ? 1.0 / 30 : 0.25
-        guard force || (pollTimer != nil && interval != pollInterval) else { return }
+        syncLevelTimer()
+        let interval = bridgePollInterval
+        guard force || pollTimer == nil || interval != pollInterval else { return }
         pollInterval = interval
         pollTimer?.invalidate()
-        pollTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
+        pollTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] timer in
+            guard let self else { timer.invalidate(); return }
             MainActor.assumeIsolated {
-                self?.syncFromBridge(animated: true)
+                self.syncFromBridge(animated: true)
             }
         }
+    }
+
+    private var bridgePollInterval: TimeInterval {
+        isDictationActive ? KeyboardPolling.activeBridgeInterval : KeyboardPolling.idleBridgeInterval
+    }
+
+    private var isDictationActive: Bool {
+        localDictation.isActive
+            || localDictation.micHeldUntil != nil
+            || viewModel.stagePhase == .starting
+            || viewModel.stagePhase == .recording
+            || viewModel.stagePhase == .transcribing
+            || viewModel.pendingCommand != nil
+            || armedWarmJobID != nil
+            || warmStartTimeline != nil
+            || dictationEdits.isTracking
+            || logDictationEdits.isTracking
+    }
+
+    private func syncLevelTimer() {
+        if localDictation.showsLevels {
+            guard levelTimer == nil else { return }
+            levelTimer = Timer.scheduledTimer(withTimeInterval: KeyboardPolling.levelInterval, repeats: true) { [weak self] timer in
+                guard let self else { timer.invalidate(); return }
+                MainActor.assumeIsolated {
+                    self.tickLevels()
+                }
+            }
+        } else {
+            levelTimer?.invalidate()
+            levelTimer = nil
+        }
+    }
+
+    /// The quick 30 Hz tick: only the level meter's loudness from the keyboard's own capture.
+    /// It reads no App Group defaults, decodes no JSON, and syncs no settings or traits.
+    private func tickLevels() {
+        guard localDictation.showsLevels else {
+            syncLevelTimer()
+            return
+        }
+        let snapshot = localDictation.snapshot(now: Date().timeIntervalSince1970)
+        viewModel.liveLoudnessDB = snapshot?.state == .recording ? (snapshot?.effectiveLoudnessDB ?? -62) : -62
     }
 
     /// Full Access, which dictation needs (Hex's App Group, the microphone). In the simulator
     /// a live Hex session stands in for it.
     private func dictationAccess(now: TimeInterval) -> Bool {
         #if targetEnvironment(simulator)
-        return hasFullAccess || bridge.snapshot().isAvailable(at: now)
+        return hasFullAccess || bridge.keyboardSnapshot().isAvailable(at: now)
         #else
         return hasFullAccess
         #endif
@@ -918,15 +1064,23 @@ final class KeyboardViewController: UIInputViewController {
         defer { isSyncingFromBridge = false }
         let now = Date().timeIntervalSince1970
         reportFullAccess(force: false)
+        let sideWorkDue = sideWorkGate.syncIfDue(now: now)
+        if sideWorkDue {
+            let settings = FullKeyboardSettings()
+            hapticsSetting = settings.haptics
+            hapticStrength = settings.hapticStrength
+            emojiKeySetting = settings.emojiKey
+            syncTypingLogEnabled()
+        }
         updateKeyboardTraits()
-        hapticsSetting = FullKeyboardSettings().haptics
-        hapticStrength = FullKeyboardSettings().hapticStrength
-        fullKeyboard?.syncSettings()
-        syncTypingLogEnabled()
+        if let fullKeyboard, settingsSyncGate.syncIfDue(now: now) {
+            fullKeyboard.syncSettings()
+        }
         let effectiveFullAccess = dictationAccess(now: now)
         syncLocalDictationAvailability(access: effectiveFullAccess)
 
         guard effectiveFullAccess else {
+            viewModel.setRecoveringLeftRecording(false)
             viewModel.applyBridgeState(
                 hasFullAccess: false,
                 snapshot: .offline,
@@ -934,7 +1088,9 @@ final class KeyboardViewController: UIInputViewController {
                 style: viewModel.style,
                 now: now,
                 clearPending: true,
-                animated: animated
+                animated: animated,
+                isWarmSessionActive: false,
+                isLocalCaptureActive: localDictation.isActive
             )
             return
         }
@@ -947,8 +1103,10 @@ final class KeyboardViewController: UIInputViewController {
         }
 
         localDictation.healIfStalled(now: now)
+        viewModel.setRecoveringLeftRecording(localDictation.isRecoveringLeftRecording)
+        syncMicHold(now: now)
         let localSnapshot = localDictation.snapshot(now: now)
-        let appSnapshot = bridge.snapshot()
+        let appSnapshot = bridge.keyboardSnapshot()
         let snap = localSnapshot ?? appSnapshot
         // Keep the idle trigger mounted until the touch commits or abandons its capture.
         if let armedWarmJobID, appSnapshot.jobID == armedWarmJobID,
@@ -956,13 +1114,27 @@ final class KeyboardViewController: UIInputViewController {
             schedulePoll(force: false)
             return
         }
+        // Forget the committed warm job once Tell moved on to another job or finished it,
+        // so the route can leave `.warm` only after our dictation actually ended.
+        if let active = warmDictationJobID, armedWarmJobID == nil, viewModel.pendingCommand == nil,
+           !appSnapshot.isWarmDictationActive(jobID: active, at: now) {
+            warmDictationJobID = nil
+        }
+        // Build 37 D1: a fresh keyboard instance reopened while Tell is still starting,
+        // recording or transcribing a warm dictation adopts that job again. Otherwise the
+        // route falls back to `.inKeyboard`/`.opensHex` and may start an unnecessary WebKit
+        // capture instead of keeping Stop/Done attached to the running warm recording.
+        if warmDictationJobID == nil, armedWarmJobID == nil, viewModel.pendingCommand == nil,
+           let reattached = appSnapshot.reattachableWarmJobID(at: now) {
+            warmDictationJobID = reattached
+        }
         if let timeline = warmStartTimeline, timeline.observe(snap, now: now) { warmStartTimeline = nil }
         var insertedResult = false
 
         // The keyboard's own dictation, and Hex's even while one of the keyboard's is on screen.
         // Only while shown: a keyboard iOS starts afresh as you come back from Hex syncs in
-        // viewDidLoad, before its field is connected, and text inserted then never reaches the
-        // field though the proxy takes it (iPad, TestFlight build 115: nothing went in).
+        // viewWillAppear, when its field is connected. Earlier inserts never reach the field
+        // though the proxy takes them (iPad, TestFlight build 115).
         if isShown {
             if let localSnapshot, insertResult(of: localSnapshot, source: "keyboard", now: now) {
                 insertedResult = true
@@ -974,15 +1146,15 @@ final class KeyboardViewController: UIInputViewController {
             if insertResult(of: appSnapshot, source: "app", now: now) {
                 insertedResult = true
             }
-            if insertHeldDictation(now: now) {
-                insertedResult = true
-            }
+            // Build 35: no silent auto-insert of held/recovered dictations; they are always
+            // offered below as the manual one-tap "Insert last dictation" chip.
         }
         refreshOfferedDictation(app: appSnapshot, now: now)
 
-        syncLanguageState()
+        if sideWorkDue { syncLanguageState() }
 
         let previousRoute = viewModel.route
+        let previousStage = viewModel.stagePhase
         viewModel.applyBridgeState(
             hasFullAccess: true,
             snapshot: snap,
@@ -990,10 +1162,26 @@ final class KeyboardViewController: UIInputViewController {
             style: bridge.style,
             now: now,
             clearPending: insertedResult,
-            animated: animated
+            animated: animated,
+            isWarmSessionActive: appSnapshot.isWarmActiveForKeyboard(
+                armedJobID: armedWarmJobID,
+                activeJobID: warmDictationJobID,
+                at: now
+            ),
+            isLocalCaptureActive: localDictation.isActive
         )
 
-        if previousRoute == .warm, viewModel.route == .inKeyboard { prepareLocalDictationIfNeeded() }
+        // A provisional touch can still be abandoned. Confirm once, when the
+        // microphone is live. The full keyboard already gives its own start impact.
+        if isShown, fullKeyboard == nil, previousStage != .recording,
+           viewModel.stagePhase == .recording, allowsKeyHaptics {
+            recordingHaptics.impactOccurred(intensity: 0.65)
+            barSelectionHaptics.prepare()
+        }
+        if previousRoute == .warm, viewModel.route == .inKeyboard {
+            prepareLocalDictationIfNeeded()
+            autoStartLocalIfPending()
+        }
         if viewModel.stagePhase == .starting || viewModel.stagePhase == .recording || viewModel.stagePhase == .transcribing {
             closeBarEmojiPanel()
         }
@@ -1009,11 +1197,23 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     /// Inserts `snap`'s finished dictation once, while it's deliverable.
+    /// The strip's open-microphone notice follows the page's hold; one the page outlived (a lost
+    /// "released") is closed here.
+    private func syncMicHold(now: TimeInterval) {
+        localDictation.showsMicHold = fullKeyboard != nil
+        let until = localDictation.micHeldUntil
+        let left = KeyboardMicHold.secondsLeft(until: until, now: now)
+        if until != nil, left == nil || fullKeyboard == nil {
+            localDictation.endMicHold(left == nil ? "time" : "no strip to show it in")
+        } else if let until, let left {
+            localDictation.checkMicHold(until: until, seconds: left)
+        }
+        viewModel.setMicHoldSecondsLeft(localDictation.micHeldUntil == nil ? nil : left)
+    }
+
     private func insertResult(of snap: KeyboardSnapshot, source: String, now: TimeInterval) -> Bool {
-        guard snap.canAutoInsert(in: currentDocument, at: now),
-              let resultID = snap.resultID,
-              let transcript = snap.transcript,
-              bridge.lastInsertedResultID != resultID else { return false }
+        guard bridge.delivery(of: snap, in: currentDocument, at: now) == .insert,
+              let resultID = snap.resultID, let transcript = snap.transcript else { return false }
         insertDictation(
             transcript,
             resultID: resultID,
@@ -1029,59 +1229,116 @@ final class KeyboardViewController: UIInputViewController {
         return true
     }
 
-    /// A dictation the keyboard finished after it hid goes into its own field while fresh;
-    /// elsewhere or later the strip offers it (`refreshOfferedDictation`).
-    private func insertHeldDictation(now: TimeInterval) -> Bool {
-        guard let held = bridge.heldDictation, bridge.lastInsertedResultID != held.id,
-              held.delivery(in: currentDocument, at: now) == .insert else { return false }
-        bridge.heldDictation = nil
-        insertDictation(held.text, resultID: held.id, heard: held.heard, stages: nil, source: "keyboard")
-        return true
-    }
-
     private struct OfferedDictation {
         let id: String
         let text: String
         let heard: String?
         let held: Bool
+        let stages: DictationStages?
+        let translationFailure: TranslationFailure?
+        let stoppedAfter: TimeInterval?
     }
 
-    /// What the strip's Paste dictation inserts.
+    /// What the strip's Insert/Paste dictation inserts.
     private var offeredDictation: OfferedDictation?
+    /// An offer the person dismissed with ✕ or typed over: don't bring the same one back.
+    private var dismissedOfferID: String?
 
-    /// A held dictation for another field or past its moment, else Hex's result that came
-    /// too late to go in by itself (the keyboard wasn't up, or came back after it). Never one
-    /// already inserted.
+    /// A held dictation for another field while fresh, else Hex's result that came too late
+    /// to go in by itself (the keyboard wasn't up, or came back after it). Never one already
+    /// inserted or dismissed.
     private func refreshOfferedDictation(app: KeyboardSnapshot, now: TimeInterval) {
         var offer: OfferedDictation?
-        if let held = bridge.heldDictation {
-            if bridge.lastInsertedResultID == held.id {
-                bridge.heldDictation = nil
-            } else {
-                switch held.delivery(in: currentDocument, at: now) {
-                case .offer: offer = OfferedDictation(id: held.id, text: held.text, heard: held.heard, held: true)
-                case .expired: bridge.heldDictation = nil
-                case .insert: break
-                }
-            }
+        if let held = bridge.heldDictationToOffer(in: currentDocument, at: now, dismissedID: dismissedOfferID) {
+            offer = OfferedDictation(
+                id: held.id, text: held.text, heard: held.heard, held: true,
+                stages: held.stages, translationFailure: held.translationFailure,
+                stoppedAfter: held.stoppedAfter
+            )
         }
-        if offer == nil, !app.canAutoInsert(in: currentDocument, at: now), app.hasOfferableResult(at: now),
-           let id = app.resultID, let text = app.transcript, bridge.lastInsertedResultID != id {
-            offer = OfferedDictation(id: id, text: text, heard: app.heard, held: false)
+        if offer == nil, dismissedOfferID != app.resultID,
+           bridge.delivery(of: app, in: currentDocument, at: now) == .offer,
+           let id = app.resultID, let text = app.transcript {
+            offer = OfferedDictation(
+                id: id, text: text, heard: app.heard, held: false,
+                stages: nil, translationFailure: nil, stoppedAfter: nil
+            )
         }
-        if offer?.id != offeredDictation?.id { viewModel.showStoppedNote(offer?.held == true ? bridge.heldDictation?.stoppedAfter : nil) }
+        if offer?.id != offeredDictation?.id {
+            viewModel.showStoppedNote(offer?.stoppedAfter)
+        }
         offeredDictation = offer
-        if viewModel.offeredDictation != offer?.text {
-            viewModel.offeredDictation = offer?.text
-        }
+        viewModel.setOfferedDictation(offer?.text, isHeld: offer?.held == true)
     }
 
     private func pasteOfferedDictation() {
         guard let offer = offeredDictation else { return }
-        if offer.held { bridge.heldDictation = nil }
-        insertDictation(offer.text, resultID: offer.id, heard: offer.heard, stages: nil, source: offer.held ? "keyboard" : "app")
+        // The durable draft stays in the App Group until insertText actually ran below; only
+        // then is its history completed and its protected WAV/queue entry cleared — strictly
+        // for the exact ID and text this offer showed. A newer draft B is never touched.
+        let heldDraft = offer.held ? bridge.heldDictation.flatMap {
+            $0.id == offer.id && $0.text == offer.text ? $0 : nil
+        } : nil
         offeredDictation = nil
-        viewModel.offeredDictation = nil
+        viewModel.dismissOfferedDictation()
+        insertDictation(
+            offer.text,
+            resultID: offer.id,
+            heard: offer.heard,
+            stages: offer.stages,
+            translationFailure: offer.translationFailure,
+            source: offer.held ? "keyboard" : "app"
+        )
+        if let heldDraft {
+            KeyboardInterruptedRecording.completeDelivery(of: heldDraft)
+            bridge.clearHeldDictationIfMatches(offer.id, text: offer.text)
+        }
+    }
+
+    // MARK: - Recent dictations (long press on the Tell key)
+
+    /// Reads the newest three saved dictations (app-published history merged with the App
+    /// Group spool) and shows them over the keyboard.
+    private func showRecentDictations() {
+        guard viewModel.hasFullAccess else { return }
+        viewModel.presentRecentDictations(KeyboardRecentDictations.load(defaults: bridge.sharedDefaults))
+    }
+
+    /// One tap in the recent-dictations list inserts that text into the current field right
+    /// away, with the usual spacing, undo and typing-log handling.
+    private func insertRecentDictation(_ entry: TellHistoryEntry) {
+        guard let text = KeyboardRecentDictations.insertionText(for: entry) else { return }
+        clearOfferedDictation(dismissed: true)
+        insertDictation(
+            text,
+            resultID: "recent-\(entry.id)",
+            heard: nil,
+            stages: nil,
+            translationFailure: nil,
+            source: "recent"
+        )
+    }
+
+    /// ✕ on the chip: drop the hint (the text already sits in Verlauf) and clear both keyboards.
+    private func dismissOfferedDictation() {
+        clearOfferedDictation(dismissed: true)
+    }
+
+    /// Typing or starting a new dictation replaces the offered text's hint. With no visible
+    /// offer this must stay a purely in-memory check: zero App Group reads per typed key.
+    private func clearOfferedDictationAfterTyping() {
+        guard offeredDictation != nil else { return }
+        clearOfferedDictation(dismissed: true)
+    }
+
+    private func clearOfferedDictation(dismissed: Bool) {
+        guard let offer = offeredDictation else { return }
+        if dismissed { dismissedOfferID = offer.id }
+        if offer.held {
+            bridge.dismissHeldDictation(matchingID: offer.id, text: offer.text)
+        }
+        offeredDictation = nil
+        viewModel.dismissOfferedDictation()
     }
 
     private func insertDictation(
@@ -1095,8 +1352,8 @@ final class KeyboardViewController: UIInputViewController {
         // A two-thumb Dictate's words replace the range it picked, if the field still shows
         // it; either way, the context below is read after that, so spacing sees the result.
         fullKeyboard?.applyPendingSelectionDictation()
-        // Type as I speak's words come out first: the text goes in where and as it would without them.
-        let context = liveTyping.handOver() ?? editContext
+        // No live field typing exists in the product path: the final dictation goes in once.
+        let context = editContext
         let insertion = TranscriptFormatter.insertionText(
             for: transcript,
             beforeContext: context.before,
@@ -1116,7 +1373,10 @@ final class KeyboardViewController: UIInputViewController {
             logDictationEdits.finish(context)
         }
         textDocumentProxy.insertText(insertion)
-        fullKeyboard?.didInsertDictation(insertion, before: context.before ?? "", after: context.after ?? "")
+        bridge.recordDelivery(resultID: resultID)
+        fullKeyboard?.didInsertDictation(
+            insertion, before: context.before ?? "", after: context.after ?? "", resultID: resultID
+        )
         typingLog?.dictation(
             source: source,
             resultID: resultID,
@@ -1126,9 +1386,12 @@ final class KeyboardViewController: UIInputViewController {
             inserted: insertion
         )
         observeDictationEdits(fromKeys: true)
-        bridge.lastInsertedResultID = resultID
         if !transcript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             bridge.recordSuccessfulDictation()
+            if allowsKeyHaptics {
+                insertionHaptics.notificationOccurred(.success)
+                if fullKeyboard == nil { recordingHaptics.prepare() }
+            }
         }
         showTranslationNote(translationFailure)
     }
@@ -1173,6 +1436,7 @@ final class KeyboardViewController: UIInputViewController {
         panel.onSelectionStep = { [weak self] in self?.viewModel.onKeyFeedback?() }
         panel.onInsert = { [weak self, weak panel] text, entry, source in
             guard let self else { return }
+            self.clearOfferedDictationAfterTyping()
             self.typingLog?.edit("insert", [
                 TypingLogField("inserted", .string(text)),
                 TypingLogField("src", .string("emoji_\(source)")),
@@ -1253,18 +1517,17 @@ final class KeyboardViewController: UIInputViewController {
         localDictationAvailable = available
         viewModel.onLocalDictateTap = available ? { [weak self] in
             guard let self else { return }
-            if self.bridge.snapshot().isAvailable {
-                self.startWarmDictation()
-                return
-            }
+            self.autoStartPending = false
+            self.clearOfferedDictation(dismissed: true)
+            // The route was fixed at touch-down: finish this gesture on the local route even if
+            // a warm session came up meanwhile. Never hand it to warm or discard its capture.
+            let pressedAt = self.takeHexKeyPress()
+            self.viewModel.unlockRouteAfterPress()
             self.localDictation.start(
                 in: self.view,
                 microphone: self.bridge.microphone,
-                pressedAt: self.takeHexKeyPress()
+                pressedAt: pressedAt
             )
-            if self.bridge.snapshot().isAvailable, !self.localDictation.isActive {
-                self.startWarmDictation()
-            }
         } : nil
         viewModel.localDictationChanged(available: available, was: wasAvailable, reason: reason)
     }
@@ -1273,8 +1536,9 @@ final class KeyboardViewController: UIInputViewController {
     /// (`scheduleLaunchWork`, after its first frame), so the Hex key only waits for the
     /// microphone. Only when the route dictates in the keyboard; `prepare` checks memory.
     private func prepareLocalDictationIfNeeded() {
-        guard viewModel.route == .inKeyboard else { return }
+        guard !memoryWarned, viewModel.route == .inKeyboard else { return }
         localDictation.prepare(in: view)
+        if localDictation.isCaptureReady { autoStartLocalIfPending() }
     }
 
     // MARK: - Dictation language
@@ -1412,7 +1676,7 @@ final class KeyboardViewController: UIInputViewController {
             guard case .keys(let kind, _) = KeyboardFieldRouting.route(for: textDocumentProxy.keyboardType), kind.takesWords else { return false }
             return textDocumentProxy.keyboardType != .asciiCapable
         }()
-        let showsEmoji = FullKeyboardSettings().emojiKey && takesEmoji
+        let showsEmoji = emojiKeySetting && takesEmoji
         if viewModel.showsEmojiKey != showsEmoji {
             viewModel.showsEmojiKey = showsEmoji
         }
@@ -1423,14 +1687,22 @@ final class KeyboardViewController: UIInputViewController {
     /// slide to the menu or a cancelled touch drops it (`onHexKeyAbandon`). The same checks as
     /// the Hex key's own choice of in-keyboard dictation; a warm Hex session records instead.
     private func hexKeyPressed(at time: TimeInterval) {
+        autoStartPending = false
         hexKeyPressedAt = time
-        syncFromBridge(animated: false)
+        // Fast path: trigger capture/warm command first, without a full bridge sync (up to six
+        // App Group file reads on the main actor) ahead of the touch-down capture.
         guard viewModel.stagePhase == .idle || viewModel.stagePhase == .failed else { return }
-        if viewModel.route == .warm {
+        if fullKeyboard == nil, allowsKeyHaptics { recordingHaptics.prepare() }
+        // Fix the route once at touch-down: a warm-session transition during the press can
+        // neither hijack a local capture nor discard one already running.
+        let route = viewModel.route
+        if route == .warm || route == .inKeyboard { viewModel.lockRouteForPress() }
+        if route == .warm {
             armWarmDictation(pressedAt: time)
-        } else if viewModel.route == .inKeyboard {
+        } else if route == .inKeyboard {
             localDictation.arm(in: view, microphone: bridge.microphone, pressedAt: time)
         }
+        schedulePoll(force: false)
     }
 
     /// The touch-down that led to this start, if it was the Hex key's in the last 2 s.
@@ -1445,10 +1717,15 @@ final class KeyboardViewController: UIInputViewController {
         let jobID = UUID().uuidString
         let now = Date().timeIntervalSince1970
         armedWarmJobID = jobID
+        warmDictationJobID = jobID
         warmStartTimeline = WarmStartTimeline(jobID: jobID, pressedAt: pressedAt, sentAt: now)
         // Provisional: Tell drops it by itself unless this keyboard confirms it, so a keyboard
-        // that ends right after the touch never leaves Tell recording.
-        bridge.send(.start, jobID: jobID, style: viewModel.style, sentAt: now, document: currentDocument, provisional: true)
+        // that ends right after the touch never leaves Tell recording. The touch timestamp
+        // travels with the command so Tell's AudioTapHub includes the lag in its pre-roll.
+        bridge.send(
+            .start, jobID: jobID, style: viewModel.style, sentAt: now,
+            document: currentDocument, provisional: true, pressedAt: pressedAt
+        )
         armedWarmTimer = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .seconds(1.5))
             guard !Task.isCancelled else { return }
@@ -1459,32 +1736,50 @@ final class KeyboardViewController: UIInputViewController {
     private func abandonWarmDictation() {
         armedWarmTimer?.cancel()
         armedWarmTimer = nil
+        viewModel.unlockRouteAfterPress()
         if let jobID = armedWarmJobID {
             armedWarmJobID = nil
+            if warmDictationJobID == jobID { warmDictationJobID = nil }
+            bridge.abandonWarmJob(jobID)
+            warmStartTimeline = nil
             bridge.send(.cancel, jobID: jobID)
         }
     }
 
     private func startWarmDictation() {
+        autoStartPending = false
         let now = Date().timeIntervalSince1970
-        guard viewModel.hasFullAccess, bridge.snapshot().isAvailable(at: now) else { return }
-        // A warm session that came up since touch-down records instead.
-        localDictation.discard(reason: "warm session")
+        viewModel.unlockRouteAfterPress()
+        let snapshot = bridge.keyboardSnapshot()
         let armed = armedWarmJobID
+        guard viewModel.hasFullAccess,
+              let command = snapshot.warmDictationCommand(armedJobID: armed, at: now),
+              !localDictation.isActive else { return }
+        clearOfferedDictation(dismissed: true)
+        // A warm session that came up during a local keyboard capture never displaces it or
+        // discards its audio; that route is only reached when the keyboard can't dictate locally.
         armedWarmTimer?.cancel()
         armedWarmTimer = nil
         armedWarmJobID = nil
-        let jobID = armed ?? UUID().uuidString
-        if armed == nil {
-            warmStartTimeline = WarmStartTimeline(jobID: jobID, pressedAt: takeHexKeyPress() ?? now, sentAt: now)
+        let touchAt = takeHexKeyPress() ?? now
+        let jobID: String
+        if let armed {
+            jobID = armed
+        } else {
+            jobID = UUID().uuidString
+            warmStartTimeline = WarmStartTimeline(jobID: jobID, pressedAt: touchAt, sentAt: now)
         }
+        warmDictationJobID = jobID
         viewModel.setPendingCommand(
             KeyboardViewModel.PendingCommand(kind: .start, jobID: jobID, sentAt: now),
             now: now,
             animated: true
         )
         // The touch-down's recording is kept (confirm), or a new one starts, bound to this field.
-        bridge.send(armed == nil ? .start : .confirm, jobID: jobID, style: viewModel.style, sentAt: now, document: currentDocument)
+        bridge.send(
+            command, jobID: jobID, style: viewModel.style, sentAt: now,
+            document: currentDocument, pressedAt: touchAt
+        )
         syncFromBridge(animated: false)
     }
 
@@ -1501,6 +1796,7 @@ final class KeyboardViewController: UIInputViewController {
             animated: true
         )
         bridge.send(.stop, jobID: jobID, style: viewModel.style, sentAt: now)
+        schedulePoll(force: false)
     }
 
     private func cancelWarmDictation() {
@@ -1512,5 +1808,6 @@ final class KeyboardViewController: UIInputViewController {
             animated: true
         )
         bridge.send(.cancel, jobID: jobID, style: viewModel.style, sentAt: now)
+        schedulePoll(force: false)
     }
 }

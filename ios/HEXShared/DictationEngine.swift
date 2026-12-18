@@ -13,6 +13,8 @@ nonisolated enum DictationEngine: Equatable, Sendable {
     case parakeetV2
     /// FluidAudio Parakeet Ultra (multilingual).
     case parakeetUltra
+    /// Cohere Transcribe 2.0 Nano; eligible keyboards can load its cached model.
+    case cohereNano
 
     var displayName: String {
         switch self {
@@ -20,6 +22,7 @@ nonisolated enum DictationEngine: Equatable, Sendable {
         case .appleSpeech, .onDeviceRecognizer: "Apple Speech"
         case .parakeetV2: "Parakeet V2"
         case .parakeetUltra: "Parakeet Ultra"
+        case .cohereNano: "Cohere Transcribe 2.0 Nano"
         }
     }
 
@@ -42,7 +45,7 @@ nonisolated enum DictationEngine: Equatable, Sendable {
         switch self {
         case .appleSpeech, .onDeviceRecognizer:
             !keyboardNeedsHex
-        case .undecided, .parakeetV2, .parakeetUltra:
+        case .undecided, .parakeetV2, .parakeetUltra, .cohereNano:
             false
         }
     }

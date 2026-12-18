@@ -170,28 +170,14 @@ struct TellAppTile: View {
     }
 }
 
-/// Signet der Kachel: Pfeil läuft hinter dem Apfel durch (keine Freistellung, wie im Icon), Apfel matt Obsidian mit
-/// warmer Vermilion-Kante oben links, Stiel Obsidian.
+/// The permission tile uses the same cutout as the status item.
 struct TellTileMark: View {
     var size: CGFloat
 
     var body: some View {
         Canvas { ctx, _ in
-            let u = size / 18
-            let apple = Path(TellMark.apple(unit: u))
-            let box = apple.boundingRect
-            ctx.fill(Path(TellMark.arrow(unit: u)), with: .color(DS.tileIvory))
-            let obsidian = GraphicsContext.Shading.linearGradient(Gradient(colors: DS.tileObsidian),
-                                                                  startPoint: CGPoint(x: box.minX, y: box.minY),
-                                                                  endPoint: CGPoint(x: box.maxX, y: box.maxY))
-            ctx.fill(apple, with: obsidian)
-            var rim = ctx
-            rim.clip(to: apple)
-            rim.stroke(apple, with: .linearGradient(Gradient(colors: [DS.tileLacquer[0].opacity(0.40), DS.tileLacquer[0].opacity(0)]),
-                                                    startPoint: CGPoint(x: box.minX, y: box.minY),
-                                                    endPoint: CGPoint(x: box.minX + box.width * 0.35, y: box.minY + box.height * 0.35)),
-                       lineWidth: 1.0 * u)
-            ctx.stroke(Path(TellMark.stem(unit: u)), with: obsidian, style: StrokeStyle(lineWidth: 1.6 * u, lineCap: .round))
+            let ink = NSColor.black.cgColor
+            ctx.withCGContext { TellMark.draw(in: $0, unit: size / 18, ink: ink, apple: ink) }
         }
         .frame(width: size, height: size)
     }

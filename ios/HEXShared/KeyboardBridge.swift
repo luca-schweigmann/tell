@@ -10,7 +10,8 @@ nonisolated enum KeyboardDictationState: String, Codable, Sendable {
 }
 
 nonisolated enum WarmSessionDuration: String, Codable, CaseIterable, Sendable {
-    case off, fifteenMinutes, sixtyMinutes, focus
+    /// 1.0.3 (Build 29): `twoMinutes` is the battery-friendly window; it sits right after `off`.
+    case off, twoMinutes, fifteenMinutes, sixtyMinutes, focus
 
     init?(storedRawValue: String) {
         self.init(rawValue: storedRawValue == "fiveMinutes" ? "fifteenMinutes" : storedRawValue)
@@ -28,6 +29,7 @@ nonisolated enum WarmSessionDuration: String, Codable, CaseIterable, Sendable {
     var seconds: TimeInterval? {
         switch self {
         case .off, .focus: nil
+        case .twoMinutes: 120
         case .fifteenMinutes: 900
         case .sixtyMinutes: 3600
         }
@@ -42,6 +44,7 @@ nonisolated enum WarmSessionDuration: String, Codable, CaseIterable, Sendable {
     var shortLabel: String {
         switch self {
         case .off: "Aus"
+        case .twoMinutes: "2m"
         case .fifteenMinutes: "15m"
         case .sixtyMinutes: "60m"
         case .focus: "Fokus"
@@ -51,6 +54,7 @@ nonisolated enum WarmSessionDuration: String, Codable, CaseIterable, Sendable {
     var title: String {
         switch self {
         case .off: "Aus"
+        case .twoMinutes: "2 Minuten"
         case .fifteenMinutes: "15 Minuten"
         case .sixtyMinutes: "60 Minuten"
         case .focus: "Fokus (bis Stopp)"
@@ -78,6 +82,9 @@ nonisolated struct KeyboardCommand: Codable, Equatable, Sendable {
     /// A `start` sent at touch-down, before the touch is a tap or a hold: Tell drops the
     /// recording unless a `confirm`, `stop` or `cancel` follows within `provisionalGrace`.
     var provisional: Bool? = nil
+    /// When the finger first touched the key, so `AudioTapHub.heardSeconds(lag:)` includes
+    /// the lag from the touch to Tell's capture start. Nil for older/other callers (`sentAt`).
+    var pressedAt: TimeInterval? = nil
 
     /// Longer than the keyboard's own 1.5 s wait for the touch, so its confirmation never races this.
     static let provisionalGrace: TimeInterval = 1.9
@@ -89,7 +96,8 @@ nonisolated struct KeyboardCommand: Codable, Equatable, Sendable {
         style: DictationStyle = .polished,
         sentAt: TimeInterval = Date().timeIntervalSince1970,
         document: UUID? = nil,
-        provisional: Bool = false
+        provisional: Bool = false,
+        pressedAt: TimeInterval? = nil
     ) {
         self.id = id
         self.kind = kind
@@ -98,6 +106,7 @@ nonisolated struct KeyboardCommand: Codable, Equatable, Sendable {
         self.sentAt = sentAt
         self.document = document
         self.provisional = provisional ? true : nil
+        self.pressedAt = pressedAt
     }
 
     var isProvisional: Bool { provisional == true }
@@ -237,7 +246,7 @@ nonisolated enum KeyboardLaunchRequest: Equatable, Sendable {
 
 nonisolated struct KeyboardSnapshot: Codable, Equatable, Sendable {
     let state: KeyboardDictationState
-    let heartbeat: TimeInterval
+    var heartbeat: TimeInterval
     let expiresAt: TimeInterval
     let recordingStartedAt: TimeInterval?
     let audioLevel: Float
@@ -368,6 +377,11 @@ nonisolated struct KeyboardSnapshot: Codable, Equatable, Sendable {
     /// hold the keyboard in recording or transcribing. A result it carries still arrives.
     func droppingOrphanedJob(at now: TimeInterval) -> KeyboardSnapshot {
         guard isOrphanedJob(at: now) else { return self }
+        return withoutActiveJob()
+    }
+
+    /// Keep a previous result even when a provisional capture was cancelled.
+    func withoutActiveJob() -> KeyboardSnapshot {
         return KeyboardSnapshot(
             state: .offline,
             heartbeat: heartbeat,
@@ -432,10 +446,11 @@ nonisolated struct KeyboardSnapshot: Codable, Equatable, Sendable {
     }
 }
 
-/// An in-keyboard dictation that finished after the keyboard hid (dismissed, or another app
-/// came forward mid-dictation). It's kept in the App Group, so the next keyboard, in this
-/// process or a new one, inserts it into the field it was said for while it's fresh, and
-/// offers it as Paste dictation anywhere else or later.
+/// A finished keyboard dictation kept durably in the App Group until the keyboard actually
+/// inserts it (`insertText`): either an open draft written before any cleanup, or one the
+/// keyboard hid mid-dictation, or one recovered from an interrupted recording. It keeps its
+/// original timestamp and is ALWAYS offered as a manual one-tap chip (never silently inserted
+/// at a cursor that may have moved while the keyboard was hidden or the app changed fields).
 nonisolated struct KeyboardHeldDictation: Codable, Equatable, Sendable {
     let id: String
     let text: String
@@ -443,12 +458,23 @@ nonisolated struct KeyboardHeldDictation: Codable, Equatable, Sendable {
     let heard: String?
     /// The field it was started in (`UITextDocumentProxy.documentIdentifier`), when UIKit named it.
     let document: UUID?
+    /// Original timestamp when the dictation finished/started; never refreshed on retries.
     let finishedAt: TimeInterval
     /// Where its recording stopped when the keyboard closed during it (`KeyboardInterruptedRecording`).
     var stoppedAfter: TimeInterval? = nil
+    /// The `KeyboardInterruptedRecording` job whose WAV/entry stay protected until delivery.
+    var recordingID: String? = nil
+    /// Verlauf metadata captured with the draft.
+    var language: String? = nil
+    var seconds: TimeInterval? = nil
+    var stages: DictationStages? = nil
+    var translationFailure: TranslationFailure? = nil
 
-    /// How long after it finished it still goes straight into its own field.
+    /// Retained for source compatibility; no held dictation auto-inserts any more.
     static let insertWindow: TimeInterval = 30
+    /// How long after it finished a legacy held dictation (without an open recording draft)
+    /// is still offered. Open drafts with a `recordingID` stay offered until inserted/dismissed.
+    static let offerWindow: TimeInterval = 120
 
     enum Delivery: Equatable {
         case insert
@@ -456,13 +482,14 @@ nonisolated struct KeyboardHeldDictation: Codable, Equatable, Sendable {
         case expired
     }
 
-    /// `document` is the field the keyboard is in now. It goes in by itself only into the
-    /// field it was said for, both named; a field either side couldn't name gets the offer.
+    /// `document` is the field the keyboard is in now. Recovered/aborted dictations are always
+    /// manual offers: a changed cursor or another field must never receive silent text. The
+    /// legacy `.insert` case is kept for source compatibility and is never returned.
     func delivery(in document: UUID?, at now: TimeInterval) -> Delivery {
+        if recordingID != nil { return .offer }
         let age = now - finishedAt
-        guard age < KeyboardSnapshot.resultOfferWindow else { return .expired }
-        let sameField = self.document != nil && self.document == document
-        return sameField && age < Self.insertWindow ? .insert : .offer
+        guard age < Self.offerWindow else { return .expired }
+        return .offer
     }
 }
 
@@ -516,6 +543,18 @@ nonisolated struct KeyboardFullAccessReport: Codable, Equatable, Sendable {
 nonisolated enum KeyboardPresence {
     static let heartbeatWindow: TimeInterval = 7
 
+    /// Per keyboard instance. Appearance and restoration always publish immediately.
+    struct Publication {
+        private var last: (at: TimeInterval, document: UUID?, field: Int?)?
+
+        mutating func shouldPublish(at now: TimeInterval, document: UUID?, field: Int?, force: Bool = false) -> Bool {
+            if !force, let last, last.document == document, last.field == field,
+               now >= last.at, now - last.at < 2 { return false }
+            last = (now, document, field)
+            return true
+        }
+    }
+
     static func isShown(shownAt: TimeInterval?, hiddenAt: TimeInterval?, heartbeat: TimeInterval?, now: TimeInterval) -> Bool {
         guard let shownAt else { return false }
         if let hiddenAt, hiddenAt >= shownAt { return false }
@@ -555,13 +594,20 @@ struct KeyboardBridge {
         static let modelInstalled = "model.installed"
         static let speechModelPrepared = "model.preparedBefore"
         static let snapshot = "keyboard.snapshot"
+        /// Tiny wall-clock heartbeat while the warm session idles, so its freshness costs
+        /// 8 bytes instead of re-encoding and atomically rewriting the full snapshot.
+        static let warmHeartbeat = "warm-heartbeat"
         static let warmDuration = "settings.warmDuration"
+        /// The duration Sofortstart had when it was last switched off.
+        static let instantStartDuration = "settings.instantStartDuration"
         static let showWarmLiveActivity = "settings.showWarmLiveActivity"
         static let style = "settings.dictationStyle"
         static let microphone = "settings.microphone"
         /// Before Settings › Microphone: true allowed Bluetooth microphones (Always use iPhone
         /// microphone off). Read only while Microphone is unset.
         static let allowBluetoothMic = "settings.allowBluetoothMic"
+        static let deliveredBridgeResultIDs = "keyboard.deliveredBridgeResultIDs"
+        static let abandonedWarmJobIDs = "keyboard.abandonedWarmJobIDs"
         static let lastInsertedResultID = "keyboard.lastInsertedResultID"
         static let fullAccessSeenAt = "keyboard.fullAccessSeenAt"
         static let fullAccessOn = "keyboard.fullAccessOn"
@@ -569,6 +615,7 @@ struct KeyboardBridge {
         static let appMicrophoneAllowed = "app.microphoneAllowed"
         static let lastEmptyDictationAt = "keyboard.lastEmptyDictationAt"
         static let heldDictation = "keyboard.heldDictation"
+        static let pendingAlternatives = "keyboard.pendingAlternatives"
         static let shownAt = "keyboard.shownAt"
         static let hiddenAt = "keyboard.hiddenAt"
         static let successfulDictationCount = "successful_dictation_count"
@@ -581,6 +628,20 @@ struct KeyboardBridge {
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
 
+    /// Mutable cache shared by this value's copies, so `KeyboardBridge` stays a cheap struct
+    /// while polls avoid repeated JSON decodes and full writes.
+    private final class Cache {
+        /// Last snapshot decoded from the IPC file / defaults, kept by raw bytes so an
+        /// unchanged snapshot is never JSON-decoded twice at keyboard poll rate.
+        var snapshotFile: (data: Data, snapshot: KeyboardSnapshot)?
+        var snapshotDefaults: (data: Data, snapshot: KeyboardSnapshot)?
+        var warmHeartbeat: (data: Data, at: TimeInterval)?
+        /// Content of the last full publish, without heartbeat and wall-clock timestamp, to
+        /// tell a heartbeat-only tick in the warm idle state from a real state change.
+        var lastPublishedContent: KeyboardSnapshot?
+    }
+
+    private let cache = Cache()
     private let ipcDirectory: URL?
 
     init(defaults: UserDefaults? = nil, containerURL: URL? = nil) {
@@ -588,14 +649,19 @@ struct KeyboardBridge {
         ipcDirectory = (containerURL ?? (defaults == nil
             ? FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: Self.appGroup)
             : nil))?.appendingPathComponent("BridgeIPC", isDirectory: true)
-        if let ipcDirectory {
-            try? FileManager.default.createDirectory(at: ipcDirectory, withIntermediateDirectories: true)
-        }
     }
 
     private func writeIPC(_ data: Data, key: String) {
-        if let ipcDirectory {
-            try? data.write(to: ipcDirectory.appendingPathComponent(key), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        guard let ipcDirectory else { return }
+        let url = ipcDirectory.appendingPathComponent(key)
+        let options: Data.WritingOptions = [.atomic, .completeFileProtectionUntilFirstUserAuthentication]
+        do {
+            try data.write(to: url, options: options)
+        } catch {
+            // Readers and existing containers need no mkdir. Also recover if the
+            // directory disappeared after this bridge was created.
+            try? FileManager.default.createDirectory(at: ipcDirectory, withIntermediateDirectories: true)
+            try? data.write(to: url, options: options)
         }
     }
 
@@ -605,8 +671,7 @@ struct KeyboardBridge {
     }
 
     private func readDefaults(_ key: String) -> Data? {
-        defaults?.synchronize()
-        return defaults?.data(forKey: key)
+        defaults?.data(forKey: key)
     }
 
     private func readIPC(_ key: String) -> Data? {
@@ -614,8 +679,13 @@ struct KeyboardBridge {
     }
 
     private func newest<T: Decodable>(_ type: T.Type, key: String, time: (T) -> TimeInterval) -> T? {
-        let file = readIPCFile(key).flatMap { try? decoder.decode(type, from: $0) }
-        let stored = readDefaults(key).flatMap { try? decoder.decode(type, from: $0) }
+        let fileData = readIPCFile(key)
+        let storedData = readDefaults(key)
+        let file = fileData.flatMap { try? decoder.decode(type, from: $0) }
+        // Both stores normally carry the same bytes. Preserve the timestamp
+        // comparison when one write failed or the other process is publishing.
+        if fileData == storedData { return file }
+        let stored = storedData.flatMap { try? decoder.decode(type, from: $0) }
         if let file, let stored { return time(file) >= time(stored) ? file : stored }
         return file ?? stored
     }
@@ -642,7 +712,8 @@ struct KeyboardBridge {
         style: DictationStyle? = nil,
         sentAt: TimeInterval = Date().timeIntervalSince1970,
         document: UUID? = nil,
-        provisional: Bool = false
+        provisional: Bool = false,
+        pressedAt: TimeInterval? = nil
     ) {
         let command = KeyboardCommand(
             kind: kind,
@@ -650,13 +721,12 @@ struct KeyboardBridge {
             style: style ?? self.style,
             sentAt: sentAt,
             document: document,
-            provisional: provisional
+            provisional: provisional,
+            pressedAt: pressedAt
         )
         guard let data = try? encoder.encode(command) else { return }
         writeIPC(data, key: Key.command)
         defaults?.set(data, forKey: Key.command)
-        // Written through before the app is told to read it.
-        defaults?.synchronize()
         KeyboardSignal.command.post()
     }
 
@@ -689,6 +759,11 @@ struct KeyboardBridge {
     /// Spotify, Music or a podcast; off, the microphone opens only on the tap and is released
     /// with `.notifyOthersOnDeactivation` right after. A stored choice always wins.
     nonisolated static let defaultWarmDuration: WarmSessionDuration = .off
+    /// Build 37 D1: the idle "Bereit" Live Activity is visible by default, so every warm
+    /// dictation from the keyboard takes it over through a background `activity.update(...)`
+    /// and shows the timer and Abbrechen/Fertig in the Dynamic Island. An explicit choice in
+    /// Settings still wins (`showWarmLiveActivity`).
+    nonisolated static let defaultShowWarmLiveActivity = true
 
     var warmDuration: WarmSessionDuration {
         get {
@@ -699,14 +774,29 @@ struct KeyboardBridge {
             return parsed
         }
         nonmutating set {
+            let current = warmDuration
+            if newValue == .off, current.keepsWarm {
+                defaults?.set(current.rawValue, forKey: Key.instantStartDuration)
+            }
             defaults?.set(newValue.rawValue, forKey: Key.warmDuration)
         }
     }
 
+    /// How long Sofortstart keeps the microphone ready once it is switched on: Tell's 15 minutes,
+    /// or the duration someone picked before the switch became on or off.
+    var instantStartDuration: WarmSessionDuration {
+        let current = warmDuration
+        if current.keepsWarm { return current }
+        return defaults?.string(forKey: Key.instantStartDuration).flatMap(WarmSessionDuration.init(storedRawValue:))
+            ?? Self.standardInstantStartDuration
+    }
+
+    nonisolated static let standardInstantStartDuration: WarmSessionDuration = .fifteenMinutes
+
     /// Whether the warm session shows on the Lock Screen and in the Dynamic Island. Off only
     /// hides the Live Activity; the microphone stays ready as long as `warmDuration` says.
     var showWarmLiveActivity: Bool {
-        get { defaults?.object(forKey: Key.showWarmLiveActivity) as? Bool ?? true }
+        get { defaults?.object(forKey: Key.showWarmLiveActivity) as? Bool ?? Self.defaultShowWarmLiveActivity }
         nonmutating set { defaults?.set(newValue, forKey: Key.showWarmLiveActivity) }
     }
 
@@ -749,6 +839,85 @@ struct KeyboardBridge {
         nonmutating set {
             defaults?.set(newValue, forKey: Key.lastInsertedResultID)
         }
+    }
+
+    /// Persist across extension restarts. The legacy ID also drives onboarding.
+    private var deliveredBridgeResultIDs: [String] {
+        defaults?.stringArray(forKey: Key.deliveredBridgeResultIDs) ?? []
+    }
+
+    func hasDelivered(_ id: String) -> Bool {
+        lastInsertedResultID == id || deliveredBridgeResultIDs.contains(id)
+    }
+
+    enum ResultDelivery: Equatable { case insert, offer, ignore }
+
+    /// The same acknowledgement gates automatic insertion and the later manual offer.
+    func delivery(of snapshot: KeyboardSnapshot, in document: UUID?, at now: TimeInterval) -> ResultDelivery {
+        guard let id = snapshot.resultID, !hasDelivered(id) else { return .ignore }
+        if snapshot.canAutoInsert(in: document, at: now) { return .insert }
+        return snapshot.hasOfferableResult(at: now) ? .offer : .ignore
+    }
+
+    func recordDelivery(resultID: String) {
+        guard !resultID.hasPrefix("recent-"), !hasDelivered(resultID) else { return }
+        var ids = deliveredBridgeResultIDs
+        if let previous = lastInsertedResultID, !previous.hasPrefix("recent-"), !ids.contains(previous) {
+            ids.append(previous)
+        }
+        ids.append(resultID)
+        defaults?.set(Array(ids.suffix(32)), forKey: Key.deliveredBridgeResultIDs)
+        lastInsertedResultID = resultID
+    }
+
+    /// A delayed start/recording snapshot may arrive after cancel, even in a new
+    /// keyboard instance. Job UUIDs are never reused. Keep recent cancellations
+    /// through the terminal snapshot so even a replay cannot revive the gesture.
+    func abandonWarmJob(_ id: String) {
+        var ids = defaults?.stringArray(forKey: Key.abandonedWarmJobIDs) ?? []
+        ids.append(id)
+        defaults?.set(Array(ids.suffix(32)), forKey: Key.abandonedWarmJobIDs)
+    }
+
+    func keyboardSnapshot() -> KeyboardSnapshot {
+        let current = snapshot()
+        guard let id = current.jobID,
+              current.state == .starting || current.state == .recording || current.state == .transcribing,
+              defaults?.stringArray(forKey: Key.abandonedWarmJobIDs)?.contains(id) == true else { return current }
+        return current.withoutActiveJob()
+    }
+
+    /// One-tap alternatives from Apple's live transcriber, waiting for the keyboard to insert
+    /// that dictation's final text. Consumed once by `takePendingDictationAlternatives(for:)`.
+    var pendingDictationAlternatives: KeyboardPendingAlternatives? {
+        get {
+            guard let data = defaults?.data(forKey: Key.pendingAlternatives) else { return nil }
+            return try? decoder.decode(KeyboardPendingAlternatives.self, from: data)
+        }
+        nonmutating set {
+            if let newValue, let data = try? encoder.encode(newValue) {
+                defaults?.set(data, forKey: Key.pendingAlternatives)
+            } else {
+                defaults?.removeObject(forKey: Key.pendingAlternatives)
+            }
+        }
+    }
+
+    /// Takes the alternatives stored for this dictation, never offering a stale entry to the
+    /// next one, and anchors them to the exact final text the keyboard inserted.
+    func takePendingDictationAlternatives(
+        for insertedText: String,
+        resultID: String? = nil,
+        now: TimeInterval = Date().timeIntervalSince1970
+    ) -> [DictationAlternative] {
+        guard let pending = pendingDictationAlternatives else { return [] }
+        guard now - pending.createdAt <= KeyboardPendingAlternatives.lifetime else {
+            pendingDictationAlternatives = nil
+            return []
+        }
+        guard pending.resultID == resultID else { return [] }
+        pendingDictationAlternatives = nil
+        return DictationAlternatives.prepare(pending.alternatives, for: insertedText)
     }
 
     /// When the keyboard last ran with Full Access. Without Full Access the keyboard
@@ -847,6 +1016,62 @@ struct KeyboardBridge {
         }
     }
 
+    /// Build 35: nothing is ever auto-inserted from a held/recovered dictation. Kept as a
+    /// source-compatible no-op; the keyboard always offers the manual one-tap chip instead.
+    func takeHeldDictationToInsert(in document: UUID?, at now: TimeInterval) -> KeyboardHeldDictation? {
+        nil
+    }
+
+    /// A held/recovered dictation to offer as the manual one-tap "Insert last dictation" chip,
+    /// or nil when already inserted/dismissed or a legacy entry expired. Open drafts tied to a
+    /// recording stay offered until inserted or dismissed, even in the same field, because
+    /// the cursor may have moved while the keyboard was hidden.
+    func heldDictationToOffer(
+        in document: UUID?,
+        at now: TimeInterval,
+        dismissedID: String? = nil
+    ) -> KeyboardHeldDictation? {
+        guard let held = heldDictation else { return nil }
+        if hasDelivered(held.id) || dismissedID == held.id {
+            heldDictation = nil
+            return nil
+        }
+        switch held.delivery(in: document, at: now) {
+        case .offer, .insert: return held
+        case .expired:
+            heldDictation = nil
+            return nil
+        }
+    }
+
+    /// Removes the held dictation only after its manual one-tap insert ran: callers read
+    /// `heldDictation` first, execute `insertText`, complete history/WAV cleanup, then clear it.
+    /// A matching `text` keeps an offer bound to both its ID and its text: a newer draft B is
+    /// never acknowledged or removed by a stale offer A.
+    @discardableResult
+    func clearHeldDictationIfMatches(_ id: String, text: String? = nil) -> Bool {
+        guard let held = heldDictation, held.id == id, text == nil || held.text == text else { return false }
+        heldDictation = nil
+        return true
+    }
+
+    /// ✕ on the "Insert last dictation" chip, typing, or a new dictation: the hint goes away
+    /// and the held text stays in Verlauf. The protected WAV/entry is cleaned once the text was
+    /// already stored in the draft path (or left marked delivered for history recovery if not).
+    func dismissHeldDictation() {
+        guard let held = heldDictation else { return }
+        heldDictation = nil
+        if let recordingID = held.recordingID {
+            KeyboardInterruptedRecording.markDelivered(jobID: recordingID, defaults: defaults)
+        }
+    }
+
+    /// Dismisses the held dictation only when it is still the exact draft the offer showed.
+    func dismissHeldDictation(matchingID id: String, text: String? = nil) {
+        guard let held = heldDictation, held.id == id, text == nil || held.text == text else { return }
+        dismissHeldDictation()
+    }
+
     /// Only the keyboard writes these: when its view last appeared and last went away
     /// (`KeyboardPresence`).
     private struct ShownDocument: Codable {
@@ -866,7 +1091,6 @@ struct KeyboardBridge {
         }
         if let data = try? encoder.encode(time) { writeIPC(data, key: Key.shownAt) }
         defaults?.set(time, forKey: Key.shownAt)
-        defaults?.synchronize()
     }
 
     func recordKeyboardHidden(at time: TimeInterval, instanceID: String? = nil) {
@@ -878,14 +1102,12 @@ struct KeyboardBridge {
         }
         if let data = try? encoder.encode(time) { writeIPC(data, key: Key.hiddenAt) }
         defaults?.set(time, forKey: Key.hiddenAt)
-        defaults?.synchronize()
     }
 
     /// Hex's keyboard is on screen now (`KeyboardPresence`).
     func isKeyboardShown(now: TimeInterval = Date().timeIntervalSince1970) -> Bool {
         func time(_ key: String) -> TimeInterval? {
             let file = readIPCFile(key).flatMap { try? decoder.decode(TimeInterval.self, from: $0) } ?? 0
-            defaults?.synchronize()
             let value = max(file, defaults?.double(forKey: key) ?? 0)
             return value > 0 ? value : nil
         }
@@ -912,15 +1134,116 @@ struct KeyboardBridge {
 
     func publish(_ snapshot: KeyboardSnapshot) {
         var snapshot = snapshot
-        snapshot.writtenAt = Date().timeIntervalSince1970
+        let now = Date().timeIntervalSince1970
+        let content = Self.content(of: snapshot)
+
+        // Warm idle: only the heartbeat moved and the IPC file is available. A tiny timestamp
+        // file keeps `isAvailable`/orphan detection fresh without rewriting the full JSON, the
+        // defaults copy, and posting a Darwin notification at keyboard poll rate.
+        if snapshot.heartbeat > 0,
+           cache.lastPublishedContent == content,
+           ipcDirectory != nil {
+            if writeWarmHeartbeat(snapshot.heartbeat) { return }
+        }
+
+        snapshot.writtenAt = now
         guard let data = try? encoder.encode(snapshot) else { return }
         writeIPC(data, key: Key.snapshot)
         defaults?.set(data, forKey: Key.snapshot)
-        defaults?.synchronize()
+        cache.snapshotFile = (data, snapshot)
+        if let storedData = defaults?.data(forKey: Key.snapshot) {
+            cache.snapshotDefaults = (storedData, snapshot)
+        } else {
+            cache.snapshotDefaults = nil
+        }
+        cache.lastPublishedContent = content
+        writeWarmHeartbeat(snapshot.heartbeat)
         KeyboardSignal.snapshot.post()
     }
 
     func snapshot() -> KeyboardSnapshot {
-        newest(KeyboardSnapshot.self, key: Key.snapshot, time: { $0.writtenAt ?? $0.heartbeat }) ?? .offline
+        let file = cachedSnapshotFromIPCFile()
+        let storedData = defaults?.data(forKey: Key.snapshot)
+        let stored = cachedSnapshotFromDefaults(storedData)
+        let chosen: KeyboardSnapshot?
+        if let file, let stored {
+            chosen = (file.writtenAt ?? file.heartbeat) >= (stored.writtenAt ?? stored.heartbeat) ? file : stored
+        } else {
+            chosen = file ?? stored
+        }
+        guard var result = chosen else { return .offline }
+        if let heartbeat = warmHeartbeat(),
+           heartbeat > max(result.writtenAt ?? 0, result.heartbeat) {
+            // The tiny heartbeat file is the freshest sign of a live warm session.
+            result.heartbeat = heartbeat
+            result.writtenAt = heartbeat
+        }
+        return result
+    }
+
+    private static func content(of snapshot: KeyboardSnapshot) -> KeyboardSnapshot {
+        var content = snapshot
+        content.heartbeat = 0
+        content.writtenAt = nil
+        return content
+    }
+
+    private func cachedSnapshotFromIPCFile() -> KeyboardSnapshot? {
+        guard let url = ipcDirectory?.appendingPathComponent(Key.snapshot),
+              let data = try? Data(contentsOf: url) else {
+            cache.snapshotFile = nil
+            return nil
+        }
+        if let cached = cache.snapshotFile, cached.data == data { return cached.snapshot }
+        guard let snapshot = try? decoder.decode(KeyboardSnapshot.self, from: data) else {
+            cache.snapshotFile = nil
+            return nil
+        }
+        cache.snapshotFile = (data, snapshot)
+        return snapshot
+    }
+
+    private func cachedSnapshotFromDefaults(_ data: Data?) -> KeyboardSnapshot? {
+        guard let data else { return nil }
+        if let cached = cache.snapshotDefaults, cached.data == data { return cached.snapshot }
+        guard let snapshot = try? decoder.decode(KeyboardSnapshot.self, from: data) else { return nil }
+        cache.snapshotDefaults = (data, snapshot)
+        return snapshot
+    }
+
+    private var warmHeartbeatURL: URL? {
+        // The App Group container root: shared by app and keyboard, beside the IPC folder.
+        ipcDirectory?.deletingLastPathComponent().appendingPathComponent(Key.warmHeartbeat)
+    }
+
+    @discardableResult
+    private func writeWarmHeartbeat(_ timestamp: TimeInterval) -> Bool {
+        guard let url = warmHeartbeatURL else { return false }
+        var bits = timestamp.bitPattern.littleEndian
+        let data = withUnsafeBytes(of: &bits) { Data($0) }
+        let options: Data.WritingOptions = [.atomic, .completeFileProtectionUntilFirstUserAuthentication]
+        if (try? data.write(to: url, options: options)) == nil {
+            try? FileManager.default.createDirectory(
+                at: url.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            guard (try? data.write(to: url, options: options)) != nil else { return false }
+        }
+        cache.warmHeartbeat = (data, timestamp)
+        return true
+    }
+
+    private func warmHeartbeat() -> TimeInterval? {
+        guard let url = warmHeartbeatURL, let data = try? Data(contentsOf: url) else {
+            cache.warmHeartbeat = nil
+            return nil
+        }
+        if let cached = cache.warmHeartbeat, cached.data == data { return cached.at }
+        guard data.count == 8 else { return nil }
+        let raw = data.withUnsafeBytes { $0.loadUnaligned(as: UInt64.self) }
+        let timestamp = Double(bitPattern: UInt64(littleEndian: raw))
+        guard timestamp > 0, timestamp.isFinite else { return nil }
+        cache.warmHeartbeat = (data, timestamp)
+        return timestamp
     }
 }

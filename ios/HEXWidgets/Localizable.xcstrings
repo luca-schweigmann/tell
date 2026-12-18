@@ -81,6 +81,56 @@
         }
       }
     },
+    "Meeting": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Meeting"
+          }
+        }
+      }
+    },
+    "Record": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Aufnehmen"
+          }
+        }
+      }
+    },
+    "Record meeting": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Meeting aufnehmen"
+          }
+        }
+      }
+    },
+    "Starts a Tell meeting recording with one tap from the Home Screen.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Startet eine Tell-Meeting-Aufnahme direkt mit einem Tippen vom Home-Screen."
+          }
+        }
+      }
+    },
+    "Starts a Tell meeting recording with one tap, including from the Lock Screen.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Startet eine Tell-Meeting-Aufnahme direkt mit einem Tippen, auch vom Sperrbildschirm."
+          }
+        }
+      }
+    },
     "Tell": {
       "shouldTranslate": false
     },

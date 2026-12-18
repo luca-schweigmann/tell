@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 
 /// Settings › Dictation language and Settings › Keyboard › Languages, in the App Group so the
@@ -36,7 +37,7 @@ nonisolated struct LanguageSettings {
 
     private let defaults: UserDefaults?
 
-    init(defaults: UserDefaults? = UserDefaults(suiteName: KeyboardBridge.appGroup)) {
+    init(defaults: UserDefaults? = TellAppGroup.sharedGroupDefaults) {
         self.defaults = defaults
     }
 
@@ -247,6 +248,17 @@ nonisolated struct LanguageSettings {
         isMarked(identifier, key: Key.speechModuleFailed, now: now)
     }
 
+    /// A stable snapshot of the speech-module failures that still apply, for the keyboard's
+    /// in-process speech cache key. Any mark, clearing or expiry changes it immediately.
+    func speechModuleFailureFingerprint(now: Date = Date()) -> String {
+        marksFingerprint(key: Key.speechModuleFailed, now: now)
+    }
+
+    /// A stable snapshot of the languages Automatic currently sets aside, for the same key.
+    func unavailableFingerprint(now: Date = Date()) -> String {
+        marksFingerprint(key: Key.unavailable, now: now)
+    }
+
     /// How long the keyboard hands dictation to Hex after it couldn't get a model itself.
     static let keyboardNeedsHexDuration: TimeInterval = 24 * 60 * 60
 
@@ -364,6 +376,15 @@ nonisolated struct LanguageSettings {
         return now.timeIntervalSince1970 - at < Self.setAsideDuration
     }
 
+    private func marksFingerprint(key: String, now: Date) -> String {
+        guard let marks = defaults?.dictionary(forKey: key) as? [String: Double], !marks.isEmpty else { return "" }
+        return marks
+            .filter { now.timeIntervalSince1970 - $0.value < Self.setAsideDuration }
+            .map { "\($0.key)=\($0.value)" }
+            .sorted()
+            .joined(separator: ",")
+    }
+
     /// A choice made in Hex or the keyboard: the setting, and the front of the recents. The
     /// other variants of that language leave the recents, so es-US and es-ES never both take
     /// a chip (`DictationLanguageSwitch.choices` offers one per language); Norwegian's
@@ -385,6 +406,68 @@ nonisolated struct LanguageSettings {
             if removed.contains(where: { $0 == identifier || $0 == match }) {
                 removedDictationLanguages = removed.filter { $0 != identifier && $0 != match }
             }
+        }
+    }
+}
+
+/// A quick horizontal swipe along the space bar toggles the dictation language between German
+/// and English without changing the keys' layout. Holding the space bar for `maxDuration` (or
+/// longer) stays the cursor trackpad, exactly as before (`FullKeyboardEngine.trackpadHoldDelay`).
+nonisolated enum SpaceLanguageSwipe {
+    /// A swipe must finish before the trackpad hold begins (`FullKeyboardEngine.trackpadHoldDelay`).
+    static let maxDuration: TimeInterval = 0.35
+    /// A clearly horizontal path, far enough along the space bar to be a deliberate switch.
+    static let minDistance: CGFloat = 32
+    static let german = "de-DE"
+    static let english = "en-US"
+
+    /// The direction of a quick space-bar swipe: 1 to the next language (left), -1 to the
+    /// previous (right), or nil for a tap, a short slip, a diagonal or a long hold.
+    static func step(from start: CGPoint, to end: CGPoint, duration: TimeInterval) -> Int? {
+        guard duration >= 0, duration < maxDuration else { return nil }
+        let dx = end.x - start.x
+        let dy = end.y - start.y
+        guard abs(dx) >= minDistance, abs(dx) >= abs(dy) * 1.5 else { return nil }
+        return dx < 0 ? 1 : -1
+    }
+
+    /// Whether a still-uncommitted horizontal drag is a swipe candidate. Such a quick drag
+    /// waits for lift instead of immediately turning the space bar into a trackpad.
+    static func isSwipeCandidate(from start: CGPoint, to current: CGPoint, duration: TimeInterval) -> Bool {
+        guard duration >= 0, duration < maxDuration else { return false }
+        let dx = current.x - start.x
+        let dy = current.y - start.y
+        return abs(dx) >= 8 && abs(dx) >= abs(dy) * 1.5
+    }
+
+    /// The next dictation language in the German/English pair. Both swipe directions toggle
+    /// when one of the pair is active; another language falls back by direction.
+    static func nextLanguage(from current: String?, step: Int, supported: [String] = []) -> String {
+        let code = current.flatMap { DictationLanguageSwitch.languageCode(of: $0) }
+        let targetCode: String
+        switch code {
+        case "de": targetCode = "en"
+        case "en": targetCode = "de"
+        default: targetCode = step < 0 ? "en" : "de"
+        }
+        let fallback = targetCode == "en" ? english : german
+        if let match = DictationLanguageSwitch.supportedMatch(for: fallback, in: supported) {
+            return match
+        }
+        if let match = supported.first(where: { DictationLanguageSwitch.languageCode(of: $0) == targetCode }) {
+            return match
+        }
+        return fallback
+    }
+
+    /// Short label shown on the space bar after switching: "DE" or "EN".
+    static func badge(for identifier: String?) -> String {
+        guard let identifier,
+              let code = DictationLanguageSwitch.languageCode(of: identifier) else { return "DE" }
+        switch code {
+        case "de": return "DE"
+        case "en": return "EN"
+        default: return code.uppercased()
         }
     }
 }

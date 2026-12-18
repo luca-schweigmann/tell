@@ -83,6 +83,9 @@ impl Run {
     fn pending(&self) -> Vec<(SessionState, Option<String>)> {
         RecordingStore::new(self.dir.path().join("recordings")).pending().into_iter().map(|p| (p.state, p.text)).collect()
     }
+    fn pending_ids(&self) -> Vec<String> {
+        RecordingStore::new(self.dir.path().join("recordings")).pending().into_iter().map(|p| p.id).collect()
+    }
     fn end(self) -> Result<End, DaemonError> {
         self.stopper.stop();
         let r = self.thread.join().unwrap();
@@ -170,7 +173,8 @@ fn long_dictation_is_recognized_while_speaking_with_identical_text() {
     let before = early();
     assert!(before >= 4, "nur {before} Stücke vor dem Loslassen");
     assert_eq!(r.ask("stop")["text"].as_str(), Some(offline.as_str()));
-    assert_eq!(early(), offline.split(' ').count(), "kein Stück zweimal erkannt");
+    // Die spekulative Pausen-Voraberkennung darf zusätzlich laufen; die Ausgabe bleibt identisch
+    assert!(early() >= offline.split(' ').count(), "alle Endstücke erkannt: {}", early());
     r.end().unwrap();
 }
 
@@ -256,7 +260,7 @@ fn a_hang_that_cannot_be_quarantined_stops_the_daemon_without_a_restart_loop() {
     assert_eq!(r.ask("stop")["error"]["code"], "hung");
     // die Antwort kann vor der Zustellung kommen (gleiche Zeitgrenze); der Dienst wartet aber auf deren Ergebnis
     let end = r.thread.join().unwrap();
-    assert!(r.screen.hints.lock().unwrap().iter().any(|h| h.contains("Speicher voll") && h.contains("tell recover")), "ehrlich gemeldet");
+    assert!(r.screen.hints.lock().unwrap().iter().any(|h| h.contains("Speicher voll") && h.contains("gesichert") && !h.contains("tell recover")), "ehrlich gemeldet");
     assert_eq!(RecordingStore::new(&recordings).pending().into_iter().map(|p| (p.state, p.quarantined)).collect::<Vec<_>>(), [(SessionState::Recorded, false)], "Audio bleibt");
     assert!(matches!(end, Err(DaemonError::Stuck)), "{end:?}");
     // systemd startet bei genau diesem Code nicht neu: der nächste Start stieße dieselbe Aufnahme wieder an
@@ -424,7 +428,7 @@ fn recordings_left_from_before_the_start_are_transcribed_but_never_pasted() {
     let r = run_in(dir, vec![], 0, Screen::default(), PATIENT, || Ok(Arc::new(MockAsr::text("von gestern"))));
     eventually("Rückstand erkannt", || r.pending() == [(SessionState::Transcribed, Some("von gestern".into()))]);
     assert!(r.screen.pasted.lock().unwrap().is_empty(), "nie in ein Fenster, das gerade zufällig vorn ist");
-    eventually("Hinweis", || r.screen.hints.lock().unwrap().iter().any(|h| h.contains("tell recover")));
+    eventually("Hinweis", || r.screen.hints.lock().unwrap().iter().any(|h| h.contains("gesichert") && h.contains("Verlauf")));
 
     // `tell recover --transcribe` über den Dienst: Text bleibt, die Aufnahme gilt als erledigt
     let v = request_json(&r.socket, &serde_json::json!({"cmd": "recover"})).unwrap();
@@ -510,4 +514,374 @@ fn a_short_dictation_queued_behind_slow_ones_is_not_called_hung() {
     // Der Text steht schon im Feld, bevor der Dienst das Diktat fertig verbucht hat
     eventually("wieder im Leerlauf", || r.ask("status")["state"] == "idle");
     assert!(matches!(r.end(), Ok(End::Stopped)));
+}
+
+#[test]
+fn watch_throttles_level_updates_to_30hz_while_forwarding_state_transitions_immediately() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("run/tell.sock");
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let capture_stop = stop_flag.clone();
+    let d = Daemon::bind(&socket, Services {
+        recordings: dir.path().join("recordings"),
+        load_engine: Box::new(|| Ok(Arc::new(MockAsr::text("gedrosselt")))),
+        capture: Box::new(move |mut on_block| {
+            capture_stop.store(false, Ordering::SeqCst);
+            let flag = capture_stop.clone();
+            let t = std::thread::spawn(move || {
+                let block = vec![2000i16; 320]; // 20 ms
+                for _ in 0..25 {
+                    if flag.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    on_block(&block);
+                    std::thread::sleep(Duration::from_millis(10)); // 100 Hz Input > 30 Hz Drossel
+                }
+            });
+            let flag = capture_stop.clone();
+            let stop: StopCapture = Box::new(move || {
+                flag.store(true, Ordering::SeqCst);
+                t.join().map_err(|_| "weg".into())
+            });
+            Ok(Started { stop, pre_roll: 0 })
+        }),
+        post: Box::new(|raw| raw.to_string()),
+        injector: Box::new(Screen::default()),
+        notify: Box::new(|_| ()),
+        patience: PATIENT,
+    })
+    .unwrap();
+    let stopper = d.stopper();
+    let daemon_thread = std::thread::spawn(move || d.run());
+    eventually("Modell bereit", || request(&socket, "status").unwrap()["model"] == "ready");
+
+    // Watch-Verbindung öffnen und alle gesendeten Zeilen sammeln
+    let watch_sock = socket.clone();
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let watcher = std::thread::spawn(move || {
+        let mut stream = UnixStream::connect(&watch_sock).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        writeln!(stream, "{{\"cmd\":\"watch\"}}").unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut events = Vec::new();
+        let mut line = String::new();
+        while reader.read_line(&mut line).unwrap_or(0) > 0 {
+            let v: Value = serde_json::from_str(&line).unwrap();
+            if events.is_empty() {
+                let _ = ready_tx.send(());
+            }
+            let done = events.iter().any(|e: &Value| e["state"] == "recording") && v["state"] == "idle";
+            events.push(v);
+            line.clear();
+            if done {
+                break;
+            }
+        }
+        events
+    });
+    ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+    assert_eq!(request(&socket, "start").unwrap()["state"], "recording");
+    std::thread::sleep(Duration::from_millis(280));
+    assert_eq!(request(&socket, "stop").unwrap()["text"], "gedrosselt");
+
+    let events = watcher.join().unwrap();
+    let recording_events: Vec<&Value> = events.iter().filter(|e| e["state"] == "recording").collect();
+    // 25 Blöcke in ~250 ms bei 100 Hz; mit ≥33 ms Drossel (~30 Hz) deutlich weniger als 25 Events (max ~10 inkl. Start-Event)
+    assert!(recording_events.len() >= 2, "Pegel-Updates müssen ankommen: {}", recording_events.len());
+    assert!(recording_events.len() <= 12, "Pegel-Updates müssen auf ~30 Hz gedrosselt sein: {}", recording_events.len());
+    assert!(events.iter().any(|e| e["state"] == "idle" && e["level"] == 0.0), "Zustandswechsel zurück auf idle sofort gemeldet");
+
+    stopper.stop();
+    daemon_thread.join().unwrap().unwrap();
+}
+
+
+#[test]
+fn duplicate_press_on_the_same_trigger_does_not_lose_the_release() {
+    let r = run(seconds(1), Screen::default(), PATIENT, || Ok(Arc::new(MockAsr::text("einmal"))));
+    eventually("Modell bereit", || r.ask("status")["model"] == "ready");
+    r.keys.send(HotkeyEvent { trigger: TriggerId::Primary, pressed: true, cancelled: false }).unwrap();
+    eventually("Aufnahme läuft", || r.ask("status")["state"] == "recording");
+    // zweiter Press derselben aktiven Bindung (Tastenwiederholung): ignorieren, nicht die Zuordnung verlieren
+    r.keys.send(HotkeyEvent { trigger: TriggerId::Primary, pressed: true, cancelled: false }).unwrap();
+    std::thread::sleep(Duration::from_millis(80));
+    assert_eq!(r.ask("status")["state"], "recording");
+    r.keys.send(HotkeyEvent { trigger: TriggerId::Primary, pressed: false, cancelled: false }).unwrap();
+    eventually("einmal eingefügt", || r.screen.pasted.lock().unwrap().len() == 1);
+    eventually("wieder im Leerlauf", || r.ask("status")["state"] == "idle");
+    assert_eq!(*r.screen.pasted.lock().unwrap(), ["einmal"]);
+    r.end().unwrap();
+}
+
+#[test]
+fn short_real_answer_after_the_key_press_is_not_swallowed_by_the_pre_roll() {
+    let pre = 4800u64; // 300 ms Vorpuffer
+    let mut pcm = vec![500i16; pre as usize];
+    pcm.extend(vec![500i16; 3200]); // 200 ms „Ja“ nach dem Tastendruck
+    let r = run_with_pre_roll(pcm, pre, Screen::default(), PATIENT, || Ok(Arc::new(MockAsr::text("Ja"))));
+    r.ask("start");
+    let v = r.ask("stop");
+    assert_eq!((v["text"].as_str(), v["seconds"].as_f64()), (Some("Ja"), Some(0.5)), "{v}");
+    assert_eq!(*r.screen.pasted.lock().unwrap(), ["Ja"]);
+    r.end().unwrap();
+}
+
+#[test]
+fn long_altgr_cancel_rescues_speech_locally_without_pasting() {
+    let r = run(seconds(2), Screen::default(), PATIENT, || Ok(Arc::new(MockAsr::text("gerettet"))));
+    eventually("Modell bereit", || r.ask("status")["model"] == "ready");
+    r.keys.send(HotkeyEvent { trigger: TriggerId::Primary, pressed: true, cancelled: false }).unwrap();
+    eventually("Aufnahme läuft", || r.ask("status")["state"] == "recording");
+    std::thread::sleep(Duration::from_millis(1100));
+    r.keys.send(HotkeyEvent { trigger: TriggerId::Primary, pressed: false, cancelled: true }).unwrap();
+    eventually("lokal erkannt", || r.pending() == [(SessionState::Transcribed, Some("gerettet".into()))]);
+    assert!(r.screen.pasted.lock().unwrap().is_empty(), "nie automatisch eingefügt");
+    r.end().unwrap();
+}
+
+#[test]
+fn a_125ms_microphone_failure_fragment_is_kept_as_partial_and_not_pasted() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("run/tell.sock");
+    let hints: Arc<Mutex<Vec<String>>> = Arc::default();
+    let h = hints.clone();
+    let d = Daemon::bind(&socket, Services {
+        recordings: dir.path().join("recordings"),
+        load_engine: Box::new(|| Ok(Arc::new(MockAsr::text("fragment")))),
+        capture: Box::new(move |mut on_block| {
+            let t = std::thread::spawn(move || {
+                on_block(&vec![1500i16; 2000]); // 125 ms
+            });
+            let stop: StopCapture = Box::new(move || {
+                let _ = t.join();
+                Err("USB-Mikrofon getrennt".into())
+            });
+            Ok(stop.into())
+        }),
+        post: Box::new(|raw| raw.to_string()),
+        injector: Box::new(Screen::default()),
+        notify: Box::new(move |m| h.lock().unwrap().push(m.into())),
+        patience: PATIENT,
+    })
+    .unwrap();
+    let stopper = d.stopper();
+    let thread = std::thread::spawn(move || d.run());
+    eventually("Modell bereit", || request(&socket, "status").unwrap()["model"] == "ready");
+    assert_eq!(request(&socket, "start").unwrap()["state"], "recording");
+    let v = request(&socket, "stop").unwrap();
+    assert_eq!(v["error"]["code"], "not_pasted", "{v}");
+    assert_eq!((v["partial"].as_bool(), v["text"].as_str()), (Some(true), Some("fragment")), "{v}");
+    let store = RecordingStore::new(dir.path().join("recordings"));
+    let pending = store.pending();
+    assert_eq!(pending.len(), 1);
+    assert_eq!((pending[0].partial, pending[0].text.as_deref()), (true, Some("fragment")));
+    assert!(hints.lock().unwrap().iter().any(|x| x.contains("Mikrofon")));
+    stopper.stop();
+    thread.join().unwrap().unwrap();
+}
+
+#[test]
+fn unexpected_audio_reader_eof_is_reported_immediately_and_marked_partial() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("run/tell.sock");
+    let hints: Arc<Mutex<Vec<String>>> = Arc::default();
+    let h = hints.clone();
+    let d = Daemon::bind(&socket, Services {
+        recordings: dir.path().join("recordings"),
+        load_engine: Box::new(|| Ok(Arc::new(MockAsr::text("bis EOF")))),
+        capture: Box::new(move |mut on_block| {
+            let t = std::thread::spawn(move || {
+                for chunk in vec![1200i16; 16_000].chunks(1600) {
+                    on_block(chunk);
+                }
+                std::thread::sleep(Duration::from_millis(30));
+                on_block(&[]); // unerwartetes EOF des Readers
+            });
+            let stop: StopCapture = Box::new(move || t.join().map_err(|_| "weg".into()));
+            Ok(stop.into())
+        }),
+        post: Box::new(|raw| raw.to_string()),
+        injector: Box::new(Screen::default()),
+        notify: Box::new(move |m| h.lock().unwrap().push(m.into())),
+        patience: PATIENT,
+    })
+    .unwrap();
+    let stopper = d.stopper();
+    let thread = std::thread::spawn(move || d.run());
+    eventually("Modell bereit", || request(&socket, "status").unwrap()["model"] == "ready");
+    assert_eq!(request(&socket, "start").unwrap()["state"], "recording");
+    eventually("EOF als Teilaufnahme gesichert", || {
+        RecordingStore::new(dir.path().join("recordings")).pending().iter().any(|p| p.partial && p.text.is_some())
+    });
+    let p = RecordingStore::new(dir.path().join("recordings")).pending().remove(0);
+    assert_eq!((p.partial, p.text.as_deref()), (true, Some("bis EOF")));
+    assert!(hints.lock().unwrap().iter().any(|x| x.contains("Mikrofon") && x.contains("ausgefallen")));
+    assert_eq!(request(&socket, "stop").unwrap()["error"]["code"], "not_recording");
+    stopper.stop();
+    thread.join().unwrap().unwrap();
+}
+
+#[test]
+fn recording_to_processing_is_one_atomic_state_change_and_delivery_time_covers_input() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+    use tell_core::platform::TextInjector;
+
+    struct SlowScreen(Mutex<Vec<String>>);
+    impl TextInjector for SlowScreen {
+        fn name(&self) -> &'static str {
+            "slow"
+        }
+        fn insert(&self, text: &str) -> Result<(), InjectError> {
+            std::thread::sleep(Duration::from_millis(180));
+            self.0.lock().unwrap().push(text.into());
+            Ok(())
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("run/tell.sock");
+    let d = Daemon::bind(&socket, Services {
+        recordings: dir.path().join("recordings"),
+        load_engine: Box::new(|| Ok(Arc::new(MockAsr::text("langsam")))), 
+        capture: Box::new(|mut on_block| {
+            let t = std::thread::spawn(move || {
+                for _ in 0..10 {
+                    on_block(&vec![2000i16; 1600]);
+                }
+            });
+            let stop: StopCapture = Box::new(move || t.join().map_err(|_| "weg".into()));
+            Ok(stop.into())
+        }),
+        post: Box::new(|raw| raw.to_string()),
+        injector: Box::new(SlowScreen(Mutex::default())),
+        notify: Box::new(|_| ()),
+        patience: PATIENT,
+    })
+    .unwrap();
+    let stopper = d.stopper();
+    let thread = std::thread::spawn(move || d.run());
+    eventually("Modell bereit", || request(&socket, "status").unwrap()["model"] == "ready");
+    let watch_sock = socket.clone();
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let watcher = std::thread::spawn(move || {
+        let mut stream = UnixStream::connect(&watch_sock).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        writeln!(stream, "{{\"cmd\":\"watch\"}}").unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut events = Vec::new();
+        let mut line = String::new();
+        while reader.read_line(&mut line).unwrap_or(0) > 0 {
+            let v: Value = serde_json::from_str(&line).unwrap();
+            if events.is_empty() {
+                let _ = ready_tx.send(());
+            }
+            let done = events.iter().any(|e: &Value| e["state"] == "recording") && v["state"] == "idle";
+            events.push(v);
+            line.clear();
+            if done {
+                break;
+            }
+        }
+        events
+    });
+    ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(request(&socket, "start").unwrap()["state"], "recording");
+    std::thread::sleep(Duration::from_millis(30));
+    let t = std::time::Instant::now();
+    let answer = request(&socket, "stop").unwrap();
+    let elapsed = t.elapsed().as_millis() as u64;
+    assert_eq!(answer["text"], "langsam");
+    assert!(answer["text_ms"].as_u64().unwrap() >= 180, "Zustellzeit bis nach der Eingabe: {answer}");
+    assert!(elapsed >= 180);
+    let events = watcher.join().unwrap();
+    let states: Vec<&str> = events.iter().map(|e| e["state"].as_str().unwrap_or("")).collect();
+    let rec_at = states.iter().position(|s| *s == "recording").expect("recording");
+    let trans_at = states.iter().position(|s| *s == "transcribing").expect("transcribing");
+    let idle_after = states[trans_at..].iter().position(|s| *s == "idle").expect("idle");
+    assert!(trans_at > rec_at, "{states:?}");
+    assert!(!states[rec_at..trans_at].contains(&"idle"), "kein Idle zwischen Recording und Processing: {states:?}");
+    assert_eq!(idle_after, 1, "direkt nach dem Einfügen idle: {states:?}");
+    stopper.stop();
+    thread.join().unwrap().unwrap();
+}
+
+
+/// Zählt die Recognition-Reihenfolge: alte Aufnahmen (Wert 100) und Live (Wert 500), jeweils 250 ms
+struct OrderedAsr {
+    order: Mutex<Vec<&'static str>>,
+}
+
+impl AsrEngine for OrderedAsr {
+    fn name(&self) -> String {
+        "ordered".into()
+    }
+    fn transcribe(&self, s: &[f32], _: u32) -> Result<String, AsrError> {
+        if s.iter().all(|x| *x == 0.0) {
+            return Ok(String::new());
+        }
+        std::thread::sleep(Duration::from_millis(250));
+        let is_live = s.iter().any(|x| *x > 0.01);
+        let tag = if is_live { "live" } else { "alt" };
+        self.order.lock().unwrap().push(tag);
+        Ok(tag.into())
+    }
+}
+
+#[test]
+fn live_dictation_jumps_between_recovery_items_and_is_never_marked_done_by_recovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = RecordingStore::new(dir.path().join("recordings"));
+    let mut old_ids = Vec::new();
+    for _ in 0..2 {
+        let mut rec = store.start(16_000).unwrap();
+        rec.write_block(&vec![100i16; 16_000]).unwrap();
+        old_ids.push(rec.finish().unwrap().id);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let asr = Arc::new(OrderedAsr { order: Mutex::default() });
+    let engine = asr.clone();
+    let r = run_in(dir, vec![500i16; 16_000], 0, Screen::default(), PATIENT, move || Ok(engine));
+    eventually("Modell bereit", || r.ask("status")["model"] == "ready");
+    std::thread::sleep(Duration::from_millis(30)); // Recovery hat das erste alte Stück begonnen
+    assert_eq!(r.ask("start")["state"], "recording");
+    let live = r.ask("stop");
+    assert_eq!(live["text"], "live", "{live}");
+    assert_eq!(*r.screen.pasted.lock().unwrap(), ["live"]);
+    eventually("beide alten Aufnahmen nachgeholt", || r.pending().iter().all(|p| p.1.is_some()));
+    let order = asr.order.lock().unwrap().clone();
+    assert_eq!(order.iter().filter(|x| **x == "live").count(), 1, "{order:?}");
+    let live_pos = order.iter().position(|x| *x == "live").unwrap();
+    assert!(live_pos <= 1 && order.len() >= 2, "Live wird zwischen den alten Stücken vorgezogen: {order:?}");
+    assert_eq!(order[order.len() - 1], "alt", "nach Live geht das nächste alte Stück weiter: {order:?}");
+    // Live wurde normal zugestellt und nicht von Recovery umbenannt/überschrieben
+    let pending_ids: Vec<String> = r.pending_ids();
+    for id in &old_ids {
+        assert!(pending_ids.contains(id), "alte Aufnahme bleibt offen: {id} in {pending_ids:?}");
+    }
+    assert_eq!(pending_ids.len(), 2);
+    assert!(std::fs::read_dir(r.dir.path().join("recordings")).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".done.wav")).count() == 1);
+    r.end().unwrap();
+}
+
+#[test]
+fn insert_last_inserts_the_latest_saved_text_even_from_a_failed_dictation() {
+    let dir = tempfile::tempdir().unwrap();
+    let rec_dir = dir.path().join("recordings");
+    std::fs::create_dir_all(&rec_dir).unwrap();
+    std::fs::write(rec_dir.join("rec-20261201-100000-aaaa.wav"), tell_core::wav::header(0, 16_000, 1)).unwrap();
+    std::fs::write(rec_dir.join("rec-20261201-100000-aaaa.txt"), "letzter gesicherter Text").unwrap();
+    let r = run_in(dir, vec![], 0, Screen::default(), PATIENT, || Ok(Arc::new(MockAsr::text("x"))));
+    eventually("Modell bereit", || r.ask("status")["model"] == "ready");
+    let v = request_json(&r.socket, &serde_json::json!({"cmd": "insert_last"})).unwrap();
+    assert_eq!((v["ok"].as_bool(), v["text"].as_str()), (Some(true), Some("letzter gesicherter Text")), "{v}");
+    assert_eq!(*r.screen.pasted.lock().unwrap(), ["letzter gesicherter Text"]);
+    // Recovery-Annahme über den Daemon ist ehrlich bestätigt
+    let q = request_json(&r.socket, &serde_json::json!({"cmd": "recover", "queued": true})).unwrap();
+    assert_eq!((q["ok"].as_bool(), q["queued"].as_bool()), (Some(true), Some(true)), "{q}");
+    r.end().unwrap();
 }

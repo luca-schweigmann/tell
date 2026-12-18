@@ -1,4 +1,6 @@
 //! Per-user Run entry, never elevation. Portable installations only opt in on an explicit settings action.
+//! The Store package cannot use the Run entry (Windows keeps its registry writes private to the package), so it
+//! switches the startup task declared in `packaging/package-msix.ps1` instead.
 #[cfg(windows)]
 use super::wide;
 #[cfg(windows)]
@@ -36,8 +38,61 @@ fn open(access: REG_SAM_FLAGS) -> io::Result<Key> {
         Err(io::Error::from_raw_os_error(r as i32))
     }
 }
+/// Läuft Tell aus dem Microsoft Store (Paketidentität)?
+#[cfg(windows)]
+pub fn store_package() -> bool {
+    static STORE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *STORE.get_or_init(|| {
+        // Wine (und andere WinRT-Stubs) liefert bei `Current()` ein Objekt, dessen `Id()` fehlschlägt; ohne vollständigen
+        // Paketnamen ist es kein Store-Paket. Sonst hielten Selftest, Update und Autostart die Setup-Fassung für MSIX.
+        windows::ApplicationModel::Package::Current()
+            .and_then(|package| package.Id())
+            .and_then(|id| id.FullName())
+            .is_ok_and(|full_name| !full_name.is_empty())
+    })
+}
+/// Hat Windows dieses Store-Paket bei der Anmeldung gestartet (nicht der Mensch über Startmenü, Store oder Terminal)?
+#[cfg(windows)]
+pub fn started_by_windows() -> bool {
+    use windows::ApplicationModel::{Activation::ActivationKind, AppInstance};
+    AppInstance::GetActivatedEventArgs().and_then(|a| a.Kind()).is_ok_and(|k| k == ActivationKind::StartupTask)
+}
+/// `TaskId` im Manifest des Store-Pakets
+#[cfg(windows)]
+const STORE_TASK: &str = "TellStartup";
+/// Wartet auf WinRT in einem eigenen Thread: der Aufrufer darf ein STA sein, dort würde das Warten hängen
+#[cfg(windows)]
+fn store_task(change: Option<bool>) -> io::Result<bool> {
+    use windows::ApplicationModel::{StartupTask, StartupTaskState as S};
+    let run = move || -> windows::core::Result<S> {
+        let task = StartupTask::GetAsync(&STORE_TASK.into())?.join()?;
+        match change {
+            Some(true) => task.RequestEnableAsync()?.join(),
+            Some(false) => {
+                task.Disable()?;
+                task.State()
+            }
+            None => task.State(),
+        }
+    };
+    let state = std::thread::spawn(run)
+        .join()
+        .map_err(|_| io::Error::other("Autostart-Abfrage abgebrochen"))?
+        .map_err(io::Error::other)?;
+    let on = matches!(state, S::Enabled | S::EnabledByPolicy);
+    match change {
+        Some(true) if !on => Err(io::Error::other(
+            "Windows hat den Autostart für Tell ausgeschaltet. Bitte im Task-Manager unter „Autostart von Apps“ einschalten.",
+        )),
+        Some(false) if on => Err(io::Error::other("Den Autostart von Tell gibt hier eine Richtlinie vor.")),
+        _ => Ok(on),
+    }
+}
 #[cfg(windows)]
 pub fn enabled() -> io::Result<bool> {
+    if store_package() {
+        return store_task(None);
+    }
     let key = match open(KEY_QUERY_VALUE) {
         Ok(k) => k,
         Err(e) if e.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32) => return Ok(false),
@@ -78,6 +133,9 @@ pub fn enabled() -> io::Result<bool> {
 }
 #[cfg(windows)]
 pub fn set(on: bool) -> io::Result<()> {
+    if store_package() {
+        return store_task(Some(on)).map(|_| ());
+    }
     let key = open(KEY_SET_VALUE)?;
     let name = wide(NAME);
     let result = if on {

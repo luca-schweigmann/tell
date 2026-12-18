@@ -295,8 +295,8 @@ extension Engine {
         let cb = gpu.queue.makeCommandBuffer()!
         let pass = Pass(cb, profiler: profiler)
         encodeMel(pass, samples: audio.count, T: T, audio: audioBuf, mel: melBuf, stats: melStats)
-        encodeEncoder(pass, T: T, T1: T1, T2: T2, T3: T3)
-        encodeCrossKV(pass, from: enc, T3: T3)
+        try encodeEncoder(pass, T: T, T1: T1, T2: T2, T3: T3)
+        try encodeCrossKV(pass, from: enc, T3: T3)
         encodeEmbedding(pass, rows: prompt.count)
         pass.end()
         cb.commit()

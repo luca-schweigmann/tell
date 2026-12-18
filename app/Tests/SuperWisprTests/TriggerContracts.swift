@@ -232,6 +232,15 @@ enum TriggerContracts {
         report("T3: linke Option (Blur) stoppt nicht, auch wenn die rechte Option diktiert; die rechte stoppt",
                blurHold.actions == [.startT3] && blurHold.engine.isT3Recording && blurHold.swallow == [true, true, false, false]
                && thenStop.actions == [.startT3, .stop(send: true)], "\(blurHold.actions) \(thenStop.actions)")
+        let del = feed(luca, start + key(51, 0, 1) + key(51, cmd, 2))
+        var free = TriggerEngine(config: luca)
+        for e in start { _ = free.handle(e) }
+        free.t3FreeMode = true
+        let typed = (key(49, 0, 1) + key(11, 0, 2) + key(1, 0, 3) + key(48, 0, 4) + key(51, 0, 5) + key(6, cmd, 6)).map { free.handle($0) }
+        let done = free.handle(.keyDown(keyCode: 36, flags: 0, isRepeat: false, t: 7))
+        report("App-Shot: ⌫ nimmt zurück; im freien Modus gehören Leertaste, Buchstaben, Tab, ⌫ und ⌘Z der App, Enter beendet weiter",
+               del.actions == [.startT3, .t3Delete] && typed.allSatisfy { !$0.swallow && $0.actions.isEmpty }
+               && done.swallow && done.actions == [.stop(send: true)], "\(del.actions) \(done.actions)")
         // 1× kurz ⌘ tippen = Foto & Scrollen (auch entspannt bis 0,65 s); Start-⌘-Release, ⌘+Maustaste 3, ⌘+Taste und langes ⌘ (> 0,65 s) lösen nie aus
         let cmdTap = feed(luca, start + [.flags(keyCode: 55, flags: 0, t: 0.2),   // initiales ⌘ vom Start loslassen
                                          .flags(keyCode: 55, flags: cmd, t: 1.0), .flags(keyCode: 55, flags: 0, t: 1.15),   // Tap 1: Bild 1 sichern -> App bedienen

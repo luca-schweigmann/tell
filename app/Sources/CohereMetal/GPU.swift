@@ -58,6 +58,8 @@ public final class GPU {
     public let profile: GPUProfile
     public let gpuCoreCount: Int
     let library: MTLLibrary
+    let binaryCache: MetalBinaryCache
+    private let pipelineLock = NSLock()
     private var pipelines: [String: MTLComputePipelineState] = [:]
 
     public init() throws {
@@ -74,7 +76,20 @@ public final class GPU {
         guard let url = KernelSource.url("Kernels") else {
             throw EngineError.missingKernels
         }
-        library = try device.makeLibrary(source: String(contentsOf: url, encoding: .utf8), options: Self.metal4Options())
+        let source = try String(contentsOf: url, encoding: .utf8)
+        library = try device.makeLibrary(source: source, options: Self.metal4Options())
+        binaryCache = MetalBinaryCache(device: device, shaderName: "Kernels", shaderSource: source)
+    }
+
+    /// Loads a bundled `.metal` shader library alongside a best-effort `MTLBinaryArchive` disk cache.
+    func makeLibraryWithCache(named shaderName: String) throws -> (library: MTLLibrary, cache: MetalBinaryCache) {
+        guard let url = KernelSource.url(shaderName) else {
+            throw EngineError.missingKernels
+        }
+        let source = try String(contentsOf: url, encoding: .utf8)
+        let lib = try device.makeLibrary(source: source, options: Self.metal4Options())
+        let cache = MetalBinaryCache(device: device, shaderName: shaderName, shaderSource: source)
+        return (lib, cache)
     }
 
     /// Compile options for the kernels, which use Metal 4's tensor ops.
@@ -87,10 +102,17 @@ public final class GPU {
     }
 
     /// A pipeline for `name`, specialised by integer and boolean function constants (index -> value).
+    /// Thread-safe: concurrent on-demand compilation and background warmup share the in-memory and disk caches.
     func pipeline(_ name: String, ints: [Int: Int32] = [:], bools: [Int: Bool] = [:]) throws -> MTLComputePipelineState {
         let key = name + ints.sorted { $0.key < $1.key }.map { "|i\($0.key)=\($0.value)" }.joined()
             + bools.sorted { $0.key < $1.key }.map { "|b\($0.key)=\($0.value)" }.joined()
-        if let cached = pipelines[key] { return cached }
+        pipelineLock.lock()
+        if let cached = pipelines[key] {
+            pipelineLock.unlock()
+            return cached
+        }
+        pipelineLock.unlock()
+
         let constants = MTLFunctionConstantValues()
         for (index, value) in ints {
             var v = value
@@ -101,8 +123,15 @@ public final class GPU {
             constants.setConstantValue(&v, type: .bool, index: index)
         }
         let function = try library.makeFunction(name: name, constantValues: constants)
-        let state = try device.makeComputePipelineState(function: function)
+        let state = try binaryCache.makeComputePipelineState(function: function)
+
+        pipelineLock.lock()
+        if let existing = pipelines[key] {
+            pipelineLock.unlock()
+            return existing
+        }
         pipelines[key] = state
+        pipelineLock.unlock()
         return state
     }
 

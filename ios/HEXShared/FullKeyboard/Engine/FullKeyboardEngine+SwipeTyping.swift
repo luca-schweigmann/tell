@@ -111,9 +111,13 @@ extension FullKeyboardEngine {
         layerState.layer == .letters && field.takesWords && activeAccentMenu == nil
     }
 
-    /// The letter keys a swipe is read against, where they're drawn.
+    /// The letter keys a swipe is read against, where they're drawn. Cached per layout so a
+    /// preview and its final decode reuse the same keys instead of rebuilding them.
     var swipeKeys: TypingDecoder.Keys {
-        TypingDecoder.Keys(layout: layout) ?? TypingDecoder.Keys(centres: [:], pitch: .zero, bottomRowY: 0)
+        if let cachedSwipeKeys { return cachedSwipeKeys }
+        let keys = TypingDecoder.Keys(layout: layout) ?? TypingDecoder.Keys(centres: [:], pitch: .zero, bottomRowY: 0)
+        cachedSwipeKeys = keys
+        return keys
     }
 
     /// The word before a swipe's, lowercased, when only spaces (or the one the swipe will

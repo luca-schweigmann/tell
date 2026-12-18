@@ -5,7 +5,11 @@ import TellCore
 /// Transkript, Metadaten; Notizen mit Absatz-Merge). Läuft komplett im Sync-Kontext: `tell-protected.db` ist hier
 /// unerreichbar (TellDatabase verweigert sie), und eine geschützte Datenbank wird gar nicht erst angenommen.
 public enum SyncDatabaseBridge {
-    public enum Failure: Error, Equatable { case protectedDatabase }
+    public enum Failure: Error, Equatable {
+        case protectedDatabase
+        /// Ein Datenbankeintrag trägt ein unbekanntes/unlesbares Profil; ein Snapshot würde ihn sonst still verlieren.
+        case unreadableSnapshotElement(String)
+    }
 
     /// `tell.db` im Sync-Kontext öffnen (es gibt bewusst keinen Weg zur geschützten Datei).
     public static func openStandard(in directory: URL) throws -> TellDatabase {
@@ -17,10 +21,19 @@ public enum SyncDatabaseBridge {
         guard db.kind == .standard else { throw Failure.protectedDatabase }
         return try TellDatabase.$syncEngineContext.withValue(true) {
             let snippets = try db.snippets().map { SyncSnippet(id: $0.id, trigger: $0.trigger, text: $0.text, updated: $0.updated) }
-            let docs = try db.items(kind: "document", limit: 100_000).compactMap { i -> SyncTextDocument? in
-                let p = i.profile.flatMap(MeetingPrivacyProfile.init(rawValue:))
-                guard i.profile == nil || p != nil, SyncReplica.isSyncable(p) else { return nil }
-                return SyncTextDocument(id: i.id, title: i.title, text: i.body, profile: p)
+            var docs: [SyncTextDocument] = []
+            for i in try db.items(kind: "document", limit: 100_000) {
+                let p: MeetingPrivacyProfile?
+                if let raw = i.profile {
+                    guard let parsed = MeetingPrivacyProfile(rawValue: raw) else {
+                        throw Failure.unreadableSnapshotElement("document:\(i.id)")
+                    }
+                    p = parsed
+                } else {
+                    p = nil
+                }
+                guard SyncReplica.isSyncable(p) else { continue }
+                docs.append(SyncTextDocument(id: i.id, title: i.title, text: i.body, profile: p))
             }
             let m = try meetings(of: db)
             return SyncSnapshot(glossary: try db.glossary(), snippets: snippets, notes: m.notes, documents: docs, meetings: m.meetings)
@@ -43,7 +56,7 @@ public enum SyncDatabaseBridge {
         return try TellDatabase.$syncEngineContext.withValue(true) {
             var meetings: [SyncMeeting] = [], notes: [SyncMeetingNote] = []
             for r in try db.meetings() {
-                guard let e = entry(r) else { continue }
+                guard let e = try entry(r) else { continue }
                 meetings.append(e.meeting)
                 notes += e.notes
             }
@@ -51,14 +64,17 @@ public enum SyncDatabaseBridge {
         }
     }
 
-    /// Ein Meeting so, wie der Sync es sieht. nil = Profil nimmt nicht am Sync teil.
+    /// Ein Meeting so, wie der Sync es sieht. nil = Profil nimmt nicht am Sync teil (POINT/Kunde).
     struct Entry: Equatable {
         var meeting: SyncMeeting
         var notes: [SyncMeetingNote]
     }
 
-    static func entry(_ r: TellDatabase.MeetingRecord) -> Entry? {
-        guard let p = MeetingPrivacyProfile(rawValue: r.profile), SyncReplica.isSyncable(p) else { return nil }
+    static func entry(_ r: TellDatabase.MeetingRecord) throws -> Entry? {
+        guard let p = MeetingPrivacyProfile(rawValue: r.profile) else {
+            throw Failure.unreadableSnapshotElement("meeting:\(r.id)")
+        }
+        guard SyncReplica.isSyncable(p) else { return nil }
         let segments = r.segments.map { SyncMeeting.Segment(index: $0.index, start: $0.start, end: $0.end, speaker: $0.speaker, text: $0.text) }
         return Entry(meeting: SyncMeeting(id: r.id, title: r.title, started: r.started, profile: p, segments: segments, meta: r.meta),
                      notes: r.notes.map { SyncMeetingNote(id: r.id + "/" + $0.id, meetingID: r.id, title: r.title, text: $0.text, profile: p) })
@@ -89,7 +105,11 @@ public enum SyncDatabaseBridge {
         return try TellDatabase.$syncEngineContext.withValue(true) {
             let merged = entries(s)
             var current: [String: Entry] = [:]
-            for r in try db.meetings() { if let e = entry(r) { current[r.id] = e } }
+            var rawProfiles: [String: MeetingPrivacyProfile] = [:]
+            for r in try db.meetings() {
+                if let p = MeetingPrivacyProfile(rawValue: r.profile) { rawProfiles[r.id] = p }
+                if let e = try entry(r) { current[r.id] = e }
+            }
             let base = baseline.map(entries)
             var changes = MeetingChanges()
             // eine fremde ID, die einen Pfad bilden könnte, wird nie eingespielt (Journal, Audio und Export bauen Pfade daraus)
@@ -97,9 +117,19 @@ public enum SyncDatabaseBridge {
                 if let base, current[id] != base[id] { continue }
                 guard current[id] != merged[id] else { continue }
                 if let e = merged[id] {
+                    // Ein lokales POINT/Kunde oder ein strengeres Profil wird von einem älteren/offeneren Remote-Stand
+                    // nie herabgestuft oder wieder angelegt.
+                    guard let local = rawProfiles[id] else {
+                        if try db.saveMeeting(record(e), updated: now) { changes.upserted.append(id) }
+                        continue
+                    }
+                    guard SyncReplica.isSyncable(local), local.strictness <= e.meeting.profile.strictness else { continue }
                     if try db.saveMeeting(record(e), updated: now) { changes.upserted.append(id) }
-                } else if try db.deleteMeeting(id) {
-                    changes.deleted.append(id)
+                } else {
+                    if let local = rawProfiles[id], !SyncReplica.isSyncable(local) { continue }
+                    if try db.deleteMeeting(id) {
+                        changes.deleted.append(id)
+                    }
                 }
             }
             return changes
@@ -133,9 +163,29 @@ public enum SyncDatabaseBridge {
                 }
 
                 let docIDs = Set(s.documents.map(\.id))
-                for old in try db.items(kind: "document", limit: 100_000) where !docIDs.contains(old.id) { try db.deleteItem(old.id) }
+                for old in try db.items(kind: "document", limit: 100_000) where !docIDs.contains(old.id) {
+                    // Ein lokal verschärftes Profil (POINT/Kunde) wird nie durch einen fehlenden Remote-Eintrag gelöscht.
+                    if let raw = old.profile, let local = MeetingPrivacyProfile(rawValue: raw), !SyncReplica.isSyncable(local) {
+                        continue
+                    }
+                    if let raw = old.profile, MeetingPrivacyProfile(rawValue: raw) == nil {
+                        throw Failure.unreadableSnapshotElement("document:\(old.id)")
+                    }
+                    try db.deleteItem(old.id)
+                }
                 for d in s.documents {
+                    // Ein Remote-Stand darf nie ein Lokal-Profil (POINT/Kunde) in tell.db anlegen oder aktivieren.
+                    if let p = d.profile, !SyncReplica.isSyncable(p) { continue }
                     let existing = try db.item(d.id)
+                    if let e = existing, let raw = e.profile, MeetingPrivacyProfile(rawValue: raw) == nil {
+                        throw Failure.unreadableSnapshotElement("document:\(d.id)")
+                    }
+                    if let e = existing, let raw = e.profile, let local = MeetingPrivacyProfile(rawValue: raw) {
+                        // lokales strengeres/geschütztes Profil nie durch einen offeneren Remote-Stand ersetzen
+                        if !SyncReplica.isSyncable(local) { continue }
+                        let incoming = d.profile?.strictness ?? 0
+                        if local.strictness > incoming { continue }
+                    }
                     if let e = existing, e.kind == "document", e.title == d.title, e.body == d.text, e.profile == d.profile?.rawValue { continue }
                     let created = existing?.created ?? now
                     try db.upsert(TellDatabase.Item(id: d.id, kind: "document", created: created, updated: now,

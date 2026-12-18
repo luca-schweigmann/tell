@@ -49,10 +49,12 @@ struct FullKeyboardPalette: Equatable {
     var keysAreDark: Bool { colors.map { !$0.hasDarkLabels } ?? isDark }
     /// A label or symbol on a key, its pop-up or the accent callout.
     var keyText: UIColor { keysAreDark ? .white : .black }
-    /// The space bar's language name. On a tinted key, white at 0.7 keeps 5:1 or more where
-    /// Automatic's 0.56 over grey keys would drop under 4.5:1.
+    /// The space bar's language name: white at 0.70 on dark keys (Automatic in Dark Mode or a
+    /// tinted theme), keeping 5:1 or more where 0.56 over grey keys would drop under 4.5:1.
     var keyTextMuted: UIColor {
-        guard let colors else { return textMuted }
+        guard let colors else {
+            return isDark ? UIColor(white: 1, alpha: 0.7) : textMuted
+        }
         return colors.hasDarkLabels ? Self.rgb(0x525763) : UIColor(white: 1, alpha: 0.7)
     }
 
@@ -76,6 +78,8 @@ struct FullKeyboardPalette: Equatable {
     var spaceHeldFill: UIColor { colors?.spaceHeldFill ?? (isDark ? UIColor(white: 1, alpha: 0.1) : Self.rgb(0xF2F2F7)) }
     /// Secondary fill for non-key chips and the recording panel's cancel pill.
     var functionFill: UIColor { isDark ? UIColor(white: 1, alpha: 0.09) : UIColor(white: 0, alpha: 0.065) }
+    /// The strip's idle dictation trigger fill.
+    var triggerFill: UIColor { isDark ? UIColor(white: 0.35, alpha: 1) : .white }
     /// Flat keycaps, with or without a theme.
     var keyShadow: UIColor { .clear }
 
@@ -118,8 +122,12 @@ struct FullKeyboardPalette: Equatable {
     }
     /// An off return key's glyph: barely there (10% of the label colour on Apple's, light or dark).
     var returnDisabledInk: UIColor { keyText.withAlphaComponent(0.1) }
-    /// Tell Signal Vermilion for the warm/active apple mark (D-008).
-    var warmCore: UIColor { isDark ? Self.rgb(0xFF3B30) : Self.rgb(0xE03E2D) }
+    /// Tell Signal Vermilion for the warm/active apple mark (D-008): #FF5232 dark, #D63A24 light.
+    var warmCore: UIColor { isDark ? Self.rgb(0xFF5232) : Self.rgb(0xD63A24) }
+    /// A pressed primary action on the recording panel (Signal Vermilion, darker).
+    var primaryPressedFill: UIColor { Self.rgb(0x9C1F12) }
+    /// Destructive ink on the glass, matching the app's danger colour in this appearance.
+    var danger: UIColor { isDark ? Self.rgb(0xFF453A) : Self.rgb(0xE03E2D) }
 
     static let cornerRadius: CGFloat = 8.5
 }

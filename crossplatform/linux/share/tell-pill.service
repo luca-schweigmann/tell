@@ -4,7 +4,7 @@ PartOf=tell.service
 After=tell.service
 
 [Service]
-ExecStart=%h/.local/share/tell/current/bin/tell-pill
+ExecStart="%h/.local/share/tell/current/bin/tell-pill"
 Restart=on-failure
 RestartSec=2
 NoNewPrivileges=yes

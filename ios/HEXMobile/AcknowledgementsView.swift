@@ -139,9 +139,20 @@ struct AcknowledgementsView: View {
             """
         ),
         Entry(
+            title: "Cohere Transcribe 2.0 Nano",
+            body: """
+            Settings › Advanced › Speech model: Standard (Recommended) downloads Cohere Transcribe \
+            2.0 Nano by Cohere Labs (huggingface.co/CohereLabs/cohere-transcribe-2.0-nano), \
+            licensed under the Apache License, Version 2.0 \
+            (apache.org/licenses/LICENSE-2.0). Core ML conversion by FluidInference \
+            (huggingface.co/FluidInference/cohere-transcribe-2.0-nano-coreml, revision 98f452a), \
+            which stores the encoder's weights as 8-bit integers; Tell uses its files unchanged.
+            """
+        ),
+        Entry(
             title: "Parakeet Ultra",
             body: """
-            Settings › Dictation › Model: Multilingual downloads Parakeet Ultra by Moondream \
+            Settings › Advanced › Speech model: Multilingual downloads Parakeet Ultra by Moondream \
             (huggingface.co/moondream/parakeet-ultra), a post-training of NVIDIA's Parakeet \
             TDT 0.6B v3 (huggingface.co/nvidia/parakeet-tdt-0.6b-v3), both licensed under \
             Creative Commons Attribution 4.0 International \

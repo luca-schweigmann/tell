@@ -124,14 +124,6 @@ private struct KeySettings: View {
 private struct RecognitionSettings: View {
     @ObservedObject var state: AppState
     @ObservedObject var settings: Settings
-    /// AirPods-Schutz macht Tell selbst. Nur wer ihn ausgeschaltet hat, sieht die Zeile (und behält sie, solange das Fenster offen ist).
-    @State private var showsAirPods: Bool
-
-    init(state: AppState, settings: Settings) {
-        self.state = state
-        self.settings = settings
-        _showsAirPods = State(initialValue: !settings.avoidBluetoothMic)
-    }
 
     private var polishNote: String {
         if settings.polishEngine == .appleIntelligence, !state.appleIntelligenceAvailable {
@@ -159,10 +151,8 @@ private struct RecognitionSettings: View {
             TellDivider()
             ToggleRow(title: "Text neben dem Cursor beachten", subtitle: "Trifft Namen besser. Nie in Passwortfeldern.",
                       isOn: $settings.contextEnabled)
-            if showsAirPods {
-                TellDivider()
-                ToggleRow(title: "AirPods-Ton schützen", subtitle: "Nimmt dann das Mikrofon im Mac.", isOn: $settings.avoidBluetoothMic)
-            }
+            TellDivider()
+            ToggleRow(title: "AirPods-Ton schützen", subtitle: "Nimmt dann das Mikrofon im Mac.", isOn: $settings.avoidBluetoothMic)
         }
     }
 }

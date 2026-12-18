@@ -1,5 +1,5 @@
 import Foundation
-import TellCore
+import TellShared
 
 /// Tell's user dictionary (terms + heard-as aliases) stored in the shared App Group JSON
 /// so both the companion app and the keyboard extension read it without SQLite, and automatically
@@ -112,9 +112,26 @@ nonisolated struct TellWordEntry: Identifiable, Equatable, Sendable {
 
 nonisolated struct TellGlossaryStore: Sendable {
     let url: URL
+    /// The `UserDefaults` suite holding the keyboard's own words (`CustomVocabularySettings`). Only the App Group's
+    /// glossary reads them by default; a store elsewhere (tests, previews) stays on its own unless given a suite.
+    let vocabularySuite: String?
 
-    init(directory: URL = TellAppGroup.containerURL) {
+    init(directory: URL = TellAppGroup.containerURL, vocabularySuite: String? = nil) {
         self.url = directory.appendingPathComponent("glossary.json")
+        self.vocabularySuite = vocabularySuite
+            ?? (directory.standardizedFileURL == TellAppGroup.containerURL.standardizedFileURL ? TellAppGroup.identifier : nil)
+    }
+
+    /// Words the keyboard learned or the dictionary editor added straight into `CustomVocabularySettings` join the
+    /// glossary instead of being overwritten by its mirror: merge, never replace.
+    func adoptingKeyboardWords(_ glossary: TellGlossary) -> TellGlossary {
+        guard let vocabularySuite, let defaults = UserDefaults(suiteName: vocabularySuite) else { return glossary }
+        var merged = glossary
+        let known = Set((glossary.terms + Array(glossary.aliases.values)).map { $0.lowercased() })
+        for term in CustomVocabularySettings(defaults: defaults).terms where !known.contains(term.lowercased()) {
+            merged.addTerm(term)
+        }
+        return merged
     }
 
     func load() -> TellGlossary {

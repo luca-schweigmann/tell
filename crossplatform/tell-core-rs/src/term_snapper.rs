@@ -235,9 +235,11 @@ pub fn snap(text: &str, terms: &[String], screen: &[String]) -> SnapResult {
                 }
                 let onset = phon.pair(&key[..4]).0.first().copied();
                 let Some(candidates) = index.fuzzy.get(&onset) else { continue };
+                // einmal je Textfenster, nicht je Kandidat
+                let key_phon = phon.pair(&key);
                 let d = digits_of(i, j);
                 for x in candidates {
-                    let Some(score) = fuzzy_score(&atoms[i..j], &key, &d, x, &mut phon) else { continue };
+                    let Some(score) = fuzzy_score(&atoms[i..j], &key, &key_phon, &d, x, &mut phon) else { continue };
                     if splits_compound(&s, &ranges, i, j, x) || in_path(&s, atoms[i].range.start, atoms[j - 1].range.end) {
                         continue;
                     }
@@ -310,7 +312,18 @@ fn may_be_mangled(w: &[Atom]) -> bool {
     !function_words().contains(w[0].low.as_str()) && !function_words().contains(w[w.len() - 1].low.as_str())
 }
 
-fn fuzzy_score(w: &[Atom], key: &[char], digits: &[String], x: &Term, phon: &mut PhonCache) -> Option<f64> {
+/// Maximale theoretische `SequenceMatcher::ratio()` zweier Folgen: `2 * min(len_a, len_b) / (len_a + len_b)`.
+/// Beweis: die Summe der passenden Blöcke ist höchstens `min(len_a, len_b)`, und `ratio = 2 * m / (len_a + len_b)`.
+fn ratio_upper_bound(a: usize, b: usize) -> f64 {
+    let total = a + b;
+    if total == 0 { 1.0 } else { 2.0 * a.min(b) as f64 / total as f64 }
+}
+
+fn phon_upper_bound(a: &PhonKey, b: &PhonKey) -> f64 {
+    ratio_upper_bound(a.0.len(), b.0.len()).max(ratio_upper_bound(a.1.len(), b.1.len()))
+}
+
+fn fuzzy_score(w: &[Atom], key: &[char], kp: &PhonKey, digits: &[String], x: &Term, phon: &mut PhonCache) -> Option<f64> {
     let ratio = key.len() as f64 / x.key.len() as f64;
     if !(LEN_MIN..=LEN_MAX).contains(&ratio) {
         return None;
@@ -336,18 +349,21 @@ fn fuzzy_score(w: &[Atom], key: &[char], digits: &[String], x: &Term, phon: &mut
             return None;
         }
     }
-    let kp = phon.pair(key);
     if kp.0.first() != x.phon_key.0.first() {
         return None; // „Brain“ ist nicht „GBrain“
+    }
+    // Verlustfreier Vorfilter: liegt schon die theoretische Obergrenze strikt unter dem Schwellwert, kann
+    // SequenceMatcher ihn nie erreichen. Gleichstand (`==`) wird gerechnet, nicht verworfen.
+    if ratio_upper_bound(key.len(), x.key.len()) < SPELL_NEED || phon_upper_bound(kp, &x.phon_key) < need {
+        return None;
     }
     let spell = SequenceMatcher::new(key, &x.key).ratio();
     if spell < SPELL_NEED {
         return None;
     }
-    let sim = phon_sim(&kp, &x.phon_key);
-    if sim < need {
+    let Some(sim) = phon_sim_at_least(kp, &x.phon_key, need) else {
         return None;
-    }
+    };
     if kp.0 != x.phon_key.0 {
         // kein echtes Homophon:
         if contains(&x.key, key) || contains(key, &x.key) {
@@ -382,13 +398,21 @@ fn word_matches(spoken: &[char], part: &[char], phon: &mut PhonCache) -> bool {
     if sp.0 == pp.0 || sp.1 == pp.1 {
         return true;
     }
-    spoken.len().min(part.len()) >= 5 && sp.0.first() == pp.0.first() && phon_sim(&sp, &pp) >= 0.8
+    spoken.len().min(part.len()) >= 5 && sp.0.first() == pp.0.first() && phon_sim_at_least(&sp, &pp, 0.8).is_some()
 }
 
-fn phon_sim(a: &PhonKey, b: &PhonKey) -> f64 {
-    let x = SequenceMatcher::new(&a.0, &b.0).ratio();
-    let y = SequenceMatcher::new(&a.1, &b.1).ratio();
-    x.max(y)
+/// Wie `phon_sim` (Maximum beider Lautschlüssel-Ratios), aber mit sicherem Längenvorfilter: Folgen, deren Obergrenze
+/// strikt unter `need` liegt, werden nicht mit `SequenceMatcher` verglichen. Gibt `None` zurück, wenn `phon_sim < need`.
+fn phon_sim_at_least(a: &PhonKey, b: &PhonKey, need: f64) -> Option<f64> {
+    let upper0 = ratio_upper_bound(a.0.len(), b.0.len());
+    let upper1 = ratio_upper_bound(a.1.len(), b.1.len());
+    if upper0.max(upper1) < need {
+        return None;
+    }
+    let x = if upper0 < need { f64::NEG_INFINITY } else { SequenceMatcher::new(&a.0, &b.0).ratio() };
+    let y = if upper1 < need { f64::NEG_INFINITY } else { SequenceMatcher::new(&a.1, &b.1).ratio() };
+    let sim = x.max(y);
+    (sim >= need).then_some(sim)
 }
 
 /// Teil einer URL, Mailadresse, eines Pfads, Flags oder Bezeichners: wird nie umgeschrieben
@@ -798,5 +822,192 @@ mod tests {
     fn phon_rules() {
         assert_eq!(phon("Schule"), "sule");
         assert_eq!(phon("Whisper"), phon("Wisper"));
+    }
+
+    fn glossary_400() -> Vec<String> {
+        let mut terms: Vec<String> = [
+            "Supabase", "LinearApp", "GitHub", "SuperWispr", "Claude Code", "North Star Studio", "Kubernetes", "PostgreSQL",
+            "TypeScript", "Docker Compose", "Nextcloud", "Notion", "Obsidian", "FastAPI", "GraphQL", "Webhooks", "Projekt Süd",
+            "Projekt Nord", "Mitarbeiter", "Sicherheit", "Synchronisation", "Verschlüsselung", "Wiederherstellung", "Aufnahme",
+            "Erkennung", "Glossar", "Snippets", "Protokoll", "Rückerstattung", "Quartalsbudget", "Meilenstein", "Kundenvertrag",
+            "Vertriebsleiter", "Entwicklerteam", "Werkzeugkasten", "Sitzungsprotokoll", "Zahlungsziel", "Angebotsvorlage",
+            "Rechnungsnummer", "Lieferantenliste",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let stems = [
+            "Alpha", "Beta", "Gamma", "Delta", "Epsilon", "Zeta", "Eta", "Theta", "Iota", "Kappa", "Lambda", "Mu", "Nu", "Xi",
+            "Omicron", "Pi", "Rho", "Sigma", "Tau", "Upsilon",
+        ];
+        while terms.len() < 400 {
+            let i = terms.len();
+            terms.push(format!("{}{}", stems[i % stems.len()], i));
+        }
+        terms
+    }
+
+    /// Alte, ungefilterte Bewertung als Referenz für die Parität (ohne Längenvorfilter und ohne geteilten Fenster-Phonkey)
+    fn fuzzy_score_reference(w: &[Atom], key: &[char], digits: &[String], x: &Term, phon: &mut PhonCache) -> Option<f64> {
+        let ratio = key.len() as f64 / x.key.len() as f64;
+        if !(LEN_MIN..=LEN_MAX).contains(&ratio) {
+            return None;
+        }
+        if digits != x.digits.as_slice() {
+            return None;
+        }
+        let need;
+        if w.len() == 1 {
+            if !w[0].upper_start || common_words().contains(w[0].low.as_str()) {
+                return None;
+            }
+            need = PHON_NEED;
+        } else {
+            if w.iter().any(|a| function_words().contains(a.low.as_str()) && !x.own_words.contains(&a.low)) {
+                return None;
+            }
+            if w[0].upper_start {
+                need = PHON_NEED;
+            } else if x.distinctive {
+                need = PHON_TIGHT;
+            } else {
+                return None;
+            }
+        }
+        let kp = phon.pair(key);
+        if kp.0.first() != x.phon_key.0.first() {
+            return None;
+        }
+        let spell = SequenceMatcher::new(key, &x.key).ratio();
+        if spell < SPELL_NEED {
+            return None;
+        }
+        let sim = SequenceMatcher::new(&kp.0, &x.phon_key.0).ratio().max(SequenceMatcher::new(&kp.1, &x.phon_key.1).ratio());
+        if sim < need {
+            return None;
+        }
+        if kp.0 != x.phon_key.0 {
+            if contains(&x.key, key) || contains(key, &x.key) {
+                return None;
+            }
+            let m = key.len().min(x.key.len());
+            let mut common = m;
+            for p in 0..m {
+                if key[p] != x.key[p] {
+                    common = p;
+                    break;
+                }
+            }
+            if common + INFLECTION_TAIL >= m {
+                return None;
+            }
+        }
+        if w.len() == x.parts.len() && x.parts.len() > 1 {
+            for (a, p) in w.iter().zip(x.parts.iter()) {
+                let sp = phon.pair(&a.low_scalars);
+                let pp = phon.pair(p);
+                let same = sp.0 == pp.0
+                    || sp.1 == pp.1
+                    || (a.low_scalars.len().min(p.len()) >= 5
+                        && sp.0.first() == pp.0.first()
+                        && SequenceMatcher::new(&sp.0, &pp.0).ratio().max(SequenceMatcher::new(&sp.1, &pp.1).ratio()) >= 0.8);
+                if !same {
+                    return None;
+                }
+            }
+        }
+        Some(sim + spell)
+    }
+
+    #[test]
+    fn prefilter_upper_bound_holds_for_400_term_glossary() {
+        let terms = glossary_400();
+        let index = build_index(&terms, &HashSet::new());
+        let all: Vec<&Arc<Term>> = index.exact.values().collect();
+        assert_eq!(all.len(), 400);
+        for (i, x) in all.iter().enumerate().step_by(5) {
+            for y in all.iter().skip(i).step_by(7) {
+                let char_bound = ratio_upper_bound(x.key.len(), y.key.len());
+                let actual_spell = SequenceMatcher::new(&x.key, &y.key).ratio();
+                assert!(actual_spell <= char_bound + 1e-12, "Zeichen-Obergrenze verletzt");
+                if char_bound < SPELL_NEED {
+                    assert!(actual_spell < SPELL_NEED, "Vorfilter würde einen gültigen Treffer verlieren");
+                }
+                let phon_bound = phon_upper_bound(&x.phon_key, &y.phon_key);
+                let actual_phon = SequenceMatcher::new(&x.phon_key.0, &y.phon_key.0)
+                    .ratio()
+                    .max(SequenceMatcher::new(&x.phon_key.1, &y.phon_key.1).ratio());
+                assert!(actual_phon <= phon_bound + 1e-12, "Phonem-Obergrenze verletzt");
+                for need in [PHON_NEED, PHON_TIGHT] {
+                    if phon_bound < need {
+                        assert!(actual_phon < need);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn prefilter_and_window_phon_cache_match_reference_on_400_term_glossary() {
+        let terms = glossary_400();
+        let screen: HashSet<&str> = HashSet::new();
+        let index = build_index(&terms, &screen);
+        let probe = "läuft auf Superbase und linear app mit github, kubernetis, postgresql, quartalsbudget und projet süd für das ganze team";
+        let s: Scalars = probe.chars().collect();
+        let ranges = atoms_of(&s);
+        let atoms: Vec<Atom> = ranges
+            .iter()
+            .map(|r| {
+                let slice = &s[r.clone()];
+                let low = casefold(&chars_to_string(slice));
+                let low_scalars: Scalars = low.chars().collect();
+                Atom {
+                    range: r.clone(),
+                    key: low_scalars.iter().copied().filter(|c| is_alnum(*c)).collect(),
+                    low_scalars,
+                    low,
+                    digits: digit_runs(slice),
+                    upper_start: is_upper(s[r.start]),
+                }
+            })
+            .collect();
+        let n = atoms.len();
+        let mut joined = vec![false; n];
+        for k in 0..n.saturating_sub(1) {
+            joined[k] = is_gap(&s[atoms[k].range.end..atoms[k + 1].range.start]);
+        }
+        let mut phon_prod = PhonCache::default();
+        let mut phon_ref = PhonCache::default();
+        let mut compared = 0usize;
+        for i in 0..n {
+            let mut key: Scalars = Vec::new();
+            for j in i..(n.min(i + index.window)) {
+                if j > i && !joined[j - 1] {
+                    break;
+                }
+                key.extend_from_slice(&atoms[j].key);
+                if key.len() < 4 || !may_be_mangled(&atoms[i..=j]) {
+                    continue;
+                }
+                let key_phon = phon_prod.pair(&key);
+                let onset = key_phon.0.first().copied();
+                let Some(candidates) = index.fuzzy.get(&onset) else { continue };
+                let digits: Vec<String> = atoms[i..=j].iter().flat_map(|a| a.digits.iter().cloned()).collect();
+                for x in candidates {
+                    let got = fuzzy_score(&atoms[i..=j], &key, &key_phon, &digits, x, &mut phon_prod);
+                    let want = fuzzy_score_reference(&atoms[i..=j], &key, &digits, x, &mut phon_ref);
+                    assert_eq!(got, want, "Abweichung für Fenster „{}“ und Begriff „{}“", chars_to_string(&key), x.term);
+                    compared += 1;
+                }
+            }
+        }
+        assert!(compared >= 300, "zu wenige Kandidatenvergleiche: {compared}");
+        let results: Vec<SnapResult> = (0..3).map(|_| snap(probe, &terms, &[])).collect();
+        assert_eq!(results[0].text, results[1].text);
+        assert_eq!(results[1].text, results[2].text);
+        assert!(results[0].text.contains("Supabase"));
+        assert!(results[0].text.contains("LinearApp"));
+        assert!(results[0].text.contains("GitHub"));
+        assert!(results[0].snapped.iter().any(|t| t == "Supabase"));
     }
 }

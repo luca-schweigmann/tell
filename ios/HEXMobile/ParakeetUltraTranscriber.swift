@@ -1,4 +1,4 @@
-import FluidAudio
+import TellShared
 import Foundation
 import os
 
@@ -147,9 +147,9 @@ actor ParakeetUltraTranscriber: LocalTranscribing {
         let decoderLayers = await manager.decoderLayerCount
         var decoderState = TdtDecoderState.make(decoderLayers: decoderLayers)
         let result = try await manager.transcribe(audioURL, decoderState: &decoderState)
-        let text = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let text = await SpeechCheck.heard(result.text.trimmingCharacters(in: .whitespacesAndNewlines), in: audioURL)
         guard !text.isEmpty else {
-            throw TranscriberError.emptyTranscript
+            throw await SpeechCheck.emptyError(TranscriberError.emptyTranscript, for: audioURL)
         }
         return text
     }

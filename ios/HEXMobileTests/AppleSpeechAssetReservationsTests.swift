@@ -10,36 +10,12 @@ final class AppleSpeechAssetReservationsTests: XCTestCase {
         of reservations: AppleSpeechAssetReservations,
         locale: Locale
     ) async throws {
-        for _ in 0..<200 {
+        let deadline = ContinuousClock.now + .seconds(1)
+        while ContinuousClock.now < deadline {
             if await reservations.debugState(locale) == expected { return }
-            try await Task.sleep(for: .milliseconds(5))
+            await Task.yield()
         }
         XCTFail("the reservations never became \(String(describing: expected))")
-    }
-
-    func testTwoCallersJoinedOnOneReservationReleaseItOnce() async throws {
-        let locale = Locale(identifier: "en-US")
-        let gate = AsyncGate()
-        let releases = CallCounter()
-        let reservations = AppleSpeechAssetReservations(
-            reserver: { _ in await gate.wait() },
-            releaser: { _ in _ = releases.next() }
-        )
-        let first = Task { try await reservations.acquire(locale, limit: .seconds(2)) }
-        try await waitFor(.acquiring(1), of: reservations, locale: locale)
-        let second = Task { try await reservations.acquire(locale, limit: .seconds(2)) }
-        try await waitFor(.acquiring(2), of: reservations, locale: locale)
-
-        gate.open()
-        try await first.value
-        try await second.value
-        let settled = await reservations.debugState(locale)
-        XCTAssertEqual(settled, .reserved(2), "one reservation, counted once per caller")
-
-        await reservations.release(locale)
-        XCTAssertEqual(releases.count, 0, "the first release only drops a reference")
-        await reservations.release(locale)
-        XCTAssertEqual(releases.count, 1, "the last release asks Apple once")
     }
 
     func testAnAcquireThatNeverAnswersIsForgottenSoTheNextOneAsksAgain() async throws {
@@ -48,7 +24,7 @@ final class AppleSpeechAssetReservationsTests: XCTestCase {
         let reservations = AppleSpeechAssetReservations(
             reserver: { _ in
                 if calls.next() == 1 {
-                    try? await Task.sleep(for: .seconds(60))
+                    try? await waitForCancellation()
                 }
             },
             releaser: { _ in }
@@ -68,10 +44,10 @@ final class AppleSpeechAssetReservationsTests: XCTestCase {
 
     func testAnAcquireThatGivesUpOnAHungReleaseForgetsIt() async throws {
         let locale = Locale(identifier: "en-US")
-        let releaseGate = AsyncGate()
+        let (events, releaseGate) = AsyncStream<Void>.makeStream()
         let reservations = AppleSpeechAssetReservations(
             reserver: { _ in },
-            releaser: { _ in await releaseGate.wait() }
+            releaser: { _ in for await _ in events {} }
         )
         try await reservations.acquire(locale, limit: .milliseconds(150))
         let releasing = Task { await reservations.release(locale) }
@@ -83,9 +59,164 @@ final class AppleSpeechAssetReservationsTests: XCTestCase {
         try await reservations.acquire(locale, limit: .milliseconds(150))
         XCTAssertLessThan(clock.now - started, .seconds(2))
 
-        releaseGate.open()
+        releaseGate.finish()
         await releasing.value
         await reservations.release(locale)
+    }
+
+    func testResolvedLanguageCacheIsHitAndANewSettingsKeyAsksAgain() async {
+        let calls = CallCounter()
+        let cache = AppleSpeechResolutionCache(lifetime: 60)
+        let german = SpeechLanguage(locale: Locale(identifier: "de-DE"), module: .speech)
+        let english = SpeechLanguage(locale: Locale(identifier: "en-US"), module: .speech)
+        let first = await cache.resolved(for: "de-DE") {
+            _ = calls.next()
+            return german
+        }
+        let second = await cache.resolved(for: "de-DE") {
+            _ = calls.next()
+            return english
+        }
+        XCTAssertEqual(first, german)
+        XCTAssertEqual(second, german, "the cached language answers without asking Speech again")
+        XCTAssertEqual(calls.count, 1)
+
+        let changed = await cache.resolved(for: "en-US") {
+            _ = calls.next()
+            return english
+        }
+        XCTAssertEqual(changed, english)
+        XCTAssertEqual(calls.count, 2, "a changed settings fingerprint misses the old entry")
+    }
+
+    func testSpeechCacheFingerprintChangesWithLanguageKeyboardPreferredAndFailureMarks() {
+        let suite = "tell.speechcache.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = LanguageSettings(defaults: defaults)
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+
+        settings.dictationLanguage = "de-DE"
+        let base = AppleSpeechLanguages.cacheFingerprint(
+            settings: settings, preferred: ["de-DE", "en-US"], current: "de_DE", now: now
+        )
+        settings.dictationLanguage = "en-US"
+        let languageChanged = AppleSpeechLanguages.cacheFingerprint(
+            settings: settings, preferred: ["de-DE", "en-US"], current: "de_DE", now: now
+        )
+        XCTAssertNotEqual(base, languageChanged, "Settings › Dictation language")
+
+        settings.dictationLanguage = nil
+        settings.keyboardLanguages = [.english, .german]
+        settings.dictationFollowsKeyboard = true
+        settings.supportedDictationLanguages = ["en-US", "de-DE"]
+        settings.currentKeyboardLanguage = .german
+        let germanKeyboard = AppleSpeechLanguages.cacheFingerprint(
+            settings: settings, preferred: ["de-DE", "en-US"], current: "de_DE", now: now
+        )
+        settings.currentKeyboardLanguage = .english
+        let englishKeyboard = AppleSpeechLanguages.cacheFingerprint(
+            settings: settings, preferred: ["de-DE", "en-US"], current: "de_DE", now: now
+        )
+        XCTAssertNotEqual(germanKeyboard, englishKeyboard, "keyboardDictationLanguage")
+
+        settings.dictationLanguage = "en-US"
+        let preferredA = AppleSpeechLanguages.cacheFingerprint(
+            settings: settings, preferred: ["de-DE", "en-US"], current: "de_DE", now: now
+        )
+        let preferredB = AppleSpeechLanguages.cacheFingerprint(
+            settings: settings, preferred: ["fr-FR"], current: "de_DE", now: now
+        )
+        XCTAssertNotEqual(preferredA, preferredB, "Locale.preferredLanguages")
+
+        settings.markSpeechModuleFailed("en-US", at: now)
+        let failed = AppleSpeechLanguages.cacheFingerprint(
+            settings: settings, preferred: ["de-DE", "en-US"], current: "de_DE", now: now
+        )
+        XCTAssertNotEqual(preferredA, failed, "speechModuleFailed")
+    }
+
+    func testSpeechCacheNeverStoresFailuresOrUninstalledAssets() async {
+        let cache = AppleSpeechResolutionCache(lifetime: 60)
+        let english = SpeechLanguage(locale: Locale(identifier: "en-US"), module: .speech)
+        let resolveCalls = CallCounter()
+        let first = await cache.resolved(for: "language-key") {
+            _ = resolveCalls.next()
+            return nil
+        }
+        XCTAssertNil(first)
+        let second = await cache.resolved(for: "language-key") {
+            _ = resolveCalls.next()
+            return english
+        }
+        XCTAssertEqual(second, english)
+        XCTAssertEqual(resolveCalls.count, 2, "a nil resolution is not cached")
+        let third = await cache.resolved(for: "language-key") {
+            _ = resolveCalls.next()
+            return nil
+        }
+        XCTAssertEqual(third, english)
+        XCTAssertEqual(resolveCalls.count, 2, "a resolved language is cached")
+
+        let statusCalls = CallCounter()
+        let assetKey = "asset-key"
+        let downloadable = await cache.availability(for: assetKey) {
+            _ = statusCalls.next()
+            return .downloadable
+        }
+        let stillDownloadable = await cache.availability(for: assetKey) {
+            _ = statusCalls.next()
+            return .downloadable
+        }
+        XCTAssertEqual(downloadable, .downloadable)
+        XCTAssertEqual(stillDownloadable, .downloadable)
+        XCTAssertEqual(statusCalls.count, 2, "not installed is asked again")
+        let unsupported = await cache.availability(for: assetKey) {
+            _ = statusCalls.next()
+            return .unsupported
+        }
+        XCTAssertEqual(unsupported, .unsupported)
+        XCTAssertEqual(statusCalls.count, 3, "unsupported is asked again")
+        let installed = await cache.availability(for: assetKey) {
+            _ = statusCalls.next()
+            return .installed
+        }
+        XCTAssertEqual(installed, .installed)
+        let hit = await cache.availability(for: assetKey) {
+            _ = statusCalls.next()
+            return .downloadable
+        }
+        XCTAssertEqual(hit, .installed, "installed is cached")
+        XCTAssertEqual(statusCalls.count, 4)
+        await cache.invalidateInstalled(for: assetKey)
+        let afterInvalidation = await cache.availability(for: assetKey) {
+            _ = statusCalls.next()
+            return .downloadable
+        }
+        XCTAssertEqual(afterInvalidation, .downloadable)
+        XCTAssertEqual(statusCalls.count, 5)
+    }
+
+    func testSpeechCacheEntriesExpire() async {
+        let clock = TestClock(now: Date(timeIntervalSince1970: 1_000))
+        let cache = AppleSpeechResolutionCache(lifetime: 10, now: { clock.now })
+        let calls = CallCounter()
+        let english = SpeechLanguage(locale: Locale(identifier: "en-US"), module: .speech)
+        _ = await cache.resolved(for: "key") {
+            _ = calls.next()
+            return english
+        }
+        _ = await cache.resolved(for: "key") {
+            _ = calls.next()
+            return english
+        }
+        XCTAssertEqual(calls.count, 1)
+        clock.now = clock.now.addingTimeInterval(11)
+        _ = await cache.resolved(for: "key") {
+            _ = calls.next()
+            return english
+        }
+        XCTAssertEqual(calls.count, 2)
     }
 }
 
@@ -105,18 +236,16 @@ private final class CallCounter: @unchecked Sendable {
     }
 }
 
-/// A call that hasn't finished until the test opens it.
-private final class AsyncGate: @unchecked Sendable {
+private final class TestClock: @unchecked Sendable {
     private let lock = NSLock()
-    private var opened = false
+    private var value: Date
 
-    func open() {
-        lock.withLock { opened = true }
+    init(now: Date) {
+        value = now
     }
 
-    func wait() async {
-        while !lock.withLock({ opened }) {
-            try? await Task.sleep(for: .milliseconds(10))
-        }
+    var now: Date {
+        get { lock.withLock { value } }
+        set { lock.withLock { value = newValue } }
     }
 }

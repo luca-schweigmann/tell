@@ -7,6 +7,8 @@ import TellCore
 
 /// Schaltet das Bildschirmfoto des App-Shots um (Taste S, Warnorange bei fehlender Freigabe).
 struct AppShotPhotoToggle: View {
+    @Environment(\.glassPill) private var glass
+    private var ink: Color { glass ? .primary : .white }
     var armed = true
     var permissionMissing = false
     var action: () -> Void = {}
@@ -16,14 +18,14 @@ struct AppShotPhotoToggle: View {
             HStack(spacing: DS.Clip.tight - 1) {
                 Image(systemName: permissionMissing ? "exclamationmark.circle.fill" : (armed ? "camera.fill" : "camera"))
                     .font(DS.Clip.smallGlyph)
-                    .foregroundStyle(permissionMissing ? DS.warning : Color.white.opacity(armed ? 1 : 0.45))
+                    .foregroundStyle(permissionMissing ? DS.warning : ink.opacity(armed || glass ? 1 : 0.45))
                 Text("Foto")
                     .font(DS.Clip.switchLabel)
-                    .foregroundStyle(Color.white.opacity(armed ? 1 : 0.55))
+                    .foregroundStyle(ink.opacity(armed || glass ? 1 : 0.55))
             }
             .padding(.horizontal, DS.Clip.rowHorizontal - 1)
             .frame(height: 20)
-            .background(Capsule().fill(Color.white.opacity(armed ? 0.20 : 0.08)))
+            .background(Capsule().fill(ink.opacity(armed ? 0.16 : 0.06)))
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)

@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 // MARK: - Vertrag
@@ -48,6 +49,12 @@ extension SyncTransport {
         } while next != nil && pages < 10_000
         return (items, last)
     }
+}
+
+/// Interne Erweiterung für Transporte mit Datenschutz-Wächter: erlaubt das Übergeben eines bereits aus denselben
+/// Bytes entschlüsselten `ChangeBundle`, ohne `SyncEnvelope.open` mehrfach auszuführen.
+protocol VerifiedBundleUploading: SyncTransport {
+    func upload(_ name: String, _ data: Data, verifiedBundle: ChangeBundle) async throws
 }
 
 /// Synchroner lokaler Blob-Speicher (der Spiegel, gegen den `SyncEngine` das Replikat abgleicht).
@@ -105,7 +112,19 @@ public struct FolderTransport: SyncTransport, LocalBlobStore {
     }
 
     public func delete(names: [String]) throws {
-        for n in names where SyncBlobName.isValid(n) { try? FileManager.default.removeItem(at: dir.appendingPathComponent(n)) }
+        var firstError: Error?
+        for n in names where SyncBlobName.isValid(n) {
+            do {
+                try FileManager.default.removeItem(at: dir.appendingPathComponent(n))
+            } catch CocoaError.fileNoSuchFile {
+                continue
+            } catch let e as NSError where e.domain == NSPOSIXErrorDomain && e.code == Int(ENOENT) {
+                continue
+            } catch {
+                if firstError == nil { firstError = error }
+            }
+        }
+        if let firstError { throw firstError }
     }
 
     // SyncTransport
@@ -160,9 +179,13 @@ public struct RemoteSyncState: Codable, Sendable, Equatable {
     /// an ihnen vorbei; jeder Durchgang lädt sie erneut, bis ein Update sie öffnet oder der Transport sie löscht.
     /// Bewusst ohne Obergrenze: ein verdrängter Eintrag wäre hinter dem Cursor für immer verloren.
     public var quarantine: Set<String> = []
+    /// Remote-Blobs mit durch `privacyLocks` gesperrtem Inhalt, die auf diesem Transport gezielt gelöscht werden müssen.
+    public var pendingDeletes: Set<String> = []
+    /// Bereits auf diesem Transport erfolgreich gelöschte blockierte Blobs (verhindert erneutes DELETE je Durchgang).
+    public var purgedBlobs: Set<String> = []
     public init() {}
 
-    enum CodingKeys: String, CodingKey { case cursor, known, inspected, coversDeleted, quarantine }
+    enum CodingKeys: String, CodingKey { case cursor, known, inspected, coversDeleted, quarantine, pendingDeletes, purgedBlobs }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         cursor = try c.decodeIfPresent(String.self, forKey: .cursor)
@@ -175,16 +198,23 @@ public struct RemoteSyncState: Codable, Sendable, Equatable {
         } else if let old = try? c.decodeIfPresent(RecentSet.self, forKey: .quarantine) {
             quarantine = Set(old.order)
         }
+        pendingDeletes = try c.decodeIfPresent(Set<String>.self, forKey: .pendingDeletes) ?? []
+        purgedBlobs = try c.decodeIfPresent(Set<String>.self, forKey: .purgedBlobs) ?? []
     }
 }
 
 public enum SyncReplicator {
+    public enum WipeError: Error, Equatable {
+        /// Mindestens ein Blob blieb nach dem Löschen auf dem Transport zurück.
+        case incomplete(deleted: Int, remaining: [String])
+    }
+
     public struct Copied: Sendable, Equatable {
         public var pulled = 0
         public var pushed = 0
         /// abgelehnt: falscher Name, zu groß, nicht zu öffnen (fremder Tresor, manipuliert)
         public var rejected = 0
-        /// auf dem Transport gelöschte, durch einen Snapshot ersetzte Blobs
+        /// auf dem Transport gelöschte, durch einen Snapshot ersetzte oder datenschutzgesperrte Blobs
         public var deleted = 0
         /// davon: größer als die Blob-Grenze (übersprungen, der Rest der Runde läuft weiter)
         public var tooLarge = 0
@@ -195,7 +225,15 @@ public enum SyncReplicator {
         public init() {}
     }
 
-    enum Pull { case pulled, rejected, tooLarge, quarantined, unavailable, failed }
+    enum Pull { case pulled, privacyBlocked, rejected, tooLarge, quarantined, unavailable, failed }
+
+    enum PullVerdict {
+        case accepted(ChangeBundle)
+        case privacyBlocked(safeRecords: [SyncRecord], device: String)
+        case rejected
+        case tooLarge
+        case quarantined
+    }
 
     /// Belegt endgültig verschwunden: 404/410, ungültiger Name oder eine fehlende Datei im Ordner-Transport
     static func isGone(_ error: Error) -> Bool {
@@ -222,27 +260,43 @@ public enum SyncReplicator {
         }
     }
 
-    /// Prüft einen geladenen Blob: echt und lesbar → annehmen; echt, aber unbekanntes Schema (Bündel oder eingebettete
-    /// Nutzlast) → Quarantäne; fremd, manipuliert, geschütztes Profil → ablehnen. Ein Schutzverstoß schlägt eine
-    /// unlesbare Nutzlast im selben Bündel: dann wird nie erneut geladen.
-    static func verdict(_ data: Data, key: SyncKey) -> Pull {
+    /// Prüft einen geladenen Blob einmalig: echt und lesbar → annehmen; durch `privacyLocks` gesperrt → nicht spiegeln
+    /// und zur Remote-Löschung vormerken (sichere Reste separat bewahren); unbekanntes Schema → Quarantäne; fremd,
+    /// manipuliert oder geschütztes Profil → ablehnen.
+    static func inspectPull(_ data: Data, key: SyncKey, privacyLocks: PrivacyLocks) -> PullVerdict {
         guard data.count <= SyncBlobName.maxBytes else { return .tooLarge }
         guard let plain = try? SyncEnvelope.openPayload(data, key: key) else { return .rejected }
         guard let bundle = try? JSONDecoder().decode(ChangeBundle.self, from: plain) else { return .quarantined }
         let admissions = bundle.records.map(\.admission)
         if admissions.contains(.violation) { return .rejected }
-        return admissions.contains(.unreadable) ? .quarantined : .pulled
+        if !privacyLocks.isEmpty, bundle.records.contains(where: { privacyLocks.blocks($0) }) {
+            let safe = bundle.records.filter { !privacyLocks.blocks($0) && $0.admission == .accepted }
+            return .privacyBlocked(safeRecords: safe, device: bundle.device)
+        }
+        return admissions.contains(.unreadable) ? .quarantined : .accepted(bundle)
+    }
+
+    static func verdict(_ data: Data, key: SyncKey) -> Pull {
+        switch inspectPull(data, key: key, privacyLocks: PrivacyLocks()) {
+        case .accepted: .pulled
+        case .privacyBlocked: .privacyBlocked
+        case .rejected: .rejected
+        case .tooLarge: .tooLarge
+        case .quarantined: .quarantined
+        }
     }
 
     /// Fehlende Blobs in beide Richtungen kopieren. Herein kommt nur, was einen gültigen Namen hat, klein genug ist und
     /// sich mit dem Tresor öffnen lässt. Snapshots gehen nach ihren Teilen hinaus; erst danach werden die abgedeckten
-    /// Blobs auf dem Transport gelöscht (nie vorher: kein Fenster ohne Inhalt).
+    /// oder datenschutzgesperrten Blobs auf dem Transport gelöscht (nie vorher: kein Fenster ohne Inhalt).
     public static func replicate(mirror: FolderTransport, remote: any SyncTransport, state: inout RemoteSyncState,
-                                 key: SyncKey, gate: SyncTransferGate = SyncTransferGate()) async throws -> Copied {
+                                 key: SyncKey, gate: SyncTransferGate = SyncTransferGate(),
+                                 privacyLocks: PrivacyLocks = PrivacyLocks()) async throws -> Copied {
         try gate.whileActive {}
         var c = Copied()
         var local = Set(try mirror.list())
-        inspect(mirror: mirror, names: local, state: &state, key: key)
+        var openedBundles: [String: (digest: Data, bundle: ChangeBundle)] = [:]
+        inspect(mirror: mirror, names: local, state: &state, key: key, cache: &openedBundles)
         let complete = state.inspected.filter { !$0.value.covers.isEmpty && $0.value.parts.allSatisfy(local.contains) }
         let covered = Set(complete.values.flatMap(\.covers)).subtracting(local)
 
@@ -261,16 +315,40 @@ public enum SyncReplicator {
                 // der Quarantäne und wird jede Runde erneut versucht – der Cursor ist schon an ihm vorbei.
                 return isGone(error) ? .rejected : .unavailable
             }
-            let v = verdict(d, key: key)
-            guard v == .pulled else { return v }
-            try gate.whileActive { try mirror.upload(name, d) }
-            local.insert(name)
-            state.known.insert(name)
-            return .pulled
+            switch inspectPull(d, key: key, privacyLocks: privacyLocks) {
+            case .accepted(let bundle):
+                try gate.whileActive { try mirror.upload(name, d) }
+                local.insert(name)
+                state.known.insert(name)
+                state.inspected[name] = bundle.snapshot ?? ChangeBundle.Snapshot(covers: [], parts: [])
+                return .pulled
+            case .privacyBlocked(let safeRecords, let device):
+                state.pendingDeletes.insert(name)
+                state.quarantine.remove(name)
+                state.known.remove([name])
+                if !safeRecords.isEmpty {
+                    let (chunks, _) = try SyncEngine.splitEncoded(safeRecords)
+                    for chunk in chunks where !chunk.records.isEmpty {
+                        let cleanBundle = ChangeBundle(id: UUID().uuidString, device: device, records: chunk.records)
+                        let cleanData = try SyncEnvelope.sealPreencoded(id: cleanBundle.id, device: cleanBundle.device,
+                                                                        encodedRecords: chunk.encoded, snapshot: nil, key: key)
+                        let cleanName = SyncEngine.randomName()
+                        try gate.whileActive { try mirror.upload(cleanName, cleanData) }
+                        local.insert(cleanName)
+                        state.inspected[cleanName] = ChangeBundle.Snapshot(covers: [], parts: [])
+                        openedBundles[cleanName] = (Data(SHA256.hash(data: cleanData)), cleanBundle)
+                    }
+                }
+                return .privacyBlocked
+            case .rejected: return .rejected
+            case .tooLarge: return .tooLarge
+            case .quarantined: return .quarantined
+            }
         }
         func count(_ p: Pull, _ name: String) {
             switch p {
             case .pulled: c.pulled += 1; state.quarantine.remove(name)
+            case .privacyBlocked: state.quarantine.remove(name)
             case .rejected: c.rejected += 1; state.quarantine.remove(name)
             case .tooLarge: c.rejected += 1; c.tooLarge += 1; state.quarantine.remove(name)
             case .quarantined: c.rejected += 1; c.quarantined += 1; state.quarantine.insert(name)
@@ -284,7 +362,8 @@ public enum SyncReplicator {
         var held = false
         for item in listing.items {
             var ok = true
-            if SyncBlobName.isValid(item.name), !local.contains(item.name), !covered.contains(item.name) {
+            if SyncBlobName.isValid(item.name), !local.contains(item.name), !covered.contains(item.name),
+               !state.pendingDeletes.contains(item.name) {
                 let p = try await pull(item.name)
                 count(p, item.name)
                 ok = p != .failed
@@ -294,14 +373,16 @@ public enum SyncReplicator {
         if remote.durableCursor { state.cursor = held ? cursor : listing.lastCursor }
         // Quarantäne erneut versuchen (der Cursor ist schon an ihnen vorbei)
         let listed = Set(remoteNames)
-        for name in state.quarantine.sorted() where !listed.contains(name) && !local.contains(name) && !covered.contains(name) {
+        state.quarantine.subtract(state.pendingDeletes)
+        for name in state.quarantine.sorted()
+        where !listed.contains(name) && !local.contains(name) && !covered.contains(name) && !state.pendingDeletes.contains(name) {
             // vorübergehend gescheitert (`.failed`) oder nicht ladbar (`.unavailable`): bleibt in Quarantäne
             count(try await pull(name), name)
         }
-        for n in remoteNames { state.known.insert(n) }
+        for n in remoteNames where !state.pendingDeletes.contains(n) { state.known.insert(n) }
 
         // Senden: normale Bündel und Snapshot-Teile zuerst, abdeckende Snapshots zuletzt
-        inspect(mirror: mirror, names: local, state: &state, key: key)
+        inspect(mirror: mirror, names: local, state: &state, key: key, cache: &openedBundles)
         let onRemote = remote.durableCursor ? Set(state.known.order) : Set(remoteNames)
         let outgoing = local.subtracting(onRemote)
             .sorted { a, b in
@@ -312,42 +393,105 @@ public enum SyncReplicator {
             // nicht zu öffnen (fremder Tresor, manipuliert, geschütztes Profil): verlässt den Spiegel nie
             guard state.inspected[name] != nil else { c.rejected += 1; continue }
             let read = try gate.whileActive { try? mirror.download(name) }
-            guard let data = read, SyncBlobName.accepts(data, key: key) else { c.rejected += 1; continue }
+            guard let data = read, data.count <= SyncBlobName.maxBytes else { c.rejected += 1; continue }
+            let verified: ChangeBundle
+            if let cached = openedBundles[name], Data(SHA256.hash(data: data)) == cached.digest {
+                verified = cached.bundle
+            } else if let opened = try? SyncEnvelope.open(data, key: key) {
+                verified = opened
+            } else {
+                c.rejected += 1
+                continue
+            }
             try gate.whileActive {}
-            try await remote.upload(name, data)
+            if let verifiedRemote = remote as? any VerifiedBundleUploading {
+                try await verifiedRemote.upload(name, data, verifiedBundle: verified)
+            } else {
+                if !privacyLocks.isEmpty, verified.records.contains(where: { privacyLocks.blocks($0) }) {
+                    c.rejected += 1
+                    continue
+                }
+                try await remote.upload(name, data)
+            }
             state.known.insert(name)
             c.pushed += 1
         }
 
-        // Abgedecktes löschen: was der Transport noch listet, und einmal je vollständigem Snapshot
+        // Abgedecktes und datenschutzgesperrtes löschen: was der Transport noch listet, einmal je vollständigem
+        // Snapshot und alle vorgemerkten gesperrten Blobs.
         var doomed = Set(remoteNames.filter(covered.contains))
+        var completedSnapshots: [String] = []
         for (name, s) in state.inspected where !s.covers.isEmpty && s.parts.allSatisfy(local.contains) && !state.coversDeleted.contains(name) {
             doomed.formUnion(s.covers.filter { !local.contains($0) })
-            state.coversDeleted.insert(name)
+            completedSnapshots.append(name)
         }
+        let allPrivacyDeletes = Set(state.pendingDeletes.filter { SyncBlobName.isValid($0) && !local.contains($0) })
+        let privacyDeletes: Set<String>
+        if remote.durableCursor {
+            privacyDeletes = allPrivacyDeletes
+        } else {
+            let absent = allPrivacyDeletes.subtracting(listed)
+            if !absent.isEmpty {
+                state.pendingDeletes.subtract(absent)
+                state.purgedBlobs.formUnion(absent)
+            }
+            privacyDeletes = allPrivacyDeletes.intersection(listed)
+        }
+        doomed.formUnion(privacyDeletes)
         if !doomed.isEmpty {
             try gate.whileActive {}
-            try await remote.delete(names: doomed.sorted())
+            let doomedList = doomed.sorted()
+            for chunk in stride(from: 0, to: doomedList.count, by: 1000) {
+                try await remote.delete(names: Array(doomedList[chunk..<min(chunk + 1000, doomedList.count)]))
+            }
             c.deleted = doomed.count
+            state.pendingDeletes.subtract(privacyDeletes)
+            state.purgedBlobs.formUnion(privacyDeletes)
+            state.known.remove(doomed)
+            state.quarantine.subtract(doomed)
         }
+        state.coversDeleted.formUnion(completedSnapshots)
         state.coversDeleted.formIntersection(local)
         state.known.keepOnly(local)
         return c
     }
 
-    static func inspect(mirror: FolderTransport, names: Set<String>, state: inout RemoteSyncState, key: SyncKey) {
+    static func inspect(mirror: FolderTransport, names: Set<String>, state: inout RemoteSyncState, key: SyncKey,
+                        cache: inout [String: (digest: Data, bundle: ChangeBundle)]) {
         state.inspected = state.inspected.filter { names.contains($0.key) }
         for name in names where state.inspected[name] == nil {
-            guard let d = try? mirror.download(name), let b = try? SyncEnvelope.open(d, key: key) else { continue }
+            guard let d = try? mirror.download(name), d.count <= SyncBlobName.maxBytes,
+                  let b = try? SyncEnvelope.open(d, key: key) else { continue }
             state.inspected[name] = b.snapshot ?? ChangeBundle.Snapshot(covers: [], parts: [])
+            cache[name] = (Data(SHA256.hash(data: d)), b)
         }
     }
 
-    /// Alles im Transport löschen (nach einer Schlüssel-Rotation den alten Tresor leeren)
+    /// Alles im Transport löschen (nach einer Schlüssel-Rotation den alten Tresor leeren).
+    /// Meldet nur wirklich entfernte Blobs; Löschfehler und zurückbleibende Blobs werden als Fehler propagiert.
     public static func wipe(_ remote: any SyncTransport) async throws -> Int {
-        let names = try await remote.listAll(after: nil).items.map(\.name).filter(SyncBlobName.isValid)
+        var seen = Set<String>()
+        let names = try await remote.listAll(after: nil).items
+            .map(\.name)
+            .filter { SyncBlobName.isValid($0) && seen.insert($0).inserted }
+        guard !names.isEmpty else { return 0 }
+        var firstError: Error?
         for chunk in stride(from: 0, to: names.count, by: 1000) {
-            try await remote.delete(names: Array(names[chunk..<min(chunk + 1000, names.count)]))
+            let batch = Array(names[chunk..<min(chunk + 1000, names.count)])
+            do {
+                try await remote.delete(names: batch)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                if firstError == nil { firstError = error }
+            }
+        }
+        if let firstError { throw firstError }
+        let remaining = Set(try await remote.listAll(after: nil).items.map(\.name))
+            .intersection(names)
+            .sorted()
+        if !remaining.isEmpty {
+            throw WipeError.incomplete(deleted: names.count - remaining.count, remaining: remaining)
         }
         return names.count
     }

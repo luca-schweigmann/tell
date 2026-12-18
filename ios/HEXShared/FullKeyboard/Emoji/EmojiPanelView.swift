@@ -160,6 +160,7 @@ final class EmojiPanelView: UIView, UICollectionViewDataSource, UICollectionView
         lettersKey.drawsLikeKeys = true
         lettersKey.isPlain = true
         lettersKey.accessibilityLabel = String(localized: "Letters")
+        lettersKey.accessibilityIdentifier = "tell.emoji.letters"
         lettersKey.addTarget(self, action: #selector(lettersTapped), for: .touchUpInside)
         addSubview(lettersKey)
 
@@ -275,9 +276,10 @@ final class EmojiPanelView: UIView, UICollectionViewDataSource, UICollectionView
         let row = rowFrame
         let line = rowLineFrame
         let side = metrics.side
-        let buttonSide = min(36, line.height - 8)
-        searchButton.frame = CGRect(x: row.minX + side, y: line.midY - buttonSide / 2, width: buttonSide + 4, height: buttonSide)
-        searchButton.layer.cornerRadius = 10
+        // A 44 pt square touch target; the glyph stays its compact 36 pt size.
+        let buttonSide: CGFloat = 44
+        searchButton.frame = CGRect(x: row.minX + side, y: line.midY - buttonSide / 2, width: buttonSide, height: buttonSide)
+        searchButton.layer.cornerRadius = 12
         let rowStart = showsSearch ? searchButton.frame.maxX + 4 : row.minX + side
         suggestionRow.frame = CGRect(x: rowStart, y: line.minY, width: row.maxX - side - rowStart, height: line.height)
         let hairline = 1 / max(1, traitCollection.displayScale)
@@ -303,7 +305,7 @@ final class EmojiPanelView: UIView, UICollectionViewDataSource, UICollectionView
         let band = UIEdgeInsets(top: barY - gridFrame.maxY, left: 0, bottom: max(0, bounds.height - barY - barKeyHeight), right: 0)
         lettersKey.hitOutsets = UIEdgeInsets(top: band.top, left: lettersKey.frame.minX, bottom: band.bottom, right: categoryBar.frame.minX - lettersKey.frame.maxX)
         deleteKey.hitOutsets = UIEdgeInsets(top: band.top, left: deleteKey.frame.minX - categoryBar.frame.maxX, bottom: band.bottom, right: bounds.width - deleteKey.frame.maxX)
-        callout.frame = bounds
+        callout.canvasOrigin = .zero
         tonePicker.frame = bounds
         applyGridLayout(height: gridFrame.height)
     }
@@ -479,16 +481,46 @@ final class EmojiPanelView: UIView, UICollectionViewDataSource, UICollectionView
         at indexPath: IndexPath
     ) {
         keepHeadersInView()
+        if let header = view as? EmojiSectionHeader { place(header) }
     }
 
     /// A section's name stays at the grid's left edge while the section scrolls past, and
     /// the next section's name pushes it out.
     private func keepHeadersInView() {
-        let left = grid.contentOffset.x
         for case let header as EmojiSectionHeader in grid.visibleSupplementaryViews(ofKind: UICollectionView.elementKindSectionHeader) {
-            let room = max(0, header.frame.width - header.label.intrinsicContentSize.width - 16)
-            header.shift = min(room, max(0, left - header.frame.minX))
+            place(header)
         }
+    }
+
+    /// Tests: every section name on screen, with how much of it is in view and its opacity.
+    var debugHeaderNames: [(name: String, visibleWidth: CGFloat, nameWidth: CGFloat, alpha: CGFloat)] {
+        grid.layoutIfNeeded()
+        let right = grid.contentOffset.x + grid.bounds.width
+        return grid.visibleSupplementaryViews(ofKind: UICollectionView.elementKindSectionHeader).compactMap { view in
+            guard let header = view as? EmojiSectionHeader, !header.isHidden else { return nil }
+            let nameMinX = header.frame.minX + EmojiSectionHeader.leading + header.shift
+            return (header.label.text ?? "", right - nameMinX, header.label.intrinsicContentSize.width, header.label.alpha)
+        }
+    }
+
+    /// Tests: scrolls the grid as a finger would.
+    func debugScrollGrid(toX x: CGFloat) {
+        grid.layoutIfNeeded()
+        let maxX = max(0, grid.contentSize.width - grid.bounds.width)
+        grid.contentOffset = CGPoint(x: min(maxX, max(0, x)), y: 0)
+        grid.layoutIfNeeded()
+        scrollViewDidScroll(grid)
+    }
+
+    /// Keeps the name at the left edge, and hides it while only a sliver of it has come in
+    /// at the right edge: the cut-off emoji there hint at more, a lone cut-off letter doesn't.
+    private func place(_ header: EmojiSectionHeader) {
+        let left = grid.contentOffset.x
+        let nameWidth = header.label.intrinsicContentSize.width
+        let room = max(0, header.frame.width - nameWidth - 16)
+        header.shift = min(room, max(0, left - header.frame.minX))
+        let nameMinX = header.frame.minX + EmojiSectionHeader.leading + header.shift
+        header.nameAlpha = EmojiSectionHeader.nameAlpha(visibleWidth: left + grid.bounds.width - nameMinX, nameWidth: nameWidth)
     }
 
     private func measureSections() {
@@ -680,9 +712,9 @@ final class EmojiPanelView: UIView, UICollectionViewDataSource, UICollectionView
         onDelete?()
         deleteTimer?.invalidate()
         deleteStartedAt = CACurrentMediaTime()
-        let timer = Timer(timeInterval: FullKeyboardEngine.repeatInterval, repeats: true) { [weak self] _ in
+        let timer = Timer(timeInterval: FullKeyboardEngine.repeatInterval, repeats: true) { [weak self] timer in
+            guard let self else { timer.invalidate(); return }
             MainActor.assumeIsolated {
-                guard let self else { return }
                 let held = CACurrentMediaTime() - self.deleteStartedAt
                 guard held >= FullKeyboardEngine.repeatDelay else { return }
                 self.onDeleteRepeat?(held)

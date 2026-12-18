@@ -30,6 +30,11 @@ on:
         required: false
         default: false
         type: boolean
+      only_store:
+        description: 'Nur das Store-Paket bauen und prüfen (ohne Setup, portable Fassung und Zero-Admin-E2E)'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -54,7 +59,7 @@ jobs:
       # Vor dem Build, damit eine unvollständige Einrichtung nicht erst nach 30 Minuten auffällt
       - name: SignPath-Vorabprüfung
         id: signpath-preflight
-        if: ${{ success() && vars.SIGNPATH_ORGANIZATION_ID != '' }}
+        if: ${{ success() && !inputs.only_store && vars.SIGNPATH_ORGANIZATION_ID != '' }}
         env:
           SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
         run: |
@@ -76,6 +81,7 @@ jobs:
 
       # Die Release-Fassung lehnt `win-update --feed` ab; die E2E-Pakete kommen aus einem eigenen Prüfbau
       - name: Prüfbau für die E2E (nimmt eine Update-Quelle je Aufruf an)
+        if: ${{ !inputs.only_store }}
         run: cargo build --release --target x86_64-pc-windows-msvc --features sherpa,test-update-feed --target-dir target-e2e
 
       - name: Modell laden
@@ -83,29 +89,38 @@ jobs:
 
       - name: Packen (Release, dazu Prüfbau-Pakete der aktuellen und einer höheren Version für die E2E)
         run: |
-          dotnet tool install -g vpk
+          $storeOnly = $env:ONLY_STORE -eq 'true'
+          if (-not $storeOnly) { dotnet tool install -g vpk }
           $exe = 'target/x86_64-pc-windows-msvc/release/tell.exe'
           $testExe = 'target-e2e/x86_64-pc-windows-msvc/release/tell.exe'
           $model = "$env:RUNNER_TEMP\models\parakeet-tdt-0.6b-v3-int8"
           $version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
           $parts = $version.Split('.')
           $next = "$($parts[0]).$($parts[1]).$([int]$parts[2] + 1)"
-          ./packaging/package.ps1 -Exe $exe -ModelDir $model -OutDir dist
+          if (-not $storeOnly) { ./packaging/package.ps1 -Exe $exe -ModelDir $model -OutDir dist }
           $msixArgs = @('-Exe', $exe, '-ModelDir', $model, '-OutDir', 'dist')
           if ($env:MSIX_IDENTITY_NAME) { $msixArgs += @('-IdentityName', $env:MSIX_IDENTITY_NAME) }
           if ($env:MSIX_PUBLISHER) { $msixArgs += @('-Publisher', $env:MSIX_PUBLISHER) }
           if ($env:MSIX_PUBLISHER_DISPLAY_NAME) { $msixArgs += @('-PublisherDisplayName', $env:MSIX_PUBLISHER_DISPLAY_NAME) }
           powershell.exe -NoProfile -ExecutionPolicy Bypass -File ./packaging/package-msix.ps1 @msixArgs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($storeOnly) { exit 0 }
           ./packaging/package.ps1 -Exe $testExe -ModelDir $model -OutDir dist-e2e
           ./packaging/package.ps1 -Exe $testExe -ModelDir $model -OutDir dist-e2e-next -Version $next
           "TELL_NEXT=$next" >> $env:GITHUB_ENV
         env:
+          ONLY_STORE: ${{ inputs.only_store }}
           MSIX_IDENTITY_NAME: ${{ inputs.msix_identity_name || vars.MSIX_IDENTITY_NAME }}
           MSIX_PUBLISHER: ${{ inputs.msix_publisher || vars.MSIX_PUBLISHER }}
           MSIX_PUBLISHER_DISPLAY_NAME: ${{ inputs.msix_publisher_display_name || vars.MSIX_PUBLISHER_DISPLAY_NAME }}
 
+      - name: Store-Paket installiert prüfen (Start, Selbsttest, Autostart, Updates, Microsofts Zertifizierungstest)
+        shell: powershell
+        timeout-minutes: 30
+        run: ./e2e/store-package-check.ps1 -Msix dist/Tell-win-x64.msix -ReportDir "$env:RUNNER_TEMP\store-report"
+
       - name: Zero-Admin-E2E
+        if: ${{ !inputs.only_store }}
         run: >
           ./e2e/zero-admin-e2e.ps1
           -SetupExe dist-e2e/Tell-win-x64-Setup.exe
@@ -131,6 +146,7 @@ jobs:
             ${{ runner.temp }}/e2e-result.json
             ${{ runner.temp }}/e2e-live-report.json
             ${{ runner.temp }}/win-e2e-screenshots/
+            ${{ runner.temp }}/store-report/
 
       # Setup, Portable, MSIX und Update-Paket enthalten je dasselbe Sprachmodell (je rund 465 MB, nicht weiter komprimierbar).
       # Deshalb nur auf Wunsch und kurz: 8 Läufe mit 90 Tagen hatten den GitHub-Speicher gefüllt.
@@ -138,7 +154,7 @@ jobs:
         if: ${{ success() && inputs.keep_packages }}
         uses: actions/upload-artifact@v4
         with:
-          name: tell-win-x64
+          name: ${{ inputs.only_store && 'tell-win-x64-store' || 'tell-win-x64' }}
           retention-days: 3
           compression-level: 0
           if-no-files-found: error
@@ -152,7 +168,7 @@ jobs:
 
       - name: SignPath-Eingabe sichern (nur zu signierende Binaries)
         id: upload-signpath-input
-        if: ${{ success() && vars.SIGNPATH_ORGANIZATION_ID != '' }}
+        if: ${{ success() && !inputs.only_store && vars.SIGNPATH_ORGANIZATION_ID != '' }}
         uses: actions/upload-artifact@v4
         with:
           name: tell-win-x64-signpath-input
@@ -164,7 +180,7 @@ jobs:
 
       - name: SignPath Authenticode-Signierung (aktiv sobald OSS-SignPath-Secrets gesetzt sind)
         id: signpath
-        if: ${{ success() && vars.SIGNPATH_ORGANIZATION_ID != '' }}
+        if: ${{ success() && !inputs.only_store && vars.SIGNPATH_ORGANIZATION_ID != '' }}
         uses: signpath/github-action-submit-signing-request@v3
         with:
           api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
@@ -181,7 +197,7 @@ jobs:
           output-artifact-directory: crossplatform/windows/dist-signed
 
       - name: Signierte Prüfsummen und WinGet-Manifeste nachziehen
-        if: ${{ success() && vars.SIGNPATH_ORGANIZATION_ID != '' }}
+        if: ${{ success() && !inputs.only_store && vars.SIGNPATH_ORGANIZATION_ID != '' }}
         env:
           SIGNPATH_REQUEST_ID: ${{ steps.signpath.outputs.signing-request-id }}
           SIGNPATH_REQUEST_URL: ${{ steps.signpath.outputs.signing-request-web-url }}
@@ -260,7 +276,7 @@ jobs:
           Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value $summary -Encoding utf8
 
       - name: Signierte Pakete sichern (SignPath)
-        if: ${{ success() && vars.SIGNPATH_ORGANIZATION_ID != '' }}
+        if: ${{ success() && !inputs.only_store && vars.SIGNPATH_ORGANIZATION_ID != '' }}
         uses: actions/upload-artifact@v4
         with:
           name: tell-win-x64-signed

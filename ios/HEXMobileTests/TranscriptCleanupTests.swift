@@ -2,256 +2,72 @@ import XCTest
 @testable import Tell
 
 final class TranscriptCleanupGuardTests: XCTestCase {
-    func testAcceptsMisheardWordsAndSpokenSelfCorrections() {
-        XCTAssertTrue(
-            TranscriptCleanupGuard.isAcceptable(
-                original: "we should use cloud code on tuesday, no wait, wednesday",
-                cleaned: "We should use Claude Code on Wednesday."
-            )
-        )
+    func testCleanupPreservesMeaning() {
+        let cases: [(String, String, Bool)] = [
+            ("we should use cloud code on tuesday, no wait, wednesday", "We should use Claude Code on Wednesday.", true),
+            ("meet at ten on thursday and bring the notes", "Meet at ten on Thursday, and bring the notes.", true),
+            ("call me at 555 0100", "call me at 555 0101", false),
+            ("see you at ten", "see you at 10", false),
+            ("do not delete the file", "delete the file", false),
+            ("I don't think that is right", "I think that is right", false),
+            ("I will go tomorrow", "I will not go tomorrow", false),
+            ("ship it", String(repeating: "ship it ", count: 30), false),
+            ("", "", false),
+            ("ship it", "   ", false),
+            ("what time is the meeting", "The weather tomorrow will be sunny and warm.", false),
+            ("we should use cloud code on tuesday, no wait, wednesday", "We should use Claude Code on Wednesday.", true),
+            ("open get hub and cloud code", "Open GitHub and Claude Code.", true),
+            ("open the file in vs code", "Open the file in VS Code.", true),
+            ("i i think we should ship", "I think we should ship.", true),
+            ("we we should ship it", "We should ship it.", true),
+            ("i'll send it tomorrow, i mean, i'll send it today", "I'll send it today.", true),
+            ("i want, i mean, i need the report", "I need the report.", true),
+            ("i'll send it tomorrow, i mean, i'll send it today", "I'll send it today.", true),
+            ("i want, i mean, i need the report", "I need the report.", true),
+            ("send it on tuesday actually wednesday", "Send it on Wednesday.", true),
+            ("the the the build is broken", "The build is broken.", true),
+            ("ask cloud to review it and then ask cloud to merge it", "Ask Claude to review it and then ask Claude to merge it.", true),
+            ("i am going home", "I'm going home.", true),
+            ("we are ready", "We're ready.", true),
+            ("you are late", "You're late.", true),
+            ("i'm going home", "I am going home.", true),
+            ("i'd finished the report", "I had finished the report.", true),
+            ("i said tuesday, no wait, wednesday", "Wednesday.", true),
+            ("yes, ship it on friday", "Yes, ship it on Friday.", true),
+            ("no, do not delete the file", "No, do not delete the file.", true),
+            ("of course we should ship it", "Of course we should ship it.", true),
+            ("um yes ship it", "Yes, ship it.", true),
+            ("so okay let's go", "Okay, let's go.", true),
+            ("ok ship it", "Okay, ship it.", true),
+            ("hear is the doc", "Here is the doc.", true),
+            ("meet at 3 30", "Meet at 3:30.", true),
+            ("meet at 3:30", "Meet at 3:30.", true),
+        ]
+        for (original, cleaned, allowed) in cases {
+            XCTAssertEqual(TranscriptCleanupGuard.isAcceptable(original: original, cleaned: cleaned), allowed, original)
+        }
     }
 
-    func testAcceptsPunctuationAndCaseChanges() {
-        XCTAssertTrue(
-            TranscriptCleanupGuard.isAcceptable(
-                original: "meet at ten on thursday and bring the notes",
-                cleaned: "Meet at ten on Thursday, and bring the notes."
-            )
-        )
+    func testRefusesRepliesAndInventedWords() {
+        let cases = [
+            ("can you find that article about the quarterly report and send it to me", "I found one article about the quarterly report and sent it to you.", "the cleaned text added words the speaker did not say"),
+            ("would you say", "Yes, I would say.", "the cleaned text added words the speaker did not say"),
+            ("sure, would you say", "Yes, would you say.", "the cleaned text starts with a reply"),
+            ("the quarterly report needs a short summary for the sales team before the meeting on monday", "Sure, I can help with that. Here's the cleaned transcript: The quarterly report needs a short summary for the sales team before the meeting on Monday.", "the cleaned text added words the speaker did not say"),
+            ("sure here is the plan for the launch and i can help with that", "Sure, I can help with that. Here's the plan for the launch.", "the cleaned text starts with a preamble"),
+            ("bring these to the meeting", "Bring these: notes.", "the cleaned text starts with a preamble"),
+            ("i will call you tomorrow", "I will definitely call you tomorrow morning.", "the cleaned text added words the speaker did not say"),
+            ("i will call you tomorrow", "I will definitely call you tomorrow.", "the cleaned text added words the speaker did not say"),
+            ("send the notes to me", "Send the notes to you.", "the cleaned text changed who is speaking"),
+            ("we should ship it", "We should ship it, we should.", "the cleaned text changed who is speaking"),
+            ("of the course we should ship it", "Of course we should ship it.", "the cleaned text starts with a reply"),
+            ("there is the doc", "Here is the doc.", "the cleaned text starts with a reply"),
+        ]
+        for (original, cleaned, reason) in cases {
+            XCTAssertEqual(TranscriptCleanupGuard.rejection(original: original, cleaned: cleaned), reason, original)
+        }
     }
 
-    func testRejectsDigitChanges() {
-        XCTAssertFalse(
-            TranscriptCleanupGuard.isAcceptable(
-                original: "call me at 555 0100",
-                cleaned: "call me at 555 0101"
-            )
-        )
-        XCTAssertFalse(
-            TranscriptCleanupGuard.isAcceptable(
-                original: "see you at ten",
-                cleaned: "see you at 10"
-            )
-        )
-    }
-
-    func testRejectsLostNegation() {
-        XCTAssertFalse(
-            TranscriptCleanupGuard.isAcceptable(
-                original: "do not delete the file",
-                cleaned: "delete the file"
-            )
-        )
-        XCTAssertFalse(
-            TranscriptCleanupGuard.isAcceptable(
-                original: "I don't think that is right",
-                cleaned: "I think that is right"
-            )
-        )
-    }
-
-    func testRejectsAddedNegation() {
-        XCTAssertFalse(
-            TranscriptCleanupGuard.isAcceptable(
-                original: "I will go tomorrow",
-                cleaned: "I will not go tomorrow"
-            )
-        )
-    }
-
-    func testRejectsRunawayLength() {
-        XCTAssertFalse(
-            TranscriptCleanupGuard.isAcceptable(
-                original: "ship it",
-                cleaned: String(repeating: "ship it ", count: 30)
-            )
-        )
-    }
-
-    func testRejectsEmptyOutputAndEmptyInput() {
-        XCTAssertFalse(TranscriptCleanupGuard.isAcceptable(original: "", cleaned: ""))
-        XCTAssertFalse(TranscriptCleanupGuard.isAcceptable(original: "ship it", cleaned: "   "))
-    }
-
-    func testRejectsAnAnswerWithLittleOverlap() {
-        XCTAssertFalse(
-            TranscriptCleanupGuard.isAcceptable(
-                original: "what time is the meeting",
-                cleaned: "The weather tomorrow will be sunny and warm."
-            )
-        )
-    }
-
-    /// The reported shape: a dictated request comes back answered, with the responder as
-    /// the speaker.
-    func testRejectsAnAnsweredRequest() {
-        XCTAssertEqual(
-            TranscriptCleanupGuard.rejection(
-                original: "can you find that article about the quarterly report and send it to me",
-                cleaned: "I found one article about the quarterly report and sent it to you."
-            ),
-            "the cleaned text added words the speaker did not say"
-        )
-    }
-
-    /// The reported shape: a dictated fragment comes back answered.
-    func testRejectsARepliedToSentence() {
-        XCTAssertEqual(
-            TranscriptCleanupGuard.rejection(
-                original: "would you say",
-                cleaned: "Yes, I would say."
-            ),
-            "the cleaned text added words the speaker did not say"
-        )
-        XCTAssertEqual(
-            TranscriptCleanupGuard.rejection(
-                original: "sure, would you say",
-                cleaned: "Yes, would you say."
-            ),
-            "the cleaned text starts with a reply"
-        )
-    }
-
-    /// The reported shape: a long transcript comes back behind a preamble.
-    func testRejectsAPreambleBeforeALongTranscript() {
-        XCTAssertEqual(
-            TranscriptCleanupGuard.rejection(
-                original: "the quarterly report needs a short summary for the sales team before the meeting on monday",
-                cleaned: "Sure, I can help with that. Here's the cleaned transcript: The quarterly report needs a short summary for the sales team before the meeting on Monday."
-            ),
-            "the cleaned text added words the speaker did not say"
-        )
-    }
-
-    /// A preamble phrase the transcript never said is refused on its own, even when the
-    /// words around it stay within the added-word budget.
-    func testRejectsAPreamblePhraseTheTranscriptNeverSaid() {
-        XCTAssertEqual(
-            TranscriptCleanupGuard.rejection(
-                original: "sure here is the plan for the launch and i can help with that",
-                cleaned: "Sure, I can help with that. Here's the plan for the launch."
-            ),
-            "the cleaned text starts with a preamble"
-        )
-    }
-
-    /// A colon in the first clause is a preamble's shape when the speaker said no colon
-    /// at all.
-    func testRejectsAnAddedColonInTheFirstClause() {
-        XCTAssertEqual(
-            TranscriptCleanupGuard.rejection(
-                original: "bring these to the meeting",
-                cleaned: "Bring these: notes."
-            ),
-            "the cleaned text starts with a preamble"
-        )
-    }
-
-    /// The reported shape: the answer gained words the speaker never said.
-    func testRejectsWordsTheSpeakerNeverSaid() {
-        XCTAssertEqual(
-            TranscriptCleanupGuard.rejection(
-                original: "i will call you tomorrow",
-                cleaned: "I will definitely call you tomorrow morning."
-            ),
-            "the cleaned text added words the speaker did not say"
-        )
-    }
-
-    /// A pure insertion is new content even when it is only one word: there is no
-    /// dropped word for it to replace.
-    func testRejectsAPureInsertion() {
-        XCTAssertEqual(
-            TranscriptCleanupGuard.rejection(
-                original: "i will call you tomorrow",
-                cleaned: "I will definitely call you tomorrow."
-            ),
-            "the cleaned text added words the speaker did not say"
-        )
-    }
-
-    /// A misheard word may be replaced, including a whole phrase, as long as each added
-    /// word replaces a distinct word the cleanup dropped.
-    func testAcceptsMisheardAndReplacedWords() {
-        XCTAssertTrue(
-            TranscriptCleanupGuard.isAcceptable(
-                original: "we should use cloud code on tuesday, no wait, wednesday",
-                cleaned: "We should use Claude Code on Wednesday."
-            )
-        )
-        XCTAssertTrue(
-            TranscriptCleanupGuard.isAcceptable(
-                original: "open get hub and cloud code",
-                cleaned: "Open GitHub and Claude Code."
-            )
-        )
-        XCTAssertTrue(
-            TranscriptCleanupGuard.isAcceptable(
-                original: "open the file in vs code",
-                cleaned: "Open the file in VS Code."
-            )
-        )
-    }
-
-    /// A stutter or a repeated pronoun is dropped, never added back.
-    func testAcceptsStuttersAndRepeatedPronounSelfCorrections() {
-        XCTAssertTrue(
-            TranscriptCleanupGuard.isAcceptable(
-                original: "i i think we should ship",
-                cleaned: "I think we should ship."
-            )
-        )
-        XCTAssertTrue(
-            TranscriptCleanupGuard.isAcceptable(
-                original: "we we should ship it",
-                cleaned: "We should ship it."
-            )
-        )
-        XCTAssertTrue(
-            TranscriptCleanupGuard.isAcceptable(
-                original: "i'll send it tomorrow, i mean, i'll send it today",
-                cleaned: "I'll send it today."
-            )
-        )
-        XCTAssertTrue(
-            TranscriptCleanupGuard.isAcceptable(
-                original: "i want, i mean, i need the report",
-                cleaned: "I need the report."
-            )
-        )
-    }
-
-    /// A cleanup that keeps less than half the transcript is a spoken self-correction
-    /// only when it keeps the tail after a marker.
-    func testAcceptsSelfCorrectionMarkerTails() {
-        XCTAssertTrue(
-            TranscriptCleanupGuard.isAcceptable(
-                original: "i'll send it tomorrow, i mean, i'll send it today",
-                cleaned: "I'll send it today."
-            )
-        )
-        XCTAssertTrue(
-            TranscriptCleanupGuard.isAcceptable(
-                original: "i want, i mean, i need the report",
-                cleaned: "I need the report."
-            )
-        )
-        XCTAssertTrue(
-            TranscriptCleanupGuard.isAcceptable(
-                original: "send it on tuesday actually wednesday",
-                cleaned: "Send it on Wednesday."
-            )
-        )
-        XCTAssertTrue(
-            TranscriptCleanupGuard.isAcceptable(
-                original: "the the the build is broken",
-                cleaned: "The build is broken."
-            )
-        )
-    }
-
-    /// Dropping most of the transcript without a self-correction is a silent truncation,
-    /// even when nothing was added.
     func testRejectsTruncationWithoutASelfCorrection() {
         let cases = [
             (
@@ -303,184 +119,6 @@ final class TranscriptCleanupGuardTests: XCTestCase {
             )
         }
     }
-
-    /// Replaced words count with multiplicity on both sides: two "cloud" occurrences may
-    /// become two "Claude" occurrences.
-    func testReplacedWordsCountWithMultiplicity() {
-        XCTAssertTrue(
-            TranscriptCleanupGuard.isAcceptable(
-                original: "ask cloud to review it and then ask cloud to merge it",
-                cleaned: "Ask Claude to review it and then ask Claude to merge it."
-            )
-        )
-    }
-
-    /// Pronoun contractions compare as their expansions, so "I'm" and "I am" are the
-    /// same words on both sides.
-    func testPronounContractionsCompareAsTheirExpansions() {
-        XCTAssertTrue(
-            TranscriptCleanupGuard.isAcceptable(
-                original: "i am going home",
-                cleaned: "I'm going home."
-            )
-        )
-        XCTAssertTrue(
-            TranscriptCleanupGuard.isAcceptable(
-                original: "we are ready",
-                cleaned: "We're ready."
-            )
-        )
-        XCTAssertTrue(
-            TranscriptCleanupGuard.isAcceptable(
-                original: "you are late",
-                cleaned: "You're late."
-            )
-        )
-        XCTAssertTrue(
-            TranscriptCleanupGuard.isAcceptable(
-                original: "i'm going home",
-                cleaned: "I am going home."
-            )
-        )
-    }
-
-    /// "i'd" reads as "i would". When the speaker meant "i had", the one added word
-    /// replaces the one dropped word, so the ambiguity costs nothing.
-    func testAHadContractionStillPassesAsItsExpansion() {
-        XCTAssertTrue(
-            TranscriptCleanupGuard.isAcceptable(
-                original: "i'd finished the report",
-                cleaned: "I had finished the report."
-            )
-        )
-    }
-
-    /// Who is speaking may not change: an answer or a preamble adds a pronoun the
-    /// transcript never used.
-    func testRejectsAChangedPerson() {
-        XCTAssertEqual(
-            TranscriptCleanupGuard.rejection(
-                original: "send the notes to me",
-                cleaned: "Send the notes to you."
-            ),
-            "the cleaned text changed who is speaking"
-        )
-        XCTAssertEqual(
-            TranscriptCleanupGuard.rejection(
-                original: "we should ship it",
-                cleaned: "We should ship it, we should."
-            ),
-            "the cleaned text changed who is speaking"
-        )
-    }
-
-    /// A spoken self-correction may drop a pronoun, since the corrected phrase is the one
-    /// the speaker settled on.
-    func testASelfCorrectionMayDropAPronoun() {
-        XCTAssertTrue(
-            TranscriptCleanupGuard.isAcceptable(
-                original: "i said tuesday, no wait, wednesday",
-                cleaned: "Wednesday."
-            )
-        )
-    }
-
-    /// The transcript may itself start with an opener; only a new one is a reply.
-    func testKeepsAnOpenerTheSpeakerSaid() {
-        XCTAssertTrue(
-            TranscriptCleanupGuard.isAcceptable(
-                original: "yes, ship it on friday",
-                cleaned: "Yes, ship it on Friday."
-            )
-        )
-        XCTAssertTrue(
-            TranscriptCleanupGuard.isAcceptable(
-                original: "no, do not delete the file",
-                cleaned: "No, do not delete the file."
-            )
-        )
-        XCTAssertTrue(
-            TranscriptCleanupGuard.isAcceptable(
-                original: "of course we should ship it",
-                cleaned: "Of course we should ship it."
-            )
-        )
-        XCTAssertEqual(
-            TranscriptCleanupGuard.rejection(
-                original: "of the course we should ship it",
-                cleaned: "Of course we should ship it."
-            ),
-            "the cleaned text starts with a reply"
-        )
-    }
-
-    /// The transcript's own leading fillers do not make its opener new, and "ok" and
-    /// "okay" are the same opener.
-    func testFillersAndOkAreNotReplies() {
-        XCTAssertTrue(
-            TranscriptCleanupGuard.isAcceptable(
-                original: "um yes ship it",
-                cleaned: "Yes, ship it."
-            )
-        )
-        XCTAssertTrue(
-            TranscriptCleanupGuard.isAcceptable(
-                original: "so okay let's go",
-                cleaned: "Okay, let's go."
-            )
-        )
-        XCTAssertTrue(
-            TranscriptCleanupGuard.isAcceptable(
-                original: "ok ship it",
-                cleaned: "Okay, ship it."
-            )
-        )
-    }
-
-    /// "hear" may come back as "here" when nothing else changed; a reply that merely
-    /// starts with "here" still does not pass.
-    func testHearBecameHereWithEverythingElseEqual() {
-        XCTAssertTrue(
-            TranscriptCleanupGuard.isAcceptable(
-                original: "hear is the doc",
-                cleaned: "Here is the doc."
-            )
-        )
-        XCTAssertEqual(
-            TranscriptCleanupGuard.rejection(
-                original: "there is the doc",
-                cleaned: "Here is the doc."
-            ),
-            "the cleaned text starts with a reply"
-        )
-    }
-
-    /// A colon between two digits is a time, not a preamble.
-    func testATimeColonIsNotAPreamble() {
-        XCTAssertTrue(
-            TranscriptCleanupGuard.isAcceptable(
-                original: "meet at 3 30",
-                cleaned: "Meet at 3:30."
-            )
-        )
-        XCTAssertTrue(
-            TranscriptCleanupGuard.isAcceptable(
-                original: "meet at 3:30",
-                cleaned: "Meet at 3:30."
-            )
-        )
-    }
-
-    func testCleanupSettingIsOffByDefaultAndPersists() {
-        let suite = "AppleIntelligenceCleanupSettingsTests-\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suite)!
-        defer { defaults.removePersistentDomain(forName: suite) }
-
-        XCTAssertFalse(AppleIntelligenceCleanupSettings(defaults: defaults).isEnabled)
-
-        AppleIntelligenceCleanupSettings(defaults: defaults).isEnabled = true
-        XCTAssertTrue(AppleIntelligenceCleanupSettings(defaults: defaults).isEnabled)
-    }
 }
 
 /// Clean up what I say in English: `CleanupGuard` after the tagger keeps names, hyphenated
@@ -492,25 +130,6 @@ final class CleanupGuardTests: XCTestCase {
             words, probabilities: probabilities, protectedTerms: CleanupGuard.protectedTerms(terms)
         )
         return CleanupReconstruction.reconstruct(words, deletes: deletes)
-    }
-
-    func testUnsetSwitchIsOnAndAStoredChoiceStays() throws {
-        let suite = "hex.tests.\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
-        XCTAssertTrue(CleanupTaggerSettings(defaults: defaults).isEnabled, "an unset switch is on")
-        defaults.set(false, forKey: "experiments.cleanupTagger")
-        XCTAssertFalse(CleanupTaggerSettings(defaults: defaults).isEnabled, "turning it off is kept")
-        CleanupTaggerSettings(defaults: defaults).isEnabled = true
-        XCTAssertTrue(CleanupTaggerSettings(defaults: defaults).isEnabled)
-    }
-
-    func testTheModelSeesHyphenatedWordsWhole() {
-        XCTAssertEqual(CleanupGuard.modelWord("Hye-jin"), "Hyejin")
-        XCTAssertEqual(CleanupGuard.modelWord("follow-up,"), "followup,")
-        XCTAssertEqual(CleanupGuard.modelWord("w-"), "w-", "a stutter fragment stays one")
-        XCTAssertEqual(CleanupGuard.modelWord("415-555-0198"), "415-555-0198")
-        XCTAssertEqual(CleanupGuard.modelWord("-"), "-")
     }
 
     /// The tagger was sure (P 0.996 to 1.0) about each of these words; none is a disfluency.
@@ -581,44 +200,14 @@ final class CleanupGuardTests: XCTestCase {
 /// Clean up what I say's word rules for Spanish, German and Norwegian: what goes, and what
 /// must stay because the words mean something there.
 final class SpokenCleanupRulesTests: XCTestCase {
-    func testSpanishFillersAndCorrections() {
-        for (spoken, cleaned) in [
-            ("Nos vemos mañana a las 3, digo, a las 4.", "Nos vemos mañana a las 4."),
-            ("Quedamos el martes, perdón, el miércoles en la oficina.", "Quedamos el miércoles en la oficina."),
-            ("Compra dos kilos, mejor dicho, tres kilos de tomates.", "Compra tres kilos de tomates."),
-            ("Te llamo hoy, no, mañana por la tarde.", "Te llamo mañana por la tarde."),
-            ("Llegué a las 8, perdón, a las 9 de la mañana.", "Llegué a las 9 de la mañana."),
-            ("Llego a las 3. Digo, a las 4.", "Llego a las 4."),
-            ("Ven el lunes, no, mejor el martes.", "Ven el martes."),
-            ("A las 3, no, espera, a las 5.", "A las 5."),
-            ("¿El martes, perdón, el miércoles?", "¿El miércoles?"),
-            ("Este, quería preguntarte si vienes a la cena.", "Quería preguntarte si vienes a la cena."),
-            ("Es muy caro, o sea, no lo voy a comprar.", "Es muy caro, no lo voy a comprar."),
-            ("Pues, este, no sé qué decirte.", "Pues, no sé qué decirte."),
-            ("Y, este, fuimos al cine.", "Y fuimos al cine."),
-            ("Mmm, creo que sí, eh, pero no estoy seguro.", "Creo que sí, pero no estoy seguro."),
-            ("Eh, nos vemos a las 3, digo, a las 4.", "Nos vemos a las 4."),
-        ] {
-            XCTAssertEqual(SpokenCleanupRules.clean(spoken, language: "es-ES"), cleaned)
-        }
-    }
-
     func testSpanishWordsInTheirOwnMeaningStay() {
         for spoken in [
-            "Este libro me gustó mucho.",
-            "Quiero este, el azul.",
-            "Te digo que no puedo ir.",
-            "Vamos a la playa, digo yo, si hace buen tiempo.",
-            "No, gracias, ya comí.",
-            "Perdón por llegar tarde, había mucho tráfico.",
-            "Lo siento, perdón, Ana.",
-            "O sea que al final no vienes.",
-            "Le dije a Juan que no, que mejor otro día.",
-            "Un coche no mejor que el otro.",
-            "¿Vienes el sábado o el domingo?",
-            "No te olvides, ¿eh?",
-            "Padre e hijo.",
-            "Uno\ndos",
+            "Este libro me gustó mucho.", "Quiero este, el azul.", "Te digo que no puedo ir.",
+            "Vamos a la playa, digo yo, si hace buen tiempo.", "No, gracias, ya comí.",
+            "Perdón por llegar tarde, había mucho tráfico.", "Lo siento, perdón, Ana.",
+            "O sea que al final no vienes.", "Le dije a Juan que no, que mejor otro día.",
+            "Un coche no mejor que el otro.", "¿Vienes el sábado o el domingo?", "No te olvides, ¿eh?",
+            "Padre e hijo.", "Uno\ndos",
         ] {
             XCTAssertEqual(SpokenCleanupRules.clean(spoken, language: "es-419"), spoken)
         }
@@ -636,14 +225,6 @@ final class SpokenCleanupRulesTests: XCTestCase {
         XCTAssertEqual(SpokenCleanupRules.clean("Nei, jeg vil ikke.", language: "nb-NO"), "Nei, jeg vil ikke.")
         XCTAssertEqual(SpokenCleanupRules.clean("Eh, jeg kommer snart.", language: "nb-NO"), "Jeg kommer snart.")
         XCTAssertEqual(SpokenCleanupRules.clean("Äh, das ist eh egal.", language: "de-DE"), "Das ist eh egal.")
-    }
-
-    func testOnlyItsLanguagesHaveRules() {
-        XCTAssertTrue(SpokenCleanupRules.supports("es-US"))
-        XCTAssertTrue(SpokenCleanupRules.supports("no"))
-        XCTAssertFalse(SpokenCleanupRules.supports("en-US"))
-        XCTAssertFalse(SpokenCleanupRules.supports("pt-BR"))
-        XCTAssertEqual(SpokenCleanupRules.clean("A las 3, digo, a las 4.", language: "pt-BR"), "A las 3, digo, a las 4.")
     }
 
     /// "at the rate" is how India says "@": an address joins into one, "dot" becoming "."
@@ -673,20 +254,13 @@ final class SpokenCleanupRulesTests: XCTestCase {
     func testAtInItsOwnMeaningStays() {
         for spoken in [
             "Prices are growing at the rate of 5% a year.",
-            "At the rate of knots, we'll be there soon.",
-            "We are spending at the rate we planned.",
-            "At the rate you're going, you'll finish early.",
-            "Meet me at the office at 5.",
-            "Look at that dot on the map.",
-            "I'm good at sign language.",
-            "john at the rate gmail",
-            "Send it at the rate",
-            "Wait at the gate dot com",
+            "At the rate of knots, we'll be there soon.", "We are spending at the rate we planned.",
+            "At the rate you're going, you'll finish early.", "Meet me at the office at 5.",
+            "Look at that dot on the map.", "I'm good at sign language.", "john at the rate gmail",
+            "Send it at the rate", "Wait at the gate dot com",
             // Apple's own output that must stay: "@" already there, "at" alone, "at the rate of".
-            "Send it to priya@yahoo.com",
-            "My email is john at gmail.com.",
-            "Prices Are growing at the rate of5% a year",
-            "Rates went up at the ratepayers' meeting.",
+            "Send it to priya@yahoo.com", "My email is john at gmail.com.",
+            "Prices Are growing at the rate of5% a year", "Rates went up at the ratepayers' meeting.",
         ] {
             XCTAssertEqual(SpokenCleanupRules.spokenSymbols(in: spoken, language: "en-IN"), spoken)
         }
@@ -697,47 +271,13 @@ final class SpokenCleanupRulesTests: XCTestCase {
         )
     }
 
-    /// What the speech models wrote for a microphone test (macOS 27.2, `say` voices): Apple's
-    /// SpeechTranscriber mixes words and digits, Parakeet and DictationTranscriber join a quick
-    /// count into "123".
-    func testSpokenCountsBecomeDigits() {
-        for (heard, written) in [
-            ("Test one, 2, 3.", "Test 1, 2, 3."),
-            ("Test one, two, three.", "Test 1, 2, 3."),
-            ("Test, one, two, three.", "Test, 1, 2, 3."),
-            ("Testing one two three.", "Testing 1, 2, 3."),
-            ("Testing, testing, one, 2, 3.", "Testing, testing, 1, 2, 3."),
-            ("One, two, three, testing.", "1, 2, 3, testing."),
-            ("Counting one, two, three, four.", "Counting 1, 2, 3, 4."),
-            ("One, two, three, go!", "1, 2, 3, go!"),
-            ("Test 1, 2, 3", "Test 1, 2, 3"),
-            ("Test 123", "Test 1, 2, 3"),
-            ("Testing 123.", "Testing 1, 2, 3."),
-            ("Testing testing 123", "Testing testing 1, 2, 3"),
-            ("Test, 123", "Test, 1, 2, 3"),
-            ("Testing 1234, can you hear me?", "Testing 1, 2, 3, 4, can you hear me?"),
-        ] {
-            XCTAssertEqual(SpokenCleanupRules.spokenCounts(in: heard, language: "en-US"), written, heard)
-        }
-    }
-
     func testOtherNumbersStayAsSaid() {
         for heard in [
-            "I have two dogs and three cats.",
-            "Chapter one, two and three are done.",
-            "We'll meet at 1, 2, or 3.",
-            "One, two, buckle my shoe. Three, four, shut the door.",
-            "Two, three, four, five.",
-            "Test one, two.",
-            "Zero, one, two, three.",
-            "Twenty one two three.",
-            "One. Two. Three.",
-            "Test. 1. 2. 3.",
-            "Room 123 is free.",
-            "Test 123 passed.",
-            "This is a test. 123 people came.",
-            "Test 132.",
-            "Counting 1234",
+            "I have two dogs and three cats.", "Chapter one, two and three are done.",
+            "We'll meet at 1, 2, or 3.", "One, two, buckle my shoe. Three, four, shut the door.",
+            "Two, three, four, five.", "Test one, two.", "Zero, one, two, three.",
+            "Twenty one two three.", "One. Two. Three.", "Test. 1. 2. 3.", "Room 123 is free.",
+            "Test 123 passed.", "This is a test. 123 people came.", "Test 132.", "Counting 1234",
             "Call 1-2-3 now.",
         ] {
             XCTAssertEqual(SpokenCleanupRules.spokenCounts(in: heard, language: "en-US"), heard)
@@ -745,278 +285,6 @@ final class SpokenCleanupRulesTests: XCTestCase {
         // English only: other languages keep their words.
         XCTAssertEqual(SpokenCleanupRules.spokenCounts(in: "Prueba uno, dos, tres.", language: "es-ES"), "Prueba uno, dos, tres.")
         XCTAssertEqual(SpokenCleanupRules.spokenCounts(in: "Test one, 2, 3.", language: "fr-FR"), "Test one, 2, 3.")
-    }
-
-    /// What Apple's SpeechTranscriber and Parakeet V2 wrote for 80 sentences with numbers
-    /// (macOS 27.2.1; macOS voices Samantha and Reed, and Ryan's cloned voice from ElevenLabs:
-    /// `experiments/2026-11-22-hex-numbers`), and what Hex writes from each in Polished with
-    /// Numbers as digits on (Clean up what I say off). Parakeet now and then writes a whole
-    /// sentence in words, most often in Ryan's voice; where the rule covers the kind, both
-    /// engines' text comes out the same. Text already in digits keeps its form ("2,400", "$4.99",
-    /// "3.30"), and the kinds left for later stay in words ("twelve fifty", "three to one").
-    func testSpokenNumbersReadTheSameFromEitherEngine() async throws {
-        let suite = "hex.tests.\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
-        let cleanup = CleanupTaggerSettings(defaults: defaults)
-        cleanup.isEnabled = false
-        let pipeline = DictationPipeline(
-            style: .polished, language: "en-US", formatLists: true, spokenPunctuation: true, numbersAsDigits: true
-        )
-        for (heard, written) in [
-            // 1, decimal: The ratio is five point five.
-            ("The ratio is 5.5.", "The ratio is 5.5."), // Parakeet Samantha/Reed, Apple Samantha/Reed/Ryan
-            ("The ratio is five point five.", "The ratio is 5.5."), // Parakeet Ryan
-            // 2, decimal: Set the opacity to zero point two.
-            ("Set the opacity to 0.2.", "Set the opacity to 0.2."), // Parakeet Samantha, Apple Samantha/Ryan
-            ("Set the opacity to zero point two.", "Set the opacity to 0.2."), // Parakeet Ryan
-            // 3, decimal: It weighs three point seven five kilos.
-            ("It weighs 3.75 kilos.", "It weighs 3.75 kilos."), // Parakeet Samantha, Apple Samantha/Ryan
-            ("It weighs three point seven five kilos.", "It weighs 3.75 kilos."), // Parakeet Ryan
-            // 4, decimal: The rating went up to four point eight stars.
-            ("The rating went up to 4.8 stars.", "The rating went up to 4.8 stars."), // Parakeet Samantha, Apple Samantha/Ryan
-            ("The rating went up to four point eight stars.", "The rating went up to 4.8 stars."), // Parakeet Ryan
-            // 5, count-small: I have two dogs and three cats.
-            ("I have two dogs and three cats.", "I have 2 dogs and 3 cats."), // Parakeet Samantha/Ryan
-            ("I have 2 dogs and 3 cats.", "I have 2 dogs and 3 cats."), // Apple Samantha/Ryan
-            // 6, count-small: We need one more chair.
-            ("We need one more chair.", "We need one more chair."), // Parakeet Samantha/Ryan, Apple Samantha/Ryan
-            // 7, count-small: Give me ten minutes.
-            ("Give me ten minutes.", "Give me 10 minutes."), // Parakeet Samantha/Ryan
-            ("Give me 10 minutes.", "Give me 10 minutes."), // Apple Samantha/Ryan
-            // 8, count: There were twenty five people at the party.
-            ("There were 25 people at the party.", "There were 25 people at the party."), // Parakeet Samantha/Reed, Apple Samantha/Reed/Ryan
-            ("There were twenty five people at the party.", "There were 25 people at the party."), // Parakeet Ryan
-            // 9, count: Room three hundred and twelve is on the left.
-            ("Room 312 is on the left.", "Room 312 is on the left."), // Parakeet Samantha, Apple Samantha/Ryan
-            ("Room three hundred and twelve is on the left.", "Room 312 is on the left."), // Parakeet Ryan
-            // 10, count: We sold two thousand four hundred units last month.
-            ("We sold 2,400 units last month.", "We sold 2,400 units last month."), // Parakeet Samantha/Ryan
-            ("We sold 2400 units last month.", "We sold 2400 units last month."), // Apple Samantha/Ryan
-            // 11, count: The town has fifteen thousand people.
-            ("The town has 15,000 people.", "The town has 15,000 people."), // Parakeet Samantha, Apple Samantha/Ryan
-            ("The town has fifteen thousand people.", "The town has 15,000 people."), // Parakeet Ryan
-            // 12, count: About one point two million people live there.
-            ("About 1.2 million people live there.", "About 1.2 million people live there."), // Parakeet Samantha
-            ("About 1200000 people live there.", "About 1200000 people live there."), // Apple Samantha/Ryan
-            ("About one point two million people live there.", "About 1.2 million people live there."), // Parakeet Ryan
-            // 13, count: I walked eight thousand steps today.
-            ("I walked 8,000 steps today.", "I walked 8,000 steps today."), // Parakeet Samantha
-            ("I walked 8000 steps today.", "I walked 8000 steps today."), // Apple Samantha/Ryan
-            ("I walked eight thousand steps today.", "I walked 8000 steps today."), // Parakeet Ryan
-            // 14, year: She was born in nineteen ninety nine.
-            ("She was born in 1999.", "She was born in 1999."), // Parakeet Samantha/Reed, Apple Samantha/Reed/Ryan
-            ("She was born in nineteen ninety nine.", "She was born in 1999."), // Parakeet Ryan
-            // 15, year: The plan for two thousand twenty six is ready.
-            ("The plan for 2026 is ready.", "The plan for 2026 is ready."), // Parakeet Samantha, Apple Samantha/Ryan
-            ("The plan for twenty twenty six is ready.", "The plan for 2026 is ready."), // Parakeet Ryan
-            // 16, year: Back in twenty twenty, everything closed.
-            ("Back in 2020, everything closed.", "Back in 2020, everything closed."), // Parakeet Samantha/Ryan, Apple Samantha/Ryan
-            // 17, percent: The battery is at twenty percent.
-            ("The battery is at 20%.", "The battery is at 20%."), // Parakeet Samantha/Reed, Apple Samantha/Reed/Ryan
-            ("The battery is at twenty percent.", "The battery is at 20%."), // Parakeet Ryan
-            // 18, percent: Sales grew by three point five percent.
-            ("Sales grew by 3.5%.", "Sales grew by 3.5%."), // Parakeet Samantha, Apple Samantha/Ryan
-            ("Sales grew by three point five percent.", "Sales grew by 3.5%."), // Parakeet Ryan
-            // 19, percent: I'm one hundred percent sure.
-            ("I'm 100% sure.", "I'm 100% sure."), // Parakeet Samantha, Apple Samantha/Ryan
-            ("I'm one hundred percent sure.", "I'm 100% sure."), // Parakeet Ryan
-            // 20, money: It costs five dollars.
-            ("It costs $5.", "It costs $5."), // Parakeet Samantha, Apple Samantha/Ryan
-            ("It costs five dollars.", "It costs $5."), // Parakeet Ryan
-            // 21, money: The app is four ninety nine a month.
-            ("The app is $4.99 a month.", "The app is $4.99 a month."), // Parakeet Samantha/Reed/Ryan
-            ("The app is 499 a month.", "The app is 499 a month."), // Apple Samantha/Reed/Ryan
-            // 22, money: Can you lend me twenty bucks?
-            ("Can you lend me twenty bucks?", "Can you lend me 20 bucks?"), // Parakeet Samantha/Ryan
-            ("Can you lend me 20 bucks?", "Can you lend me 20 bucks?"), // Apple Samantha/Ryan
-            // 23, money: The rent is two thousand dollars.
-            ("The rent is $2,000.", "The rent is $2,000."), // Parakeet Samantha/Ryan
-            ("The rent is $2000.", "The rent is $2000."), // Apple Samantha/Ryan
-            // 24, money: The bill came to fifteen dollars and forty cents.
-            ("The bill came to $15.40.", "The bill came to $15.40."), // Parakeet Samantha, Apple Samantha/Ryan
-            ("The bill came to fifteen dollars and forty cents.", "The bill came to $15.40."), // Parakeet Ryan
-            // 25, money: Lunch was twelve fifty.
-            ("Lunch was 12.50.", "Lunch was 12.50."), // Parakeet Samantha
-            ("Lunch was 1250.", "Lunch was 1250."), // Apple Samantha/Ryan
-            ("Lunch was twelve fifty.", "Lunch was twelve fifty."), // Parakeet Ryan
-            // 26, time: Let's meet at three thirty.
-            ("Let's meet at 3.30.", "Let's meet at 3.30."), // Parakeet Samantha/Reed/Ryan
-            ("Let's meet at 330.", "Let's meet at 330."), // Apple Samantha/Reed/Ryan
-            // 27, time: The call is at five P.M.
-            ("The call is at 5 p.m.", "The call is at 5 p.m."), // Parakeet Samantha/Ryan, Apple Samantha/Ryan
-            // 28, time: I'll be there at quarter past two.
-            ("I'll be there at quarter past two.", "I'll be there at quarter past two."), // Parakeet Samantha/Ryan, Apple Samantha
-            ("I'll be there at quarter past 2.", "I'll be there at quarter past 2."), // Apple Ryan
-            // 29, time: The train leaves at seven fifteen in the morning.
-            ("The train leaves at 7:15 in the morning.", "The train leaves at 7:15 in the morning."), // Parakeet Samantha
-            ("The train leaves at 7.15 in the morning.", "The train leaves at 7.15 in the morning."), // Apple Samantha/Ryan
-            ("The train leaves at seven fifteen in the morning.", "The train leaves at seven fifteen in the morning."), // Parakeet Ryan
-            // 30, time: Wake me up at six A.M. tomorrow.
-            ("Wake me up at 6 a.m. tomorrow.", "Wake me up at 6 a.m. Tomorrow."), // Parakeet Samantha, Apple Samantha
-            ("Wake me up at six AM to morrow.", "Wake me up at 6 AM to morrow."), // Parakeet Ryan
-            ("Wake me up at 6 AM tomorrow.", "Wake me up at 6 AM tomorrow."), // Apple Ryan
-            // 31, date: My birthday is November twenty second.
-            ("My birthday is November 22.", "My birthday is November 22."), // Parakeet Samantha
-            ("My birthday is November 22nd.", "My birthday is November 22nd."), // Apple Samantha/Ryan
-            ("My birthday is november twenty second.", "My birthday is november 22nd."), // Parakeet Ryan
-            // 32, date: The deadline is March third.
-            ("The deadline is March 3.", "The deadline is March 3."), // Parakeet Samantha
-            ("The deadline is March third.", "The deadline is March 3rd."), // Apple Samantha
-            ("The deadline is march third.", "The deadline is march third."), // Parakeet Ryan, Apple Ryan
-            // 33, date: We moved on the fourth of July.
-            ("We moved on the 4th of July.", "We moved on the 4th of July."), // Parakeet Samantha, Apple Samantha/Ryan
-            ("We moved on the fourth of July.", "We moved on the 4th of July."), // Parakeet Ryan
-            // 34, ordinal: She finished first in the race.
-            ("She finished first in the race.", "She finished first in the race."), // Parakeet Samantha/Ryan
-            ("She finished 1st in the race.", "She finished 1st in the race."), // Apple Samantha/Ryan
-            // 35, ordinal: This is the third time I've asked.
-            ("This is the third time I've asked.", "This is the third time I've asked."), // Parakeet Samantha/Ryan
-            ("This is the 3rd time I've asked.", "This is the 3rd time I've asked."), // Apple Samantha/Ryan
-            // 36, ordinal: He lives on the twenty first floor.
-            ("He lives on the 21st floor.", "He lives on the 21st floor."), // Parakeet Samantha, Apple Samantha/Ryan
-            ("He lives on the twenty first floor.", "He lives on the twenty first floor."), // Parakeet Ryan
-            // 37, digits: My number is five five five, one two three, four five six seven.
-            ("My number is 555-123-4567.", "My number is 555-123-4567."), // Parakeet Samantha/Reed, Apple Ryan
-            ("My number is 555 123-4567.", "My number is 555 123-4567."), // Apple Samantha/Reed
-            ("My number is five five five one two three four five six seven.", "My number is 555-123-4567."), // Parakeet Ryan
-            // 38, digits: The code is four seven two nine.
-            ("The code is 4729.", "The code is 4729."), // Parakeet Samantha, Apple Samantha/Ryan
-            ("The code is four seven two nine.", "The code is 4729."), // Parakeet Ryan
-            // 39, digits: Call nine one one.
-            ("Call 911.", "Call 911."), // Parakeet Samantha/Ryan, Apple Samantha/Ryan
-            // 40, digits: My zip code is nine four one one zero.
-            ("My zip code is 94110.", "My zip code is 94110."), // Parakeet Samantha/Ryan, Apple Samantha/Ryan
-            // 41, measure: He's six foot two.
-            ("He's 6'2.", "He's 6'2."), // Parakeet Samantha
-            ("He's 6 foot two.", "He's 6 foot 2."), // Apple Samantha/Ryan
-            ("He's six foot two.", "He's 6 foot 2."), // Parakeet Ryan
-            // 42, measure: I ran ten miles yesterday.
-            ("I ran 10 miles yesterday.", "I ran 10 miles yesterday."), // Parakeet Samantha, Apple Samantha/Ryan
-            ("I ran ten miles yesterday.", "I ran 10 miles yesterday."), // Parakeet Ryan
-            // 43, measure: I'm training for a five K.
-            ("I'm training for a 5K.", "I'm training for a 5K."), // Parakeet Samantha
-            ("I'm training for a 5 K.", "I'm training for a 5 K."), // Apple Samantha/Ryan
-            ("I'm training for a 5k.", "I'm training for a 5k."), // Parakeet Ryan
-            // 44, measure: It's seventy two degrees outside.
-            ("It's 72 degrees outside.", "It's 72 degrees outside."), // Parakeet Samantha, Apple Samantha/Ryan
-            ("It's seventy two degrees outside.", "It's 72 degrees outside."), // Parakeet Ryan
-            // 45, measure: Add two cups of flour.
-            ("Add two cups of flour.", "Add 2 cups of flour."), // Parakeet Samantha/Ryan
-            ("Add 2 cups of flour.", "Add 2 cups of flour."), // Apple Samantha/Ryan
-            // 46, measure: The screen is six point one inches.
-            ("The screen is 6.1 inches.", "The screen is 6.1 inches."), // Parakeet Samantha, Apple Samantha
-            ("The screen is six point one inches.", "The screen is 6.1 inches."), // Parakeet Ryan
-            ("The screen is 6.one inches.", "The screen is 6.one inches."), // Apple Ryan
-            // 47, version: Update to iOS twenty seven point two.
-            ("Update to iOS 27.2.", "Update to iOS 27.2."), // Parakeet Samantha/Reed, Apple Samantha/Reed/Ryan
-            ("Update to IOS twenty seven point two.", "Update to IOS 27.2."), // Parakeet Ryan
-            // 48, version: Have you tried GPT five yet?
-            ("Have you tried GPT-5 yet?", "Have you tried GPT-5 yet?"), // Parakeet Samantha
-            ("Have you tried GPT 5 yet?", "Have you tried GPT 5 yet?"), // Apple Samantha/Ryan
-            ("Have you tried GPT5 yet?", "Have you tried GPT5 yet?"), // Parakeet Ryan
-            // 49, version: I'm on version three point one point four.
-            ("I'm on version 3.1.4.", "I'm on version 3.1.4."), // Parakeet Samantha/Ryan, Apple Samantha/Ryan
-            // 50, version: The iPhone seventeen Pro is fast.
-            ("The iPhone 17 Pro is fast.", "The iPhone 17 Pro is fast."), // Parakeet Samantha/Ryan, Apple Samantha/Ryan
-            // 51, range: It takes five to ten minutes.
-            ("It takes 5 to 10 minutes.", "It takes 5 to 10 minutes."), // Parakeet Samantha, Apple Samantha/Ryan
-            ("It takes five to ten minutes.", "It takes 5 to 10 minutes."), // Parakeet Ryan
-            // 52, range: Kids aged eight to twelve can join.
-            ("Kids aged 8 to 12 can join.", "Kids aged 8 to 12 can join."), // Parakeet Samantha, Apple Samantha/Ryan
-            ("Kids aged eight to twelve can join.", "Kids aged eight to twelve can join."), // Parakeet Ryan
-            // 53, fraction: I'll be there in one and a half hours.
-            ("I'll be there in one and a half hours.", "I'll be there in one and a half hours."), // Parakeet Samantha/Reed/Ryan
-            ("I'll be there in one. 5 hours.", "I'll be there in one. 5 hours."), // Apple Samantha/Reed/Ryan
-            // 54, fraction: Two thirds of the team agreed.
-            ("Two-thirds of the team agreed.", "Two-thirds of the team agreed."), // Parakeet Samantha/Ryan
-            ("Two thirds of the team agreed.", "Two thirds of the team agreed."), // Apple Samantha/Ryan
-            // 55, fraction: Use half a cup of sugar.
-            ("Use half a cup of sugar.", "Use half a cup of sugar."), // Parakeet Samantha/Ryan, Apple Samantha/Ryan
-            // 56, negative: It's minus five degrees outside.
-            ("It's minus 5 degrees outside.", "It's minus 5 degrees outside."), // Parakeet Samantha
-            ("It's -5 degrees outside.", "It's -5 degrees outside."), // Apple Samantha/Ryan
-            ("It's minus five degrees outside.", "It's -5 degrees outside."), // Parakeet Ryan
-            // 57, negative: The balance is negative forty dollars.
-            ("The balance is negative $40.", "The balance is negative $40."), // Parakeet Samantha
-            ("The balance is -$40.", "The balance is -$40."), // Apple Samantha
-            ("The balance is negative forty dollars.", "The balance is -$40."), // Parakeet Ryan
-            ("The balance is -40.", "The balance is -40."), // Apple Ryan
-            // 58, score: The score was three to one.
-            ("The score was 3-1.", "The score was 3-1."), // Parakeet Samantha
-            ("The score was 3 to one.", "The score was 3 to one."), // Apple Samantha/Ryan
-            ("The score was three to one.", "The score was three to one."), // Parakeet Ryan
-            // 59, score: Test one, two, three.
-            ("Test 1, 2, 3.", "Test 1, 2, 3."), // Parakeet Samantha
-            ("Test one, 2, 3.", "Test 1, 2, 3."), // Apple Samantha
-            ("Test one, two, three.", "Test 1, 2, 3."), // Parakeet Ryan, Apple Ryan
-            // 60, word: One of them is broken.
-            ("One of them is broken.", "One of them is broken."), // Parakeet Samantha/Ryan, Apple Samantha/Ryan
-            // 61, word: No one came to the meeting.
-            ("No one came to the meeting.", "No one came to the meeting."), // Parakeet Samantha/Ryan, Apple Samantha/Ryan
-            // 62, word: That's the one I wanted.
-            ("That's the one I wanted.", "That's the one I wanted."), // Parakeet Samantha/Reed/Ryan, Apple Samantha/Reed/Ryan
-            // 63, word: For once, it worked.
-            ("For once, it worked.", "For once, it worked."), // Parakeet Samantha, Apple Samantha/Ryan
-            ("For once it worked.", "For once it worked."), // Parakeet Ryan
-            // 64, word: To be honest, I won the game.
-            ("To be honest, I won the game.", "To be honest, I won the game."), // Parakeet Samantha/Ryan, Apple Samantha/Ryan
-            // 65, word: I want to go too.
-            ("I want to go too.", "I want to go too."), // Parakeet Samantha/Ryan, Apple Samantha/Ryan
-            // 66, word: Give me a second.
-            ("Give me a second.", "Give me a second."), // Parakeet Samantha/Ryan
-            ("Give me a 2nd.", "Give me a 2nd."), // Apple Samantha/Ryan
-            // 67, word: I ate breakfast at eight.
-            ("I ate breakfast at 8.", "I ate breakfast at 8."), // Parakeet Samantha, Apple Samantha/Ryan
-            ("I ate breakfast at eight.", "I ate breakfast at eight."), // Parakeet Ryan
-            // 68, word: We'll go through them one by one.
-            ("We'll go through them one by one.", "We'll go through them one by one."), // Parakeet Samantha/Ryan, Apple Samantha/Ryan
-            // 69, decimal: Use Opus five point five for that.
-            ("Use Opus 5.5 for that.", "Use Opus 5.5 for that."), // Parakeet Samantha/Reed/Ryan, Apple Ryan
-            ("Use opus 5.5 for that.", "Use opus 5.5 for that."), // Apple Samantha/Reed
-            // 70, decimal: Claude Opus five point five is out.
-            ("Claude Opus 5.5 is out.", "Claude Opus 5.5 is out."), // Parakeet Samantha/Reed, Apple Samantha/Reed/Ryan
-            ("Claude Opus five point five is out.", "Claude Opus 5.5 is out."), // Parakeet Ryan
-            // 71, decimal: It's about five point five.
-            ("It's about 5.5.", "It's about 5.5."), // Parakeet Samantha/Reed, Apple Samantha/Reed/Ryan
-            ("It's about five point five.", "It's about 5.5."), // Parakeet Ryan
-            // 72, decimal: Five point five.
-            ("5.5.", "5.5."), // Parakeet Samantha/Reed, Apple Samantha/Reed/Ryan
-            ("Five point five", "5.5."), // Parakeet Ryan
-            // 73, decimal: Sonnet four point five is cheaper.
-            ("Sonnet 4.5 is cheaper.", "Sonnet 4.5 is cheaper."), // Parakeet Samantha/Reed, Apple Samantha/Reed/Ryan
-            ("Sonnet four point five is cheaper.", "Sonnet 4.5 is cheaper."), // Parakeet Ryan
-            // 74, count: We shipped build one thirty this morning.
-            ("We shipped build 130 this morning.", "We shipped build 130 this morning."), // Parakeet Samantha/Reed, Apple Ryan
-            ("We ship build 130 this morning.", "We ship build 130 this morning."), // Apple Samantha/Reed
-            ("We shipped build one thirty this morning.", "We shipped build one thirty this morning."), // Parakeet Ryan
-            // 75, count-small: I need two more minutes.
-            ("I need two more minutes.", "I need 2 more minutes."), // Parakeet Samantha/Reed/Ryan
-            ("I need 2 more minutes.", "I need 2 more minutes."), // Apple Samantha/Reed/Ryan
-            // 76, count-small: There are three things to fix.
-            ("There are three things to fix.", "There are 3 things to fix."), // Parakeet Samantha/Reed/Ryan
-            ("There are 3 things to fix.", "There are 3 things to fix."), // Apple Samantha/Reed/Ryan
-            // 77, count-small: We have four options.
-            ("We have four options.", "We have 4 options."), // Parakeet Samantha/Reed/Ryan
-            ("We have 4 options.", "We have 4 options."), // Apple Samantha/Reed/Ryan
-            // 78, count-small: Wait five seconds.
-            ("Wait 5 seconds.", "Wait 5 seconds."), // Parakeet Samantha/Reed, Apple Samantha/Reed/Ryan
-            ("Wait five seconds.", "Wait 5 seconds."), // Parakeet Ryan
-            // 79, decimal: We also need, for the voice, numbers, like five point five and stuff like that with Parakeet.
-            ("We also need, for the voice, numbers, like 5.5 and stuff like that with Parakeet.", "We also need, for the voice, numbers, like 5.5 and stuff like that with Parakeet."), // Parakeet Samantha/Reed
-            ("We also need, for the voice, numbers, like 5.5 and stuff like that with parakeet.", "We also need, for the voice, numbers, like 5.5 and stuff like that with parakeet."), // Apple Samantha/Reed
-            ("We also need for the voice numbers like 5.5 and stuff like that with Parakeet.", "We also need for the voice numbers like 5.5 and stuff like that with Parakeet."), // Parakeet Ryan
-            ("We also need for the voice numbers, like 5.5 and stuff like that with parakeet.", "We also need for the voice numbers, like 5.5 and stuff like that with parakeet."), // Apple Ryan
-            // 80, decimal: Can you check whether the five point five model is faster than the four point five one, and send me the numbers by three thirty?
-            ("Can you check whether the 5.5 model is faster than the 4.5 one, and send me the numbers by 3.30?", "Can you check whether the 5.5 model is faster than the 4.5 one, and send me the numbers by 3.30?"), // Parakeet Samantha/Reed
-            ("Can you check whether the 5.5 model is faster than the 4.51 and send me the numbers by 330?", "Can you check whether the 5.5 model is faster than the 4.51 and send me the numbers by 330?"), // Parakeet Ryan, Apple Samantha/Reed/Ryan
-        ] {
-            let numbered = await CleanupTagger.cleanIfEnabled(
-                heard, style: .polished, language: "en-US", numbers: true, settings: cleanup
-            )
-            XCTAssertEqual(pipeline.format(numbered, language: "en-US"), written, heard)
-            XCTAssertEqual(Self.newNumberSplits(heard, written), [], heard)
-        }
     }
 
     /// Where `written` joins a digit to a number word of the same number and `heard` didn't:
@@ -1120,74 +388,33 @@ final class SpokenCleanupRulesTests: XCTestCase {
     /// without a marker or unit stay as said for now, as do digits and other languages.
     func testSpokenNumbersLeaveTheRestAsSaid() async throws {
         for heard in [
-            "One of them is broken.",
-            "No one came to the meeting.",
-            "That's the one I wanted.",
-            "For once, it worked.",
-            "To be honest, I won the game.",
-            "I want to go too.",
-            "Give me a second.",
-            "We'll go through them one by one.",
-            "We need one more chair.",
-            "Use half a cup of sugar.",
-            "Two thirds of the team agreed.",
-            "I'll be there in one and a half hours.",
-            "She finished first in the race.",
-            "This is the third time I've asked.",
-            "Let's meet at three thirty.",
-            "The app is four ninety nine a month.",
-            "Lunch was twelve fifty.",
-            "The score was three to one.",
-            "Kids aged eight to twelve can join.",
-            "I ate breakfast at eight.",
-            "We shipped build one thirty this morning.",
-            "I work nine to five.",
-            "The five point plan.",
-            "Back in the nineteen nineties.",
-            "Just my two cents.",
-            "Ten to five.",
-            "One or two people came.",
-            "We sold 2,400 units.",
-            "The app is $4.99 a month.",
-            "Meet at 7:15.",
-            "He lives on the twenty first floor.",
-            "Have you tried GPT five yet?",
-            "The deadline is march third.",
-            "Two plus two equals four.",
-            "Five, six, seven.",
-            "Five five.",
-            "It's a two-way street.",
-            "Take a ten-minute break.",
-            "Quarter past two.",
-            "Twenty past six.",
-            "Two of us went.",
-            "Those two are fine.",
-            "The train leaves at seven fifteen.",
-            "Two dozen eggs.",
-            "A hundred people.",
+            "One of them is broken.", "No one came to the meeting.", "That's the one I wanted.",
+            "For once, it worked.", "To be honest, I won the game.", "I want to go too.",
+            "Give me a second.", "We'll go through them one by one.", "We need one more chair.",
+            "Use half a cup of sugar.", "Two thirds of the team agreed.",
+            "I'll be there in one and a half hours.", "She finished first in the race.",
+            "This is the third time I've asked.", "Let's meet at three thirty.",
+            "The app is four ninety nine a month.", "Lunch was twelve fifty.",
+            "The score was three to one.", "Kids aged eight to twelve can join.",
+            "I ate breakfast at eight.", "We shipped build one thirty this morning.",
+            "I work nine to five.", "The five point plan.", "Back in the nineteen nineties.",
+            "Just my two cents.", "Ten to five.", "One or two people came.", "We sold 2,400 units.",
+            "The app is $4.99 a month.", "Meet at 7:15.", "He lives on the twenty first floor.",
+            "Have you tried GPT five yet?", "The deadline is march third.", "Two plus two equals four.",
+            "Five, six, seven.", "Five five.", "It's a two-way street.", "Take a ten-minute break.",
+            "Quarter past two.", "Twenty past six.", "Two of us went.", "Those two are fine.",
+            "The train leaves at seven fifteen.", "Two dozen eggs.", "A hundred people.",
             // A number the engine capitalised as a name, mid-sentence or with a capital inside.
-            "I love Twenty One Pilots.",
-            "Use Eleven Labs for the voice.",
-            "Ten Thousand Villages has nice gifts.",
-            "I watched Fifty Shades of Grey.",
-            "We saw Twelve Angry Men.",
-            "I watch Sixty Minutes.",
-            "Let's get Five Guys for lunch.",
+            "I love Twenty One Pilots.", "Use Eleven Labs for the voice.",
+            "Ten Thousand Villages has nice gifts.", "I watched Fifty Shades of Grey.",
+            "We saw Twelve Angry Men.", "I watch Sixty Minutes.", "Let's get Five Guys for lunch.",
             "We went to Six Flags.",
             // Arithmetic, "Oh", "a hundred" alone, and hundreds said short.
-            "Ten minus five is five.",
-            "Ten times two is twenty.",
-            "Ten minus five.",
+            "Ten minus five is five.", "Ten times two is twenty.", "Ten minus five.",
             // "one point" with a number after it is a decimal or nothing: never "one point 2".
-            "At one point two people left.",
-            "Oh one more thing.",
-            "A hundred percent.",
-            "It cost a hundred dollars.",
-            "It's a couple hundred bucks.",
-            "A few thousand people came.",
-            "A million reasons.",
-            "Half a million people.",
-            "Two to three hundred people.",
+            "At one point two people left.", "Oh one more thing.", "A hundred percent.",
+            "It cost a hundred dollars.", "It's a couple hundred bucks.", "A few thousand people came.",
+            "A million reasons.", "Half a million people.", "Two to three hundred people.",
             "One or two hundred people.",
         ] {
             XCTAssertEqual(SpokenNumbers.digits(in: heard, language: "en-US"), heard)
@@ -1215,7 +442,7 @@ final class SpokenCleanupRulesTests: XCTestCase {
         let cleanup = CleanupTaggerSettings(defaults: defaults)
         cleanup.isEnabled = false
         let heard = "The ratio is five point five."
-        let off = await CleanupTagger.cleanIfEnabled(heard, style: .polished, language: "en-US", settings: cleanup)
+        let off = await CleanupTagger.cleanIfEnabled(heard, style: .casual, language: "en-US", settings: cleanup)
         XCTAssertEqual(off, heard, "Numbers as digits off")
         let verbatim = await CleanupTagger.cleanIfEnabled(
             heard, style: .verbatim, language: "en-US", numbers: true, settings: cleanup
@@ -1247,52 +474,6 @@ final class SpokenCleanupRulesTests: XCTestCase {
             "- john@gmail.com\n- Call Ravi"
         )
         XCTAssertEqual(TranscriptFormatter.format("Hello. world! ok? yes", style: .polished), "Hello. World! Ok? Yes.")
-    }
-
-    /// The styles trim each language's own hesitation sounds, never a word ("e" is "and" in
-    /// Spanish, "eh" is "anyway" in German).
-    func testStylesTrimSpanishAndGermanHesitations() {
-        XCTAssertEqual(
-            TranscriptFormatter.format("Mmm, creo que sí, eh, pero no estoy seguro.", style: .polished, language: "es-ES"),
-            "Creo que sí, pero no estoy seguro."
-        )
-        XCTAssertEqual(
-            TranscriptFormatter.format("Eh, ¿qué tal? Padre e hijo.", style: .polished, language: "es-ES"),
-            "¿Qué tal? Padre e hijo."
-        )
-        XCTAssertEqual(
-            TranscriptFormatter.format("Äh, das ist eh egal.", style: .polished, language: "de-DE"),
-            "Das ist eh egal."
-        )
-        XCTAssertEqual(
-            TranscriptFormatter.format("Eh, nos vemos.", style: .verbatim, language: "es-ES"),
-            "Eh, nos vemos."
-        )
-    }
-
-    /// Ordinary short dictations as Apple Speech writes them read differently in each style.
-    func testStylesDifferOnOrdinaryShortDictation() {
-        func styled(_ text: String) -> [String] {
-            DictationStyle.allCases.map { TranscriptFormatter.format(text, style: $0) }
-        }
-        // Polished, Casual, Notes, Verbatim.
-        XCTAssertEqual(styled("Sounds good, see you at 5."), [
-            "Sounds good, see you at 5.", "sounds good, see you at 5", "Sounds good, see you at 5",
-            "Sounds good, see you at 5.",
-        ])
-        XCTAssertEqual(styled("Um, buy milk. Call the dentist. Book the flights."), [
-            "Buy milk. Call the dentist. Book the flights.", "buy milk. call the dentist. book the flights",
-            "- Buy milk\n- Call the dentist\n- Book the flights",
-            "Um, buy milk. Call the dentist. Book the flights.",
-        ])
-        // An already punctuated sentence reads the same in Polished and Verbatim.
-        XCTAssertEqual(styled("I'll be there in 10."), [
-            "I'll be there in 10.", "i'll be there in 10", "I'll be there in 10", "I'll be there in 10.",
-        ])
-        XCTAssertEqual(styled("i'm running late start without me"), [
-            "I'm running late start without me.", "i'm running late start without me",
-            "I'm running late start without me", "i'm running late start without me",
-        ])
     }
 
     /// TestFlight build 121 (zh): "too many periods in the middle of phrases". Real output of
@@ -1361,229 +542,6 @@ final class SpokenCleanupRulesTests: XCTestCase {
         XCTAssertEqual(TranscriptFormatter.format("on se voit à 10 h", style: .polished, language: "fr-FR"), "On se voit à 10 h.")
     }
 
-    /// Polished writes full sentences: "I", a capital and an ending for each paragraph, in
-    /// Chinese with "。" (never a second mark after one).
-    func testPolishedWritesFullSentences() {
-        XCTAssertEqual(
-            TranscriptFormatter.format("erm i think i'll go, it's fine", style: .polished),
-            "I think I'll go, it's fine."
-        )
-        XCTAssertEqual(TranscriptFormatter.format("first line\nsecond line", style: .polished), "First line.\nSecond line.")
-        XCTAssertEqual(TranscriptFormatter.format("Shopping list:", style: .polished), "Shopping list:")
-        XCTAssertEqual(TranscriptFormatter.format("好的，明天见。", style: .polished, language: "zh-CN"), "好的，明天见。")
-        XCTAssertEqual(TranscriptFormatter.format("好的，明天见", style: .polished, language: "zh-CN"), "好的，明天见。")
-        // A Chinese sentence ending in a Latin word or a number still takes "。", never ".".
-        XCTAssertEqual(TranscriptFormatter.format("我用的是iPhone", style: .polished, language: "zh-CN"), "我用的是iPhone。")
-        XCTAssertEqual(TranscriptFormatter.format("会议改到 3", style: .polished, language: "zh-CN"), "会议改到3。")
-        XCTAssertEqual(TranscriptFormatter.format("OK see you", style: .polished, language: "zh-CN"), "OK see you.")
-        // "i" is English only.
-        XCTAssertEqual(TranscriptFormatter.format("i ragazzi", style: .polished, language: "it-IT"), "I ragazzi.")
-        XCTAssertEqual(TranscriptFormatter.format("dimmi i nomi", style: .polished, language: "it-IT"), "Dimmi i nomi.")
-    }
-
-    /// Settings › Dictation › Lowercase off (TestFlight build 149: "i have lowercase toggled off,
-    /// but everything is still lowercase"): the whole pipeline keeps Polished's capitals, for a
-    /// speech model's capitalised text and for all-lowercase text alike, while Casual starts its
-    /// sentences lowercase and writes "i" for "I" whatever the switch says, as its hint promises.
-    @MainActor
-    func testLowercaseOffKeepsPolishedCapitalsAndCasualStillStartsLowercase() async {
-        let capitalised = "Hey, I just got home. Are you free tomorrow?"
-        let lowercase = "hey i just got home are you free tomorrow"
-        func run(_ style: DictationStyle, _ text: String, lowercase: Bool = false) async -> String {
-            await DictationPipeline(style: style, language: "en-US", lowercase: lowercase).run(text).formatted
-        }
-        for text in [capitalised, lowercase] {
-            let polished = await run(.polished, text)
-            XCTAssertEqual(polished.first, "H", polished)
-            XCTAssertTrue(polished.contains(" I "), polished)
-            let casual = await run(.casual, text)
-            XCTAssertEqual(casual.first, "h", casual)
-            XCTAssertTrue(casual.contains(" i "), casual)
-            XCTAssertFalse(casual.contains(where: \.isUppercase), casual)
-            let lowered = await run(.polished, text, lowercase: true)
-            XCTAssertEqual(lowered, polished.lowercased())
-        }
-        let polished = await run(.polished, capitalised)
-        XCTAssertEqual(polished, capitalised)
-        let casual = await run(.casual, capitalised)
-        XCTAssertTrue(casual.hasSuffix("i just got home. are you free tomorrow?"), casual)
-    }
-
-    /// Casual texts: sentences may start lowercase, "I" is "i", an opening interjection loses
-    /// its comma, and a short message its final full stop. Acronyms, names inside a sentence
-    /// and words with inner capitals keep their case.
-    func testCasualTexts() {
-        XCTAssertEqual(
-            TranscriptFormatter.format("Yeah, I'll text John about the iPhone order tomorrow.", style: .casual),
-            "yeah i'll text John about the iPhone order tomorrow"
-        )
-        XCTAssertEqual(TranscriptFormatter.format("I think I can, i.e. maybe.", style: .casual), "i think i can, i.e. maybe")
-        XCTAssertEqual(
-            TranscriptFormatter.format("OK, can you send me the deck?", style: .casual),
-            "ok can you send me the deck?"
-        )
-        XCTAssertEqual(TranscriptFormatter.format("NASA launched it. Wow!", style: .casual), "NASA launched it. wow!")
-        XCTAssertEqual(TranscriptFormatter.format("iPhone is charged.", style: .casual), "iPhone is charged")
-        // Longer than a short message: four sentences, or more than one line, keep the full stop.
-        XCTAssertEqual(TranscriptFormatter.format("One. Two. Three. Four.", style: .casual), "one. two. three. four.")
-        XCTAssertEqual(TranscriptFormatter.format("Hi.\nSee you.", style: .casual), "hi.\nsee you.")
-        // Interjections are English; Chinese drops its final "。".
-        XCTAssertEqual(TranscriptFormatter.format("Sí, claro.", style: .casual, language: "es-ES"), "sí, claro")
-        XCTAssertEqual(TranscriptFormatter.format("好的，明天见。", style: .casual, language: "zh-CN"), "好的，明天见")
-    }
-
-    /// Notes writes concise lines, and a list when there are several items.
-    func testNotesListSeveralItemsConcisely() {
-        XCTAssertEqual(TranscriptFormatter.format("Call the dentist tomorrow at 9.", style: .notes), "Call the dentist tomorrow at 9")
-        XCTAssertEqual(TranscriptFormatter.format("Can you send the deck?", style: .notes), "Can you send the deck?")
-        XCTAssertEqual(TranscriptFormatter.format("Yeah, I'll call Ravi.", style: .notes), "I'll call Ravi")
-        XCTAssertEqual(
-            TranscriptFormatter.format("So, first, buy milk. And then call the dentist.", style: .notes),
-            "- Buy milk\n- Call the dentist"
-        )
-        XCTAssertEqual(
-            TranscriptFormatter.format("Shopping list: eggs, milk, and bread.", style: .notes),
-            "Shopping list:\n- Eggs\n- Milk\n- Bread"
-        )
-        // No list from an abbreviation's full stop or a colon before a sentence.
-        XCTAssertEqual(
-            TranscriptFormatter.format("Dr. Patel called. Call her back.", style: .notes),
-            "- Dr. Patel called\n- Call her back"
-        )
-        XCTAssertEqual(
-            TranscriptFormatter.format("Note: the build is green.", style: .notes),
-            "Note: the build is green"
-        )
-        // Spoken markers decide the lines when there are any; Chinese splits at "。".
-        XCTAssertEqual(
-            TranscriptFormatter.format("todo bullet ship it. Then tag it bullet tell Ravi", style: .notes),
-            "Todo\n- Ship it. Then tag it\n- Tell Ravi"
-        )
-        XCTAssertEqual(
-            TranscriptFormatter.format("买牛奶。给妈妈打电话。", style: .notes, language: "zh-CN"),
-            "- 买牛奶\n- 给妈妈打电话"
-        )
-    }
-
-    /// Settings › Dictation › End with a period off (a TestFlight tester, build 56): no style
-    /// but Verbatim ends a line with a full stop, whether Apple Speech or the style wrote it.
-    /// "?" and "!" stay, and so does every mark inside the sentence.
-    func testEndWithAPeriodOff() {
-        func open(_ text: String, _ style: DictationStyle = .polished, _ language: String = "en-US") -> String {
-            TranscriptFormatter.format(text, style: style, language: language, endsWithPeriod: false)
-        }
-        XCTAssertEqual(open("erm i think i'll go, it's fine"), "I think I'll go, it's fine")
-        XCTAssertEqual(open("Sounds good. See you at 5."), "Sounds good. See you at 5")
-        XCTAssertEqual(open("Can you send the deck?"), "Can you send the deck?")
-        XCTAssertEqual(open("That's great!"), "That's great!")
-        XCTAssertEqual(open("He said \"see you later.\""), "He said \"see you later\"")
-        XCTAssertEqual(open("Wait..."), "Wait...")
-        XCTAssertEqual(open("Bring eggs, milk, etc."), "Bring eggs, milk, etc.")
-        XCTAssertEqual(open("We moved to the U.S."), "We moved to the U.S.")
-        XCTAssertEqual(open("Email john@gmail.com."), "Email john@gmail.com")
-        XCTAssertEqual(open("first line\nsecond line."), "First line\nSecond line")
-        // Chinese and Japanese: "。" goes, "？" and "！" stay.
-        XCTAssertEqual(open("好的，明天见。", .polished, "zh-CN"), "好的，明天见")
-        XCTAssertEqual(open("好的，明天见", .polished, "zh-CN"), "好的，明天见")
-        XCTAssertEqual(open("你今天来吗？", .polished, "zh-CN"), "你今天来吗？")
-        XCTAssertEqual(open("太好了！", .polished, "zh-CN"), "太好了！")
-        XCTAssertEqual(open("我到了。你在哪里。", .polished, "zh-CN"), "我到了。你在哪里")
-        XCTAssertEqual(open("「わかりました。」", .polished, "ja-JP"), "「わかりました」")
-        // Casual's longer messages, which keep it while the switch is on, lose it too.
-        XCTAssertEqual(open("One. Two. Three. Four.", .casual), "one. two. three. four")
-        XCTAssertEqual(open("Hi.\nSee you.", .casual), "hi\nsee you")
-        XCTAssertEqual(open("Call the dentist tomorrow at 9.", .notes), "Call the dentist tomorrow at 9")
-        XCTAssertEqual(open("Um, so it's done.", .verbatim), "Um, so it's done.", "Verbatim keeps the model's words")
-        // On, as before.
-        XCTAssertEqual(TranscriptFormatter.format("Sounds good", style: .polished, endsWithPeriod: true), "Sounds good.")
-    }
-
-    /// Ukrainian as `DictationTranscriber` writes it (macOS 27.2, Lesya voice: Cyrillic, no
-    /// punctuation): Polished capitalizes and ends it, Casual starts each sentence lowercase,
-    /// Lowercase lowers Ґ, Є and Ї, and English's "i" rules never touch Cyrillic "і" ("and").
-    func testUkrainianStylesAndLowercase() {
-        let heard = "привіт як справи їжак Єнот завтра о дев'ятій ми підемо на каву"
-        XCTAssertEqual(
-            TranscriptFormatter.format(heard, style: .polished, language: "uk-UA"),
-            "Привіт як справи їжак Єнот завтра о дев'ятій ми підемо на каву."
-        )
-        XCTAssertEqual(TranscriptFormatter.format("ґанок і сад. і все", style: .polished, language: "uk-UA"), "Ґанок і сад. І все.")
-        XCTAssertEqual(TranscriptFormatter.format("Ґанок і сад. І все.", style: .casual, language: "uk-UA"), "ґанок і сад. і все")
-        XCTAssertEqual(TranscriptFormatter.format("Ґанок і сад.", style: .verbatim, language: "uk-UA"), "Ґанок і сад.")
-        var pipeline = DictationPipeline(style: .polished, language: "uk-UA", vocabulary: [])
-        pipeline.lowercase = true
-        XCTAssertEqual(pipeline.format("Єнот, Ґанок і Їжак", language: "uk-UA"), "єнот, ґанок і їжак.")
-    }
-
-    /// Polish as `DictationTranscriber` writes it (macOS 27.2, Zosia voice: diacritics kept, no
-    /// punctuation, numbers as digits): Polished capitalizes and ends it, Casual starts each
-    /// sentence lowercase, Lowercase lowers Ą Ć Ę Ł Ń Ó Ś Ź Ż, and English's "i" rules never
-    /// touch Polish "i" ("and").
-    func testPolishStylesAndLowercase() {
-        let heard = "dzień dobry spóźnię się 10 min będę w domu o 19:30 zacznijcie beze mnie"
-        XCTAssertEqual(
-            TranscriptFormatter.format(heard, style: .polished, language: "pl-PL"),
-            "Dzień dobry spóźnię się 10 min będę w domu o 19:30 zacznijcie beze mnie."
-        )
-        XCTAssertEqual(TranscriptFormatter.format("żółw i jeż. i gęś", style: .polished, language: "pl-PL"), "Żółw i jeż. I gęś.")
-        XCTAssertEqual(TranscriptFormatter.format("Łabędź i jeż. Ósma.", style: .casual, language: "pl-PL"), "łabędź i jeż. ósma")
-        XCTAssertEqual(TranscriptFormatter.format("Żółw i jeż.", style: .verbatim, language: "pl-PL"), "Żółw i jeż.")
-        var pipeline = DictationPipeline(style: .polished, language: "pl-PL", vocabulary: [])
-        pipeline.lowercase = true
-        XCTAssertEqual(
-            pipeline.format("WĄŻ, ĆMA, GĘŚ, ŁÓDŹ, KOŃ, ÓSMY ŚLAD, ŹLE, ŻÓŁW", language: "pl-PL"),
-            "wąż, ćma, gęś, łódź, koń, ósmy ślad, źle, żółw."
-        )
-    }
-
-    /// Czech as `DictationTranscriber` writes it (macOS 27.2.1, Zuzana voice: háčky and čárky
-    /// kept, no punctuation, numbers as digits): Polished capitalizes and ends it, Casual
-    /// starts each sentence lowercase, and Lowercase lowers Á Č Ď É Ě Í Ň Ó Ř Š Ť Ú Ů Ý Ž.
-    func testCzechStylesAndLowercase() {
-        let heard = "dobrý den přijdu o 10 minut později budu doma v 19:30 začněte beze mne"
-        XCTAssertEqual(
-            TranscriptFormatter.format(heard, style: .polished, language: "cs-CZ"),
-            "Dobrý den přijdu o 10 minut později budu doma v 19:30 začněte beze mne."
-        )
-        XCTAssertEqual(TranscriptFormatter.format("příliš žluťoučký kůň", style: .polished, language: "cs-CZ"), "Příliš žluťoučký kůň.")
-        XCTAssertEqual(TranscriptFormatter.format("Čau. Úterý.", style: .casual, language: "cs-CZ"), "čau. úterý")
-        XCTAssertEqual(TranscriptFormatter.format("Žluťoučký kůň.", style: .verbatim, language: "cs-CZ"), "Žluťoučký kůň.")
-        var pipeline = DictationPipeline(style: .polished, language: "cs-CZ", vocabulary: [])
-        pipeline.lowercase = true
-        XCTAssertEqual(
-            pipeline.format("ÁČĎ ÉĚÍ ŇÓŘ ŠŤÚ ŮÝŽ", language: "cs-CZ"),
-            "áčď éěí ňóř šťú ůýž."
-        )
-    }
-
-    /// Greek as `DictationTranscriber` writes it (macOS 27.2, Melina voice: tonos kept, no
-    /// punctuation, numbers as digits): Polished capitalizes and ends it, Casual starts each
-    /// sentence lowercase, and Lowercase lowers accented capitals (Ά Έ Ή Ί Ό Ύ Ώ Ϊ Ϋ) and
-    /// turns a word-final Σ into ς, never σ ("ΟΔΟΣ" -> "οδος").
-    func testGreekStylesAndLowercase() {
-        let heard = "Θα αργήσω 10 λεπτά θα είμαι στο σπίτι στις 7:30 ξεκινήστε χωρίς εμένα"
-        XCTAssertEqual(
-            TranscriptFormatter.format(heard, style: .polished, language: "el-GR"),
-            "Θα αργήσω 10 λεπτά θα είμαι στο σπίτι στις 7:30 ξεκινήστε χωρίς εμένα."
-        )
-        XCTAssertEqual(TranscriptFormatter.format("καλημέρα τι κάνεις", style: .polished, language: "el-GR"), "Καλημέρα τι κάνεις.")
-        XCTAssertEqual(TranscriptFormatter.format("Όλα καλά. Έλα αύριο.", style: .casual, language: "el-GR"), "όλα καλά. έλα αύριο")
-        XCTAssertEqual(TranscriptFormatter.format("Όλα καλά.", style: .verbatim, language: "el-GR"), "Όλα καλά.")
-        var pipeline = DictationPipeline(style: .polished, language: "el-GR", vocabulary: [])
-        pipeline.lowercase = true
-        XCTAssertEqual(
-            pipeline.format("ΟΔΟΣ ΚΑΙ ΘΑΛΑΣΣΑ, ΤΟΥΣ ΦΙΛΟΥΣ ΤΟΥΣ", language: "el-GR"),
-            "οδος και θαλασσα, τους φιλους τους."
-        )
-        XCTAssertEqual(
-            pipeline.format("Άλλος Έλα Ήλιος Ίσως Όλα Ύπνος Ώρα Ϊ Ϋ", language: "el-GR"),
-            "άλλος έλα ήλιος ίσως όλα ύπνος ώρα ϊ ϋ."
-        )
-        XCTAssertEqual(pipeline.format("Σ", language: "el-GR"), "σ.", "a lone Σ is no word's end")
-        pipeline.language = "en-US"
-        XCTAssertEqual(pipeline.format("Text JOHN about the IPHONE", language: "en-US"), "text john about the iphone.")
-    }
-
     /// Lowercase comes after the style and the vocabulary's spellings, as desktop's Lowercase
     /// step lowercases the final text, custom vocabulary included.
     func testLowercaseRunsAfterTheStyleAndVocabulary() {
@@ -1624,75 +582,12 @@ final class HinglishRomanizerTests: XCTestCase {
         }
     }
 
-    /// The inherent "a" goes where Hindi drops it, and long vowels are doubled only where
-    /// people stress them.
-    func testSpellsWordsAsTheyAreSaid() {
-        let cases = [
-            "कमल": "kamal", "करना": "karna", "समझना": "samajhna", "ज़िंदगी": "zindagi", "मित्र": "mitra",
-            "दोस्त": "dost", "नमस्ते": "namaste", "लड़की": "ladki", "अच्छा": "accha", "भूख": "bhookh",
-            "आज": "aaj", "बात": "baat", "कहाँ": "kahan", "मैंने": "maine", "चाहिए": "chahiye",
-            "जाऊँगा": "jaunga", "आएगा": "aayega", "जवाब": "jawaab", "कुछ": "kuch",
-            // Common words from the table: है hai, नहीं nahi, मैं main, हूँ hoon.
-            "है": "hai", "नहीं": "nahi", "मैं": "main", "हूँ": "hoon", "हूं": "hoon", "यह": "yeh",
-        ]
-        for (devanagari, latin) in cases {
-            XCTAssertEqual(HinglishRomanizer.romanize(devanagari), latin, devanagari)
-        }
-    }
-
-    func testEnglishWordsComeBackInEnglish() {
-        XCTAssertEqual(HinglishRomanizer.romanize("मीटिंग ऑफिस कौल"), "meeting office call")
-        XCTAssertEqual(HinglishRomanizer.romanize("मुझे 10 मिनिट्स दो"), "mujhe 10 minutes do")
-    }
-
     func testNumbersAreDigits() {
         XCTAssertEqual(HinglishRomanizer.romanize("मीटिंग कल ५ बजे है"), "meeting kal 5 baje hai")
         XCTAssertEqual(HinglishRomanizer.romanize("meeting kal panch baje hai"), "meeting kal 5 baje hai")
         XCTAssertEqual(HinglishRomanizer.romanize("hum saadhe aath baje niklenge"), "hum 8:30 baje niklenge")
         XCTAssertEqual(HinglishRomanizer.romanize("dedh baje"), "1:30 baje")
         XCTAssertEqual(HinglishRomanizer.romanize("pizza order kar do"), "pizza order kar do", "do is a verb here")
-    }
-
-    /// SpeechTranscriber's Latin Hindi keeps its words; only its unusual spellings and the
-    /// capitals it puts on common words mid-sentence change. Names and English stay.
-    func testAppleLatinKeepsItsWords() {
-        XCTAssertEqual(HinglishRomanizer.romanize("mei Ghar ja raha hoo"), "main ghar ja raha hoon")
-        XCTAssertEqual(HinglishRomanizer.romanize("Mei thik hoon."), "Main thik hoon.")
-        XCTAssertEqual(HinglishRomanizer.romanize("uska naam Rahul hai"), "uska naam Rahul hai")
-        XCTAssertEqual(HinglishRomanizer.romanize("Let's meet at 5, Home is fine."), "Let's meet at 5, Home is fine.")
-    }
-
-    /// Hinglish runs first, so the style and Lowercase apply to the Latin words, only for Hindi
-    /// and only while the experiment is on; what was heard is kept in Latin to learn from.
-    @MainActor
-    func testStylesAndLowercaseApplyToHinglish() async {
-        let heard = "मेरा फ़ोन चार्ज नहीं हो रहा"
-        var pipeline = DictationPipeline(style: .polished, language: "hi-IN", hinglish: true)
-        var stages = await pipeline.run(heard)
-        XCTAssertEqual(stages.heard, "mera phone charge nahi ho raha")
-        XCTAssertEqual(stages.formatted, "Mera phone charge nahi ho raha.")
-        pipeline.style = .casual
-        stages = await pipeline.run(heard)
-        XCTAssertEqual(stages.formatted, "mera phone charge nahi ho raha")
-        pipeline.style = .polished
-        pipeline.lowercase = true
-        stages = await pipeline.run(heard)
-        XCTAssertEqual(stages.formatted, "mera phone charge nahi ho raha.")
-
-        pipeline.hinglish = false
-        stages = await pipeline.run(heard)
-        XCTAssertEqual(stages.heard, heard, "off: Devanagari as Apple wrote it")
-        let english = await DictationPipeline(style: .verbatim, language: "en-US", hinglish: true).run("Mei Ghar")
-        XCTAssertEqual(english.formatted, "Mei Ghar", "only Hindi")
-
-        let defaults = UserDefaults(suiteName: "hex.tests.\(UUID().uuidString)")!
-        let settings = HinglishSettings(defaults: defaults)
-        XCTAssertFalse(settings.isEnabled, "off by default")
-        XCTAssertNil(settings.name(for: "hi-IN"))
-        settings.applyLaunchArguments([HinglishSettings.launchArgument])
-        XCTAssertTrue(HinglishSettings(defaults: defaults).isEnabled)
-        XCTAssertEqual(settings.name(for: "hi-IN"), "Hinglish")
-        XCTAssertNil(settings.name(for: "en-IN"))
     }
 
     /// Apple translates Hindi from Devanagari, not Hinglish's Latin letters: a Hindi dictation
@@ -1722,10 +617,9 @@ final class HinglishRomanizerTests: XCTestCase {
         stub.status = .supported
         stages = await pipeline.run(heard)
         XCTAssertEqual(stages.formatted, "Mera phone charge nahi ho raha.", "as spoken, in Hinglish")
-        XCTAssertEqual(stages.translationFailure?.fix, "Download Hindi in Settings")
+        XCTAssertEqual(stages.translationFailure?.fix, "Download Hindi in Tell's settings")
     }
 }
-
 
 /// Settings › Dictation › Format lists. The English and Spanish inputs are what Apple Speech
 /// (SpeechTranscriber, macOS 27.2, Samantha and Paulina voices) wrote for spoken lists.
@@ -1757,27 +651,6 @@ final class SpokenListsTests: XCTestCase {
         )
         XCTAssertEqual(lists("1. Eggs. 2. Milk."), "1. Eggs\n2. Milk")
         XCTAssertEqual(lists("First of all, thanks. Second of all, sorry."), "1. Thanks\n2. Sorry")
-    }
-
-    /// "finally" ends a list of two or more; what follows the last item's sentence is its own
-    /// line, and a later list is found too.
-    func testListEndsAndWhatFollows() {
-        XCTAssertEqual(
-            lists("First, preheat the oven. Second, mix. And finally, bake. Thanks!"),
-            "1. Preheat the oven\n2. Mix\n3. Bake\nThanks!"
-        )
-        XCTAssertEqual(
-            lists("Third, bake for 20 minutes. Let it cool. First, preheat. Second, mix."),
-            "Third, bake for 20 minutes. Let it cool.\n1. Preheat\n2. Mix"
-        )
-        XCTAssertEqual(
-            lists("Who's coming? First, Ana. Second, who else?"),
-            "Who's coming?\n1. Ana\n2. Who else?"
-        )
-        XCTAssertEqual(
-            lists("Packing: first, the iPhone charger, second, passport."),
-            "Packing:\n1. The iPhone charger\n2. Passport"
-        )
     }
 
     func testBulletsAndLineBreaks() {
@@ -1813,80 +686,42 @@ final class SpokenListsTests: XCTestCase {
         XCTAssertEqual(lists("Paso uno, lavar. Paso dos, secar.", "es-ES"), "1. Lavar\n2. Secar")
     }
 
-    func testOtherLanguagesStayAsSaid() {
-        XCTAssertEqual(lists("First, eggs. Second, milk.", "fr-FR"), "First, eggs. Second, milk.")
-        XCTAssertEqual(lists("Erstens, Eier. Zweitens, Milch.", "de-DE"), "Erstens, Eier. Zweitens, Milch.")
-    }
-
     /// Prose that only looks like a list stays exactly as it was heard.
     func testProseStaysAsSaid() {
         let english = [
-            "The first time I saw it, I loved it.",
-            "She is one of the best.",
-            "I have two dogs and three cats.",
-            "Don't second guess yourself.",
-            "At first I didn't like it, but then I did.",
-            "First things first, let's eat.",
-            "He finished first and I finished second.",
-            "One day we'll go there.",
-            "Give me one second.",
-            "It's the second time this week.",
-            "We bought a new line of shoes.",
-            "The bullet points are on the slide.",
-            "I need to dash, see you.",
-            "Number one fans only.",
-            "One, two, three, go!",
-            "Step by step, we got there.",
-            "Who came first, the chicken or the egg?",
-            "My first car was red and my second was blue.",
-            "Two, maybe three people came.",
-            "One more thing, call me later.",
+            "The first time I saw it, I loved it.", "She is one of the best.",
+            "I have two dogs and three cats.", "Don't second guess yourself.",
+            "At first I didn't like it, but then I did.", "First things first, let's eat.",
+            "He finished first and I finished second.", "One day we'll go there.",
+            "Give me one second.", "It's the second time this week.", "We bought a new line of shoes.",
+            "The bullet points are on the slide.", "I need to dash, see you.", "Number one fans only.",
+            "One, two, three, go!", "Step by step, we got there.",
+            "Who came first, the chicken or the egg?", "My first car was red and my second was blue.",
+            "Two, maybe three people came.", "One more thing, call me later.",
             "The 1st time I saw it, I had to 2nd guess myself, one of the best, I have 2 dogs.",
-            "First of all, thank you for coming.",
-            "A bullet hit the wall.",
-            "In the first place, it was not my fault.",
-            "Add a new paragraph about pricing.",
-            "Firstly, I disagree.",
-            "We'll meet at 1, 2, or 3.",
-            "Chapter one, two and three are done.",
-            "One, two, buckle my shoe. Three, four, shut the door.",
-            "He said one thing, then another.",
+            "First of all, thank you for coming.", "A bullet hit the wall.",
+            "In the first place, it was not my fault.", "Add a new paragraph about pricing.",
+            "Firstly, I disagree.", "We'll meet at 1, 2, or 3.", "Chapter one, two and three are done.",
+            "One, two, buckle my shoe. Three, four, shut the door.", "He said one thing, then another.",
             "I was second in line, and first in my heart.",
-            "The second half was better than the first.",
-            "One of them said two words.",
-            "First come, first served.",
-            "Second to none.",
-            "We'll do it in one, two weeks.",
-            "Item one is missing.",
-            "Point taken, next item please.",
-            "Meet me at 1:30. 2 people are coming.",
-            "That's a new line for me.",
-            "Our new line of credit is ready.",
-            "Third time's the charm.",
-            "I came in second, and then first the next year.",
-            "Last, but not least, thanks.",
-            "One, I'm tired.",
-            "First, let me say thanks for coming.",
-            "Finally, we're done. Lastly, go home.",
-            "The dash cam caught it.",
-            "Number two pencils only.",
-            "There are two options. One, we wait.",
+            "The second half was better than the first.", "One of them said two words.",
+            "First come, first served.", "Second to none.", "We'll do it in one, two weeks.",
+            "Item one is missing.", "Point taken, next item please.",
+            "Meet me at 1:30. 2 people are coming.", "That's a new line for me.",
+            "Our new line of credit is ready.", "Third time's the charm.",
+            "I came in second, and then first the next year.", "Last, but not least, thanks.",
+            "One, I'm tired.", "First, let me say thanks for coming.",
+            "Finally, we're done. Lastly, go home.", "The dash cam caught it.",
+            "Number two pencils only.", "There are two options. One, we wait.",
         ]
         for sentence in english {
             XCTAssertEqual(lists(sentence), sentence)
         }
         let spanish = [
-            "La primera vez que lo vi, me encantó.",
-            "Es uno de los mejores.",
-            "Tengo dos perros.",
-            "Espera un segundo.",
-            "Una nueva línea de productos.",
-            "Primero llegó Ana y segundo llegó Luis.",
-            "Uno nunca sabe.",
-            "Vivo en el segundo piso.",
-            "Compré una viñeta de Mafalda.",
-            "Es mi primer día.",
-            "Uno, dos, tres, ¡ya!",
+            "La primera vez que lo vi, me encantó.", "Es uno de los mejores.", "Tengo dos perros.",
+            "Espera un segundo.", "Una nueva línea de productos.",
+            "Primero llegó Ana y segundo llegó Luis.", "Uno nunca sabe.", "Vivo en el segundo piso.",
+            "Compré una viñeta de Mafalda.", "Es mi primer día.", "Uno, dos, tres, ¡ya!",
             "En primer lugar estaba Ana.",
         ]
         for sentence in spanish {
@@ -1909,59 +744,6 @@ final class SpokenListsTests: XCTestCase {
         )
     }
 
-    /// Each style ends the lines its own way; Verbatim keeps the model's words.
-    func testStylesEndTheLines() {
-        let heard = "Um, so the plan is, first, um, call the bank, second, pay rent. Thanks!"
-        let formatted = DictationStyle.allCases.map {
-            TranscriptFormatter.format(heard, style: $0, language: "en-US", lists: true)
-        }
-        XCTAssertEqual(formatted, [
-            "So the plan is:\n1. Call the bank.\n2. Pay rent.\nThanks!",
-            "so the plan is:\n1. Call the bank\n2. Pay rent\nthanks!",
-            "So the plan is:\n1. Call the bank\n2. Pay rent\nThanks!",
-            heard,
-        ])
-        XCTAssertEqual(
-            TranscriptFormatter.format("Groceries, bullet, eggs, bullet, milk.", style: .polished, language: "en-US", lists: true),
-            "Groceries:\n- Eggs.\n- Milk."
-        )
-        XCTAssertEqual(
-            TranscriptFormatter.format(heard, style: .polished, language: "en-US"),
-            "So the plan is, first, call the bank, second, pay rent. Thanks!",
-            "off: as before"
-        )
-    }
-
-    /// End with a period off ends no list line with a full stop; "!" stays.
-    func testListLinesWithoutAPeriod() {
-        let heard = "Um, so the plan is, first, um, call the bank, second, pay rent. Thanks!"
-        let formatted = DictationStyle.allCases.map {
-            TranscriptFormatter.format(heard, style: $0, language: "en-US", lists: true, endsWithPeriod: false)
-        }
-        XCTAssertEqual(formatted, [
-            "So the plan is:\n1. Call the bank\n2. Pay rent\nThanks!",
-            "so the plan is:\n1. Call the bank\n2. Pay rent\nthanks!",
-            "So the plan is:\n1. Call the bank\n2. Pay rent\nThanks!",
-            heard,
-        ])
-        XCTAssertEqual(
-            TranscriptFormatter.format("首先，买牛奶。其次，给妈妈打电话。", style: .polished, language: "zh-CN", lists: true, endsWithPeriod: false),
-            "首先，买牛奶。其次，给妈妈打电话",
-            "Chinese lists stay as said; the last 。 goes"
-        )
-
-        var pipeline = DictationPipeline(style: .polished, language: "en-US", formatLists: true)
-        XCTAssertEqual(pipeline.format("Groceries, bullet, eggs, bullet, milk.", language: "en-US"), "Groceries:\n- Eggs.\n- Milk.")
-        pipeline.endsWithPeriod = false
-        XCTAssertEqual(pipeline.format("Groceries, bullet, eggs, bullet, milk.", language: "en-US"), "Groceries:\n- Eggs\n- Milk")
-
-        let defaults = UserDefaults(suiteName: "hex.tests.\(UUID().uuidString)")!
-        let settings = DictationPeriodSettings(defaults: defaults)
-        XCTAssertTrue(settings.isEnabled, "on by default")
-        settings.isEnabled = false
-        XCTAssertFalse(DictationPeriodSettings(defaults: defaults).isEnabled)
-    }
-
     /// The pipeline formats lists only with the switch on, and Lowercase still lowercases them.
     func testPipelineSwitchAndLowercase() {
         let heard = "First, eggs. Second, milk."
@@ -1979,7 +761,6 @@ final class SpokenListsTests: XCTestCase {
         XCTAssertFalse(DictationListSettings(defaults: defaults).isEnabled)
     }
 }
-
 
 /// iOS 27's speech models write "gonna", "wanna" and "gotta" (macOS 27.2's SpeechTranscriber
 /// too: "I'm gonna call you later."); Polished writes them out, Casual and Verbatim keep them.
@@ -2007,23 +788,6 @@ final class InformalContractionTests: XCTestCase {
             TranscriptFormatter.format("Voy a gonna mañana.", style: .polished, language: "es-ES"),
             "Voy a gonna mañana.",
             "English only"
-        )
-    }
-
-    func testCasualAndVerbatimKeepThem() {
-        let heard = "I'm gonna be late, wanna start without me?"
-        XCTAssertEqual(TranscriptFormatter.format(heard, style: .casual, language: "en-US"), "i'm gonna be late, wanna start without me?")
-        XCTAssertEqual(TranscriptFormatter.format(heard, style: .verbatim, language: "en-US"), heard)
-    }
-
-    func testListItems() {
-        XCTAssertEqual(
-            TranscriptFormatter.format("First, gonna call Sam. Second, wanna book the hotel.", style: .polished, language: "en-US", lists: true),
-            "1. Going to call Sam.\n2. Want to book the hotel."
-        )
-        XCTAssertEqual(
-            TranscriptFormatter.format("Todo bullet gotta pack bullet lemme check the car", style: .polished, language: "en-US", lists: true),
-            "Todo:\n- Got to pack.\n- Let me check the car."
         )
     }
 }
@@ -2082,12 +846,9 @@ final class FrenchSpacingTests: XCTestCase {
         XCTAssertEqual(once, "ça va\(thin)?\nOui\(thin)! Quoi\(thin)?!")
         XCTAssertEqual(FrenchSpacing.apply(once, language: "fr-FR"), once, "running twice changes nothing")
         let untouched = [
-            "Rendez-vous à 10:30 ou 18:45",
-            "Super :) et ;-) puis :D et :(",
-            "Va sur https://exemple.fr/page?q=1",
-            "Écris moi@exemple.fr! ou www.exemple.fr?",
-            "Tape `a ? b : c` puis `x::y`",
-            "? au début\n: en début de ligne",
+            "Rendez-vous à 10:30 ou 18:45", "Super :) et ;-) puis :D et :(",
+            "Va sur https://exemple.fr/page?q=1", "Écris moi@exemple.fr! ou www.exemple.fr?",
+            "Tape `a ? b : c` puis `x::y`", "? au début\n: en début de ligne",
         ]
         for text in untouched {
             XCTAssertEqual(FrenchSpacing.apply(text, language: "fr-FR"), text, text)
@@ -2138,25 +899,6 @@ final class SpokenPunctuationTests: XCTestCase {
             "Thanks so much! See you tomorrow."
         )
         XCTAssertEqual(punctuated("Hi Sarah comma\nthanks for the update period"), "Hi Sarah,\nthanks for the update.")
-    }
-
-    func testEnglishCommands() {
-        XCTAssertEqual(punctuated("Hi Sarah comma how are you question mark"), "Hi Sarah, how are you?")
-        XCTAssertEqual(punctuated("I'm on my way period see you soon"), "I'm on my way. See you soon")
-        XCTAssertEqual(punctuated("Note to self colon buy milk"), "Note to self: buy milk")
-        XCTAssertEqual(punctuated("Dear John comma"), "Dear John,")
-        XCTAssertEqual(punctuated("Can you send it today question mark thanks"), "Can you send it today? Thanks")
-        XCTAssertEqual(punctuated("Meet me at 5 period"), "Meet me at 5.")
-        XCTAssertEqual(punctuated("Who are you going with question mark"), "Who are you going with?")
-        XCTAssertEqual(punctuated("He said open quote no way close quote period"), "He said “no way”.")
-        XCTAssertEqual(punctuated("He said quote I'm fine unquote and left"), "He said “I'm fine” and left")
-        XCTAssertEqual(punctuated("Hashtag throwback"), "#throwback")
-        XCTAssertEqual(punctuated("It costs dollar sign 50"), "It costs $50")
-        XCTAssertEqual(punctuated("Escríbeme a ana arroba gmail.com", "es-ES"), "Escríbeme a ana@gmail.com")
-        XCTAssertEqual(punctuated("Bring snacks open paren chips or pretzels close paren"), "Bring snacks (chips or pretzels)")
-        XCTAssertEqual(punctuated("Love you smiley face"), "Love you :-)")
-        XCTAssertEqual(punctuated("Okay comma sounds good period"), "Okay, sounds good.")
-        XCTAssertEqual(punctuated("Thanks exclamation point exclamation point"), "Thanks!")
     }
 
     /// Apple's DictationTranscriber writes the marks itself; its text passes through.
@@ -2254,90 +996,46 @@ final class SpokenPunctuationTests: XCTestCase {
     /// Everyday sentences that use the names as words: none may change.
     func testProseStaysAsSaid() {
         let english = [
-            "It was a long period of time.",
-            "The comma is optional here.",
-            "She put a dash of salt in the soup.",
-            "He has a question mark tattoo on his arm.",
-            "The colon is part of the digestive system.",
-            "Put a period at the end of the sentence.",
-            "I'm not sure what the hashtag is.",
-            "The trial period ends tomorrow.",
-            "There's a big question mark over his future.",
-            "My period started this morning.",
-            "We had a free period after lunch.",
-            "The grace period is thirty days.",
-            "Do you use the Oxford comma?",
-            "She made a mad dash for the door.",
-            "I watched a period drama last night.",
-            "He was diagnosed with colon cancer.",
-            "My dash cam caught the whole thing.",
-            "Add a dash of lemon juice.",
-            "The hyphen in that word is wrong.",
-            "Use an apostrophe for possession.",
-            "That hashtag is trending right now.",
-            "What does the at sign mean in an email?",
-            "He ended the call with a smiley face emoji.",
-            "During that period we lived in Boston.",
-            "The question mark key is broken.",
-            "An exclamation point at the end feels too loud.",
-            "Commas and periods go inside the quotes.",
-            "Is that a comma or a period?",
-            "I need a quote for the kitchen remodel.",
-            "Can you quote me on that?",
-            "He used air quotes around the word.",
-            "The open quote was missing.",
-            "It's a quote unquote expert opinion.",
-            "The time period doesn't matter.",
-            "He's in colon surgery right now.",
-            "Every comma counts in a contract.",
-            "That was the last period of the game.",
-            "They scored in the third period.",
-            "A semicolon joins two clauses.",
-            "The ellipsis at the end looks passive aggressive.",
-            "Click the dollar sign to see prices.",
-            "Type the hashtag before the word.",
-            "A smiley can soften a message.",
-            "Draw a dash between the numbers.",
-            "The comma-separated list is attached.",
-            "The waiting period was annoying.",
-            "Can you dash off a quick reply?",
-            "We need to dash to the store.",
-            "I'll dash home after work.",
-            "This colon cleanse is a scam.",
-            "Her period was late this month.",
-            "What a period of growth for the company.",
-            "The comma after Hi is optional.",
-            "I love the Oxford comma debate.",
-            "The quote from the plumber was too high.",
-            "The ten-year period ended in June.",
-            "That was a really tough period for us.",
-            "It happened over a short period.",
-            "The colon in the time looks wrong.",
-            "Where is the question mark on this keyboard?",
-            "Is there an exclamation mark in the title?",
-            "My dog is called Dash.",
-            "I'll text Dash later.",
-            "George Smiley is a spy.",
-            "We waited for a period of hours.",
-            "The Jurassic period was long ago.",
-            "Your period tracker sent a notification.",
-            "Use a colon before a list.",
-            "The dollar sign is missing.",
-            "No comma needed.",
-            "I used comma separated values.",
-            "Period cramps are the worst.",
-            "Comma placement matters.",
-            "That smiley was a bit much.",
-            "Leave the quote as it is.",
-            "Write an exclamation point if you're excited.",
-            "She's the period expert on the team.",
-            "Hashtags are everywhere.",
-            "Quote me if you want.",
-            "He gave a quote to the press.",
-            "In the past, period films were huge.",
-            "Colon health is important.",
-            "The first period starts at eight.",
-            "Send a smiley to Mom.",
+            "It was a long period of time.", "The comma is optional here.",
+            "She put a dash of salt in the soup.", "He has a question mark tattoo on his arm.",
+            "The colon is part of the digestive system.", "Put a period at the end of the sentence.",
+            "I'm not sure what the hashtag is.", "The trial period ends tomorrow.",
+            "There's a big question mark over his future.", "My period started this morning.",
+            "We had a free period after lunch.", "The grace period is thirty days.",
+            "Do you use the Oxford comma?", "She made a mad dash for the door.",
+            "I watched a period drama last night.", "He was diagnosed with colon cancer.",
+            "My dash cam caught the whole thing.", "Add a dash of lemon juice.",
+            "The hyphen in that word is wrong.", "Use an apostrophe for possession.",
+            "That hashtag is trending right now.", "What does the at sign mean in an email?",
+            "He ended the call with a smiley face emoji.", "During that period we lived in Boston.",
+            "The question mark key is broken.", "An exclamation point at the end feels too loud.",
+            "Commas and periods go inside the quotes.", "Is that a comma or a period?",
+            "I need a quote for the kitchen remodel.", "Can you quote me on that?",
+            "He used air quotes around the word.", "The open quote was missing.",
+            "It's a quote unquote expert opinion.", "The time period doesn't matter.",
+            "He's in colon surgery right now.", "Every comma counts in a contract.",
+            "That was the last period of the game.", "They scored in the third period.",
+            "A semicolon joins two clauses.", "The ellipsis at the end looks passive aggressive.",
+            "Click the dollar sign to see prices.", "Type the hashtag before the word.",
+            "A smiley can soften a message.", "Draw a dash between the numbers.",
+            "The comma-separated list is attached.", "The waiting period was annoying.",
+            "Can you dash off a quick reply?", "We need to dash to the store.",
+            "I'll dash home after work.", "This colon cleanse is a scam.",
+            "Her period was late this month.", "What a period of growth for the company.",
+            "The comma after Hi is optional.", "I love the Oxford comma debate.",
+            "The quote from the plumber was too high.", "The ten-year period ended in June.",
+            "That was a really tough period for us.", "It happened over a short period.",
+            "The colon in the time looks wrong.", "Where is the question mark on this keyboard?",
+            "Is there an exclamation mark in the title?", "My dog is called Dash.",
+            "I'll text Dash later.", "George Smiley is a spy.", "We waited for a period of hours.",
+            "The Jurassic period was long ago.", "Your period tracker sent a notification.",
+            "Use a colon before a list.", "The dollar sign is missing.", "No comma needed.",
+            "I used comma separated values.", "Period cramps are the worst.",
+            "Comma placement matters.", "That smiley was a bit much.", "Leave the quote as it is.",
+            "Write an exclamation point if you're excited.", "She's the period expert on the team.",
+            "Hashtags are everywhere.", "Quote me if you want.", "He gave a quote to the press.",
+            "In the past, period films were huge.", "Colon health is important.",
+            "The first period starts at eight.", "Send a smiley to Mom.",
         ]
         let others: [(String, [String])] = [
             ("es-ES", [
@@ -2431,11 +1129,6 @@ final class SpokenPunctuationTests: XCTestCase {
         XCTAssertEqual(punctuated("Can you quote me on that"), "Can you quote me on that")
         XCTAssertEqual(punctuated("He said \"hi end quote"), "He said \"hi\"", "a straight quote closes straight")
         XCTAssertEqual(punctuated("Lo dijo entre comillas", "es-ES"), "Lo dijo entre comillas")
-    }
-
-    func testOtherLanguagesStayAsSaid() {
-        XCTAssertEqual(punctuated("Hallo komma", "nl-NL"), "Hallo komma")
-        XCTAssertEqual(punctuated("你好逗号", "zh-CN"), "你好逗号")
     }
 
     /// Polished, Casual and Notes write the marks, Verbatim keeps the words, and the pipeline

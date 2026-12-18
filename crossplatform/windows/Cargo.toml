@@ -1,6 +1,6 @@
 [package]
 name = "tell-win"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 description = "Tell für Windows 10/11 (x64): Tray, Pille, Hotkey, WASAPI, SendInput und Velopack-Updates auf dem Rust-Kern tell-core-rs"
 publish = false
@@ -48,6 +48,8 @@ ab_glyph = "0.2.32"
 velopack = { version = "1.2", features = ["public-utils"] }
 wasapi = "0.28"
 windows = { version = "0.62", features = [
+    "ApplicationModel",
+    "ApplicationModel_Activation",
     "Win32_Foundation",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D11",

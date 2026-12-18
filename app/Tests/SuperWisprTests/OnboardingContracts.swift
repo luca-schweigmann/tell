@@ -69,7 +69,7 @@ enum OnboardingContracts {
         let wired = AirPodsGuard.avoided(preferredUID: nil, systemDefault: rode, devices: [airpods, rode, mac], enabled: true)
         let off = AirPodsGuard.avoided(preferredUID: "", systemDefault: airpods, devices: [airpods, rode, mac], enabled: false)
         let onlyBT = AirPodsGuard.avoided(preferredUID: "", systemDefault: airpods, devices: [airpods], enabled: true)
-        report("Bluetooth vermeiden", avoided == airpods && used == mac, "")
+        report("Bluetooth vermeiden", avoided == airpods && used == rode, "")
         report("Eigene Auswahl respektieren", chosen == nil && wired == nil, "")
         report("Bluetooth ohne Alternative", off == nil && onlyBT == nil, "")
     }

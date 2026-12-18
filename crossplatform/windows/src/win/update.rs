@@ -39,6 +39,9 @@ pub fn installed_version() -> Option<String> {
 /// Nach Updates sehen und laden; `source` = ausdrückliche Quelle für diesen Aufruf (`win-update --feed`).
 /// `reporter` bekommt den Fortschritt des Downloads (für die Oberfläche); `Reporter::none()` ohne Anzeige.
 pub fn check_and_download(feed_override: Option<&str>, reporter: &Reporter) -> Result<Checked, String> {
+    if super::autostart::store_package() {
+        return Ok(Checked::Store);
+    }
     let feed = feed_override.map(str::to_string).unwrap_or_else(feed);
     let Ok(manager) = UpdateManager::new_boxed(source(&feed), None, None) else { return Ok(Checked::NotPackaged) };
     match manager.check_for_updates().map_err(|e| e.to_string())? {

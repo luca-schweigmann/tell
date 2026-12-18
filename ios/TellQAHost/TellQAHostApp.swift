@@ -4,9 +4,15 @@ import SwiftUI
 /// simulator that reports `AVAudioSession` interruptions, and a live tail of the Tell keyboard probe log.
 @main
 struct TellQAHostApp: App {
+    init() { QASetup.apply() }
+
     var body: some Scene {
         WindowGroup {
-            QAHostView()
+            if ProcessInfo.processInfo.arguments.contains("--qa-note") {
+                QANoteView()
+            } else {
+                QAHostView()
+            }
         }
     }
 }
@@ -20,6 +26,7 @@ struct QAHostView: View {
     @FocusState private var focus: Field?
     @State private var audio = QAAudioSimulator()
     @State private var probe = QAProbeTail()
+    @State private var digitalAudio = QADigitalAudio()
 
     var body: some View {
         NavigationStack {
@@ -73,6 +80,7 @@ struct QAHostView: View {
                 }
 
                 Section("Tell-Probe (App Group)") {
+                    valueRow("Digitaler Ton", digitalAudio.state, id: "qa-digital-audio")
                     valueRow("Speicher", probe.memory, id: "qa-memory")
                     Text(probe.tail)
                         .font(.caption2.monospaced())
@@ -81,7 +89,12 @@ struct QAHostView: View {
                 }
             }
             .navigationTitle("Tell QA")
-            .task { await probe.run() }
+            .task { await digitalAudio.run() }
+            .task {
+                let args = ProcessInfo.processInfo.arguments
+                if args.contains("--qa-music") { audio.start() }
+                await probe.run()
+            }
         }
     }
 

@@ -9,6 +9,10 @@ import TellCore
 import TellMeetings
 import TellMCP
 
+enum TerminationPlan: Equatable {
+    case finishRecording, waitForTrailingCapture, finishCaptureForRecovery, none
+}
+
 @MainActor
 final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let state = AppState()
@@ -20,7 +24,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let updater = AppUpdater()
         updater.captureBusy = { [weak self] in
             guard let self else { return true }
-            return self.recordingActive || self.capture.isRecording || self.queue.hasPending
+            return self.recordingActive || self.capture.isRecording || self.hasPendingDictation
                 || self.micTestTask != nil || self.state.meetings.hasTerminationWork || self.clips.isActive
         }
         return updater
@@ -61,66 +65,56 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         /// Generation der Aufnahme in `AudioCapture`, beim Start gemerkt: eine verspätete Stopp-Aufgabe nimmt nie das
         /// Audio der nächsten Aufnahme
         var captureGeneration: Int?
+        /// Schnelle Feldprüfung (AXSecureTextField/Secure Input) nach dem Aufnahmestart. Bis ihr Ergebnis feststeht,
+        /// liegt das Audio nur im RAM; ein geschütztes Feld bekommt nie einen SSD-Spool.
+        var fieldCheckTask: Task<Bool, Never>?
+        /// Token für „Diktat nicht ins Meeting“ (nil = aus)
+        var dictationExclusionToken: Int?
         /// Beim Start privat (Inkognito oder ausgeschlossene App vorne): gilt bis zum Speichern, auch für App-Shots
         var privateStart = false
         var deviceOnly = false
         /// Beim Start war eine ausgeschlossene App vorne (Passwort-Manager): kein Bild, kein Bildschirm-/Feldtext
         var excludedStart = false
+        /// Voice-Edit: beim Lesen gebundenes Ziel (App/PID, Feld, Auswahlbereich, Ausgangstext)
+        var voiceEditTarget: VoiceEditTarget?
+        /// Spool konnte nicht angelegt werden: Aufnahme läuft im RAM weiter, Abschluss versucht Rettungs-Spool
+        var spoolFailed = false
     }
     private var session: Session?
     private var sessionCounter = 0
-    /// Laufende T3-/App-Shot-Aufnahme: offene Chats, gewähltes Ziel, Bildschirmfoto, Mausposition, Live-Stift
+    private var dictationExclusionCounter = 0
+    /// Beendete Aufnahmen/Erkennungen/Übergaben (für ⌘Q, `followsPending`, Menü)
+    private var pendingDictations = 0
+    private var hasPendingDictation: Bool { pendingDictations > 0 }
+    /// Nur Ziel-Paste + Cursor-Anpassung sind seriell geordnet; die Tickets werden in Loslass-Reihenfolge vergeben.
+    private let pasteGate = DeliveryGate()
+    /// Gerettete Diktate, die während einer neueren Aufnahme fertig wurden und noch nicht sichtbar waren.
+    private var waitingRescueIDs: [UUID] = []
+    /// Ein späteres Ergebnis darf nur das HUD steuern, solange keine neue Aufnahme läuft und keine spätere Sitzung begonnen hat.
+    nonisolated static func isCurrentSession(id: Int, recordingActive: Bool, sessionCounter: Int) -> Bool {
+        !recordingActive && (id == 0 || sessionCounter == id)
+    }
+    /// Normale Diktate sichern auf der SSD; Inkognito/ausgeschlossene Apps und ein geschütztes Feld schreiben nie Audio.
+    nonisolated static func shouldCreateDictationSpool(privateStart: Bool, secure: Bool) -> Bool {
+        !privateStart && !secure
+    }
+    /// Muss ⌘Q/Beenden aufs Diktat warten (aktive Aufnahme oder laufende Erkennung/Übergabe)?
+    nonisolated static func hasDictationTerminationWork(recordingActive: Bool, captureRecording: Bool, queuePending: Bool) -> Bool {
+        recordingActive || captureRecording || queuePending
+    }
+    /// Laufende T3-/App-Shot-Aufnahme: offene Chats, gewähltes Ziel und die Bilder
     private struct T3Run {
         var threads: [T3Thread]
         var index: Int
-        var windowID: CGWindowID? = nil
-        var windowBounds: CGRect? = nil
-        var displayRect: CGRect? = nil
-        var mouseCG: CGPoint? = nil
         var clipboardMode = false
-        var shotArmed = false
-        var permMissing = false
-        var shotTask: Task<T3Bridge.ShotResult, Never>?
-        /// gesetzt, wenn das Fensterfoto auf den ganzen Bildschirm zurückgefallen ist (andere Bezugsfläche)
-        var shotFallback = ShotFallback()
-        var drawing = AppShotDrawing()
-        /// mit der Leertaste abgeschlossene Bilder; das aktuelle ist `shotTask` + Live-Zeichnung (zusammen höchstens 4)
-        var completedFrames: [FrameCapture] = []
-        /// Schwärzungen verworfener Bilder (S): ihr Text bleibt trotzdem verdeckt
-        var carriedBlurRects: [CGRect] = []
-        /// Text unter jeder Schwärzung, direkt beim Ziehen gelesen (später kann dort schon etwas anderes stehen)
-        var blurReads: [(rect: CGRect, task: Task<[String], Never>)] = []
-        var frameCaptureInFlight = false
-        var targetPID: pid_t? = nil
-        /// App-Shot aus einer ausgeschlossenen App gestartet: weder Bildschirmfoto noch Accessibility-Lesen
-        var excluded = false
-        /// Zeitpunkt, wann per ⌘-Tipp in den Scroll-/Klick-Modus gewechselt wurde (nil = Zeichen-Modus)
-        var scrollModeEnteredAt: Date? = nil
+        let shots: AppShotSession
+        /// nach dem Loslassen: fertige Bilder mit ihrem Kontext
+        var result: Task<AppShotResult, Never>?
         var target: T3Thread { threads[index] }
-
-        /// Alle Bilder in Aufnahmereihenfolge, auch das aktuelle (ohne Foto: `shotTask` nil, Zeichnung zählt trotzdem)
-        var allDrawings: [AppShotDrawing] { completedFrames.map(\.drawing) + [drawing] }
-        var allBlurRects: [CGRect] { carriedBlurRects + allDrawings.flatMap(\.blurRects) }
-        var allShotTasks: [Task<T3Bridge.ShotResult, Never>] {
-            completedFrames.map(\.shotTask) + (shotTask.map { [$0] } ?? [])
-        }
-        var capturedFrames: [FrameCapture] {
-            completedFrames + (shotTask.map {
-                [FrameCapture(shotTask: $0, bounds: windowBounds ?? displayRect, fallbackBounds: displayRect,
-                              fallback: shotFallback, drawing: drawing, mouseCG: mouseCG)]
-            } ?? [])
-        }
-    }
-    private struct FrameCapture {
-        var shotTask: Task<T3Bridge.ShotResult, Never>
-        var bounds: CGRect?
-        var fallbackBounds: CGRect?
-        var fallback: ShotFallback
-        var drawing: AppShotDrawing
-        var mouseCG: CGPoint?
     }
     private var t3Run: T3Run?
     private let drawOverlay = AppShotDrawOverlay()
+    private let shotStrip = AppShotStrip()
     /// Videos (Bildschirm, Kamera, Stimme): eigenes Feature, teilt sich nur die Zeichenfläche mit dem App-Shot
     private lazy var clips = ClipsController(drawOverlay: drawOverlay)
     private var videoBag: Set<AnyCancellable> = []
@@ -158,9 +152,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         VMStage.seed()
         #endif
         MainMenu.install(target: self, openSettings: #selector(openSettingsAction(_:)), openSearch: #selector(openSearchAction(_:)),
-                         closeWindows: #selector(closeWindowsAction(_:)))
+                         openSection: #selector(openSectionAction(_:)), closeWindows: #selector(closeWindowsAction(_:)))
         setupStatusItem()
-        DockPresence.shared.dictating = { [weak self] in self.map { $0.recordingActive || $0.queue.hasPending } ?? false }
+        // Hotkey sofort registrieren, bevor Cleanup-Jobs oder Modellwartezeit den Start aufhalten.
+        configureHotkey()
+        DockPresence.shared.dictating = { [weak self] in self.map { $0.recordingActive || $0.hasPendingDictation } ?? false }
         _ = ScreenCaptureAccess.grantedAtLaunch   // vor jedem Klick festhalten
         state.updater = updater   // vor jedem Fenster; ohne Update-Feed bleibt er untätig
         settings.recordFirstUseIfNeeded()   // D-013: lokal, nur der Zeitpunkt des ersten Starts
@@ -192,7 +188,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self.abortRecording()
         }
         hud.model.onT3Cycle = { [weak self] in self?.cycleT3Thread() }
-        hud.model.onT3Camera = { [weak self] in self?.toggleT3Screenshot() }
+        hud.model.onT3Camera = { [weak self] in self?.t3Run?.shots.toggleShots() }
         // abgebrochene Clips (Absturz, Strom) als `partial` in den Verlauf retten
         Task.detached(priority: .utility) { _ = ClipStore.standard.recoverPartials() }
         clips.micName = { [weak self] in self?.settings.inputDeviceName ?? "Mikrofon" }
@@ -227,6 +223,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         state.onQuit = { NSApp.terminate(nil) }
         state.onRelaunch = { [weak self] in self?.relaunchApp() }
         state.onRepaste = { [weak self] in self?.repasteLast() }
+        rescueBuffer.onChange = { [weak self] in
+            guard let self else { return }
+            self.state.updateRescue(from: self.rescueBuffer)
+        }
+        state.updateRescue(from: rescueBuffer)
+        state.onRescueInsert = { [weak self] id in self?.insertRescuedFromHistory(id) }
+        state.onRescueCopy = { [weak self] id in self?.copyRescuedFromHistory(id) }
         state.repasteTitle = { [weak self] in
             guard let self else { return "Letztes Diktat einfügen" }
             if let item = self.rescueBuffer.current() {
@@ -312,9 +315,18 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             DispatchQueue.main.async { MainActor.assumeIsolated { self?.applyPreRoll() } }
         }
         applyPreRoll()
-        let rescued = RecordingStore.recoverOrphans() + RecordingStore.recoverOrphans(in: DeviceHistory.directory)
-        RecordingStore.prune()
-        refreshRecordings()
+        let cleanup = Task.detached(priority: .utility) { () -> [URL] in
+            let rescued = RecordingStore.recoverOrphans() + RecordingStore.recoverOrphans(in: DeviceHistory.directory)
+            RecordingStore.prune()
+            return rescued
+        }
+        Task { @MainActor [weak self] in
+            let rescued = await cleanup.value
+            self?.refreshRecordings()
+            if !rescued.isEmpty {
+                self?.hud.show(.info("Aufnahme von vorhin gesichert, im Menü umwandeln"), hideAfter: 5)
+            }
+        }
         repaste.register { [weak self] in MainActor.assumeIsolated { self?.repasteLast() } }
         state.onDownloadCohere = { [weak self] in self?.downloadCohere() }
         state.onCancelCohereDownload = { [weak self] in self?.cohereDownload?.cancel() }
@@ -348,20 +360,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             DispatchQueue.main.async { MainActor.assumeIsolated { self?.downloadCtcModelIfNeeded() } }
         }
         // Warm halten ohne Dauer-Timer: beim Tastendruck (`warmOnIntent`), verdeckt vom Sprechen
-
-        monitor.config = settings.triggers
-        monitor.onAction = { [weak self] in self?.handle($0) }
-        drawOverlay.onBlurCommitted = { [weak self] rect in self?.readBlurredText(rect) }
-        state.onRecordTrigger = { [weak self] cb in
-            guard let cb else { self?.monitor.recordNext(nil); return }
-            nonisolated(unsafe) let deliver = cb
-            self?.monitor.recordNext { t in
-                DispatchQueue.main.async { MainActor.assumeIsolated { deliver(t) } }
-            }
-        }
-        startHotkeyIfPossible()
         // Berechtigungen: nur pollen, solange etwas fehlt; sonst bei Ereignissen prüfen (App-Wechsel, Aufwachen, Tap aus)
-        monitor.onTapDisabled = { [weak self] in self?.tickPermissions() }
         observePermissionEvents()
         observeCodingAgents()
         updatePermissionPolling()
@@ -385,9 +384,6 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if Settings.consumeQuietLaunch() { return }
         if !recordingActive { AppPermission.repairStale() }
         let loginLaunch = Self.launchedAsLoginItem()
-        if !rescued.isEmpty {
-            hud.show(.info("Aufnahme von vorhin gesichert, im Menü umwandeln"), hideAfter: 5)
-        }
         // Onboarding verlangt nur Mikrofon + Bedienungshilfen (aktiver Tap); Bildschirmaufnahme erst beim ersten App-Shot
         let allGranted = PermissionsModel.allGranted(mic: AVCaptureDevice.authorizationStatus(for: .audio) == .authorized,
                                                      accessibility: AXIsProcessTrusted())
@@ -434,19 +430,23 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             && e.paramDescriptor(forKeyword: keyAEPropData)?.enumCodeValue == keyAELaunchedAsLogInItem
     }
 
-    /// ⌘Q mit laufendem oder ungesichertem Meeting: Beenden aufschieben, bis Erkennung und RAM-Puffer abgeschlossen und
-    /// der Stand gesichert ist (begrenzt durch `terminationLimit`). Scheitert das Sichern, bleibt Tell offen.
+    /// ⌘Q/Beenden mit laufendem Meeting oder Diktat: Beenden aufschieben, bis Erkennung und RAM-Puffer abgeschlossen und
+    /// der Stand gesichert ist (Meeting begrenzt durch `terminationLimit`, Diktat wartet auf WAV-Abschluss und Text).
+    /// Scheitert das Sichern eines Meetings, bleibt Tell offen.
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         // Auch bei einem Aufnahmestart zwischen Installationsfreigabe und Beenden schützen. Abmelden, Neustart und
-        // Ausschalten nennen einen Grund, „Beenden“ oben kommt vom Nutzer: beides gilt immer.
+        // Ausschalten nennen einen Grund, „Beenden“ oben kommt von Luca: beides gilt immer.
         let reason = NSAppleEventManager.shared().currentAppleEvent?.attributeDescriptor(forKeyword: AEKeyword(kAEQuitReason))
         if reason == nil, !quitAsked, state.updater?.blocksTermination == true { return .terminateCancel }
         let meetings = state.meetings
         guard !terminating else { return .terminateCancel }
-        guard meetings.hasTerminationWork else { return .terminateNow }
+        let dictation = hasDictationTerminationWork
+        guard dictation || meetings.hasTerminationWork else { return .terminateNow }
         terminating = true
         Task { @MainActor in
-            let ok = await meetings.prepareForTermination()
+            let dictationOK = await self.prepareDictationForTermination()
+            let meetingOK = await meetings.prepareForTermination()
+            let ok = dictationOK && meetingOK
             self.terminating = false
             if !ok { meetings.onOpenWindow() }
             NSApp.reply(toApplicationShouldTerminate: ok)
@@ -454,13 +454,81 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return .terminateLater
     }
 
-    /// ⌘Q wartet gerade auf das Sichern des Meetings
+    /// Diktat vor dem Beenden sauber abschließen: Aufnahme stoppen, WAV auf die SSD schreiben, laufende Erkennung/
+    /// Übergabe abwarten (höchstens 8 s; ein noch nicht versiegelter Spool wird beim nächsten Start gerettet).
+    private var hasDictationTerminationWork: Bool {
+        Self.hasDictationTerminationWork(recordingActive: recordingActive, captureRecording: capture.isRecording,
+                                         queuePending: hasPendingDictation)
+    }
+
+    /// Was beim Beenden mit einer laufenden bzw. im 35-ms-Nachlauf steckenden Aufnahme passiert.
+    nonisolated static func terminationPlan(recordingActive: Bool, captureRecording: Bool, pendingDictation: Bool) -> TerminationPlan {
+        if recordingActive { return .finishRecording }
+        if captureRecording { return pendingDictation ? .waitForTrailingCapture : .finishCaptureForRecovery }
+        return .none
+    }
+
+    /// Liefert die noch nicht gespeicherten Samples einer verwaisten Aufnahme als Rettungs-Spool (nie verwerfen).
+    private func recoverTrailingCapture() async -> [Int16] {
+        guard capture.isRecording, let gen = capture.recordingGeneration else { return [] }
+        let (samples, spooled) = capture.finishForRecovery(generation: gen)
+        guard !spooled, !samples.isEmpty else { return samples }
+        let dir = state.deviceSync.deviceOnly ? DeviceHistory.directory : RecordingStore.dir
+        await Task.detached(priority: .userInitiated) {
+            guard let made = RecordingStore.newSpool(in: dir) else { return }
+            made.append(samples)
+            _ = made.finish()
+        }.value
+        return samples
+    }
+
+    private func prepareDictationForTermination() async -> Bool {
+        if micTestTask != nil { stopMicTest() }
+        switch Self.terminationPlan(recordingActive: recordingActive, captureRecording: capture.isRecording,
+                                    pendingDictation: hasPendingDictation) {
+        case .finishRecording:
+            monitor.forceIdle()
+            finishRecording(sendEnter: false)
+        case .finishCaptureForRecovery:
+            // Niemals cancel(): Audio im Nachlauf geordnet stoppen, Spool abschließen und für Recovery erhalten.
+            _ = await recoverTrailingCapture()
+        case .waitForTrailingCapture, .none:
+            break
+        }
+        let deadline = Date().addingTimeInterval(8)
+        while hasPendingDictation, Date() < deadline {
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+        // Nachlauf nach Deadline notfalls stoppen, aber Samples/WAV sichern statt cancel() zu rufen.
+        if capture.isRecording { _ = await recoverTrailingCapture() }
+        if let sp = spool {
+            _ = sp.finalize()
+            spool = nil
+        }
+        return true
+    }
+
+    /// ⌘Q/Beenden wartet gerade auf das Sichern von Meeting oder Diktat
     private var terminating = false
     private var quitAsked = false
 
     func applicationWillTerminate(_ notification: Notification) {
         if micTestTask != nil { stopMicTest() }
-        if recordingActive { _ = capture.cancel(); spool?.finalize() }   // Aufnahme bleibt gesichert
+        if recordingActive {   // letzte defensive Sicherung, falls das Beenden nicht über `applicationShouldTerminate` lief
+            if let token = session?.dictationExclusionToken { state.meetings.endDictationExclusion(token: token) }
+            let gen = capture.recordingGeneration
+            let samples = gen.map { capture.finishForRecovery(generation: $0).samples } ?? []
+            if let sp = spool {
+                _ = sp.finalize()
+                spool = nil
+            } else if !samples.isEmpty {
+                let dir = state.deviceSync.deviceOnly ? DeviceHistory.directory : RecordingStore.dir
+                if let made = RecordingStore.newSpool(in: dir) {
+                    made.append(samples)
+                    _ = made.finish()
+                }
+            }
+        }
         state.meetings.saveBeforeExit()   // letzte synchrone Sicherung: Notizen, Text und wartende Journal-Writes
         capture.stopEngine()
         TellSounds.shared.stop()
@@ -559,6 +627,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard menu === statusMenu else { return }
         refreshMic()
         refreshRecordings()
+        populateStatusMenu(menu, state: state)
+    }
+
+    func populateStatusMenu(_ menu: NSMenu, state: AppState) {
         menu.removeAllItems()
 
         let status = NSMenuItem(title: state.menuStatusLine, action: nil, keyEquivalent: "")
@@ -575,8 +647,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let micItem = NSMenuItem(title: "Mikrofon", action: nil, keyEquivalent: "")
         let mics = NSMenu(title: "Mikrofon")
         mics.autoenablesItems = false
-        let sys = item(state.inputAvoidedBluetooth.map { _ in "Systemstandard: \(state.micText)" } ?? "Systemstandard",
-                       #selector(menuPickMic(_:)))
+        let autoTitle = AppState.micChoiceLabel(automatic: true, active: state.inputInUse)
+            + (state.inputAvoidedBluetooth.map { " statt \($0)" } ?? "")
+        let sys = item(autoTitle, #selector(menuPickMic(_:)))
         sys.representedObject = ""
         sys.state = settings.inputDeviceUID.isEmpty ? .on : .off
         mics.addItem(sys)
@@ -588,7 +661,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             mics.addItem(m)
         }
         if !settings.inputDeviceUID.isEmpty, !state.inputDevices.contains(where: { $0.uid == settings.inputDeviceUID }) {
-            let missing = NSMenuItem(title: "\(settings.inputDeviceName.isEmpty ? "Gewähltes Mikrofon" : settings.inputDeviceName) – nicht angeschlossen",
+            let missing = NSMenuItem(title: "\(settings.inputDeviceName.isEmpty ? "Gewähltes Mikrofon" : settings.inputDeviceName): nicht angeschlossen",
                                      action: nil, keyEquivalent: "")
             missing.isEnabled = false
             missing.state = .on
@@ -623,25 +696,26 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             menu.addItem(group)
         }
 
-        let recItem = NSMenuItem(title: "Aufnahmen retten", action: nil, keyEquivalent: "")
-        let recs = NSMenu(title: "Aufnahmen retten")
-        recs.autoenablesItems = false
-        let again = item("Letzte Aufnahme erneut umwandeln", #selector(menuRetranscribe(_:)))
-        again.isEnabled = !state.recordings.isEmpty
-        recs.addItem(again)
-        for section in RecordingsMenu.sections(state.recordings) {
-            recs.addItem(.separator())
-            let header = NSMenuItem(title: section.title, action: nil, keyEquivalent: "")
-            header.isEnabled = false
-            recs.addItem(header)
-            for r in section.items {
-                let m = item(RecordingsMenu.title(r), #selector(menuRetranscribe(_:)))
-                m.representedObject = r.url
-                recs.addItem(m)
+        // A recovery entry is meaningful only for recordings still awaiting delivery.
+        // Already delivered audio remains reachable from History and its More menu.
+        let pending = state.recordings.filter { !$0.done }
+        if !pending.isEmpty {
+            let title = "Nicht eingefügte Diktate"
+            let group = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+            let choices = NSMenu(title: title)
+            choices.autoenablesItems = false
+            for recording in pending {
+                let button = item(RecordingsMenu.title(recording), #selector(menuRetranscribe(_:)))
+                button.representedObject = recording.url
+                choices.addItem(button)
             }
+            group.submenu = choices
+            menu.addItem(group)
         }
-        recItem.submenu = recs
-        menu.addItem(recItem)
+        if !state.recordings.isEmpty {
+            let again = item("Letzte Aufnahme erneut umwandeln", #selector(menuRetranscribe(_:)))
+            menu.addItem(again)
+        }
 
         let video = item(clips.phase == .recording ? "Video stoppen" : "Video aufnehmen …", #selector(menuToggleVideo(_:)))
         video.isEnabled = clips.phase == .idle || clips.phase == .recording
@@ -661,7 +735,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             menu.addItem(update)
             if let title = updater.pendingAction { menu.addItem(item(title, #selector(menuShowPendingUpdate(_:)))) }
         }
-        let quit = item("Beenden", #selector(menuQuit(_:)), key: "q")
+        let quit = item("Tell beenden", #selector(menuQuit(_:)), key: "q")
         quit.keyEquivalentModifierMask = [.command, .option]   // ⌘Q schließt nur Fenster
         menu.addItem(quit)
     }
@@ -716,6 +790,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if case .section(let s) = route { openMainWindow(section: s) } else { state.open(route) }
     }
 
+    @objc func openSectionAction(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String, let section = MainSection(rawValue: id) else { return }
+        openMainWindow(section: section)
+    }
+
     @objc func openMainWindowAction(_ sender: Any?) { openMainWindow() }
     /// „Einstellungen …“ (⌘, im App-Menü): eigenes Fenster auf dem zuletzt offenen Reiter, anfangs „Allgemein“
     @objc func openSettingsAction(_ sender: Any?) { openSettingsWindow() }
@@ -739,7 +818,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func setupMeetings() {
         let m = state.meetings
         m.transcribe = { pcm in
-            let o = try await LocalSTT.shared.transcribe(samples: LocalSTT.floats(pcm))
+            let o = try await LocalSTT.shared.transcribe(samples: LocalSTT.floats(pcm), timestamps: true)
             let g = LocalGlossaryStore.shared.load()
             return LocalPostprocess.process(o.text, terms: g.terms, aliases: g.aliases)
         }
@@ -788,9 +867,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             state.statusNote = "Mikrofon nicht erlaubt"; showPermissionsWindow(); return
         }
         let meter = state.micMeter
-        capture.onLevel = { level in Task { @MainActor in meter.push(level) } }
+        capture.onMeter = { level, _ in Task { @MainActor in meter.push(level) } }
         do { try capture.begin(spool: nil, usePreRoll: false) } catch {
-            state.statusNote = "Mikrofon nicht verfügbar: \(error.localizedDescription)"; return
+            state.statusNote = "Mikrofon nicht verfügbar"; return
         }
         meter.level = 0
         meter.testing = true
@@ -817,7 +896,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         state.micMeter.level = 0
         guard !recordingActive else { return }   // ein Diktat hat übernommen: nichts anfassen
         _ = capture.cancel()
-        capture.onLevel = nil
+        capture.onMeter = nil
         if warm { afterCapture() } else { stopEngineIfIdle() }
     }
 
@@ -839,6 +918,23 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     // MARK: Hotkey / Aufnahme
+
+    /// Tap/Auslöser sofort beim Start registrieren; Cleanup-Jobs und Modellladen laufen danach asynchron.
+    private func configureHotkey() {
+        monitor.config = settings.triggers
+        monitor.onAction = { [weak self] in self?.handle($0) }
+        monitor.takesPaste = AppShotPaste.shared.wants
+        monitor.onPasteTaken = { AppShotPaste.shared.take() }
+        state.onRecordTrigger = { [weak self] cb in
+            guard let cb else { self?.monitor.recordNext(nil); return }
+            nonisolated(unsafe) let deliver = cb
+            self?.monitor.recordNext { t in
+                DispatchQueue.main.async { MainActor.assumeIsolated { deliver(t) } }
+            }
+        }
+        monitor.onTapDisabled = { [weak self] in self?.tickPermissions() }
+        startHotkeyIfPossible()
+    }
 
     /// Aktiver Tap (Auslöser verschlucken) braucht Bedienungshilfen; sonst nur Mitlesen (Eingabeüberwachung).
     private func startHotkeyIfPossible() {
@@ -898,6 +994,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func noteActivated(_ bundleID: String?) {
         agentTracker.activated(bundleID)
+        AppShotPaste.shared.refresh(NSWorkspace.shared.frontmostApplication)
         let name = CodingAgentTracker.name(agentTracker.last)
         if state.lastCodingAgent != name { state.lastCodingAgent = name }
     }
@@ -914,7 +1011,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var modelMaintenance: Task<Void, Never>?
 
     private var modelBusy: Bool {
-        recordingActive || capture.isRecording || queue.hasPending || micTestTask != nil
+        recordingActive || capture.isRecording || hasPendingDictation || micTestTask != nil
             || state.meetings.hasTerminationWork || clips.isActive || state.sttLoading
             || catchupTask != nil || !pendingWhileLoading.isEmpty || cohereDownload != nil
     }
@@ -978,14 +1075,15 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case .start: if !recordingActive { beginRecording() }
         case .startT3: if !recordingActive { beginRecording(t3: true) }
         case .t3CycleThread: cycleT3Thread()
-        case .t3ToggleScreenshot: toggleT3Screenshot()
+        case .t3ToggleScreenshot: t3Run?.shots.toggleShots()
+        case .t3Delete: t3Run?.shots.delete()
         case .t3UndoDraw: drawOverlay.undo()
         case .t3RedoDraw: drawOverlay.redo()
         case .t3ClearDraw: drawOverlay.clear()
-        case .t3CaptureFrame: captureT3Frame()
-        case .t3ToggleBlur: toggleT3Blur()
-        case .t3ToggleDrawPause: toggleT3DrawPause()
-        case .t3CommandTap: handleT3CommandTap()
+        case .t3CaptureFrame: t3Run?.shots.nextPhoto()
+        case .t3ToggleBlur: t3Run?.shots.toggleBlur()
+        case .t3ToggleDrawPause: t3Run?.shots.tapCommand()
+        case .t3CommandTap: t3Run?.shots.tapCommand()
         case .toggleVideo: toggleVideo()
         case .lock:
             if let s = session, !s.t3 { hud.show(.recording(mode: s.mode, locked: true)) }
@@ -1006,11 +1104,6 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// über die Ausschlussliste erkannt (die Pipeline meldet dann `.excludedApp`)
     private func privateAtStart(_ s: Session) -> Bool {
         settings.incognitoMode || (s.privateStart && !settings.isExcluded(s.app))
-    }
-
-    /// App-Shot: Bildschirmfoto und Accessibility-Lesen nie in ausgeschlossenen Apps (beim Start oder jetzt vorne)
-    private func appShotBlocked(_ run: T3Run?) -> Bool {
-        (run?.excluded ?? false) || settings.isExcluded(NSWorkspace.shared.frontmostApplication?.bundleIdentifier)
     }
 
     private func beginRecording(t3: Bool = false) {
@@ -1058,53 +1151,63 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         warmOnIntent()
         let hudRef = hud
-        capture.onLevel = { level in Task { @MainActor in hudRef.push(level: level) } }
-        capture.onPeak = { [weak self] peak in
+        capture.onMeter = { [weak self] level, peak in
             let t = CACurrentMediaTime()
-            Task { @MainActor in self?.audioFrame(peak: peak, at: t) }
+            Task { @MainActor in
+                hudRef.push(level: level)
+                self?.audioFrame(peak: peak, at: t)
+            }
         }
         capture.onColdStart = { ms in LatencyLog.coldStart(ms: ms) }
         capture.onUnevenBlocks = { LatencyLog.unevenBlocks($0) }
-        // Inkognito / Passwort-Manager vorne: Audio nie auf die Platte (nur im Speicher)
-        let excludedStart = settings.isExcluded(frontApp)
+        let front = FrontApp.current()
+        var base = DictationContext(bundleID: front?.bundleID ?? frontApp, appName: front?.name)
+        if ContextCapture.isSecureInputRelevantNow(pid: front?.pid, bundleID: front?.bundleID) { base.secure = true }
+        // Inkognito / Passwort-Manager / Secure Input vorne: Audio nie auf die Platte (nur im Speicher).
+        let excludedStart = settings.isExcluded(frontApp) || settings.isExcluded(front?.bundleID)
         let privateStart = settings.incognitoMode || excludedStart
+        let expectSpool = Self.shouldCreateDictationSpool(privateStart: privateStart, secure: base.secure)
         // Ein normales Diktat startet nie ohne Sicherung auf der SSD (AGENTS.md: kein Diktat geht verloren): lieber
-        // sichtbar nicht starten als still nur im Speicher aufnehmen
-        var sp: RecordingSpool?
-        if !privateStart {
+        // sichtbar nicht starten als still nur im Speicher aufnehmen. Der Spool selbst entsteht erst nach der
+        // schnellen Passwortfeld-Prüfung; bis dahin puffert AudioCapture nur im RAM.
+        if expectSpool {
             guard RecordingLimits.freeBytes() >= RecordingLimits.minFreeBytes else {
                 refuseStart("Zu wenig Speicherplatz: Aufnahme nicht gestartet", log: "Platte fast voll, Aufnahme nicht gestartet")
                 return
             }
-            guard let made = RecordingStore.newSpool(in: state.deviceSync.deviceOnly ? DeviceHistory.directory : RecordingStore.dir) else {
-                refuseStart("Aufnahme konnte nicht gesichert werden", log: "Spool nicht anlegbar, Aufnahme nicht gestartet")
-                return
-            }
-            sp = made
         }
-        do { try capture.begin(spool: sp, keyDown: keyDown, usePreRoll: preRollActive) } catch {
-            sp?.discard()
+        var exclusionToken: Int?
+        if settings.leaveDictationOutOfMeetings {
+            dictationExclusionCounter += 1
+            let token = dictationExclusionCounter
+            state.meetings.beginDictationExclusion(token: token)
+            exclusionToken = token
+        }
+        do { try capture.begin(spool: nil, keyDown: keyDown, usePreRoll: preRollActive, startEngine: false) } catch {
+            if let token = exclusionToken { state.meetings.endDictationExclusion(token: token) }
             hud.show(.message("Mikrofon nicht verfügbar"), hideAfter: 2)
             session = nil
             monitor.forceIdle()
             return
         }
-        spool = sp
-        // 1) Pille sofort (Mikro läuft schon, die ersten Silben gehen nie verloren); Kontext kommt gleich nach
-        let front = FrontApp.current()
+        spool = nil
+        // 1) Pille sofort (Mikro läuft schon, die ersten Silben gehen nie verloren); Feldprüfung und Kontext laufen parallel
         sessionCounter += 1
         let id = sessionCounter
         if !t3 { permissions.beginTestField(id) }
-        var base = DictationContext(bundleID: front?.bundleID ?? frontApp, appName: front?.name)
-        if ContextCapture.isSecureInputRelevantNow(pid: front?.pid, bundleID: front?.bundleID) { base.secure = true }
         var s = makeSession(ctx: base, element: nil, t3: t3)
         s.id = id
-        s.followsPending = queue.hasPending
+        s.followsPending = hasPendingDictation
         s.captureGeneration = capture.recordingGeneration
+        s.dictationExclusionToken = exclusionToken
         s.privateStart = privateStart
         s.deviceOnly = state.deviceSync.deviceOnly
-        // auch die Bundle-ID aus `FrontApp` zählt (kann von `NSWorkspace` abweichen)
-        s.excludedStart = excludedStart || settings.isExcluded(front?.bundleID)
+        // Die Bundle-ID aus `FrontApp` zählt schon oben als Ausschluss (Passwort-Manager).
+        s.excludedStart = excludedStart
+        let fieldCheck: Task<Bool, Never>? = expectSpool ? Task.detached(priority: .userInitiated) {
+            ContextCapture.secureNow(pid: front?.pid, bundleID: front?.bundleID)
+        } : nil
+        s.fieldCheckTask = fieldCheck
         let appShotBlocked = s.excludedStart
         recordingActive = true
         if settings.arrowShot { ArrowShot.shared.cancel() }   // legt das Panel schon jetzt an, nicht erst beim Loslassen
@@ -1112,63 +1215,42 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         startWatchdog()
         hud.resetLevels()
         hud.model.badge = badge(for: s)
-        let mouseCG = t3 ? ContextCapture.currentMouseCGPoint() : nil
-        let displayRect = t3 ? T3Bridge.activeDisplayRect() : nil
-        let winInfo = (t3 && !appShotBlocked && settings.t3ShotScope == .window && !T3Bridge.isT3App(front?.bundleID))
-            ? ContextCapture.frontWindowInfo(pid: front?.pid) : nil
         if t3 {
             let last = UserDefaults.standard.string(forKey: T3Bridge.lastThreadKey)
+            let opts = AppShotSession.Options(excluded: settings.excludedApps, wholeDisplay: settings.t3ShotScope == .display,
+                                              cursor: settings.t3CursorMarker, zoom: settings.t3AutoZoom,
+                                              rich: settings.t3RichContext, draw: settings.t3DrawEnabled)
+            // Passwortfeld oder ausgeschlossene App vorne: kein Bild, kein Kontext, für die ganze Aufnahme
+            let locked = base.secure ? "Passwortfeld" : (appShotBlocked ? "Ausgeschlossene App" : nil)
+            let cap = capture
+            let shots = AppShotSession(options: opts, overlay: drawOverlay, locked: locked, system: .init(now: { cap.recordedSeconds }))
             t3Run = T3Run(threads: threads, index: T3Bridge.initialIndex(threads, lastID: last),
-                          windowID: winInfo?.id, windowBounds: winInfo?.bounds, displayRect: displayRect,
-                          mouseCG: mouseCG, clipboardMode: t3Delivery == .clipboard, targetPID: front?.pid,
-                          excluded: appShotBlocked)
+                          clipboardMode: t3Delivery == .clipboard, shots: shots)
             hud.model.t3Hint = nil
-            // ausgeschlossene App vorne (Passwort-Manager): nie ein Bildschirmfoto
-            let wantShot = settings.t3ScreenshotDefault && !base.secure && !appShotBlocked && CGPreflightScreenCaptureAccess()
-            if settings.t3DrawEnabled, !base.secure {
-                // Erst unsichtbar anlegen, wenn direkt Foto 1 geknipst wird – nach ~80 ms poppt der rote Rahmen auf
-                drawOverlay.begin(frameBounds: winInfo?.bounds ?? displayRect, initiallyHidden: wantShot)
-                // Die ersten drei App-Shots mit Stift: Tasten-Legende unter der Pille, danach nie wieder
-                hud.model.appShotLegend = settings.consumeAppShotHint()
-            } else {
-                hud.model.appShotLegend = false
-            }
-            if settings.t3ScreenshotDefault, !base.secure, !appShotBlocked { armT3Screenshot() }
+            // Die ersten drei App-Shots mit Stift: Tasten-Legende unter der Pille, danach nie wieder
+            hud.model.appShotLegend = opts.draw && locked == nil && settings.consumeAppShotHint()
+            shots.onFreeMode = { [weak self] in self?.monitor.t3FreeMode = $0 }
+            shots.onHint = { [weak self] in self?.flashT3Hint($0) }
+            shots.onChange = { [weak self] in self?.showT3Recording() }
+            shots.start(withPhoto: settings.t3ScreenshotDefault)
             showT3Recording()
         } else {
             t3Run = nil
             hud.model.appShotLegend = false
-            hud.show(.recording(mode: s.mode, locked: false))
+            hud.show(.recording(mode: s.mode, locked: false), sessionID: s.id)
         }
-        startLimitWatch(spooling: sp != nil)
+        startLimitWatch(spooling: expectSpool)
         updateIcon()
-        // 2) Kontext abseits des Main-Threads (Electron/Chrome brauchen 20–80 ms), Passwortfeld/Secure Input immer prüfen
+        // 2) Kontext abseits des Main-Threads (Electron/Chrome brauchen 20 bis 80 ms), Passwortfeld/Secure Input immer prüfen
         // ausgeschlossene Apps (Passwort-Manager): kein Bildschirm-/Feldtext, nur Passwortfeld-Prüfung
         let deep = settings.contextEnabled && Paster.accessibilityTrusted && !s.excludedStart
-        // App-Shot-Tiefenkontext (Maus-Ziel, AX-Baum, Aside) nur außerhalb ausgeschlossener Apps
-        let appShotDeep = t3 && settings.t3RichContext && !s.excludedStart
-        let mouseRefBounds = winInfo?.bounds ?? displayRect
         let task = Task.detached(priority: .userInitiated) { () -> (DictationContext, AXRef?) in
-            var (ctx, ref) = deep ? ContextCapture.captureWithElement(app: front, appShot: appShotDeep) : (base, nil)
+            var (ctx, ref) = deep ? ContextCapture.captureWithElement(app: front) : (base, nil)
             if ctx.bundleID == nil { ctx.bundleID = base.bundleID }
             if !deep {
                 ctx.secure = ContextCapture.secureNow(pid: front?.pid, bundleID: front?.bundleID)
             } else if !ctx.secure, ContextCapture.secureNow(pid: front?.pid, bundleID: front?.bundleID) {
                 ctx = DictationContext(bundleID: ctx.bundleID); ctx.secure = true; ref = nil
-            }
-            if appShotDeep, !ctx.secure, let mouseCG {
-                ctx.mouseTarget = ContextCapture.captureMouseTarget(cgPoint: mouseCG, referenceBounds: mouseRefBounds, pid: front?.pid)
-            }
-            if appShotDeep, !ctx.secure {
-                // Tiefenkontext läuft neben der Aside-Diagnose, damit sich die Wartezeiten nicht addieren
-                let seen = ctx
-                async let deepSnapshot: DeepAppSnapshot? = Task.detached(priority: .userInitiated) {
-                    DeepAppContext.capture(app: front, ctx: seen, axApp: front.map { AXUIElementCreateApplication($0.pid) })
-                }.value
-                if AsideBridge.isAsideBundle(ctx.bundleID) {
-                    ctx.adopt(aside: AsideBridge.captureActiveTab(timeout: 1.5))
-                }
-                ctx.deepContext = await deepSnapshot
             }
             return (ctx, ref)
         }
@@ -1182,8 +1264,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                                           try await LocalSTT.$streamTimings.withValue(timings) {
                                               try await LocalSTT.shared.pieces(samples: pcm)
                                           }
-                                      })
-            stream.enabled = s.boostTerms.isEmpty
+                                      },
+                                      readRange: { cap.snapshotSamples(in: $0, generation: gen) },
+                                      sampleCount: { cap.sampleCount(generation: gen) })
+            stream.enabled = LocalSTT.allowsStreaming(rewrite: s.rewrite, boostTerms: s.boostTerms, engine: settings.asrEngine)
             stream.start()
             s.stream = stream
         }
@@ -1204,6 +1288,57 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         refreshStatusIfStale()
         session = s
+        // Kalter AUHAL-Start läuft nach dem ersten HUD-Frame im Hintergrund (Main-Thread blockiert nie).
+        capture.startEngineAsync { [weak self] error in
+            guard let error else { return }
+            let message = error.localizedDescription
+            Task { @MainActor [weak self] in
+                guard let self, self.recordingActive, let cur = self.session, cur.id == id else { return }
+                if let token = cur.dictationExclusionToken { self.state.meetings.endDictationExclusion(token: token) }
+                _ = self.capture.finishForRecovery(generation: cur.captureGeneration)
+                self.stopLimitWatch()
+                self.stopWatchdog()
+                self.session = nil
+                self.recordingActive = false
+                self.updateIcon()
+                self.hud.show(.message("Mikrofon nicht verfügbar"), hideAfter: 2)
+                self.monitor.forceIdle()
+                self.afterCapture()
+                NSLog("SuperWispr: Mikrofonstart fehlgeschlagen (%@)", message)
+            }
+        }
+        if let fieldCheck {
+            let deviceDir = state.deviceSync.deviceOnly ? DeviceHistory.directory : RecordingStore.dir
+            Task { @MainActor [weak self] in
+                let secure = await fieldCheck.value
+                guard let self, let cur = self.session, cur.id == id, self.recordingActive else { return }
+                if secure {
+                    // Passwortfeld/Feld nicht sicher: sofort als geschützt markieren, nichts auf die SSD schreiben.
+                    self.session?.ctx.secure = true
+                    cur.stream?.stop()
+                    cur.speculation?.cancel()
+                    if let gen = cur.captureGeneration, let old = self.capture.detachSpool(generation: gen) {
+                        old.discard()
+                        self.spool = nil
+                    }
+                    if let now = self.session { self.hud.model.badge = self.badge(for: now) }
+                    return
+                }
+                guard self.spool == nil, !(self.session?.ctx.secure ?? true), let gen = cur.captureGeneration else { return }
+                guard let made = RecordingStore.newSpool(in: deviceDir) else {
+                    // Spool nicht anlegbar: Aufnahme läuft im RAM weiter, Abschluss versucht einen Rettungs-Spool;
+                    // Text geht später in jedem Fall über Pipeline/Rescue-Puffer verlorenfrei weiter.
+                    if self.session?.id == id { self.session?.spoolFailed = true }
+                    NSLog("SuperWispr: Spool konnte nicht angelegt werden, Aufnahme läuft im RAM weiter")
+                    return
+                }
+                if self.capture.attachSpool(made, generation: gen) {
+                    self.spool = made
+                } else {
+                    made.discard()
+                }
+            }
+        }
         Task { [weak self] in
             let r = await task.value
             guard let self, let cur = self.session, cur.id == id, !cur.ctxApplied else { return }
@@ -1219,12 +1354,25 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         n.timings = s.timings
         n.followsPending = s.followsPending
         n.id = s.id; n.ctxTask = s.ctxTask; n.stream = s.stream; n.speculation = s.speculation; n.ctxApplied = true
-        n.captureGeneration = s.captureGeneration; n.privateStart = s.privateStart; n.deviceOnly = s.deviceOnly; n.excludedStart = s.excludedStart
+        n.captureGeneration = s.captureGeneration; n.dictationExclusionToken = s.dictationExclusionToken
+        n.fieldCheckTask = s.fieldCheckTask
+        n.privateStart = s.privateStart; n.deviceOnly = s.deviceOnly; n.excludedStart = s.excludedStart
+        n.spoolFailed = s.spoolFailed
+        n.voiceEditTarget = s.voiceEditTarget
         // Passwortfeld beim Start bleibt Passwortfeld, auch wenn der spätere Kontext-Lesevorgang es nicht mehr sieht
         if s.ctx.secure { n.ctx.secure = true }
+        if n.rewrite, let element = r.1?.element {
+            n.voiceEditTarget = VoiceEditTarget.capture(element: element, app: n.app, selectedText: r.0.selectedText ?? "")
+        }
+        if n.ctx.secure, !s.ctx.secure, recordingActive, let gen = s.captureGeneration,
+           let old = capture.detachSpool(generation: gen) {
+            old.discard()
+            spool = nil
+        }
         n.speculation?.boostTerms = n.boostTerms   // Parakeet braucht beim Loslassen dieselben Begriffe
-        // Anweisung zum Umschreiben oder Vokabel-Boosting (braucht das ganze Audio): in einem Stück erkennen
-        n.stream?.enabled = !n.rewrite && n.boostTerms.isEmpty
+        // Umschreiben braucht das ganze Audio; Parakeet-Boosting ebenfalls, Cohere streamt trotz aktivem Glossar weiter
+        // (Glossar/Begriffe werden am Ende in der Pipeline auf den ganzen Text angewendet).
+        n.stream?.enabled = LocalSTT.allowsStreaming(rewrite: n.rewrite, boostTerms: n.boostTerms, engine: settings.asrEngine)
         if !n.boostTerms.isEmpty, settings.asrEngine == .parakeet || state.parakeetReady {
             let t = n.boostTerms
             Task { await LocalSTT.shared.prepareBoost(terms: t); self.state.ctcLoaded = await LocalSTT.shared.ctcLoaded }
@@ -1326,9 +1474,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let micOK = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
         switch effectivePreRoll {
         case .always where micOK && preRollActive:
-            if !capture.isRunning { try? capture.startEngine() }
+            if !capture.isRunning { capture.startEngineAsync() }
         case .warm where micOK && preRollActive && Date() < warmUntil:
-            if !capture.isRunning { try? capture.startEngine() }
+            if !capture.isRunning { capture.startEngineAsync() }
         default:
             warmTimerTask?.cancel(); warmTimerTask = nil
             warmUntil = .distantPast
@@ -1418,23 +1566,53 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func abortRecording() {
-        if t3Run != nil { _ = drawOverlay.finish() }   // nie den Stift einer laufenden Video-Aufnahme beenden
-        t3Run?.allShotTasks.forEach(discardT3Shot)   // abgebrochen: nie ein Bildschirmfoto liegen lassen
+        t3Run?.shots.cancel()   // abgebrochen: die Bilder lagen nur im Speicher
+        shotStrip.close()
         t3Run = nil
         hud.model.t3Hint = nil
         session?.stream?.stop()
         session?.speculation?.cancel()
+        let ending = session
+        let exclusionToken = ending?.dictationExclusionToken
         let samples = capture.cancel()
+        if let exclusionToken { state.meetings.endDictationExclusion(token: exclusionToken) }
         stopLimitWatch()
         stopWatchdog()
         let sp = spool
+        let pendingCheck = ending?.fieldCheckTask
+        let maySpool = Self.shouldCreateDictationSpool(privateStart: ending?.privateStart ?? true,
+                                                       secure: ending?.ctx.secure ?? true)
+        let deviceDir = (state.deviceSync.deviceOnly || (ending?.deviceOnly ?? false)) ? DeviceHistory.directory : RecordingStore.dir
         spool = nil; session = nil
         recordingActive = false
         updateIcon()
         hud.hide()
         afterCapture()
-        // Abgebrochene Aufnahmen über 3 s bleiben gesichert
-        if Double(samples.count) / 16_000 > RecordingStore.keepAbortedAbove { sp?.finalize(); refreshRecordings() } else { sp?.discard() }
+        // Abgebrochene Aufnahmen über 3 s bleiben gesichert, außer privat/Passwortfeld und bis die Feldprüfung
+        // geschützt meldet (dann wird nie ein SSD-Spool angelegt).
+        if Double(samples.count) / 16_000 > RecordingStore.keepAbortedAbove {
+            if let sp {
+                if maySpool {
+                    sp.finalize()
+                    refreshRecordings()
+                } else {
+                    sp.discard()
+                }
+            } else if maySpool, let pendingCheck {
+                Task { [weak self] in
+                    let secure = await pendingCheck.value
+                    guard !secure else { return }
+                    let made = await Task.detached(priority: .utility) { () -> URL? in
+                        guard let spool = RecordingStore.newSpool(in: deviceDir) else { return nil }
+                        spool.append(samples)
+                        return spool.finalize()
+                    }.value
+                    if made != nil { self?.refreshRecordings() }
+                }
+            }
+        } else {
+            sp?.discard()
+        }
     }
 
     private func finishRecording(sendEnter: Bool, note: String? = nil, tapUptime: TimeInterval? = nil) {
@@ -1458,19 +1636,49 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             clock.mark(.audioStop)
             return result
         }
-        let timings = s.timings
-        let finalizing = sp.map { spool in
-            Task.detached(priority: .userInitiated) {
+        if let token = s.dictationExclusionToken {
+            Task { [weak self] in
                 _ = await stop.value
-                let start = DictationTimings.now
-                defer { timings.finish(.wav_ms, since: start) }
-                return spool.finish()
+                self?.state.meetings.endDictationExclusion(token: token)
             }
         }
-        // Unabhängig von AX, Vor-Erkennung und älteren Aufträgen sofort schützen.
-        let protectedRecording = Task { [deviceOnly = s.deviceOnly || state.deviceSync.deviceOnly] in
-            _ = await finalizing?.value
-            return protectRecordingIfNeeded(sp?.partURL.deletingPathExtension(), deviceOnly: deviceOnly || state.deviceSync.deviceOnly)
+        let timings = s.timings
+        let pendingFieldCheck = s.fieldCheckTask
+        let delayedSpool = sp == nil
+            && Self.delayedSpoolRequired(fieldCheckPending: pendingFieldCheck != nil, spoolFailed: s.spoolFailed)
+            && Self.shouldCreateDictationSpool(privateStart: s.privateStart || privateAtStart(s), secure: s.ctx.secure)
+        let spoolDir = state.deviceSync.deviceOnly ? DeviceHistory.directory : RecordingStore.dir
+        let finalizing: Task<RecordingSpool.Finalized, Never>? = {
+            if let sp {
+                return Task.detached(priority: .userInitiated) {
+                    _ = await stop.value
+                    let start = DictationTimings.now
+                    defer { timings.finish(.wav_ms, since: start) }
+                    return sp.finish()
+                }
+            }
+            guard delayedSpool else { return nil }
+            return Task.detached(priority: .userInitiated) {
+                let (samples, _) = await stop.value
+                if let check = pendingFieldCheck {
+                    let secure = await check.value
+                    guard !secure else { return RecordingSpool.Finalized(url: nil, lostSamples: 0) }
+                }
+                let start = DictationTimings.now
+                defer { timings.finish(.wav_ms, since: start) }
+                guard let made = RecordingStore.newSpool(in: spoolDir) else {
+                    return RecordingSpool.Finalized(url: nil, lostSamples: samples.count)
+                }
+                made.append(samples)
+                return made.finish()
+            }
+        }()
+        // Unabhängig von AX, Vor-Erkennung und älteren Aufträgen sofort schützen; einmal aktiv bleibt der Schutz für dieses Diktat.
+        s.deviceOnly = s.deviceOnly || state.deviceSync.deviceOnly
+        let protectedRecording = Task { [sp, deviceOnly = s.deviceOnly] in
+            let finalized = await finalizing?.value
+            let url = finalized?.url ?? sp?.partURL.deletingPathExtension()
+            return protectRecordingIfNeeded(url, deviceOnly: deviceOnly || state.deviceSync.deviceOnly)
         }
         stopLimitWatch()
         stopWatchdog()
@@ -1483,31 +1691,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         recordingActive = false
         TellSounds.shared.play(.recordStop, settings: settings)
         updateIcon()
-        let drawn = drawOverlay.finish()   // Overlay sofort weg, damit AX-Hit-Test das echte UI darunter trifft
+        let shots = s.t3 ? t3Run?.shots : nil
         var run = s.t3 ? t3Run : nil
-        run?.drawing = drawn
-        // Wenn Luca per ⌘ ein Foto gesichert hat, dann > 0,6 s gescrollt/geklickt hat und direkt beendet:
-        // aktuellen Stand automatisch noch als Nachher-Foto mitschießen (solange Platz bis maxFrames ist).
-        if var r = run, r.shotTask == nil, !r.completedFrames.isEmpty, r.completedFrames.count < AppShotPipeline.maxFrames,
-           let entered = r.scrollModeEnteredAt, Date().timeIntervalSince(entered) >= 0.6,
-           !s.ctx.secure, !ContextCapture.secureNow(), !appShotBlocked(r), CGPreflightScreenCaptureAccess() {
-            let frontNow = FrontApp.current()
-            let rectNow = T3Bridge.activeDisplayRect()
-            let winNow = settings.t3ShotScope == .window && !T3Bridge.isT3App(frontNow?.bundleID)
-                ? ContextCapture.frontWindowInfo(pid: frontNow?.pid) : nil
-            let fb = ShotFallback()
-            let finalTask = Task.detached(priority: .userInitiated) {
-                await T3Bridge.capture(rect: rectNow, windowID: winNow?.id, onWindowFallback: { fb.mark() })
-            }
-            r.windowID = winNow?.id
-            r.windowBounds = winNow?.bounds
-            r.displayRect = rectNow
-            r.shotFallback = fb
-            r.shotTask = finalTask
-            r.shotArmed = true
-            r.drawing = AppShotDrawing()
-            run = r
-        }
+        run?.result = shots?.finish()
+        shotStrip.close()
         t3Run = nil
         hud.model.t3Hint = nil
         if let run {
@@ -1522,50 +1709,30 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 ArrowShot.shared.fire(from: arrowOrigin, pid: pid)
             }
         }
-        queue.enqueue { [self] in
+        pendingDictations += 1
+        let ticket = pasteGate.reserve()   // Ticket in Loslass-Reihenfolge: nur Ziel-Paste/Cursor sind seriell
+        Task { [self] in
+            defer { finishPendingDictation(ticket) }
             let (samples, tailMs) = await stop.value
+            if let check = s.fieldCheckTask {
+                let secure = await check.value
+                if secure { s.ctx.secure = true }
+            }
             afterCapture()
             // sehr kurzer Druck: Kontext (Auswahl, Passwortfeld) abwarten (meist längst da); bei Timeout secure prüfen
             if !s.ctxApplied, let t = s.ctxTask {
-                // App-Shot aus Aside: die Diagnose (Frist 1,5 s) darf auch nach einem kurzen Tipp noch fertig werden;
-                // sonst braucht der Tiefenkontext eines App-Shots etwas mehr als ein normales Diktat
-                let waitMs: Double = s.t3 ? (AsideBridge.isAsideBundle(s.app) ? 1600 : 900) : 400
-                if case .done(let r) = await LocalSTT.withBudget(ms: waitMs, { await t.value }) {
+                if case .done(let r) = await LocalSTT.withBudget(ms: 400, { await t.value }) {
                     s = applyContext(r, to: s)
                     if s.id == sessionCounter { hud.model.badge = badge(for: s) }
                 } else if ContextCapture.secureNow() {
                     s.ctx.secure = true
                 }
             }
-            // Stroke-/Pin-aware AX-Kontext: nach dem Ausblenden des Overlays echte UI-Elemente unter den Markierungen lesen
-            if let run, !s.ctx.secure, !appShotBlocked(run), settings.t3RichContext {
-                let targets = AppShotDrawing.markedSampleTargets(run.allDrawings)
-                if !targets.isEmpty {
-                    let refBounds = run.windowBounds ?? run.displayRect
-                    let targetPID = run.targetPID
-                    s.ctx.markedTargets = await Task.detached(priority: .userInitiated) {
-                        ContextCapture.captureMarkedTargets(targets, referenceBounds: refBounds, pid: targetPID)
-                    }.value
-                }
-            }
-            // Instant-Blur auch für Text: was unter einer Schwärzung steht, fliegt aus allem, was mitgeschickt wird.
-            // Zuletzt, damit auch die gerade gelesenen Markierungs-Ziele erfasst sind.
-            if let run, !s.ctx.secure, !run.excluded {
-                let rects = run.allBlurRects
-                if !rects.isEmpty {
-                    var secrets: [String] = []
-                    for read in run.blurReads where rects.contains(read.rect) { secrets += await read.task.value }
-                    // frisch gelesen wird nur, wenn vorne keine ausgeschlossene App steht
-                    if !appShotBlocked(run) { secrets += await Task.detached(priority: .userInitiated) { ContextCapture.captureTextsInRects(rects) }.value }
-                    ContextCapture.redactBlurred(&s.ctx, secrets: secrets)
-                }
-            }
             guard samples.count > 16_000 / 10 else {   // < 100 ms Audio
                 s.speculation?.cancel()
                 if let recordingURL = await protectedRecording.value { try? FileManager.default.removeItem(at: recordingURL) }
-                run?.allShotTasks.forEach(discardT3Shot)
                 if s.id == sessionCounter { hud.hide(); if settings.arrowShot { ArrowShot.shared.cancel() } }
-                refreshRecordings(); return nil
+                refreshRecordings(); return
             }
             // Vor-Erkennung: stand der Text beim Loslassen schon fest (keine Sprache seit dem Lauf), keine zweite Erkennung
             let specStart = DictationTimings.now
@@ -1581,30 +1748,47 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 NSLog("SuperWispr: Streaming %d Stücke, Rest %.1f s in %.0f ms", st.chunks, st.tailSeconds, st.tailMs)
             }
             let final = s
-            // Nur Erkennung auf dem vollständigen PCM darf den WAV-Abschluss überholen.
-            // Bei parallelen Diktaten bleibt auch der reguläre Modelllauf seriell.
-            return {
-                var pipeline = await self.makePipeline()
-                if hit == nil, streamed == nil, finalizing != nil {
-                    pipeline.preRecognize(audio, terms: final.boostTerms, clock: clock)
-                }
-                let protectedURL = await protectedRecording.value
-                if let finalizing { pipeline.recordingIntact = DictationPipeline.spoolIntact(finalizing) }
-                if let run {
-                    await self.processT3(samples: samples, s: final, run: run, recording: protectedURL,
-                                         streamed: streamed, pipeline: pipeline, clock: clock, tailMs: tailMs)
-                } else {
-                    await self.process(samples: streamed == nil ? audio : samples, s: final, recording: protectedURL, sendEnter: sendEnter,
-                                       keyUp: keyUp, note: note,
-                                       streamed: streamed, clock: clock, spec: spec, tailMs: tailMs, pipeline: pipeline,
-                                       appAtKeyUp: appAtKeyUp, returnTarget: returnTarget)
-                }
+            var pipeline = await makePipeline()
+            let gate = pasteGate
+            pipeline.waitForPasteTurn = { await gate.wait(ticket) }
+            pipeline.finishPasteTurn = { gate.release(ticket) }
+            if hit == nil, streamed == nil, finalizing != nil {
+                pipeline.preRecognize(audio, terms: final.boostTerms, clock: clock)
+            }
+            // Zwischenlassen der WAV nicht vor das Einfügen legen: der Text wird vor `paste` gespeichert, die
+            // WAV wird danach (bzw. vor `recordingIntact`/Löschen) abgeschlossen und ggf. in den Geräteschutz verschoben.
+            let initialURL: URL?
+            if let sp {
+                initialURL = sp.partURL.deletingPathExtension()
+            } else if delayedSpool {
+                initialURL = await protectedRecording.value
+            } else {
+                initialURL = nil
+            }
+            if let finalizing { pipeline.recordingIntact = DictationPipeline.spoolIntact(finalizing) }
+            pipeline.recordingFinalized = { _ = await protectedRecording.value }
+            pipeline.recordingResolvedURL = { fallback in (await protectedRecording.value) ?? fallback }
+            if let run {
+                await processT3(samples: samples, s: final, run: run, recording: initialURL,
+                                streamed: streamed, pipeline: pipeline, clock: clock, tailMs: tailMs)
+            } else {
+                await process(samples: streamed == nil ? audio : samples, s: final, recording: initialURL, sendEnter: sendEnter,
+                              keyUp: keyUp, note: note,
+                              streamed: streamed, clock: clock, spec: spec, tailMs: tailMs, pipeline: pipeline,
+                              appAtKeyUp: appAtKeyUp, returnTarget: returnTarget)
             }
         }
     }
 
-    /// Diktate werden in Aufnahme-Reihenfolge fertig: ein späteres kurzes wartet, bis das frühere lange eingefügt ist.
-    private let queue = SerialQueue()
+    private func finishPendingDictation(_ ticket: DeliveryTicket) {
+        pasteGate.release(ticket)
+        pendingDictations = max(0, pendingDictations - 1)
+    }
+
+    /// Spool fehlt: bei laufender Feldprüfung oder nach Spool-Fehler im Abschluss einen Rettungs-Spool versuchen.
+    nonisolated static func delayedSpoolRequired(fieldCheckPending: Bool, spoolFailed: Bool) -> Bool {
+        fieldCheckPending || spoolFailed
+    }
 
     // MARK: Grenzen: 25 min, freier Platz
 
@@ -1657,8 +1841,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                          returnTarget: ReturnTarget? = nil, keepRecording: Bool = false) async {
         let seconds = Double(samples.count) / 16_000
         let current: @MainActor () -> Bool = { [weak self, id = s.id] in
-            guard let self, !self.recordingActive else { return false }
-            return id == 0 || self.sessionCounter == id
+            guard let self else { return false }
+            return Self.isCurrentSession(id: id, recordingActive: self.recordingActive, sessionCounter: self.sessionCounter)
         }
         if current() {
             if let note {
@@ -1670,18 +1854,25 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         var s = s
         s.deviceOnly = s.deviceOnly || state.deviceSync.deviceOnly || DeviceHistory.protected(recording)
-        let recording = protectRecordingIfNeeded(recording, deviceOnly: s.deviceOnly)
         let req = DictationRequest(mode: s.mode, app: s.app, ctx: s.ctx, terms: s.terms, rawMode: s.rawMode,
                                    rewrite: s.rewrite, boostTerms: s.boostTerms, sendEnter: sendEnter, recording: recording,
                                    expressiveVoice: settings.expressiveVoice && !ModeTable.isTerminal(s.app),
                                    incognito: privateAtStart(s), clock: clock, timings: s.timings, appAtKeyUp: appAtKeyUp,
-                                   keepRecording: keepRecording)
+                                   keepRecording: keepRecording, voiceEditTarget: s.voiceEditTarget,
+                                   requiresVoiceEditTarget: s.rewrite)
         var pipeline = pipeline
         if s.deviceOnly {
             pipeline.history = DeviceHistory.history
             pipeline.store = DeviceHistory.backup
             pipeline.saveSnippet = nil
             DictationDelivery(settings, deviceOnly: true).wire(&pipeline, rescues: rescueBuffer)
+        }
+        // Jede Rettung im Puffer vormerken: überholt ein schnelles Folgediktat die Anzeige, bleibt der Hinweis sichtbar.
+        let deliverRescue = pipeline.rescue
+        pipeline.rescue = { [weak self] text, isPrivate, reason in
+            deliverRescue(text, isPrivate, reason)
+            guard let self, let item = self.rescueBuffer.current() else { return }
+            self.noteWaitingRescue(id: item.id)
         }
         pipeline.returnTarget = returnTarget
         pipeline.followsPending = s.followsPending && settings.contextEnabled && s.element != nil && !s.excludedStart
@@ -1701,10 +1892,21 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             await pipeline.run(samples: samples, req, recognized: streamed.map { ($0.text, $0.tailMs) },
                                speculated: spec?.hit?.output)
         }
+        var resolvedReq = req
+        resolvedReq.recording = await Self.resolvedRecording(req.recording, pipeline: pipeline)
+        s.deviceOnly = s.deviceOnly || DeviceHistory.protected(resolvedReq.recording)
         lastANEUse = Date()
         Task { [weak self] in await self?.refreshASRStatus() }
-        present(out, req: req, s: s, keyUp: keyUp, audioSeconds: seconds, streamed: streamed, clock: clock, spec: spec, tailMs: tailMs)
+        present(out, req: resolvedReq, s: s, keyUp: keyUp, audioSeconds: seconds, streamed: streamed, clock: clock, spec: spec, tailMs: tailMs)
         refreshRecordings()
+    }
+
+    /// Löst den finalen Pfad der gesicherten Aufnahme auf (nach dem parallelen Abschluss und einer möglichen
+    /// Verschiebung in den Geräteschutz), damit `markDone`, Rettung und „erneut umwandeln“ immer die tatsächlich
+    /// vorhandene WAV treffen und keine unzugestellte Datei liegen bleibt.
+    static func resolvedRecording(_ recording: URL?, pipeline: DictationPipeline) async -> URL? {
+        guard let recording else { return nil }
+        return await pipeline.recordingResolvedURL(recording) ?? recording
     }
 
     /// Einstellungen von jetzt, nie zwischengespeichert: Ein Schalter wirkt ab dem nächsten Einfügen.
@@ -1727,7 +1929,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         p.polisher = LocalPolisher(engine: settings.polishEngine, terms: g.terms, aliases: g.aliases)
         // Hebel 6: Apple Intelligence hängt nie unbegrenzt im Wartepfad. `.auto` (nur Selbstkorrekturen, die die Regel
         // nicht löst) bekommt 150 ms ab Politur-Start, sonst Stufe 0. Ausdrücklich gewählt: höchstens 800 ms
-        // (warm 543–629 ms), statt bisher 2,5 s.
+        // (warm 543 bis 629 ms), statt bisher 2,5 s.
         p.polisher?.budgetMs = settings.polishEngine == .appleIntelligence ? LocalPolisher.chosenBudgetMs : LocalPolisher.feltBudgetMs
         p.excludedApps = settings.excludedApps
         p.snippets = SnippetStore.shared.active
@@ -1763,15 +1965,15 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func present(_ out: DictationOutcome, req: DictationRequest, s: Session, keyUp: Date,
                          audioSeconds: Double, streamed: StreamingASR.Result?, clock: PhaseClock? = nil,
                          spec: (hit: SpeculativeASR.Hit?, runs: Int)? = nil, tailMs: Int? = nil) {
-        let current = !recordingActive && (s.id == 0 || sessionCounter == s.id)
+        let current = Self.isCurrentSession(id: s.id, recordingActive: recordingActive, sessionCounter: sessionCounter)
         if current, settings.arrowShot {
             if case .pasted(.pasted) = out.kind { ArrowShot.shared.land() } else { ArrowShot.shared.cancel() }
         }
         // bis eingefügt (nicht bis die Erfolgsanzeige steht), ab echtem Loslassen
         let ms = clock.map { $0.ms(.inserted) ?? $0.elapsedMs } ?? Int((Date().timeIntervalSince(keyUp) * 1000).rounded())
         // Private Rettung bleibt ausschließlich im zeitlich begrenzten Puffer, nie in lastPasted.
-        if !out.text.isEmpty, out.kind != .rewriteUnavailable, out.privacy == nil { lastPasted = out.text }
-        if case .pasted = out.kind {
+        if current, !out.text.isEmpty, out.kind != .rewriteUnavailable, out.privacy == nil { lastPasted = out.text }
+        if current, case .pasted = out.kind {
             rescueBuffer.didDeliver(isPrivate: out.privacy != nil)
             state.lastLatencyMs = ms
             state.lastDictationAt = Date()
@@ -1788,7 +1990,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if let reason = out.guardFallbackReason { NSLog("Tell: lokale Politur zurück auf Stufe 0 (%@)", reason) }
         switch out.kind {
         case .rescued(let reason):
-            if current { showRescued(reason) }
+            if current {
+                showRescued(reason)
+                if let item = rescueBuffer.current() { waitingRescueIDs.removeAll { $0 == item.id } }
+            } else if !recordingActive {
+                showWaitingRescue()
+            }
             if let r = req.recording, out.privacy == nil { RecordingStore.markDone(r) }   // Text steht im Verlauf und im Puffer
             return
         case .snippetSaved(let trigger, let id):
@@ -1816,7 +2023,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             hud.model.onAction = { [weak self] in self?.revert(out, to: decision.replacement, done: decision.doneText) }
             hud.show(.decided(label: decision.label, action: decision.action), hideAfter: decision.hold)
         } else {
-            hud.show(out.sent ? .sent(ms: ms) : .done(ms: ms), hideAfter: out.sent ? 0.75 : 1.05)   // 1,05 s: Treffer-Animation läuft aus
+            hud.show(out.sent ? .sent(ms: ms) : .done(ms: ms), hideAfter: HUDController.successHold)
+        }
+        if current, !waitingRescueIDs.isEmpty {
+            showWaitingRescue()
         }
         // D-007: nach dem Voice-Edit bleibt der neue Text markiert, damit „noch kürzer“ direkt weiterarbeitet
         if current, req.rewrite, out.kind == .pasted(.pasted), !out.sent, !out.text.isEmpty {
@@ -1825,7 +2035,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             Task { @MainActor [weak self] in
                 try? await Task.sleep(for: .milliseconds(80))
                 guard self?.sessionCounter == generation else { return }
-                TextReplacer.selectJustInserted(text, app: app)
+                TextReplacer.selectJustInserted(text, app: app, proof: out.insertionProof)
             }
         }
         // Webhooks: nur gespeicherte, nicht private Diktate; ohne `webhooks.json` ist das ein Dateitest (WebhookService)
@@ -1878,7 +2088,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func stopWatchdog() {
         watchdogTimer?.invalidate(); watchdogTimer = nil
-        capture.onPeak = nil
+        capture.onMeter = nil
         lastMicFault = watchdog.sawFault || watchdog.state.isFault
         hud.setAudio(.live)
     }
@@ -1890,7 +2100,37 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func showRescued(_ reason: RescueReason) {
         guard let item = rescueBuffer.current(), item.reason == reason, !recordingActive else { return }
+        waitingRescueIDs.removeAll { $0 == item.id }
         hud.show(.rescued(reason, id: item.id, privateUntil: item.privateUntil), hideAfter: 8)
+    }
+
+    private func noteWaitingRescue(id: UUID) {
+        if !waitingRescueIDs.contains(id) { waitingRescueIDs.append(id) }
+    }
+
+    /// Kompaktes Banner, wenn ein schnelles Folgediktat ein noch unbestätigtes/gerettetes Diktat überholt hat:
+    /// „1 Diktat wartet · Einfügen“. Der Knopf holt genau das gemerkte Diktat.
+    nonisolated static func waitingRescueNotice(count: Int) -> String { "\(count) Diktat wartet · Einfügen" }
+    nonisolated static func waitingRescueParts(count: Int) -> (label: String, action: String) {
+        ("\(count) Diktat wartet", "Einfügen")
+    }
+
+    private func showWaitingRescue() {
+        waitingRescueIDs = waitingRescueIDs.filter { rescueBuffer.item(id: $0) != nil }
+        guard let target = waitingRescueIDs.last else { return }
+        let parts = Self.waitingRescueParts(count: waitingRescueIDs.count)
+        hud.model.onAction = { [weak self] in
+            guard let self else { return }
+            self.hud.model.onAction = nil
+            self.waitingRescueIDs.removeAll { $0 == target }
+            guard let item = self.rescueBuffer.item(id: target) else { return }
+            if item.reason.copyOnly {
+                self.handleRecovery(self.rescueBuffer.copySaved(id: target, copy: self.delivery.copy))
+            } else {
+                self.insertRescued(item)
+            }
+        }
+        hud.show(.decided(label: parts.label, action: parts.action), hideAfter: 6)
     }
 
     private func recoverDictation(buttonID: UUID? = nil) {
@@ -1910,6 +2150,16 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private var rescueInProgress = false
 
+    /// Karte im Verlauf: Einfügen bzw. Kopieren des gewählten Puffer-Eintrags (auch nach einem Wechsel des Kurzbefehls)
+    private func insertRescuedFromHistory(_ id: UUID) {
+        guard let item = rescueBuffer.item(id: id), !item.reason.copyOnly else { return }
+        insertRescued(item)
+    }
+
+    private func copyRescuedFromHistory(_ id: UUID) {
+        handleRecovery(rescueBuffer.copySaved(id: id, copy: delivery.copy))
+    }
+
     private func insertRescued(_ item: RescueBuffer.Item) {
         guard !rescueInProgress else { return }
         if ContextCapture.secureNow() { hud.show(.message("Passwortfeld, nicht eingefügt"), hideAfter: 2); return }
@@ -1919,20 +2169,24 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         Task {
             defer { rescueInProgress = false }
             if wasActive { try? await Task.sleep(for: .milliseconds(250)) }
-            guard rescueBuffer.current()?.id == item.id, !ContextCapture.secureNow() else { return }
+            guard rescueBuffer.item(id: item.id) != nil, !ContextCapture.secureNow() else { return }
             let r = await delivery.paste(item.text, isPrivate: item.isPrivate)
-            guard rescueBuffer.current()?.id == item.id else { return }
+            guard rescueBuffer.item(id: item.id) != nil else { return }
             switch r {
             case .pasted:
-                _ = rescueBuffer.take()
+                _ = rescueBuffer.take(id: item.id)
                 if !item.isPrivate { lastPasted = item.text }
-                hud.show(.done(ms: 0), hideAfter: 1.05)
+                hud.show(.done(ms: 0), hideAfter: HUDController.successHold)
+            case .sentUnconfirmed:
+                // ⌘V gesendet, nur nicht per AX lesbar: ruhig abschließen, Text bleibt still im Puffer
+                rescueBuffer.updateReason(id: item.id, to: .notDelivered)
+                hud.show(.done(ms: 0), hideAfter: HUDController.successHold)
             case .notDelivered, .clipboardChanged, .privateCopyRequired:
                 guard let reason = r.rescueReason else { return }
                 rescueBuffer.updateReason(id: item.id, to: reason)
                 showRescued(reason)
             case .clipboardOnly:
-                _ = rescueBuffer.take()
+                _ = rescueBuffer.take(id: item.id)
                 hud.show(.clipboard, hideAfter: 1.2)
             }
         }
@@ -1953,23 +2207,37 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return nil
     }
 
-    /// 1-Klick-Rücknahme: den eben eingefügten Text exakt ersetzen (nur, wenn er noch unverändert am Cursor steht).
+    /// 1-Klick-Rücknahme: den eben eingefügten Text exakt ersetzen (nur mit positivem Einfügebeleg, dass er noch
+    /// unverändert an derselben Stelle steht). Sonst nichts ersetzen und sicheres Kopieren anbieten.
     private func revert(_ out: DictationOutcome, to replacement: String, done: String) {
         hud.model.onAction = nil
         let isPrivate = out.privacy != nil
         let delivery = delivery
         var quiet = delivery
         quiet.keepInClipboard = false   // eingefügt wird oft nur das fehlende Ende
-        Task { [quiet] in
-            let ok = await TextReplacer.replaceJustInserted(out.text, with: replacement, app: out.insertedApp) { text in
+        Task { [quiet, weak self] in
+            let ok = await TextReplacer.replaceJustInserted(out.text, with: replacement, app: out.insertedApp,
+                                                            proof: out.insertionProof) { text in
                 await quiet.paste(text, isPrivate: isPrivate, verify: false)
             }
-            if ok, !isPrivate { lastPasted = replacement }
-            hud.show(ok ? .info(done) : .message("Text wurde geändert, nichts ersetzt"), hideAfter: ok ? 1.2 : 2.5)
-            guard ok, !isPrivate else { return }
-            // Electron liest ⌘V verzögert: erst danach liegt der ganze Text wie eingestellt in der Zwischenablage
-            try? await Task.sleep(for: .milliseconds(Paster.restoreDelay(setting: settings.restoreDelayMs, app: FrontApp.current()) + 50))
-            delivery.keep(replacement)
+            guard let self else { return }
+            if ok {
+                if !isPrivate { lastPasted = replacement }
+                hud.show(.info(done), hideAfter: 1.2)
+                guard !isPrivate else { return }
+                // Electron liest ⌘V verzögert: erst danach liegt der ganze Text wie eingestellt in der Zwischenablage
+                try? await Task.sleep(for: .milliseconds(Paster.restoreDelay(setting: settings.restoreDelayMs, app: FrontApp.current()) + 50))
+                delivery.keep(replacement)
+            } else {
+                let copyDelivery = delivery
+                hud.model.onAction = { [weak self] in
+                    let copied = copyDelivery.copy(replacement, isPrivate)
+                    self?.hud.model.onAction = nil
+                    self?.hud.show(.info(copied ? (isPrivate ? "Privat kopiert für 30 Sekunden" : "Kopiert. Noch nicht eingefügt.")
+                                                 : "Kopieren fehlgeschlagen"), hideAfter: 2.5)
+                }
+                hud.show(.decided(label: "Text geändert, nichts ersetzt", action: "Kopieren"), hideAfter: 5)
+            }
         }
     }
 
@@ -1977,34 +2245,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func showT3Recording() {
         guard let run = t3Run else { return }
-        let saved = run.completedFrames.count
-        let activeNum = saved + 1
-        let label: String
-        // T13: Modus als Glyphe (Präfix), Bilder als Wort, kein Emoji, keine Punktkette; ⌘ erklärt die Legende
-        let shots = AppShotChipMode.shots(saved + (run.shotTask != nil ? 1 : 0))
-        if run.clipboardMode {
-            if drawOverlay.isActive && drawOverlay.drawPaused {
-                label = AppShotChipMode.label(.free, saved > 0 ? "Frei bedienen, \(AppShotChipMode.shots(saved))" : "Frei bedienen")
-            } else if drawOverlay.isActive {
-                label = AppShotChipMode.label(.draw, "Bild \(activeNum)")
-            } else if saved > 0 {
-                label = "App-Shot, \(shots)"
-            } else {
-                label = "App-Shot"
-            }
-        } else {
-            let base = run.target.shortTitle
-            if drawOverlay.isActive && drawOverlay.drawPaused {
-                label = AppShotChipMode.label(.free, saved > 0 ? "\(base), \(AppShotChipMode.shots(saved))" : base)
-            } else if drawOverlay.isActive {
-                label = AppShotChipMode.label(.draw, "\(base), Bild \(activeNum)")
-            } else if saved > 0 {
-                label = "\(base), \(shots)"
-            } else {
-                label = base
-            }
-        }
-        hud.show(.recordingT3(target: label, withScreenshot: run.shotArmed, screenPermMissing: run.permMissing))
+        let shots = run.shots, base = run.clipboardMode ? "" : run.target.shortTitle
+        hud.show(.recordingT3(target: shots.pillTarget(base), withScreenshot: shots.count > 0, screenPermMissing: shots.denied),
+                 sessionID: session?.id ?? sessionCounter)
+        shotStrip.update(shots, beside: hud.pillScreenRect, on: hud.pillScreen, legend: hud.model.appShotLegend)
     }
 
     private var t3Recording: Bool { recordingActive && session?.t3 == true && t3Run != nil }
@@ -2016,191 +2260,6 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         UserDefaults.standard.set(run.target.id, forKey: T3Bridge.lastThreadKey)
         t3Run = run
         showT3Recording()
-    }
-
-    /// S oder Klick auf die Kamera: Bildschirmfoto an (sofort aufnehmen) / aus (alle Bilder verwerfen).
-    private func toggleT3Screenshot() {
-        guard t3Recording, let run = t3Run else { return }
-        if run.shotArmed {
-            run.allShotTasks.forEach(discardT3Shot)
-            t3Run?.carriedBlurRects += run.completedFrames.flatMap(\.drawing.blurRects)
-            t3Run?.completedFrames = []
-            t3Run?.shotArmed = false
-            t3Run?.shotTask = nil
-        } else {
-            armT3Screenshot()
-        }
-        showT3Recording()
-    }
-
-    /// Ohne Freigabe bleibt der App-Shot beim Text. Die Pille bietet danach „Bildschirm freigeben“ an.
-    private func armT3Screenshot() {
-        guard t3Run != nil, t3Run?.frameCaptureInFlight == false else { return }
-        guard !appShotBlocked(t3Run) else { flashT3Hint("Ausgeschlossene App, kein Bild"); return }
-        guard CGPreflightScreenCaptureAccess() else {
-            t3Run?.permMissing = true
-            t3Run?.shotArmed = false
-            flashT3Hint("Ohne Bild, Freigabe fehlt")
-            return
-        }
-        snapT3Shot()
-    }
-
-    /// Neues Foto als aktuelles Bild. Die Bezugsfläche wird jedes Mal frisch gelesen (anderes Fenster, anderer Monitor),
-    /// sonst säßen Markierungen und Blur daneben. Ist das Zeichen-Overlay offen, verschwindet es für die Aufnahme.
-    private func snapT3Shot(done: (@MainActor () -> Void)? = nil) {
-        guard let run = t3Run else { return }
-        guard !appShotBlocked(run) else {   // letzte Sperre vor jedem Bildschirmfoto
-            if drawOverlay.isActive { drawOverlay.setHiddenTemporarily(false) }
-            flashT3Hint("Ausgeschlossene App, kein Bild")
-            return
-        }
-        let front = FrontApp.current()
-        let rect = T3Bridge.activeDisplayRect()
-        let window = settings.t3ShotScope == .window && !T3Bridge.isT3App(front?.bundleID)
-            ? ContextCapture.frontWindowInfo(pid: front?.pid) : nil
-        let winID = window?.id
-        let fallback = ShotFallback()
-        let hideOverlay = drawOverlay.isActive
-        let wasVisible = hideOverlay && !drawOverlay.drawPaused
-        if hideOverlay { drawOverlay.setHiddenTemporarily(true) }
-        let task = Task.detached(priority: .userInitiated) {
-            if wasVisible { try? await Task.sleep(for: .milliseconds(25)) }   // Fenster-Server: Overlay/Rahmen wirklich weg
-            return await T3Bridge.capture(rect: rect, windowID: winID, onWindowFallback: { fallback.mark() })
-        }
-        t3Run?.windowID = winID
-        t3Run?.windowBounds = window?.bounds
-        t3Run?.displayRect = rect
-        t3Run?.targetPID = front?.pid ?? t3Run?.targetPID
-        if !run.completedFrames.isEmpty || hideOverlay { t3Run?.mouseCG = ContextCapture.currentMouseCGPoint() }
-        t3Run?.shotFallback = fallback
-        t3Run?.permMissing = false
-        t3Run?.shotArmed = true
-        t3Run?.shotTask = task
-        t3Run?.frameCaptureInFlight = hideOverlay
-        // `sessionCounter` statt `session?.id`: das erste Foto entsteht, bevor die Sitzung gesetzt ist
-        let id = sessionCounter
-        Task { [weak self] in
-            let r = await task.value
-            guard let self, self.sessionCounter == id, self.t3Run != nil else { return }   // Aufnahme schon vorbei
-            if hideOverlay {
-                self.drawOverlay.activeFrameBounds = window?.bounds ?? rect
-                self.drawOverlay.setHiddenTemporarily(false)
-                self.t3Run?.frameCaptureInFlight = false
-            }
-            guard self.t3Run?.shotTask == task else { return }
-            switch r {
-            case .saved:
-                done?()
-                return
-            case .screenRecordingDenied:
-                self.t3Run?.permMissing = true
-                self.flashT3Hint("Ohne Bild, Freigabe fehlt")
-            case .failed(let e):
-                NSLog("Tell: Bildschirmfoto fehlgeschlagen: %@", e)
-                self.flashT3Hint("Bildschirmfoto fehlgeschlagen, ohne Bild")
-            }
-            self.t3Run?.shotArmed = false
-            self.t3Run?.shotTask = nil
-            self.showT3Recording()
-        }
-    }
-
-    /// Leertaste: aktuelles Bild samt Zeichnung abschließen und das nächste knipsen (Vorher/Nachher, höchstens 4).
-    private func captureT3Frame() {
-        guard t3Recording, let run = t3Run, let s = session, !run.frameCaptureInFlight else { return }
-        // frisch prüfen: nach dem Durchklicken kann jetzt ein Passwortfeld vorne sein
-        guard !s.ctx.secure, !ContextCapture.secureNow() else { flashT3Hint("Passwortfeld, kein Bild"); return }
-        guard !appShotBlocked(run) else { flashT3Hint("Ausgeschlossene App, kein Bild"); return }
-        guard run.completedFrames.count < AppShotPipeline.maxFrames - 1 else {
-            flashT3Hint("Höchstens \(AppShotPipeline.maxFrames) Frames")
-            return
-        }
-        guard CGPreflightScreenCaptureAccess() else { armT3Screenshot(); showT3Recording(); return }
-        if let current = run.shotTask {
-            t3Run?.completedFrames.append(FrameCapture(
-                shotTask: current, bounds: run.windowBounds ?? run.displayRect, fallbackBounds: run.displayRect,
-                fallback: run.shotFallback, drawing: drawOverlay.drawing, mouseCG: run.mouseCG))
-            drawOverlay.clear()
-        }   // ohne aktuelles Foto (Bild war aus): dies wird das erste, die Zeichnung bleibt
-        let number = (t3Run?.completedFrames.count ?? 0) + 1
-        let next = drawOverlay.isActive ? "Weiter zeichnen oder Enter" : "Weiter oder Enter"
-        snapT3Shot { [weak self] in
-            self?.flashT3Hint("Frame \(number) geknipst, \(next)")
-            self?.showT3Recording()
-        }
-    }
-
-    private func toggleT3Blur() {
-        guard t3Recording, drawOverlay.isActive else { return }
-        drawOverlay.blurMode.toggle()
-        flashT3Hint(drawOverlay.blurMode ? "Blur-Modus an (⌥/B)" : "Stift-Modus")
-    }
-
-    private func toggleT3DrawPause() {
-        guard t3Recording, drawOverlay.isActive else { return }
-        drawOverlay.drawPaused.toggle()
-        t3Run?.scrollModeEnteredAt = drawOverlay.drawPaused ? Date() : nil
-        showT3Recording()
-        flashT3Hint(drawOverlay.drawPaused ? "Scrollen/Klicken aktiv (⌘ = zeichnen)" : "Live-Stift aktiv")
-    }
-
-    /// 1× kurz ⌘ tippen (Lucas Multi-Frame- & Scroll-Flow):
-    /// - Im Zeichen-Modus: friert das aktuelle Bild inkl. Zeichnung als Frame ein, leert den Stift, blendet Overlay/Rahmen aus
-    ///   (`orderOut`) → App ist 100 % frei klick- und scrollbar.
-    /// - Im App-Bedien-Modus: knipst den neuen Bildschirmausschnitt, holt Overlay + roten Rahmen sofort wieder vor (`orderFrontRegardless`)
-    ///   → erster Mauszug zeichnet direkt auf Bild 2/3/4.
-    private func handleT3CommandTap() {
-        guard t3Recording, let run = t3Run, let s = session, !run.frameCaptureInFlight else { return }
-        guard drawOverlay.isActive else { captureT3Frame(); return }
-        if !drawOverlay.drawPaused {
-            guard !s.ctx.secure, !ContextCapture.secureNow() else { flashT3Hint("Passwortfeld, kein Bild"); return }
-            if let current = run.shotTask, run.completedFrames.count < AppShotPipeline.maxFrames {
-                t3Run?.completedFrames.append(FrameCapture(
-                    shotTask: current, bounds: run.windowBounds ?? run.displayRect, fallbackBounds: run.displayRect,
-                    fallback: run.shotFallback, drawing: drawOverlay.drawing, mouseCG: run.mouseCG))
-                drawOverlay.clear()
-                t3Run?.shotTask = nil
-            }
-            drawOverlay.drawPaused = true
-            t3Run?.scrollModeEnteredAt = Date()
-            hud.model.t3Hint = nil
-            showT3Recording()
-        } else {
-            guard !s.ctx.secure, !ContextCapture.secureNow() else { flashT3Hint("Passwortfeld, kein Bild"); return }
-            guard !appShotBlocked(run) else { flashT3Hint("Ausgeschlossene App, kein Bild"); return }
-            guard run.completedFrames.count < AppShotPipeline.maxFrames else {
-                flashT3Hint("Höchstens \(AppShotPipeline.maxFrames) Bilder")
-                return
-            }
-            guard CGPreflightScreenCaptureAccess() else { armT3Screenshot(); showT3Recording(); return }
-            // Ohne Flackern: erst für screencapture verborgen lassen, dann Zeichen-Modus scharfschalten;
-            // nach ~80 ms erscheint der rote Rahmen exakt einmal ums neue Zielfenster.
-            drawOverlay.setHiddenTemporarily(true)
-            drawOverlay.drawPaused = false
-            t3Run?.scrollModeEnteredAt = nil
-            hud.model.t3Hint = nil
-            snapT3Shot { [weak self] in
-                self?.showT3Recording()
-            }
-        }
-    }
-
-    /// Gleich beim Ziehen mitlesen, was unter der neuen Schwärzung steht (das Overlay liegt noch darüber,
-    /// darum gezielt in der App des Fensters darunter).
-    private func readBlurredText(_ rect: CGRect) {
-        guard t3Recording, session?.ctx.secure == false, !appShotBlocked(t3Run) else { return }
-        let pid = ContextCapture.windowOwnerPID(at: CGPoint(x: rect.midX, y: rect.midY))
-            ?? NSWorkspace.shared.frontmostApplication?.processIdentifier
-        guard let pid, !settings.isExcluded(NSRunningApplication(processIdentifier: pid)?.bundleIdentifier) else { return }
-        t3Run?.blurReads.append((rect, Task.detached(priority: .userInitiated) {
-            ContextCapture.captureTextsInRects([rect], pid: pid)
-        }))
-    }
-
-    private func discardT3Shot(_ task: Task<T3Bridge.ShotResult, Never>?) {
-        guard let task else { return }
-        Task.detached { if case .saved(let url) = await task.value { try? FileManager.default.removeItem(at: url) } }
     }
 
     private func flashT3Hint(_ text: String) {
@@ -2225,9 +2284,15 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let keepInClipboard = settings.keepInClipboard
         let toLastAgent = !state.deviceSync.deviceOnly && settings.appShotToLastAgent && delivery == .clipboard
         let richContext = settings.t3RichContext
-        let drawCursor = settings.t3CursorMarker
-        let autoZoom = settings.t3AutoZoom
-        hud.show(delivery == .clipboard ? .processing(mode: .default) : .sendingT3(target: target.shortTitle, inComposer: delivery == .composer))
+        let current: @MainActor () -> Bool = { [weak self, id = s.id] in
+            guard let self else { return false }
+            return Self.isCurrentSession(id: id, recordingActive: self.recordingActive, sessionCounter: self.sessionCounter)
+        }
+        @MainActor func showIfCurrent(_ phase: HUDPhase, hideAfter: TimeInterval? = nil) {
+            guard current() else { return }
+            hud.show(phase, hideAfter: hideAfter)
+        }
+        showIfCurrent(delivery == .clipboard ? .processing(mode: .default) : .sendingT3(target: target.shortTitle, inComposer: delivery == .composer))
         // ohne Cursor-Text (nichts an einen Satz anpassen): der Text geht nie ins Feld vorne. Das Passwortfeld-Merkmal
         // der Sitzung bleibt: dann weder Verlauf noch WAV, der Text landet im flüchtigen Rettungs-Puffer.
         var pctx = DictationContext(bundleID: s.ctx.bundleID, appName: s.ctx.appName)
@@ -2235,7 +2300,6 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // `.chat`: Ein App-Shot ist eine Chat-Nachricht (T3 steht in der Modus-Tabelle als `.code`, was „Energie & Dehnung“
         // abschalten würde). Am Text ändert der Modus im Roh-Modus sonst nichts.
         let protectedShot = s.deviceOnly || state.deviceSync.deviceOnly || DeviceHistory.protected(recording)
-        let recording = protectRecordingIfNeeded(recording, deviceOnly: protectedShot)
         let req = DictationRequest(mode: .chat, app: s.app, ctx: pctx, terms: s.terms, rawMode: true, rewrite: false,
                                    boostTerms: s.boostTerms, sendEnter: false, recording: recording,
                                    expressiveVoice: settings.expressiveVoice,
@@ -2250,102 +2314,83 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // Secure Input und ausgeschlossene Apps gelten wie beim Diktat (`makePipeline`): ein privater App-Shot speichert
         // weder Text noch WAV. Zugestellt wird er trotzdem über den eigenen T3-Weg (Inkognito heißt: nichts speichern).
         pipeline.pastePrivately = nil
-        let ctx = s.ctx
-        let captured = run.capturedFrames
-        // Bilder sofort fertigstellen (parallel zur Erkennung): so verschwinden unverpixelte Pixel auch dann von der
-        // Platte, wenn die Erkennung scheitert und nie eingefügt wird.
-        let shots = Task.detached(priority: .userInitiated) { () -> AppShotPipeline.Output in
-            var frames: [AppShotPipeline.Frame] = []
-            for frame in captured {
-                guard case .saved(let url) = await frame.shotTask.value else { continue }
-                if ctx.secure {   // Passwortfeld/Secure Input: kein Bildschirmfoto mitschicken
-                    try? FileManager.default.removeItem(at: url)
-                    continue
-                }
-                frames.append(AppShotPipeline.Frame(url: url, bounds: frame.fallback.used ? frame.fallbackBounds : frame.bounds,
-                                                    drawing: frame.drawing, mouseCG: frame.mouseCG))
-            }
-            return AppShotPipeline.process(frames: frames, autoZoom: autoZoom, drawCursor: drawCursor)
-        }
+        pipeline.onStatus = { [weak self] text in if current() { self?.hud.show(.working(text)) } }
         let box = T3SendBox()
+        box.words = streamed.map { $0.words.map { .init(text: $0.text, start: $0.t) } } ?? []
+        pipeline.onRecognized = { o in
+            if box.words.isEmpty { box.words = AppShotReferences.words(pieces: o.pieces, times: o.tokens.map { ($0.start, $0.end) }) }
+        }
+        // Schon jetzt einsammeln, neben der Spracherkennung: der fertige Text soll nicht noch auf Bilder oder Kontext warten
+        let collecting = Task { [drawing = run.result] in await AppShotMessage.collect(await drawing?.value ?? AppShotResult(), graceMs: 600) }
         pipeline.paste = { text in
-            let images = await shots.value
             if protectedShot || self.state.deviceSync.deviceOnly {
-                AppShotPipeline.discard(images)
                 Paster.copyOnly(text, concealed: true)
                 return .clipboardOnly
             }
-            let shotURL = images.imageURL
-            let pngData = images.pngData
-            let packetURL = richContext ? T3Bridge.writeContextPacket(context: ctx, screenshotPath: shotURL?.path,
-                                                                      extraFramePaths: images.framePaths,
-                                                                      zoomPath: images.zoomPath) : nil
-            box.shot = shotURL?.path
-
+            var got = await collecting.value
+            // Passwortfeld erst beim Nachlesen erkannt: kein Bild und kein Kontext
+            if s.ctx.secure { got = .init(result: AppShotResult(duration: got.result.duration, missingImage: "Passwortfeld")) }
+            let items = got.items, only = got.only, result = got.result
+            let words = box.words
+            let pkg = AppShotMessage.package(text: text, words: words, items: items, only: only, result: result, detail: richContext)
+            box.package = pkg
+            let files = AppShotDelivery.write(result) { [only] names, notes in
+                guard pkg.hasDocument else { return nil }
+                var items = items
+                for i in items.indices { items[i].fileNames = names[items[i].number] ?? [] }
+                let doc = AppShotMessage.document(pkg.annotated, words: words, items: items, only: only, date: Date())
+                return notes.isEmpty ? doc : doc + "\n" + notes.map { "- \($0)" }.joined(separator: "\n") + "\n"
+            }
+            let d = AppShotDelivery(pkg, files: files)
             switch delivery {
             case .clipboard:
-                // Multi-Representation Pasteboard: 1× ⌘V in T3 Code fügt Bild-Thumbnail UND Text+Kontext gleichzeitig ein!
-                // `formattedMessage` landet zusätzlich in `lastPasted` (⌃⌥V für Apps, die bei ⌘V nur das Bild nehmen).
-                let msg = T3Bridge.formatMessage(text: text, context: ctx, screenshotPath: nil, contextPacketPath: packetURL?.path)
-                box.formattedMessage = msg
-                let clipboardCount = Paster.writeAppShot(text: msg, pngData: pngData, to: NSPasteboard.general, transient: false)
                 if toLastAgent {
-                    let target = await MainActor.run { self.agentTracker.target(isAvailable: CodingAgentDelivery.isAvailable) }
-                    box.agent = await CodingAgentDelivery.deliver(to: target, text: msg, pngData: pngData,
-                                                                  clipboardCount: clipboardCount)
+                    box.agent = await d.send(to: self.agentTracker.target(isAvailable: CodingAgentDelivery.isAvailable))
+                    box.seen = d.seen
                 }
+                else { await d.copy() }
                 return .pasted
             case .directSend:
-                let msg = T3Bridge.formatMessage(text: text, context: ctx, screenshotPath: shotURL?.path, contextPacketPath: packetURL?.path)
-                let r = await T3Bridge.send(threadID: target.id, message: msg)
+                // Die t3-CLI nimmt keine Anhänge: das Dokument geht in die Nachricht, Bilder als Pfad
+                let f = await files.value
+                let r = await T3Bridge.send(threadID: target.id, message: AppShotMessage.inline(pkg, files: f.urls))
                 box.result = r
                 if r == .ok {
-                    if keepInClipboard { _ = Paster.writeAppShot(text: text, pngData: pngData, to: NSPasteboard.general, transient: false) }
+                    if keepInClipboard { await d.copy() }
                     return .pasted
                 }
-                _ = Paster.writeAppShot(text: msg, pngData: pngData, to: NSPasteboard.general, transient: false)   // nie verlieren
+                await d.copy()   // nie verlieren
                 return .clipboardOnly
             case .composer:
-                let msg = T3Bridge.formatMessage(text: text, context: ctx, screenshotPath: nil, contextPacketPath: packetURL?.path)
-                let cr = T3Bridge.openInComposer(threadID: target.id, message: msg)
+                let cr = T3Bridge.openInComposer(threadID: target.id, message: pkg.message)
                 box.composer = cr
-                switch cr {
-                case .opened:
-                    if let shotURL {
-                        let pasted = await T3Bridge.pasteImageIntoT3Composer(pngURL: shotURL, restoreText: keepInClipboard ? text : nil)
-                        box.imageAttached = pasted
-                    } else if keepInClipboard {
-                        _ = Paster.write(text, to: NSPasteboard.general, transient: false)
-                    }
-                    return .pasted
-                case .openedClipboardOnly:
-                    _ = Paster.writeAppShot(text: msg, pngData: pngData, to: NSPasteboard.general, transient: false)
-                    return .clipboardOnly
-                case .error:
-                    _ = Paster.writeAppShot(text: msg, pngData: pngData, to: NSPasteboard.general, transient: false)
-                    return .clipboardOnly
-                }
+                guard cr == .opened else { await d.copy(); return .clipboardOnly }
+                box.attached = await d.attachInT3(keep: keepInClipboard, restoreDelayMs: Paster.restoreDelay(setting: self.settings.restoreDelayMs, app: FrontApp.current()))
+                return .pasted
             }
         }
         let out = await pipeline.run(samples: samples, req, recognized: streamed.map { ($0.text, $0.tailMs) })
+        let finalRecording = await Self.resolvedRecording(req.recording, pipeline: pipeline)
         Task { [weak self] in await self?.refreshASRStatus() }
-        let images = await shots.value
         let ms = clock.ms(.inserted) ?? clock.elapsedMs
         if out.privacy == nil {
             if !protectedShot, let id = out.id, let row = DictationHistory.shared.row(id: id) {
                 try? AgentPrivacyStore().update { $0.appShots[id] = row.ts }
             }
-            if let fm = box.formattedMessage, !fm.isEmpty { lastPasted = fm }
+            if let fm = box.package?.message, !fm.isEmpty { lastPasted = fm }
             else if !out.text.isEmpty { lastPasted = out.text }
         }
+        let count = box.package?.imageCount ?? 0
         switch out.kind {
         case .pasted(.pasted):
             if delivery != .clipboard { UserDefaults.standard.set(target.id, forKey: T3Bridge.lastThreadKey) }
-            if delivery == .clipboard, case .imageOnly(let agent)? = box.agent {
-                hud.show(.info("Nur Bild an \(agent) gesendet"), hideAfter: 3.5)
+            if delivery == .clipboard, case .textOnly(let agent)? = box.agent {
+                showIfCurrent(.info("Text in \(agent), \(AppShotChipMode.shots(count)) mit ⌘V"), hideAfter: 5)
+            } else if delivery == .composer, box.attached == false {
+                showIfCurrent(.info("Text in T3 Code, \(AppShotChipMode.shots(count)) mit ⌘V"), hideAfter: 5)
             } else if delivery == .clipboard, box.agent == .clipboardChanged {
-                hud.show(.info("Zwischenablage geändert. App-Shot nicht eingefügt"), hideAfter: 3.5)
-            } else if run.permMissing, box.shot == nil {
+                showIfCurrent(.info("Zwischenablage geändert. App-Shot nicht eingefügt"), hideAfter: 3.5)
+            } else if run.shots.denied, count == 0 {
                 // Nie still ohne Bild: ruhiger Hinweis mit 1 Klick in die Freigabe (Tell steht danach in der Liste)
                 let hint = Settings.screenCaptureMissingHint(clipboard: delivery == .clipboard)
                 hud.model.onAction = { [weak self] in
@@ -2353,38 +2398,39 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     self?.hud.hide()
                     if ScreenCaptureAccess.status == .needsRelaunch { self?.relaunchApp() } else { ScreenCaptureAccess.requestAndOpenSettings() }
                 }
-                hud.show(.decided(label: hint.label, action: hint.action), hideAfter: 6)
+                showIfCurrent(.decided(label: hint.label, action: hint.action), hideAfter: 6)
+            } else if let why = box.package?.missingImage {
+                showIfCurrent(.info("Ohne Bild: \(why)"), hideAfter: 3.5)
             } else if delivery == .clipboard, case .pasted(let agent)? = box.agent {
-                hud.show(.sentT3(target: agent, withScreenshot: box.shot != nil, inComposer: true), hideAfter: DS.t3SentHold)
+                // „Eingefügt“ nur, wenn der Text im Feld steht. Sonst sagen, was sicher ist
+                if box.seen == true { showIfCurrent(.sentT3(target: agent, withScreenshot: count > 0, inComposer: true), hideAfter: DS.t3SentHold) }
+                else { showIfCurrent(.info("App-Shot an \(agent) übergeben, auch kopiert"), hideAfter: 3.5) }
             } else if delivery == .clipboard, case .clipboardOnly(let agent)? = box.agent {
-                hud.show(.info("In Zwischenablage (⌘V in \(agent))"), hideAfter: 3.5)
+                showIfCurrent(.info("In Zwischenablage (⌘V in \(agent))"), hideAfter: 3.5)
             } else if delivery == .clipboard, case .notFrontmost(let agent)? = box.agent {
-                hud.show(.message("App-Shot kopiert, \(agent) kam nicht nach vorn. ⌘V"), hideAfter: 3.5)
+                showIfCurrent(.message("App-Shot kopiert, \(agent) kam nicht nach vorn. ⌘V"), hideAfter: 3.5)
             } else if delivery == .clipboard {
-                hud.show(.copiedAppShot(withScreenshot: box.shot != nil), hideAfter: DS.t3SentHold)
+                showIfCurrent(.copiedAppShot(withScreenshot: count > 0), hideAfter: DS.t3SentHold)
             } else {
-                hud.show(.sentT3(target: target.shortTitle, withScreenshot: box.shot != nil, inComposer: delivery == .composer), hideAfter: DS.t3SentHold)
+                showIfCurrent(.sentT3(target: target.shortTitle, withScreenshot: count > 0, inComposer: delivery == .composer), hideAfter: DS.t3SentHold)
             }
-            if let r = recording { RecordingStore.markDone(r) }
+            if let r = finalRecording { RecordingStore.markDone(r) }
         case .pasted(.clipboardOnly):
             if box.composer == .openedClipboardOnly {
                 UserDefaults.standard.set(target.id, forKey: T3Bridge.lastThreadKey)
-                hud.show(.message("In T3 geöffnet, zu lang für Link. ⌘V"), hideAfter: 4)
+                showIfCurrent(.message("In T3 geöffnet, zu lang für Link. ⌘V"), hideAfter: 4)
             } else {
                 if case .error(let e) = box.result { NSLog("SuperWispr: T3 senden fehlgeschlagen: %@", e) }
                 if case .error(let e) = box.composer { NSLog("SuperWispr: T3 Composer fehlgeschlagen: %@", e) }
-                hud.show(.message("T3 nicht erreichbar, Text in Zwischenablage"), hideAfter: 4)
+                showIfCurrent(.message("T3 nicht erreichbar, Text in Zwischenablage"), hideAfter: 4)
             }
         case .rescued(let reason):
-            AppShotPipeline.discard(images)
-            showRescued(reason)
+            if current() { showRescued(reason) }
         case .nothingRecognized:
-            AppShotPipeline.discard(images)
-            hud.show(.message(out.hudMessage ?? "Nichts erkannt"), hideAfter: 2.5)
+            showIfCurrent(.message(out.hudMessage ?? "Nichts erkannt"), hideAfter: 2.5)
         default:
-            // Passwortfeld/Secure Input: Text liegt nur im flüchtigen Rettungs-Puffer, Bilder bleiben nie liegen
-            if out.privacy == .secure { AppShotPipeline.discard(images) }
-            hud.show(.message(out.hudMessage ?? (out.recordingKept ? "Aufnahme gesichert, im Menü erneut umwandeln" : "Nicht eingefügt")), hideAfter: 4)
+            // Passwortfeld/Secure Input: Text liegt nur im flüchtigen Rettungs-Puffer, Bilder werden nie geschrieben
+            showIfCurrent(.message(out.hudMessage ?? (out.recordingKept ? "Aufnahme gesichert, im Menü erneut umwandeln" : "Nicht eingefügt")), hideAfter: 4)
         }
         if case .pasted = out.kind {
             rescueBuffer.didDeliver(isPrivate: out.privacy != nil)
@@ -2422,16 +2468,23 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         let wasActive = NSApp.isActive
         if wasActive { NSApp.hide(nil) }   // Fokus zurück an die App davor, dorthin wird eingefügt
-        Task {
+        Task { [weak self] in
+            guard let self else { return }
             if wasActive { try? await Task.sleep(for: .milliseconds(250)) }
             let front = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
             var ctx = DictationContext(bundleID: front)
             ctx.secure = ContextCapture.secureNow()
-            let s = makeSession(ctx: ctx, element: nil, allowRewrite: false)
-            await queue.run {
-                await self.process(samples: pcm, s: s, recording: url, sendEnter: false, keyUp: Date(),
-                                   pipeline: self.makePipeline(), keepRecording: true)
-            }
+            let s = self.makeSession(ctx: ctx, element: nil, allowRewrite: false)
+            let recording = self.protectRecordingIfNeeded(url, deviceOnly: self.state.deviceSync.deviceOnly)
+            self.pendingDictations += 1
+            let ticket = self.pasteGate.reserve()
+            defer { self.finishPendingDictation(ticket) }
+            var pipeline = await self.makePipeline()
+            let gate = self.pasteGate
+            pipeline.waitForPasteTurn = { await gate.wait(ticket) }
+            pipeline.finishPasteTurn = { gate.release(ticket) }
+            await self.process(samples: pcm, s: s, recording: recording, sendEnter: false, keyUp: Date(),
+                               pipeline: pipeline, keepRecording: true)
         }
     }
 
@@ -2464,10 +2517,17 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         }
         let element = appSwitched ? ContextCapture.focusedElement() : (s.element ?? ContextCapture.focusedElement())
+        let sessionID = s.id
         // erst nach dem Einfügen beobachten; der Watcher sucht den eingefügten Text selbst im Feld
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
-            self?.watcher.start(element: element, pasted: pasted, valueBefore: nil, bundleID: appAtPaste)
+            guard let self, Self.autoLearnSessionIsCurrent(scheduled: sessionID, current: self.sessionCounter) else { return }
+            self.watcher.isSessionCurrent = { [weak self] id in self?.sessionCounter == id }
+            self.watcher.start(element: element, pasted: pasted, valueBefore: nil, bundleID: appAtPaste, sessionID: sessionID)
         }
+    }
+
+    nonisolated static func autoLearnSessionIsCurrent(scheduled: Int, current: Int) -> Bool {
+        scheduled == current
     }
 
     private func repasteLast() {
@@ -2483,8 +2543,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if wasActive { try? await Task.sleep(for: .milliseconds(250)) }
             let r = await delivery.paste(text, isPrivate: settings.incognitoMode)
             switch r {
-            case .pasted: hud.show(.done(ms: 0), hideAfter: 1.05)
+            case .pasted: hud.show(.done(ms: 0), hideAfter: HUDController.successHold)
             case .clipboardOnly: hud.show(.clipboard, hideAfter: 1.2)
+            case .sentUnconfirmed:
+                // ⌘V gesendet, nur nicht per AX lesbar: still sichern, ruhige Erfolgs-Pille
+                rescueBuffer.keep(text, isPrivate: settings.incognitoMode, reason: .notDelivered)
+                rescueBuffer.didDeliver(isPrivate: settings.incognitoMode)
+                hud.show(.done(ms: 0), hideAfter: HUDController.successHold)
             case .notDelivered, .clipboardChanged, .privateCopyRequired:
                 guard let reason = r.rescueReason else { return }
                 rescueBuffer.keep(text, isPrivate: settings.incognitoMode, reason: reason)
@@ -2553,7 +2618,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             state.statusNote = nil
         } catch {
             state.sttReady = false
-            state.statusNote = "Sprachmodell nicht geladen – Internetverbindung prüfen, neuer Versuch in einer Minute: \(error.localizedDescription)"
+            state.statusNote = "Sprachmodell nicht geladen. Internetverbindung prüfen, neuer Versuch in einer Minute."
             NSLog("SuperWispr: LocalSTT fehlgeschlagen: %@", error.localizedDescription)
             state.modelsInternal = SuperWisprHome.isInternal(SuperWisprHome.asrModelDir)
         }
@@ -2658,11 +2723,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         for item in items {
             guard !settings.incognitoMode, !settings.isExcluded(item.app) else { continue }
             guard let pcm = try? WavReader.read16kMono(item.url.path), !pcm.isEmpty else { continue }
-            let floats = LocalSTT.floats(pcm)
-            if SpeechGate.enabled, SpeechGate.pre(floats) != nil {
+            if SpeechGate.enabled, SpeechGate.pre(pcm) != nil {
                 RecordingStore.markDone(item.url)
                 continue
             }
+            let floats = LocalSTT.floats(pcm)
             guard let output = try? await LocalSTT.shared.transcribe(samples: floats) else { continue }
             guard !settings.incognitoMode, !settings.isExcluded(item.app) else { continue }
             let raw = StreamCut.collapseRepetitionLoops(output.text).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2789,22 +2854,15 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 }
 
-/// Vom Aufnahme-Thread gesetzt: Statt des Fensters wurde der ganze Bildschirm fotografiert.
-private final class ShotFallback: @unchecked Sendable {
-    private let lock = NSLock()
-    private var flag = false
-    func mark() { lock.withLock { flag = true } }
-    var used: Bool { lock.withLock { flag } }
-}
-
 /// Ergebnis des T3-Sendens / Composer-Öffnens aus dem Einfüge-Schritt der Pipeline
 @MainActor
 private final class T3SendBox {
     var result: T3Bridge.SendResult?
     var composer: T3Bridge.ComposerResult?
-    var shot: String?
-    var formattedMessage: String?
-    var imageAttached = false
+    var package: AppShotPackage?
+    var words: [AppShotReferences.Word] = []
+    var attached: Bool?
+    var seen: Bool?
     /// D-011: Ergebnis der Zustellung an den letzten Coding-Agent (nil = aus oder nicht versucht)
     var agent: CodingAgentDelivery.Outcome?
 }

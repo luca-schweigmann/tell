@@ -36,6 +36,19 @@ SOFTWARE.
 
 ---
 
+## Hex cleanup tagger (Core ML)
+
+The bundled `HEXMobile/CleanupTagger/HexCleanupTagger.mlpackage` is the unmodified
+Hex v1 cleanup tagger distribution, used with the existing WordPiece vocabulary and
+reference parity fixtures. It is embedded once in the main app bundle and loaded there; the
+keyboard extension does not carry it. Source: [Hex ios-model-cleanup-tagger-1 release](https://github.com/anomalyco/hex/releases/tag/ios-model-cleanup-tagger-1),
+asset `HexCleanupTagger-1.mlpackage.zip`, SHA-256
+`dd681dfddaa3902a5f359056a60f94917651cc10134e465cc3063847002d52fc`.
+The pinned package is included so a fresh Tell checkout can build and run the
+cleanup model without a network-dependent build step.
+
+---
+
 ## Language Data & Typing Models
 
 - **Google Books Ngram data** (v3, 2020, Google) — Creative Commons Attribution 3.0 (CC BY 3.0).
@@ -48,9 +61,18 @@ SOFTWARE.
 
 ## FluidAudio
 
-- **FluidAudio** (https://github.com/FluidInference/FluidAudio, pinned at `0.18.3`) provides the
-  Core ML runtime and model downloader used for optional on-device Parakeet transcription.
+- **FluidAudio** (https://github.com/FluidInference/FluidAudio, pinned at `0.18.6`) provides the
+  Core ML runtime and model downloader used for optional on-device Parakeet and Cohere transcription.
 - Licensed under the **Apache License, Version 2.0** (https://www.apache.org/licenses/LICENSE-2.0).
+
+---
+
+## Cohere Transcribe 2.0 Nano
+
+- **Cohere Transcribe 2.0 Nano** by Cohere Labs
+  (https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano), Core ML conversion by
+  FluidInference (revision `98f452a`), is optionally downloaded on demand and run on device under
+  the **Apache License, Version 2.0** (https://www.apache.org/licenses/LICENSE-2.0).
 
 ---
 

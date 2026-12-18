@@ -168,18 +168,34 @@ pub fn run(layout: &Layout, json_out: bool) -> (i32, String) {
         list_mics().and_then(|m| if m.is_empty() { Err("kein Mikrofon".into()) } else { Ok(m.iter().map(|d| format!("{}{}", d.name, if d.bluetooth { " (Bluetooth)" } else { "" })).collect::<Vec<_>>().join("; ")) }),
     );
     let model_dir = paths::model_dir(layout, &config.string("model-dir"), &config.string("model"), &|p| p.exists());
+    let model_label = std::fs::read_to_string(model_dir.join("NOTICE.txt"))
+        .ok()
+        .filter(|t| t.contains("Parakeet Ultra"))
+        .map(|_| "Parakeet Ultra")
+        .unwrap_or("Parakeet");
     add(
         &mut checks,
         "model",
         false,
-        if tell_core::asr::model_complete(&model_dir) { Ok(model_dir.display().to_string()) } else { Err(format!("fehlt oder unvollständig: {}", model_dir.display())) },
+        if tell_core::asr::model_complete(&model_dir) {
+            Ok(format!("{model_label} ({})", model_dir.display()))
+        } else {
+            Err(format!("fehlt oder unvollständig: {}", model_dir.display()))
+        },
     );
     add(&mut checks, "speech_engine", false, if cfg!(feature = "sherpa") { Ok("sherpa-onnx".into()) } else { Err("dieser Build enthält keine Spracherkennung (Feature sherpa)".into()) });
     let spec = engine_spec(layout, &config);
     if spec.wants_cohere() {
         add(&mut checks, "cohere", false, spec.cohere_problem().map_or_else(|| Ok(spec.cohere_dir.display().to_string()), |why| Err(format!("Rückfall auf Parakeet: {why}"))));
     }
-    add(&mut checks, "package", false, update::installed_version().map(|v| format!("Velopack-Paket {v}")).ok_or_else(|| "läuft nicht aus einem Velopack-Paket".into()));
+    let pkg = if super::autostart::store_package() {
+        Ok(format!("Microsoft Store (MSIX) {}", env!("CARGO_PKG_VERSION")))
+    } else if let Some(v) = update::installed_version() {
+        Ok(format!("Velopack-Paket {v}"))
+    } else {
+        Err("läuft nicht aus einem Store- oder Velopack-Paket".into())
+    };
+    add(&mut checks, "package", false, pkg);
 
     // Eine übersprungene nötige Prüfung ist nicht bestanden: der Selbsttest ist dann nicht grün.
     let ok = checks.iter().all(|c| c.status == Status::Ok || !c.required);

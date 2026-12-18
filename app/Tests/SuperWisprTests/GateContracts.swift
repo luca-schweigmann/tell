@@ -93,16 +93,16 @@ enum GateContracts {
         let mac = AudioDevices.Device(id: 90, uid: "BuiltIn-UID", name: "MacBook-Mikrofon", bluetooth: false)
         let both = [rode, airpods, mac]
         let chosen = AudioDevices.resolve(preferredUID: rode.uid, devices: both, systemDefault: airpods)
-        let gone = AudioDevices.resolve(preferredUID: rode.uid, devices: [airpods, mac], systemDefault: airpods)
+        let gone = AudioDevices.resolve(preferredUID: rode.uid, devices: [airpods, mac], systemDefault: airpods, avoidBluetooth: true)
         let system = AudioDevices.resolve(preferredUID: "", devices: both, systemDefault: airpods)
         // RØDE kommt mit neuer AudioDeviceID zurück: die UID zählt
         let back = AudioDevices.resolve(preferredUID: rode.uid, devices: [airpods, AudioDevices.Device(id: 99, uid: rode.uid, name: rode.name, bluetooth: false)],
                                         systemDefault: airpods)
         let ok = chosen == .init(device: rode, fellBack: false) && chosen.overrideID == 70
-            && gone == .init(device: airpods, fellBack: true) && gone.overrideID == nil && gone.device?.bluetooth == true
+            && gone == .init(device: mac, fellBack: true, avoidedBluetooth: airpods) && gone.overrideID == 90 && gone.device?.bluetooth == false
             && system == .init(device: airpods, fellBack: false) && system.overrideID == 81
             && back.device?.id == 99 && !back.fellBack && chosen.device?.bluetooth == false
-        report("Mikrofon: gewähltes per UID, fehlt → Systemstandard (Rückfall), kommt mit neuer ID zurück; Bluetooth-Regel nach benutztem Gerät",
+        report("Mikrofon: gewähltes per UID, fehlt → Built-in statt Bluetooth (Rückfall), kommt mit neuer ID zurück; Bluetooth-Regel nach benutztem Gerät",
                ok, "gewählt \(chosen.device?.name ?? "-"), fehlt → \(gone.device?.name ?? "-"), zurück → ID \(back.device?.id ?? 0)")
 
         // 7) Umschalten nie mitten in der Aufnahme

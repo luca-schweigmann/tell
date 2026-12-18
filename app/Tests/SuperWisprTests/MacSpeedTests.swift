@@ -4,6 +4,13 @@ import Foundation
 import XCTest
 @testable import SuperWispr
 
+private final class FinalizationProbe: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+    var calls: Int { lock.withLock { count } }
+    func mark() { lock.withLock { count += 1 } }
+}
+
 final class MacSpeedTests: XCTestCase {
     func testStopSoundAndThemeDoNotWaitForPlaybackQueue() throws {
         let engine = try TellSoundEngine(offline: true)   // nie über die echte Tonausgabe
@@ -84,10 +91,10 @@ final class MacSpeedTests: XCTestCase {
     }
 
     @MainActor
-    func testRecognitionCanFinishBeforeWAVButPasteWaitsForWAVAndText() async {
+    func testRecognitionCanFinishBeforeWAVAndPasteDoesNotWaitForWAVFinalization() async {
         let rig = PipelineContracts.Rig()
         let calls = SpeedFixtures.FakeSTT()
-        let finalized = OnceFlag()
+        let finalized = FinalizationProbe()
         var pipeline = rig.pipeline(local: { try await calls.run($0, $1) })
         let clock = PhaseClock()
         let pcm = SpeedFixtures.audio([(800, true)])
@@ -96,17 +103,44 @@ final class MacSpeedTests: XCTestCase {
         XCTAssertEqual(calls.calls.count, 1)
         XCTAssertNotNil(clock.ms(.sttDone))
         XCTAssertNil(rig.store.last())
-        pipeline.recordingFinalized = { _ = finalized.claim() }
+        pipeline.recordingFinalized = { finalized.mark() }
         pipeline.paste = { text in
-            XCTAssertFalse(finalized.claim())
+            // Einfügen wartet 0 ms auf den WAV-Header-Flush; der Text liegt trotzdem schon sicher auf der Platte.
+            XCTAssertEqual(finalized.calls, 0)
             XCTAssertEqual(rig.store.last()?.text, text)
             return .pasted
+        }
+        pipeline.recordingIntact = { url in
+            XCTAssertEqual(finalized.calls, 1, "WAV-Abschluss vor `recordingIntact`")
+            return FileManager.default.fileExists(atPath: url.path)
         }
         var req = rig.req(raw: true)
         req.clock = clock
         let out = await pipeline.run(samples: pcm, req)
         XCTAssertEqual(out.kind, .pasted(.pasted))
+        XCTAssertEqual(out.recordingKept, true)
         XCTAssertEqual(calls.calls.count, 1)
+        XCTAssertEqual(finalized.calls, 1)
+    }
+
+    @MainActor
+    func testPrivateRecordingUsesResolvedURLAfterFinalization() async {
+        let rig = PipelineContracts.Rig()
+        let source = rig.recording
+        let moved = rig.dir.appendingPathComponent("protected/rec-test.wav")
+        var pipeline = rig.pipeline(local: PipelineContracts.text("Geheim"))
+        pipeline.recordingFinalized = {
+            try? FileManager.default.createDirectory(at: moved.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try? FileManager.default.moveItem(at: source, to: moved)
+        }
+        pipeline.recordingResolvedURL = { _ in moved }
+        var req = rig.req(raw: true)
+        req.incognito = true
+        let out = await pipeline.run(samples: [Int16](repeating: 0, count: 16_000), req)
+        XCTAssertEqual(out.kind, .pasted(.pasted))
+        XCTAssertFalse(out.recordingKept)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: moved.path), "private WAV wird auch am aufgelösten Pfad gelöscht")
+        XCTAssertEqual(rig.pasted, ["Geheim"])
     }
 
     func testPhaseLogRedactsNamesAndSeparatesAppShotsAndSpeculation() throws {

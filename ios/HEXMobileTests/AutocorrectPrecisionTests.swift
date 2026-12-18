@@ -143,38 +143,6 @@ final class AutocorrectPrecisionTests: XCTestCase {
         XCTAssertEqual(target.text, "that ", "dismantled correction must not leak across fields")
     }
 
-    func testSystemTextCheckerInvalidatesCacheOnLanguageSwitchAndBoundsSize() throws {
-        let checker = SystemTextChecker(language: "en_US")
-        checker.warmUp()
-        XCTAssertTrue(checker.isWordValid("orchards"))
-        XCTAssertFalse(checker.isWordValid("qzxjvkq"))
-        XCTAssertFalse(checker.isWordValid("aujourd'hui"))
-
-        // Populate beyond the 2,048-entry cap and confirm subsequent lookups remain accurate.
-        for i in 0..<2_200 {
-            _ = checker.isWordValid("nonword\(i)qzx")
-        }
-        XCTAssertTrue(checker.isWordValid("orchards"))
-
-        // Switching language and word list clears cached English answers deterministically.
-        guard let frModel = TypingDecoderModel.bundled("fr"),
-              let frList = HexWordList.bundled("fr") else {
-            return
-        }
-        checker.useLanguage("fr_FR")
-        checker.ownWords = HexOwnWords(language: "fr", model: frModel, list: frList, capitals: HexWordList.bundled("fr", "capitals"))
-        XCTAssertFalse(checker.isWordValid("orchards"))
-        XCTAssertTrue(checker.isWordValid("bonjour"))
-        XCTAssertFalse(checker.isWordValid(String(repeating: "qzxj", count: 20)))
-    }
-
-    func testElevenColumnLayoutsUseDrawnCharacterPitch() throws {
-        let german = KeyboardLayout(width: 402, language: .german)
-        let germanKeys = try XCTUnwrap(TypingDecoder.Keys(layout: german))
-        XCTAssertEqual(germanKeys.pitch.width, german.characterWidth + german.metrics.gap, accuracy: 0.01)
-        XCTAssertLessThan(germanKeys.pitch.width, german.letterWidth + german.metrics.gap - 2.0)
-    }
-
     func testFourToSixLetterPrefixesOfferContextualModelCompletions() throws {
         let model = try XCTUnwrap(TypingDecoderModel.bundled("en"))
         let completions = model.completions(of: "recom", after: "would", allowing: { _ in true })

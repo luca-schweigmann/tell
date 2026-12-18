@@ -12,6 +12,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 pub enum Checked {
     /// Tell läuft nicht aus einem Velopack-Paket (z. B. direkt aus `target\`)
     NotPackaged,
+    /// Aus dem Microsoft Store: dort kommen die Updates her, Tell lädt nie selbst eines
+    Store,
     UpToDate(String),
     /// Diese Version liegt bereit und wird beim nächsten Start eingespielt
     Downloaded(String),
@@ -26,6 +28,7 @@ pub enum State {
     Downloaded(String),
     UpToDate(String),
     NotPackaged,
+    Store,
     /// Kurzer, bereinigter Hinweis für die Oberfläche (siehe `sanitize_detail`)
     Error(String),
 }
@@ -42,6 +45,7 @@ impl State {
             State::Downloaded(v) => json!({"state": "downloaded", "version": v}),
             State::UpToDate(v) => json!({"state": "upToDate", "version": v}),
             State::NotPackaged => json!({"state": "notPackaged"}),
+            State::Store => json!({"state": "store"}),
             State::Error(detail) => json!({"state": "error", "detail": detail}),
         }
     }
@@ -86,6 +90,10 @@ impl UpdateJob {
     pub fn new() -> Self {
         Self::default()
     }
+    /// Fassung aus dem Microsoft Store: der Stand steht ohne Suche fest
+    pub fn store() -> Self {
+        Self { state: std::sync::Arc::new(std::sync::Mutex::new(State::Store)) }
+    }
     pub fn state(&self) -> State {
         lock(&self.state).clone()
     }
@@ -111,6 +119,7 @@ impl UpdateJob {
             let outcome = catch_unwind(AssertUnwindSafe(|| run(&reporter))).unwrap_or_else(|_| Err("Interner Fehler bei der Update-Suche".into()));
             *lock(&shared) = match outcome {
                 Ok(Checked::NotPackaged) => State::NotPackaged,
+                Ok(Checked::Store) => State::Store,
                 Ok(Checked::UpToDate(v)) => State::UpToDate(v),
                 Ok(Checked::Downloaded(v)) => State::Downloaded(v),
                 Err(e) => State::Error(sanitize_detail(&e)),

@@ -1,6 +1,6 @@
 [package]
 name = "tell-core"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Plattformübergreifender Kern von Tell (Nachbearbeitung, Glossar/Snippets, SafeRecorder, Agent-CLI) für Linux und Windows"
 publish = false
@@ -18,7 +18,7 @@ default = []
 # Parakeet TDT 0.6B v3 INT8 über sherpa-onnx (k2-fsa). Braucht die native Bibliothek; Default-Build/Tests nicht.
 sherpa = ["dep:sherpa-onnx"]
 # Cohere Transcribe 2.0 Nano (ONNX). Die ONNX Runtime wird zur Laufzeit geladen (nichts zu linken, verträgt sich mit `sherpa`).
-cohere-onnx = ["dep:ort", "dep:rustfft", "dep:tokenizers"]
+cohere-onnx = ["dep:ort", "dep:rustfft", "dep:tokenizers", "ort/directml"]
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }

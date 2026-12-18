@@ -10,6 +10,68 @@ import threading
 import time
 from collections import deque
 
+SOCKET = os.path.join(os.environ.get("XDG_RUNTIME_DIR", ""), "tell", "tell.sock")
+ICON = os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "share", "tell.png")
+BARS, BAR, GAP, TALL = 12, 2.0, 1.75, 15
+PROCESSING_GATE = 0.25
+SIGNAL_THRESHOLD = 0.04
+# Einheitliche Tell-Designsprache: Signal-Vermilion für Stimme/Pegel, Platin in Ruhe
+SIGNAL = (1.0, 0.322, 0.196)  # #FF5232
+ACTION = (0.839, 0.227, 0.141)  # #D63A24
+INK = (0.91, 0.92, 0.95)
+
+
+def loudness(rms):
+    """Pegel so, wie man ihn hört: Raumrauschen 0, normal gesprochen etwa die Hälfte"""
+    return min(1, max(0, (20 * math.log10(max(rms, 1e-6)) + 46) / 36)) ** 0.82
+
+
+def waiting_for(held, state):
+    """Wie Windows (PROCESSING_GATE): schnelle Diktate springen direkt zum Treffer, ohne Flackern"""
+    return state == "transcribing" and held >= PROCESSING_GATE
+
+
+def bar_heights(levels, waiting=False):
+    """Balkenhöhen; im Verarbeitungszustand keine eingefrorene Welle, sondern der ruhige Indikator."""
+    if waiting:
+        return None
+    return tuple(max(BAR, min(1.0, level) * TALL) for level in levels)
+
+
+def bar_color(level):
+    """Ruhe bleibt Platin, erst echtes Signal färbt den Balken in Signal-Vermilion (#FF5232)."""
+    if level <= SIGNAL_THRESHOLD:
+        return (*INK, 0.42)
+    return (*SIGNAL, min(1.0, 0.58 + 0.42 * level))
+
+
+def process_phase(held):
+    """Drei sanfte Punkte, einer je knapp 0,3 s hell; ruhige, deduplizierte Redraws."""
+    return int(max(0.0, held) * 3) % 3
+
+
+def _self_test():
+    assert loudness(0.0) == 0.0
+    assert loudness(1e-6) == 0.0
+    assert 0.9 < loudness(0.5) <= 1.0
+    rest = bar_heights([0.0] * BARS)
+    assert len(rest) == BARS and all(h == BAR for h in rest)
+    assert max(bar_heights([0.9] * BARS)) > BAR
+    assert bar_heights([0.9] * BARS, waiting=True) is None
+    assert waiting_for(0.1, "transcribing") is False
+    assert waiting_for(0.25, "transcribing") is True
+    assert waiting_for(9.0, "recording") is False
+    assert bar_color(0.0)[2] == INK[2] and bar_color(0.0)[3] < 0.5
+    hot = bar_color(0.9)
+    assert hot[:3] == SIGNAL and hot[3] > 0.8
+    assert process_phase(0.0) == 0 and process_phase(0.34) == 1 and process_phase(0.67) == 2
+    print("tell-pill self-test ok")
+
+
+if "--self-test" in sys.argv:
+    _self_test()
+    sys.exit(0)
+
 # muss vor GTK (libwayland-client) geladen sein, sonst gibt es keine Layer-Shell
 try:
     ctypes.CDLL("libgtk4-layer-shell.so.0")
@@ -24,26 +86,17 @@ except (OSError, ImportError, ValueError):
     print("Die Aufnahme-Anzeige braucht die Pakete gtk4-layer-shell und python-gobject. Diktieren geht auch ohne.", file=sys.stderr)
     sys.exit(0)
 
-SOCKET = os.path.join(os.environ.get("XDG_RUNTIME_DIR", ""), "tell", "tell.sock")
-ICON = os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "share", "tell.png")
-BARS, BAR, GAP, TALL = 18, 2.5, 2, 20
-
-# Werte aus DESIGN.md, „Floating Pill“
+# Werte aus DESIGN.md, „Floating Pill“ – 32 px, ruhige Glasfläche, Signal-Vermilion nur für Stimme
 CSS = """
 window { background: none; }
 .pill {
-  min-height: 38px; padding: 0 14px; margin: 8px 20px 24px; border-radius: 19px;
+  min-height: 32px; padding: 0 11px; margin: 8px 20px 24px; border-radius: 16px;
   background: linear-gradient(to bottom, rgba(27,29,36,.94), rgba(11,12,16,.94));
   box-shadow: inset 0 1px rgba(255,255,255,.18), 0 0 0 .5px rgba(0,0,0,.5), 0 5px 14px rgba(0,0,0,.3);
-  color: rgba(255,255,255,.92); font-size: 12px; font-weight: 500; font-feature-settings: "tnum";
+  color: rgba(255,255,255,.92); font-size: 11.5px; font-weight: 500; font-feature-settings: "tnum";
 }
 .icon { border-radius: 5px; }
 """
-
-
-def loudness(rms):
-    """Pegel so, wie man ihn hört: Raumrauschen 0, normal gesprochen etwa die Hälfte"""
-    return min(1, max(0, (20 * math.log10(max(rms, 1e-6)) + 46) / 36)) ** 0.82
 
 
 class Pill(Gtk.Application):
@@ -54,12 +107,14 @@ class Pill(Gtk.Application):
 
         self.state, self.since = "idle", 0
         self.levels = deque([0.0] * BARS, BARS)
+        # nur echte Änderungen lösen Resize/Redraw aus, nicht jedes Pegel-Update
+        self._layout, self._draw_key, self._waiting, self._phase = None, None, False, 0
         icon = Gtk.Box(css_classes=["icon"], overflow=Gtk.Overflow.HIDDEN, valign=Gtk.Align.CENTER)
-        icon.append(Gtk.Image(file=ICON, pixel_size=20))
+        icon.append(Gtk.Image(file=ICON, pixel_size=16))
         self.wave = Gtk.DrawingArea(content_width=int(BARS * (BAR + GAP)), content_height=TALL, valign=Gtk.Align.CENTER)
         self.wave.set_draw_func(self.draw)
         self.label = Gtk.Label(visible=False)
-        box = Gtk.Box(spacing=10, css_classes=["pill"])
+        box = Gtk.Box(spacing=8, css_classes=["pill"])
         for child in (icon, self.wave, self.label):
             box.append(child)
 
@@ -98,26 +153,49 @@ class Pill(Gtk.Application):
 
     def tick(self, since):
         held = time.monotonic() - self.since
-        # die meisten Diktate sind nach einer Sekunde eingefügt, dann flackert kein zweiter Zustand auf
-        waiting = self.state == "transcribing" and held >= 1
-        self.window.set_visible(self.state != "idle")
-        self.wave.set_visible(not waiting)
+        waiting = waiting_for(held, self.state)
+        window_visible = self.state != "idle"
         text = ""
         if self.state == "recording" and held >= 5:
             text = f"{int(held) // 60}:{int(held) % 60:02d}"
         elif waiting:
             text = "Wandle um …"
-        self.label.set_text(text)
-        self.label.set_visible(bool(text))
-        self.window.set_default_size(1, 1)  # wieder so schmal wie der Inhalt
-        self.wave.queue_draw()
+        label_visible = bool(text)
+        layout = (window_visible, label_visible, text)
+        if layout != self._layout:
+            self._layout = layout
+            self.window.set_visible(window_visible)
+            self.wave.set_visible(window_visible)
+            self.label.set_text(text)
+            self.label.set_visible(label_visible)
+            if window_visible:
+                self.window.set_default_size(1, 1)  # wieder so schmal wie der Inhalt
+        self._waiting = waiting
+        bars = bar_heights(self.levels, waiting)
+        phase = process_phase(held) if waiting else None
+        self._phase = phase or 0
+        draw_key = (self.state, waiting, phase, bars)
+        if draw_key != self._draw_key:
+            self._draw_key = draw_key
+            if window_visible:
+                self.wave.queue_draw()
         return since == self.since and self.state != "idle"
 
     def draw(self, _area, cr, _width, height):
+        if self._waiting:
+            # sanfter Verarbeitungs-Indikator: drei ruhige Punkte, der aktuelle in Signal-Vermilion
+            phase = self._phase
+            step = (BAR + GAP) * 4
+            for i in range(3):
+                x = (BARS * (BAR + GAP) - step * 2) / 2 + i * step
+                r = 2.0
+                cr.set_source_rgba(*(SIGNAL if i == phase else INK), 0.95 if i == phase else 0.32)
+                cr.arc(x, height / 2, r, 0, 2 * math.pi)
+                cr.fill()
+            return
         for i, level in enumerate(self.levels):
             tall = max(BAR, level * TALL)
-            # laute Spitzen in Signal-Vermilion, sonst Platin
-            cr.set_source_rgba(*((1, 0.45, 0.28) if level > 0.55 else (0.91, 0.92, 0.95)), 0.55 + 0.42 * level)
+            cr.set_source_rgba(*bar_color(level))
             x, r = i * (BAR + GAP), BAR / 2
             cr.new_sub_path()
             cr.arc(x + r, (height - tall) / 2 + r, r, math.pi, 0)

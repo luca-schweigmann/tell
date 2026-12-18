@@ -13,11 +13,11 @@ struct TellMeetingControl: ControlWidget {
     var body: some ControlWidgetConfiguration {
         StaticControlConfiguration(kind: Self.kind) {
             ControlWidgetButton(action: StartMeetingIntent()) {
-                Label("Meeting", systemImage: "record.circle")
+                Label("Meeting", systemImage: "record.circle.fill")
                 Text("Tell")
             }
         }
-        .displayName("Meeting")
-        .description("Startet sofort eine Tell-Meeting-Aufnahme – auch vom Sperrbildschirm.")
+        .displayName("Record meeting")
+        .description("Starts a Tell meeting recording with one tap, including from the Lock Screen.")
     }
 }

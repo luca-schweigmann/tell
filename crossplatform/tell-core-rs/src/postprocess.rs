@@ -465,6 +465,20 @@ pub fn process(text: &str, terms: &[String], aliases: &BTreeMap<String, String>,
     run(text, terms, aliases, screen_terms).text
 }
 
+/// Sanfte Nachbearbeitung (`style = light`): lässt gesprochene Füllwörter und Wiederholungen stehen, wendet aber
+/// gelernte Aliase, Leerraum-Aufräumen und Begriffs-Snapping an.
+pub fn run_light(text: &str, terms: &[String], aliases: &BTreeMap<String, String>, screen_terms: &[String]) -> PostprocessResult {
+    let (known, screen) = known_terms(terms, screen_terms);
+    let mut t = tidy_spaces(&apply_aliases(text, aliases));
+    let s = term_snapper::snap(&t, &known, &screen);
+    t = s.text;
+    let dotted: Vec<String> = known.iter().filter(|k| k.contains('.')).cloned().collect();
+    if !dotted.is_empty() {
+        t = snap_terms(&t, &dotted, &BTreeMap::new());
+    }
+    PostprocessResult { text: t, snapped: s.snapped, loops: 0 }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

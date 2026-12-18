@@ -41,10 +41,51 @@ nonisolated struct TellMeetingActivityAttributes: ActivityAttributes {
     static func displayStage(of state: ContentState, isStale: Bool) -> Stage {
         state.stage
     }
+
+    /// The one line the Lock Screen and the Dynamic Island show (Oracle #5 P0.7). It names the
+    /// privacy mode, never a local customer label: those stay inside the open app.
+    static func headline(of state: ContentState, isStale: Bool = false) -> String {
+        switch displayStage(of: state, isStale: isStale) {
+        case .warmReady: "Tell · Bereit"
+        case .recording: state.isLocalOnly ? "Aufnahme läuft · Nur auf diesem iPhone" : "Aufnahme läuft · Standard"
+        case .interrupted: "Aufnahme unterbrochen · Fortsetzen"
+        case .saving, .unsaved: state.statusText
+        case .saved: "Meeting gesichert"
+        }
+    }
+
+    /// The content state handed to ActivityKit. The system keeps it outside the app (Lock Screen,
+    /// Dynamic Island), so a local label such as a customer name is dropped here, always.
+    static func lockScreenState(
+        stage: Stage,
+        startedAt: Date,
+        warmExpiresAt: Date? = nil,
+        includedPreRollSeconds: Int,
+        markerCount: Int,
+        isLocalOnly: Bool,
+        statusText: String
+    ) -> ContentState {
+        ContentState(
+            stage: stage,
+            startedAt: startedAt,
+            warmExpiresAt: warmExpiresAt,
+            includedPreRollSeconds: includedPreRollSeconds,
+            markerCount: markerCount,
+            isLocalOnly: isLocalOnly,
+            localLabel: nil,
+            statusText: statusText
+        )
+    }
 }
 
 nonisolated enum TellMeetingSystemCommand: String, Codable, Sendable {
+    /// Control Center and Action Button: starts a meeting, or stops the running one.
     case startOrToggleMeeting
+    /// Home Screen widget „Aufnehmen“: starts a meeting, never stops one. A running meeting stays
+    /// as it is and Tell opens it (Oracle #5 P0.2).
+    case startMeeting
+    /// Lock Screen „Fortsetzen“ after an interruption.
+    case resumeMeeting
     case addMarker
     case stopMeeting
 }
@@ -81,8 +122,10 @@ nonisolated final class TellMeetingCommandBus: @unchecked Sendable {
     /// The plain German error an intent shows when Tell did not answer in time.
     static func unreachable(_ command: TellMeetingSystemCommand) -> TellMeetingCommandFailure {
         switch command {
-        case .startOrToggleMeeting:
+        case .startOrToggleMeeting, .startMeeting:
             TellMeetingCommandFailure(message: "Meeting konnte nicht gestartet werden. Bitte Tell öffnen und erneut versuchen.")
+        case .resumeMeeting:
+            TellMeetingCommandFailure(message: "Aufnahme konnte nicht fortgesetzt werden. Bitte Tell öffnen und erneut versuchen.")
         case .addMarker:
             TellMeetingCommandFailure(message: "Marker konnte nicht gesetzt werden. Bitte Tell öffnen und erneut versuchen.")
         case .stopMeeting:
@@ -148,6 +191,43 @@ nonisolated struct StartMeetingIntent: AudioRecordingIntent, LiveActivityIntent 
     /// Throws `TellMeetingCommandFailure` when the recording did not start (Build 21 P1 #8).
     static func start(using bus: TellMeetingCommandBus = .shared) async throws {
         try await bus.dispatch(.startOrToggleMeeting)
+    }
+}
+
+/// Home Screen widget „Aufnehmen“: an idempotent start. Tapping it during a meeting never stops
+/// the recording; Tell opens on the running meeting instead (`openAppWhenRun`).
+@available(iOS 18.0, *)
+nonisolated struct RecordMeetingIntent: AudioRecordingIntent, LiveActivityIntent {
+    static let title: LocalizedStringResource = "Meeting aufnehmen"
+    static let description = IntentDescription(
+        "Startet eine Tell-Meeting-Aufnahme. Ein laufendes Meeting bleibt unverändert."
+    )
+    static let openAppWhenRun = true
+    static let isDiscoverable = false
+
+    init() {}
+
+    func perform() async throws -> some IntentResult {
+        try await Self.start()
+        return .result()
+    }
+
+    static func start(using bus: TellMeetingCommandBus = .shared) async throws {
+        try await bus.dispatch(.startMeeting)
+    }
+}
+
+/// Lock Screen „Fortsetzen“: resumes a meeting an interruption paused.
+nonisolated struct ResumeMeetingIntent: AudioRecordingIntent, LiveActivityIntent {
+    static let title: LocalizedStringResource = "Meeting fortsetzen"
+    static let description = IntentDescription("Setzt eine unterbrochene Tell-Meeting-Aufnahme fort.")
+    static let isDiscoverable = false
+
+    init() {}
+
+    func perform() async throws -> some IntentResult {
+        try await TellMeetingCommandBus.shared.dispatch(.resumeMeeting)
+        return .result()
     }
 }
 

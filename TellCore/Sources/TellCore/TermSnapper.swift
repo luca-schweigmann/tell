@@ -19,6 +19,30 @@ public enum TermSnapper {
 
     typealias Scalars = [Unicode.Scalar]
 
+    /// ASCII-Präsenzmaske für einen verlustfreien Zeichen-Obergrenzen-Vorfilter vor `SequenceMatcher`.
+    struct AsciiMask: Sendable {
+        var lo: UInt64 = 0
+        var hi: UInt64 = 0
+        var allASCII = true
+
+        init(_ s: Scalars) {
+            for c in s {
+                if c.isASCII {
+                    let v = Int(c.value)
+                    if v < 64 { lo |= UInt64(1) << UInt64(v) } else { hi |= UInt64(1) << UInt64(v - 64) }
+                } else {
+                    allASCII = false
+                }
+            }
+        }
+
+        @inline(__always) func containsASCII(_ c: Unicode.Scalar) -> Bool {
+            let v = Int(c.value)
+            if v < 64 { return lo & (UInt64(1) << UInt64(v)) != 0 }
+            return hi & (UInt64(1) << UInt64(v - 64)) != 0
+        }
+    }
+
     // MARK: Begriffe
 
     final class Term: @unchecked Sendable {
@@ -34,6 +58,9 @@ public enum TermSnapper {
         let label: Bool
         let fuzzy: Bool
         let phonKey: (Scalars, Scalars)
+        let keyMask: AsciiMask
+        let phon0Mask: AsciiMask
+        let phon1Mask: AsciiMask
 
         init(_ term: String, fromScreen: Bool) {
             self.term = term
@@ -59,6 +86,9 @@ public enum TermSnapper {
                 && termScalars.contains { "AEIOUÄÖÜ".unicodeScalars.contains($0) }
             fuzzy = key.count >= TermSnapper.minFuzzy && !label
             phonKey = TermSnapper.phonPair(key)
+            keyMask = AsciiMask(key)
+            phon0Mask = AsciiMask(phonKey.0)
+            phon1Mask = AsciiMask(phonKey.1)
         }
     }
 
@@ -177,6 +207,7 @@ public enum TermSnapper {
         var used = spelledOut(s, ranges, joined)
         var edits: [(Int, Int, String)] = []
         var phon = PhonCache()
+        var ratioScratch = SequenceMatcherScratch()
 
         /// freie Wortfenster ab Atom i: (Ende, Schlüssel)
         func spans(_ i: Int) -> [(Int, Scalars)] {
@@ -225,9 +256,15 @@ public enum TermSnapper {
                     guard key.count >= 4, mayBeMangled(atoms[i..<j]) else { continue }
                     let onset = phon.pair(Array(key.prefix(4))).0.first
                     guard let candidates = index.fuzzy[onset] else { continue }
+                    let kp = phon.pair(key)
+                    let keyASCII = key.allSatisfy(\.isASCII)
+                    let phon0ASCII = kp.0.allSatisfy(\.isASCII)
+                    let phon1ASCII = kp.1.allSatisfy(\.isASCII)
                     let d = digits(i, j)
                     for x in candidates {
-                        guard let score = fuzzyScore(atoms[i..<j], key, d, x, &phon), !splitsCompound(s, ranges, i, j, x),
+                        guard let score = fuzzyScore(atoms[i..<j], key, keyASCII, d, x, kp, phon0ASCII, phon1ASCII,
+                                                     &phon, &ratioScratch),
+                              !splitsCompound(s, ranges, i, j, x),
                               !inPath(s, atoms[i].range.lowerBound, atoms[j - 1].range.upperBound) else { continue }
                         found.append((-score, j - i, i, j, x))
                     }
@@ -276,7 +313,34 @@ public enum TermSnapper {
         return !functionWords.contains(w.first!.low) && !functionWords.contains(w.last!.low)
     }
 
+    /// Verlustfreier Längen-Obergrenzen-Check: `SequenceMatcher.ratio` ist höchstens `2·min / (lenA+lenB)`.
+    /// Zusätzlich begrenzt die Zahl der Zeichen aus `a`, die überhaupt in `b` vorkommen, die möglichen Treffer.
+    @inline(__always)
+    static func mayReachThreshold(_ a: Scalars, _ aAllASCII: Bool, _ b: Scalars, _ bMask: AsciiMask,
+                                  threshold: Double) -> Bool {
+        let total = a.count + b.count
+        if total == 0 { return 1.0 >= threshold }
+        let lengthBound = 2.0 * Double(min(a.count, b.count)) / Double(total)
+        if lengthBound < threshold { return false }
+        if aAllASCII && bMask.allASCII {
+            var overlap = 0
+            for c in a where bMask.containsASCII(c) { overlap += 1 }
+            let multisetBound = 2.0 * Double(overlap) / Double(total)
+            if multisetBound < threshold { return false }
+        }
+        return true
+    }
+
     static func fuzzyScore(_ w: ArraySlice<Atom>, _ key: Scalars, _ digits: [String], _ x: Term, _ phon: inout PhonCache) -> Double? {
+        let kp = phon.pair(key)
+        var scratch = SequenceMatcherScratch()
+        return fuzzyScore(w, key, key.allSatisfy(\.isASCII), digits, x, kp,
+                          kp.0.allSatisfy(\.isASCII), kp.1.allSatisfy(\.isASCII), &phon, &scratch)
+    }
+
+    static func fuzzyScore(_ w: ArraySlice<Atom>, _ key: Scalars, _ keyASCII: Bool, _ digits: [String], _ x: Term,
+                           _ kp: (Scalars, Scalars), _ phon0ASCII: Bool, _ phon1ASCII: Bool,
+                           _ phon: inout PhonCache, _ scratch: inout SequenceMatcherScratch) -> Double? {
         let ratio = Double(key.count) / Double(x.key.count)
         guard lenRange.contains(ratio) else { return nil }
         guard digits == x.digits else { return nil }   // „Gemma 3“ ist nie „Gemma 4“
@@ -288,11 +352,16 @@ public enum TermSnapper {
             if w.contains(where: { functionWords.contains($0.low) && !x.ownWords.contains($0.low) }) { return nil }
             if w.first!.upperStart { need = phonNeed } else if x.distinctive { need = phonTight } else { return nil }
         }
-        let kp = phon.pair(key)
         guard kp.0.first == x.phonKey.0.first else { return nil }   // „Brain“ ist nicht „GBrain“
-        let spell = SequenceMatcher(key, x.key).ratio()
+        guard mayReachThreshold(key, keyASCII, x.key, x.keyMask, threshold: spellNeed) else { return nil }
+        let spell = SequenceMatcher(key, x.key).ratio(using: &scratch)
         guard spell >= spellNeed else { return nil }
-        let sim = phonSim(kp, x.phonKey)
+        let phon0Possible = mayReachThreshold(kp.0, phon0ASCII, x.phonKey.0, x.phon0Mask, threshold: need)
+        let phon1Possible = mayReachThreshold(kp.1, phon1ASCII, x.phonKey.1, x.phon1Mask, threshold: need)
+        guard phon0Possible || phon1Possible else { return nil }
+        var sim = -1.0
+        if phon0Possible { sim = max(sim, SequenceMatcher(kp.0, x.phonKey.0).ratio(using: &scratch)) }
+        if phon1Possible { sim = max(sim, SequenceMatcher(kp.1, x.phonKey.1).ratio(using: &scratch)) }
         guard sim >= need else { return nil }
         if kp.0 != x.phonKey.0 {   // kein echtes Homophon:
             if contains(x.key, key) || contains(key, x.key) { return nil }   // Wort oder Endung mehr/weniger
@@ -302,16 +371,24 @@ public enum TermSnapper {
             if common >= m - inflectionTail { return nil }   // „Trainingsplatz“ / „Trainingsplan“
         }
         if w.count == x.parts.count, x.parts.count > 1 {
-            for (a, p) in zip(w, x.parts) where !wordMatches(a.lowScalars, p, &phon) { return nil }
+            for (a, p) in zip(w, x.parts) where !wordMatches(a.lowScalars, p, &phon, &scratch) { return nil }
         }
         return sim + spell
     }
 
     /// Ein Wort einer mehrteiligen Marke: „Whisper“ ~ „Wispr“, aber „Mode“ ist nicht „Code“
     static func wordMatches(_ spoken: Scalars, _ part: Scalars, _ phon: inout PhonCache) -> Bool {
+        var scratch = SequenceMatcherScratch()
+        return wordMatches(spoken, part, &phon, &scratch)
+    }
+
+    static func wordMatches(_ spoken: Scalars, _ part: Scalars, _ phon: inout PhonCache,
+                            _ scratch: inout SequenceMatcherScratch) -> Bool {
         let sp = phon.pair(spoken), pp = phon.pair(part)
         if sp.0 == pp.0 || sp.1 == pp.1 { return true }
-        return min(spoken.count, part.count) >= 5 && sp.0.first == pp.0.first && phonSim(sp, pp) >= 0.8
+        guard min(spoken.count, part.count) >= 5, sp.0.first == pp.0.first else { return false }
+        return max(SequenceMatcher(sp.0, pp.0).ratio(using: &scratch),
+                   SequenceMatcher(sp.1, pp.1).ratio(using: &scratch)) >= 0.8
     }
 
     static func phonSim(_ a: (Scalars, Scalars), _ b: (Scalars, Scalars)) -> Double {

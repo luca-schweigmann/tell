@@ -13,34 +13,37 @@ struct DeviceSyncSheet: View {
     @State private var showAdvanced: Bool
     @State private var showPairing: Bool
     @State private var showWords: Bool
+    @State private var showDeviceAdder: Bool
 
-    /// `showAdvanced`, `showPairing`, `showWords`: Startzustand (Render), im Alltag alles eingeklappt
+    /// `showAdvanced`, `showPairing`, `showWords`, `showDeviceAdder`: Startzustand (Render), im Alltag alles eingeklappt
     init(sync: DeviceSync, statusOverride: String? = nil, showAdvanced: Bool = false, showPairing: Bool = false,
-         showWords: Bool = false, onClose: @escaping () -> Void) {
+         showWords: Bool = false, showDeviceAdder: Bool = false, onClose: @escaping () -> Void) {
         self.sync = sync
         self.statusOverride = statusOverride
         self.onClose = onClose
         _showAdvanced = State(initialValue: showAdvanced)
         _showPairing = State(initialValue: showPairing)
         _showWords = State(initialValue: showWords)
+        _showDeviceAdder = State(initialValue: showDeviceAdder)
     }
 
     var body: some View {
         TellSheet(title: DeviceSyncSection.title, width: DS.Sync.sheetWidth, onClose: onClose) {
             DeviceSyncSection(sync: sync, statusOverride: statusOverride, showAdvanced: $showAdvanced, showPairing: $showPairing,
-                              showWords: $showWords)
+                              showWords: $showWords, showDeviceAdder: $showDeviceAdder)
         }
     }
 }
 
 /// Inhalt des Sync-Sheets. Aus: Einführung, „Geräte-Sync aktivieren“, eingeklappt „Mit bestehendem Gerät koppeln“.
-/// An: Status-Karte, QR-Code zum Koppeln, eingeklappt „Erweitert“.
+/// An: „Auf diesem Mac eingerichtet“, QR-Code erst nach „Gerät hinzufügen“, eingeklappt „Erweitert“.
 struct DeviceSyncSection: View {
     @ObservedObject var sync: DeviceSync
     var statusOverride: String? = nil
     @Binding var showAdvanced: Bool
     @Binding var showPairing: Bool
     @Binding var showWords: Bool
+    @Binding var showDeviceAdder: Bool
     @State private var words = ""
     @State private var relay = ""
     @State private var problem: String?
@@ -51,6 +54,13 @@ struct DeviceSyncSection: View {
     static let title = "Geräte-Sync"
     static let intro = "Wörterbuch, Snippets und Standard-Meetings Ende-zu-Ende verschlüsselt mit deinem iPhone oder einem zweiten Mac abgleichen. Lokale Meetings bleiben immer auf diesem Mac."
     static let pairingHint = "Öffne Tell auf dem iPhone, tippe auf „Mit Mac koppeln“ und scanne diesen Code."
+    /// Ein einzelner lokaler Schlüssel ist eingerichtet, aber noch kein verbundenes Gerät.
+    static let statusTitle = "Auf diesem Mac eingerichtet"
+    static let addDeviceTitle = "Gerät hinzufügen"
+    static let pairingSectionTitle = "Weiteres Gerät koppeln"
+
+    /// QR-Code und Kopplungsschlüssel erscheinen nur nach bewusstem Klick auf „Gerät hinzufügen“.
+    static func showsPairingCode(isEnabled: Bool, requested: Bool) -> Bool { isEnabled && requested }
 
     enum CopyTarget { case link, words }
     enum Confirm: Identifiable {
@@ -68,11 +78,25 @@ struct DeviceSyncSection: View {
         }
     }
 
-    private var failed: Bool { if case .failed = sync.phase { return true }; return false }
+    private var failed: Bool {
+        switch sync.phase {
+        case .failed, .rotationFailed: return true
+        default: return false
+        }
+    }
 
     var body: some View {
         Group {
-            if sync.isEnabled { enabled } else { disabled }
+            if let notice = sync.oldVaultWipeNotice {
+                VStack(alignment: .leading, spacing: DS.Sheet.gap) {
+                    oldVaultWipeCard(notice)
+                    if sync.isEnabled { enabled } else { disabled }
+                }
+            } else if sync.isEnabled {
+                enabled
+            } else {
+                disabled
+            }
         }
         .alert(item: $confirm) { c in
             switch c {
@@ -87,6 +111,27 @@ struct DeviceSyncSection: View {
                              primaryButton: .destructive(Text("Trennen")) { sync.disable(); showWords = false; showAdvanced = false },
                              secondaryButton: .cancel(Text("Abbrechen")))
             }
+        }
+    }
+
+    private func oldVaultWipeCard(_ notice: String) -> some View {
+        TellCard {
+            VStack(alignment: .leading, spacing: DS.Sync.innerGap) {
+                Text(notice)
+                    .font(DS.Typo.rowSubtitle)
+                    .foregroundStyle(DS.warning)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack {
+                    Spacer(minLength: 0)
+                    Button(sync.retryingVaultWipes ? "Wird versucht …" : DeviceSync.retryOldVaultWipeTitle) {
+                        Task { await sync.retryOldVaultWipes() }
+                    }
+                    .buttonStyle(TellSecondaryButtonStyle())
+                    .fixedSize()
+                    .disabled(sync.retryingVaultWipes || sync.phase == .syncing)
+                }
+            }
+            .padding(DS.rowInset)
         }
     }
 
@@ -161,34 +206,64 @@ struct DeviceSyncSection: View {
     private var enabled: some View {
         VStack(alignment: .leading, spacing: DS.Sheet.gap) {
             TellCard {
-                TellRow(title: "Geräte-Sync aktiv", subtitle: statusOverride ?? sync.statusLine,
+                TellRow(title: Self.statusTitle,
+                        subtitle: failed ? (statusOverride ?? sync.statusLine) : "Ende-zu-Ende verschlüsselt",
                         subtitleColor: failed ? DS.warning : DS.detail) {
                     Button(sync.phase == .syncing ? "Gleicht ab …" : "Jetzt abgleichen") { Task { await sync.syncNow() } }
                         .buttonStyle(TellSecondaryButtonStyle())
                         .disabled(sync.phase == .syncing || busy)
                 }
+                TellDivider()
+                Text(statusOverride ?? DeviceSync.lastSyncedText(sync.lastSync))
+                    .font(DS.Typo.rowSubtitle)
+                    .foregroundStyle(DS.detail)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, DS.rowInset)
+                    .padding(.vertical, DS.Clip.gap)
             }
 
-            TellSection(title: "Weiteres Gerät koppeln") {
-                HStack(alignment: .center, spacing: DS.Sheet.padding) {
-                    SyncQRCode(payload: sync.pairingURI ?? "")
+            TellCard {
+                if Self.showsPairingCode(isEnabled: sync.isEnabled, requested: showDeviceAdder) {
                     VStack(alignment: .leading, spacing: DS.Sync.innerGap) {
-                        Text(Self.pairingHint)
-                            .font(DS.Typo.rowTitle)
-                            .fixedSize(horizontal: false, vertical: true)
-                        Text("Oder den Link auf dem anderen Gerät einfügen.")
-                            .font(DS.Typo.rowSubtitle).foregroundStyle(DS.detail)
-                            .fixedSize(horizontal: false, vertical: true)
-                        Button(copied == .link ? "Kopiert" : "Link kopieren") {
-                            copy(sync.pairingURI, as: .link)
+                        HStack(alignment: .firstTextBaseline) {
+                            Text(Self.pairingSectionTitle).font(DS.Typo.rowTitle)
+                            Spacer(minLength: DS.Clip.gap)
+                            Button("Verbergen") {
+                                withAnimation(DS.Motion.respecting(DS.Motion.gentle)) { showDeviceAdder = false }
+                            }
+                            .buttonStyle(TellSecondaryButtonStyle())
+                            .fixedSize()
+                        }
+                        HStack(alignment: .center, spacing: DS.Sheet.padding) {
+                            SyncQRCode(payload: sync.pairingURI ?? "")
+                            VStack(alignment: .leading, spacing: DS.Sync.innerGap) {
+                                Text(Self.pairingHint)
+                                    .font(DS.Typo.rowTitle)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                Text("Oder den Link auf dem anderen Gerät einfügen.")
+                                    .font(DS.Typo.rowSubtitle).foregroundStyle(DS.detail)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                Button(copied == .link ? "Kopiert" : "Link kopieren") {
+                                    copy(sync.pairingURI, as: .link)
+                                }
+                                .buttonStyle(TellSecondaryButtonStyle())
+                                .fixedSize()
+                                .disabled(sync.pairingURI == nil)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+                    .padding(DS.rowInset)
+                    .transition(.opacity)
+                } else {
+                    TellRow(title: Self.pairingSectionTitle, subtitle: "QR-Code und Kopplungs-Link nur auf Wunsch anzeigen.") {
+                        Button(Self.addDeviceTitle) {
+                            withAnimation(DS.Motion.respecting(DS.Motion.gentle)) { showDeviceAdder = true }
                         }
                         .buttonStyle(TellSecondaryButtonStyle())
                         .fixedSize()
-                        .disabled(sync.pairingURI == nil)
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .padding(DS.rowInset)
             }
 
             TellCard {

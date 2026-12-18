@@ -19,7 +19,8 @@ import mac_ui  # noqa: E402
 
 
 def build(dd):
-    sp.run(["swift", "build"], cwd=APP, check=True, stdout=sp.DEVNULL)
+    # Dieselbe SDK-Kennung wie das App-Paket, sonst startet die VM mit dem alten Fensterstil.
+    sp.run([APP / "scripts/build-mac.sh"], cwd=APP, check=True, stdout=sp.DEVNULL)
     binaries = Path(sp.run(["swift", "build", "--show-bin-path"], cwd=APP, check=True, capture_output=True, text=True).stdout.strip())
     app = dd / "Build/Products/Debug/Tell.app"
     shutil.rmtree(dd, ignore_errors=True)
@@ -135,7 +136,7 @@ class Tell(mac_ui.Guest):
         self.press(entry, lambda w: w["x"] > 650 and w["y"] > 30)
 
     def dock(self):
-        RED, YELLOW = (108, 41), (127, 41)
+        YELLOW = (142, 53)
         sees = lambda text: lambda words: any(text in mac_ui.norm(w["text"]) for w in words)
         window, note = sees("verlauf"), sees("notiz txt")
         in_dock = lambda: self.dock_icon() is not None
@@ -185,16 +186,20 @@ class Tell(mac_ui.Guest):
                 self.out / "dock.mp4"], check=False)
 
     def wege(self):
-        MORE, ROW_X = (825, 83), 830
+        MORE, ROW_X = (844, 53), 830
         sees = lambda text: lambda w, s: any(text in mac_ui.norm(x["text"]) for x in w)
         self.until(lambda w, s: s.get("front") == "Tell", "", 20, "erster-start")
         self.click(230, 41)   # Einrichtung zu
         self.menu("Tell öffnen ...")
-        self.until(sees("kurze nachricht"), "", 10, "verlauf")
+        words, _ = self.until(lambda w, s: sees("kurze nachricht")(w, s) and sees("heute")(w, s)
+                              and sees("meetings")(w, s) and sees("einstellungen")(w, s), "", 10, "verlauf")
         self.click(700, 50)   # Prüfleiste klein, sie verdeckt „…“
 
         # Korrigieren: Tippen ergänzt am Ende, ersetzt nie das ganze Diktat
-        self.click(804, 200)
+        # Erst die Zeile anfahren, damit der Stift statt der Uhrzeit erscheint.
+        first = next(w for w in words if "kurze nachricht" in mac_ui.norm(w["text"]))
+        self.click(500, first["y"])
+        self.click(804, first["y"])
         self.until(sees("ubernehmen"), "", 8, "korrigieren-offen")
         time.sleep(0.5)
         self.type(" neu")
@@ -202,8 +207,9 @@ class Tell(mac_ui.Guest):
         self.until(lambda w, s: sees("oben steht eine kurze nachricht neu")(w, s) and not sees("ubernehmen")(w, s), "", 8, "korrigieren-ergaenzt")
 
         # Ein gelöschtes Snippet kommt aus der eigenen Sicherung zurück
-        self.click(158, 241)
-        self.click(765, 82)
+        self.click(165, 182)
+        self.until(sees("snippets"), "", 8, "woerter")
+        self.click(776, 53)
         self.until(sees("meine adresse"), "", 8, "snippet-da")
         self.click(*MORE)
         self.press("Exportieren ...")
@@ -231,7 +237,7 @@ class Tell(mac_ui.Guest):
         self.click(61, 14)
         self.press("Fenster schließen")
         self.until(lambda w, s: s.get("front") == "Finder" and not s["dock"], "", 10, "fenster-zu-tell-laeuft")
-        self.menu("Beenden")
+        self.menu("Tell beenden")
         self.until(lambda w, s: not s and not sees("vorn")(w, s), "", 10, "beendet")
 
     def shell(self):
@@ -278,7 +284,7 @@ def main():
     build(dd)
     Tell.scenario, Tell.out = a.scenario, a.out
     mac_ui.Guest = Tell
-    # Auf einem ausgelasteten Mac kommt der Gast manchmal nicht bis zum Schreibtisch. Nur das wird wiederholt, nie ein Befund.
+    # Auf einem ausgelasteten Studio kommt der Gast manchmal nicht bis zum Schreibtisch. Nur das wird wiederholt, nie ein Befund.
     for attempt in range(3):
         try:
             return mac_ui.run(dd, None, a.wait, lambda: None)

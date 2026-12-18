@@ -135,49 +135,43 @@ enum T3DiscoveryContracts {
     // MARK: Nachricht
 
     private static func format(_ report: Report) {
-        var safari = DictationContext(bundleID: "com.apple.Safari", appName: "Safari")
-        safari.windowTitle = "Dashboard"; safari.domain = "localhost"
-        let m1 = T3Bridge.formatMessage(text: "Schau dir das an.", context: safari, screenshotPath: nil)
-        report("T3-Nachricht: Kontext-Kopf Safari · Titel (Domain)",
-               m1 == "[Kontext: Safari · \"Dashboard\" (localhost)]\nSchau dir das an.", m1)
-        var finder = DictationContext(bundleID: "com.apple.finder", appName: "Finder"); finder.windowTitle = "Dokumente"
-        report("T3-Nachricht: Finder ohne Domain", T3Bridge.formatMessage(text: "x", context: finder, screenshotPath: nil)
-               == "[Kontext: Finder · \"Dokumente\"]\nx", "")
         var t3 = DictationContext(bundleID: "com.t3tools.t3code", appName: "T3 Code"); t3.windowTitle = "ORCHESTRATOR"
-        var secure = safari; secure.secure = true
-        report("T3-Nachricht: kein Kontext, wenn T3 Code vorne oder Passwortfeld",
-               T3Bridge.formatMessage(text: "Hallo", context: t3, screenshotPath: nil) == "Hallo"
-               && T3Bridge.formatMessage(text: "Hallo", context: secure, screenshotPath: nil) == "Hallo"
-               && T3Bridge.formatMessage(text: "Hallo", context: nil, screenshotPath: nil) == "Hallo", "")
-        let shot = T3Bridge.formatMessage(text: "Hallo", context: secure, screenshotPath: "/x/shot-1.png")
-        var long = safari; long.windowTitle = String(repeating: "Lang ", count: 40)
-        let header = T3Bridge.contextHeader(long) ?? ""
-        report("T3-Nachricht: Screenshot-Pfad angehängt, Titel ≤ 80 Zeichen",
-               shot == "Hallo\n\nScreenshot (bitte mit read_file ansehen): /x/shot-1.png" && header.contains("…\"")
-               && header.count == "[Kontext: Safari · \"\" (localhost)]".count + 80, shot.replacingOccurrences(of: "\n", with: "⏎") + " · \(header.count)")
+        t3.before = "CHATVERLAUF-1"
+        let many = (0..<60).map { AppShotOCR.Line(text: "CHATVERLAUF-\($0)", box: CGRect(x: 0, y: Double($0) / 60, width: 0.5, height: 0.01)) }
+        let chat = AppShotFixture.handover("Schau hier", AppShotFacts(ctx: t3, text: ["CHATVERLAUF-2"], ocr: many))
+        let video = AppShotFixture.handover("Schau hier", AppShotFacts(ctx: t3, ocr: [.init(text: "SZENE 7", box: CGRect(x: 0, y: 0, width: 0.2, height: 0.05))]))
+        report("T3 Code vorne: App und Chat-Titel gehen mit, der Chatverlauf nie doppelt, wenig Text im Bild (Video) schon",
+               chat.message.contains("T3 Code, Chat „ORCHESTRATOR“") && !(chat.message + chat.document).contains("CHATVERLAUF")
+               && video.document.contains("SZENE 7"), "")
+        var safari = DictationContext(bundleID: "com.apple.Safari", appName: "Safari")
+        safari.windowTitle = String(repeating: "Lang ", count: 40); safari.domain = "localhost"
+        let long = AppShotFixture.handover("x", AppShotFacts(ctx: safari)).message
+        report("App-Shot-Nachricht: Text zuerst, Titel gekürzt", long.hasPrefix("x\n") && long.contains("…“, localhost") && long.count < 320, "")
     }
 
-    // MARK: Bildschirmfoto
+    // MARK: Ablage
 
     private static func screenshot(_ dir: URL, _ report: Report) async {
         let shots = dir.appendingPathComponent("captures", isDirectory: true)
-        let denied = await T3Bridge.capture(rect: nil, dir: shots, preflight: { false })
-        report("Screenshot ohne Freigabe: sofort screenRecordingDenied, kein Dialog, keine Datei",
-               denied == .screenRecordingDenied && !FileManager.default.fileExists(atPath: shots.path), "\(denied)")
-        let name = T3Bridge.shotName(Date(timeIntervalSince1970: 1_796_000_000))
-        report("Screenshot-Name shot-YYYYMMDD-HHMMSS-XXXX.png",
-               name.range(of: #"^shot-\d{8}-\d{6}-[0-9A-F]{4}\.png$"#, options: .regularExpression) != nil, name)
+        let denied = await AppShotPhoto.take(.init(), excluded: [], preflight: { false })
+        var isDenied = false
+        if case .failure(.denied) = denied { isDenied = true }
+        report("Foto ohne Freigabe: sofort abgelehnt, kein Dialog, keine Datei", isDenied && !FileManager.default.fileExists(atPath: shots.path), "")
         try? FileManager.default.createDirectory(at: shots, withIntermediateDirectories: true)
         for i in 0..<25 {
-            FileManager.default.createFile(atPath: shots.appendingPathComponent(String(format: "shot-202611%02d-120000-AAAA.png", i + 1)).path, contents: Data())
+            let day = String(format: "202611%02d-120000-AAAA", i + 1)
+            FileManager.default.createFile(atPath: shots.appendingPathComponent("shot-\(day).png").path, contents: Data())
+            try? FileManager.default.createDirectory(at: shots.appendingPathComponent("appshot-\(day)"), withIntermediateDirectories: true)
         }
         FileManager.default.createFile(atPath: shots.appendingPathComponent("anderes.txt").path, contents: Data())
         T3Bridge.prune(dir: shots)
         let left = (try? FileManager.default.contentsOfDirectory(atPath: shots.path)) ?? []
-        let pngs = left.filter { $0.hasPrefix("shot-") }
-        report("Screenshots: nur die neuesten 20 bleiben, fremde Dateien bleiben",
-               pngs.count == 20 && pngs.contains("shot-20261125-120000-AAAA.png") && !pngs.contains("shot-20261105-120000-AAAA.png")
-               && left.contains("anderes.txt"), "\(pngs.count)")
+        func kept(_ p: String) -> Bool {
+            let l = left.filter { $0.hasPrefix(p) }
+            return l.count == 20 && l.contains { $0.contains("20261125") } && !l.contains { $0.contains("20261105") }
+        }
+        report("App-Shots: nur die neuesten 20 bleiben (auch alte Einzelfotos), fremde Dateien bleiben",
+               kept("shot-") && kept("appshot-") && left.contains("anderes.txt"), "")
     }
 
     // MARK: Senden (Attrappe der CLI)

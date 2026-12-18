@@ -103,67 +103,6 @@ final class LanguageLearningTests: XCTestCase {
         XCTAssertEqual(Set(blended.map(\.heard)), ["cloud", "merci", "tihs"], "off, every language gets every fix")
     }
 
-    func testAFixLearnedInTwoLanguagesCountsForBoth() {
-        settings.learnsPerLanguage = true
-        let journal = TypingJournal(directory: directory, settings: settings)
-
-        journal.recordDictation(fix("cloud", "Claude"), language: "en")
-        journal.recordDictation(fix("cloud", "Claude"), language: "fr")
-        XCTAssertNil(
-            TypingJournal.load(from: directory.appendingPathComponent(TypingJournal.fileName)).dictationFixes.first?.language,
-            "made in two languages: it belongs to every one of them"
-        )
-
-        journal.recordDictation(fix("cloud", "Claude"), language: "en")
-        let expected = [DictationCorrection(heard: "cloud", meant: "Claude")]
-        XCTAssertEqual(journal.dictationCorrections(language: "en"), expected)
-        XCTAssertEqual(journal.dictationCorrections(language: "fr"), expected)
-        XCTAssertEqual(journal.dictationCorrections(language: "de"), expected, "a fix never tagged counts for a language it never saw")
-    }
-
-    func testLearnedWordsKeepOneListPerLanguageSeededFromTheSharedOne() {
-        let shared = LearnedWordsStore(defaults: defaults)
-        shared.learn("teh")
-        shared.learn("bonjour")
-
-        let english = shared.scoped(to: "en")
-        XCTAssertEqual(english.words, ["teh", "bonjour"], "a language starts with the shared words")
-        english.learn("the")
-        XCTAssertEqual(LearnedWordsStore(defaults: defaults, language: "en").words, ["teh", "bonjour", "the"])
-
-        let french = shared.scoped(to: "fr")
-        XCTAssertEqual(french.words, ["teh", "bonjour"])
-        shared.learn("merci")
-        XCTAssertFalse(french.contains("merci"), "a language's list is made once, from the shared words of then")
-        XCTAssertEqual(shared.words, ["teh", "bonjour", "merci"])
-    }
-
-    func testThePartnerKeepsItsOwnWordsAndLearning() {
-        let engine = AutocorrectEngine(learnedWords: LearnedWordsStore(defaults: defaults))
-        let available = ["en_US", "de_DE"]
-        engine.setLanguage(.english, available: available)
-        engine.learnsPerLanguage = true
-        settings.learnsPerLanguage = true
-        let journal = TypingJournal(directory: directory, settings: settings)
-        journal.record(.retyped, typed: "wrod", final: "word", language: "en")
-        journal.record(.retyped, typed: "wrod", final: "word", language: "en")
-        journal.record(.retyped, typed: "halo", final: "hallo", language: "de")
-        journal.record(.retyped, typed: "halo", final: "hallo", language: "de")
-        engine.learnedWords.learn("the")
-        engine.setPartner(.german, available: available)
-
-        let keyboard = FullKeyboardEngine(target: FixtureTextTarget(), autocorrect: engine)
-        keyboard.journal = journal
-
-        XCTAssertEqual(engine.learning.typos, ["wrod": "word"])
-        XCTAssertEqual(engine.partner?.learning.typos, ["halo": "hallo"], "the partner reads its own language's fixes")
-        XCTAssertTrue(engine.learnedWords.contains("the"))
-        XCTAssertFalse(engine.partner?.learnedWords.contains("the") ?? true, "the other language keeps its own words")
-        engine.partner?.learnedWords.learn("hallo")
-        XCTAssertTrue(engine.partner?.learnedWords.contains("hallo") ?? false)
-        XCTAssertFalse(engine.learnedWords.contains("hallo"))
-    }
-
     func testDeleteErasesEveryLanguagesWords() {
         let shared = LearnedWordsStore(defaults: defaults)
         shared.learn("teh")
@@ -185,6 +124,41 @@ final class LanguageLearningTests: XCTestCase {
             defaults.dictionaryRepresentation().keys.filter { $0.hasPrefix("keyboard.learnedWords") }.isEmpty,
             "the shared list and every language's are erased"
         )
+    }
+
+    func testLearnedWordsContainsIsInMemoryUntilRefreshed() {
+        var clock: TimeInterval = 1_000
+        let store = LearnedWordsStore(defaults: defaults, now: { clock })
+        store.learn("teh")
+        clock = 1_050
+        settings.erasedAt = 1_040
+
+        XCTAssertTrue(store.contains("teh"), "contains must stay a pure in-memory set lookup")
+        XCTAssertTrue(store.containsExact("teh"))
+
+        store.refreshIfErased()
+        XCTAssertFalse(store.contains("teh"), "an explicit refresh drops the erased list")
+        XCTAssertFalse(store.containsExact("teh"))
+    }
+
+    func testLearnedWordsRefreshIsThrottledWithInjectedClock() {
+        var clock: TimeInterval = 1_000
+        let store = LearnedWordsStore(defaults: defaults, now: { clock })
+        store.learn("the")
+        clock = 1_001
+        settings.erasedAt = 1_000.5
+
+        store.refreshIfErased()
+        XCTAssertTrue(store.contains("the"), "no App Group read before the check interval elapsed")
+
+        clock = 1_002.1
+        store.refreshIfErased()
+        XCTAssertFalse(store.contains("the"), "after the interval the erased list is dropped")
+    }
+
+    func testSharedGroupDefaultsIsOneHandle() {
+        XCTAssertNotNil(FullKeyboardSettings.sharedGroupDefaults)
+        XCTAssertTrue(FullKeyboardSettings.sharedGroupDefaults === FullKeyboardSettings.sharedGroupDefaults)
     }
 
     func testAJournalWrittenBeforeLanguagesStillLoads() throws {

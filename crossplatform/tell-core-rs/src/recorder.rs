@@ -13,7 +13,8 @@
 //! Eine laufende Aufnahme hält ihre Datei gesperrt, `recover()` fasst sie deshalb nie an. Lässt sie sich nicht weiter speichern,
 //! endet ihr Name auf `-teil`.
 //!
-//! Dateien je Sitzung: `<id>.wav.part` → `<id>.wav` → `<id>.raw.txt` (Erkennung) → `<id>.txt` (finaler Text) → `<id>.done.wav`.
+//! Dateien je Sitzung: `<id>.wav.part` → `<id>.wav` → `<id>.txt` (finaler Text, vor dem Einfügen) → `<id>.raw.txt`
+//! (Erkennung, danach/Diagnose) → `<id>.done.wav`.
 //! Hing die Erkennung an einer Aufnahme (Zeitgrenze), markiert `<id>.quarantine` sie: das automatische Nachholen beim Start
 //! lässt sie aus (sonst hinge jeder Neustart wieder an ihr), `tell recover --transcribe` versucht sie zuletzt. Lässt sich die
 //! Markierung nicht anlegen (Platte voll), wird die Aufnahme selbst zu `<id>.hang.wav` (Umbenennen braucht keinen Platz);
@@ -27,6 +28,7 @@ use crate::wav;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, thiserror::Error)]
@@ -44,6 +46,9 @@ const MIN_RECOVER_SAMPLES: u64 = crate::asr::MIN_DECODE_SAMPLES as u64;
 pub const KEEP_DONE: usize = 5;
 /// Ältere zugestellte Aufnahmen werden gelöscht (Tell macOS: `maxAge`)
 pub const MAX_DONE_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
+/// Nicht jede Zustellung soll die `.done.wav`-Liste komplett scannen: gebündelt alle so vielen Erfolge.
+const PRUNE_EVERY: usize = 8;
+const PRUNE_INTERVAL: Duration = Duration::from_secs(3600);
 
 /// Eine fertig gesicherte Aufnahme (WAV liegt abgeschlossen auf der Platte)
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -111,6 +116,10 @@ pub struct SafeRecorder {
     sync_every: Duration,
     last_sync: Instant,
     failure: Option<String>,
+    /// Vom Aufnehmer als unvollständig markiert (z. B. Mikrofon mitten in der Aufnahme getrennt)
+    partial: bool,
+    /// Wiederverwendeter Byte-Puffer für PCM-Blöcke (vermeidet Per-Block-Allokationen)
+    scratch: Vec<u8>,
 }
 
 impl SafeRecorder {
@@ -129,7 +138,18 @@ impl SafeRecorder {
         file.write_all(&wav::header(0, sample_rate, 1))?;
         file.sync_all()?;
         sync_dir(dir);
-        Ok(Self { id, part, file: Some(file), samples: 0, sample_rate, sync_every: Duration::from_secs(5), last_sync: Instant::now(), failure: None })
+        Ok(Self {
+            id,
+            part,
+            file: Some(file),
+            samples: 0,
+            sample_rate,
+            sync_every: Duration::from_secs(5),
+            last_sync: Instant::now(),
+            failure: None,
+            partial: false,
+            scratch: Vec::new(),
+        })
     }
 
     pub fn id(&self) -> &str {
@@ -151,6 +171,11 @@ impl SafeRecorder {
     /// Warum sich die Aufnahme nicht weiter speichern ließ
     pub fn failure(&self) -> Option<&str> {
         self.failure.as_deref()
+    }
+
+    /// Aufnahme als Teilaufnahme markieren (`-teil` im endgültigen Namen), auch wenn kein Schreibfehler vorlag
+    pub fn mark_partial(&mut self) {
+        self.partial = true;
     }
 
     /// Wie oft die Platte zusätzlich zum Block-Schreiben zum Sichern gezwungen wird (Standard 5 s, wie Tell macOS)
@@ -175,13 +200,21 @@ impl SafeRecorder {
 
     fn append(&mut self, pcm: &[i16]) -> io::Result<()> {
         let file = self.file.as_mut().expect("Aufnahme ist schon beendet");
-        let mut bytes = Vec::with_capacity(pcm.len() * 2);
-        for s in pcm {
-            bytes.extend_from_slice(&s.to_le_bytes());
+        if pcm.is_empty() {
+            return Ok(());
         }
-        file.write_all(&bytes)?;
-        self.samples += pcm.len() as u64;
-        wav::patch_sizes(file, self.samples * 2)?;
+        self.scratch.clear();
+        self.scratch.reserve(pcm.len() * 2);
+        for s in pcm {
+            self.scratch.extend_from_slice(&s.to_le_bytes());
+        }
+        let offset = wav::HEADER_LEN + self.samples * 2;
+        let new_samples = self.samples + pcm.len() as u64;
+        wav::write_all_at(file, &self.scratch, offset)?;
+        // Erst nach Daten UND Kopf zählen; scheitert der Kopf, stellt `write_block` die Länge aus der Dateigröße neu fest
+        // (genau einmal, keine doppelte Sample-Zählung).
+        wav::write_header(file, new_samples * 2, self.sample_rate, 1)?;
+        self.samples = new_samples;
         if self.last_sync.elapsed() >= self.sync_every {
             file.sync_data()?;
             self.last_sync = Instant::now();
@@ -202,9 +235,9 @@ impl SafeRecorder {
     /// Auch eine Teilaufnahme wird erst umbenannt, wenn Kopf und Daten sicher stehen; sonst bleibt `.wav.part` für `recover`.
     pub fn finish(mut self) -> Result<Recording, RecorderError> {
         let mut file = self.file.take().expect("Aufnahme ist schon beendet");
-        wav::patch_sizes(&mut file, self.samples * 2)?;
+        wav::write_header(&mut file, self.samples * 2, self.sample_rate, 1)?;
         file.sync_all()?;
-        if self.failure.is_some() {
+        if self.failure.is_some() || self.partial {
             self.id += PARTIAL;
         }
         let wav_path = self.part.with_file_name(format!("{}.wav", self.id));
@@ -228,7 +261,7 @@ impl Drop for SafeRecorder {
     /// Ohne `finish` (Absturz, Panic, vergessen) bleibt `.wav.part` mit gültigem Kopf liegen; `recover()` findet sie.
     fn drop(&mut self) {
         if let Some(f) = self.file.as_mut() {
-            let _ = wav::patch_sizes(f, self.samples * 2);
+            let _ = wav::write_header(f, self.samples * 2, self.sample_rate, 1);
             let _ = f.sync_data();
             let _ = f.unlock(); // auch wenn ein gerade gestarteter Prozess die Datei noch kurz erbt
         }
@@ -359,13 +392,19 @@ pub struct CaughtUp {
     pub stuck: bool,
 }
 
+struct PruneState {
+    deliveries: usize,
+    last: SystemTime,
+}
+
 pub struct RecordingStore {
     dir: PathBuf,
+    prune: Mutex<PruneState>,
 }
 
 impl RecordingStore {
     pub fn new(dir: impl Into<PathBuf>) -> Self {
-        Self { dir: dir.into() }
+        Self { dir: dir.into(), prune: Mutex::new(PruneState { deliveries: 0, last: SystemTime::now() }) }
     }
 
     pub fn dir(&self) -> &Path {
@@ -477,9 +516,17 @@ impl RecordingStore {
         post: &dyn Fn(&str) -> String,
         injector: &dyn TextInjector,
     ) -> Result<Delivered, DeliverError> {
-        let (raw, text) = self.text_of(rec, asr, post)?;
+        let (raw, text, raw_needs_save) = self.text_of(rec, asr, post)?;
+        // Vor `inject` liegt nur `<id>.txt` atomar auf der Platte (ein Schreibvorgang). Der Rohtext für Diagnose/Verlauf
+        // folgt danach – auch im Fehlerpfad, damit er nie verloren geht.
         if let Err(source) = injector.insert(&text) {
+            if raw_needs_save {
+                let _ = write_atomic(&rec.raw_text_path(), raw.as_bytes());
+            }
             return Err(DeliverError::Inject { wav: rec.wav.clone(), txt: rec.text_path(), text, source });
+        }
+        if raw_needs_save {
+            let _ = write_atomic(&rec.raw_text_path(), raw.as_bytes());
         }
         let done_wav = self.mark_done(rec)?;
         Ok(Delivered { id: rec.id.clone(), raw, text, done_wav })
@@ -488,7 +535,11 @@ impl RecordingStore {
     /// Erkennen und den Text sichern, ohne einzufügen (Rückstand beim Start, `tell recover --transcribe`). Die Aufnahme bleibt
     /// offen; liegt ihr Text schon, wird nicht neu erkannt. Gibt den Text zurück.
     pub fn transcribe_only(&self, rec: &Recording, asr: &dyn AsrEngine, post: &dyn Fn(&str) -> String) -> Result<String, DeliverError> {
-        self.text_of(rec, asr, post).map(|(_, text)| text)
+        let (raw, text, raw_needs_save) = self.text_of(rec, asr, post)?;
+        if raw_needs_save {
+            write_atomic(&rec.raw_text_path(), raw.as_bytes()).map_err(|source| DeliverError::Persist { wav: rec.wav.clone(), source })?;
+        }
+        Ok(text)
     }
 
     /// Offene Aufnahmen nachholen, älteste zuerst und Aufnahmen in Quarantäne zuletzt: erkennen und Text sichern, nie einfügen.
@@ -530,38 +581,67 @@ impl RecordingStore {
         if let Some(id) = id {
             return (!id.contains(['/', '\\']) && !id.starts_with('.')).then(|| read(id)).flatten();
         }
-        let mut done: Vec<String> = fs::read_dir(&self.dir)
+        // Jedes gespeicherte Diktat zählt: zugestellt, gescheitert, Teilaufnahme oder noch offen — der Text liegt
+        // bereits vor dem Einfügen atomar in `<id>.txt`.
+        let mut ids: Vec<String> = fs::read_dir(&self.dir)
             .ok()?
             .flatten()
-            .filter_map(|e| e.file_name().to_string_lossy().strip_suffix(".done.wav").map(str::to_string))
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().to_string();
+                if !name.ends_with(".txt") || name.ends_with(".raw.txt") {
+                    return None;
+                }
+                let id = name.strip_suffix(".txt")?.to_string();
+                id.starts_with("rec-").then_some(id)
+            })
             .collect();
-        done.sort();
-        done.iter().rev().find_map(|id| read(id))
+        ids.sort();
+        ids.iter().rev().find_map(|id| read(id))
     }
 
-    /// Als zugestellt markieren (`.done.wav`) und alte zugestellte Aufnahmen aufräumen
+    /// Als zugestellt markieren (`.done.wav`); alte zugestellte Aufnahmen werden gebündelt (nicht bei jedem Erfolg über
+    /// tausende Dateien) aufgeräumt.
     pub fn mark_done(&self, rec: &Recording) -> io::Result<PathBuf> {
         let done = rec.done_path();
         fs::rename(&rec.wav, &done)?;
         let _ = fs::remove_file(rec.quarantine_path());
-        self.prune_done(SystemTime::now());
+        let now = SystemTime::now();
+        let due = {
+            let mut st = self.prune.lock().unwrap_or_else(|p| p.into_inner());
+            st.deliveries += 1;
+            let due = st.deliveries >= PRUNE_EVERY || now.duration_since(st.last).is_ok_and(|age| age >= PRUNE_INTERVAL);
+            if due {
+                st.deliveries = 0;
+                st.last = now;
+            }
+            due
+        };
+        if due {
+            self.prune_done(now);
+        }
         Ok(done)
     }
 
-    /// (Rohtext, finaler Text): gespeicherter Text, sonst erkennen, nachbearbeiten und **vor** allem anderen speichern
-    fn text_of(&self, rec: &Recording, asr: &dyn AsrEngine, post: &dyn Fn(&str) -> String) -> Result<(String, String), DeliverError> {
+    /// (Rohtext, finaler Text, Rohtext noch zu sichern): gespeicherter Text, sonst erkennen, nachbearbeiten und
+    /// **vor** allem anderen den finalen Text speichern.
+    fn text_of(&self, rec: &Recording, asr: &dyn AsrEngine, post: &dyn Fn(&str) -> String) -> Result<(String, String, bool), DeliverError> {
         let txt = rec.text_path();
         if let Ok(saved) = fs::read_to_string(&txt) {
             if !saved.trim().is_empty() {
-                return Ok((fs::read_to_string(rec.raw_text_path()).unwrap_or_default(), saved));
+                return Ok((fs::read_to_string(rec.raw_text_path()).unwrap_or_default(), saved, false));
             }
         }
-        // 16-Bit-Kopie vor der Erkennung freigeben: bei 20 Minuten sind das 38 MB, die sonst bis zum Ende liegen blieben
-        let (samples, rate) = {
-            let pcm = wav::read_pcm16(&rec.wav)?;
-            (wav::to_f32(&pcm.samples), pcm.sample_rate)
+        // Direktweg ohne erneutes Einlesen der WAV-Datei, wenn `Early`/`Continued` das noch unerkannte Rest-Audio
+        // lückenlos im Speicher hält (die WAV ist bereits abgeschlossen auf Platte). Sonst klassisch von Platte laden.
+        let decoded = match asr.transcribe_in_memory(rec.samples, rec.sample_rate) {
+            Some(result) => result,
+            None => {
+                // 16-Bit-Kopie vor der Erkennung freigeben: bei 20 Minuten sind das 38 MB, die sonst bis zum Ende liegen blieben
+                let pcm = wav::read_f32(&rec.wav)?;
+                crate::asr::transcribe_long(asr, &pcm.samples, pcm.sample_rate)
+            }
         };
-        let raw = match crate::asr::transcribe_long(asr, &samples, rate) {
+        let raw = match decoded {
             Ok(raw) => raw,
             Err(source) => {
                 let mut wav = rec.wav.clone();
@@ -575,15 +655,14 @@ impl RecordingStore {
                 return Err(DeliverError::Asr { wav, source });
             }
         };
-        drop(samples);
         let text = post(raw.trim());
         if text.trim().is_empty() {
             return Err(DeliverError::NothingRecognized { wav: rec.wav.clone() });
         }
-        write_atomic(&rec.raw_text_path(), raw.as_bytes()).map_err(|source| DeliverError::Persist { wav: rec.wav.clone(), source })?;
+        // Einziger synchroner Schreibvorgang vor dem Einfügen: der finale Text. Der Rohtext folgt im Aufrufer danach.
         write_atomic(&txt, text.as_bytes()).map_err(|source| DeliverError::Persist { wav: rec.wav.clone(), source })?;
         let _ = fs::remove_file(rec.quarantine_path());
-        Ok((raw, text))
+        Ok((raw, text, true))
     }
 }
 

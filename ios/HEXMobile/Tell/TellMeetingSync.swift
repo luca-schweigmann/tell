@@ -1,6 +1,5 @@
 import Foundation
-import TellCore
-import TellSync
+import TellShared
 
 /// Lossless mapping between `TellMeeting` and the Mac's sync format (`SyncDatabaseBridge`):
 /// - notes keep their sync IDs (`meetingID/noteID`); lines written on this iPhone go to `meetingID/main`,

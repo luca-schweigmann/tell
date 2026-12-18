@@ -18,7 +18,8 @@ use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VK_CONTROL, VK_V};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DispatchMessageW, GetForegroundWindow, GetWindowThreadProcessId, PeekMessageW, HWND_MESSAGE, MSG, PM_REMOVE,
+    CreateWindowExW, DispatchMessageW, GetClassNameW, GetForegroundWindow, GetGUIThreadInfo, GetWindowLongPtrW, GetWindowThreadProcessId,
+    PeekMessageW, SendMessageTimeoutW, ES_PASSWORD, GUITHREADINFO, GWL_STYLE, HWND_MESSAGE, MSG, PM_REMOVE, SMTO_ABORTIFHUNG, SMTO_BLOCK,
 };
 
 /// Mandatory-Label-RID ab der ein Prozess erhöht läuft (`SECURITY_MANDATORY_HIGH_RID`)
@@ -340,6 +341,50 @@ fn key(vk: u16, flags: u32) -> INPUT {
     INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: vk, wScan: 0, dwFlags: flags, time: 0, dwExtraInfo: 0 } } }
 }
 
+/// Edit-Control-Nachricht für das Passwortzeichen (`EM_GETPASSWORDCHAR`)
+const EM_GETPASSWORDCHAR: u32 = 0x00D2;
+
+/// Ist `hwnd` ein Passwortfeld? Prüft das Fenster-Style (`ES_PASSWORD`) und fragt bei Edit-/RichEdit-Fenstern
+/// mit Zeitlimit nach dem Passwortzeichen (`EM_GETPASSWORDCHAR`). Niemals blockierend, ungültige Handles sicher ignorieren.
+fn password_control(hwnd: HWND) -> bool {
+    if hwnd.is_null() {
+        return false;
+    }
+    // SAFETY: reine Abfrage; ungültige oder zerstörte Fenster liefern 0/null.
+    unsafe {
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        if (style as i32) & ES_PASSWORD != 0 {
+            return true;
+        }
+        let mut class = [0u16; 128];
+        let n = GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32);
+        if n <= 0 {
+            return false;
+        }
+        let name = String::from_utf16_lossy(&class[..n as usize]).to_ascii_lowercase();
+        if !name.contains("edit") && !name.contains("richedit") {
+            return false;
+        }
+        let mut result: usize = 0;
+        let ok = SendMessageTimeoutW(
+            hwnd,
+            EM_GETPASSWORDCHAR,
+            0,
+            0,
+            SMTO_ABORTIFHUNG | SMTO_BLOCK,
+            80,
+            &mut result,
+        );
+        ok != 0 && result != 0
+    }
+}
+
+/// Aktuelle Windows-Sequenznummer der Zwischenablage, ohne die Zwischenablage zu öffnen (schnell, release-tauglich)
+pub fn clipboard_sequence() -> u32 {
+    // SAFETY: reine Abfrage.
+    unsafe { GetClipboardSequenceNumber() }
+}
+
 pub struct WinOs;
 
 impl WinOs {
@@ -360,6 +405,29 @@ impl InsertOs for WinOs {
     fn is_elevated(&self, window: WindowId) -> bool {
         // Ohne eigene Stufe lässt sich nichts vergleichen: dann entscheidet der Versuch (SendInput meldet zu kurze Eingaben).
         own_integrity().map(|own| uipi_blocks(own, window_integrity(window))).unwrap_or(false)
+    }
+
+    fn is_password_field(&self, window: WindowId) -> bool {
+        if window == 0 {
+            return false;
+        }
+        // SAFETY: Fenster-Handle nur lesen; GetGUIThreadInfo arbeitet mit eigener Größe und wird bei Fehlern ignoriert.
+        unsafe {
+            let hwnd = window as HWND;
+            if password_control(hwnd) {
+                return true;
+            }
+            let mut pid = 0u32;
+            let tid = GetWindowThreadProcessId(hwnd, &mut pid);
+            if tid != 0 {
+                let mut info: GUITHREADINFO = std::mem::zeroed();
+                info.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
+                if GetGUIThreadInfo(tid, &mut info) != 0 && !info.hwndFocus.is_null() && password_control(info.hwndFocus) {
+                    return true;
+                }
+            }
+            false
+        }
     }
 
     fn type_text(&self, text: &str) -> Result<(), String> {
@@ -405,5 +473,23 @@ impl InsertOs for WinOs {
 
     fn sleep(&self, d: Duration) {
         std::thread::sleep(d);
+    }
+
+    fn schedule_restore(&self, backup: ClipboardContent, ours: ClipboardToken, delay: Duration) {
+        // Zurückspielen im Hintergrund: die Pille bestätigt sofort und das nächste Diktat blockiert nicht 1,2 s.
+        // `restore_clipboard` prüft unter geöffneter Zwischenablage atomar Marke + Sequenznummer (`Only::StillOurs`),
+        // sodass eine frische Kopie oder ein zweites Diktat in diesen 1,2 s nie überschrieben wird.
+        let bg = backup.clone();
+        if std::thread::Builder::new()
+            .name("tell-clip-restore".into())
+            .spawn(move || {
+                std::thread::sleep(delay);
+                let _ = WinOs.restore_clipboard(&bg, ours);
+            })
+            .is_err()
+        {
+            self.sleep(delay);
+            let _ = self.restore_clipboard(&backup, ours);
+        }
     }
 }

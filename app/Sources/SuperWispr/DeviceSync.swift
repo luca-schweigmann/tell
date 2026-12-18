@@ -12,11 +12,29 @@ import TellMCP
 /// Kein iCloud Drive mehr. Ohne Einschalten: kein Ordner, kein Listener, keine Verbindung. POINT/Kunde nimmt der Sync nie mit.
 @MainActor
 final class DeviceSync: ObservableObject {
-    enum Phase: Equatable { case off, idle, syncing, failed(String) }
+    enum Phase: Equatable { case off, idle, syncing, failed(String), rotationFailed(String) }
 
     @Published private(set) var phase: Phase = .off
     @Published private(set) var lastSync: Date?
     @Published private(set) var lastSummary = ""
+    /// Alte Tresore, deren Leerung nach einem Schlüsselwechsel noch nicht bestätigt ist (überlebt Neustarts).
+    @Published private(set) var pendingVaultWipes: [PendingVaultWipe] = []
+    /// Auftragsliste war nicht lesbar (z. B. beschädigte Datei): sie wird niemals überschrieben, der Retry bleibt sichtbar.
+    @Published private(set) var vaultWipesUnreadable = false
+    /// Letzter sichtbarer Löschfehler eines alten Tresors (nil, sobald alles geleert ist).
+    @Published private(set) var vaultWipeFailure: String?
+    @Published private(set) var retryingVaultWipes = false
+    var hasUnwipedOldVault: Bool { !pendingVaultWipes.isEmpty || vaultWipesUnreadable }
+    /// Klarer deutscher Hinweis für das Sync-Sheet, solange ein alter Tresor nicht bestätigt geleert ist.
+    var oldVaultWipeNotice: String? {
+        if vaultWipesUnreadable { return Self.oldVaultWipeUnreadableHint }
+        guard hasUnwipedOldVault else { return nil }
+        return vaultWipeFailure ?? Self.oldVaultWipeHint
+    }
+    nonisolated static let oldVaultWipeHint = "Neue Sync-Wörter sind aktiv. Der alte Tresor ließ sich noch nicht überall leeren. Solange er nicht geleert ist, können andere Geräte mit den bisherigen 12 Wörtern noch alte Daten lesen. Der Auftrag bleibt gespeichert und wird beim nächsten Abgleich oder Neustart wiederholt. Bitte versuche es später noch einmal."
+    nonisolated static let oldVaultWipeUnreadableHint = "Tell kann die offenen Löschaufträge für alte Tresore gerade nicht lesen. Es wurde nichts gelöscht. Bitte versuche es später noch einmal."
+    nonisolated static let retryOldVaultWipeTitle = "Jetzt erneut versuchen"
+    nonisolated static let pendingWipeFileName = "pending-vault-wipes.json"
     /// Tell Relay (nur https). Kommt aus dem Kopplungs-Link oder der Einstellung, `TELL_RELAY_URL` überschreibt.
     @Published private(set) var relayURL: URL?
     /// Zusätzlich im WLAN mit anderen Tell-Geräten abgleichen (Bonjour). Braucht die Freigabe „Lokales Netzwerk“.
@@ -40,6 +58,7 @@ final class DeviceSync: ObservableObject {
 
     let store: TellSyncStore
     let privacy: AgentPrivacyStore
+    let wipeJobs: any PendingVaultWipeStore
     @Published private(set) var deviceOnly: Bool
 
     func setDeviceOnly(_ on: Bool) throws {
@@ -88,12 +107,16 @@ final class DeviceSync: ObservableObject {
 
     init(home: URL = SuperWisprHome.url, folder: URL?? = nil, relay: URL?? = nil,
          relayClient: any SyncHTTPClient = URLSessionHTTPClient(), device: String = SnippetStore.localDevice,
-         defaults: UserDefaults = .standard, glossary: LocalGlossaryStore = .shared, snippets: SnippetStore = .shared) {
+         defaults: UserDefaults = .standard, glossary: LocalGlossaryStore = .shared, snippets: SnippetStore = .shared,
+         wipeJobs: (any PendingVaultWipeStore)? = nil) {
         let policy = AgentPrivacyStore(home: home)
         privacy = policy
         deviceOnly = policy.load().deviceOnly
-        store = TellSyncStore(dir: home.appendingPathComponent("sync", isDirectory: true), device: device,
-                              deviceOnly: { policy.load().deviceOnly })
+        let syncStore = TellSyncStore(dir: home.appendingPathComponent("sync", isDirectory: true), device: device,
+                                      deviceOnly: { policy.load().deviceOnly })
+        store = syncStore
+        self.wipeJobs = wipeJobs ?? FilePendingVaultWipeStore(
+            url: syncStore.dir.appendingPathComponent(Self.pendingWipeFileName))
         databaseDir = home.appendingPathComponent("data", isDirectory: true)
         self.defaults = defaults
         folderURL = folder ?? Self.defaultFolder(defaults: defaults)
@@ -103,6 +126,7 @@ final class DeviceSync: ObservableObject {
         self.snippets = snippets
         lanEnabled = defaults.bool(forKey: Self.lanKey)
         phase = !deviceOnly && store.isEnabled ? .idle : .off
+        _ = try? reloadVaultWipes()
     }
 
     /// eigener Ordner: `SUPERWISPR_SYNC_FOLDER` (Tests) oder Einstellung. Nie automatisch iCloud Drive.
@@ -195,20 +219,231 @@ final class DeviceSync: ObservableObject {
         scheduleSync(after: 0)
     }
 
-    /// „Sync-Key wechseln“ (Gerät entfernen): neuer Tresor mit allen Einträgen, alter Tresor wird auf allen Transporten
-    /// geleert. Andere Geräte koppeln danach mit den neuen Wörtern. Rückgabe: die neuen 12 Wörter.
+    /// „Sync-Key wechseln“ (Gerät entfernen): neuer Tresor mit allen Einträgen. Vorher werden alle aktiven Transporte
+    /// des alten Schlüssels vollständig geholt und gemergt; scheitert das, bleibt der alte Schlüssel aktiv. Danach wird
+    /// die Leerung jedes alten Transports als dauerhafter Auftrag gespeichert und sofort versucht.
+    /// Rückgabe: die neuen 12 Wörter (nil bei Abbruch).
+    @discardableResult
     func rotateKey() async -> String? {
         guard !deviceOnly, isEnabled else { return nil }
         cancelSync()
         stopListener()
         let old: SyncKey
-        do { old = try store.rotateKey() } catch { phase = .failed(error.localizedDescription); return nil }
-        for r in remotes(for: old) { try? await store.wipeAfterRotation(r.transport) }
-        guard !deviceOnly else { return phrase }
-        phase = .idle
+        do {
+            guard let active = try store.activeKey() else {
+                phase = .rotationFailed("Geräte-Sync ist nicht eingerichtet.")
+                updateListener()
+                return nil
+            }
+            old = active
+        } catch {
+            phase = .rotationFailed("Tell kann den Sync-Schlüssel gerade nicht lesen. Es wurde nichts geändert.")
+            updateListener()
+            return nil
+        }
+        let wipe = PendingVaultWipe(id: UUID().uuidString, oldKeyRoot: old.rootData,
+                                    vaultPrefix: String(old.vaultID.prefix(8)), remotes: pendingWipeRemotes(for: old))
+        // Auftrag vor dem Schlüsseltausch sichern: stürzt Tell dazwischen ab, räumt der nächste Start den alten Tresor auf.
+        do {
+            try updateVaultWipes { $0.append(wipe) }
+        } catch {
+            phase = .rotationFailed(Self.rotationStorageFailureMessage)
+            updateListener()
+            return nil
+        }
+        let oldRemotes = remotes(for: old)
+        let newKey = SyncKey.random()
+        var rotated = false
+        do {
+            _ = try await store.rotateKey(to: newKey, remotes: oldRemotes)
+            rotated = true
+        } catch {
+            let stillOld: Bool
+            do { stillOld = try store.activeKey()?.vaultID == old.vaultID } catch { stillOld = true }
+            if stillOld {
+                try? updateVaultWipes { $0.removeAll { $0.id == wipe.id } }
+                phase = .rotationFailed(Self.rotationFailureMessage(error))
+                updateListener()
+                return nil
+            }
+            // Schlüssel wurde trotz Fehler gesetzt: Auftrag bleibt und wird sofort versucht.
+        }
+        let activePhrase = store.key()?.phrase ?? newKey.phrase
+        await runPendingVaultWipes()
+        guard !deviceOnly else { return activePhrase }
+        if rotated {
+            phase = .idle
+        } else {
+            phase = .rotationFailed("Die neuen 12 Wörter sind aktiv. Der alte Stand ließ sich nicht sauber abschließen, Tell versucht das weiter. Bitte prüfe, ob alles angekommen ist.")
+        }
         updateListener()
         await syncNow()
-        return phrase
+        return activePhrase
+    }
+
+    nonisolated static let rotationStorageFailureMessage = "Der Schlüsselwechsel wurde abgebrochen, weil der Löschauftrag für den alten Tresor nicht gespeichert werden konnte. Deine bisherigen 12 Wörter gelten weiter."
+
+    nonisolated static func rotationFailureMessage(_ error: Error) -> String {
+        if let failure = error as? TellSyncStore.Failure {
+            switch failure {
+            case .rotationInProgress, .syncInProgress:
+                return "Es läuft gerade noch ein Abgleich. Bitte kurz warten und dann noch einmal versuchen. Deine bisherigen 12 Wörter gelten weiter."
+            case .notEnabled:
+                return "Nur auf diesem Gerät. Der Schlüsselwechsel wurde nicht ausgeführt."
+            case .rotationVerificationFailed:
+                return "Der neue Tresor ließ sich nicht vollständig prüfen. Deine bisherigen 12 Wörter gelten weiter."
+            case .vaultChangeUnresolved:
+                return "Der letzte Tresorwechsel ist noch nicht abgeschlossen. Bitte Tell neu starten und noch einmal versuchen. Deine bisherigen 12 Wörter gelten weiter."
+            default:
+                break
+            }
+        }
+        return "Der Schlüsselwechsel wurde abgebrochen, weil sich Änderungen von einem anderen Gerät nicht holen ließen. Deine bisherigen 12 Wörter gelten weiter. Bitte prüfe die Verbindung und versuche es noch einmal."
+    }
+
+    nonisolated static func wipeFailureMessage(_ kinds: [PendingVaultWipe.RemoteKind]) -> String {
+        var names: [String] = []
+        if kinds.contains(.relay) { names.append("Tell Relay") }
+        if kinds.contains(.folder) { names.append("Sync-Ordner") }
+        let whereText = names.isEmpty ? "" : " (\(names.joined(separator: " und ")))"
+        return "Der alte Tresor ließ sich nicht überall leeren\(whereText). Der Auftrag bleibt gespeichert und wird beim nächsten Abgleich oder Neustart wiederholt. Bitte versuche es später noch einmal."
+    }
+
+    private enum VaultWipeError: Error { case folderStillHasBlobs }
+
+    private func pendingWipeRemotes(for key: SyncKey) -> [PendingVaultWipe.Remote] {
+        var out: [PendingVaultWipe.Remote] = []
+        if let relayURL { out.append(.init(kind: .relay, location: relayURL.absoluteString)) }
+        if let folderURL {
+            out.append(.init(kind: .folder,
+                             location: Self.folderTransportURL(folderURL, key: key).standardizedFileURL.path))
+        }
+        return out
+    }
+
+    private func wipeTransport(for remote: PendingVaultWipe.Remote, key: SyncKey) -> (any SyncTransport)? {
+        switch remote.kind {
+        case .relay:
+            guard let url = URL(string: remote.location), url.scheme == "https", url.host != nil else { return nil }
+            return TellRelayTransport(baseURL: url, key: key, client: relayClient)
+        case .folder:
+            guard !remote.location.isEmpty else { return nil }
+            return BYOStorageTransport(.folder(URL(fileURLWithPath: remote.location, isDirectory: true)))
+        }
+    }
+
+    @discardableResult
+    private func reloadVaultWipes() throws -> [PendingVaultWipe] {
+        do {
+            let jobs: [PendingVaultWipe]
+            if let data = try wipeJobs.read() {
+                jobs = try JSONDecoder().decode([PendingVaultWipe].self, from: data)
+            } else {
+                jobs = []
+            }
+            pendingVaultWipes = jobs
+            vaultWipesUnreadable = false
+            return jobs
+        } catch {
+            vaultWipesUnreadable = true
+            throw error
+        }
+    }
+
+    /// Jede Änderung beginnt mit frischem, erfolgreichem Lesen (fail closed): eine unlesbare Liste wird nie ersetzt.
+    private func updateVaultWipes(_ change: (inout [PendingVaultWipe]) -> Void) throws {
+        var jobs = try reloadVaultWipes()
+        change(&jobs)
+        let data: Data? = jobs.isEmpty ? nil : try JSONEncoder().encode(jobs)
+        try wipeJobs.write(data)
+        pendingVaultWipes = jobs
+        vaultWipesUnreadable = false
+    }
+
+    /// Wiederholt alle offenen Löscheinträge für alte Tresore und löscht einen Auftrag erst, wenn jeder seiner
+    /// Transporte bestätigt leer ist. Bei Fehlern bleibt er gespeichert und der Hinweis sichtbar.
+    @discardableResult
+    func retryOldVaultWipes() async -> Bool {
+        guard !deviceOnly else { return false }
+        return await runPendingVaultWipes()
+    }
+
+    @discardableResult
+    private func runPendingVaultWipes() async -> Bool {
+        guard !retryingVaultWipes, !deviceOnly else { return false }
+        retryingVaultWipes = true
+        defer { retryingVaultWipes = false }
+        let jobs: [PendingVaultWipe]
+        do {
+            jobs = try reloadVaultWipes()
+        } catch {
+            vaultWipeFailure = Self.oldVaultWipeUnreadableHint
+            return false
+        }
+        guard !jobs.isEmpty else {
+            vaultWipeFailure = nil
+            return true
+        }
+        let active: SyncKey?
+        do {
+            active = try store.activeKey()
+        } catch {
+            vaultWipeFailure = Self.oldVaultWipeUnreadableHint
+            return false
+        }
+        var failedKinds: [PendingVaultWipe.RemoteKind] = []
+        var keptActive = false
+        for job in jobs {
+            guard let key = try? SyncKey(rootData: job.oldKeyRoot) else {
+                // Unbrauchbarer Auftrag kann nie mehr ausgeführt werden und wird nicht endlos wiederholt.
+                try? updateVaultWipes { $0.removeAll { $0.id == job.id } }
+                continue
+            }
+            if let active, active.vaultID == key.vaultID {
+                // Schlüsselwechsel kam nicht zustande: der aktive Tresor wird niemals geleert.
+                keptActive = true
+                try? updateVaultWipes { $0.removeAll { $0.id == job.id } }
+                continue
+            }
+            var jobFailedKinds: [PendingVaultWipe.RemoteKind] = []
+            for remote in job.remotes {
+                if Task.isCancelled { return false }
+                guard let transport = wipeTransport(for: remote, key: key) else {
+                    if !jobFailedKinds.contains(remote.kind) { jobFailedKinds.append(remote.kind) }
+                    continue
+                }
+                do {
+                    try await store.wipeAfterRotation(transport)
+                    if remote.kind == .folder {
+                        // FolderSyncTransport.delete ignoriert fehlende Schreibrechte: nachprüfen statt Erfolg behaupten.
+                        let folder = URL(fileURLWithPath: remote.location, isDirectory: true)
+                        let remaining = try FolderSyncTransport(dir: folder).list()
+                        if !remaining.isEmpty { throw VaultWipeError.folderStillHasBlobs }
+                    }
+                } catch is CancellationError {
+                    return false
+                } catch {
+                    if Task.isCancelled { return false }
+                    if !jobFailedKinds.contains(remote.kind) { jobFailedKinds.append(remote.kind) }
+                }
+            }
+            if jobFailedKinds.isEmpty {
+                do {
+                    try updateVaultWipes { $0.removeAll { $0.id == job.id } }
+                } catch {
+                    jobFailedKinds.append(contentsOf: job.remotes.map(\.kind))
+                }
+            }
+            for kind in jobFailedKinds where !failedKinds.contains(kind) { failedKinds.append(kind) }
+        }
+        if !failedKinds.isEmpty {
+            vaultWipeFailure = Self.wipeFailureMessage(failedKinds)
+        } else if keptActive {
+            vaultWipeFailure = "Der Schlüsselwechsel wurde nicht abgeschlossen. Deine bisherigen 12 Wörter gelten weiter."
+        } else if pendingVaultWipes.isEmpty && !vaultWipesUnreadable {
+            vaultWipeFailure = nil
+        }
+        return failedKinds.isEmpty && !keptActive && !vaultWipesUnreadable
     }
 
     private func cancelSync() {
@@ -229,10 +464,17 @@ final class DeviceSync: ObservableObject {
         lastSummary = ""
     }
 
-    /// App-Start: nur wenn eingeschaltet (sonst passiert nichts, auch kein Listener)
+    /// App-Start: nur wenn eingeschaltet (sonst passiert nichts, auch kein Listener). Offene Löscheinträge alter
+    /// Tresore werden sofort wiederholt, auch bevor der erste Abgleich läuft.
     func start() {
         guard !deviceOnly, isEnabled else { return }
         updateListener()
+        if hasUnwipedOldVault {
+            Task { [weak self] in
+                guard let self, !Task.isCancelled else { return }
+                _ = await self.retryOldVaultWipes()
+            }
+        }
         scheduleSync(after: 2)
     }
 
@@ -384,9 +626,11 @@ final class DeviceSync: ObservableObject {
             phase = .idle
             onApplied()
             if !meetings.isEmpty { onMeetingsApplied(meetings) }
+            if hasUnwipedOldVault, !retryingVaultWipes { _ = await runPendingVaultWipes() }
             return out
         } catch {
             phase = .failed(error.localizedDescription)
+            if hasUnwipedOldVault, !retryingVaultWipes { _ = await runPendingVaultWipes() }
             return nil
         }
     }
@@ -426,6 +670,23 @@ final class DeviceSync: ObservableObject {
         }
     }
 
+    /// Ehrliche Zeitzeile fürs Sync-Sheet: ein lokaler Schlüssel allein ist kein verbundenes Gerät.
+    nonisolated static func lastSyncedText(_ last: Date?, now: Date = Date()) -> String {
+        guard let last else { return "Noch nicht abgeglichen" }
+        let seconds = max(0, Int(now.timeIntervalSince(last)))
+        if seconds < 60 { return "Zuletzt abgeglichen gerade eben" }
+        if seconds < 3_600 {
+            let m = seconds / 60
+            return "Zuletzt abgeglichen vor \(m) \(m == 1 ? "Minute" : "Minuten")"
+        }
+        if seconds < 86_400 {
+            let h = seconds / 3_600
+            return "Zuletzt abgeglichen vor \(h) \(h == 1 ? "Stunde" : "Stunden")"
+        }
+        let d = seconds / 86_400
+        return d == 1 ? "Zuletzt abgeglichen gestern" : "Zuletzt abgeglichen vor \(d) Tagen"
+    }
+
     var statusLine: String {
         if deviceOnly { return "Nur auf diesem Gerät. Sync pausiert." }
         switch phase {
@@ -434,6 +695,7 @@ final class DeviceSync: ObservableObject {
             return "Aus. Mit denselben 12 Wörtern auf jedem Gerät, Ende-zu-Ende verschlüsselt."
         case .syncing: return "Gleicht ab über \(transportLine) …"
         case .failed(let m): return "Abgleich fehlgeschlagen: \(m)"
+        case .rotationFailed(let m): return m
         case .idle:
             guard let lastSync else { return "An, Ende-zu-Ende verschlüsselt (\(transportLine))." }
             return "An (\(transportLine)). Zuletzt \(lastSync.formatted(date: .omitted, time: .shortened)): \(lastSummary)."

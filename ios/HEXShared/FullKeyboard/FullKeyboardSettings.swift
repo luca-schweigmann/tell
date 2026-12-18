@@ -80,9 +80,13 @@ struct FullKeyboardSettings {
         static let emojiShortcodes = "experiments.emojiShortcodes"
     }
 
+    /// One App Group store for this process. Building `UserDefaults(suiteName:)` per settings
+    /// read hit `cfprefsd` at keyboard polling rate; every settings type reuses this handle.
+    nonisolated(unsafe) static let sharedGroupDefaults: UserDefaults? = UserDefaults(suiteName: KeyboardBridge.appGroup)
+
     private let defaults: UserDefaults?
 
-    init(defaults: UserDefaults? = UserDefaults(suiteName: KeyboardBridge.appGroup)) {
+    init(defaults: UserDefaults? = FullKeyboardSettings.sharedGroupDefaults) {
         self.defaults = defaults
     }
 
@@ -432,5 +436,42 @@ struct FullKeyboardSettings {
             default: break
             }
         }
+    }
+}
+
+/// Pacing for the keyboard's two clocks: the 30 Hz level tick (in-memory only) and the
+/// App Group fallback poll, which stays quiet outside active dictations.
+nonisolated enum KeyboardPolling {
+    static let levelInterval: TimeInterval = 1.0 / 30
+    static let activeBridgeInterval: TimeInterval = 0.25
+    static let idleBridgeInterval: TimeInterval = 1.0
+    static let settingsSyncInterval: TimeInterval = 3.0
+}
+
+/// Decides when `FullKeyboardView.syncSettings()` may run again: at once on appearing and on
+/// a defaults change, otherwise at most once per `interval`.
+nonisolated struct KeyboardSettingsSyncGate: Sendable {
+    static let interval = KeyboardPolling.settingsSyncInterval
+    private var lastSync: TimeInterval?
+
+    @discardableResult
+    mutating func syncIfDue(
+        now: TimeInterval,
+        settingsChanged: Bool = false,
+        force: Bool = false
+    ) -> Bool {
+        if force || settingsChanged || lastSync.map({ now - $0 >= Self.interval }) ?? true {
+            lastSync = now
+            return true
+        }
+        return false
+    }
+
+    mutating func markSynced(at now: TimeInterval) {
+        lastSync = now
+    }
+
+    mutating func reset() {
+        lastSync = nil
     }
 }

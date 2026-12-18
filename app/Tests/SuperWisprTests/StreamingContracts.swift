@@ -60,9 +60,13 @@ enum StreamingContracts {
 
     static func replay(_ audio: [Int16], fake: Fake, enabled: Bool = true) async -> (StreamingASR, StreamingASR.Result?) {
         var have = 0
-        let stream = StreamingASR(read: { off in fake.offset = off; return off < have ? Array(audio[off..<have]) : [] },
-                                  ready: { true },
-                                  transcribe: { try fake.pieces($0) })
+        let read: (Int) -> [Int16] = { off in fake.offset = off; return off < have ? Array(audio[off..<have]) : [] }
+        let readRange: (Range<Int>) -> [Int16] = { range in
+            fake.offset = range.lowerBound
+            let lo = max(0, range.lowerBound), hi = min(have, range.upperBound)
+            return lo < hi ? Array(audio[lo..<hi]) : []
+        }
+        let stream = StreamingASR(read: read, ready: { true }, transcribe: { try fake.pieces($0) }, readRange: readRange)
         stream.enabled = enabled
         while have < audio.count {
             have = min(audio.count, have + 16_000 * 6 / 10)
@@ -76,8 +80,15 @@ enum StreamingContracts {
     /// Wie in der App mit Turbo: Pegel und Rest-Vorab alle 100 ms, Stücke alle 600 ms, virtuelle Uhr.
     static func replayTurbo(_ audio: [Int16], fake: Fake, prepare: Bool = true) async -> (StreamingASR, Int, StreamingASR.Result?) {
         var have = 0
-        let stream = StreamingASR(read: { off in fake.offset = off; return off < have ? Array(audio[off..<have]) : [] },
-                                  ready: { true }, transcribe: { try fake.pieces($0) }, clock: { Double(have) / 16_000 })
+        let read: (Int) -> [Int16] = { off in fake.offset = off; return off < have ? Array(audio[off..<have]) : [] }
+        let readRange: (Range<Int>) -> [Int16] = { range in
+            fake.offset = range.lowerBound
+            let lo = max(0, range.lowerBound), hi = min(have, range.upperBound)
+            return lo < hi ? Array(audio[lo..<hi]) : []
+        }
+        let stream = StreamingASR(read: read,
+                                  ready: { true }, transcribe: { try fake.pieces($0) }, clock: { Double(have) / 16_000 },
+                                  readRange: readRange)
         var step = 0
         while have < audio.count {
             have = min(audio.count, have + 1_600)

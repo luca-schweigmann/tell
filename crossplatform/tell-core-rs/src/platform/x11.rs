@@ -194,6 +194,12 @@ struct Grab {
     modifier_only: bool,
 }
 
+/// Nur Wiederholungen einer wirklich gegriffenen Haupttaste werden verworfen; wartende Fremdtasten und der
+/// Modifier-Durchgriff (AltGr) müssen an die App zurück, sonst fehlen eingegebene Zeichen wie „@“.
+fn replay_pending_press(grabs: &[Grab], detail: u8) -> bool {
+    !grabs.iter().any(|g| !g.modifier_only && g.keycodes.contains(&detail))
+}
+
 pub struct X11Hotkey {
     conn: RustConnection,
     root: Window,
@@ -253,10 +259,11 @@ impl X11Hotkey {
                 Hold::ReceiverGone => return Ok(()),
                 Hold::Failed(e) => return Err(e),
             }
-            // Wiederholungen der gehaltenen Taste verwerfen; angehaltene Tastatur nie hängen lassen
+            // Während des Haltens wartende Tastendrücke unterscheiden: Auto-Wiederholungen der gegriffenen Hotkey-Taste
+            // bleiben geschluckt, alle anderen (auch das Q in AltGr+Q) werden an die App zurückgespielt.
             while let Some(ev) = self.conn.poll_for_event().map_err(|e| x(&e))? {
                 if let Event::KeyPress(p) = ev {
-                    if self.grabs.iter().any(|g| g.modifier_only && g.keycodes.contains(&p.detail)) {
+                    if replay_pending_press(&self.grabs, p.detail) {
                         self.conn.allow_events(Allow::REPLAY_KEYBOARD, p.time).map_err(|e| x(&e))?;
                     }
                 }
@@ -304,6 +311,17 @@ mod tests {
         set(&mut now, 24); // Q
         assert!(new_key_down(&now, &at_press, &[108]));
         assert!(is_down(&now, 24) && !is_down(&now, 25));
+    }
+
+    #[test]
+    fn pending_keypresses_distinguish_hotkey_repeats_from_foreign_and_modifier_keys() {
+        let grabs = vec![
+            Grab { trigger: TriggerId::Primary, keycodes: vec![108], modifier_only: true },
+            Grab { trigger: TriggerId::Secondary, keycodes: vec![65], modifier_only: false },
+        ];
+        assert!(replay_pending_press(&grabs, 108), "AltGr selbst geht durch");
+        assert!(replay_pending_press(&grabs, 24), "Q aus AltGr+Q wird zurückgespielt");
+        assert!(!replay_pending_press(&grabs, 65), "Wiederholung der gegriffenen Haupttaste bleibt geschluckt");
     }
 
     #[test]

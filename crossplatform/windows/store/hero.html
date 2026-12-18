@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="de">
+<meta charset="utf-8">
+<title>Tell für Windows</title>
+<style>
+/* Geist Latin, SIL Open Font License 1.1. Copyright und Lizenz in ../ui/index.html. */
+@font-face{font-family:Geist;src:url(Geist-Latin.woff2) format("woff2");font-weight:100 900}
+*{box-sizing:border-box;margin:0}
+body{width:1440px;height:810px;overflow:hidden;background:#faf8f4;color:#171513;font-family:Geist,sans-serif}
+.mark{display:flex;align-items:center;gap:10px;font-size:47px;font-weight:690;letter-spacing:-.05em;line-height:1}
+.mark img{width:50px;border-radius:22%}
+header{position:absolute;left:86px;top:66px}
+main{position:absolute;left:80px;top:246px}
+h1{font-size:126px;font-weight:680;letter-spacing:-.059em;line-height:.98}
+em{color:#d63a24;font-style:normal}
+p{display:flex;align-items:center;gap:16px;margin:42px 0 0 6px;font-size:27px;font-weight:490;letter-spacing:-.036em}
+.pill{position:relative;width:132px;height:58px}
+.pill:before{content:"";position:absolute;inset:-40px;background:url(pill.png) center/210px auto no-repeat}
+.apple{position:absolute;width:714px;right:32px;top:52px;mix-blend-mode:darken;mask-image:radial-gradient(ellipse,#000 62%,transparent 73%)}
+#view{display:none}
+.screen :is(header,main,.apple),.poster :is(main,.apple){display:none}
+.screen #view{display:flex;flex-direction:column;align-items:center;gap:40px;padding-top:51px}
+h2{font-size:61px;line-height:1;font-weight:660;letter-spacing:-.056em}
+#ui{width:1160px;border-radius:15px;box-shadow:0 0 0 1px #17151322,0 16px 42px -10px #39241228}
+.poster{height:2160px;display:grid;place-items:center}
+.poster header{position:static;flex-direction:column;gap:70px;font-size:298px}
+.poster .mark img{width:854px}
+</style>
+<header class="mark"><img src="../../../app/Resources/AppIcon-master-1024.png" alt="">Tell</header>
+<img class="apple" src="glasapfel.webp" alt="">
+<main>
+  <h1>Du redest,<br>Tell tippt<em>.</em></h1>
+  <p><span class="pill"></span>Halte AltGr gedrückt und sprich.</p>
+</main>
+<section id="view"><h2></h2><img id="ui" alt=""></section>
+</html>

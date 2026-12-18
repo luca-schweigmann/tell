@@ -70,7 +70,7 @@ if [ ! -f "$model/tokens.txt" ]; then
   curl -sSL https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8.tar.bz2 | tar -xj -C "$data"
   mv "$data/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8" "$model"
 fi
-curl -sSfL -o "$data/de.wav" https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8/resolve/main/test_wavs/de.wav
+curl -sSfL -o "$data/de.wav" https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8/resolve/ed5d745623472f97cfc2e6c2916ee248798fc5a8/test_wavs/de.wav
 ffmpeg -v error -y -t 3.5 -i "$data/de.wav" -ar 16000 -ac 1 -c:a pcm_s16le "$data/de-3s.wav"
 espeak-ng -v de -s 140 -w "$data/kunde-raw.wav" "Bitte schreibe dem Kunde eine kurze Antwort." && ffmpeg -v error -y -i "$data/kunde-raw.wav" -ar 16000 -ac 1 -c:a pcm_s16le "$data/kunde.wav" || echo "espeak-ng ohne Ton: Kunde-Probe entfällt"
 ls -l "$data"/*.wav

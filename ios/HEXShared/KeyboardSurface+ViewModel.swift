@@ -25,21 +25,104 @@ nonisolated enum DictationRoute: Equatable, Sendable {
         isModelInstalled: Bool,
         isWarmAvailable: Bool,
         localAvailable: Bool,
-        opensHexReason: KeyboardSelfDictation.Reason?
+        opensHexReason: KeyboardSelfDictation.Reason?,
+        isLocalCaptureActive: Bool = false
     ) -> DictationRoute {
         guard hasFullAccess else { return .setUp }
+        // Build 36: a local WebKit capture that is already running is binding. Never switch it
+        // to the warm session or discard it mid-dictation.
+        if isLocalCaptureActive { return .inKeyboard }
         // In-keyboard dictation uses the keyboard's own speech model, not Hex's, so it still
         // dictates while Hex's isn't installed (a first download, Continue without a model, a
         // failed preparation), as 1.0.4 did. A warm session needs Hex's model.
         guard isModelInstalled else { return localAvailable ? .inKeyboard : .needsModel }
+        // Build 36: an active, healthy background warm session (`Tell bereit halten`) takes the
+        // dictation in place over its native stereo session — no WebKit microphone, no music pause.
+        // With the warm session off, the local WebKit cold start stays exactly as before.
         if isWarmAvailable { return .warm }
         if localAvailable { return .inKeyboard }
+        // Never opens Tell (App Review 4.4.1): the keyboard only says where to dictate.
         return .opensHex(opensHexReason)
+    }
+
+    /// Build 36 alias for callers that name the healthy background warm session explicitly.
+    static func resolve(
+        hasFullAccess: Bool,
+        isModelInstalled: Bool,
+        isWarmSessionActive: Bool,
+        localAvailable: Bool,
+        opensHexReason: KeyboardSelfDictation.Reason?,
+        isLocalCaptureActive: Bool = false
+    ) -> DictationRoute {
+        resolve(
+            hasFullAccess: hasFullAccess,
+            isModelInstalled: isModelInstalled,
+            isWarmAvailable: isWarmSessionActive,
+            localAvailable: localAvailable,
+            opensHexReason: opensHexReason,
+            isLocalCaptureActive: isLocalCaptureActive
+        )
     }
 
     /// Whether dictation starts without leaving the host app (warm session or in-keyboard).
     var dictatesInPlace: Bool {
         self == .warm || self == .inKeyboard
+    }
+}
+
+extension KeyboardSnapshot {
+    /// Build 36: a live, healthy background warm session (`Tell bereit halten`): fresh heartbeat,
+    /// ready state and unexpired timeout. A local keyboard snapshot or a stale recording is not one.
+    func isWarmSessionActive(at now: TimeInterval) -> Bool {
+        let heartbeatFresh = heartbeat > 0 && now - heartbeat < 3.0
+        return heartbeatFresh && state == .ready && expiresAt > now
+    }
+
+    /// Build 37 P0 (`test52`): a warm dictation may start or confirm while the warm session is
+    /// idle and healthy, OR while the touch-down's provisional `.start` has already made Tell
+    /// record `armedJobID` (`.starting` / `.recording`, or `.ready` before it picks the start up).
+    /// The running provisional recording is ours and must be confirmed instead of abandoned.
+    func canConfirmOrStartWarm(armedJobID: String?, at now: TimeInterval) -> Bool {
+        if isWarmSessionActive(at: now) { return true }
+        guard let armedJobID,
+              jobID == armedJobID,
+              isAvailable(at: now) else { return false }
+        return state == .starting || state == .recording || state == .ready
+    }
+
+    /// The command a committed warm dictation sends: `.confirm` keeps the touch-down's
+    /// provisional recording, `.start` opens one; nil when no warm session can take it.
+    func warmDictationCommand(armedJobID: String?, at now: TimeInterval) -> KeyboardCommandKind? {
+        guard canConfirmOrStartWarm(armedJobID: armedJobID, at: now) else { return nil }
+        return armedJobID == nil ? .start : .confirm
+    }
+
+    /// Whether this snapshot is the live job `jobID` of a warm dictation (starting, recording,
+    /// transcribing or its ready heartbeat). Keeps the warm route while our own warm job runs.
+    func isWarmDictationActive(jobID: String?, at now: TimeInterval) -> Bool {
+        guard let jobID, self.jobID == jobID, isAvailable(at: now) else { return false }
+        return state == .starting || state == .recording || state == .transcribing || state == .ready
+    }
+
+    /// Whether the keyboard must treat the warm route as active: either the healthy ready warm
+    /// session or a warm dictation it started for `armedJobID`/`activeJobID` that is still running.
+    /// Build 37 D1: a fresh keyboard instance (after closing the keyboard or switching apps)
+    /// can also re-attach to an available `.starting`/`.recording`/`.transcribing` warm job
+    /// even though it has no local `armedJobID`/`activeJobID` yet.
+    func isWarmActiveForKeyboard(armedJobID: String?, activeJobID: String?, at now: TimeInterval) -> Bool {
+        if isWarmSessionActive(at: now) { return true }
+        if isWarmDictationActive(jobID: activeJobID ?? armedJobID, at: now) { return true }
+        return reattachableWarmJobID(at: now) != nil
+    }
+
+    /// The running warm job a fresh keyboard instance should adopt so its route stays `.warm`
+    /// instead of falling back to a local `WKWebView` capture while Tell still records or
+    /// transcribes it in the background.
+    func reattachableWarmJobID(at now: TimeInterval) -> String? {
+        guard isAvailable(at: now),
+              state == .starting || state == .recording || state == .transcribing,
+              let jobID, !jobID.isEmpty else { return nil }
+        return jobID
     }
 }
 
@@ -148,6 +231,13 @@ final class KeyboardViewModel: ObservableObject {
     @Published var returnKeyEnabled = true
     @Published var isModelInstalled = false
     @Published private(set) var isWarmAvailable = false
+    /// Build 36: active, healthy warm session from the app snapshot (`Tell bereit halten`).
+    @Published private(set) var isWarmSessionActive = false
+    /// Build 36: a local WebKit capture is already running or transcribing.
+    @Published private(set) var isLocalCaptureActive = false
+    /// Route fixed at the touch-down on Dictate/the Hex key, so a warm transition mid-press can
+    /// never change the gesture's target or discard a running local capture.
+    private var pressedRoute: DictationRoute?
     @Published private(set) var stagePhase: StagePhase = .idle
     @Published private(set) var statusMessage: String?
     /// Why Dictate needs Tell when in-keyboard dictation can't take it, fed by `KeyboardViewController`.
@@ -155,13 +245,24 @@ final class KeyboardViewModel: ObservableObject {
 
     /// The single precedence table for what happens when a finger lands to dictate.
     var route: DictationRoute {
-        DictationRoute.resolve(
+        if let pressedRoute { return pressedRoute }
+        return DictationRoute.resolve(
             hasFullAccess: hasFullAccess,
             isModelInstalled: isModelInstalled,
-            isWarmAvailable: isWarmAvailable,
+            isWarmAvailable: isWarmSessionActive,
             localAvailable: onLocalDictateTap != nil,
-            opensHexReason: opensHexReason
+            opensHexReason: opensHexReason,
+            isLocalCaptureActive: isLocalCaptureActive
         )
+    }
+
+    /// Fixes the route for the current touch-down: exactly one route per key press.
+    func lockRouteForPress() {
+        pressedRoute = route
+    }
+
+    func unlockRouteAfterPress() {
+        pressedRoute = nil
     }
 
     /// A tap on Dictate or the Hex key records through Hex's warm session (including retrying
@@ -256,6 +357,15 @@ final class KeyboardViewModel: ObservableObject {
         }
     }
 
+    /// The stopped notice's ✕, or typing: the note goes at once. An offered dictation stays
+    /// where it is (Paste dictation), and the recording stays in the history either way.
+    func dismissStoppedNote() {
+        stoppedNoteWork?.cancel()
+        stoppedNoteWork = nil
+        guard offeredDictationStoppedAfter != nil else { return }
+        offeredDictationStoppedAfter = nil
+    }
+
     /// Failure message shown consistently by both the dictation bar and the full keyboard.
     var failureMessage: String? {
         if case .message(let text, isFailure: true) = statusSlot { return text }
@@ -277,6 +387,9 @@ final class KeyboardViewModel: ObservableObject {
     /// The last dictation went in as spoken while Translate what I say was on: both keyboards
     /// say so for a few seconds, with the fix.
     @Published var translationNote: TranslationFailure?
+    /// A short "DE"/"EN" badge on the space bar after a quick space-bar language swipe.
+    @Published private(set) var spaceLanguageHint: String?
+    private var spaceLanguageHintWork: Task<Void, Never>?
     /// Translate what I say's target whether it is on or off, for the keyboards' Translate to
     /// <language> switch; nil hides the switch (no Apple translation before iOS 26).
     @Published var translationLanguage: String?
@@ -286,13 +399,49 @@ final class KeyboardViewModel: ObservableObject {
     @Published var showsEmojiKey = true
     /// A finished dictation the keyboard didn't insert by itself (it missed its moment, or
     /// the keyboard came back in another field): the full keyboard's strip and the dictation
-    /// bar's top row offer Paste dictation, which calls `onPasteDictation`.
+    /// bar's top row offer it, which calls `onPasteDictation`.
     @Published var offeredDictation: String?
+    /// True while an offered dictation is the keyboard's own but came from a different field
+    /// and is still fresh (`KeyboardHeldDictation`): the offer says "Insert last dictation"
+    /// with ✕, not the plain "Paste dictation".
+    @Published private(set) var offeredDictationIsHeld = false
     /// Where an offered dictation stopped when the keyboard closed during it, said beside
     /// Paste dictation for a few seconds (`showStoppedNote`).
     @Published private(set) var offeredDictationStoppedAfter: TimeInterval?
     private var stoppedNoteWork: Task<Void, Never>?
     static let stoppedNoteDuration: Duration = .seconds(8)
+
+    /// A leftover recording from an earlier keyboard is being transcribed right now
+    /// (`KeyboardLocalDictation`): both keyboards show "Transcribing…" so reopening doesn't
+    /// look like an empty idle bar.
+    @Published private(set) var isRecoveringLeftRecording = false
+
+    /// "Transcribing…" while a leftover recording is recovered or a dictation is still
+    /// being transcribed, so reopening doesn't look like an empty idle bar.
+    var recoveryStatusText: String? {
+        hasFullAccess && (isRecoveringLeftRecording || stagePhase == .transcribing)
+            ? String(localized: "Transcribing…")
+            : nil
+    }
+
+    func setRecoveringLeftRecording(_ active: Bool) {
+        if isRecoveringLeftRecording != active { isRecoveringLeftRecording = active }
+    }
+
+    /// Shows or clears an offered dictation with its kind; a held dictation is the keyboard's
+    /// fresh leftover from another field and gets the "Insert last dictation" chip with ✕.
+    func setOfferedDictation(_ text: String?, isHeld: Bool = false) {
+        let held = text != nil && isHeld
+        if offeredDictation != text { offeredDictation = text }
+        if offeredDictationIsHeld != held { offeredDictationIsHeld = held }
+    }
+
+    /// Tapped ✕, typed elsewhere, or started a new dictation: the offer goes away cleanly.
+    func dismissOfferedDictation() {
+        if offeredDictation != nil { offeredDictation = nil }
+        if offeredDictationIsHeld { offeredDictationIsHeld = false }
+        showStoppedNote(nil)
+    }
 
     // Non-published live telemetry read directly by `DotScopeHostView` / button tap handlers
     // so 25–30 Hz polling never invalidates SwiftUI views mid-spring.
@@ -310,9 +459,42 @@ final class KeyboardViewModel: ObservableObject {
     var onHexKeyAbandon: (() -> Void)?
     var onStopTap: (() -> Void)?
     var onCancelTap: (() -> Void)?
+    /// Seconds left while the keyboard keeps the microphone open after a dictation
+    /// (`KeyboardMicHold`), nil when it doesn't.
+    @Published private(set) var micHoldSecondsLeft: Int?
+    /// ✕ on the open microphone's notice, or typing: close it now.
+    var onEndMicHold: ((String) -> Void)?
+
+    func setMicHoldSecondsLeft(_ seconds: Int?) {
+        if micHoldSecondsLeft != seconds { micHoldSecondsLeft = seconds }
+    }
     var onStyleSelected: ((DictationStyle) -> Void)?
     /// A language picked in the keyboard's switch; nil is Automatic.
     var onLanguageSelected: ((String?) -> Void)?
+
+    /// A short horizontal swipe (< 350 ms) along the space bar: switches only the dictation
+    /// language between German and English, never the keys' layout.
+    @discardableResult
+    func swipeDictationLanguage(by step: Int) -> String? {
+        guard hasFullAccess else { return nil }
+        let supported = languageChoices + moreLanguages
+        let target = SpaceLanguageSwipe.nextLanguage(from: effectiveLanguage, step: step, supported: supported)
+        onLanguageSelected?(target)
+        if dictationLanguage != target { dictationLanguage = target }
+        let hint = SpaceLanguageSwipe.badge(for: target)
+        showSpaceLanguageHint(hint)
+        return target
+    }
+
+    func showSpaceLanguageHint(_ hint: String) {
+        spaceLanguageHint = hint
+        spaceLanguageHintWork?.cancel()
+        spaceLanguageHintWork = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(1.3))
+            guard !Task.isCancelled else { return }
+            self?.spaceLanguageHint = nil
+        }
+    }
     /// A language taken off the keyboard's switch (a long press on it, then Remove).
     var onLanguageRemoved: ((String) -> Void)?
     /// Translate to <language> switched on (true) or off where you dictate.
@@ -333,6 +515,33 @@ final class KeyboardViewModel: ObservableObject {
     /// The translation note's ✕.
     var onDismissTranslationNote: (() -> Void)?
     var onPasteDictation: (() -> Void)?
+    /// ✕ on the "Insert last dictation" offer: drop the held dictation and clear the chip.
+    var onDismissOfferedDictation: (() -> Void)?
+    /// Long press on the Tell mark / Hex key: load and show the last saved dictations.
+    var onShowRecentDictations: (() -> Void)?
+    /// One tap on a recent dictation: insert it into the current field right away.
+    var onRecentDictationSelected: ((TellHistoryEntry) -> Void)?
+    @Published private(set) var recentDictations: [TellHistoryEntry] = []
+    @Published private(set) var showsRecentDictations = false
+
+    func presentRecentDictations(_ entries: [TellHistoryEntry]) {
+        recentDictations = Array(entries.prefix(KeyboardRecentDictations.limit))
+        showsRecentDictations = true
+    }
+
+    /// Selects one of the presented recent dictations, closes the list and hands its text to
+    /// the keyboard for insertion. Returns the selected entry for tests.
+    @discardableResult
+    func selectRecentDictation(id: String) -> TellHistoryEntry? {
+        guard let entry = KeyboardRecentDictations.entry(in: recentDictations, matching: id) else { return nil }
+        showsRecentDictations = false
+        onRecentDictationSelected?(entry)
+        return entry
+    }
+
+    func dismissRecentDictations() {
+        showsRecentDictations = false
+    }
     /// The dictation bar's light haptic for each press; the keyboard allows it with Full
     /// Access and Settings › Keyboard › Haptics, as the full keyboard's keys.
     var onKeyFeedback: (() -> Void)?
@@ -415,6 +624,8 @@ final class KeyboardViewModel: ObservableObject {
             isModelInstalled: isModelInstalled,
             style: style,
             now: now,
+            isWarmSessionActive: isWarmSessionActive,
+            isLocalCaptureActive: isLocalCaptureActive,
             animated: animated
         )
     }
@@ -426,7 +637,9 @@ final class KeyboardViewModel: ObservableObject {
         style newStyle: DictationStyle,
         now: TimeInterval,
         clearPending: Bool = false,
-        animated: Bool
+        animated: Bool,
+        isWarmSessionActive warmSessionActiveOverride: Bool? = nil,
+        isLocalCaptureActive localCaptureActive: Bool = false
     ) {
         // A job Hex stopped heartbeating for is over (Hex ended, crashed or was suspended
         // mid-dictation): without this its last snapshot held every keyboard in recording or
@@ -459,12 +672,16 @@ final class KeyboardViewModel: ObservableObject {
             : nil
         clock.update(recordingElapsed: recordingElapsed, warmRemaining: warmRemaining)
 
+        let nextWarmSession = newFullAccess
+            && (warmSessionActiveOverride ?? newSnapshot.isWarmSessionActive(at: now))
         reconcileVisualState(
             hasFullAccess: newFullAccess,
             snapshot: newSnapshot,
             isModelInstalled: newModelInstalled,
             style: newStyle,
             now: now,
+            isWarmSessionActive: nextWarmSession,
+            isLocalCaptureActive: localCaptureActive,
             animated: animated
         )
     }
@@ -496,6 +713,8 @@ final class KeyboardViewModel: ObservableObject {
         isModelInstalled newModelInstalled: Bool,
         style newStyle: DictationStyle,
         now: TimeInterval,
+        isWarmSessionActive newWarmSessionActive: Bool = false,
+        isLocalCaptureActive newLocalCaptureActive: Bool = false,
         animated: Bool
     ) {
         let nextWarm = newFullAccess && snap.isAvailable(at: now)
@@ -505,6 +724,8 @@ final class KeyboardViewModel: ObservableObject {
 
         let changed = hasFullAccess != newFullAccess
             || isWarmAvailable != nextWarm
+            || isWarmSessionActive != newWarmSessionActive
+            || isLocalCaptureActive != newLocalCaptureActive
             || isModelInstalled != newModelInstalled
             || stagePhase != nextStage
             || statusMessage != nextMessage
@@ -513,12 +734,14 @@ final class KeyboardViewModel: ObservableObject {
         guard changed else { return }
 
         let commit = {
-            self.hasFullAccess = newFullAccess
-            self.isWarmAvailable = nextWarm
-            self.isModelInstalled = newModelInstalled
-            self.stagePhase = nextStage
-            self.statusMessage = nextMessage
-            self.style = newStyle
+            if self.hasFullAccess != newFullAccess { self.hasFullAccess = newFullAccess }
+            if self.isWarmAvailable != nextWarm { self.isWarmAvailable = nextWarm }
+            if self.isWarmSessionActive != newWarmSessionActive { self.isWarmSessionActive = newWarmSessionActive }
+            if self.isLocalCaptureActive != newLocalCaptureActive { self.isLocalCaptureActive = newLocalCaptureActive }
+            if self.isModelInstalled != newModelInstalled { self.isModelInstalled = newModelInstalled }
+            if self.stagePhase != nextStage { self.stagePhase = nextStage }
+            if self.statusMessage != nextMessage { self.statusMessage = nextMessage }
+            if self.style != newStyle { self.style = newStyle }
         }
 
         if animated {

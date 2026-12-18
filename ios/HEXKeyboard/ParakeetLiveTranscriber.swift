@@ -64,12 +64,10 @@ final class ParakeetLiveTranscriber: LiveTranscriptSource {
             memcpy(target, base, frames * 2)
         }
         let capacity = AVAudioFrameCount((Double(frames) * Self.sampleRate / inputFormat.sampleRate).rounded(.up) + 32)
-        guard let converted = AVAudioPCMBuffer(pcmFormat: modelFormat, frameCapacity: capacity) else { return }
-        let once = OneShotInput(source)
-        var error: NSError?
-        converter.convert(to: converted, error: &error) { _, status in once.next(status) }
-        guard error == nil, let channel = converted.floatChannelData?[0] else { return }
-        samples.append(contentsOf: UnsafeBufferPointer(start: channel, count: Int(converted.frameLength)))
+        for converted in converter.convertAll(OneShotInput(source), capacity: capacity).outputs {
+            guard let channel = converted.floatChannelData?[0] else { continue }
+            samples.append(contentsOf: UnsafeBufferPointer(start: channel, count: Int(converted.frameLength)))
+        }
         runPassIfDue()
     }
 

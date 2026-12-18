@@ -27,6 +27,7 @@ enum TargetContracts {
             var target: Int?
             var count = 0
             var clipboard = "appShot"
+            var composer = ""
             init(focused: Int?, target: Int?) { self.focused = focused; self.target = target }
             var pastes: Int { log.filter { $0 == "⌘V" }.count }
 
@@ -37,12 +38,13 @@ enum TargetContracts {
         }
         func run(_ id: String, focused: Bool, findable: Bool, image: Bool,
                  focusAfterAction: Int = 1, onSleep: @escaping (Double, Fake) -> Void = { _, _ in },
-                 onWrite: @escaping (CodingAgentDelivery.Clip, Fake) -> Void = { _, _ in }) async -> (CodingAgentDelivery.Outcome, Fake) {
+                 onWrite: @escaping (CodingAgentDelivery.Clip, Fake) -> Void = { _, _ in },
+                 onFiles: @escaping (Fake) -> Void = { _ in }) async -> (CodingAgentDelivery.Outcome, Fake) {
             let f = Fake(focused: focused ? 1 : nil, target: findable ? 1 : nil)
             let fx = CodingAgentDelivery.Effects(
                 isFrontmost: { f.frontmost },
                 activate: { f.log.append("aktivieren") },
-                paste: { f.log.append("⌘V") },
+                paste: { f.log.append("⌘V"); if f.clipboard == "text" { f.composer += "text" } },
                 sleep: { seconds in
                     f.log.append(String(format: "warte %.2f", seconds))
                     onSleep(seconds, f)
@@ -61,13 +63,15 @@ enum TargetContracts {
                     let ownCount = f.count
                     onWrite(clip, f)
                     return ownCount
-                })
+                },
+                composerText: { f.composer },
+                filesReady: { onFiles(f); return true })
             return (await CodingAgentDelivery.deliver(to: id, hasImage: image, clipboardCount: 0, effects: fx), f)
         }
         let t3 = "com.t3tools.t3code"
-        // (a) Fokus nicht im Composer → erst fokussieren → Bild, dann Text, dann volle Zwischenablage
+        // (a) Fokus nicht im Composer → erst fokussieren → Text, dann Dateien, dann volle Zwischenablage
         let (a, fa) = await run(t3, focused: false, findable: true, image: true)
-        let twoStep = ["fokussieren", "warte 0.06", "schreibe image", "⌘V", "warte 0.18", "schreibe text", "⌘V", "warte 0.10", "schreibe appShot"]
+        let twoStep = ["fokussieren", "warte 0.06", "schreibe text", "⌘V", "schreibe files", "⌘V", "warte 0.25", "schreibe appShot"]
         // (b) kein Composer auffindbar → 0× ⌘V, ehrlich nur Zwischenablage
         let (b, fb) = await run(t3, focused: false, findable: false, image: true)
         // (c) nur Text, Fokus sitzt → genau 1× ⌘V, kein Umschreiben
@@ -80,27 +84,24 @@ enum TargetContracts {
             && b == .clipboardOnly("T3 Code") && fb.pastes == 0 && fb.log == ["fokussieren"]
             && c == .pasted("T3 Code") && fc.log == ["⌘V"]
             && d == .clipboardOnly("Ghostty") && fd.log.isEmpty && fd.pastes == 0 && terminals
-        report("App-Shot-Composer: fokussiert erst, dann Bild und Text in 2 Schritten; ohne Composer 0× ⌘V und ehrlich Zwischenablage; nur Text 1× ⌘V; Terminal nie ⌘V",
+        report("App-Shot-Composer: fokussiert erst, dann Text und Dateien in 2 Schritten, ohne feste Pause dazwischen; ohne Composer 0× ⌘V und ehrlich Zwischenablage; nur Text 1× ⌘V; Terminal nie ⌘V",
                ok, "\(a) \(fa.log) | \(b) \(fb.log) | \(c) \(fc.log) | \(d) \(fd.log)")
 
-        let (appSwitch, appSwitchFake) = await run(t3, focused: true, findable: false, image: true, onSleep: { seconds, fake in
-            if seconds == CodingAgentDelivery.imageSettle { fake.frontmost = false }
-        })
+        // Gleiche vier Störungen wie früher, nur steht jetzt der Text zuerst und die Dateien folgen
+        let (appSwitch, appSwitchFake) = await run(t3, focused: true, findable: false, image: true, onFiles: { $0.frontmost = false })
         let (firstPasteBlocked, firstPasteFake) = await run(t3, focused: true, findable: false, image: true, onWrite: { clip, fake in
-            if clip == .image { fake.frontmost = false }
-        })
-        let (focusSwitch, focusSwitchFake) = await run(t3, focused: true, findable: false, image: true, onSleep: { seconds, fake in
-            if seconds == CodingAgentDelivery.imageSettle { fake.focused = 2 }
-        })
-        let (textPasteBlocked, textPasteFake) = await run(t3, focused: true, findable: false, image: true, onWrite: { clip, fake in
             if clip == .text { fake.frontmost = false }
         })
-        report("App-Shot-Regression: App-Wechsel vor Bild oder nach Bild und Fokuswechsel nach Bild stoppen den nächsten Paste",
+        let (focusSwitch, focusSwitchFake) = await run(t3, focused: true, findable: false, image: true, onFiles: { $0.focused = 2 })
+        let (filePasteBlocked, filePasteFake) = await run(t3, focused: true, findable: false, image: true, onWrite: { clip, fake in
+            if clip == .files { fake.frontmost = false }
+        })
+        report("App-Shot-Regression: App-Wechsel vor oder nach dem Text und Fokuswechsel nach dem Text stoppen den nächsten Paste",
                firstPasteBlocked == .clipboardOnly("T3 Code") && firstPasteFake.pastes == 0 && firstPasteFake.clipboard == "appShot"
-               && appSwitch == .imageOnly("T3 Code") && appSwitchFake.pastes == 1 && !appSwitchFake.log.contains("schreibe text")
-               && focusSwitch == .imageOnly("T3 Code") && focusSwitchFake.pastes == 1 && !focusSwitchFake.log.contains("schreibe text")
-               && textPasteBlocked == .imageOnly("T3 Code") && textPasteFake.pastes == 1 && textPasteFake.clipboard == "appShot",
-               "vor Bild \(firstPasteBlocked)/\(firstPasteFake.pastes), App \(appSwitch)/\(appSwitchFake.pastes), Fokus \(focusSwitch)/\(focusSwitchFake.pastes), vor Text \(textPasteBlocked)/\(textPasteFake.pastes)")
+               && appSwitch == .textOnly("T3 Code") && appSwitchFake.pastes == 1 && !appSwitchFake.log.contains("schreibe files")
+               && focusSwitch == .textOnly("T3 Code") && focusSwitchFake.pastes == 1 && !focusSwitchFake.log.contains("schreibe files")
+               && filePasteBlocked == .textOnly("T3 Code") && filePasteFake.pastes == 1 && filePasteFake.clipboard == "appShot",
+               "vor Text \(firstPasteBlocked)/\(firstPasteFake.pastes), App \(appSwitch)/\(appSwitchFake.pastes), Fokus \(focusSwitch)/\(focusSwitchFake.pastes), vor Dateien \(filePasteBlocked)/\(filePasteFake.pastes)")
 
         let (wrongFocus, wrongFocusFake) = await run(t3, focused: false, findable: true, image: true, focusAfterAction: 2)
         let unsafeFieldsRejected = ["AXTextField", "AXTextArea", "AXComboBox"].allSatisfy { role in
@@ -111,18 +112,16 @@ enum TargetContracts {
                unsafeFieldsRejected && wrongFocus == .clipboardOnly("T3 Code") && wrongFocusFake.pastes == 0,
                "AX-Felder abgelehnt \(unsafeFieldsRejected), \(wrongFocus)/\(wrongFocusFake.pastes)")
 
-        let (copyBeforeText, copyBeforeTextFake) = await run(t3, focused: true, findable: false, image: true, onSleep: { seconds, fake in
-            if seconds == CodingAgentDelivery.imageSettle { fake.copyExternally() }
-        })
+        let (copyBeforeFiles, copyBeforeFilesFake) = await run(t3, focused: true, findable: false, image: true, onFiles: { $0.copyExternally() })
         let (copyBeforeRestore, copyBeforeRestoreFake) = await run(t3, focused: true, findable: false, image: true, onSleep: { seconds, fake in
-            if seconds == CodingAgentDelivery.textSettle { fake.copyExternally() }
+            if seconds == CodingAgentDelivery.fileSettle { fake.copyExternally() }
         })
-        report("App-Shot-Regression: Fremde Kopie zwischen Bild und Text oder vor Wiederherstellung bleibt erhalten",
-               copyBeforeText == .imageOnly("T3 Code") && copyBeforeTextFake.pastes == 1 && copyBeforeTextFake.count == 2
-               && copyBeforeTextFake.clipboard == "fremde Kopie"
+        report("App-Shot-Regression: Fremde Kopie zwischen Text und Dateien oder vor Wiederherstellung bleibt erhalten",
+               copyBeforeFiles == .clipboardChanged && copyBeforeFilesFake.pastes == 1 && copyBeforeFilesFake.count == 2
+               && copyBeforeFilesFake.clipboard == "fremde Kopie"
                && copyBeforeRestore == .pasted("T3 Code") && copyBeforeRestoreFake.pastes == 2 && copyBeforeRestoreFake.count == 3
                && copyBeforeRestoreFake.clipboard == "fremde Kopie",
-               "vor Text \(copyBeforeText)/\(copyBeforeTextFake.pastes), vor Rückschreiben \(copyBeforeRestore)/\(copyBeforeRestoreFake.pastes)")
+               "vor Dateien \(copyBeforeFiles)/\(copyBeforeFilesFake.pastes), vor Rückschreiben \(copyBeforeRestore)/\(copyBeforeRestoreFake.pastes)")
 
         // Composer-Wahl rein: unterstes Feld gewinnt, bei gleicher Unterkante das größere; Suchfeld und Web-Fläche nie
         let frames = [CGRect(x: 0, y: 40, width: 300, height: 24),    // Suche oben

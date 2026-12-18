@@ -36,6 +36,16 @@ final class TriggerMonitor: @unchecked Sendable {
         set { lock.withLock { engine.setConfig(newValue) } }
     }
 
+    /// App-Shot: Tasten gehören der App dahinter (`TriggerEngine.t3FreeMode`)
+    var t3FreeMode: Bool {
+        get { lock.withLock { engine.t3FreeMode } }
+        set { lock.withLock { engine.t3FreeMode = newValue } }
+    }
+    /// Ein von Hand gedrücktes ⌘V übernehmen (App-Shot: Text und Dateien brauchen zwei Einfüge-Schritte). Läuft im Tap-Thread.
+    var takesPaste: (@Sendable () -> Bool)?
+    /// ⌘V wurde verschluckt: der Empfänger muss einfügen oder die Taste selbst nachreichen
+    var onPasteTaken: (@MainActor () -> Void)?
+
     func forceIdle() { lock.withLock { engine.forceIdle() } }
 
     /// Startet den Tap; `active` = Auslöser verschlucken (braucht Bedienungshilfen). false = keine Berechtigung.
@@ -119,6 +129,12 @@ final class TriggerMonitor: @unchecked Sendable {
         if let rec = takeRecording(type: type, keyCode: keyCode, button: button, flags: flags) {
             if let trigger = rec.trigger { rec.cb(trigger) }
             return lock.withLock { _mode == .active } && rec.swallow
+        }
+
+        if type == .keyDown, keyCode == 9, flags & Trigger.relevantMods == CGEventFlags.maskCommand.rawValue,
+           event.getIntegerValueField(.keyboardEventAutorepeat) == 0, mode == .active, takesPaste?() == true {
+            DispatchQueue.main.async { [weak self] in MainActor.assumeIsolated { self?.onPasteTaken?() } }
+            return true
         }
 
         let e: TriggerEngine.Event

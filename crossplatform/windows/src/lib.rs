@@ -3,6 +3,7 @@
 //! Reine Logik (`paths`, `insert`, `session`, `hud`) baut und testet auf jedem System; alles mit Win32, WASAPI und Velopack
 //! liegt in `win` und existiert nur unter Windows.
 
+pub mod audio_queue;
 pub mod clip_share;
 pub mod clip_studio;
 pub mod clips;

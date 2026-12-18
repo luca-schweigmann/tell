@@ -26,7 +26,7 @@ final class CompactBeamState {
         headFloat = CompactEngine.PackedDecMat(codesOff: engine.decHead.codesOff, scalesOff: engine.decHead.scalesOff,
                                                pipe: pipe, perGroup: 16, threads: 256, tgBytes: tgBytes,
                                                multiPipe: engine.decHead.multiPipe, multiPerGroup: 8, multiThreads: 256)
-        decNextMarginQ4 = try gpu.device.makeComputePipelineState(function: engine.compactLib.makeFunction(name: "dec_next_margin_q4")!)
+        decNextMarginQ4 = try engine.compactCache.makeComputePipelineState(function: engine.compactLib.makeFunction(name: "dec_next_margin_q4")!)
         copyKVBeam = try gpu.pipeline("copy_kv_beam")
 
         var isWord = [UInt8](repeating: 1, count: dc.vocab)

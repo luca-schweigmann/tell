@@ -2,8 +2,7 @@ import AVFAudio
 import Foundation
 import Observation
 import os
-import TellCore
-import TellMeetings
+import TellShared
 import UIKit
 
 /// Crash-safe iPhone Meeting Recorder implementing:
@@ -426,6 +425,10 @@ final class TellMeetingRecorder {
     /// Can be toggled freely while idle/warm, and escalated one-way (`Standard` → `Lokal`) mid-meeting.
     var isLocalOnly: Bool = false
     var localLabel: String = ""
+    /// The meeting option „Vorlauf“: the next start keeps the warm session's last seconds from RAM.
+    /// Off by default, so a meeting records from now on (Oracle #5 P1.6); instant start alone never
+    /// turns it on. It applies to one start and then resets.
+    var includesPreRoll: Bool = false
     /// Calendar event the user took over for this meeting (title and participants, `D-019` E4).
     /// Written into the running meeting's manifest as soon as it changes (P0 #4).
     var prefill: TellMeetingPrefill? {
@@ -631,6 +634,23 @@ final class TellMeetingRecorder {
                 // must clean up the stuck Live Activity instead of starting a brand-new recording!
                 forceEmergencyStop(reason: "toggle-orphaned-activity")
             } else if startMeeting() == nil {
+                return TellMeetingCommandFailure(message: lastError ?? Self.startFailed)
+            }
+        case .startMeeting:
+            // The Home Screen widget: a running meeting is confirmed, never stopped (P0.2).
+            if isMeetingActive {
+                if isInterrupted { _ = resumeAfterInterruption() }
+                return nil
+            }
+            if activity.hasOrphanedLiveActivity, !isWarmArmed, !isStopping {
+                activity.endImmediately()
+            }
+            if startMeeting() == nil {
+                return TellMeetingCommandFailure(message: lastError ?? Self.startFailed)
+            }
+        case .resumeMeeting:
+            guard isInterrupted else { return nil }
+            if !resumeAfterInterruption() {
                 return TellMeetingCommandFailure(message: lastError ?? Self.startFailed)
             }
         case .addMarker:
@@ -862,12 +882,14 @@ final class TellMeetingRecorder {
 
     /// Starts a meeting:
     /// - If Warm Session keepalive is armed (Move 37), promotes the existing keepalive tap in 0 ms
-    ///   (`persist = true`), flushing up to 60 s from RAM into `preroll-000.wav` with zero audio restart.
+    ///   (`persist = true`) with zero audio restart. Only with the „Vorlauf“ option
+    ///   (`includingPreRoll` / `includesPreRoll`) up to 60 s from RAM go into `preroll-000.wav`;
+    ///   otherwise the meeting starts now and the RAM ring is dropped.
     /// - Otherwise (Direct Move fallback), starts a cold `AVAudioEngine` tap via `AudioManaging`
     ///   using `.mixWithOthers` (no `.duckOthers`) with 0 s pre-roll.
     /// Returns `nil` while the last meeting is still being saved, or when the microphone did not start.
     @discardableResult
-    func startMeeting() -> StartPath? {
+    func startMeeting(includingPreRoll: Bool? = nil) -> StartPath? {
         guard !isMeetingActive else { return activeStartPath }
         guard !isStopping else {
             lastError = Self.stillSaving
@@ -919,7 +941,10 @@ final class TellMeetingRecorder {
             // If storage is unavailable the ordinary manual lock remains the fail-closed default.
             try? companion.meetingStore.recordLocalRecording(id: meetingID)
         }
-        let preRollSamples = bridge.begin(spool, keepingPreRoll: warmActive)
+        // From now on unless the meeting's „Vorlauf“ option asks for the warm session's last seconds.
+        let keepsPreRoll = warmActive && (includingPreRoll ?? includesPreRoll)
+        includesPreRoll = false
+        let preRollSamples = bridge.begin(spool, keepingPreRoll: keepsPreRoll)
         let preRollSec = Int((Double(preRollSamples) / Double(ringBuffer.sampleRate)).rounded())
         if warmActive, audio.isKeepaliveRunning {
             // Move 37: 0 ms start, the warm session's microphone is already open.

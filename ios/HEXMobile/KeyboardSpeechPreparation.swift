@@ -124,7 +124,7 @@ final class KeyboardSpeechPreparation {
             handOffToHex(settings, generation: generation)
             return false
         }
-        if await AppleSpeechAssets.steps.status(language) == .installed {
+        if await AppleSpeechAssets.status(for: language, settings: settings) == .installed {
             settings.clearKeyboardNeedsHex()
             publish(.ready, generation: generation)
             return false

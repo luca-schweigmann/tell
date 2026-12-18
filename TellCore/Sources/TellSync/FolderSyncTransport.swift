@@ -39,7 +39,15 @@ public struct FolderSyncTransport: SyncTransport {
         let directory: Int32
         do { directory = try openDirectory() } catch let e as POSIXError where e.code == .ENOENT { return }
         defer { close(directory) }
-        for n in names where SyncBlobName.isValid(n) { unlinkat(directory, n, 0) }
+        var firstError: POSIXError?
+        for n in names where SyncBlobName.isValid(n) {
+            if unlinkat(directory, n, 0) != 0 {
+                let err = errno
+                if err == ENOENT { continue }
+                if firstError == nil { firstError = POSIXError(POSIXErrorCode(rawValue: err) ?? .EIO) }
+            }
+        }
+        if let firstError { throw firstError }
     }
 
     private func openDirectory() throws -> Int32 {

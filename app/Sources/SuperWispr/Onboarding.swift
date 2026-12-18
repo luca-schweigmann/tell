@@ -363,8 +363,6 @@ enum OnboardingCopy {
         ("arrow.triangle.2.circlepath", "Geräte-Sync", "Ende-zu-Ende per QR-Code\nmit iPhone, Windows & Linux"),
     ]
     static let syncSetup = "Sync einrichten"
-    /// Einzige Zeile für Power-User (bewusst mit Fachwörtern, deshalb außerhalb von `all`, eigene Prüfung im Selftest)
-    static let developerHint = "Für Entwickler & Agents: tell-mcp & CLI findest du in den Einstellungen."
     static let finish = "Los geht’s"
     static let next = "Weiter"
     static let back = "Zurück"
@@ -402,7 +400,7 @@ enum OnboardingCopy {
          keyTitle, keySubtitle, keyMouseWaiting, keyPressNow, cursorHint, systemDefault, tryPrompt, tryPlaceholder, restartTitle, restartDetail, doneTitle, doneSubtitle,
          finish, next, back, later, relaunch, keyHoldHint,
          wordTitle, wordPlaceholder, heardPlaceholder, wordSave, wordSaved, wordFailed,
-         tryPlaceholder(word: "Mauritz"), tryPlaceholder(word: "GraphQL"), micLine("MacBook Pro-Mikrofon"), featuresTitle, syncSetup,
+         tryPlaceholder(word: "Mauritz"), tryPlaceholder(word: "Fachbegriff"), micLine("MacBook Pro-Mikrofon"), featuresTitle, syncSetup,
          AirPodsGuard.notice(headset: "AirPods"), keyHint(primary: .rightOption, shot: TriggerConfig.defaultT3Quick.trigger),
          keyHint(primary: OnboardingKey.caret.trigger(), shot: OnboardingKey.appShotTrigger(for: OnboardingKey.caret.trigger())),
          keyHint(primary: .mouse(button: 4, modifiers: 0), shot: .mouse(button: 4, modifiers: CGEventFlags.maskCommand.rawValue)),

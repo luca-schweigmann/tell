@@ -1,4 +1,5 @@
 import AppKit
+import ImageIO
 import ApplicationServices
 import TellCore
 
@@ -7,6 +8,7 @@ import TellCore
 protocol Clipboard: AnyObject {
     var name: NSPasteboard.Name { get }
     var changeCount: Int { get }
+    var types: [NSPasteboard.PasteboardType]? { get }
     var pasteboardItems: [NSPasteboardItem]? { get }
     @discardableResult func clearContents() -> Int
     @discardableResult func prepareForNewContents(with options: NSPasteboard.ContentsOptions) -> Int
@@ -14,16 +16,67 @@ protocol Clipboard: AnyObject {
 }
 extension NSPasteboard: Clipboard {}
 
+/// Text und Bilder als Rich Text, im Hintergrund gebaut. Das Pasteboard hält den Lieferanten, bis der Inhalt ersetzt wird.
+final class AppShotRTFD: NSObject, NSPasteboardItemDataProvider, @unchecked Sendable {
+    private let done = DispatchGroup()
+    private var data: Data?   // geschrieben vor `leave`, gelesen nach `wait`
+
+    init(text: String, images: [URL]) {
+        super.init()
+        DispatchQueue.global(qos: .userInitiated).async(group: done) { [self] in
+            data = Self.package(text: text, images: images)
+        }
+    }
+
+    /// RTFD von Hand: `NSAttributedString.rtfd` entpackt jedes Bild, nur um seine Größe zu notieren (100 ms je Foto,
+    /// nach einem Neustart mehrere Sekunden). Die Größe steht im Dateikopf, die Bilddatei geht unverändert mit.
+    static func package(text: String, images: [URL]) -> Data? {
+        let plain = NSAttributedString(string: text + "\n")
+        guard var rtf = plain.rtf(from: NSRange(location: 0, length: plain.length)), let end = rtf.lastIndex(of: UInt8(ascii: "}")) else { return nil }
+        rtf.removeSubrange(end...)
+        let root = FileWrapper(directoryWithFileWrappers: [:])
+        for url in images {
+            guard let data = try? Data(contentsOf: url), let source = CGImageSourceCreateWithData(data as CFData, nil),
+                  let p = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+                  let w = p[kCGImagePropertyPixelWidth] as? Double, let h = p[kCGImagePropertyPixelHeight] as? Double else { continue }
+            let dpi = p[kCGImagePropertyDPIWidth] as? Double ?? 72, twips = 20 * 72 / max(1, dpi)
+            let name = root.addRegularFile(withContents: data, preferredFilename: url.lastPathComponent)
+            rtf.append(Data("{{\\NeXTGraphic \(name) \\width\(Int(w * twips)) \\height\(Int(h * twips))\n}".utf8))
+            rtf.append(0xAC)   // Platzhalter, den AppKit an der Stelle des Bildes erwartet
+            rtf.append(Data("}\\\n".utf8))
+        }
+        rtf.append(UInt8(ascii: "}"))
+        root.addRegularFile(withContents: rtf, preferredFilename: "TXT.rtf")
+        return root.serializedRepresentation
+    }
+
+    func pasteboard(_ pasteboard: NSPasteboard?, item: NSPasteboardItem, provideDataForType type: NSPasteboard.PasteboardType) {
+        done.wait()
+        if let data { item.setData(data, forType: type) }
+    }
+}
+
 /// Voller Schnappschuss eines Pasteboards: jedes Item mit jedem Typ.
 /// Enthält ein Item bereits verlustfreies `public.png`, entfällt das redundante unkomprimierte `public.tiff`
 /// (bei Retina-Screenshots 10–50× größer; macOS synthetisiert TIFF bei Bedarf verlustfrei aus PNG).
 struct PasteboardSnapshot {
+    /// Universal Clipboard kennzeichnet eine vom iPhone/iPad übernommene Kopie mit diesem Typ.
+    static let remoteType = NSPasteboard.PasteboardType("com.apple.is-remote-clipboard")
     let items: [[(type: NSPasteboard.PasteboardType, data: Data)]]
+    /// Der Schnappschuss stammt von einem anderen Gerät (Universal Clipboard). Er darf nie als lokaler Inhalt
+    /// zurückgeschrieben werden; die Daten werden dafür gar nicht erst abgeholt.
+    let isRemote: Bool
 
     /// Eine bewusst kopierte private Rettung darf nach einer weiteren Übergabe nicht wieder auftauchen.
-    init() { items = [] }
+    init() { items = []; isRemote = false }
 
     init(_ pb: any Clipboard) {
+        if pb.types?.contains(Self.remoteType) == true {
+            items = []
+            isRemote = true
+            return
+        }
+        isRemote = false
         items = (pb.pasteboardItems ?? []).map { item in
             let types = item.types
             let skipRedundantTIFF = types.contains(.png)
@@ -34,7 +87,12 @@ struct PasteboardSnapshot {
         }
     }
 
+    static func isRemoteClipboard(_ pb: any Clipboard) -> Bool { pb.types?.contains(remoteType) == true }
+
     func restore(to pb: any Clipboard) {
+        // Eine fremde Remote-Kopie (gerade vom iPhone/iPad gekommen) nie überschreiben und einen Remote-Schnappschuss
+        // nie als lokalen Inhalt zurückspielen.
+        guard !isRemote, !Self.isRemoteClipboard(pb) else { return }
         pb.clearContents()
         let objs: [NSPasteboardItem] = items.compactMap { entries in
             guard !entries.isEmpty else { return nil }
@@ -70,6 +128,9 @@ struct PendingClipboard<Value> {
 
 enum PasteResult: Sendable {
     case pasted, clipboardOnly
+    /// ⌘V wurde gesendet, aber das Feld ließ sich nicht per AX verifizieren (Chromium/Electron/Terminal).
+    /// Der Text muss im flüchtigen Rettungs-Puffer bleiben.
+    case sentUnconfirmed
     /// Keine verlässliche eigene Kopie. Es wurde kein ⌘V ausgelöst.
     case clipboardChanged
     /// Schreibversuch ohne Bestätigung. Auch ein später Erfolg ist möglich.
@@ -77,10 +138,25 @@ enum PasteResult: Sendable {
     /// Ohne automatisches Einfügen entscheidet der Nutzer über die private Kopie.
     case privateCopyRequired
 
+    /// 3-stufige Klassifikation des Paster-Ergebnisses: bestätigt, gesendet-unbestätigt oder fehlgeschlagen.
+    enum Outcome: Sendable, Equatable {
+        case confirmed
+        case sentUnconfirmed
+        case failed
+    }
+
+    var outcome: Outcome {
+        switch self {
+        case .pasted: return .confirmed
+        case .sentUnconfirmed: return .sentUnconfirmed
+        case .clipboardOnly, .clipboardChanged, .notDelivered, .privateCopyRequired: return .failed
+        }
+    }
+
     var rescueReason: RescueReason? {
         switch self {
         case .pasted, .clipboardOnly: return nil
-        case .notDelivered: return .notDelivered
+        case .sentUnconfirmed, .notDelivered: return .notDelivered
         case .clipboardChanged: return .clipboardChanged
         case .privateCopyRequired: return .privateCopyRequired
         }
@@ -130,7 +206,7 @@ enum Paster {
         let item = NSPasteboardItem()
         item.setData(pngData, forType: .png)
         if transient { item.setData(Data(), forType: transientType) }
-        let count = pb.clearContents()
+        let count = pb.prepareForNewContents(with: .currentHostOnly)
         return pb.writeObjects([item]) && pb.changeCount == count ? count : -1
     }
 
@@ -140,7 +216,7 @@ enum Paster {
     @discardableResult
     static func writeAppShot(text: String, pngData: Data?, to pb: any Clipboard, transient: Bool = false) -> Int {
         guard let pngData, !pngData.isEmpty else {
-            return write(text, to: pb, transient: transient)
+            return write(text, to: pb, transient: transient, hostOnly: true)
         }
         let item = NSPasteboardItem()
         item.setData(pngData, forType: .png)
@@ -148,8 +224,29 @@ enum Paster {
         let html = appShotHTML(text: text, pngData: pngData)
         item.setString(html, forType: .html)
         if transient { item.setData(Data(), forType: transientType) }
-        let count = pb.clearContents()
+        let count = pb.prepareForNewContents(with: .currentHostOnly)
         return pb.writeObjects([item]) && pb.changeCount == count ? count : -1
+    }
+
+    /// App-Shot mit beliebig vielen Dateien. Chromium-Apps nehmen davon die Dateien, Klartextfelder den Text und native
+    /// Rich-Text-Felder (Mail, Notizen) über RTFD beides in einem ⌘V.
+    @discardableResult
+    static func writeFiles(text: String, files: [URL], to pb: any Clipboard) -> Int {
+        guard let first = files.first else { return write(text, to: pb, transient: false) }
+        let items = files.map { url -> NSPasteboardItem in
+            let i = NSPasteboardItem()
+            i.setString(url.absoluteString, forType: .fileURL)
+            return i
+        }
+        items[0].setString(text, forType: .string)
+        let images = files.filter { $0.pathExtension != "md" && !$0.lastPathComponent.contains("Ausschnitte") }
+        let bytes = images.reduce(0) { $0 + ((try? $1.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) }
+        if first.isFileURL, !images.isEmpty, bytes <= 40_000_000 {
+            // Bis 40 MB: vorbereitet wird nebenher, geliefert erst, wenn ein Ziel es verlangt
+            items[0].setDataProvider(AppShotRTFD(text: text, images: images), forTypes: [.rtfd])
+        }
+        let count = pb.clearContents()
+        return pb.writeObjects(items) && pb.changeCount == count ? count : -1
     }
 
     /// HTML mit `<img>` und Text, damit T3 Codes `dse(html)` exakt `image-and-text` meldet (und Rich-Text-Apps das Bild zeigen).
@@ -173,7 +270,8 @@ enum Paster {
     /// ihn nicht bestätigt. Sonst zuerst `insertDirectAX` ohne Zwischenablage, ⌘V nur als Ausweg.
     /// `incognito`: nie im Pasteboard liegen lassen (`keepInClipboard` gilt dann nicht), alles
     /// Transient + Concealed + nur dieser Mac. `hostOnly`: kein Universal Clipboard, sonst wie eingestellt.
-    /// `verify`: nach ⌘V prüfen, ob ein natives Feld den Text bekommen hat (`DeliveryProbe`), sonst `.notDelivered`.
+    /// `verify`: nach ⌘V prüfen, ob ein natives Feld den Text bekommen hat (`DeliveryProbe`), sonst `.notDelivered`;
+    /// ohne AX-Lesemöglichkeit `.sentUnconfirmed` (⌘V gesendet, Text bleibt im Rettungs-Puffer).
     /// Die alte Zwischenablage kommt nach `restoreDelay(…)` zurück: Electron/Chromium/Browser lesen ⌘V verzögert.
     static func paste(_ text: String, restoreDelayMs: Int, pasteEnabled: Bool, keepInClipboard: Bool,
                       incognito: Bool = false, hostOnly: Bool = false, verify: Bool = false,
@@ -200,7 +298,11 @@ enum Paster {
         if result == .clipboardOnly { lastInsertMethod = .clipboard }
         guard result == .pasted else { return result }
         lastInsertMethod = .commandV
-        if let probe, !(await probe.confirmed(immediate: false)) { return .notDelivered }
+        guard verify else { return .pasted }
+        // Ohne lesbaren AX-Beleg (Chromium/Electron/Terminal, kein Fokusfeld) ist ⌘V gesendet, aber nicht bestätigt.
+        guard let probe else { return .sentUnconfirmed }
+        // Adaptiver Poll: native Apps sind meist in wenigen ms bestätigt, träge Chromium-Apps behalten volle 350 ms.
+        if !(await probe.confirmed(immediate: false)) { return .notDelivered }
         return .pasted
     }
 
@@ -245,6 +347,13 @@ enum Paster {
         return Task { @MainActor in
             if delayMs > 0 { try? await Task.sleep(for: .milliseconds(delayMs)) }
             guard let original = pending.finish(board: board, ours: ours, current: pb.changeCount) else { return false }
+            if original.isRemote {
+                // Universal-Clipboard-Inhalt lässt sich nicht lokal zurückspielen. Unseren transienten privaten Text
+                // aber nie liegen lassen: nur entfernen, wenn die Ablage noch uns gehört (fremde Kopie bleibt).
+                guard pb.changeCount == ours else { return false }
+                pb.clearContents()
+                return true
+            }
             original.restore(to: pb)
             return true
         }

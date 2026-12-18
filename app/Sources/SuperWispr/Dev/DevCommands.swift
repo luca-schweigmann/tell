@@ -5,7 +5,9 @@ import TellMCP
 @MainActor
 enum DevCommands {
     static func run(_ args: [String]) {
-        if let i = args.firstIndex(of: "--cli-listen") {
+        if Bundle.main.object(forInfoDictionaryKey: "TellAppShotStage") != nil || args.contains("--appshot-stage") {
+            MainActor.assumeIsolated { AppShotStage.run() }
+        } else if let i = args.firstIndex(of: "--cli-listen") {
             // Selftest-Beweis für den Live-Reload der CLI (nur mit TELL_DEFAULTS_SUITE, nie gegen echte Einstellungen)
             let seconds = i + 1 < args.count ? Double(args[i + 1]) ?? 10 : 10
             let expected = i + 2 < args.count ? Int(args[i + 2]) ?? 1 : 1
@@ -24,6 +26,14 @@ enum DevCommands {
             // dieselbe Funktion wie das Programm `tell-mcp`, für Tests mit dem App-Binary
             Task { await MCPLauncher.run([]); exit(0) }
             dispatchMain()
+        } else if let i = args.firstIndex(of: "--appshot-bench") {
+            guard i + 1 < args.count else { print("Nutzung: SUPERWISPR_HOME=<leer> --appshot-bench <ordner>"); exit(2) }
+            Task { @MainActor in exit(await AppShotBench.run(dir: args[i + 1])) }
+            RunLoop.main.run()
+        } else if let i = args.firstIndex(of: "--appshot-demo") {
+            guard i + 2 < args.count else { print("Nutzung: --appshot-demo <drehbuch.json> <ordner>"); exit(2) }
+            Task { @MainActor in exit(await AppShotDemo.run(script: args[i + 1], out: args[i + 2])) }
+            RunLoop.main.run()
         } else if let i = args.firstIndex(of: "--render-webhooks") {
             guard i + 1 < args.count else { print("Nutzung: --render-webhooks <ordner>"); exit(2) }
             exit(MainActor.assumeIsolated { SettingsRenderer.runWebhooks(dir: args[i + 1]) })
@@ -191,15 +201,13 @@ enum DevCommands {
                 // ein echtes Bildschirmfoto des aktiven Bildschirms: Dauer + Pixelmaße, Datei wird sofort gelöscht
                 Task { @MainActor in
                     let rect = T3Bridge.activeDisplayRect()
-                    let tmp = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("superwispr-shot-probe", isDirectory: true)
                     let t0 = Date()
-                    let r = await T3Bridge.capture(rect: rect, dir: tmp)
+                    let r = await AppShotPhoto.take(.init(window: nil, display: rect), excluded: Settings.shared.excludedApps)
                     let ms = Date().timeIntervalSince(t0) * 1000
-                    if case .saved(let url) = r, let img = NSImageRep(contentsOf: url) {
-                        print(String(format: "Bildschirmfoto: %d×%d px in %.0f ms (Bildschirm %@)", img.pixelsWide, img.pixelsHigh, ms,
+                    if case .success(let p) = r {
+                        print(String(format: "Bildschirmfoto: %d×%d px in %.0f ms (Bildschirm %@)", p.image.width, p.image.height, ms,
                                      rect.map { "\(Int($0.width))×\(Int($0.height)) pt" } ?? "?"))
                     } else { print("Bildschirmfoto: \(r)") }
-                    try? FileManager.default.removeItem(at: tmp)
                     exit(0)
                 }
                 dispatchMain()
@@ -221,6 +229,9 @@ enum DevCommands {
                 ], into: dir)
                 return pills && dict ? 0 : 1
             })
+        } else if let i = args.firstIndex(of: "--render-mark-motion") {
+            guard i + 1 < args.count else { exit(2) }
+            exit(HUDRenderer.markMotion(in: URL(fileURLWithPath: args[i + 1])))
         } else if let i = args.firstIndex(of: "--render-hud") {
             guard i + 1 < args.count else { print("Nutzung: --render-hud <out.png>"); exit(2) }
             _ = NSApplication.shared

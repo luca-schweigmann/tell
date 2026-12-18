@@ -166,9 +166,9 @@ struct MeetingTranscriptView: View {
         }
     }
 
-    /// Sprecherwort: `Du`, bei genau einem Gast dessen Vorname, sonst `Call`
+    /// Sprecherwort: `Du`, bei genau einem Gast dessen Vorname, sonst `Gegenüber`
     private var names: [SpeakerRole: String] {
-        var n: [SpeakerRole: String] = [.me: "Du", .them: "Call", .room: "Raum"]
+        var n: [SpeakerRole: String] = [.me: "Du", .them: "Gegenüber", .room: "Raum"]
         if let m = meetings.meeting {
             let guests = m.attendees.filter { $0.name != m.owner.name && !$0.name.isEmpty }
             if guests.count == 1, let f = guests[0].name.split(separator: " ").first { n[.them] = String(f) }

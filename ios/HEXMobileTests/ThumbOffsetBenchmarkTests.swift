@@ -772,6 +772,8 @@ final class ThumbOffsetBenchmarkTests: XCTestCase {
         XCTAssertLessThanOrEqual(data.count, 2_048)
 
         let parsed = try XCTUnwrap(AdaptiveTouchModel(data: data))
+        let unaligned = (Data([0]) + data).dropFirst()
+        XCTAssertEqual(AdaptiveTouchModel(data: unaligned), parsed)
         XCTAssertEqual(parsed.slotStats(context: 0, slot: 25).weight, 0, "slots with < 8 taps serialize raw moments as zero")
         XCTAssertGreaterThan(parsed.offset(context: 0, slot: 25).x, 0.10, "rare key still borrows hand-zone offset")
 

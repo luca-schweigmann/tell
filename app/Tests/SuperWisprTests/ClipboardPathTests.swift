@@ -9,6 +9,9 @@ final class MemoryClipboard: Clipboard {
     private(set) var changeCount = 1
     private(set) var pasteboardItems: [NSPasteboardItem]? = []
     private(set) var hostOnly = false
+    var types: [NSPasteboard.PasteboardType]? {
+        Array(Set(pasteboardItems?.flatMap(\.types) ?? []))
+    }
 
     func clearContents() -> Int { prepareForNewContents(with: []) }
     func prepareForNewContents(with options: NSPasteboard.ContentsOptions) -> Int {
@@ -135,7 +138,8 @@ final class ClipboardPathTests: XCTestCase {
                         let name = "\(target), Altwert direkt \(direct), Feld stumm \(silent), \(text.count) Zeichen"
                         let d = Desk(); d.target = target; d.silent = silent
                         let s = d.settings(legacy: direct)
-                        XCTAssertTrue(s.keepInClipboard, "Standard ist an")
+                        XCTAssertFalse(s.keepInClipboard, "Neustand: Standard aus (direktes Einfügen)")
+                        s.keepInClipboard = true
                         await d.dictate(text, s)
                         XCTAssertEqual(d.content, text, name)
                         XCTAssertFalse(d.hidden, name)
@@ -143,7 +147,8 @@ final class ClipboardPathTests: XCTestCase {
                         if !silent { XCTAssertEqual(d.field, text, name) }
 
                         let off = Desk(); off.target = target; off.silent = silent
-                        let t = off.settings(legacy: direct); t.keepInClipboard = false
+                        let t = off.settings(legacy: direct)
+                        XCTAssertFalse(t.keepInClipboard, "Neustand: ohne Klick bleibt nichts in der Ablage")
                         await off.dictate(text, t)
                         XCTAssertEqual(off.content, "vorher kopiert", "aus: \(name)")
                         XCTAssertFalse(off.recorded.contains(text), "aus: \(name)")
@@ -179,14 +184,14 @@ final class ClipboardPathTests: XCTestCase {
     /// Nicht eingefügt heißt erst recht: Der Text muss greifbar sein.
     func testRescuedAndDeviceOnlyDictationsStayToo() async {
         for direct in [false, true] {
-            let d = Desk(), s = d.settings(legacy: direct)
+            let d = Desk(), s = d.settings(legacy: direct); s.keepInClipboard = true
             let out = await d.dictate("App gewechselt.", s, leftFor: "com.apple.mail")
             XCTAssertEqual(out.kind, .rescued(.appSwitched))
             XCTAssertEqual(d.recorded, ["App gewechselt."], "Rettung")
             XCTAssertEqual(d.rescues.current()?.text, "App gewechselt.")
             for target in Desk.Target.allCases {
                 let only = Desk(); only.target = target
-                let t = only.settings(legacy: direct)
+                let t = only.settings(legacy: direct); t.keepInClipboard = true
                 await only.dictate("Nur hier.", t, deviceOnly: true)
                 XCTAssertEqual(only.recorded, ["Nur hier."], "Nur auf diesem Gerät, \(target)")
                 XCTAssertEqual(only.field, "Nur hier.")
@@ -211,6 +216,19 @@ final class ClipboardPathTests: XCTestCase {
         }
     }
 
+    /// Neuinstallation: Direktes AX-Einfügen ist der Standard (keepInClipboard aus); bestehende Werte bleiben.
+    func testNewInstallDefaultsToDirectInsertAndKeepsStoredPreference() {
+        let suite = "test.clip-default.\(UUID().uuidString)"
+        let d = UserDefaults(suiteName: suite)!
+        defer { d.removePersistentDomain(forName: suite) }
+        let fresh = Settings(defaults: d)
+        XCTAssertFalse(fresh.keepInClipboard, "Neuinstallation: direktes Einfügen, nicht in der Zwischenablage halten")
+        d.set(true, forKey: "keepInClipboard")
+        XCTAssertTrue(Settings(defaults: d).keepInClipboard, "gespeichertes Alt-ja bleibt ja")
+        d.set(false, forKey: "keepInClipboard")
+        XCTAssertFalse(Settings(defaults: d).keepInClipboard, "gespeichertes Alt-nein bleibt nein")
+    }
+
     func testPrivateDictationsNeverStay() async {
         for target in Desk.Target.allCases {
             for (name, incognito, secure, excluded) in [("Inkognito", true, false, false), ("Passwortfeld", false, true, false), ("ausgeschlossen", false, false, true)] {
@@ -221,5 +239,94 @@ final class ClipboardPathTests: XCTestCase {
                 XCTAssertFalse(d.recorded.contains("Geheim."), "\(name) \(target)")
             }
         }
+    }
+    /// Universal Clipboard: ein Remote-Schnappschuss wird nicht als lokaler Inhalt zurückgespielt, und eine gerade
+    /// eingetroffene Remote-Kopie wird nicht überschrieben.
+    func testRemoteClipboardIsNeitherReplayedNorOverwritten() {
+        let board = MemoryClipboard()
+        let item = NSPasteboardItem()
+        item.setData(Data(), forType: PasteboardSnapshot.remoteType)
+        item.setString("vom iPhone", forType: .string)
+        board.clearContents()
+        board.writeObjects([item])
+        let remote = PasteboardSnapshot(board)
+        XCTAssertTrue(remote.isRemote)
+        XCTAssertTrue(remote.items.isEmpty)
+
+        // Unser Diktat liegt lokal; der Remote-Schnappschuss darf nicht als lokaler Inhalt zurückkommen.
+        Paster.write("Diktat", to: board, transient: true)
+        let before = board.changeCount
+        remote.restore(to: board)
+        XCTAssertEqual(board.text, "Diktat")
+        XCTAssertEqual(board.changeCount, before)
+        XCTAssertTrue(PasteboardSnapshot.isRemoteClipboard(board) == false)
+
+        // Eine fremde Remote-Kopie, die während des Restore-Fensters ankommt, bleibt unangetastet.
+        let local = PasteboardSnapshot()
+        board.clearContents()
+        board.writeObjects([item])
+        let remoteCount = board.changeCount
+        local.restore(to: board)
+        XCTAssertEqual(board.changeCount, remoteCount)
+        XCTAssertEqual(board.text, "vom iPhone")
+        XCTAssertTrue(PasteboardSnapshot.isRemoteClipboard(board))
+    }
+
+    /// Ein Remote-Schnappschuss lässt sich nicht zurücklegen; der private Diktat-Text darf nach der Übergabe
+    /// trotzdem nicht in der Zwischenablage liegen bleiben. Eine inzwischen fremde Kopie bleibt unangetastet.
+    func testRemoteClipboardClearsPrivatePasteAndKeepsForeignCopy() async {
+        func remoteBoard() -> MemoryClipboard {
+            let board = MemoryClipboard()
+            let item = NSPasteboardItem()
+            item.setData(Data(), forType: PasteboardSnapshot.remoteType)
+            item.setString("vom iPhone", forType: .string)
+            board.clearContents()
+            board.writeObjects([item])
+            return board
+        }
+        // 1) Vollständiger Übergabe-Pfad: Remote-Zwischenablage, privates Diktat, transient eingefügt.
+        let board = remoteBoard()
+        var pasted: [String] = []
+        Paster.testSystem = Paster.System(
+            board: board, trusted: { true }, direct: { _, _ in nil }, probe: { _, _ in nil },
+            commandV: { pasted.append(board.text ?? "") })
+        let result = await Paster.paste("Geheim.", restoreDelayMs: 0, pasteEnabled: true, keepInClipboard: false,
+                                        incognito: true, hostOnly: true, verify: false, app: nil)
+        XCTAssertEqual(result, .pasted)
+        XCTAssertEqual(pasted, ["Geheim."])
+        for _ in 0..<100 where board.text != nil { try? await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertNil(board.text, "privates Diktat bleibt nicht in der Zwischenablage")
+        XCTAssertFalse(board.hidden)
+        XCTAssertFalse(PasteboardSnapshot.isRemoteClipboard(board))
+
+        // 2) Fremde Kopie während des Restore-Fensters wird nie durch unser Leeren überschrieben.
+        let second = remoteBoard()
+        let remote = PasteboardSnapshot(second)
+        XCTAssertTrue(remote.isRemote)
+        let ours = Paster.write("Geheim.", to: second, transient: true, concealed: true, hostOnly: true)
+        XCTAssertGreaterThanOrEqual(ours, 0)
+        let restore = Paster.scheduleRestore(remote, to: second, ours: ours, delayMs: 80)
+        second.clearContents()
+        let foreign = NSPasteboardItem()
+        foreign.setString("neu kopiert", forType: .string)
+        second.writeObjects([foreign])
+        let restored = await restore.value
+        XCTAssertFalse(restored)
+        XCTAssertEqual(second.text, "neu kopiert")
+    }
+
+    /// Bild und App-Shot bleiben auf diesem Mac (kein Universal Clipboard), auch der reine Text-Rückfall.
+    func testImageAndAppShotWritesStayOnThisMac() {
+        let board = MemoryClipboard()
+        let png = Data([0x89, 0x50, 0x4E, 0x47])
+        XCTAssertGreaterThanOrEqual(Paster.writeImage(png, to: board, transient: true), 0)
+        XCTAssertTrue(board.hostOnly)
+        XCTAssertGreaterThanOrEqual(Paster.writeImage(png, to: board, transient: false), 0)
+        XCTAssertTrue(board.hostOnly)
+        XCTAssertGreaterThanOrEqual(Paster.writeAppShot(text: "Hallo", pngData: png, to: board), 0)
+        XCTAssertTrue(board.hostOnly)
+        XCTAssertGreaterThanOrEqual(Paster.writeAppShot(text: "Nur Text", pngData: nil, to: board), 0)
+        XCTAssertTrue(board.hostOnly)
+        XCTAssertEqual(board.text, "Nur Text")
     }
 }

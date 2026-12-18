@@ -18,11 +18,18 @@ extension DictationController {
         controller.isModelReady = true
 
         switch scene {
-        case _ where scene.hasPrefix("build13-"):
+        case "onboarding-waiting", "setup-sheet-model":
+            controller.isModelReady = false
+            controller.modelPreparation = ModelPreparationProgress(
+                fractionCompleted: 0.55, detail: String(localized: String.LocalizationValue(OnboardingCopy.preparingKey)), isLongRunning: true
+            )
+            controller.applyFixturePhase(.preparingModel)
+        case _ where scene.hasPrefix("build13-") || scene.hasPrefix("moment-"):
             controller.applyFixturePhase(.ready)
             controller.warmDuration = .fifteenMinutes
             controller.setWarmSession(.cold)
-        case "setup", "setup-sheet", "setup-sheet-microphone", "setup-sheet-noaccess", "paste-setting":
+        case "setup", "setup-sheet", "setup-sheet-keyboard", "setup-sheet-ready", "setup-sheet-denied", "setup-sheet-microphone", "setup-sheet-noaccess", "paste-setting",
+             "keyboard-missing":
             controller.applyFixturePhase(.ready)
             controller.warmDuration = .fifteenMinutes
             controller.setWarmSession(.cold)
@@ -61,6 +68,23 @@ extension DictationController {
                 detail: String(localized: "Loading the speech model")
             )
             controller.applyFixturePhase(.preparingModel)
+
+        case "downloading":
+            // The speech model on its way down, partway: the same picture in light and dark,
+            // instead of whatever the simulator's real download happened to be doing.
+            controller.isModelReady = false
+            controller.modelPreparation = ModelPreparationProgress(
+                fractionCompleted: 0.42,
+                detail: String(localized: "Downloading the speech model")
+            )
+            controller.applyFixturePhase(.preparingModel)
+
+        // `recoveries-43`: the Verlauf's rescue row with a two-digit count, at any width.
+        case let name where name.hasPrefix("recoveries-"):
+            controller.applyFixturePhase(.ready)
+            controller.warmDuration = .off
+            controller.setWarmSession(.cold)
+            controller.applyFixtureRecoveries(count: Int(name.dropFirst("recoveries-".count)) ?? 43)
 
         case "ready":
             controller.applyFixturePhase(.ready)
@@ -104,7 +128,8 @@ extension DictationController {
                 }
             }
 
-        case "handoff-tour":
+        // `recording-tour`: the same take in the History, recorder and Done included.
+        case "handoff-tour", "recording-tour":
             controller.applyFixturePhase(.recording)
             controller.audioLevel = 0.68
             controller.loudnessDB = -32.0
@@ -297,7 +322,12 @@ extension DictationController {
         if let said {
             KeyboardParakeetSettings().setKeyboardState(said.0, reason: said.1, free: step == "short" ? 41 * megabyte : nil)
         }
-        MultilingualParakeetSettings().isEnabled = multilingual
+        // Multilingual is picked the way Erweitert › Spracherkennung picks it: both keys on.
+        if multilingual {
+            KeyboardParakeetSettings.setPreciseDenglisch(true)
+        } else {
+            MultilingualParakeetSettings().isEnabled = false
+        }
         downloadNetwork.forgetMobileData()
         guard multilingual else { return }
         ParakeetUltraModel.remove()

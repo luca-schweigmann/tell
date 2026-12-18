@@ -5,9 +5,11 @@ import UIKit
 /// The one Dynamic Island and Lock Screen activity of Tell's dictation and warm session.
 ///
 /// A dictation started by the Action Button, Control Center, Siri, or Shortcuts shows
-/// `.recording` → `.transcribing` → `.copied`. While the warm session runs, the same activity
-/// shows `.warmReady` with a 1-tap "Aus" and returns to it after each dictation; without a warm
-/// session it ends once the dictation is done. Ending one also ends every other Hex activity, so
+/// `.recording` → `.transcribing` → `.copied`. A warm keyboard dictation that finishes while
+/// the keyboard is hidden shows `.readyToPaste` („Fertig · Tastatur öffnen“) for 3 s first.
+/// While the warm session runs, the same activity shows `.warmReady` with a 1-tap "Aus" and
+/// returns to it after each dictation; without a warm session it ends once the dictation is
+/// done. Ending one also ends every other Hex activity, so
 /// none outlives its owner; each end runs under a background task, so a suspending app can't
 /// leave one behind.
 /// What `DictationController` asks of the dictation Live Activity (`LiveActivityCoordinator`;
@@ -20,6 +22,7 @@ protocol DictationLiveActivityManaging: AnyObject {
     func startRecording(startedAt: Date)
     func markTranscribing(startedAt: Date)
     func finishCopied()
+    func finishReadyToPaste()
     func showWarmReady(expiresAt: Date?)
     func endWarmReady()
     func endImmediately()
@@ -110,6 +113,53 @@ final class LiveActivityCoordinator: DictationLiveActivityManaging {
         let assertion = BackgroundAssertion(name: "Tell Live Activity copied")
         Task { @MainActor [weak self] in
             try? await Task.sleep(for: .seconds(2))
+            defer { assertion.end() }
+            guard let self, self.stageGeneration == generation else { return }
+            if self.isWarm {
+                self.showCurrentWarmReady()
+            } else {
+                self.endAll()
+            }
+            self.transcribingAssertion?.end()
+            self.transcribingAssertion = nil
+        }
+    }
+
+    /// Build 37 D1: a warm dictation finished while the keyboard was hidden. Shows
+    /// „Fertig · Tastatur öffnen“ for 3 s, then returns to Warm-Ready while the warm session
+    /// runs (or ends the activity when it doesn't).
+    func finishReadyToPaste() {
+        guard let id = currentActivityID, currentStage == .recording || currentStage == .transcribing else {
+            endImmediately()
+            return
+        }
+        let state = HexDictationActivityAttributes.ContentState(
+            stage: .readyToPaste,
+            startedAt: Date(),
+            subtitle: "Fertig · Tastatur öffnen"
+        )
+        guard isWarm else {
+            setStage(nil)
+            currentActivityID = nil
+            let others = Self.activityIDs().filter { $0 != id }
+            runEnding {
+                await Self.endActivities(ids: others)
+                await Self.endActivity(
+                    id: id,
+                    state: state,
+                    staleDate: Date().addingTimeInterval(4),
+                    dismissAfterSeconds: 3
+                )
+            }
+            return
+        }
+        setStage(.readyToPaste)
+        let generation = stageGeneration
+        let staleDate = Date().addingTimeInterval(4)
+        enqueue { await Self.updateActivity(id: id, state: state, staleDate: staleDate) }
+        let assertion = BackgroundAssertion(name: "Tell Live Activity ready to paste")
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(3))
             defer { assertion.end() }
             guard let self, self.stageGeneration == generation else { return }
             if self.isWarm {

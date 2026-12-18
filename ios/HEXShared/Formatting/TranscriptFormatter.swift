@@ -53,25 +53,30 @@ nonisolated enum TranscriptFormatter {
     /// `endsWithPeriod` (Settings › Dictation › End with a period) off, no line ends with a full
     /// stop ("." or "。"), whether the speech model or the style put it there: a question or an
     /// exclamation keeps its mark, and marks inside a line stay. Verbatim keeps the model's.
+    ///
+    /// `trimsFillers` („Ähms entfernen“) off keeps the hesitation sounds in every style.
     static func format(
         _ raw: String,
         style: DictationStyle,
         language: String? = nil,
         lists: Bool = false,
         punctuation: Bool = false,
-        endsWithPeriod: Bool = true
+        endsWithPeriod: Bool = true,
+        trimsFillers: Bool = true
     ) -> String {
-        let styled = formatted(raw, style: style, language: language, lists: lists, punctuation: punctuation)
+        let styled = formatted(
+            raw, style: style, language: language, lists: lists, punctuation: punctuation, trimsFillers: trimsFillers
+        )
         guard !endsWithPeriod, style != .verbatim else { return styled }
         return styled.components(separatedBy: "\n").map(droppingFinalFullStop).joined(separator: "\n")
     }
 
     private static func formatted(
-        _ raw: String, style: DictationStyle, language: String?, lists: Bool, punctuation: Bool
+        _ raw: String, style: DictationStyle, language: String?, lists: Bool, punctuation: Bool, trimsFillers: Bool
     ) -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "" }
-        let fillers = fillerPattern(for: language)
+        let fillers = trimsFillers ? fillerPattern(for: language) : nil
         let english = SpeechLanguagePicker.isEnglish(language)
         let unspaced = writesWithoutSpaces(language)
         func cleaned() -> String {
@@ -288,10 +293,21 @@ nonisolated enum TranscriptFormatter {
         }
     }
 
+    /// One compiled expression per language's filler pattern, built once instead of per
+    /// dictation (and per formatter call).
+    private static let fillerRegexes: [String: NSRegularExpression] = {
+        var result: [String: NSRegularExpression] = [:]
+        for language in [nil, "en", "nb", "nn", "no", "da", "sv", "es", "de"] {
+            guard let fillers = fillerPattern(for: language) else { continue }
+            let pattern = #"(?i)(?:^|(?<=[\s,]))(?:"# + fillers + #")(?=(?:[\s,.!?]|$)),?\s*"#
+            if let regex = try? NSRegularExpression(pattern: pattern) { result[fillers] = regex }
+        }
+        return result
+    }()
+
     private static func stripStandaloneFillers(in text: String, fillers: String?) -> String {
         guard let fillers else { return collapseHorizontalSpaces(in: text) }
-        let pattern = #"(?i)(?:^|(?<=[\s,]))(?:"# + fillers + #")(?=(?:[\s,.!?]|$)),?\s*"#
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return text }
+        guard let regex = fillerRegexes[fillers] else { return text }
         let range = NSRange(text.startIndex..<text.endIndex, in: text)
         let stripped = regex.stringByReplacingMatches(in: text, range: range, withTemplate: " ")
         return collapseHorizontalSpaces(in: stripped)
@@ -432,11 +448,18 @@ nonisolated enum TranscriptFormatter {
         recasingPronounI(in: text, from: "i", to: "I")
     }
 
+    private static let pronounRegexes: [String: NSRegularExpression] = {
+        var result: [String: NSRegularExpression] = [:]
+        for from in ["i", "I"] {
+            let pattern = #"(?<![\p{L}\p{N}@.'’])"# + from + #"(?=(?:['’](?:m|ll|ve|d))?(?![\p{L}\p{N}@'’]|\.\p{L}))"#
+            if let regex = try? NSRegularExpression(pattern: pattern) { result[from] = regex }
+        }
+        return result
+    }()
+
     /// The English pronoun "I" (alone or in "I'm", "I'll", "I've", "I'd") written as `to`.
     private static func recasingPronounI(in text: String, from: String, to: String) -> String {
-        guard text.contains(from) else { return text }
-        let pattern = #"(?<![\p{L}\p{N}@.'’])"# + from + #"(?=(?:['’](?:m|ll|ve|d))?(?![\p{L}\p{N}@'’]|\.\p{L}))"#
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return text }
+        guard text.contains(from), let regex = pronounRegexes[from] else { return text }
         let range = NSRange(text.startIndex..<text.endIndex, in: text)
         return regex.stringByReplacingMatches(in: text, range: range, withTemplate: to)
     }
@@ -552,19 +575,19 @@ nonisolated enum TranscriptFormatter {
 
     // MARK: Notes
 
+    private static let noteMarkerRules: [(trigger: String, regex: NSRegularExpression, template: String)] = [
+        ("new paragraph", try! NSRegularExpression(pattern: #"(?i)\bnew paragraph\b[,.]?\s*"#), "\n\n"),
+        ("new line", try! NSRegularExpression(pattern: #"(?i)\bnew line\b[,.]?\s*"#), "\n"),
+        ("bullet", try! NSRegularExpression(pattern: #"(?i)(?:^|\s+)(?:bullet point|next bullet|bullet)\b[:,-]?\s*"#), "\n- "),
+    ]
+
     private static func formatNotes(_ text: String, english: Bool) -> String {
         guard !text.isEmpty else { return "" }
         var working = text
-        let replacements: [(String, String)] = [
-            (#"(?i)\bnew paragraph\b[,.]?\s*"#, "\n\n"),
-            (#"(?i)\bnew line\b[,.]?\s*"#, "\n"),
-            (#"(?i)(?:^|\s+)(?:bullet point|next bullet|bullet)\b[:,-]?\s*"#, "\n- "),
-        ]
-        for (pattern, template) in replacements {
-            if let regex = try? NSRegularExpression(pattern: pattern) {
-                let range = NSRange(working.startIndex..<working.endIndex, in: working)
-                working = regex.stringByReplacingMatches(in: working, range: range, withTemplate: template)
-            }
+        let lowered = working.lowercased()
+        for rule in noteMarkerRules where lowered.contains(rule.trigger) {
+            let range = NSRange(working.startIndex..<working.endIndex, in: working)
+            working = rule.regex.stringByReplacingMatches(in: working, range: range, withTemplate: rule.template)
         }
         var lines = working.components(separatedBy: "\n")
         // Without spoken markers, one dictation of several items becomes a list.
@@ -695,25 +718,38 @@ nonisolated enum TranscriptFormatter {
         return (intro, items)
     }
 
+    private static let horizontalSpacesRegex = try! NSRegularExpression(pattern: #"[ \t]+"#)
+    private static let spaceBeforePunctuationRegex = try! NSRegularExpression(pattern: #"\s+([,.;:!?])(?!-?[()])"#)
+    private static let leadingPunctuationRegex = try! NSRegularExpression(pattern: #"^[,;:]+\s*"#)
+
     private static func collapseHorizontalSpaces(in text: String) -> String {
-        let lines = text.components(separatedBy: "\n").map { line in
-            line.replacingOccurrences(of: #"[ \t]+"#, with: " ", options: .regularExpression)
-                .trimmingCharacters(in: .whitespaces)
+        let lines = text.components(separatedBy: "\n").map { line -> String in
+            let collapsed: String
+            if line.contains("\t") || line.contains("  ") {
+                collapsed = horizontalSpacesRegex.stringByReplacingMatches(
+                    in: line,
+                    range: NSRange(line.startIndex..<line.endIndex, in: line),
+                    withTemplate: " "
+                )
+            } else {
+                collapsed = line
+            }
+            return collapsed.trimmingCharacters(in: .whitespaces)
         }
         return lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private static func fixSpacingBeforePunctuation(in text: String) -> String {
         // Never before an emoticon (":-)", ";)"), which follows a space.
-        var result = text.replacingOccurrences(
-            of: #"\s+([,.;:!?])(?!-?[()])"#,
-            with: "$1",
-            options: .regularExpression
+        var result = spaceBeforePunctuationRegex.stringByReplacingMatches(
+            in: text,
+            range: NSRange(text.startIndex..<text.endIndex, in: text),
+            withTemplate: "$1"
         )
-        result = result.replacingOccurrences(
-            of: #"^[,;:]+\s*"#,
-            with: "",
-            options: .regularExpression
+        result = leadingPunctuationRegex.stringByReplacingMatches(
+            in: result,
+            range: NSRange(result.startIndex..<result.endIndex, in: result),
+            withTemplate: ""
         )
         return result.trimmingCharacters(in: .whitespacesAndNewlines)
     }

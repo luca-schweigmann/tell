@@ -50,6 +50,8 @@ final class ParakeetUltraDownload {
     @ObservationIgnored private let session: URLSession
     @ObservationIgnored private let stallLimit: Duration
     @ObservationIgnored private let backoff: (Int) -> Int
+    /// What a download that gave up says; Cohere's download uses this one's transfer.
+    @ObservationIgnored private let failureMessage: (Error) -> String
     /// Now, so a background trip's length is testable.
     @ObservationIgnored private let now: () -> Date
 
@@ -60,7 +62,8 @@ final class ParakeetUltraDownload {
         session: URLSession = ParakeetUltraDownload.makeSession(),
         stallLimit: Duration = ParakeetUltraDownload.stallLimit,
         backoff: @escaping (Int) -> Int = ParakeetUltraDownload.backoff,
-        now: @escaping () -> Date = { Date() }
+        now: @escaping () -> Date = { Date() },
+        failureMessage: @escaping (Error) -> String = ParakeetUltraDownload.message(for:)
     ) {
         self.directory = directory
         self.files = files
@@ -69,6 +72,7 @@ final class ParakeetUltraDownload {
         self.stallLimit = stallLimit
         self.backoff = backoff
         self.now = now
+        self.failureMessage = failureMessage
     }
 
     /// A connection that sends nothing for 30 s ends, rather than after the default minute.
@@ -258,7 +262,7 @@ final class ParakeetUltraDownload {
                     task = nil
                     endBackgroundTime()
                     failedForConnection = Self.triesAgain(after: error)
-                    state = .failed(Self.message(for: error))
+                    state = .failed(failureMessage(error))
                     return
                 }
                 if backgroundedAt != nil {
@@ -425,12 +429,16 @@ private nonisolated final class ByteReading: @unchecked Sendable {
 /// and Use English, and off Wi-Fi Use mobile data.
 struct MultilingualModelStatus: View {
     let download: ParakeetUltraDownload
+    /// Cohere's status and buttons wear this card too, in its own words and identifiers.
+    var statusText: String?
+    var turnOffLabel = "Apple nutzen"
+    var identifier = "multilingual-model"
     let retry: () -> Void
     let turnOff: () -> Void
     let useMobileData: () -> Void
 
     var body: some View {
-        if let status = download.status {
+        if let status = statusText ?? download.status {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(alignment: .firstTextBaseline, spacing: 10) {
                     Image(systemName: download.isFailed ? "exclamationmark.circle.fill" : "arrow.down.circle")
@@ -442,7 +450,7 @@ struct MultilingualModelStatus: View {
                             .foregroundStyle(HexTheme.textBase)
                             .monospacedDigit()
                             .fixedSize(horizontal: false, vertical: true)
-                            .accessibilityIdentifier("multilingual-model-status")
+                            .accessibilityIdentifier("\(identifier)-status")
                         Text("Until then, Tell uses its usual model.")
                             .font(.footnote)
                             .foregroundStyle(HexTheme.textMuted)
@@ -457,9 +465,9 @@ struct MultilingualModelStatus: View {
                 if download.isFailed {
                     HStack(spacing: 8) {
                         Button("Try again", action: retry)
-                            .accessibilityIdentifier("multilingual-model-try-again")
-                        Button("Apple nutzen", action: turnOff)
-                            .accessibilityIdentifier("multilingual-model-use-english")
+                            .accessibilityIdentifier("\(identifier)-try-again")
+                        Button(LocalizedStringKey(turnOffLabel), action: turnOff)
+                            .accessibilityIdentifier("\(identifier)-use-english")
                     }
                     .font(.subheadline.weight(.medium))
                     .foregroundStyle(HexTheme.textBase)
@@ -467,7 +475,7 @@ struct MultilingualModelStatus: View {
                 }
                 if download.isWaitingForWiFi {
                     Button("Use mobile data", action: useMobileData)
-                        .accessibilityIdentifier("multilingual-model-use-mobile-data")
+                        .accessibilityIdentifier("\(identifier)-use-mobile-data")
                         .font(.subheadline.weight(.medium))
                         .foregroundStyle(HexTheme.textBase)
                         .buttonStyle(MultilingualStatusButtonStyle())

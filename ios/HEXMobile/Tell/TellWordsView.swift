@@ -4,9 +4,16 @@ import SwiftUI
 /// and `TellCore` postprocessing directly) + Tell Snippets (trigger → replacement text during dictation).
 struct TellWordsView: View {
     enum Segment: String, CaseIterable, Identifiable {
-        case dictionary = "Wörterbuch"
-        case snippets = "Snippets"
+        case dictionary = "dictionary"
+        case snippets = "snippets"
         var id: Self { self }
+
+        var title: String {
+            switch self {
+            case .dictionary: String(localized: "Dictionary")
+            case .snippets: String(localized: "Snippets")
+            }
+        }
     }
 
     @Bindable var companion: TellCompanionStore
@@ -19,14 +26,15 @@ struct TellWordsView: View {
     @State private var snippetTrigger = ""
     @State private var snippetText = ""
     @FocusState private var snippetTextFocused: Bool
+    @FocusState private var newWordFocused: Bool
 
     var body: some View {
         NavigationStack {
             ScrollView(.vertical) {
                 VStack(alignment: .leading, spacing: 16) {
-                    Picker("Ansicht", selection: $segment) {
+                    Picker("View", selection: $segment) {
                         ForEach(Segment.allCases) { item in
-                            Text(item.rawValue).tag(item)
+                            Text(item.title).tag(item)
                         }
                     }
                     .pickerStyle(.segmented)
@@ -46,7 +54,7 @@ struct TellWordsView: View {
             }
             .scrollDismissesKeyboard(.interactively)
             .background(HexTheme.bgDeep.ignoresSafeArea())
-            .navigationTitle("Wörter")
+            .navigationTitle("Words")
             .navigationBarTitleDisplayMode(.large)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
@@ -56,27 +64,27 @@ struct TellWordsView: View {
                         Image(systemName: "gearshape")
                             .foregroundStyle(HexTheme.textBase)
                     }
-                    .accessibilityLabel("Einstellungen")
+                    .accessibilityLabel("Settings")
                 }
             }
             .alert(
-                "Gehört als",
+                "Heard as",
                 isPresented: Binding(
                     get: { editingWord != nil },
                     set: { if !$0 { editingWord = nil } }
                 ),
                 presenting: editingWord
             ) { entry in
-                TextField("z. B. super base", text: $aliasDraft)
+                TextField("e.g. super base", text: $aliasDraft)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
-                Button("Abbrechen", role: .cancel) {}
-                Button("Sichern") {
+                Button("Cancel", role: .cancel) {}
+                Button("Save") {
                     _ = companion.setAlias(heard: aliasDraft, written: entry.written)
                     aliasDraft = ""
                 }
             } message: { entry in
-                Text("Was Tell hört, wird zu „\(entry.written)“.")
+                Text(String(format: String(localized: "What Tell hears becomes “%@”."), entry.written))
             }
         }
     }
@@ -85,7 +93,12 @@ struct TellWordsView: View {
         VStack(alignment: .leading, spacing: 12) {
             SettingsCard {
                 HStack(spacing: 10) {
-                    TextField("Neues Wort (z. B. Supabase, Figma)", text: $newWord)
+                    TextField(
+                        "New word (e.g. Gnocchi, Tapas)",
+                        text: $newWord,
+                        prompt: Text("New word (e.g. Gnocchi, Tapas)").foregroundStyle(HexTheme.textMuted)
+                    )
+                        .focused($newWordFocused)
                         .font(.body)
                         .foregroundStyle(HexTheme.textBase)
                         .textInputAutocapitalization(.never)
@@ -100,23 +113,53 @@ struct TellWordsView: View {
                             .font(.title3)
                             .foregroundStyle(
                                 newWord.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                                    ? HexTheme.textFaint
+                                    ? HexTheme.textMuted
                                     : HexTheme.textBase
                             )
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .contentShape(Rectangle())
                     .disabled(newWord.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    .accessibilityLabel("Wort hinzufügen")
+                    .accessibilityLabel("Add word")
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 12)
             }
 
             if companion.words.isEmpty {
-                Text("Begriffe und Namen, die Tell beim Diktieren und Tippen exakt schreiben soll.")
-                    .font(.subheadline)
-                    .foregroundStyle(HexTheme.textMuted)
-                    .padding(.horizontal, 6)
+                VStack(alignment: .leading, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(LocalizedStringKey(TellIntroCopy.wordsEmptyTitleKey))
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(HexTheme.textBase)
+                        Text(LocalizedStringKey(TellIntroCopy.wordsEmptyDetailKey))
+                            .font(.footnote)
+                            .foregroundStyle(HexTheme.textMuted)
+                    }
+                    .fixedSize(horizontal: false, vertical: true)
+                    Button {
+                        newWordFocused = true
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "plus")
+                                .font(.footnote.weight(.semibold))
+                            Text(LocalizedStringKey(TellIntroCopy.wordsEmptyActionKey))
+                                .font(.subheadline.weight(.semibold))
+                        }
+                        .foregroundStyle(HexTheme.textBase)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 7)
+                        .background(HexTheme.surfaceMuted, in: Capsule())
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("words-empty-add")
+                }
+                .accessibilityIdentifier("words-empty")
+                .padding(.horizontal, 6)
             } else {
                 SettingsCard {
                     ForEach(Array(companion.words.enumerated()), id: \.element.id) { index, entry in
@@ -134,16 +177,13 @@ struct TellWordsView: View {
                                         Text(heard)
                                             .font(.footnote)
                                             .foregroundStyle(HexTheme.textMuted)
-                                    } else {
-                                        Text("Antippen für „gehört als“…")
-                                            .font(.caption)
-                                            .foregroundStyle(HexTheme.textFaint)
                                     }
                                 }
                                 .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                                 .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
+                            .accessibilityHint(entry.heardText == nil ? String(localized: "Adds what Tell hears instead.") : "")
 
                             Button {
                                 companion.removeWord(entry)
@@ -153,9 +193,12 @@ struct TellWordsView: View {
                                     .foregroundStyle(HexTheme.textMuted)
                                     .frame(width: 28, height: 28)
                                     .background(HexTheme.surfaceSubtle, in: Circle())
+                                    .frame(minWidth: 44, minHeight: 44)
+                                    .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
-                            .accessibilityLabel("\(entry.written) entfernen")
+                            .contentShape(Rectangle())
+                            .accessibilityLabel(Text(String(format: String(localized: "Remove %@"), entry.written)))
                         }
                         .padding(.horizontal, 16)
                         .padding(.vertical, 8)
@@ -163,10 +206,14 @@ struct TellWordsView: View {
                 }
             }
 
-            Text("Speist direkt die Tell-Tastatur, Autokorrektur und Spracherkennung.")
-                .font(.footnote)
-                .foregroundStyle(HexTheme.textMuted)
-                .padding(.horizontal, 6)
+            if !companion.words.isEmpty {
+                Text("Tell writes these words exactly like this, when you dictate and when you type. Tap a word to add what Tell hears instead.")
+                    .font(.footnote)
+                    .foregroundStyle(HexTheme.textMuted)
+                    .padding(.horizontal, 6)
+            }
+
+            SettingsCard { HexWordsRows() }
         }
     }
 
@@ -174,7 +221,7 @@ struct TellWordsView: View {
         VStack(alignment: .leading, spacing: 12) {
             SettingsCard {
                 VStack(alignment: .leading, spacing: 10) {
-                    TextField("Neues Kürzel (z. B. mfg, termin)", text: $snippetTrigger)
+                    TextField("New shortcut (e.g. mfg, termin)", text: $snippetTrigger)
                         .font(.body)
                         .foregroundStyle(HexTheme.textBase)
                         .textInputAutocapitalization(.never)
@@ -184,7 +231,7 @@ struct TellWordsView: View {
 
                     if !snippetTrigger.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         SettingsDivider(leading: 0)
-                        TextField("Wird zu…", text: $snippetText, axis: .vertical)
+                        TextField("Becomes…", text: $snippetText, axis: .vertical)
                             .font(.body)
                             .foregroundStyle(HexTheme.textBase)
                             .lineLimit(2...5)
@@ -194,14 +241,16 @@ struct TellWordsView: View {
 
                         HStack {
                             Spacer()
-                            Button("Snippet sichern") {
+                            Button("Save snippet") {
                                 addSnippet()
                             }
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(HexTheme.textContrast)
                             .padding(.horizontal, 14)
                             .padding(.vertical, 8)
+                            .frame(minHeight: 44)
                             .background(HexTheme.bgContrast, in: Capsule())
+                            .contentShape(Rectangle())
                             .buttonStyle(.plain)
                             .disabled(snippetText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                         }
@@ -211,10 +260,17 @@ struct TellWordsView: View {
             }
 
             if companion.snippets.snippets.isEmpty {
-                Text("Ein Kürzel, beim Diktieren gesprochen, wird automatisch zum vollen Text.")
-                    .font(.subheadline)
-                    .foregroundStyle(HexTheme.textMuted)
-                    .padding(.horizontal, 6)
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("A shortcut spoken while dictating becomes the full text automatically.")
+                        .font(.subheadline)
+                        .foregroundStyle(HexTheme.textMuted)
+                    Text("For example, say “my address” and Tell writes out the whole address.")
+                        .font(.footnote)
+                        .foregroundStyle(HexTheme.textMuted)
+                }
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, 6)
+                .accessibilityIdentifier("snippets-empty")
             } else {
                 SettingsCard {
                     ForEach(Array(companion.snippets.snippets.enumerated()), id: \.element.id) { index, snippet in
@@ -239,9 +295,12 @@ struct TellWordsView: View {
                                     .foregroundStyle(HexTheme.textMuted)
                                     .frame(width: 28, height: 28)
                                     .background(HexTheme.surfaceSubtle, in: Circle())
+                                    .frame(minWidth: 44, minHeight: 44)
+                                    .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
-                            .accessibilityLabel("\(snippet.trigger) entfernen")
+                            .contentShape(Rectangle())
+                            .accessibilityLabel(Text(String(format: String(localized: "Remove %@"), snippet.trigger)))
                         }
                         .padding(.horizontal, 16)
                         .padding(.vertical, 12)

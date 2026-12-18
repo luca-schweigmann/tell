@@ -12,17 +12,23 @@ nonisolated enum KeyboardLaunchWork {
     /// The optional work, a turn of its own before the text checker's: the capture page it
     /// preloads is what a Dictate tap right after the keyboard opens waits for.
     static let optionalWorkDelay: TimeInterval = 0.05
-    /// The dictation bar's Auto-start, a turn after the optional work.
-    static let autoStartDelay: TimeInterval = 0.8
     /// Memory left below iOS's limit for the keyboard that the optional work needs: what the
     /// first in-keyboard dictation needs (`KeyboardLocalDictation.startHeadroomNeeded`), as
     /// the capture page is that dictation's start made early.
     static let optionalHeadroomNeeded = 32 * 1_048_576
 
-    /// Never after a memory warning in this process; otherwise with enough headroom where
-    /// iOS says (`os_proc_available_memory`, 0 where it doesn't, as in the simulator).
-    static func allowsOptionalWork(headroom: Int, memoryWarned: Bool) -> Bool {
-        guard !memoryWarned else { return false }
-        return headroom == 0 || headroom >= optionalHeadroomNeeded
+    /// Zero means no room on a device. Only an unbounded simulator can ignore it.
+    static func hasRoom(
+        headroom: Int, needed: Int,
+        allowUnboundedZero: Bool = KeyboardParakeetBudget.defaultAllowUnboundedZero
+    ) -> Bool {
+        headroom >= needed || (headroom == 0 && allowUnboundedZero)
+    }
+
+    static func allowsOptionalWork(
+        headroom: Int, memoryWarned: Bool,
+        allowUnboundedZero: Bool = KeyboardParakeetBudget.defaultAllowUnboundedZero
+    ) -> Bool {
+        !memoryWarned && hasRoom(headroom: headroom, needed: optionalHeadroomNeeded, allowUnboundedZero: allowUnboundedZero)
     }
 }

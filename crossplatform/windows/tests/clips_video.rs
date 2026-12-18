@@ -120,6 +120,28 @@ fn wait_share(app: &App, id: &str) -> Value {
     }
 }
 
+/// Fragt die Oberfläche genau dann nach, wenn der Upload fertig wird, darf kein „none“ herauskommen (Detail und Liste).
+#[test]
+fn finishing_upload_never_reads_as_not_shared() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (app, _) = app_for(tmp.path(), Arc::new(Recorder::default()));
+    let id = record_clip(&app, json!({"title": "Wettlauf"}));
+    app.route("POST", "/api/clips/worker", &json!({"url": "https://clips.example.com", "token": "geheim"})).unwrap();
+    for round in 0..200 {
+        app.route("POST", &format!("/api/clips/{id}/share"), &Value::Null).unwrap();
+        loop {
+            let s = app.route("GET", &format!("/api/clips/{id}/share"), &Value::Null).unwrap();
+            let listed = app.route("GET", "/api/clips", &Value::Null).unwrap()["items"][0]["shareState"].clone();
+            assert!(s["state"] == "uploading" || s["state"] == "shared", "Runde {round}: {s}");
+            assert!(listed == "uploading" || listed == "shared", "Runde {round}, Liste: {listed}");
+            if s["state"] == "shared" && listed == "shared" {
+                break;
+            }
+        }
+        app.route("DELETE", &format!("/api/clips/{id}/share"), &Value::Null).unwrap();
+    }
+}
+
 fn record_clip(app: &App, body: Value) -> String {
     let started = app.route("POST", "/api/clips/record/start", &body).unwrap();
     let id = started["recording"]["id"].as_str().unwrap().to_string();

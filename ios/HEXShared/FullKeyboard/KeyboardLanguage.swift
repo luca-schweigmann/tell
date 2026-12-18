@@ -100,13 +100,13 @@ nonisolated enum KeyboardLanguage: String, CaseIterable, Sendable {
     }
 
     /// What Settings names `letters` for this language: Apple's names, and for a language's
-    /// own layout with letters of its own, its arrangement and the language ("QWERTZ – Deutsch").
+    /// own layout with letters of its own, its arrangement and the language ("QWERTZ (Deutsch)").
     func layoutName(_ letters: KeyboardLetterLayout) -> String {
         switch letters {
         case .qwerty: "QWERTY"
         case .qwertz: "QWERTZ"
         case .azerty: "AZERTY"
-        case .own: self == .german ? "QWERTZ – \(displayName)" : displayName
+        case .own: self == .german ? "QWERTZ (\(displayName))" : displayName
         }
     }
 
@@ -355,16 +355,6 @@ nonisolated struct KeyboardLanguageList: Equatable, Sendable {
 
     /// Two or more: the space bar names the language and switches it.
     var switches: Bool { languages.count > 1 }
-
-    /// The language whose letters and long presses the keys show while `current` types. Apple
-    /// types English and German on one bilingual keyboard laid out as the first of the two
-    /// (iOS 27.2 simulator, black box: German added to the English keyboard is QWERTY with
-    /// English's long presses; English added to the German keyboard keeps QWERTZ – German's
-    /// ü ö ä keys). So with both chosen, both type on whichever comes first, and the space bar
-    /// switches the language they autocorrect and dictate in.
-    var layout: KeyboardLanguage {
-        languages.first ?? current
-    }
 
     /// The language a swipe along the space bar goes to: `step` 1 the next, -1 the one
     /// before, round the list.

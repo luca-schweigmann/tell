@@ -79,5 +79,6 @@ Gleicher Vertrag für Swift (`TellRelayTransport`), Rust (`tell-core-rs`) und de
 ## Speicherung (Cloudflare)
 
 - Ein Durable Object (SQLite) je `vault_id`: Tabelle `blobs(seq INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE,
-  size INTEGER, sha256 TEXT, created INTEGER)`, Tabelle `meta(key TEXT PRIMARY KEY, value TEXT)` mit `token_sha256`.
+  size INTEGER, sha256 TEXT, created INTEGER)`, Tabelle `meta(key TEXT PRIMARY KEY, value TEXT)` mit `token_sha256`
+  (und intern `vault_id` für die Alarm-Aufräumung), Tabelle `cleanup(name TEXT PRIMARY KEY)` für ausstehende R2-Löschungen.
 - Bytes in R2 unter `<vault_id>/<name>`.

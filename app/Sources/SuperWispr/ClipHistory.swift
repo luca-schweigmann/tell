@@ -550,8 +550,10 @@ struct ClipTrimBar: View {
                 }
                 DS.Clip.trimOutside.frame(width: max(0, x0))
                 DS.Clip.trimOutside.frame(width: max(0, w - x1)).offset(x: x1)
-                RoundedRectangle(cornerRadius: DS.Clip.handleRadius, style: .continuous)
-                    .strokeBorder(DS.Clip.trimRim, lineWidth: 2)
+                // Zwei deckende Kanten bleiben auch beim Wechsel von hellen zu dunklen Videobildern sichtbar.
+                let outline = RoundedRectangle(cornerRadius: DS.Clip.handleRadius, style: .continuous)
+                outline.strokeBorder(DS.Clip.trimContour, lineWidth: DS.Clip.hair * 3)
+                    .overlay(outline.strokeBorder(DS.Clip.trimRim, lineWidth: DS.Clip.hair * 2))
                     .frame(width: max(DS.Clip.handleWidth * 2, x1 - x0))
                     .offset(x: x0)
                     .allowsHitTesting(false)
@@ -600,7 +602,9 @@ struct ClipTrimBar: View {
     private func handle(_ which: ClipTrim.Handle, x: CGFloat, width: CGFloat) -> some View {
         RoundedRectangle(cornerRadius: DS.Clip.handleRadius, style: .continuous)
             .fill(DS.Clip.trimRim)
-            .overlay(Capsule().fill(Color(nsColor: .windowBackgroundColor)).frame(width: DS.Clip.hair * 2).padding(.vertical, DS.Clip.gap))
+            .overlay(RoundedRectangle(cornerRadius: DS.Clip.handleRadius, style: .continuous)
+                .strokeBorder(DS.Clip.trimContour, lineWidth: DS.Clip.hair))
+            .overlay(Capsule().fill(DS.Clip.trimContour).frame(width: DS.Clip.hair * 2).padding(.vertical, DS.Clip.gap))
             .frame(width: DS.Clip.handleWidth)
             .offset(x: x)
             .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .named("trim"))
@@ -754,7 +758,7 @@ enum ClipAgentBridge {
         case .notFrontmost(let name): return "\(name) kam nicht nach vorn. \(what) liegen in der Zwischenablage, ⌘V fügt ein."
         case .clipboardOnly(let name): return "\(what) in der Zwischenablage. ⌘V in \(name) fügt beides ein."
         case .clipboardChanged: return "Zwischenablage geändert. \(what) nicht eingefügt."
-        case .imageOnly(let name): return "Nur Bild in \(name) eingefügt. Text liegt in der Zwischenablage, ⌘V fügt ein."
+        case .textOnly(let name): return "Nur Text in \(name) eingefügt. Das Bild liegt in der Zwischenablage, ⌘V fügt ein."
         case .noAgent, nil: return "\(what) in der Zwischenablage. ⌘V im Coding-Agent fügt beides ein."
         }
     }

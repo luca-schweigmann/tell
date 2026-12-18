@@ -1,5 +1,8 @@
 import Combine
 import Foundation
+#if TELL_KEYBOARD_TESTS
+@testable import Tell
+#endif
 
 /// Type as I speak in the keyboard: follows the live words (`LiveDictationText`) into the
 /// field through `LiveFieldTyping` while the switch was on as the dictation started (never
@@ -56,6 +59,9 @@ final class KeyboardLiveTyping {
             // Over without its text going in: the field goes back as it was.
             cancel()
             return
+        }
+        if dictation != text.dictation {
+            typing = nil
         }
         if typing == nil {
             guard text.typesIntoField, dictation != text.dictation, !transcript.isEmpty else { return }
@@ -114,10 +120,11 @@ final class KeyboardLiveTyping {
         }
         didEdit()
         let after = target.documentContextAfterInput
+        let before = target.documentContextBeforeInput ?? typing.base
         return DictationEditTracker.Context(
-            before: typing.base,
+            before: before,
             after: after,
-            hasText: !(typing.base ?? "").isEmpty || !(after ?? "").isEmpty
+            hasText: !(before ?? "").isEmpty || !(after ?? "").isEmpty
         )
     }
 
@@ -145,11 +152,14 @@ final class KeyboardLiveTyping {
     /// Cancelled, failed, nothing heard, or the keyboard hiding: the live words come out.
     func cancel() {
         guard let typing else { return }
-        self.typing = nil
         let typed = !typing.typed.isEmpty
         if typing.takeBack() {
+            self.typing = nil
             if typed { didEdit() }
         } else {
+            // The field changed or its context isn't readable right now: keep the words so a
+            // later handOver can still take them back if the field ends with them again. A new
+            // dictation drops them (follow clears typing when the dictation number changes).
             KeyboardProbeLog.shared.write("live: field changed, typed words left as they are")
         }
     }

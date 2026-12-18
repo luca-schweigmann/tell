@@ -128,6 +128,7 @@ struct DictationPage: View {
                           subtitle: settings.incognitoMode ? "Geht nur, solange „Verlauf speichern“ an ist."
                               : "Jedes Diktat liegt danach auch in der Zwischenablage.",
                           isOn: $settings.keepInClipboard)
+                    .disabled(settings.incognitoMode)
             }
         }
     }
@@ -135,7 +136,7 @@ struct DictationPage: View {
     private var microphone: some View {
         Menu(micName) {
             Picker("Mikrofon", selection: $settings.inputDeviceUID) {
-                Text("Automatisch").tag("")
+                Text(AppState.micChoiceLabel(automatic: true, active: state.inputInUse)).tag("")
                 ForEach(state.inputDevices) { Text($0.name).tag($0.uid) }
                 if missingMic { Text(micName).tag(settings.inputDeviceUID) }
             }
@@ -154,7 +155,9 @@ struct DictationPage: View {
     }
 
     private var micName: String {
-        if settings.inputDeviceUID.isEmpty { return "Automatisch" }
+        if settings.inputDeviceUID.isEmpty {
+            return AppState.micChoiceLabel(automatic: true, active: state.inputInUse)
+        }
         return state.inputDevices.first { $0.uid == settings.inputDeviceUID }?.name
             ?? "\(settings.inputDeviceName.isEmpty ? "Gewähltes Mikrofon" : settings.inputDeviceName) (nicht angeschlossen)"
     }
@@ -242,6 +245,10 @@ struct CapturePage: View {
                 ToggleRow(title: "Neue Meetings nur auf diesem Mac",
                           isOn: Binding(get: { settings.meetingsDefaultProfile.isLocalOnly },
                                         set: { settings.meetingsDefaultProfile = settings.meetingsDefaultProfile.local($0) }))
+                TellDivider()
+                ToggleRow(title: "Diktate nicht im Meeting mitschreiben",
+                          subtitle: "Während eines Diktats bleibt die Meeting-Mikrofonspur für genau diese Länge still.",
+                          isOn: $settings.leaveDictationOutOfMeetings)
             }
         }
     }

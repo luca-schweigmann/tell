@@ -35,10 +35,15 @@ nonisolated enum KeyboardFlicks {
 
     private static let digits = "1234567890".map(String.init)
     private static let englishMiddle = ["@", "#", "$", "&", "*", "(", ")", "'", "\""]
+    private static let germanMiddle = ["@", "#", "€", "&", "*", "(", ")", "'", "\""]
     private static let englishBottom = ["%", "-", "+", "=", "/", ";", ":"]
     /// The 123 page's symbols and the #+= page's character Apple puts over each.
-    private static let numbersPage: [String: String] = [
+    private static let englishNumbersPage: [String: String] = [
         "@": "€", "#": "£", "$": "¥", "&": "_", "*": "^", "(": "[", ")": "]", "'": "{", "\"": "}",
+        "%": "§", "-": "|", "+": "~", "=": "…", "/": "\\", ";": "<", ":": ">",
+    ]
+    private static let germanNumbersPage: [String: String] = [
+        "@": "$", "#": "£", "€": "¥", "&": "_", "*": "^", "(": "[", ")": "]", "'": "{", "\"": "}",
         "%": "§", "-": "|", "+": "~", "=": "…", "/": "\\", ";": "<", ":": ">",
     ]
 
@@ -50,11 +55,13 @@ nonisolated enum KeyboardFlicks {
         case .symbols:
             return
         case .numbers:
+            let page = language == .german ? germanNumbersPage : englishNumbersPage
             for i in keys.indices where keys[i].shifted == nil && keys[i].row > 0 {
-                if let c = keys[i].character { keys[i].flick = numbersPage[c] }
+                if let c = keys[i].character { keys[i].flick = page[c] }
             }
         case .letters:
-            let rows: [[String]] = [digits, englishMiddle, englishBottom]
+            let middle = language == .german ? germanMiddle : englishMiddle
+            let rows: [[String]] = [digits, middle, englishBottom]
             for row in 0..<3 {
                 let letters = keys.indices
                     .filter { keys[$0].row == row && keys[$0].shifted == nil && keys[$0].character?.first?.isLetter == true }

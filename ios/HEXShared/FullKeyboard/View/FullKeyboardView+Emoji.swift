@@ -79,8 +79,10 @@ extension FullKeyboardView {
         insertSubview(panel, belowSubview: callout)
         emojiPanel = panel
         for view in [plane, stripView, hexKey, globeButton] as [UIView] { view.isHidden = true }
+        endCalloutLinger(syncStrip: false)
         callout.show(nil, label: "")
-        accentCallout.isHidden = true
+        accentCallout.show(nil)
+        syncStripPopupVisibility()
         fillEmojiPanel()
         setNeedsLayout()
         layoutIfNeeded()
@@ -103,6 +105,7 @@ extension FullKeyboardView {
             view.isHidden = false
             view.alpha = 1
         }
+        syncStripPopupVisibility()
         engine.textDidChange()
         refreshReturnKey()
         refreshStrip()

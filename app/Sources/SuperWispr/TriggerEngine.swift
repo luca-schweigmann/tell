@@ -22,11 +22,13 @@ struct TriggerEngine {
         /// nur während einer T3-/App-Shot-Aufnahme: Tab = nächster Chat, S = Bild an/aus, Z/Backspace = Undo, C = Leeren
         case t3CycleThread
         case t3ToggleScreenshot
+        /// ⌫: letzte Markierung zurück, ohne Markierung das ganze Bild
+        case t3Delete
         case t3UndoDraw
         /// ⇧⌘Z während der Aufnahme: zurückgenommene Markierung wieder her
         case t3RedoDraw
         case t3ClearDraw
-        /// Leertaste = nächstes Bild (Vorher/Nachher), B = Blur-Modus, D = durchklicken, ⌘ solo tippen = Foto & Scrollen
+        /// Leertaste = nächstes Bild, B = Verpixeln, D oder ⌘ solo tippen = frei bedienen, dann nächstes Bild
         case t3CaptureFrame
         case t3ToggleBlur
         case t3ToggleDrawPause
@@ -63,8 +65,11 @@ struct TriggerEngine {
     static let dKey = 2
     /// Einzeltasten der App-Shot-Aufnahme
     static let t3ProKeys: [Int: Action] = [spaceKey: .t3CaptureFrame, bKey: .t3ToggleBlur, dKey: .t3ToggleDrawPause]
-    /// Z auf US-QWERTY (6) und Z auf deutschem QWERTZ (16) sowie Backspace (51) -> letzten Strich/Pin rückgängig
-    static let undoKeys: Set<Int> = [6, 16, 51]
+    static let deleteKey = 51
+    /// App-Shot im freien Modus: Buchstaben, Leertaste, Tab, ⌫ und ⌘Z gehören der App dahinter. Nur ⌘-Tipp, Enter, Esc bleiben.
+    var t3FreeMode = false
+    /// Z auf US-QWERTY (6) und Z auf deutschem QWERTZ (16) -> letzten Strich/Pin rückgängig
+    static let undoKeys: Set<Int> = [6, 16]
     /// ⌘Z / ⇧⌘Z (US und QWERTZ). Die Zeichenfläche ist nicht aktiv, ohne Verschlucken ginge ⌘Z an die App dahinter.
     static let zKeys: Set<Int> = [6, 16]
     /// Tab/S zählen nur ohne diese Modifier (⌘Tab bleibt App-Wechsel, ⌘S bleibt Sichern)
@@ -118,6 +123,7 @@ struct TriggerEngine {
         phase = .idle
         holdMachine = HotkeyStateMachine()
         t3CmdTapStart = nil
+        t3FreeMode = false
         applyPendingIfIdle()
     }
 
@@ -198,7 +204,7 @@ struct TriggerEngine {
                     swallowedKeys.insert(keyCode)
                     return Result(swallow: true, actions: cancel(t: t))
                 }
-                if isT3Recording, Self.zKeys.contains(keyCode),
+                if isT3Recording, !t3FreeMode, Self.zKeys.contains(keyCode),
                    flags & CGEventFlags.maskCommand.rawValue != 0,
                    flags & (CGEventFlags.maskControl.rawValue | CGEventFlags.maskAlternate.rawValue) == 0 {
                     swallowedKeys.insert(keyCode)
@@ -206,7 +212,7 @@ struct TriggerEngine {
                     let redo = flags & CGEventFlags.maskShift.rawValue != 0
                     return Result(swallow: true, actions: [redo ? .t3RedoDraw : .t3UndoDraw])
                 }
-                if isT3Recording, flags & Self.commandMods == 0, !isRepeat {
+                if isT3Recording, !t3FreeMode, flags & Self.commandMods == 0, !isRepeat {
                     if keyCode == Self.tab || keyCode == Self.sKey {
                         swallowedKeys.insert(keyCode)
                         return Result(swallow: true, actions: [keyCode == Self.tab ? .t3CycleThread : .t3ToggleScreenshot])
@@ -214,6 +220,10 @@ struct TriggerEngine {
                     if Self.undoKeys.contains(keyCode) {
                         swallowedKeys.insert(keyCode)
                         return Result(swallow: true, actions: [.t3UndoDraw])
+                    }
+                    if keyCode == Self.deleteKey {
+                        swallowedKeys.insert(keyCode)
+                        return Result(swallow: true, actions: [.t3Delete])
                     }
                     if keyCode == Self.cKey {
                         swallowedKeys.insert(keyCode)

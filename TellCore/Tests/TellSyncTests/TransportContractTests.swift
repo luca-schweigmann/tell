@@ -270,7 +270,11 @@ struct BonjourContractTests {
         let port = try await server.start()
         defer { server.stop() }
         var r = SyncReplica(device: "mac")
-        for i in 0..<3 { try r.put(.snippet, "s\(i)", Data("x".utf8)); _ = try SyncEngine.send(&r, via: mirror, key: key) }
+        func payload(_ i: Int) -> Data {
+            let e = JSONEncoder(); e.outputFormatting = [.sortedKeys]
+            return try! e.encode(SyncSnippet(id: "s\(i)", trigger: "t", text: "x", updated: 1))
+        }
+        for i in 0..<3 { try r.put(.snippet, "s\(i)", payload(i)); _ = try SyncEngine.send(&r, via: mirror, key: key) }
         let old = try mirror.list()
         let peer = try await BonjourPeerTransport.connect(Self.loopback(port), key: key)
         #expect(Set(try await peer.list(after: nil).items.map(\.name)) == Set(old))

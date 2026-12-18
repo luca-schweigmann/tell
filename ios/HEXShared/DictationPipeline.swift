@@ -158,6 +158,8 @@ nonisolated struct DictationPipeline: Sendable {
     var greeklish = false
     /// Settings › Dictation › End with a period; off, no line ends with a full stop.
     var endsWithPeriod = true
+    /// „Ähms entfernen“; Polished always does.
+    var removesFillers = true
     /// Translate what I say's translator; nil is Apple's. Tests stand in for it.
     var translationEngine: TranslationEngine?
     /// TellCore postprocessing (`LocalPostprocess`, German spoken punctuation/numbers,
@@ -181,6 +183,7 @@ nonisolated struct DictationPipeline: Sendable {
         var hinglish = false
         var greeklish = false
         var endsWithPeriod = true
+        var removesFillers = true
         var tellGlossaryTerms: [String] = []
         var tellGlossaryAliases: [String: String] = [:]
         var tellSnippets: [TellSnippet] = []
@@ -206,6 +209,7 @@ nonisolated struct DictationPipeline: Sendable {
             hinglish: HinglishSettings = HinglishSettings(),
             greeklish: GreeklishSettings = GreeklishSettings(),
             period: DictationPeriodSettings = DictationPeriodSettings(),
+            cleanup: CleanupTaggerSettings = CleanupTaggerSettings(),
             tellGlossary: TellGlossary? = nil,
             tellSnippets: [TellSnippet]? = nil,
             usesTellPostprocess: Bool = true
@@ -225,6 +229,7 @@ nonisolated struct DictationPipeline: Sendable {
                 hinglish: hinglish.isEnabled,
                 greeklish: greeklish.isEnabled,
                 endsWithPeriod: period.isEnabled,
+                removesFillers: cleanup.isEnabled,
                 tellGlossaryTerms: resolvedGlossary.terms,
                 tellGlossaryAliases: resolvedGlossary.aliases,
                 tellSnippets: resolvedSnippets,
@@ -246,6 +251,7 @@ nonisolated struct DictationPipeline: Sendable {
         hinglish: Bool = false,
         greeklish: Bool = false,
         endsWithPeriod: Bool = true,
+        removesFillers: Bool = true,
         translationEngine: TranslationEngine? = nil,
         tellGlossaryTerms: [String] = [],
         tellGlossaryAliases: [String: String] = [:],
@@ -264,6 +270,7 @@ nonisolated struct DictationPipeline: Sendable {
         self.hinglish = hinglish
         self.greeklish = greeklish
         self.endsWithPeriod = endsWithPeriod
+        self.removesFillers = removesFillers
         self.translationEngine = translationEngine
         self.tellGlossaryTerms = tellGlossaryTerms
         self.tellGlossaryAliases = tellGlossaryAliases
@@ -289,6 +296,7 @@ nonisolated struct DictationPipeline: Sendable {
             hinglish: preferences.hinglish,
             greeklish: preferences.greeklish,
             endsWithPeriod: preferences.endsWithPeriod,
+            removesFillers: preferences.removesFillers,
             translationEngine: translationEngine,
             tellGlossaryTerms: preferences.tellGlossaryTerms,
             tellGlossaryAliases: preferences.tellGlossaryAliases,
@@ -323,6 +331,7 @@ nonisolated struct DictationPipeline: Sendable {
     func run(
         _ spoken: String,
         translationSource: Locale.Language? = nil,
+        livePreview: String? = nil,
         cleanupOverride: ((String) async -> String?)? = nil,
         refine: ((String) async -> String)? = nil
     ) async -> Stages {
@@ -361,7 +370,12 @@ nonisolated struct DictationPipeline: Sendable {
                 fixed,
                 language: language,
                 terms: tellGlossaryTerms,
-                aliases: tellGlossaryAliases
+                aliases: tellGlossaryAliases,
+                trimsFillers: trimsFillers,
+                numbers: numbersAsDigits,
+                lineBreaks: formatLists,
+                punctuation: spokenPunctuation,
+                livePreview: livePreview
             )
             : fixed
         let spelled = SoundAlikeSpelling.apply(
@@ -426,6 +440,8 @@ nonisolated struct DictationPipeline: Sendable {
         )
     }
 
+    private var trimsFillers: Bool { style == .polished || removesFillers }
+
     /// `text` in the style, then the vocabulary's and learned fixes' spellings again (a style
     /// can lowercase a term or capitalize a sentence start: "iPhone" -> "IPhone"), then
     /// Lowercase, with Unicode's context-aware mapping, so a word-final Σ becomes ς ("ΟΔΟΣ" ->
@@ -439,7 +455,8 @@ nonisolated struct DictationPipeline: Sendable {
             language: language,
             lists: formatLists,
             punctuation: spokenPunctuation,
-            endsWithPeriod: endsWithPeriod
+            endsWithPeriod: endsWithPeriod,
+            trimsFillers: trimsFillers
         )
         let spelled = VocabularySpelling.apply(vocabulary + DictationCorrections.spellings(corrections), to: styled)
         let cased = lowercase ? spelled.lowercased(with: nil) : spelled

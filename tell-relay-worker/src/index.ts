@@ -1,4 +1,14 @@
-import { TOKEN_HASH_HEADER, TOKEN_RE, BLOB_NAME_RE, VAULT_ID_RE, errors, parseRoute, sha256Hex } from "./common";
+import {
+  BLOB_NAME_RE,
+  SECURITY_HEADERS,
+  TOKEN_HASH_HEADER,
+  TOKEN_RE,
+  VAULT_ID_RE,
+  encodeUtf8,
+  errors,
+  parseRoute,
+  sha256Hex,
+} from "./common";
 import type { Env } from "./env";
 
 export { VaultDO } from "./vault-do";
@@ -17,7 +27,9 @@ export default {
 
     if (url.pathname === "/v1/health") {
       if (request.method !== "GET" && request.method !== "HEAD") return errors.methodNotAllowed(["GET", "HEAD"]);
-      return new Response("ok", { headers: { "content-type": "text/plain", "cache-control": "no-store" } });
+      return new Response(request.method === "HEAD" ? null : "ok", {
+        headers: { "content-type": "text/plain", ...SECURITY_HEADERS },
+      });
     }
 
     const route = parseRoute(url.pathname);
@@ -32,7 +44,7 @@ export default {
 
     const forwarded = new Request(request);
     forwarded.headers.delete("authorization");
-    forwarded.headers.set(TOKEN_HASH_HEADER, await sha256Hex(new TextEncoder().encode(token)));
+    forwarded.headers.set(TOKEN_HASH_HEADER, await sha256Hex(encodeUtf8(token)));
 
     const stub = env.VAULT.get(env.VAULT.idFromName(route.vaultId));
     return stub.fetch(forwarded);

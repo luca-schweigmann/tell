@@ -261,11 +261,30 @@ final class ClipRecorder {
         return devices.first { $0.deviceType == .builtInWideAngleCamera } ?? devices.first
     }
 
-    /// dasselbe Mikrofon wie beim Diktat (gewähltes Gerät, sonst Systemstandard)
-    static func microphoneDevice() -> AVCaptureDevice? {
-        let uid = Settings.shared.inputDeviceUID
-        if !uid.isEmpty, let d = AVCaptureDevice(uniqueID: uid) { return d }
-        return AVCaptureDevice.default(for: .audio)
+    /// Rein, testbar: Clip-Mikrospur nutzt wie Diktat und Meetings denselben `CaptureRoute`-Entscheider.
+    static func microphoneChoice(preferredUID: String?, devices: [AudioDevices.Device], systemDefault: AudioDevices.Device?,
+                                 avoidBluetooth: Bool = true) -> AudioDevices.Choice {
+        CaptureRoute.resolve(for: .clips, preferredUID: preferredUID, devices: devices,
+                             systemDefault: systemDefault, avoidBluetooth: avoidBluetooth)
+    }
+
+    /// Reine Zuordnung der gemeinsamen Route zum AVFoundation-Gerät (testbar): gewählte UID.
+    static func microphoneUID(_ choice: AudioDevices.Choice) -> String? { choice.device?.uid }
+
+    /// Dasselbe Mikrofon wie bei Diktat und Meetings über den gemeinsamen `CaptureRoute`-Entscheider:
+    /// explizit gewählt → USB/kabelgebunden → Built-in → Bluetooth nur als letzter Ausweg. Nie ungeprüft den
+    /// Systemstandard öffnen, sonst schaltet ein AirPods-Standard wieder ins Telefonprofil (HFP).
+    static func microphoneDevice(choice: AudioDevices.Choice = CaptureRoute.current(for: .clips)) -> AVCaptureDevice? {
+        if let uid = microphoneUID(choice), let d = AVCaptureDevice(uniqueID: uid) { return d }
+        if let name = choice.device?.name {
+            let types: [AVCaptureDevice.DeviceType] = [.builtInMicrophone, .externalUnknown]
+            let all = AVCaptureDevice.DiscoverySession(deviceTypes: types, mediaType: .audio, position: .unspecified).devices
+            if let d = all.first(where: { $0.localizedName == name }) { return d }
+            // Gewählte/geschützte Nicht-Blauzahn-Quelle fehlt in AVFoundation: lieber keinen falschen Bluetooth-Eingang öffnen
+            if choice.device?.bluetooth == false { return nil }
+        }
+        if choice.device?.bluetooth == true || choice.device == nil { return AVCaptureDevice.default(for: .audio) }
+        return nil
     }
 
     /// Kamera abgezogen oder Sitzung mit Laufzeitfehler: sofort ohne Kamera weiter (der Stall-Wächter der Session fängt

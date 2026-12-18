@@ -21,9 +21,9 @@ pub mod winhttp;
 pub mod video_clip;
 
 use crate::hud::chord_label;
-use crate::insert::{InsertOs, SafeInjector, Target};
+use crate::insert::{InsertOs, SafeInjector, Target, PASSWORD_FIELD_NOTICE};
 use crate::paths::{self, Layout, Mode};
-use crate::session::{self, latest_text, Released, Session};
+use crate::session::{self, latest_text, RecordingBinding, Released, Session};
 use std::io::Write;
 use std::path::Path;
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
@@ -116,6 +116,7 @@ fn cli(args: &[String], layout: &Layout) -> i32 {
                 Ok(c) => {
                     let (state, version) = match c {
                         update::Checked::NotPackaged => ("not_packaged", String::new()),
+                        update::Checked::Store => ("store", String::new()),
                         update::Checked::UpToDate(v) => ("up_to_date", v),
                         update::Checked::Downloaded(v) => ("downloaded", v),
                     };
@@ -167,105 +168,310 @@ fn load_engine(layout: &Layout, config: &Config) -> Result<SharedEngine, String>
     Ok(loaded.engine)
 }
 
-/// Die geladene Erkennung, auch für die Vorab-Erkennung im Tasten-Thread (`None`, solange sie lädt)
-type EngineSlot = Arc<Mutex<Option<SharedEngine>>>;
+/// Stand der geladenen Erkennung, geteilt zwischen Zustell-Thread, Vorab-Erkennung und Status-API
+#[derive(Default)]
+struct EngineState {
+    engine: Option<SharedEngine>,
+    name: Option<String>,
+    error: Option<String>,
+    load_ms: Option<u64>,
+}
+
+/// Die geladene Erkennung, auch für die Vorab-Erkennung im Tasten-Thread (`engine == None`, solange sie lädt oder fehlgeschlagen ist)
+type EngineSlot = Arc<Mutex<EngineState>>;
+
+fn slot_engine(slot: &EngineSlot) -> Option<SharedEngine> {
+    slot.lock().unwrap_or_else(|e| e.into_inner()).engine.clone()
+}
 
 /// Ein hängender Erkennungs-Thread hält noch sein Modell: Tell startet neu, sobald keine Aufnahme läuft
 static RESTART: AtomicBool = AtomicBool::new(false);
 /// Umgebungsvariable des neuen Prozesses: PID des alten, auf dessen Ende er wartet
 const RESTART_WAIT: &str = "TELL_RESTART_WAIT";
 
+type LiveIds = Arc<Mutex<std::collections::HashSet<String>>>;
+
 enum Job {
-    Deliver(Recording, Target, Option<JoinHandle<Early>>),
-    CatchUp,
+    Deliver { rec: Recording, target: Target, early: Option<JoinHandle<Early>>, clipboard_seq: Option<u32> },
+    CatchUp { exclude: Vec<String> },
+    /// Eine beim Start aus `recover()` gemerkte alte Aufnahme, still im Hintergrund zu erkennen (nie einfügen).
+    Recover(String),
 }
 
-/// Erkennung und Einfügen, ein Diktat nach dem anderen. Das Modell wird beim Start geladen, damit das erste Diktat nicht
-/// wartet; fehlt es, bleibt jede Aufnahme gesichert und lässt sich später nachholen. Jede Erkennung hat eine Zeitgrenze: hängt
-/// sie, bleibt die Aufnahme offen, das Modell wird neu geladen und das nächste Diktat läuft normal.
-fn delivery_thread(jobs: Receiver<Job>, layout: Layout, slot: EngineSlot, gate: Arc<DecodeGate>) {
+/// Kurzes Zeitbudget für das Warmup: ein hängender Graph darf den Start nie blockieren.
+const WARMUP_BUDGET: Duration = Duration::from_secs(5);
+
+/// Einmaliges Aufwärmen des ONNX-Graphen/Allocators direkt nach dem Laden (0,25 s Stille, über `MIN_DECODE_SAMPLES`),
+/// damit das allererste echte Diktat nicht die erste Inferenz-Spitze (~250 ms) bezahlt. Läuft über den Watchdog mit
+/// kurzem Zeitbudget; `true` bedeutet, das Warmup hing und die Engine gehört neu geladen.
+fn warmup_engine(engine: &SharedEngine, gate: &DecodeGate, home: &Path) -> bool {
+    let t0 = std::time::Instant::now();
+    let silence = vec![0.0f32; 4_000];
+    let dog = Watchdog::new(engine.clone(), WARMUP_BUDGET);
+    let _turn = gate.hold();
+    let result = dog.transcribe(&silence, session::SAMPLE_RATE);
+    drop(_turn);
+    match result {
+        Ok(_) => {
+            log(home, &format!("Warmup bereit in {} ms", t0.elapsed().as_millis()));
+            false
+        }
+        Err(e) => {
+            log(home, &format!("Warmup übersprungen: {e}"));
+            dog.hung()
+        }
+    }
+}
+
+/// Erkennung und Einfügen, ein Diktat nach dem anderen. Das Modell wird beim Start geladen und aufgewärmt, damit das erste
+/// Diktat nicht wartet; fehlt es, bleibt jede Aufnahme gesichert und lässt sich später nachholen. Jede Erkennung hat eine
+/// Zeitgrenze: hängt sie, bleibt die Aufnahme offen, das Modell wird neu geladen und das nächste Diktat läuft normal.
+fn delivery_thread(
+    jobs: Receiver<Job>,
+    layout: Layout,
+    slot: EngineSlot,
+    gate: Arc<DecodeGate>,
+    recovered_ids: Vec<String>,
+    startup_pending_ids: Vec<String>,
+    live_ids: LiveIds,
+) {
     let paths = Paths::new(&layout.home);
     let store = RecordingStore::new(paths.recordings());
     let config = Config::load(&paths.config());
     let injector = SafeInjector::new(os::WinOs, config.bool("restore-clipboard"));
-    let publish = |engine: &Result<SharedEngine, String>| *slot.lock().unwrap() = engine.as_ref().ok().cloned();
+    let publish = |engine: &Result<SharedEngine, String>, load_ms: Option<u64>| {
+        let mut st = slot.lock().unwrap_or_else(|e| e.into_inner());
+        match engine {
+            Ok(e) => {
+                st.name = Some(e.name());
+                st.engine = Some(e.clone());
+                st.error = None;
+                st.load_ms = load_ms;
+            }
+            Err(err) => {
+                st.engine = None;
+                st.name = None;
+                st.error = Some(crate::updater::sanitize_detail(err));
+                st.load_ms = load_ms;
+            }
+        }
+    };
+    let t0 = std::time::Instant::now();
     let mut engine = load_engine(&layout, &config);
-    publish(&engine);
-    if let Err(e) = &engine {
-        log(&layout.home, &format!("Modell: {e}"));
-        ui::notify(&format!("Das Sprachmodell lädt nicht ({e}). Aufnahmen werden gesichert und lassen sich später nachholen."), true);
+    let mut load_ms = t0.elapsed().as_millis() as u64;
+    if let Ok(e) = &engine {
+        // Warmup vor `engineReady`: erst nach Abschluss (oder Zeitbudget) wird die Engine veröffentlicht.
+        if warmup_engine(e, &gate, &layout.home) {
+            slot.lock().unwrap_or_else(|e| e.into_inner()).engine = None;
+            if stuck_decoders() > 0 {
+                log(&layout.home, "Warmup hing, Tell startet neu");
+                RESTART.store(true, Ordering::SeqCst);
+            }
+            engine = Err("Warmup der Erkennung hing".into());
+        }
+        load_ms = t0.elapsed().as_millis() as u64;
     }
-    for job in jobs {
+    publish(&engine, Some(load_ms));
+    match &engine {
+        Ok(e) => log(&layout.home, &format!("Modell bereit in {load_ms} ms ({})", e.name())),
+        Err(e) => {
+            log(&layout.home, &format!("Modell: {e}"));
+            ui::notify("Das Sprachmodell lädt nicht. Aufnahmen werden gesichert und lassen sich später nachholen.", true);
+        }
+    }
+    let mut recovery: std::collections::VecDeque<String> = recovered_ids.into_iter().collect();
+    let mut known_pending: std::collections::HashSet<String> = startup_pending_ids.into_iter().collect();
+    loop {
+        // Nach jeder alten Aufnahme werden neue Live-Jobs vorgezogen.
+        let mut job = match jobs.try_recv() {
+            Ok(job) => job,
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                if let Some(id) = recovery.pop_front() {
+                    Job::Recover(id)
+                } else {
+                    match jobs.recv() {
+                        Ok(job) => job,
+                        Err(_) => break,
+                    }
+                }
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                if let Some(id) = recovery.pop_front() {
+                    Job::Recover(id)
+                } else {
+                    break;
+                }
+            }
+        };
+        if let Job::CatchUp { exclude } = &mut job {
+            for id in live_ids.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+                if !exclude.contains(id) {
+                    exclude.push(id.clone());
+                }
+            }
+        }
+        let live_job_id = if let Job::Deliver { rec, .. } = &job {
+            known_pending.insert(rec.id.clone());
+            Some(rec.id.clone())
+        } else {
+            None
+        };
+        let _busy = ui::BusyGuard::new();
         if engine.is_err() && !RESTART.load(Ordering::SeqCst) {
+            let t = std::time::Instant::now();
             engine = load_engine(&layout, &Config::load(&paths.config()));
-            publish(&engine);
+            publish(&engine, Some(t.elapsed().as_millis() as u64));
         }
         let asr: SharedEngine = match &engine {
             Ok(e) => e.clone(),
             Err(e) => Arc::new(MissingEngine(e.clone())),
         };
-        let hung = match job {
-            Job::Deliver(rec, target, early) => {
-                let target_exe = remember_target_app(&store, &rec.id, target);
-                let (report, hung) = session::deliver_guarded(&store, &layout.home, &rec, asr, early, session::PATIENCE, &gate, &injector, target);
-                match (&report.notice, &report.text) {
-                    (Some(n), _) => {
-                        log(&layout.home, &format!("{}: {n}", rec.id));
-                        ui::warn(n, true);
-                    }
-                    // Der Apfel-Treffer bestätigt allein: Pfeil fliegt ein, „Eingefügt“
-                    (None, Some(_)) => ui::delivered("Eingefügt"),
-                    (None, None) => {}
-                }
-                // Icon erst nach dem Einfügen holen: das Diktat wartet nie auf GDI
-                if let Some(exe) = target_exe {
-                    let _ = crate::app_icons::AppIconCache::new(&layout.home).icon_for_exe(&exe);
-                }
-                hung
+        let Some(hung) = guarded_delivery_job(job, &store, &layout, asr, &gate, &injector, &mut known_pending) else {
+            if let Some(id) = &live_job_id {
+                live_ids.lock().unwrap_or_else(|e| e.into_inner()).remove(id);
             }
-            Job::CatchUp => {
-                // Älteste zuerst, damit am Ende das neueste Diktat in der Zwischenablage liegt; Aufnahmen, an denen die
-                // Erkennung schon einmal hing, zuletzt. Zeitgrenze je Stück, unter dem Tor.
-                let dog = Arc::new(Watchdog::new(asr, session::PATIENCE));
-                let guarded = Gated::new(&*dog, &gate);
-                let mut todo = store.pending();
-                todo.reverse();
-                todo.sort_by_key(|p| p.quarantined);
-                let (mut done, mut newest_on_clipboard) = (0, false);
-                for p in &todo {
-                    if dog.hung() {
-                        break; // der Rest bleibt offen
-                    }
-                    let Ok(rec) = store.open(p) else { continue };
-                    let report = session::deliver(&store, &layout.home, &rec, &guarded, &injector, Target::StoreOnly);
-                    if report.text.is_some() {
-                        done += 1;
-                        newest_on_clipboard = report.on_clipboard;
-                    }
-                }
-                let notice = session::catch_up_notice(done, store.pending().len(), newest_on_clipboard);
-                if done > 0 && !newest_on_clipboard {
-                    log(&layout.home, "Nachholen: Zwischenablage nicht erreichbar");
-                }
-                ui::notify(&notice, true);
-                dog.hung()
-            }
+            ui::set_pending(known_pending.len());
+            continue;
         };
+        if let Some(id) = &live_job_id {
+            live_ids.lock().unwrap_or_else(|e| e.into_inner()).remove(id);
+        }
         if hung {
             // Der hängende Thread läuft im Hintergrund weiter; sein Ergebnis wird nie eingefügt.
-            *slot.lock().unwrap() = None;
+            slot.lock().unwrap_or_else(|e| e.into_inner()).engine = None;
             if stuck_decoders() > 0 {
                 log(&layout.home, &format!("Erkennung hing ({} Thread(s) hängen noch), Tell startet neu", stuck_decoders()));
                 RESTART.store(true, Ordering::SeqCst);
                 engine = Err("Tell startet nach einer hängenden Erkennung neu".into());
             } else {
                 log(&layout.home, "Erkennung hing, Modell wird neu geladen");
+                let t = std::time::Instant::now();
                 engine = load_engine(&layout, &Config::load(&paths.config()));
-                publish(&engine);
+                publish(&engine, Some(t.elapsed().as_millis() as u64));
             }
         }
-        ui::set_pending(store.pending().len());
-        ui::busy_finished();
+        ui::set_pending(known_pending.len());
+    }
+}
+
+/// Kapselt einen Zustell-Job in `catch_unwind`, damit ein Panic nur diesen Job beendet und der Zähler (`BusyGuard`)
+/// sofort freigegeben wird; `None` bedeutet abgebrochen, das nächste Diktat läuft weiter.
+fn guarded_delivery_job(
+    job: Job,
+    store: &RecordingStore,
+    layout: &Layout,
+    asr: SharedEngine,
+    gate: &Arc<DecodeGate>,
+    injector: &SafeInjector<os::WinOs>,
+    known_pending: &mut std::collections::HashSet<String>,
+) -> Option<bool> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| process_delivery_job(job, store, layout, asr, gate, injector, known_pending))) {
+        Ok(hung) => Some(hung),
+        Err(payload) => {
+            let reason = payload.downcast_ref::<&str>().copied().or_else(|| payload.downcast_ref::<String>().map(String::as_str)).unwrap_or("Panic");
+            log(&layout.home, &format!("Zustellung abgebrochen ({reason}); Aufnahme bleibt gesichert"));
+            None
+        }
+    }
+}
+
+fn process_delivery_job(
+    job: Job,
+    store: &RecordingStore,
+    layout: &Layout,
+    asr: SharedEngine,
+    gate: &Arc<DecodeGate>,
+    injector: &SafeInjector<os::WinOs>,
+    known_pending: &mut std::collections::HashSet<String>,
+) -> bool {
+    match job {
+        Job::Deliver { rec, target, early, clipboard_seq } => {
+            // EXE-Pfad früh (vor der Erkennung) festhalten; die Metadatendatei wird erst nach der zeitkritischen
+            // Zustellung geschrieben.
+            let target_exe = if injector.is_password_target(target) { None } else { capture_target_exe(target) };
+            if let Some(seq) = clipboard_seq {
+                injector.remember_clipboard_sequence(seq);
+            } else {
+                injector.clear_clipboard_sequence();
+            }
+            let (report, hung) = session::deliver_guarded(store, &layout.home, &rec, asr, early, session::PATIENCE, gate, injector, target);
+            if rec.done_path().exists() && !rec.wav.exists() {
+                known_pending.remove(&rec.id);
+            }
+            let late_password = report.notice.as_deref() == Some(crate::insert::LATE_PASSWORD_FIELD_NOTICE);
+            if !late_password {
+                if let Some(exe) = &target_exe {
+                    write_target_meta(store, &rec.id, exe);
+                }
+            }
+            match (&report.notice, &report.text) {
+                (Some(n), _) => {
+                    log(&layout.home, &format!("{}: {n}", rec.id));
+                    ui::warn(n, true);
+                }
+                // Der Apfel-Treffer bestätigt allein: Pfeil fliegt ein, „Eingefügt“
+                (None, Some(_)) => ui::delivered("Eingefügt"),
+                (None, None) => {}
+            }
+            // Icon erst nach dem Einfügen holen: das Diktat wartet nie auf GDI
+            if let Some(exe) = target_exe {
+                let _ = crate::app_icons::AppIconCache::new(&layout.home).icon_for_exe(&exe);
+            }
+            hung
+        }
+        Job::CatchUp { exclude } => {
+            injector.clear_clipboard_sequence();
+            // Älteste zuerst; Aufnahmen, an denen die Erkennung schon einmal hing, zuletzt. Zeitgrenze je Stück, unter
+            // dem Tor. Laufende/eingereihte Live-IDs sind ausgeschlossen; die Zwischenablage wird erst am Ende genau
+            // einmal mit dem neuesten erfolgreichen Text befüllt.
+            let dog = Arc::new(Watchdog::new(asr, session::PATIENCE));
+            let guarded = Gated::new(&*dog, gate);
+            let mut todo = store.pending();
+            todo.reverse();
+            todo.sort_by_key(|p| p.quarantined);
+            for p in &todo {
+                known_pending.insert(p.id.clone());
+            }
+            let (mut done, mut newest_text) = (0usize, None::<String>);
+            for p in &todo {
+                if exclude.contains(&p.id) {
+                    continue;
+                }
+                if dog.hung() {
+                    break; // der Rest bleibt offen
+                }
+                let Ok(rec) = store.open(p) else { continue };
+                let report = session::deliver(store, &layout.home, &rec, &guarded, injector, Target::StoreOnlyNoClipboard);
+                if rec.done_path().exists() && !rec.wav.exists() {
+                    known_pending.remove(&rec.id);
+                }
+                if let Some(text) = report.text.clone() {
+                    done += 1;
+                    newest_text = Some(text);
+                }
+            }
+            let newest_on_clipboard = newest_text.as_deref().is_some_and(|text| injector.copy_text(text));
+            let notice = session::catch_up_notice(done, known_pending.len(), newest_on_clipboard);
+            if done > 0 && !newest_on_clipboard {
+                log(&layout.home, "Nachholen: Zwischenablage nicht erreichbar");
+            }
+            ui::notify(&notice, true);
+            dog.hung()
+        }
+        Job::Recover(id) => {
+            let Some(p) = store.pending().into_iter().find(|p| p.id == id && !p.quarantined && p.state == tell_core::recorder::SessionState::Recorded) else {
+                return false;
+            };
+            let Ok(rec) = store.open(&p) else { return false };
+            let dog = Arc::new(Watchdog::new(asr, session::PATIENCE));
+            let guarded = Gated::new(&*dog, gate);
+            let post = |raw: &str| session::finish_text(&layout.home, raw);
+            match store.transcribe_only(&rec, &guarded, &post) {
+                Ok(_) => log(&layout.home, &format!("Unterbrochenes Diktat wiederhergestellt: {id}")),
+                Err(e) => log(&layout.home, &format!("Unterbrochenes Diktat {id} nicht wiederhergestellt: {e}")),
+            }
+            dog.hung()
+        }
     }
 }
 
@@ -276,24 +482,36 @@ fn app_name(exe: &str) -> Option<String> {
     (!stem.is_empty()).then(|| stem.to_string())
 }
 
-/// Ziel-App eines Diktats neben der Aufnahme ablegen (`<id>.meta.json`), für Verlauf, Strg+K und App-Icon.
-/// Gibt den EXE-Pfad zurück. Schlägt es fehl, geht nur die App-Angabe verloren, nie das Diktat.
-fn remember_target_app(store: &RecordingStore, id: &str, target: Target) -> Option<String> {
+/// Ziel-EXE früh am Jobbeginn erfassen, bevor das Fenster verschwinden kann; nur der Pfad, kein Dateizugriff.
+fn capture_target_exe(target: Target) -> Option<String> {
     let Target::Window(hwnd) = target else { return None };
-    let exe = os::window_exe(hwnd)?;
-    let meta = serde_json::json!({"app": app_name(&exe), "exe": exe});
-    let _ = tell_core::fsutil::write_atomic(&store.dir().join(format!("{id}.meta.json")), meta.to_string().as_bytes());
-    Some(exe)
+    os::window_exe(hwnd)
 }
 
-/// Leiser Call-Hinweis: alle 3 s die sichtbaren Hauptfenster lesen (nie Fokus nehmen, nie ein Fenster zeigen). Läuft ein
-/// Meeting, ruht die Erkennung; die Oberfläche fragt den Hinweis über `GET /api/meetings` (`detectedCall`) ab.
+/// Ziel-App eines Diktats nach der zeitkritischen Zustellung neben der Aufnahme ablegen (`<id>.meta.json`), für
+/// Verlauf, Strg+K und App-Icon. Schlägt es fehl, geht nur die App-Angabe verloren, nie das Diktat.
+fn write_target_meta(store: &RecordingStore, id: &str, exe: &str) {
+    let meta = serde_json::json!({"app": app_name(exe), "exe": exe});
+    let _ = tell_core::fsutil::write_atomic(&store.dir().join(format!("{id}.meta.json")), meta.to_string().as_bytes());
+}
+
+/// Leiser Call-Hinweis: im Leerlauf alle 10 s, bei offenem Call/Kandidaten alle 3 s die vorgefilterten Hauptfenster
+/// lesen (nie Fokus nehmen, nie ein Fenster zeigen). Läuft ein Meeting, ruht die Erkennung; die Oberfläche fragt den
+/// Hinweis über `GET /api/meetings` (`detectedCall`) ab.
 fn call_watch_thread(meetings: Arc<crate::extensions::MeetingsExtension>) {
     let mut watcher = crate::calls::CallWatcher::default();
+    let mut interval = crate::calls::POLL_IDLE;
     loop {
-        std::thread::sleep(Duration::from_secs(3));
-        let windows = if meetings.is_active() { Vec::new() } else { crate::calls::enumerate_top_windows() };
+        std::thread::sleep(interval);
+        if meetings.is_active() {
+            meetings.poll_calls(&mut watcher, &[]);
+            interval = crate::calls::POLL_IDLE;
+            continue;
+        }
+        let windows = crate::calls::enumerate_top_windows();
+        let has_candidates = !windows.is_empty();
         meetings.poll_calls(&mut watcher, &windows);
+        interval = watcher.next_poll_interval(has_candidates);
     }
 }
 
@@ -339,9 +557,6 @@ fn still_held(chord: Option<&Chord>, vks: &[u16]) -> bool {
     keys && mouse
 }
 
-/// Das `×` in der Pille: Aufnahme verwerfen (der Tasten-Thread holt es beim nächsten Takt ab)
-static CANCEL: AtomicBool = AtomicBool::new(false);
-
 fn queue(jobs: &Sender<Job>, job: Job) {
     ui::busy_started();
     if jobs.send(job).is_err() {
@@ -359,7 +574,7 @@ fn restart(home: &Path) {
         }
         Err(e) => {
             log(home, &format!("Neustart nicht möglich: {e}"));
-            ui::notify(&format!("Die Erkennung hing und Tell kann nicht selbst neu starten ({e}). Beende Tell und starte es neu; deine Aufnahmen sind gesichert."), true);
+            ui::notify("Die Erkennung hing und Tell kann nicht selbst neu starten. Beende Tell und starte es neu; deine Aufnahmen sind gesichert.", true);
         }
     }
 }
@@ -379,10 +594,11 @@ fn wait_for_previous() {
     }
 }
 
-fn hotkey_thread(layout: Layout, jobs: Sender<Job>, slot: EngineSlot, gate: Arc<DecodeGate>) {
+fn hotkey_thread(layout: Layout, jobs: Sender<Job>, slot: EngineSlot, gate: Arc<DecodeGate>, live_ids: LiveIds) {
     let paths = Paths::new(&layout.home);
     let config = Config::load(&paths.config());
-    let mut hotkey = WindowsHotkey::new();
+    // Tray-Modus: der ungenutzte zweite Hotkey-Kanal bleibt geschlossen.
+    let mut hotkey = WindowsHotkey::tray();
     let mut chords: Vec<(TriggerId, Chord)> = Vec::new();
     for (id, key) in [(TriggerId::Primary, "trigger.primary"), (TriggerId::Secondary, "trigger.secondary")] {
         let value = config.string(key);
@@ -393,50 +609,102 @@ fn hotkey_thread(layout: Layout, jobs: Sender<Job>, slot: EngineSlot, gate: Arc<
             Ok(c) => chords.push((id, c)),
             Err(e) => {
                 log(&layout.home, &format!("Taste {value}: {e}"));
-                ui::notify(&format!("Die Diktat-Taste „{value}“ lässt sich nicht einrichten ({e})."), true);
+                ui::notify(&format!("Die Diktat-Taste „{value}“ lässt sich nicht einrichten. Wähle in den Einstellungen eine andere Taste."), true);
             }
         }
     }
-    let Some(events) = hotkey.events() else { return };
+    let Some(events) = hotkey.trigger_events() else { return };
     let home = layout.home.clone();
     let prefs = Box::new(move || {
         let c = Config::load(&Paths::new(&home).config());
         (c.string("mic"), c.bool("avoid-bluetooth-mic"), c.int("pre-roll"))
     });
-    let source: session::EngineSource = Arc::new(move || slot.lock().unwrap().clone());
+    let source: session::EngineSource = Arc::new(move || slot_engine(&slot));
     let mut session = Session::new(RecordingStore::new(paths.recordings()), audio::WasapiMic::new(prefs)).with_early(source, gate);
     let mut held: Vec<u16> = Vec::new();
     let mut held_chord: Option<Chord> = None;
+    let mut active: Option<(RecordingBinding, Target)> = None;
+    let active_shared: Arc<Mutex<Option<RecordingBinding>>> = Arc::new(Mutex::new(None));
+    let cancel_pending: Arc<Mutex<Option<RecordingBinding>>> = Arc::new(Mutex::new(None));
+    let mut pressed_at_ms: Option<u32> = None;
+    let mut pressed_instant: Option<std::time::Instant> = None;
     let mut ticks = 0u32;
-    ui::set_cancel_handler(Box::new(|| CANCEL.store(true, Ordering::SeqCst)));
+    let config_path = paths.config();
+    let config_stamp = |p: &Path| std::fs::metadata(p).ok().map(|m| (m.modified().ok(), m.len()));
+    let mut last_config_stamp = config_stamp(&config_path);
+    {
+        let active_shared = active_shared.clone();
+        let cancel_pending = cancel_pending.clone();
+        ui::set_cancel_handler(Box::new(move || {
+            // Das × der Pille ist an genau die laufende `RecordingBinding` gebunden, nie ein globales Flag.
+            let current = *active_shared.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(binding) = current {
+                *cancel_pending.lock().unwrap_or_else(|e| e.into_inner()) = Some(binding);
+            }
+        }));
+    }
 
-    let release = |session: &mut Session<audio::WasapiMic>| {
-        // Das Fenster, in dem die Taste losgelassen wurde, ist das Ziel; die Pille selbst nimmt nie den Fokus.
-        let target = os::WinOs.foreground().map(Target::Window).unwrap_or(Target::None);
-        let released = session.release();
+    let release = |session: &mut Session<audio::WasapiMic>,
+                   active: &mut Option<(RecordingBinding, Target)>,
+                   active_shared: &Arc<Mutex<Option<RecordingBinding>>>,
+                   held: Option<Duration>| {
+        let Some((binding, target)) = active.take() else { return };
+        *active_shared.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let released = session.release_bound_at(binding, held);
         ui::set_recording(false);
         match released {
             Released::Idle | Released::TooShort => {}
-            Released::Ready(rec) => queue(&jobs, Job::Deliver(rec, target, session.take_early())),
+            Released::NoAudio => {
+                log(&layout.home, session::NO_AUDIO_NOTICE);
+                ui::notify(session::NO_AUDIO_NOTICE, true);
+            }
+            Released::Ready(rec) => {
+                // Clipboard-Sequenznummer beim Loslassen merken: eine Nutzer-Kopie während der Erkennung bleibt unberührt.
+                let clipboard_seq = os::clipboard_sequence();
+                live_ids.lock().unwrap_or_else(|e| e.into_inner()).insert(rec.id.clone());
+                queue(
+                    &jobs,
+                    Job::Deliver { rec, target, early: session.take_early(), clipboard_seq: Some(clipboard_seq) },
+                );
+            }
             Released::ReadyWithWarning(rec, warning) => {
                 ui::notify(&warning, true);
-                queue(&jobs, Job::Deliver(rec, target, session.take_early()));
+                let clipboard_seq = os::clipboard_sequence();
+                live_ids.lock().unwrap_or_else(|e| e.into_inner()).insert(rec.id.clone());
+                queue(
+                    &jobs,
+                    Job::Deliver { rec, target, early: session.take_early(), clipboard_seq: Some(clipboard_seq) },
+                );
             }
             Released::Failed(e) => {
                 log(&layout.home, &e);
-                ui::notify(&e, true);
+                if e.contains(session::NO_AUDIO_NOTICE) {
+                    // Verworfene Leer-Aufnahme: keine Wiederherstellung versprechen.
+                    ui::notify(&e, true);
+                } else {
+                    ui::notify("Die Aufnahme konnte nicht abgeschlossen werden. Sie ist gesichert und wird beim nächsten Start gerettet.", true);
+                }
             }
         }
     };
 
     loop {
-        if CANCEL.swap(false, Ordering::SeqCst) && session.is_recording() {
-            session.cancel();
-            ui::set_recording(false);
+        if let Some(binding) = cancel_pending.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            if active.is_some_and(|(b, _)| b == binding) {
+                session.cancel_bound(binding);
+                active = None;
+                *active_shared.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                pressed_at_ms = None;
+                pressed_instant = None;
+                held.clear();
+                held_chord = None;
+                ui::set_recording(false);
+            }
         }
         match events.recv_timeout(Duration::from_millis(100)) {
             Ok(ev) if ev.trigger == TriggerId::Appshot => {}
             Ok(ev) if ev.pressed => {
+                let binding = RecordingBinding::new(ev.trigger, ev.recording_id);
                 if session.is_recording() {
                     continue;
                 }
@@ -444,41 +712,119 @@ fn hotkey_thread(layout: Layout, jobs: Sender<Job>, slot: EngineSlot, gate: Arc<
                     ui::notify("Tell startet gerade neu. Gleich wieder bereit.", false);
                     continue;
                 }
-                match session.press() {
+                // Das Vordergrundfenster wurde direkt im Hook beim Drücken erfasst (nicht erst hier oder beim Loslassen).
+                let target = ev.foreground.map(Target::Window).unwrap_or(Target::None);
+                if let Target::Window(hwnd) = target {
+                    if os::WinOs.is_password_field(hwnd) {
+                        active = None;
+                        ui::warn(PASSWORD_FIELD_NOTICE, true);
+                        continue;
+                    }
+                }
+                // Pille reagiert sofort auf „Taste erkannt“; die Wellenform beginnt erst mit echtem Audio.
+                ui::set_recording(true);
+                match session.press_bound(binding) {
                     Ok(()) => {
+                        active = Some((binding, target));
+                        *active_shared.lock().unwrap_or_else(|e| e.into_inner()) = Some(binding);
+                        pressed_at_ms = Some(ev.time_ms);
+                        pressed_instant = Some(std::time::Instant::now());
                         held_chord = chords.iter().find(|(id, _)| *id == ev.trigger).map(|(_, c)| c.clone());
                         held = held_chord.as_ref().map(held_vks).unwrap_or_default();
-                        ui::set_recording(true);
                     }
                     Err(e) => {
+                        active = None;
+                        ui::set_recording(false);
                         log(&layout.home, &e);
-                        ui::notify(&e, true);
+                        ui::notify("Die Aufnahme lässt sich nicht starten. Prüfe den freien Speicherplatz oder den Mikrofonzugriff und versuche es noch einmal.", true);
                     }
                 }
             }
-            // AltGr+Q und ähnliche Tastenkombinationen: der Hook hat abgebrochen, es wird nichts zugestellt.
+            // AltGr+Q und ähnliche Tastenkombinationen: nur der Abbruch genau der laufenden Bindung verwirft sie.
             Ok(ev) if ev.cancelled => {
-                session.cancel();
-                ui::set_recording(false);
+                let binding = RecordingBinding::new(ev.trigger, ev.recording_id);
+                if active.is_some_and(|(b, _)| b == binding) {
+                    session.cancel_bound(binding);
+                    active = None;
+                    *active_shared.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    pressed_at_ms = None;
+                    pressed_instant = None;
+                    held.clear();
+                    held_chord = None;
+                    ui::set_recording(false);
+                }
             }
-            Ok(_) => release(&mut session),
+            Ok(ev) => {
+                // Verspätetes Loslassen eines älteren Drucks (andere Kennung) lässt die nächste Aufnahme unberührt.
+                let binding = RecordingBinding::new(ev.trigger, ev.recording_id);
+                if active.is_some_and(|(b, _)| b == binding) {
+                    let held = pressed_at_ms.map(|start| Duration::from_millis(ev.time_ms.wrapping_sub(start) as u64));
+                    pressed_at_ms = None;
+                    pressed_instant = None;
+                    release(&mut session, &mut active, &active_shared, held);
+                }
+            }
             // Loslassen verpasst (UAC-Abfrage, Sperrbildschirm): der physische Tastenzustand entscheidet.
             Err(RecvTimeoutError::Timeout) => {
                 ticks = ticks.wrapping_add(1);
                 if !ticks.is_multiple_of(5) {
-                    continue; // alle 500 ms: Tastenzustand und geänderte Diktat-Taste prüfen
+                    continue; // alle 500 ms: Tastenzustand und geänderte Diktat-Tasten prüfen
                 }
                 if session.is_recording() && held_chord.is_some() && !still_held(held_chord.as_ref(), &held) {
-                    release(&mut session);
+                    let held_duration = pressed_instant.map(|t| t.elapsed());
+                    pressed_at_ms = None;
+                    pressed_instant = None;
+                    release(&mut session, &mut active, &active_shared, held_duration);
                 }
                 if !session.is_recording() {
-                    let current = Config::load(&paths.config()).string("trigger.primary");
-                    if let Ok(c) = Chord::parse(&current) {
-                        if !chords.iter().any(|(id, old)| *id == TriggerId::Primary && old == &c) {
-                            if hotkey.register(TriggerId::Primary, &c).is_ok() {
-                                chords.retain(|(id, _)| *id != TriggerId::Primary);
-                                ui::set_hotkey_label(&chord_label(c.tokens()));
-                                chords.push((TriggerId::Primary, c));
+                    let stamp = config_stamp(&config_path);
+                    if stamp != last_config_stamp {
+                        last_config_stamp = stamp;
+                        let cfg = Config::load(&config_path);
+                        let keys = [(TriggerId::Primary, "trigger.primary"), (TriggerId::Secondary, "trigger.secondary")];
+                        let desired: Vec<(TriggerId, Option<Chord>)> = keys
+                            .iter()
+                            .map(|(id, key)| {
+                                let raw = cfg.string(key);
+                                if raw.trim().is_empty() {
+                                    (*id, None)
+                                } else {
+                                    match Chord::parse(&raw) {
+                                        Ok(c) => (*id, Some(c)),
+                                        Err(e) => {
+                                            log(&layout.home, &format!("Taste {raw}: {e}"));
+                                            (*id, None)
+                                        }
+                                    }
+                                }
+                            })
+                            .collect();
+                        for (id, want) in desired {
+                            let current = chords.iter().find(|(tid, _)| *tid == id).map(|(_, c)| c.clone());
+                            if current == want {
+                                continue;
+                            }
+                            match want {
+                                Some(c) => {
+                                    if hotkey.register(id, &c).is_ok() {
+                                        chords.retain(|(tid, _)| *tid != id);
+                                        chords.push((id, c.clone()));
+                                        if id == TriggerId::Primary {
+                                            ui::set_hotkey_label(&chord_label(c.tokens()));
+                                        }
+                                    } else {
+                                        log(&layout.home, &format!("Taste {c} lässt sich nicht registrieren"));
+                                    }
+                                }
+                                None => {
+                                    if let Some(old) = current {
+                                        let _ = hotkey.unregister(id, &old);
+                                    }
+                                    chords.retain(|(tid, _)| *tid != id);
+                                    if id == TriggerId::Primary {
+                                        ui::set_hotkey_label("");
+                                    }
+                                }
                             }
                         }
                     }
@@ -496,7 +842,14 @@ fn hotkey_thread(layout: Layout, jobs: Sender<Job>, slot: EngineSlot, gate: Arc<
 /// Der eine Update-Lauf des Prozesses: Menüpunkt, Tages-Timer und Oberfläche teilen ihn (höchstens eine Suche zur Zeit)
 fn update_job() -> crate::updater::UpdateJob {
     static JOB: std::sync::OnceLock<crate::updater::UpdateJob> = std::sync::OnceLock::new();
-    JOB.get_or_init(crate::updater::UpdateJob::new).clone()
+    JOB.get_or_init(|| {
+        if autostart::store_package() {
+            crate::updater::UpdateJob::store()
+        } else {
+            crate::updater::UpdateJob::new()
+        }
+    })
+    .clone()
 }
 
 /// Suche samt Download; jeder Fehler steht ungekürzt in `tell.log`, die Oberfläche bekommt eine bereinigte Kurzfassung
@@ -529,7 +882,7 @@ fn on_menu(action: ui::MenuAction, layout: &Layout, jobs: &Sender<Job>) {
         ui::MenuAction::CopyLast => match latest_text(&recordings) {
             Some(text) => match os::WinOs.write_clipboard(&text, false, None) {
                 Ok(_) => ui::notify("Das letzte Diktat liegt in der Zwischenablage (Strg+V).", false),
-                Err(e) => ui::notify(&e, false),
+                Err(_) => ui::notify("Das letzte Diktat konnte nicht in die Zwischenablage kopiert werden.", false),
             },
             None => ui::notify("Im Verlauf steht noch kein Diktat.", false),
         },
@@ -540,7 +893,7 @@ fn on_menu(action: ui::MenuAction, layout: &Layout, jobs: &Sender<Job>) {
                 ShellExecuteW(std::ptr::null_mut(), wide("open").as_ptr(), wide(&recordings.display().to_string()).as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL);
             }
         }
-        ui::MenuAction::CatchUp => queue(jobs, Job::CatchUp),
+        ui::MenuAction::CatchUp => queue(jobs, Job::CatchUp { exclude: Vec::new() }),
         ui::MenuAction::CheckUpdates => {
             let home = layout.home.clone();
             let started = update_job().start(move |reporter| {
@@ -550,6 +903,7 @@ fn on_menu(action: ui::MenuAction, layout: &Layout, jobs: &Sender<Job>) {
                     Ok(update::Checked::Downloaded(v)) => format!("Tell {v} ist geladen und wird beim nächsten Start installiert."),
                     Ok(update::Checked::UpToDate(v)) => format!("Tell {v} ist aktuell."),
                     Ok(update::Checked::NotPackaged) => "Diese Kopie von Tell stammt nicht aus einem Installationspaket und aktualisiert sich nicht selbst.".into(),
+                    Ok(update::Checked::Store) => "Updates für Tell kommen automatisch über den Microsoft Store.".into(),
                     Err(e) => format!("Die Update-Suche ist fehlgeschlagen: {}", crate::updater::sanitize_detail(e)),
                 };
                 ui::notify(&text, false);
@@ -613,8 +967,8 @@ fn already_running(home: &Path) -> bool {
 
 /// Der RPC-Kern der App samt Erweiterungen (Meetings, Sync, Clips) mit der echten Windows-Plattform. Tray-App und
 /// `win-rpc-probe` bauen ihn gleich auf; zurück kommt zusätzlich die Meeting-Erweiterung für den Call-Hinweis.
-fn build_app(layout: &Layout, jobs: &Sender<Job>, slot: &EngineSlot) -> (crate::server::App, Arc<crate::extensions::MeetingsExtension>) {
-    let platform = Arc::new(RpcPlatform { layout: layout.clone(), jobs: jobs.clone(), slot: slot.clone() });
+fn build_app(layout: &Layout, jobs: &Sender<Job>, slot: &EngineSlot, live_ids: &LiveIds) -> (crate::server::App, Arc<crate::extensions::MeetingsExtension>) {
+    let platform = Arc::new(RpcPlatform { layout: layout.clone(), jobs: jobs.clone(), slot: slot.clone(), live_ids: live_ids.clone() });
     let meetings = Arc::new(crate::extensions::MeetingsExtension::new(&layout.home, Arc::new(WinMeetingLauncher { slot: slot.clone() })));
     let extensions = crate::server::Extensions {
         meetings: Some(meetings.clone()),
@@ -647,16 +1001,31 @@ fn rpc_probe(args: &[String], layout: &Layout) -> i32 {
     // Niemand arbeitet Aufträge ab; der Empfänger bleibt offen, damit `POST /api/history/recover` nicht an einem toten Kanal scheitert
     std::thread::spawn(move || job_rx.into_iter().for_each(drop));
     let slot: EngineSlot = Arc::default();
-    let (app, _meetings) = build_app(layout, &jobs, &slot);
+    let live_ids: LiveIds = Arc::default();
+    let (app, _meetings) = build_app(layout, &jobs, &slot, &live_ids);
     let server = match crate::server::Server::start(app) {
         Ok(s) => s,
         Err(e) => return fail(format!("Server startet nicht: {e}")),
     };
     if args.iter().any(|a| a == "--load-model") {
         let (layout, slot) = (layout.clone(), slot.clone());
-        std::thread::spawn(move || match load_engine(&layout, &Config::load(&Paths::new(&layout.home).config())) {
-            Ok(engine) => *slot.lock().unwrap() = Some(engine),
-            Err(e) => log(&layout.home, &format!("win-rpc-probe: Modell: {e}")),
+        std::thread::spawn(move || {
+            let t0 = std::time::Instant::now();
+            match load_engine(&layout, &Config::load(&Paths::new(&layout.home).config())) {
+                Ok(engine) => {
+                    let mut st = slot.lock().unwrap_or_else(|e| e.into_inner());
+                    st.name = Some(engine.name());
+                    st.engine = Some(engine);
+                    st.error = None;
+                    st.load_ms = Some(t0.elapsed().as_millis() as u64);
+                }
+                Err(e) => {
+                    log(&layout.home, &format!("win-rpc-probe: Modell: {e}"));
+                    let mut st = slot.lock().unwrap_or_else(|e| e.into_inner());
+                    st.error = Some(crate::updater::sanitize_detail(&e));
+                    st.load_ms = Some(t0.elapsed().as_millis() as u64);
+                }
+            }
         });
     }
     if let Some(dir) = portfile.parent().filter(|d| !d.as_os_str().is_empty()) {
@@ -711,6 +1080,7 @@ pub fn main() -> i32 {
         return cli(&args, &layout);
     }
 
+    let restarted = std::env::var_os(RESTART_WAIT).is_some();
     wait_for_previous();
     if already_running(&layout.home) {
         ui::activate_existing(&instance_id(&layout.home));
@@ -729,7 +1099,14 @@ pub fn main() -> i32 {
     let config = Config::load(&paths.config());
     // offene Webhook-Zustellungen nach einem Neustart weiterführen (ohne Outbox ein einziger Dateizugriff)
     tell_core::webhooks::resume(&layout.home);
-    let pending = RecordingStore::new(paths.recordings()).recover().map(|p| p.len()).unwrap_or(0);
+    let recovered_sessions = RecordingStore::new(paths.recordings()).recover().unwrap_or_default();
+    let pending = recovered_sessions.len();
+    let startup_pending_ids: Vec<String> = recovered_sessions.iter().map(|p| p.id.clone()).collect();
+    let recovered_ids: Vec<String> = recovered_sessions
+        .iter()
+        .filter(|p| !p.quarantined && p.state == tell_core::recorder::SessionState::Recorded)
+        .map(|p| p.id.clone())
+        .collect();
     let key = Chord::parse(&config.string("trigger.primary")).map(|c| chord_label(c.tokens())).unwrap_or_default();
 
     let (jobs, job_rx) = channel();
@@ -737,8 +1114,13 @@ pub fn main() -> i32 {
     let delivery_slot = slot.clone();
     let gate: Arc<DecodeGate> = Arc::default();
     let delivery_gate = gate.clone();
-    let (app, call_meetings) = build_app(&layout, &jobs, &slot);
-    let open_on_start = !app.onboarding_done();
+    let live_ids: LiveIds = Arc::default();
+    let delivery_live_ids = live_ids.clone();
+    let hotkey_live_ids = live_ids.clone();
+    let (app, call_meetings) = build_app(&layout, &jobs, &slot, &live_ids);
+    // Aus dem Store öffnet jeder Start von Hand das Fenster, sonst sähe man nach dem Klick im Startmenü nur die Pille. Der
+    // Windows-Autostart und der Neustart nach hängender Erkennung bleiben still.
+    let open_on_start = !app.onboarding_done() || (!restarted && autostart::store_package() && !autostart::started_by_windows());
     let server = match crate::server::Server::start(app) {
         Ok(s) => s,
         Err(e) => return fatal(&format!("Tell App: {e}")),
@@ -757,18 +1139,20 @@ pub fn main() -> i32 {
         move || {
             ui::set_pending(pending);
             let mut text = if pending > 0 {
-                format!("Tell läuft. {pending} Diktate sind noch offen (Tray-Menü → Offene Diktate nachholen).")
+                format!("Tell läuft. {pending} Diktate sind noch offen (Infobereich → Offene Diktate nachholen).")
             } else {
                 format!("Tell läuft. {key} halten und sprechen.")
             };
             if conflicts > 0 {
-                text.push_str(&format!(" Beim Umzug lagen {conflicts} Dateien doppelt vor; die älteren liegen in TellData\\{}.", paths::CONFLICT_DIR));
+                text.push_str(&format!(" Beim Umzug lagen {conflicts} Dateien doppelt vor; die älteren liegen im Datenordner."));
             }
             ui::notify(&text, false);
             let l = start_layout.clone();
-            std::thread::spawn(move || delivery_thread(job_rx, l, delivery_slot, delivery_gate));
+            std::thread::spawn(move || {
+                delivery_thread(job_rx, l, delivery_slot, delivery_gate, recovered_ids, startup_pending_ids, delivery_live_ids);
+            });
             let l = start_layout.clone();
-            std::thread::spawn(move || hotkey_thread(l, jobs, slot, gate));
+            std::thread::spawn(move || hotkey_thread(l, jobs, slot, gate, hotkey_live_ids));
             let _ = std::thread::Builder::new().name("tell-call-watch".into()).spawn(move || call_watch_thread(call_meetings));
             if start_layout.mode == Mode::Installed {
                 let home = start_layout.home.clone();
@@ -789,18 +1173,34 @@ struct RpcPlatform {
     layout: Layout,
     jobs: Sender<Job>,
     slot: EngineSlot,
+    live_ids: LiveIds,
 }
 impl crate::server::Platform for RpcPlatform {
     fn status(&self) -> serde_json::Value {
         let mut value = ui::rpc_status();
-        let loaded = self.slot.lock().unwrap().is_some();
+        let (loaded, engine_name, model_error, load_ms) = {
+            let st = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+            (st.engine.is_some(), st.name.clone(), st.error.clone(), st.load_ms)
+        };
         let portable = self.layout.mode == Mode::Portable;
+        let store = autostart::store_package();
         value["modelLoaded"] = serde_json::json!(loaded);
         value["engineReady"] = serde_json::json!(loaded);
+        if let Some(name) = engine_name {
+            value["engineName"] = serde_json::json!(name);
+        }
+        if let Some(err) = model_error {
+            value["modelError"] = serde_json::json!(err);
+        }
+        if let Some(ms) = load_ms {
+            value["modelLoadMs"] = serde_json::json!(ms);
+        }
         value["portable"] = serde_json::json!(portable);
+        value["store"] = serde_json::json!(store);
+        value["distribution"] = serde_json::json!(if store { "store" } else if portable { "portable" } else { "installed" });
         value["mode"] = serde_json::json!(if portable { "portable" } else { "installed" });
         value["update"] = serde_json::json!({
-            "state": if portable { "manual" } else { "uptodate" },
+            "state": if store { "store" } else if portable { "manual" } else { "uptodate" },
             "version": env!("CARGO_PKG_VERSION"),
         });
         value
@@ -813,9 +1213,11 @@ impl crate::server::Platform for RpcPlatform {
     }
     fn recover(&self) -> Result<(), crate::server::RpcError> {
         ui::busy_started();
-        self.jobs.send(Job::CatchUp).map_err(|_| {
+        // Laufende/eingereihte Live-IDs werden vom manuellen Catch-up ausgeschlossen.
+        let exclude: Vec<String> = self.live_ids.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned().collect();
+        self.jobs.send(Job::CatchUp { exclude }).map_err(|_| {
             ui::busy_finished();
-            crate::server::RpcError::failed("Recovery worker unavailable")
+            crate::server::RpcError::failed("Wiederherstellung ist gerade nicht verfügbar.")
         })
     }
     fn mics(&self) -> crate::server::RpcResult {
@@ -839,31 +1241,7 @@ impl crate::server::Platform for RpcPlatform {
     }
     fn mic_level(&self) -> crate::server::RpcResult {
         let config = Config::load(&Paths::new(&self.layout.home).config());
-        let _com = wasapi::initialize_mta().ok();
-        struct Com;
-        impl Drop for Com {
-            fn drop(&mut self) {
-                unsafe { windows::Win32::System::Com::CoUninitialize() }
-            }
-        }
-        let _guard = _com.map(|_| Com);
-        let result = (|| -> Result<f32, String> {
-            let mics = audio::list_mics()?;
-            let mic = config.string("mic");
-            let selected = tell_core::platform::mic::choose_mic(
-                &mics,
-                Some(mic.as_str()).filter(|v| !v.is_empty()),
-                config.bool("avoid-bluetooth-mic"),
-            )
-            .map_err(|e| e.to_string())?;
-            let en = wasapi::DeviceEnumerator::new().map_err(|e| e.to_string())?;
-            let device = en.get_device(&selected.id).map_err(|e| e.to_string())?;
-            device
-                .get_audiometerinformation()
-                .and_then(|m| m.get_peak_value())
-                .map_err(|e| e.to_string())
-        })();
-        result
+        audio::cached_mic_level(config.string("mic"), config.bool("avoid-bluetooth-mic"))
             .map(|v| serde_json::json!({"level":v,"available":true}))
             .map_err(crate::server::RpcError::failed)
     }
@@ -886,6 +1264,23 @@ impl crate::server::Platform for RpcPlatform {
         ui::preview();
         Ok(serde_json::json!({"ok": true}))
     }
+    fn open_url(&self, url: &str) -> Result<(), crate::server::RpcError> {
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE};
+        let url = url.to_owned();
+        // Eigener Thread: `ShellExecute` verlangt ein STA, der RPC-Thread soll keines werden
+        let opened = std::thread::spawn(move || unsafe {
+            // SAFETY: nullterminierte Zeichenketten; der Thread endet gleich danach und räumt COM auf.
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+            ShellExecuteW(std::ptr::null_mut(), wide("open").as_ptr(), wide(&url).as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL) as isize > 32
+        })
+        .join()
+        .unwrap_or(false);
+        if opened {
+            Ok(())
+        } else {
+            Err(crate::server::RpcError(503, "Der Browser ließ sich nicht öffnen.".into()))
+        }
+    }
     fn feedback(&self, body: &serde_json::Value) -> crate::server::RpcResult {
         let mut enriched = body.clone();
         if enriched["includeDiagnostics"].as_bool() == Some(true)
@@ -895,7 +1290,7 @@ impl crate::server::Platform for RpcPlatform {
                 .pending()
                 .len();
             let mic_count = audio::list_mics().map(|m| m.len()).unwrap_or(0);
-            let loaded = self.slot.lock().unwrap().is_some();
+            let loaded = slot_engine(&self.slot).is_some();
             let portable = self.layout.mode == Mode::Portable;
             let auto = autostart::enabled().unwrap_or(false);
             enriched["diagnostics"] = serde_json::json!({
@@ -944,7 +1339,7 @@ impl crate::extensions::ActiveMeetingHandle for WinActiveMeeting {
         self.capture.write_note(note_id, text.to_string(), anchor_sec)
     }
     fn stop(self: Box<Self>) -> Result<(crate::meetings::Meeting, Option<String>), String> {
-        let engine = self.slot.lock().unwrap().clone();
+        let engine = slot_engine(&self.slot);
         self.capture.stop(engine.as_ref())
     }
 }
@@ -1019,7 +1414,7 @@ impl crate::extensions::ClipRuntime for WinClipRuntime {
             store.clone(),
             partial,
             video_clip::VideoClipOptions::from_request(request),
-            Box::new(move || slot.lock().unwrap().clone()),
+            Box::new(move || slot_engine(&slot)),
         )?;
         Ok(Box::new(recorder))
     }

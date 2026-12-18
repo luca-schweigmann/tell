@@ -235,11 +235,12 @@ enum MeetingsContracts {
         await phase3(report: report, make: make, archive: archive, keys: keys, root: root, clock: clock, captures: { captures })
     }
 
-    /// Senken-Kette bis zum RAM-Puffer: Watchdog → Pegel → Puffer
+    /// Senken-Kette bis zum RAM-Puffer: Watchdog → Pegel → Diktat-Schutz → Puffer
     static func unwrap(_ s: any TrackSink) -> any TrackSink {
         var x = s
         if let m = x as? MeteredSink { x = m.inner }
         if let t = x as? MeetingLevelTap { x = t.inner }
+        if let g = x as? MeetingDictationGate { x = g.inner }
         return x
     }
 

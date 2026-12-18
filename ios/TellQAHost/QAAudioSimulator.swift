@@ -14,7 +14,18 @@ final class QAAudioSimulator {
     private(set) var state: State = .stopped
     private(set) var interruptionCount = 0
     private(set) var resumeCount = 0
-    private(set) var lastEvent = "–"
+    /// QA measurement only: milliseconds from iOS handing the session back (`.ended`) until
+    /// the player is running again (`setActive` + `play` succeeded).
+    private(set) var resumeLatencyMs: Int?
+    var resumeLatencySuffix: String { resumeLatencyMs.map { " resume \($0) ms" } ?? "" }
+    private(set) var lastEvent = "–" {
+        didSet {
+            // Measurements read when the player was interrupted and whether it got shouldResume.
+            let url = URL.cachesDirectory.appendingPathComponent("qa-audio.log")
+            let old = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
+            try? (old.suffix(20_000) + "\(Date().ISO8601Format()) \(lastEvent)\n").write(to: url, atomically: true, encoding: .utf8)
+        }
+    }
 
     var isRunning: Bool { state != .stopped }
 
@@ -43,11 +54,19 @@ final class QAAudioSimulator {
         }
     }
 
+    /// Player clock, independent of session notifications. A stalled engine can still say playing.
+    var playbackSeconds: Double? {
+        guard engine.isRunning, player.isPlaying, let render = player.lastRenderTime,
+              let position = player.playerTime(forNodeTime: render), position.sampleRate > 0 else { return nil }
+        return Double(position.sampleTime) / position.sampleRate
+    }
+
     func toggle() {
         isRunning ? stop() : start()
     }
 
-    func start() {
+    func start(audible: Bool = true) {
+        if !audible { engine.mainMixerNode.outputVolume = 0 }
         do {
             let session = AVAudioSession.sharedInstance()
             try session.setCategory(.playback, mode: .default, options: [])
@@ -91,9 +110,11 @@ final class QAAudioSimulator {
             player.pause()
             engine.pause()
             interruptionCount += 1
+            resumeLatencyMs = nil
             state = .interrupted
             lastEvent = "began"
         case .ended:
+            let handedBackAt = ProcessInfo.processInfo.systemUptime
             let options = AVAudioSession.InterruptionOptions(rawValue: rawOptions)
             guard options.contains(.shouldResume) else {
                 lastEvent = "ended ohne shouldResume"
@@ -104,6 +125,7 @@ final class QAAudioSimulator {
                 try play()
                 resumeCount += 1
                 state = .resumed
+                resumeLatencyMs = max(0, Int(((ProcessInfo.processInfo.systemUptime - handedBackAt) * 1000).rounded()))
                 lastEvent = "ended+shouldResume"
             } catch {
                 lastEvent = "resume fehlgeschlagen: \(error.localizedDescription)"

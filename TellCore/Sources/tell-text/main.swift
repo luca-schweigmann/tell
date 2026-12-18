@@ -2,17 +2,21 @@ import Foundation
 import TellCore
 
 // tell-text: die native Nachbearbeitung (TellCore) über eine JSONL-Datei, für Paritäts- und Tempo-Messungen.
-//   tell-text <ein.jsonl> <aus.jsonl> [--glossary <glossary.json>] [--stage full|aliases|fillers|loops|disambiguate|snap] [--repeat N]
+//   tell-text <ein.jsonl> <aus.jsonl> [--glossary <glossary.json>] [--vocabulary <vocabulary.json>] [--stage full|aliases|fillers|loops|disambiguate|snap] [--repeat N]
 // Eingabe je Zeile: {"id": "...", "text"|"hyp": "...", "screen": [...]}. Ausgabe: {"id", "hyp", "snapped", "us"} (us = Median je Zeile).
 let args = CommandLine.arguments
 func arg(_ name: String) -> String? { args.firstIndex(of: name).flatMap { $0 + 1 < args.count ? args[$0 + 1] : nil } }
 guard args.count >= 3 else {
-    print("Nutzung: tell-text <ein.jsonl> <aus.jsonl> [--glossary <datei>] [--stage full|aliases|fillers|loops|disambiguate|snap] [--repeat N]")
+    print("Nutzung: tell-text <ein.jsonl> <aus.jsonl> [--glossary <datei>] [--vocabulary <datei>] [--stage full|aliases|fillers|loops|disambiguate|snap] [--repeat N]")
     exit(2)
 }
 let stage = arg("--stage") ?? "full"
 let repeats = max(1, Int(arg("--repeat") ?? "1") ?? 1)
 let glossary = arg("--glossary").map { LocalPostprocess.loadGlossary(from: URL(fileURLWithPath: $0)) } ?? (terms: [], aliases: [:])
+let vocabulary: CustomVocabulary? = arg("--vocabulary").flatMap { path -> CustomVocabulary? in
+    guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)) else { return nil }
+    return CustomVocabulary.parse(data)
+}
 guard let input = try? String(contentsOfFile: args[1], encoding: .utf8) else { print("Nicht lesbar: \(args[1])"); exit(2) }
 
 var out = Data()
@@ -35,7 +39,7 @@ for line in input.split(whereSeparator: \.isNewline) {
             let k = LocalPostprocess.knownTerms(glossary: glossary.terms, screen: screen)
             let s = TermSnapper.snap(text, terms: k.known, screen: k.screen); result = s.text; snapped = s.snapped
         default:
-            let r = LocalPostprocess.run(text, terms: glossary.terms, aliases: glossary.aliases, screenTerms: screen)
+            let r = LocalPostprocess.run(text, terms: glossary.terms, aliases: glossary.aliases, screenTerms: screen, vocabulary: vocabulary)
             result = r.text; snapped = r.snapped
         }
         times.append(Double(DispatchTime.now().uptimeNanoseconds - t0) / 1000)

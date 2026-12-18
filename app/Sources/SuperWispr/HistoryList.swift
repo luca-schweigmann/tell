@@ -18,12 +18,22 @@ struct HistoryPane: View {
 
     /// so viele Diktate lädt die Liste (neueste zuerst)
     static let limit = 400
+    /// Ruhiger Leerzustand, gleiche Worte wie auf iOS.
+    static let emptyCopy = "Dein erstes Diktat. Drücke deine Diktat-Taste und sprich. Jeder fertige Text bleibt hier griffbereit."
 
     var body: some View {
         VStack(spacing: 0) {
-            PageHeader(title: MainSection.history.title, subtitle: { status }) {
-                HistoryMoreMenu(state: state)
+            if #available(macOS 26, *) {
+                if state.dictating || !state.sttReady || (loaded && items.isEmpty && state.previewHistory == nil) {
+                    status.padding(.horizontal, DS.pageHorizontal).padding(.bottom, DS.History.inset)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            } else {
+                PageHeader(title: MainSection.history.title, subtitle: { status }) {
+                    HistoryMoreMenu(state: state)
+                }
             }
+            rescueCard
             banners
             content
             invitation
@@ -59,14 +69,53 @@ struct HistoryPane: View {
     }
 
     private var emptyHint: String {
-        state.needsPermission ? "Gib Tell zuerst die fehlenden Rechte." : "Dein Text erscheint am Cursor und hier im Verlauf."
+        state.needsPermission ? "Gib Tell zuerst die fehlenden Rechte." : Self.emptyCopy
+    }
+
+    /// Rettung auch ohne Menüleisten-Icon erreichbar: ruhige Karte oben im Verlauf, solange ein Eintrag im RAM-Puffer liegt.
+    @ViewBuilder private var rescueCard: some View {
+        if let item = state.rescueItem {
+            let info = RescueCardInfo(item)
+            TellCard {
+                VStack(alignment: .leading, spacing: DS.Clip.tight) {
+                    Text(RescueCardInfo.title).font(DS.Typo.rowTitle)
+                    Text(info.text)
+                        .font(DS.Typo.pageSubtitle)
+                        .lineLimit(3)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text(info.detail)
+                        .font(DS.Typo.rowSubtitle)
+                        .foregroundStyle(DS.detail)
+                        .fixedSize(horizontal: false, vertical: true)
+                    HStack(spacing: DS.buttonGap) {
+                        if info.canInsert {
+                            Button(RescueCardInfo.insertTitle) { state.onRescueInsert(item.id) }
+                                .buttonStyle(TellPrimaryButtonStyle())
+                            Button(RescueCardInfo.copyTitle) { state.onRescueCopy(item.id) }
+                                .buttonStyle(TellSecondaryButtonStyle())
+                        } else {
+                            Button(RescueCardInfo.copyTitle) { state.onRescueCopy(item.id) }
+                                .buttonStyle(TellPrimaryButtonStyle())
+                        }
+                    }
+                    .padding(.top, DS.Clip.tight)
+                }
+                .padding(DS.rowInset)
+                .frame(maxWidth: DS.contentMaxWidth, alignment: .leading)
+            }
+            .frame(maxWidth: DS.contentMaxWidth)
+            .padding(.horizontal, DS.pageHorizontal)
+            .padding(.bottom, DS.History.bannerBottom)
+            .frame(maxWidth: .infinity)
+            .transition(.opacity)
+        }
     }
 
     @ViewBuilder private var banners: some View {
         let showPerm = state.needsPermission
         let showMic = state.inputFellBack
         if showPerm || showMic {
-            VStack(spacing: 8) {
+            VStack(spacing: DS.History.inset) {
                 if showPerm {
                     AttentionBanner(text: permissionText, button: "Berechtigungen …") { state.onShowPermissions() }
                 }
@@ -76,7 +125,7 @@ struct HistoryPane: View {
             }
             .frame(maxWidth: DS.contentMaxWidth)
             .padding(.horizontal, DS.pageHorizontal)
-            .padding(.bottom, 12)
+            .padding(.bottom, DS.History.bannerBottom)
             .frame(maxWidth: .infinity)
         }
     }
@@ -119,7 +168,7 @@ struct HistoryPane: View {
             ContentUnavailableView {
                 Label("Verlauf lädt …", systemImage: "clock")
             } description: {
-                Text("Der Dienst startet gerade. Deine Diktate sind sicher gespeichert.")
+                Text("Tell startet gerade. Deine Diktate sind sicher gespeichert.")
             }
             .frame(maxHeight: .infinity)
         } else if items.isEmpty && loaded {
@@ -152,9 +201,9 @@ struct HistoryPane: View {
                                 Text(day.title)
                                     .font(DS.Typo.dayHeader)
                                     .foregroundStyle(DS.detail)
-                                    .padding(.leading, 8)
+                                    .padding(.leading, DS.History.inset)
                                     .padding(.top, index == 0 ? 6 : 14)
-                                    .padding(.bottom, 5)
+                                    .padding(.bottom, DS.History.dayBottom)
                                     .accessibilityAddTraits(.isHeader)
                                 ForEach(day.items) { item in
                                     HistoryRow(item: item, state: state, highlighted: flash == item.id)
@@ -163,9 +212,9 @@ struct HistoryPane: View {
                             }
                         }
                         .frame(maxWidth: DS.contentMaxWidth)
-                        .padding(.horizontal, DS.pageHorizontal - 8)
-                        .padding(.top, 2)
-                        .padding(.bottom, 24)
+                        .padding(.horizontal, DS.pageHorizontal - DS.History.inset)
+                        .padding(.top, DS.History.listTop)
+                        .padding(.bottom, DS.History.listBottom)
                         .frame(maxWidth: .infinity)
                     }
                     .onAppear { reveal(state.historyHighlight, proxy) }
@@ -196,6 +245,26 @@ struct HistoryPane: View {
             guard !Task.isCancelled else { return }
             items = rows.map(HistoryItem.init); unavailable = false; loaded = true
         }
+    }
+}
+
+/// Inhalt der Rettungs-Karte im Verlauf (rein testbar): Text, Ablauf-Hinweis und erlaubte Aktion.
+struct RescueCardInfo: Equatable {
+    static let title = "Gerettetes Diktat"
+    static let insertTitle = "Einfügen"
+    static let copyTitle = "Kopieren"
+    var text: String
+    var detail: String
+    var canInsert: Bool
+
+    init(_ item: RescueBuffer.Item) {
+        text = item.text
+        if let until = item.privateUntil {
+            detail = "Privat bis \(until), nur im Arbeitsspeicher. \(item.reason.detail)."
+        } else {
+            detail = "\(item.reason.detail). Bleibt gesichert, bis du es einfügst oder kopierst."
+        }
+        canInsert = !item.reason.copyOnly
     }
 }
 
@@ -267,23 +336,33 @@ struct HistoryRow: View {
     @State private var learnedText: String?
     @State private var sending = false
     @State private var copied = false
+    @State private var localText: String?
+    @State private var fixingWord: WordFixSelection?
 
-    private var text: String { item.displayText }
+    private var text: String { localText ?? item.displayText }
+    /// Zeilenhintergrund als festes `Color`, damit der Typprüfer `.clear` eindeutig auflöst.
+    /// Klick-auf-Wort nur aufgeklappt und korrigierbar; eigener Typ hält den Body-Ausdruck für den Typprüfer klein.
+    private var wordTapHandler: ((Int) -> Void)? {
+        guard disclosure.isOpen, canCorrect, !text.isEmpty else { return nil }
+        return { openWordFix($0) }
+    }
+    private var rowFill: Color { highlighted ? DS.sidebarSelection : (hover ? DS.rowHover : Color.clear) }
     /// Korrigieren lernt ins Glossar (nicht in Render-Beispieldaten)
     private var canCorrect: Bool { state.previewHistory == nil && item.id > 0 }
     /// Aktionen bleiben sichtbar, solange die Korrektur offen ist oder „Kopiert“ bestätigt
     private var showsActions: Bool { hover || correcting || copied }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(alignment: .top, spacing: 10) {
-                AppIconView(bundleID: item.app)
-                    .padding(.top, 1)
+        VStack(alignment: .leading, spacing: DS.inlineGap) {
+            HStack(alignment: .top, spacing: DS.History.rowGap) {
+                AppIconView(bundleID: item.app, size: 21)
+                    .padding(.top, DS.History.iconTop)
                     .help(AppNames.name(for: item.app) ?? "Unbekannte App")
                 if item.id < 0 { Image(systemName: "lock.fill").help(PrivacyMode.local.title) }
-                ExpandableText(text: text.isEmpty ? "–" : text, lines: 2, expanded: disclosure.isOpen)
+                ExpandableText(text: text.isEmpty ? "Kein Text" : text, lines: 2, expanded: disclosure.isOpen,
+                               onTapWord: wordTapHandler)
                     .font(DS.Typo.historyText)
-                    .lineSpacing(1.5)
+                    .lineSpacing(2.5)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 ZStack(alignment: .topTrailing) {
                     Text(Self.time(item))
@@ -305,14 +384,20 @@ struct HistoryRow: View {
                 if canCorrect { Button(correcting ? "Korrektur schließen" : "Korrigieren", action: startCorrecting) }
                 Button("Kopieren", action: copy)
             }
+            if disclosure.isOpen && canCorrect && !correcting {
+                Text("Wort anklicken, um die Schreibweise zu ändern.")
+                    .font(DS.Typo.rowSubtitle)
+                    .foregroundStyle(DS.detail)
+                    .padding(.leading, DS.History.editorInset)
+            }
             if let learnedText {
                 Text(learnedText).font(DS.Typo.rowSubtitle).foregroundStyle(DS.detail).lineLimit(1)
-                    .padding(.leading, 26)
+                    .padding(.leading, DS.History.editorInset)
             }
-            if correcting { editor.padding(.leading, 26) }
+            if correcting { editor.padding(.leading, DS.History.editorInset) }
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 6)
+        .padding(.horizontal, DS.History.inset)
+        .padding(.vertical, DS.History.rowGap)
         .frame(maxWidth: .infinity, minHeight: 30, alignment: .leading)
         .background(RoundedRectangle(cornerRadius: 7, style: .continuous)
             .fill(highlighted ? DS.sidebarSelection : (hover ? DS.rowHover : Color.clear)))
@@ -344,6 +429,18 @@ struct HistoryRow: View {
                 .disabled(policy.deviceOnly)
             }
         }
+        .popover(item: $fixingWord, arrowEdge: .bottom) { selection in
+            WordFixPopover(heard: selection.heard, onRemember: { written, heard in
+                applyWordFix(selection, written: written, heard: heard, remember: true)
+            }, onOnce: { written in
+                applyWordFix(selection, written: written, heard: selection.heard, remember: false)
+            })
+            .id(selection.id)
+        }
+        .onChange(of: item) { _, _ in
+            localText = nil
+            fixingWord = nil
+        }
         .alert("Agent-Zugriff konnte nicht geändert werden", isPresented: $permissionError) { Button("OK") {} }
     }
 
@@ -359,32 +456,34 @@ struct HistoryRow: View {
                 IconButton(systemImage: "pencil", label: "Korrigieren", help: "Korrigieren, Tell lernt daraus", action: startCorrecting)
             }
             IconButton(systemImage: copied ? "checkmark" : "doc.on.doc", label: copied ? "Kopiert" : "Kopieren",
-                       help: "Kopieren", action: copy)
+                       help: "Kopieren", tint: copied ? DS.successText : .secondary, action: copy)
         }
         .padding(.vertical, -6)
         .padding(.trailing, -6)
     }
 
     private var editor: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: DS.History.inset) {
             // `.roundedBorder` zeigt auf dem Mac trotz `lineLimit` nur eine Zeile: lange Diktate wären blind zu korrigieren
             TextField("Richtiger Text", text: $draft, axis: .vertical)
                 .textFieldStyle(.plain).lineLimit(1...8)
                 .font(DS.Typo.historyText)
                 .padding(DS.editorInset)
-                .background(RoundedRectangle(cornerRadius: DS.editorRadius, style: .continuous).fill(Color(nsColor: .textBackgroundColor)))
-                .overlay(RoundedRectangle(cornerRadius: DS.editorRadius, style: .continuous).strokeBorder(Color.accentColor.opacity(editing ? 0.8 : 0.2)))
+                .background(RoundedRectangle(cornerRadius: DS.editorRadius, style: .continuous).fill(DS.inset))
+                .overlay(RoundedRectangle(cornerRadius: DS.editorRadius, style: .continuous)
+                    .strokeBorder(editing ? Color.accentColor.opacity(0.6) : DS.hairline, lineWidth: 1))
                 .focused($editing)
                 .task { await focusAtEnd() }
                 .onExitCommand { correcting = false }
-            HStack {
+            HStack(spacing: DS.Clip.gap) {
                 Spacer()
                 Button("Abbrechen") { correcting = false }
+                    .buttonStyle(TellSecondaryButtonStyle())
                 Button(sending ? "Speichere …" : "Übernehmen") { send() }
+                    .buttonStyle(TellPrimaryButtonStyle())
                     .keyboardShortcut(.defaultAction)
                     .disabled(sending || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
-            .controlSize(.small)
         }
     }
 
@@ -414,7 +513,44 @@ struct HistoryRow: View {
         }
     }
 
+    private func openWordFix(_ index: Int) {
+        let all = WordFix.words(in: text)
+        guard all.indices.contains(index) else { return }
+        fixingWord = WordFixSelection(index: index, heard: all[index].word)
+    }
+
+    /// Klick-auf-Wort-Korrektur: Text sofort sichtbar aktualisieren, Verlauf sichern und auf Wunsch ins Glossar legen.
+    private func applyWordFix(_ selection: WordFixSelection, written: String, heard: String, remember: Bool) {
+        let base = text
+        let trimmed = written.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard LocalGlossaryStore.validTerm(trimmed) else { return }
+        let next = WordFix.replacingWord(at: selection.index, in: base, with: trimmed)
+        fixingWord = nil
+        if next != base {
+            guard DictationHistory.shared.setCorrected(id: item.id, corrected: next) else {
+                learnedText = "Gerade nicht gespeichert. Verlauf nicht beschreibbar."
+                return
+            }
+            localText = next
+            state.historyRevision += 1
+        }
+        guard remember else {
+            learnedText = next != base ? "Nur diesmal geändert." : nil
+            return
+        }
+        let term = trimmed
+        Task { @MainActor in
+            let saved = await state.rememberWordFix(term: term, heard: heard)
+            if saved {
+                learnedText = next != base ? "Geändert und gemerkt: \(term)" : "Gemerkt: \(term)"
+            } else {
+                learnedText = next != base ? "Geändert, aber nicht gemerkt. Unter Wörter geht es jederzeit." : "Nicht gemerkt. Unter Wörter geht es jederzeit."
+            }
+        }
+    }
+
     private func startCorrecting() {
+        fixingWord = nil
         draft = text
         correcting.toggle()
     }
@@ -439,6 +575,7 @@ struct HistoryRow: View {
                 learnedText = "Gerade nicht gespeichert. Verlauf nicht beschreibbar."
                 return
             }
+            localText = t
             learnedText = l.isEmpty ? "Gespeichert" : "Gelernt: " + l.map { "\($0.heard) → \($0.canonical)" }.joined(separator: ", ")
             correcting = false
             if !l.isEmpty { state.onGlossaryChanged() }
@@ -588,7 +725,7 @@ enum AppIcons {
     static func icon(for bundleID: String?) -> NSImage? {
         guard let id = bundleID, !id.isEmpty else { return nil }
         if let hit = cache[id] { return hit }
-        let img = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id).map { NSWorkspace.shared.icon(forFile: $0.path) }
+        let img = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id).map { NSWorkspace.shared.icon(forFile: $0.resolvingSymlinksInPath().path) }
         cache[id] = img
         return img
     }
@@ -606,7 +743,16 @@ struct AppIconView: View {
                     .frame(width: size, height: size)
                     .clipped()
             } else {
-                Image(systemName: "app").font(.system(size: size * 0.8)).foregroundStyle(DS.detail)
+                ZStack {
+                    if let first = AppNames.name(for: bundleID)?.first(where: { $0.isLetter || $0.isNumber }) {
+                        Text(String(first).uppercased()).font(DS.History.initial(size))
+                    } else {
+                        Image(systemName: "waveform").font(DS.History.waveform(size))
+                    }
+                }
+                .frame(width: size, height: size)
+                .background(.primary.opacity(0.10), in: Circle())
+                .foregroundStyle(DS.detail)
             }
         }
         .frame(width: size, height: size)

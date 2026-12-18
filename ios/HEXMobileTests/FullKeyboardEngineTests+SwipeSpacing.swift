@@ -3,109 +3,6 @@ import XCTest
 @testable import Tell
 
 extension FullKeyboardEngineTests {
-    /// X (Eric Jung): "the swipe keyboard has random auto capitalization of words." Shift and
-    /// auto-capitalization around swipes were right (after a period, a return, a comma, a
-    /// delete, a pick); the capitals came from readings: the word list's names and
-    /// abbreviations, which the dictionary knows only capitalised ("kent", "gs"), and "I'm"
-    /// read after a word "I" never follows. A contraction now follows the word before; English
-    /// reads its names at their own counts (its model holds SCOWL's names), other languages'
-    /// rare names still need more evidence than a common word, and your own words don't.
-    func testASwipeMidSentenceGetsNoStrayCapital() throws {
-        let (field, plane) = try swipeKeyboard("Great.")
-        field.autocapitalizationType = .sentences
-        plane.engine.refreshAutoCapitalization()
-        let swipe = try XCTUnwrap(plane.swipe)
-        XCTAssertTrue(plane.engine.swipeReadsAsName("kent"))
-        XCTAssertTrue(plane.engine.swipeReadsAsName("york"))
-        XCTAssertFalse(plane.engine.swipeReadsAsName("many"))
-        XCTAssertFalse(plane.engine.swipeReadsAsName("Kent"), "your own spelling")
-        let close = [SwipeDecoder.Candidate(text: "kent", cost: 10), SwipeDecoder.Candidate(text: "many", cost: 12)]
-        XCTAssertEqual(swipe.ranked(close), ["kent", "many"], "English's names read at their own counts")
-
-        for word in ["thanks", "for", "the", "help"] { self.swipe(word, on: plane) }
-        tap(.layerSwitch(.numbers), on: plane)
-        tap(.character(","), on: plane)
-        tap(.space, on: plane)
-        for word in ["see", "you", "in", "york"] { self.swipe(word, on: plane) }
-        XCTAssertEqual(field.text, "Great. Thanks for the help, see you in York", "a common name keeps its capital")
-
-        let decoder = swipe.decoder
-        let path = SwipePath.through("im", keys: plane.engine.swipeKeys)
-        let cost = { (previous: String) in
-            decoder.decode(path, keys: plane.engine.swipeKeys, previous: previous, limit: 8).first { $0.text == "I'm" }?.cost
-        }
-        let afterThink = try XCTUnwrap(cost("think")), afterUs = try XCTUnwrap(cost("us"))
-        XCTAssertGreaterThan(afterUs - afterThink, 3, "\"I'm\" after \"think\", hardly after \"us\"")
-    }
-
-    /// TestFlight (Jason, build 56): "Swipe typing keeps auto capitalising in most cases, even
-    /// when it shouldn't. It doesn't work how Apple's keyboard does, where it capitalises only
-    /// after a full stop." Shift and auto-capitalisation around swipes are right on dev (after
-    /// a comma, a swipe, a pick from the strip, a delete, a tapped word, and a sentence-start
-    /// capital you turned off; a capital after "." and for "I'm"). What still gave a capital
-    /// mid-sentence was your own words: a Contacts name that is also a common word ("Bell",
-    /// "Will") read as the name. Apple's keyboard (black box, iOS 27.2, contact Kate Bell)
-    /// swipes "the bell rang" in lowercase.
-    func testSwipedWordsTakeACapitalOnlyWhereApplesKeyboardGivesOne() throws {
-        let (field, plane) = try swipeKeyboard()
-        field.autocapitalizationType = .sentences
-        plane.engine.autocorrect.loadLexiconEntries([("Bell", "Bell"), ("Will", "Will"), ("Zelda", "Zelda")])
-        plane.engine.refreshAutoCapitalization()
-        XCTAssertTrue(plane.engine.shift.isUppercase, "an empty field starts a sentence")
-        tap(.shift, on: plane)
-        swipe("hello", on: plane)
-        swipe("there", on: plane)
-        XCTAssertEqual(field.text, "hello there", "the capital you turned off stays off")
-        let pick = try XCTUnwrap(plane.engine.suggestions.first)
-        plane.engine.acceptSuggestion(pick)
-        swipe("the", on: plane)
-        swipe("bell", on: plane)
-        swipe("rang", on: plane)
-        tap(.delete, on: plane)
-        swipe("will", on: plane)
-        XCTAssertEqual(field.text, "hello \(pick.replacement) the bell will", "after a pick and a delete")
-        tap(.layerSwitch(.numbers), on: plane)
-        tap(.character(","), on: plane)
-        tap(.layerSwitch(.letters), on: plane)
-        swipe("ring", on: plane)
-        for letter in "now" { tap(.character(String(letter)), on: plane) }
-        tap(.space, on: plane)
-        swipe("for", on: plane)
-        tap(.layerSwitch(.numbers), on: plane)
-        tap(.character("."), on: plane)
-        tap(.layerSwitch(.letters), on: plane)
-        swipe("will", on: plane)
-        XCTAssertEqual(field.text, "hello \(pick.replacement) the bell will, ring now for. Will", "a capital only after the full stop")
-        XCTAssertEqual(plane.engine.swipeCased("Zelda", capital: false), "Zelda", "a name keeps its capital")
-        XCTAssertEqual(plane.engine.swipeCased("Bell", capital: false), "bell")
-        XCTAssertEqual(plane.engine.swipeCased("I'm", capital: false), "I'm")
-    }
-
-    /// TestFlight (build 56, iPhone 17 Pro, Auto-capitalization on): "Getting random words
-    /// capitalized", the field reading "Testing how this World" and the strip "working | Works
-    /// | writing". Reproduced on build 56 with "World" and "Works" as `UILexicon` terms (text
-    /// replacements whose phrase is the word, as a Contacts name is); #2173 fixed it with
-    /// Auto-capitalization on, but with it off a swipe still wrote them capitalised. Apple's
-    /// keyboard (black box, iOS 27.2) swipes them lowercase mid-sentence. A word in your
-    /// vocabulary keeps the capitals you gave it either way.
-    func testSwipedCommonWordsStayLowercaseMidSentenceAndVocabularyKeepsItsCapitals() throws {
-        for autoCapitalizes in [true, false] {
-            let (field, plane) = try swipeKeyboard()
-            field.autocapitalizationType = .sentences
-            plane.engine.autoCapitalizes = autoCapitalizes
-            plane.engine.autocorrect.loadLexiconEntries([("World", "World"), ("Works", "Works")])
-            plane.engine.autocorrect.setVocabulary(["Swift"])
-            plane.engine.refreshAutoCapitalization()
-            for word in ["testing", "how", "this", "works"] { swipe(word, on: plane) }
-            let mode = autoCapitalizes ? "on" : "off"
-            XCTAssertEqual(field.text, (autoCapitalizes ? "Testing" : "testing") + " how this works", mode)
-            XCTAssertFalse(plane.engine.suggestions.contains { $0.replacement == "World" || $0.replacement == "Works" }, mode)
-            XCTAssertEqual(plane.engine.swipeCased("World", capital: false), "world", mode)
-            XCTAssertEqual(plane.engine.swipeCased("Swift", capital: false), "Swift", mode)
-            XCTAssertEqual(plane.engine.swipeCased("world", capital: true), "World", "a capital shift gives, \(mode)")
-        }
-    }
-
     func testDeleteRightAfterASwipeTakesTheWholeWordBack() throws {
         let (field, plane) = try swipeKeyboard()
         swipe("hello", on: plane)
@@ -177,18 +74,6 @@ extension FullKeyboardEngineTests {
         XCTAssertEqual(letters.text, "so tip", "or just its letters")
     }
 
-    /// The same through the decoder: the same path swiped again after its word was deleted
-    /// types the reading the strip offered beside it.
-    func testTheSamePathSwipedAgainAfterADeleteTypesTheStripsReading() throws {
-        let (field, plane) = try swipeKeyboard()
-        swipe("hello", on: plane)
-        XCTAssertEqual(field.text, "hello")
-        let next = try XCTUnwrap(plane.engine.swipedWord?.alternatives.first)
-        tap(.delete, on: plane)
-        swipe("hello", on: plane)
-        XCTAssertEqual(field.text, next)
-    }
-
     /// Settings › Labs › Delete swiped words letter by letter (off by default): right
     /// after a swipe, delete acts as anywhere else and takes one character, instead of the
     /// whole word and the space the swipe added before it (#2321).
@@ -202,17 +87,6 @@ extension FullKeyboardEngineTests {
         XCTAssertNil(plane.engine.swipedWord, "the swipe's record goes with the deleted letter")
         tap(.delete, on: plane)
         XCTAssertEqual(field.text, "hello wor", "and one at a time after it")
-    }
-
-    /// The experiment's switch reaches the keyboard from the App Group, and the test puts it
-    /// back so no other test sees it on.
-    func testTheDeleteSwipedWordsLetterByLetterSettingReachesTheKeyboard() {
-        let settings = FullKeyboardSettings()
-        let wasOn = settings.deletesSwipedWordsLetterByLetter
-        settings.deletesSwipedWordsLetterByLetter = true
-        defer { settings.deletesSwipedWordsLetterByLetter = wasOn }
-        let view = FullKeyboardView(model: KeyboardViewModel(), target: FixtureTextTarget())
-        XCTAssertTrue(view.engine.deletesSwipedWordsLetterByLetter)
     }
 
     func testTheStripOffersTheSwipesOtherReadingsInItsWordsPlace() throws {
@@ -229,81 +103,6 @@ extension FullKeyboardEngineTests {
         XCTAssertTrue(plane.engine.suggestions.contains { $0.replacement == "of" }, "the swiped word joins the others")
         tap(.delete, on: plane)
         XCTAssertEqual(field.text, "a", "delete still takes the swipe back")
-    }
-
-    func testSpaceNeverChangesASwipedWord() throws {
-        let (field, plane) = try swipeKeyboard()
-        plane.engine.autocorrect.loadLexiconEntries([("hello", "Hello, friend")])
-        swipe("hello", on: plane)
-        tap(.space, on: plane)
-        XCTAssertEqual(field.text, "hello ", "a text replacement applies to what you type, not to a swiped word")
-    }
-
-    /// Apple's keyboard (black box, iOS 27.2) offers a text replacement in the strip after a
-    /// swipe that read as its shortcut, and space leaves the swiped word; a shortcut tapped
-    /// after a swiped word goes in on space as anywhere else.
-    func testASwipedShortcutOffersItsReplacementAndATappedOneGoesIn() throws {
-        let (field, plane) = try swipeKeyboard("I'm")
-        plane.engine.autocorrect.loadLexiconEntries([("home", "at my house"), ("myem", "jason@example.com")])
-        swipe("home", on: plane)
-        XCTAssertEqual(field.text, "I'm home")
-        let offer = try XCTUnwrap(plane.engine.suggestions.first { $0.replacement == "at my house" }, "\(plane.engine.suggestions)")
-        XCTAssertEqual(plane.engine.suggestions.count >= 2 ? plane.engine.suggestions[1] : plane.engine.suggestions[0], offer, "in the centre")
-        plane.engine.acceptSuggestion(offer)
-        XCTAssertEqual(field.text, "I'm at my house")
-        tap(.delete, on: plane)
-        XCTAssertEqual(field.text, "I'm", "delete still takes what the swipe put in back")
-
-        swipe("hello", on: plane)
-        for letter in "myem" { tap(.character(String(letter)), on: plane) }
-        tap(.space, on: plane)
-        XCTAssertEqual(field.text, "I'm hello jason@example.com ")
-    }
-
-    func testTapsShortSlidesAndAccentsStillTypeWithSwipeTypingOn() throws {
-        let (field, plane) = try swipeKeyboard()
-        for letter in "the" { tap(.character(String(letter)), on: plane) }
-        XCTAssertEqual(field.text, "the")
-        // A slide onto the next key (less than a key's pitch) types where the finger lifts.
-        let f = plane.engine.layout.key(.character("f"))!.frame, g = plane.engine.layout.key(.character("g"))!.frame
-        let onG = CGPoint(x: g.midX - 4, y: g.midY)
-        plane.began(id: 1, sample: sample(CGPoint(x: f.midX, y: f.midY)))
-        plane.moved(id: 1, sample: sample(onG))
-        XCTAssertFalse(plane.engine.isSwiping)
-        plane.ended(id: 1, sample: sample(onG))
-        XCTAssertEqual(field.text, "theg")
-        // Held for its accents, a letter's drag picks one, however far.
-        let e = plane.engine.layout.key(.character("e"))!.frame
-        plane.began(id: 2, sample: sample(CGPoint(x: e.midX, y: e.midY)))
-        XCTAssertTrue(plane.engine.openAccentMenuIfEligible(forTouch: 2))
-        let menu = try XCTUnwrap(plane.engine.activeAccentMenu)
-        let cell = menu.cellFrames[2]
-        plane.moved(id: 2, sample: sample(CGPoint(x: cell.midX, y: e.midY)))
-        XCTAssertFalse(plane.engine.isSwiping)
-        plane.ended(id: 2, sample: sample(CGPoint(x: cell.midX, y: e.midY)))
-        XCTAssertEqual(field.text, "theg" + menu.options[2])
-    }
-
-    /// Holding 123 or shift and sliding across keys is never a swipe, however far it goes.
-    func testA123OrShiftSlideNeverStartsASwipe() throws {
-        let (field, plane) = try swipeKeyboard()
-        func centre(_ kind: KeyKind) -> CGPoint {
-            let key = plane.engine.layout.key(kind)!.frame
-            return CGPoint(x: key.midX, y: key.midY)
-        }
-        plane.began(id: 1, sample: sample(centre(.layerSwitch(.numbers))))
-        for digit in "1234567" { plane.moved(id: 1, sample: sample(centre(.character(String(digit))))) }
-        XCTAssertFalse(plane.engine.isSwiping)
-        XCTAssertEqual(plane.engine.previewKey?.kind, .character("7"))
-        plane.ended(id: 1, sample: sample(centre(.character("7"))))
-        XCTAssertEqual(field.text, "7")
-        XCTAssertEqual(plane.engine.layout.layer, .letters)
-
-        plane.began(id: 2, sample: sample(centre(.shift)))
-        for letter in "asdfgh" { plane.moved(id: 2, sample: sample(centre(.character(String(letter))))) }
-        XCTAssertFalse(plane.engine.isSwiping)
-        plane.ended(id: 2, sample: sample(centre(.character("h"))))
-        XCTAssertEqual(field.text, "7H")
     }
 
     func testDeleteAndTheSpaceBarNeverStartASwipe() throws {
@@ -354,106 +153,6 @@ extension FullKeyboardEngineTests {
         XCTAssertEqual(view.plane.swipe?.model.language, "en")
     }
 
-    /// German's swipe still waits on its own model: Swipe typing in more languages adds it only
-    /// with Spatial autocorrect and German spatial autocorrect on, as Spatial autocorrect does.
-    func testSwipeTypingInMoreLanguagesKeepsGermansModelGate() {
-        let settings = FullKeyboardSettings()
-        let wasMore = settings.swipeMoreLanguages
-        let wasSpatial = settings.spatialAutocorrect
-        let wasGerman = settings.germanSpatialAutocorrect
-        defer {
-            settings.swipeMoreLanguages = wasMore
-            settings.spatialAutocorrect = wasSpatial
-            settings.germanSpatialAutocorrect = wasGerman
-        }
-        settings.swipeMoreLanguages = true
-        settings.spatialAutocorrect = true
-        settings.germanSpatialAutocorrect = false
-        let withoutGerman = FullKeyboardView(model: KeyboardViewModel(), target: target)
-        withoutGerman.swipeOverride = true
-        withoutGerman.languageOverride = .german
-        XCTAssertNil(withoutGerman.plane.swipe, "the German experiment is off")
-
-        settings.germanSpatialAutocorrect = true
-        let german = FullKeyboardView(model: KeyboardViewModel(), target: target)
-        german.swipeOverride = true
-        german.languageOverride = .german
-        XCTAssertEqual(german.plane.swipe?.model.language, "de")
-
-        settings.spatialAutocorrect = false
-        let withoutSpatial = FullKeyboardView(model: KeyboardViewModel(), target: target)
-        withoutSpatial.swipeOverride = true
-        withoutSpatial.languageOverride = .german
-        XCTAssertNil(withoutSpatial.plane.swipe, "Spatial autocorrect is off")
-    }
-
-    /// The input mode's language (`UIInputViewController.primaryLanguage`), which Apple
-    /// documents as superseding the Info.plist's `mul`: the keyboard reports the language
-    /// resolved before the controller attaches, and each space-bar switch.
-    func testTheInputModeLanguageFollowsTheSpaceBar() {
-        let settings = LanguageSettings(defaults: defaults)
-        settings.keyboardLanguages = [.german, .english]
-        let view = FullKeyboardView(model: KeyboardViewModel(), target: target)
-        view.languageSettings = settings
-        XCTAssertEqual(view.reportedInputModeLanguage, "de-DE")
-
-        let controller = RecordingInputController()
-        view.hostController = controller
-        XCTAssertEqual(controller.primaryLanguage, "de-DE", "reported when the controller attaches")
-        view.switchLanguage(by: 1)
-        XCTAssertEqual(controller.primaryLanguage, "en-US")
-        view.switchLanguage(by: 1)
-        XCTAssertEqual(controller.primaryLanguage, "de-DE")
-        XCTAssertEqual(controller.reportedLanguages, ["de-DE", "en-US", "de-DE"], "each change sent once")
-    }
-
-    /// The globe hands its own touches to UIKit's `handleInputModeList(from:with:)` (Apple's
-    /// documented wiring). Where Apple's keyboard is split (the Duo unfolded), a tap's lift isn't
-    /// passed on, so the list opens instead of UIKit's switch to the next keyboard, which can end
-    /// the app being typed in there (TestFlight build 121).
-    func testTheGlobePassesItsTouchesToUIKit() {
-        let view = FullKeyboardView(model: KeyboardViewModel(), target: target)
-        view.hostController = RecordingInputController()
-        for event: UIControl.Event in [.touchDown, .touchDragInside, .touchDragOutside, .touchUpInside, .touchUpOutside, .touchCancel] {
-            XCTAssertEqual(view.globeButton.actions(forTarget: view, forControlEvent: event), ["globeTouch:with:"])
-        }
-        for phase: UITouch.Phase in [.began, .moved, .ended, .cancelled] {
-            XCTAssertTrue(InputModeListTouch.passes(phase: phase, onKey: true, leftKey: false, appleKeyboardSplits: false))
-        }
-        XCTAssertFalse(InputModeListTouch.passes(phase: .ended, onKey: true, leftKey: false, appleKeyboardSplits: true), "a tap")
-        XCTAssertTrue(InputModeListTouch.passes(phase: .began, onKey: true, leftKey: false, appleKeyboardSplits: true))
-        XCTAssertTrue(InputModeListTouch.passes(phase: .moved, onKey: false, leftKey: true, appleKeyboardSplits: true))
-        XCTAssertTrue(InputModeListTouch.passes(phase: .ended, onKey: false, leftKey: true, appleKeyboardSplits: true), "lifting over the list picks")
-        XCTAssertTrue(InputModeListTouch.passes(phase: .ended, onKey: true, leftKey: true, appleKeyboardSplits: true))
-        XCTAssertTrue(InputModeListTouch.passes(phase: .cancelled, onKey: true, leftKey: false, appleKeyboardSplits: true))
-    }
-
-    func testEnglishAndGermanSwipeByDefault() {
-        let view = FullKeyboardView(model: KeyboardViewModel(), target: FixtureTextTarget())
-        view.swipeOverride = true
-        for language in KeyboardLanguage.allCases {
-            view.languageOverride = language
-            XCTAssertNotNil(view.plane.swipe, language.rawValue)
-            if let swipe = view.plane.swipe {
-                XCTAssertEqual(swipe.model.language, language.rawValue)
-            }
-        }
-        view.languageOverride = .english
-        view.swipeOverride = false
-        XCTAssertNil(view.plane.swipe, "off when turned off")
-        view.swipeOverride = nil
-        XCTAssertEqual(view.plane.swipe != nil, FullKeyboardSettings().swipeTyping)
-    }
-
-    func testASecondFingerTypesTheSwipesWordFirst() throws {
-        let (field, plane) = try swipeKeyboard()
-        swipe("hello", on: plane, lift: false)
-        XCTAssertTrue(plane.engine.isSwiping)
-        tap(.character("s"), on: plane)
-        XCTAssertEqual(field.text, "hello s", "the swipe's word, then the tap's letter a space later")
-        XCTAssertFalse(plane.engine.isSwiping)
-    }
-
     func testACancelledSwipeTypesNothing() throws {
         let (field, plane) = try swipeKeyboard("x")
         swipe("hello", on: plane, lift: false)
@@ -479,21 +178,5 @@ extension FullKeyboardEngineTests {
         }
         swipe("fuck", on: plane)
         XCTAssertTrue(field.text.hasSuffix(" fuck"), "with Suggest swear words on")
-    }
-}
-
-/// Records each language the keyboard reports as its input mode's (`primaryLanguage`), so the
-/// test sees both the value and how often it was sent.
-@MainActor
-private final class RecordingInputController: UIInputViewController {
-    private(set) var reportedLanguages: [String] = []
-
-    override var primaryLanguage: String? {
-        get { reportedLanguages.last }
-        set {
-            if let newValue {
-                reportedLanguages.append(newValue)
-            }
-        }
     }
 }

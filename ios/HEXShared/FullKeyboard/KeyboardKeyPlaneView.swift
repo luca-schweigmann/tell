@@ -13,18 +13,43 @@ final class KeyboardKeyPlaneView: UIView {
             setNeedsDisplay()
         }
     }
-    var returnStyle = ReturnKeyStyle(.default) { didSet { if returnStyle != oldValue { setNeedsDisplay() } } }
-    var returnIsEnabled = true { didSet { if returnIsEnabled != oldValue { setNeedsDisplay() } } }
+    var returnStyle = ReturnKeyStyle(.default) {
+        didSet { if returnStyle != oldValue { invalidateKey(.returnKey) } }
+    }
+    var returnIsEnabled = true {
+        didSet { if returnIsEnabled != oldValue { invalidateKey(.returnKey) } }
+    }
     /// Drawn faintly on the space bar: the keyboard's language while it switches between two
     /// or more ("Français"), else the dictation language's name ("English", "Norsk"), with
     /// the language dictations paste in while they're translated ("Español → English").
-    var spaceLabel: String? { didSet { if spaceLabel != oldValue { setNeedsDisplay() } } }
+    var spaceLabel: String? {
+        didSet { if spaceLabel != oldValue { invalidateKey(.space) } }
+    }
     /// A key just let go whose pop-up is still up: drawn held a moment longer, with it.
-    var lingeringKind: KeyKind? { didSet { if lingeringKind != oldValue { setNeedsDisplay() } } }
+    var lingeringKind: KeyKind? {
+        didSet {
+            guard lingeringKind != oldValue else { return }
+            if let oldValue { invalidateKey(oldValue) }
+            if let lingeringKind { invalidateKey(lingeringKind) }
+        }
+    }
     /// Called on every key going down, for clicks and haptics.
     var onKeyDown: ((KeyKind) -> Void)?
     /// Called when long-press accents open.
     var onAccentMenuOpened: (() -> Void)?
+
+    private struct SymbolImageKey: Hashable {
+        let name: String
+        let pointSize: CGFloat
+        let weight: Int
+        let red: Int
+        let green: Int
+        let blue: Int
+        let alpha: Int
+    }
+    /// SF Symbol images already configured and tinted for a label, so `draw()` never builds a
+    /// new `SymbolConfiguration` and `UIImage` for every key on every frame.
+    private var symbolImageCache: [SymbolImageKey: UIImage] = [:]
 
     private var touchIDs: [ObjectIdentifier: Int] = [:]
     private var nextTouchID = 0
@@ -52,8 +77,82 @@ final class KeyboardKeyPlaneView: UIView {
     private var glyphAlpha: CGFloat = 1
     private var glyphFade: (from: CGFloat, to: CGFloat, start: CFTimeInterval)?
     private var glyphFadeLink: CADisplayLink?
-    /// Tracks uppercase and layer state for critically damped Shift & 123/ABC/#+= vertical glyph rolls.
-    private var lastKeycapsUppercase: Bool
+    /// Return style, enabled state, label, palette and linger invalidate via didSet.
+    private struct KeyDrawing: Equatable {
+        let layout: KeyboardLayout
+        let shift: ShiftStateMachine
+        let uppercase: Bool
+        let pressed: Set<KeyKind>
+        let flicks: [Int: CGFloat]
+        let tracking: Bool
+        let selecting: Bool
+        let actions: Bool
+        let swiping: Bool
+    }
+    private var lastDrawing: KeyDrawing?
+
+    @discardableResult
+    func refreshKeysIfNeeded() -> Bool {
+        let drawing = KeyDrawing(
+            layout: engine.layout, shift: engine.shift, uppercase: engine.keycapsUppercase,
+            pressed: engine.pressedKinds, flicks: engine.touches.compactMapValues(\.flick),
+            tracking: engine.isTrackpadActive, selecting: engine.isSelectionActive,
+            actions: engine.selectionActionsShown, swiping: engine.isSwiping
+        )
+        guard drawing != lastDrawing else { return false }
+        let previous = lastDrawing
+        if let previous, previous.uppercase != drawing.uppercase,
+           previous.layout.layer == drawing.layout.layer {
+            endKeyPlaneRoll()
+        }
+        lastDrawing = drawing
+        syncKeyPlaneRoll()
+        // Pressing, releasing and a flick only change the affected keycaps: dirty only their
+        // rects (the plane's full backing store used to be repainted on every key event).
+        if let previous,
+           previous.layout == drawing.layout,
+           previous.shift == drawing.shift,
+           previous.uppercase == drawing.uppercase,
+           previous.tracking == drawing.tracking,
+           previous.selecting == drawing.selecting,
+           previous.actions == drawing.actions,
+           previous.swiping == drawing.swiping {
+            var kinds = previous.pressed.symmetricDifference(drawing.pressed)
+            if previous.flicks != drawing.flicks {
+                kinds.formUnion(previous.pressed)
+                kinds.formUnion(drawing.pressed)
+            }
+            if invalidateKeys(kinds) { return true }
+        }
+        setNeedsDisplay()
+        return true
+    }
+
+    /// A key's dirty rect: its drawn frame plus the keycap shadow and antialiasing margin.
+    private static func dirtyRect(for key: KeyboardKey) -> CGRect {
+        key.frame.insetBy(dx: -3, dy: -4)
+    }
+
+    private func invalidateKey(_ kind: KeyKind) {
+        _ = invalidateKeys([kind])
+    }
+
+    /// Invalidates the union of the changed keys' rects. Returns false when none was found.
+    @discardableResult
+    private func invalidateKeys<S: Sequence>(_ kinds: S) -> Bool where S.Element == KeyKind {
+        var dirty = CGRect.null
+        var found = false
+        for kind in kinds {
+            guard let key = engine.layout.key(kind) else { continue }
+            let rect = Self.dirtyRect(for: key)
+            dirty = found ? dirty.union(rect) : rect
+            found = true
+        }
+        guard found, !dirty.isNull else { return false }
+        setNeedsDisplay(dirty)
+        return true
+    }
+
     private var lastLayer: KeyboardLayer
     private(set) var activeRoll: KeyPlaneRoll?
     private var rollLink: CADisplayLink?
@@ -74,7 +173,6 @@ final class KeyboardKeyPlaneView: UIView {
 
     init(engine: FullKeyboardEngine) {
         self.engine = engine
-        self.lastKeycapsUppercase = engine.keycapsUppercase
         self.lastLayer = engine.layout.layer
         super.init(frame: .zero)
         isOpaque = false
@@ -83,6 +181,33 @@ final class KeyboardKeyPlaneView: UIView {
         contentMode = .redraw
         isAccessibilityElement = false
     }
+
+    #if DEBUG
+    // Drawn keys have no individual views. Expose the *current* keycaps to the
+    // hardware UI test, which taps them through the ordinary plane touch path.
+    override var accessibilityElements: [Any]? {
+        get {
+            engine.layout.keys.compactMap { key -> UIAccessibilityElement? in
+                guard key.row == 3 else { return nil }
+                let name: String
+                switch key.kind {
+                case .layerSwitch(.numbers): name = "123"
+                case .layerSwitch(.letters): name = "abc"
+                case .emoji: name = "emoji"
+                case .space: name = "space"
+                default: return nil
+                }
+                let element = UIAccessibilityElement(accessibilityContainer: self)
+                element.accessibilityIdentifier = "tell.row." + name
+                element.accessibilityLabel = key.label
+                element.accessibilityTraits = .button
+                element.accessibilityFrameInContainerSpace = key.frame
+                return element
+            }
+        }
+        set { super.accessibilityElements = newValue }
+    }
+    #endif
 
     override func didMoveToWindow() {
         super.didMoveToWindow()
@@ -271,13 +396,13 @@ final class KeyboardKeyPlaneView: UIView {
                 let lit = pressed.contains(.globe)
                 context.fillKeycap(frame, fill: lit ? palette.functionHeldFill : palette.keyFill, shadow: palette.keyShadow, radius: radius)
                 guard showGlyphs() else { continue }
-                drawSymbol("globe", in: labelFrame, color: palette.keyText, pointSize: isLandscape ? 16 : 19, yOffset: isLandscape ? 0 : -1)
+                drawSymbol("globe", in: labelFrame, color: palette.keyText.withAlphaComponent(0.78), pointSize: isLandscape ? 14 : 16, yOffset: 0)
             case .emoji:
                 let lit = pressed.contains(.emoji)
                 let fill = lit ? palette.functionHeldFill : palette.keyFill
                 context.fillKeycap(frame, fill: fill, shadow: palette.keyShadow, radius: radius)
                 guard showGlyphs() else { continue }
-                drawEmojiFace(in: labelFrame, diameter: isLandscape ? 18 : 19, context: context, keyFill: fill)
+                drawEmojiFace(in: labelFrame, diameter: isLandscape ? 20 : 22, context: context, keyFill: fill)
             case .dismiss:
                 let lit = pressed.contains(.dismiss)
                 context.fillKeycap(frame, fill: lit ? palette.functionHeldFill : palette.keyFill, shadow: palette.keyShadow, radius: radius)
@@ -462,6 +587,39 @@ final class KeyboardKeyPlaneView: UIView {
         context.restoreGState()
     }
 
+    private func symbolCacheKey(
+        _ name: String,
+        color: UIColor,
+        pointSize: CGFloat,
+        weight: UIImage.SymbolWeight
+    ) -> SymbolImageKey {
+        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 1
+        if !color.getRed(&r, green: &g, blue: &b, alpha: &a) {
+            var white: CGFloat = 0
+            if color.getWhite(&white, alpha: &a) { r = white; g = white; b = white }
+        }
+        return SymbolImageKey(
+            name: name,
+            pointSize: pointSize,
+            weight: weight.rawValue,
+            red: Int((r * 255).rounded()),
+            green: Int((g * 255).rounded()),
+            blue: Int((b * 255).rounded()),
+            alpha: Int((a * 255).rounded())
+        )
+    }
+
+    private func cachedSymbolImage(_ name: String, color: UIColor, pointSize: CGFloat, weight: UIImage.SymbolWeight) -> UIImage? {
+        let key = symbolCacheKey(name, color: color, pointSize: pointSize, weight: weight)
+        if let cached = symbolImageCache[key] { return cached }
+        let config = UIImage.SymbolConfiguration(pointSize: pointSize, weight: weight)
+        guard let image = UIImage(systemName: name, withConfiguration: config)?
+            .withTintColor(color, renderingMode: .alwaysOriginal) else { return nil }
+        if symbolImageCache.count > 128 { symbolImageCache.removeAll(keepingCapacity: true) }
+        symbolImageCache[key] = image
+        return image
+    }
+
     private func drawSymbol(
         _ name: String,
         in frame: CGRect,
@@ -470,9 +628,7 @@ final class KeyboardKeyPlaneView: UIView {
         weight: UIImage.SymbolWeight = .regular,
         yOffset: CGFloat = 0
     ) {
-        let config = UIImage.SymbolConfiguration(pointSize: pointSize, weight: weight)
-        guard let image = UIImage(systemName: name, withConfiguration: config)?
-            .withTintColor(color, renderingMode: .alwaysOriginal) else { return }
+        guard let image = cachedSymbolImage(name, color: color, pointSize: pointSize, weight: weight) else { return }
         let size = image.size
         image.draw(in: CGRect(
             x: frame.midX - size.width / 2,
@@ -640,14 +796,14 @@ final class KeyboardKeyPlaneView: UIView {
         // A second finger on the trackpad: Two-thumb selection takes it, or it's ignored as
         // before (no click, no key). While its actions show, a touch only dismisses them.
         if engine.selectionActionsShown {
-            engine.touchBegan(id: id, at: sample.point)
+            engine.touchBegan(id: id, at: sample.point, time: sample.timestamp)
             return
         }
         if engine.isSelectionActive { return }
         if engine.isTrackpadActive {
             guard engine.startsTwoThumbSelection else { return }
             typingLog?.touch(.began, id: id, sample: sample, key: engine.key(at: sample.point), under: engine.layout.hitTest(sample.point))
-            engine.touchBegan(id: id, at: sample.point)
+            engine.touchBegan(id: id, at: sample.point, time: sample.timestamp)
             return
         }
         // A swipe still under way types its word before this key's letter.
@@ -661,7 +817,7 @@ final class KeyboardKeyPlaneView: UIView {
         if let log = typingLog {
             log.touch(.began, id: id, sample: sample, key: engine.key(at: sample.point), under: engine.layout.hitTest(sample.point))
         }
-        engine.touchBegan(id: id, at: sample.point)
+        engine.touchBegan(id: id, at: sample.point, time: sample.timestamp)
         if let kind = engine.touches[id]?.key.kind {
             if kind == .delete {
                 startDeleteRepeat()
@@ -687,6 +843,12 @@ final class KeyboardKeyPlaneView: UIView {
         typingLog?.touch(.moved, id: id, sample: sample, key: current, under: engine.layout.hitTest(sample.point))
         // A pulled key flicks: its hold opens no accents.
         if engine.touches[id]?.flick != nil { cancelAccentTimer(for: id) }
+        // The original timer may have expired outside the hold radius.
+        if let touch = engine.touches[id], touch.key.kind == .space, !touch.committed, !touch.isTrackpad,
+           accentHoldWork[id] == nil,
+           hypot(touch.point.x - touch.startPoint.x, touch.point.y - touch.startPoint.y) <= FullKeyboardEngine.trackpadActivationDistance {
+            armTrackpadHold(for: id)
+        }
         if current?.kind != previousKey {
             cancelAccentTimer(for: id)
             if case .character = current?.kind {
@@ -710,7 +872,7 @@ final class KeyboardKeyPlaneView: UIView {
         if engine.touches[id]?.key.kind == .delete { stopDeleteRepeat() }
         finishDeleteSwipe(for: id)
         typingLog?.touch(.ended, id: id, sample: sample, key: engine.touches[id]?.key, under: engine.layout.hitTest(sample.point))
-        engine.touchEnded(id: id, at: sample.point)
+        engine.touchEnded(id: id, at: sample.point, time: sample.timestamp)
         if let lingering { linger(lingering) }
     }
 
@@ -735,20 +897,21 @@ final class KeyboardKeyPlaneView: UIView {
             MainActor.assumeIsolated {
                 guard let self else { return }
                 self.functionLingerWork.removeValue(forKey: kind)
-                if self.lingeringFunctionKinds.remove(kind) != nil { self.setNeedsDisplay() }
+                if self.lingeringFunctionKinds.remove(kind) != nil { self.invalidateKey(kind) }
             }
         }
         functionLingerWork[kind] = work
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.functionLinger, execute: work)
-        setNeedsDisplay()
+        invalidateKey(kind)
     }
 
     private func endFunctionLingers() {
         functionLingerWork.values.forEach { $0.cancel() }
         functionLingerWork.removeAll()
         if !lingeringFunctionKinds.isEmpty {
+            let kinds = lingeringFunctionKinds
             lingeringFunctionKinds.removeAll()
-            setNeedsDisplay()
+            if !invalidateKeys(kinds) { setNeedsDisplay() }
         }
     }
 
@@ -788,35 +951,27 @@ final class KeyboardKeyPlaneView: UIView {
         glyphFadeLink = nil
     }
 
-    // MARK: - Shift & Layer Vertical Roll (U2)
+    // MARK: - Page transitions only. Shift changes the glyphs in one frame.
 
-    /// Detects Shift (`±3.5 pt`, `140 ms`, row wave) and `123 ↔ ABC ↔ #+=` (`±6 pt`, `180 ms`)
-    /// state transitions and starts a zero-allocation CoreGraphics roll via `CADisplayLink`.
-    func syncKeyPlaneRoll() {
+    private func syncKeyPlaneRoll() {
         let nextLayer = engine.layout.layer
-        let nextUpper = engine.keycapsUppercase
-        defer {
-            lastLayer = nextLayer
-            lastKeycapsUppercase = nextUpper
-        }
+        defer { lastLayer = nextLayer }
         guard !engine.layout.isNumberPad else {
             endKeyPlaneRoll()
             return
         }
         if nextLayer != lastLayer {
             let upward = KeyPlaneRoll.layerRank(nextLayer) > KeyPlaneRoll.layerRank(lastLayer)
-            startKeyPlaneRoll(.layer(upward: upward))
-        } else if nextLayer == .letters, nextUpper != lastKeycapsUppercase {
-            startKeyPlaneRoll(.shift(toUppercase: nextUpper))
+            startKeyPlaneRoll(upward: upward)
         }
     }
 
-    private func startKeyPlaneRoll(_ kind: KeyPlaneRoll.Kind) {
+    private func startKeyPlaneRoll(upward: Bool) {
         guard window != nil, !StripMotion.reduced else {
             endKeyPlaneRoll()
             return
         }
-        activeRoll = KeyPlaneRoll(kind: kind, startTime: CACurrentMediaTime())
+        activeRoll = KeyPlaneRoll(upward: upward, startTime: CACurrentMediaTime())
         if rollLink == nil {
             let link = CADisplayLink(target: KeyPlaneRollTicker(self), selector: #selector(KeyPlaneRollTicker.tick))
             link.add(to: .main, forMode: .common)
@@ -912,9 +1067,9 @@ final class KeyboardKeyPlaneView: UIView {
     private func startDeleteRepeat() {
         stopDeleteRepeat()
         deleteStartedAt = CACurrentMediaTime()
-        let timer = Timer(timeInterval: FullKeyboardEngine.repeatInterval, repeats: true) { [weak self] _ in
+        let timer = Timer(timeInterval: FullKeyboardEngine.repeatInterval, repeats: true) { [weak self] timer in
+            guard let self else { timer.invalidate(); return }
             MainActor.assumeIsolated {
-                guard let self else { return }
                 let held = CACurrentMediaTime() - self.deleteStartedAt
                 guard held >= FullKeyboardEngine.repeatDelay else { return }
                 self.engine.repeatDelete(heldFor: held)
@@ -942,7 +1097,7 @@ private final class GlyphFadeTicker: NSObject {
     }
 }
 
-/// Drives `KeyboardKeyPlaneView`'s Shift and `123 ↔ ABC ↔ #+=` glyph roll without retaining the plane.
+/// Drives `KeyboardKeyPlaneView`'s `123 ↔ ABC ↔ #+=` glyph roll without retaining the plane.
 @MainActor
 private final class KeyPlaneRollTicker: NSObject {
     weak var plane: KeyboardKeyPlaneView?
@@ -953,24 +1108,12 @@ private final class KeyPlaneRollTicker: NSObject {
     }
 }
 
-/// Critically damped vertical glyph roll for Shift (`±3.5 pt`, `140 ms`, row wave) and
-/// `123 ↔ ABC ↔ #+=` (`±6 pt`, `180 ms`, 0 ms typing latency). Pure value type so unit
-/// tests verify timing, stagger, monotonicity and `StripMotion.reduced` behaviour directly.
+/// Critically damped vertical glyph roll between keyboard pages.
 nonisolated struct KeyPlaneRoll: Equatable, Sendable {
-    enum Kind: Equatable, Sendable {
-        case shift(toUppercase: Bool)
-        case layer(upward: Bool)
-    }
-
-    static let shiftDuration: TimeInterval = 0.140
-    static let shiftTravel: CGFloat = 3.5
-    static let shiftRowStagger: TimeInterval = 0.016
-
-    static let layerDuration: TimeInterval = 0.180
-    static let layerTravel: CGFloat = 6.0
-    static let layerRowStagger: TimeInterval = 0.012
-
-    let kind: Kind
+    let duration: TimeInterval = 0.180
+    let travel: CGFloat = 6
+    let rowStagger: TimeInterval = 0.012
+    let upward: Bool
     let startTime: CFTimeInterval
 
     static func layerRank(_ layer: KeyboardLayer) -> Int {
@@ -981,34 +1124,7 @@ nonisolated struct KeyPlaneRoll: Equatable, Sendable {
         }
     }
 
-    var duration: TimeInterval {
-        switch kind {
-        case .shift: Self.shiftDuration
-        case .layer: Self.layerDuration
-        }
-    }
-
-    var travel: CGFloat {
-        switch kind {
-        case .shift: Self.shiftTravel
-        case .layer: Self.layerTravel
-        }
-    }
-
-    var rowStagger: TimeInterval {
-        switch kind {
-        case .shift: Self.shiftRowStagger
-        case .layer: Self.layerRowStagger
-        }
-    }
-
-    /// Positive rolls upward into place; negative rolls downward into place.
-    var direction: CGFloat {
-        switch kind {
-        case .shift(let toUppercase): toUppercase ? 1 : -1
-        case .layer(let upward): upward ? 1 : -1
-        }
-    }
+    var direction: CGFloat { upward ? 1 : -1 }
 
     var totalDuration: TimeInterval { duration + 2 * rowStagger }
 
@@ -1049,8 +1165,22 @@ nonisolated struct KeyPlaneRoll: Equatable, Sendable {
 @MainActor
 final class KeyCalloutView: UIView {
     var palette = FullKeyboardPalette(isDark: false)
-    private var balloon: KeyBalloon?
+    /// The pop-up on screen now, in the canvas coordinates of `canvasOrigin` (keyboard plane).
+    private(set) var balloon: KeyBalloon?
     private var label = ""
+    /// The keyboard/panel origin of the canvas coordinates `balloon` and `path(for:)` use.
+    var canvasOrigin = CGPoint.zero {
+        didSet {
+            guard canvasOrigin != oldValue else { return }
+            reposition()
+        }
+    }
+    /// The top-left of this small view's canvas window inside the canvas coordinates.
+    private var canvasOffset = CGPoint.zero
+
+    /// The shadow can reach a few points beyond the bubble; this keeps blur and offset inside
+    /// the view while staying ~14x smaller than a full-keyboard-sized overlay.
+    static let shadowOutset: CGFloat = 14
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -1065,11 +1195,45 @@ final class KeyCalloutView: UIView {
 
     func show(_ balloon: KeyBalloon?, label: String, style: KeyboardKeyPlaneView.LabelStyle? = nil) {
         let style = style ?? Self.letterStyle
-        guard balloon != self.balloon || label != self.label || style.size != labelStyle.size || style.yOffset != labelStyle.yOffset else { return }
+        let changed = balloon != self.balloon || label != self.label
+            || style.size != labelStyle.size || style.yOffset != labelStyle.yOffset
         self.balloon = balloon
         self.label = label
         labelStyle = style
-        setNeedsDisplay()
+        let frameChanged = reposition()
+        if changed || frameChanged { setNeedsDisplay() }
+    }
+
+    /// Places this view over just the bubble plus its shadow. Returns whether the frame moved.
+    @discardableResult
+    private func reposition() -> Bool {
+        guard let balloon, superview != nil else {
+            canvasOffset = .zero
+            if frame != .zero { frame = .zero; return true }
+            return false
+        }
+        let dirty = balloon.bubble.insetBy(dx: -Self.shadowOutset, dy: -Self.shadowOutset)
+        let next = CGRect(
+            x: canvasOrigin.x + dirty.minX,
+            y: canvasOrigin.y + dirty.minY,
+            width: dirty.width,
+            height: dirty.height
+        )
+        let moved = next != frame || canvasOffset != dirty.origin
+        canvasOffset = dirty.origin
+        if frame != next { frame = next }
+        return moved
+    }
+
+    /// Converts a parent (keyboard) point into the canvas coordinates the balloon uses.
+    /// The exact inverse of `pointInSuperview(forCanvasPoint:)`; also valid while no balloon shows.
+    func canvasPoint(fromParent point: CGPoint) -> CGPoint {
+        CGPoint(x: point.x - canvasOrigin.x, y: point.y - canvasOrigin.y)
+    }
+
+    /// Converts a canvas (balloon) point into the superview's coordinates.
+    func pointInSuperview(forCanvasPoint point: CGPoint) -> CGPoint {
+        CGPoint(x: canvasOrigin.x + point.x, y: canvasOrigin.y + point.y)
     }
 
     /// How long the pop-up stays after the finger lifts, as Apple's does.
@@ -1095,11 +1259,13 @@ final class KeyCalloutView: UIView {
 
     override func draw(_ rect: CGRect) {
         guard let balloon, let context = UIGraphicsGetCurrentContext() else { return }
+        context.saveGState()
+        context.translateBy(x: -canvasOffset.x, y: -canvasOffset.y)
         let path = Self.path(for: balloon)
         context.saveGState()
         context.setShadow(offset: CGSize(width: 0, height: 1), blur: 6, color: palette.bubbleShadow.cgColor)
         context.addPath(path)
-        context.setFillColor(palette.bubbleFill.cgColor)
+        context.setFillColor(palette.bubbleFill.withAlphaComponent(1).cgColor)
         context.fillPath()
         context.restoreGState()
         // The system cutout's lightening gradient only makes sense on the system look;
@@ -1131,6 +1297,7 @@ final class KeyCalloutView: UIView {
             at: CGPoint(x: balloon.bubble.midX - size.width / 2, y: balloon.bubble.midY - size.height / 2 + labelStyle.yOffset),
             withAttributes: attributes
         )
+        context.restoreGState()
     }
 
     /// The bubble: a rounded rectangle floating over the key (iOS 27), with no stem.

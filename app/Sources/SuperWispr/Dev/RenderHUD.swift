@@ -20,6 +20,28 @@ enum HUDRenderer {
     private static let dark = LinearGradient(colors: [Color(red: 0.16, green: 0.17, blue: 0.21), Color(red: 0.05, green: 0.06, blue: 0.08)],
                                              startPoint: .topLeading, endPoint: .bottomTrailing)
 
+    /// Sample the actual drawing code on a fixed 60 Hz clock, independently of VM screenshot cadence.
+    static func markMotion(in directory: URL) -> Int32 {
+        for frame in 0..<120 {
+            let time = Double(frame) / 60
+            let row = HStack(spacing: 0) {
+                ForEach([false, true], id: \.self) { dark in
+                    HStack(spacing: 56) {
+                        TellMarkCanvas(fill: min(1, max(0, (time - 0.3) / 0.12)), cold: false,
+                                       ink: .primary, size: 20)
+                            .scaleEffect(TellStateMark.breath(Float(abs(sin(time * 10))) * (time > 0.3 ? 1 : 0)))
+                        TellHitCanvas(t: max(0, time - 0.5), size: 62, ink: .primary)
+                    }
+                    .frame(width: 262, height: 134)
+                    .background(.background)
+                    .environment(\.colorScheme, dark ? .dark : .light)
+                }
+            }
+            if !png(row, to: directory.appendingPathComponent(String(format: "%03d.png", frame))) { return 1 }
+        }
+        return 0
+    }
+
     static func sampleLevels() -> [Float] {
         let half = (0..<(HUDModel.barCount / 2)).map { d -> Float in
             let x = Float(d)

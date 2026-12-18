@@ -22,6 +22,10 @@ nonisolated struct KeyboardSelfDictation {
     /// is used (older 4 GB models, many apps open), which comes back from one day to the next.
     static let recentWindow: TimeInterval = 7 * 24 * 60 * 60
     static let firstVersion = 26
+    /// Build 37 D1: how long an already-running in-keyboard transcription may keep finishing
+    /// after the keyboard hid (`KeyboardLocalDictation.requestTranscriptionFinishBuffer`), so
+    /// short/medium dictations still write their durable draft before iOS freezes the extension.
+    static let transcriptionFinishBuffer: TimeInterval = 3.0
 
     private let defaults: UserDefaults?
 

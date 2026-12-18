@@ -10,6 +10,10 @@ public final class RecordingSpool: @unchecked Sendable {
         public var lostSamples: Int
         /// Datei steht und enthält die ganze Aufnahme (nur dann darf irgendwo „gesichert“ stehen)
         public var complete: Bool { url != nil && lostSamples == 0 }
+        public init(url: URL?, lostSamples: Int) {
+            self.url = url
+            self.lostSamples = lostSamples
+        }
     }
 
     /// Höchstens so viel ungeschriebenes Audio im RAM (60 s, knapp 2 MB). Bleibt die Platte voll, wird Neues

@@ -50,7 +50,7 @@ enum UpdateCheck {
         func willInstall() { terminating = true }
         func cancel() { resume = nil; terminating = false }
         /// Nur das Update selbst wartet auf das Ende einer Aufnahme. Solange es nur aufgeschoben ist (`deferred`), kann
-        /// es Tell nicht beenden: Dann kommt das Beenden vom Nutzer oder von macOS und gilt.
+        /// es Tell nicht beenden: Dann kommt das Beenden von Luca oder macOS und gilt.
         func blockTermination(busy: Bool) -> Bool { busy && terminating }
     }
 

@@ -323,7 +323,9 @@ actor AppleSpeechTranscriber: LocalTranscribing {
                vocabulary: vocabulary,
                lingeringModels: true
            ) {
-            guard !merged.text.isEmpty else { throw TranscriberError.emptyTranscript }
+            guard !merged.text.isEmpty else {
+                throw await SpeechCheck.emptyError(TranscriberError.emptyTranscript, for: audioURL)
+            }
             return merged.text
         }
 
@@ -351,9 +353,9 @@ actor AppleSpeechTranscriber: LocalTranscribing {
 
         try await analyzer.start(inputAudioFile: audioFile, finishAfterFile: true)
 
-        let text = try await speech.finalText()
+        let text = try await speech.finalText(of: audioURL)
         guard !text.isEmpty else {
-            throw TranscriberError.emptyTranscript
+            throw await SpeechCheck.emptyError(TranscriberError.emptyTranscript, for: audioURL)
         }
         return text
     }

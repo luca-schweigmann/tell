@@ -5,6 +5,36 @@ import UIKit
 /// field change: the letter keys to read taps against, and the keys' and shift's state.
 @MainActor
 extension FullKeyboardEngine {
+    /// Static letter-key info prepared whenever the layout (or its model) changes: the letter
+    /// keys, each key's reachable neighbours and the letter codes present on the keys. Taps
+    /// then read this instead of filtering all layout keys and rebuilding sets per touch.
+    struct SpatialKeys {
+        var letterKeys: [KeyboardKey] = []
+        var neighbors: [KeyKind: [KeyboardKey]] = [:]
+        var keyedCodes: Set<UInt8> = []
+        var modelLanguage: String?
+    }
+
+    func prepareSpatialKeys() {
+        let letterKeys = layout.keys.filter { $0.character != nil && !$0.isNumberRow }
+        var neighbors: [KeyKind: [KeyboardKey]] = [:]
+        for key in letterKeys {
+            let reachFrame = key.hitFrame.insetBy(dx: -letterReach, dy: -letterReach)
+            neighbors[key.kind] = letterKeys.filter { $0.kind != key.kind && $0.hitFrame.intersects(reachFrame) }
+        }
+        var keyed = Set<UInt8>()
+        if let model = letterOdds {
+            for key in layout.keys {
+                guard let character = key.character, character.count == 1,
+                      let code = model.codes[Character(character)] else { continue }
+                keyed.insert(code)
+            }
+        }
+        spatialKeys = SpatialKeys(
+            letterKeys: letterKeys, neighbors: neighbors, keyedCodes: keyed, modelLanguage: letterOdds?.language
+        )
+    }
+
     /// The letter keys Spatial autocorrect scores taps against: this layout's, moved by
     /// `tapOffsets`; with Adaptive touch on, by its personal centres instead (none while it
     /// has too little evidence), with the others beside them as the baseline no correction
@@ -94,15 +124,17 @@ extension FullKeyboardEngine {
               field.takesWords, autocorrect.isEnabled, target.autocorrectionType != .no,
               shift.state != .locked, model.language == language.rawValue else { return key }
         let reach = letterReach
-        let near = layout.keys.filter {
-            $0.character != nil && !$0.isNumberRow && $0.kind != key.kind && Self.distance(from: point, to: $0.hitFrame) < reach
+        let near = (spatialKeys.neighbors[key.kind] ?? []).filter {
+            Self.distance(from: point, to: $0.hitFrame) < reach
         }
         guard !near.isEmpty, let continuations = continuationMass(model) else { return key }
         // An accented letter without a key of its own is typed from its base letter's (é from e).
         var mass = [Double](repeating: 0, count: continuations.count)
-        let keyed = Set(layout.keys.compactMap { key in
-            key.character.flatMap { $0.count == 1 ? model.codes[Character($0)] : nil }
-        })
+        let keyed = spatialKeys.modelLanguage == model.language
+            ? spatialKeys.keyedCodes
+            : Set(layout.keys.compactMap { key in
+                key.character.flatMap { $0.count == 1 ? model.codes[Character($0)] : nil }
+            })
         for (code, m) in continuations.enumerated() where m > 0 {
             mass[keyed.contains(UInt8(code)) ? code : Int(model.baseCodes[code])] += m
         }

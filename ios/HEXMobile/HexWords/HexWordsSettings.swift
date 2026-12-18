@@ -1,11 +1,9 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// Custom vocabulary's own rows: Word replacements and Words file while it's on, and the last
-/// import's Undo while there is one. Words as Android's.
+/// The last rows of the Wörter tab: the Words file, Word replacements for whoever has some
+/// („gehört als“ does the same for a word), and the last import's Undo while there is one.
 struct HexWordsRows: View {
-    let isOn: Bool
-
     @State private var count = WordReplacementsSettings().entries.count
     @State private var canUndo = HexWordsImport().availableUndo != nil
     @State private var showsReplacements = false
@@ -13,14 +11,10 @@ struct HexWordsRows: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if isOn {
+            row(String(localized: "Share or import words"), String(localized: "Back up your list or bring one over from another device")) { showsFile = true }
+            if count > 0 {
                 SettingsDivider()
-                row(
-                    String(localized: "Word replacements"),
-                    count == 0 ? String(localized: "Words Tell hears, and what to write instead") : HexWordsReviewSheet.replacements(count)
-                ) { showsReplacements = true }
-                SettingsDivider()
-                row(String(localized: "Words file"), String(localized: "Open, share or save your words")) { showsFile = true }
+                row(String(localized: "Word replacements"), HexWordsReviewSheet.replacements(count)) { showsReplacements = true }
             }
             if canUndo {
                 SettingsDivider()
@@ -31,7 +25,7 @@ struct HexWordsRows: View {
             SettingsPageScaffold(title: "Word replacements") { WordReplacementsPage() }
         }
         .navigationDestination(isPresented: $showsFile) {
-            SettingsPageScaffold(title: "Words file") { WordsFilePage() }
+            SettingsPageScaffold(title: "Share or import words") { WordsFilePage() }
         }
         .onAppear(perform: reload)
         .onChange(of: showsReplacements) { _, _ in reload() }

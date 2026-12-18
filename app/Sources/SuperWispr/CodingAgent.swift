@@ -56,10 +56,12 @@ enum CodingAgentDelivery {
         case notFrontmost(String)
         case clipboardOnly(String)
         case clipboardChanged
-        case imageOnly(String)
+        /// Der Text steht im Composer, die Dateien nicht mehr (Fokus weg, App gewechselt)
+        case textOnly(String)
     }
 
-    enum Clip: Equatable { case image, text, appShot }
+    /// `files` = was beim zweiten Einfügen ankommt, `appShot` = was danach liegen bleibt
+    enum Clip: Equatable { case text, files, appShot }
 
     /// Seiteneffekte für den Headless-Selftest.
     struct Effects<Focus: Equatable> {
@@ -71,13 +73,18 @@ enum CodingAgentDelivery {
         var focusComposer: () -> Focus?
         var changeCount: () -> Int
         var write: (Clip) -> Int
+        /// Inhalt des Composers, um das Einfügen zu bestätigen; nil = nicht lesbar
+        var composerText: () -> String? = { nil }
+        /// Wartet, bis die Dateien fertig sind. Läuft erst, wenn der Text schon steht. false = keine Dateien.
+        var filesReady: () async -> Bool = { true }
     }
 
     static let frontmostTimeout = 0.8
     static let settle = 0.08        // Composer bekommt nach dem Aktivieren den Fokus zurück
     static let focusSettle = 0.06   // nach dem Fokussieren, bevor erneut geprüft wird
-    static let imageSettle = 0.18   // Bild-Anhang landet im Composer, bevor der Text kommt
-    static let textSettle = 0.10    // Text ist eingefügt, bevor die volle Zwischenablage zurückkommt
+    static let textTimeout = 0.18   // so lange höchstens auf den sichtbaren Text warten, bevor die Dateien folgen
+    static let poll = 0.01
+    static let fileSettle = 0.25    // Electron liest ⌘V verzögert: erst danach kommt die volle Zwischenablage zurück
 
     /// Generische Terminal-Emulatoren (über `ModeTable.terminals` hinaus auch Herdr)
     static let extraTerminals: Set<String> = ["dev.herdr.app", "dev.warp.warp", "dev.warp.warp-preview", "net.kovidgoyal.kitty",
@@ -89,7 +96,8 @@ enum CodingAgentDelivery {
         ModeTable.isTerminal(bundleID) || extraTerminals.contains(bundleID.lowercased())
     }
 
-    /// Electron-Composer hängen bei Bild + Text häufig nur das PNG an. Zwei Pastes senden erst das Bild, dann den Text.
+    /// Electron-Composer nehmen bei Bild + Text nur die Dateien. Darum zwei Schritte: erst der Text (er wartet nie auf
+    /// Bilder), dann die Dateien. Statt fester Pausen zählt, dass der Text im Composer steht.
     static func deliver<Focus: Equatable>(to bundleID: String?, hasImage: Bool = false, clipboardCount: Int,
                                          effects: Effects<Focus>) async -> Outcome {
         guard let id = bundleID, let name = CodingAgentTracker.name(id) else { return .noAgent }
@@ -132,31 +140,46 @@ enum CodingAgentDelivery {
             return .pasted(name)
         }
 
-        ownedCount = effects.write(.image)
-        defer {
-            if ownsClipboard() { _ = effects.write(.appShot) }
-        }
-        guard canPaste() else { return fallback() }
-        effects.paste()
-
-        await effects.sleep(imageSettle)
-        guard canPaste() else { return .imageOnly(name) }
         ownedCount = effects.write(.text)
-        guard canPaste() else { return .imageOnly(name) }
+        defer { if ownsClipboard() { _ = effects.write(.appShot) } }
+        guard canPaste() else { return fallback() }
+        let before = effects.composerText()
         effects.paste()
-
-        await effects.sleep(textSettle)
+        var waited = 0.0
+        while waited < textTimeout, before == nil || effects.composerText() == before {
+            await effects.sleep(poll)
+            waited += poll
+        }
+        guard await effects.filesReady() else { return .pasted(name) }
+        guard canPaste() else { return ownsClipboard() ? .textOnly(name) : .clipboardChanged }
+        ownedCount = effects.write(.files)
+        guard canPaste() else { return .textOnly(name) }
+        effects.paste()
+        await effects.sleep(fileSettle)
         return .pasted(name)
     }
 
+    /// Videos: Text und ein Bild
     static func deliver(to bundleID: String?, text: String, pngData: Data?, clipboardCount: Int) async -> Outcome {
         guard let bundleID, let app = runningApp(bundleID) else { return .noAgent }
-        let pid = app.processIdentifier
         let pb = NSPasteboard.general
-        let effects = Effects(
+        let fx = effects(app) { clip in
+            switch clip {
+            case .text: Paster.write(text, to: pb, transient: true)
+            case .files: Paster.writeImage(pngData ?? Data(), to: pb, transient: true)
+            case .appShot: Paster.writeAppShot(text: text, pngData: pngData, to: pb, transient: false)
+            }
+        }
+        return await deliver(to: bundleID, hasImage: pngData?.isEmpty == false, clipboardCount: clipboardCount, effects: fx)
+    }
+
+    /// Echte Seiteneffekte für eine laufende App
+    static func effects(_ app: NSRunningApplication, write: @escaping (Clip) -> Int) -> Effects<ComposerAX.Focus> {
+        let pid = app.processIdentifier, bundleID = app.bundleIdentifier?.lowercased()
+        return Effects(
             isFrontmost: {
                 guard !app.isTerminated, let front = NSWorkspace.shared.frontmostApplication else { return false }
-                return front.processIdentifier == pid && front.bundleIdentifier?.lowercased() == bundleID.lowercased()
+                return front.processIdentifier == pid && front.bundleIdentifier?.lowercased() == bundleID
             },
             activate: {
                 app.activate()
@@ -170,16 +193,9 @@ enum CodingAgentDelivery {
             sleep: { seconds in try? await Task.sleep(for: .seconds(seconds)) },
             focusedComposer: { ComposerAX.focusedComposer(pid: pid) },
             focusComposer: { ComposerAX.focusMainComposer(pid: pid) },
-            changeCount: { pb.changeCount },
-            write: { clip in
-                switch clip {
-                case .image: Paster.writeImage(pngData ?? Data(), to: pb, transient: true)
-                case .text: Paster.write(text, to: pb, transient: true)
-                case .appShot: Paster.writeAppShot(text: text, pngData: pngData, to: pb, transient: false)
-                }
-            })
-        return await deliver(to: bundleID, hasImage: pngData?.isEmpty == false, clipboardCount: clipboardCount,
-                             effects: effects)
+            changeCount: { NSPasteboard.general.changeCount },
+            write: write,
+            composerText: { ComposerAX.focusedComposer(pid: pid).flatMap { ContextCapture.value(of: $0.element) } })
     }
 
     static func runningApp(_ bundleID: String) -> NSRunningApplication? {

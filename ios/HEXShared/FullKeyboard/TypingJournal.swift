@@ -20,7 +20,7 @@ struct TypingJournalSettings {
 
     private let defaults: UserDefaults?
 
-    init(defaults: UserDefaults? = UserDefaults(suiteName: KeyboardBridge.appGroup)) {
+    init(defaults: UserDefaults? = FullKeyboardSettings.sharedGroupDefaults) {
         self.defaults = defaults
     }
 

@@ -33,6 +33,10 @@ nonisolated struct KeyboardCaptureWatch: Equatable, Sendable {
 
     private(set) var lastAudio: TimeInterval
     private(set) var interruptedSince: TimeInterval?
+    /// Another sound (a player, a call, an alarm) took iOS's audio session at least once during
+    /// this capture. Such a capture never keeps the microphone open afterwards
+    /// (`KeyboardMicHold.Conditions.interrupted`): the player that took it may still be playing.
+    private(set) var wasInterrupted = false
 
     init(startedAt: TimeInterval) {
         lastAudio = startedAt
@@ -46,6 +50,7 @@ nonisolated struct KeyboardCaptureWatch: Equatable, Sendable {
         if state.isInterrupted {
             guard interruptedSince == nil else { return nil }
             interruptedSince = time
+            wasInterrupted = true
             return .interrupted
         }
         guard let since = interruptedSince else { return nil }
@@ -129,6 +134,16 @@ nonisolated enum KeyboardLocalCapturePhase: Equatable, Sendable {
         }
     }
 
+    /// Its level meter moves (armed, starting, recording): the keyboard reads it at 30 Hz.
+    /// Transcribing has none to show, and its end refreshes the keyboard at once
+    /// (`onPhaseChange`), so a 30 Hz poll then only takes the main thread from the transcription.
+    var showsLevels: Bool {
+        switch self {
+        case .armed, .starting, .recording: true
+        case .idle, .transcribing, .finished, .failed: false
+        }
+    }
+
     var visibleStage: VisibleStage {
         switch self {
         case .idle, .armed: .idle
@@ -193,5 +208,32 @@ nonisolated enum KeyboardLocalCapturePhase: Equatable, Sendable {
             // `isWarmAvailable` stays false while `statusSlot` still shows the message.
             return KeyboardSnapshot(state: .failed, heartbeat: 0, expiresAt: 0, message: message, messageAt: now)
         }
+    }
+}
+
+/// Where the time from Done or the lifted finger to the inserted text went, for the probe
+/// log's "inserted … ms after release": the page's stop (last buffer drained, file closed), the
+/// transcription with its steps and the stored text, then the keyboard putting it in.
+nonisolated struct KeyboardReleaseTiming: Equatable, Sendable {
+    let jobID: String
+    let releasedAt: TimeInterval
+    /// The page confirmed the stop and the recording's file was closed.
+    var stoppedAt: TimeInterval?
+    /// The text was ready and stored, just before the keyboard was told.
+    var textAt: TimeInterval?
+
+    init(jobID: String, releasedAt: TimeInterval) {
+        self.jobID = jobID
+        self.releasedAt = releasedAt
+    }
+
+    /// Keeps its prefix, `inserted N ms after release`, which the QA tail reads.
+    func line(insertedAt: TimeInterval, characters: Int) -> String {
+        func ms(_ from: TimeInterval?, _ to: TimeInterval?) -> String {
+            guard let from, let to else { return "?" }
+            return "\(Int(((to - from) * 1000).rounded()))"
+        }
+        return "inserted \(ms(releasedAt, insertedAt)) ms after release (\(characters) chars;"
+            + " stop \(ms(releasedAt, stoppedAt)), text \(ms(stoppedAt, textAt)), insert \(ms(textAt, insertedAt)) ms)"
     }
 }

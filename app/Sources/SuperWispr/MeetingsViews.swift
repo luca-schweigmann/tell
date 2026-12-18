@@ -17,7 +17,7 @@ extension SpeakerRole {
     var label: String {
         switch self {
         case .me: "Du"
-        case .them: "Call"
+        case .them: "Gegenüber"
         case .room: "Raum"
         }
     }
@@ -64,48 +64,64 @@ struct MeetingListView: View {
     @ObservedObject var meetings: MeetingsController
     @ObservedObject var calendar: LocalCalendarMonitor
 
+    @ViewBuilder private var calendarButton: some View {
+        let button = Button { Task { await calendar.requestAccess() } } label: {
+            Image(systemName: "calendar.badge.plus")
+        }
+        if #available(macOS 26, *) {
+            button.buttonStyle(.glass)
+                .buttonBorderShape(.circle)
+                .controlSize(.extraLarge)
+        } else {
+            button.font(DS.Clip.caption).buttonStyle(MeetingQuietButtonStyle())
+        }
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             PageHeader(title: MainSection.meetings.title) {
                 HStack(spacing: DS.Clip.gap) {
                     // einmalig, bis entschieden: erst dieser Klick zeigt den Kalender-Dialog von macOS
                     if calendar.access == .undecided {
-                        Button { Task { await calendar.requestAccess() } } label: {
-                            Image(systemName: "calendar.badge.plus").font(DS.Clip.caption)
-                        }
-                        .buttonStyle(MeetingQuietButtonStyle())
-                        .help("Termine aus deinem Kalender eine Minute vorher vorschlagen. Liest nur auf diesem Mac, startet nie von selbst.")
-                        .accessibilityLabel("Termine vorschlagen")
+                        calendarButton
+                            .help("Termine aus deinem Kalender eine Minute vorher vorschlagen. Liest nur auf diesem Mac, startet nie von selbst.")
+                            .accessibilityLabel("Termine vorschlagen")
                     }
-                    Button(meetings.isRecording ? "Zum Meeting" : "Neues Meeting") { meetings.newMeetingOrDraft() }
-                        .buttonStyle(TellPrimaryButtonStyle())
-                        .fixedSize()
-                        .keyboardShortcut("n", modifiers: .command)
+                    PagePrimaryAction(title: meetings.isRecording ? "Zum Meeting" : "Neues Meeting") {
+                        meetings.newMeetingOrDraft()
+                    }
+                    .fixedSize()
+                    .keyboardShortcut("n", modifiers: .command)
                 }
             }
-            ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
-                    if let s = meetings.suggestion {
-                        CallSuggestionCard(suggestion: s, start: meetings.startFromSuggestion, dismiss: meetings.dismissSuggestion)
-                    }
-                    if !meetings.searchQuery.trimmingCharacters(in: .whitespaces).isEmpty {
-                        MeetingSearchResults(meetings: meetings)
-                    } else if meetings.archive.isEmpty {
-                        MeetingsEmptyState()
-                    } else {
-                        MeetingListSection(title: "Letzte Meetings") {
-                            ForEach(Array(meetings.archive.enumerated()), id: \.element.id) { i, m in
-                                if i > 0 { TellDivider() }
-                                MeetingRow(meeting: m, open: { meetings.open(m) }, delete: { meetings.delete(m) })
+            let searching = !meetings.searchQuery.trimmingCharacters(in: .whitespaces).isEmpty
+            if !searching && meetings.archive.isEmpty && meetings.suggestion == nil {
+                MeetingsEmptyState()
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 18) {
+                        if let s = meetings.suggestion {
+                            CallSuggestionCard(suggestion: s, start: meetings.startFromSuggestion, dismiss: meetings.dismissSuggestion)
+                        }
+                        if searching {
+                            MeetingSearchResults(meetings: meetings)
+                        } else if meetings.archive.isEmpty {
+                            MeetingsEmptyState()
+                        } else {
+                            MeetingListSection(title: "Letzte Meetings") {
+                                ForEach(Array(meetings.archive.enumerated()), id: \.element.id) { i, m in
+                                    if i > 0 { TellDivider() }
+                                    MeetingRow(meeting: m, open: { meetings.open(m) }, delete: { meetings.delete(m) })
+                                }
                             }
                         }
                     }
+                    .frame(maxWidth: DS.contentMaxWidth + 2 * DS.rowInset, alignment: .leading)
+                    .padding(.horizontal, DS.pageHorizontal - DS.rowInset)   // Text steht unter dem Titel, nur die Hinterlegung ragt hinaus
+                    .padding(.top, 2)
+                    .padding(.bottom, 20)
+                    .frame(maxWidth: .infinity)
                 }
-                .frame(maxWidth: DS.contentMaxWidth + 2 * DS.rowInset, alignment: .leading)
-                .padding(.horizontal, DS.pageHorizontal - DS.rowInset)   // Text steht unter dem Titel, nur die Hinterlegung ragt hinaus
-                .padding(.top, 2)
-                .padding(.bottom, 20)
-                .frame(maxWidth: .infinity)
             }
         }
         .task { meetings.reloadArchive() }
@@ -132,14 +148,18 @@ struct MeetingListSection<Content: View>: View {
 /// Treffer der Suche: Meeting, Stelle (Zeit, Sprecher) und wörtliches Zitat mit hervorgehobenem Suchwort.
 struct MeetingSearchResults: View {
     @ObservedObject var meetings: MeetingsController
+    static let emptyTitle = "Keine Treffer"
+    static let emptyHint = "Prüfe die Schreibweise oder versuche ein anderes Wort. Tell sucht in Titeln, Notizen, wichtigen Momenten und Transkripten."
 
     var body: some View {
         let r = meetings.searchResult
         if r.hits.isEmpty {
-            VStack(spacing: 6) {
-                Text("Nichts gefunden").font(.system(size: 14, weight: .semibold))
-                Text("Tell sucht in Titeln, Notizen, wichtigen Momenten und Transkripten.")
+            VStack(spacing: DS.Clip.tight) {
+                Text(Self.emptyTitle).font(.system(size: 14, weight: .semibold))
+                Text(Self.emptyHint)
                     .font(.system(size: 12.5)).foregroundStyle(DS.detail)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             .frame(maxWidth: .infinity)
             .padding(.top, 70)
@@ -223,19 +243,15 @@ struct SearchHitRow: View {
 }
 
 struct MeetingsEmptyState: View {
+    static let copy = "Dein erstes Meeting. Nimm ein Gespräch auf und finde später jede wichtige Stelle wieder."
+
     var body: some View {
-        VStack(spacing: 8) {
-            Image(systemName: "person.2")
-                .font(.system(size: 26, weight: .light))
-                .foregroundStyle(DS.detail)
-                .padding(.bottom, 4)
-            Text("Noch keine Meetings").font(.system(size: 14, weight: .semibold))
-            Text("Mit „Neues Meeting“ öffnest du deine Notizen. Du entscheidest, wann Tell mitschreibt.")
-                .font(.system(size: 12.5))
-                .foregroundStyle(DS.detail)
+        ContentUnavailableView {
+            Label("Noch keine Meetings", systemImage: "person.2")
+        } description: {
+            Text(Self.copy)
         }
-        .frame(maxWidth: .infinity)
-        .padding(.top, 90)
+        .frame(maxHeight: .infinity)
     }
 }
 

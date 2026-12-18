@@ -126,47 +126,113 @@ public struct PauseCutter: Sendable {
 
     static let frame = 160   // 10 ms
 
+    /// RMS eines einzelnen 10-ms-Frames (`PauseCutter.frame` Samples ab `offset`).
+    static func rmsOfFrame(_ samples: UnsafeBufferPointer<Int16>, offset: Int) -> Float {
+        var acc: Float = 0
+        for i in offset..<(offset + frame) {
+            let v = Float(samples[i]) / 32_768
+            acc += v * v
+        }
+        return (acc / Float(frame)).squareRoot()
+    }
+
     func frameRMS(_ s: [Int16]) -> [Float] {
         let frames = s.count / Self.frame
         var out = [Float](repeating: 0, count: frames)
         s.withUnsafeBufferPointer { p in
             for f in 0..<frames {
-                var acc: Float = 0
-                for i in (f * Self.frame)..<((f + 1) * Self.frame) { let v = Float(p[i]) / 32_768; acc += v * v }
-                out[f] = (acc / Float(Self.frame)).squareRoot()
+                out[f] = Self.rmsOfFrame(p, offset: f * Self.frame)
             }
         }
         return out
+    }
+
+    /// Schnittindex (Samples ab Anfang) aus vorberechneten 10-ms-Frame-RMS-Werten (O(Frames), ohne Sample-Scan
+    /// und ohne `[Float]`-Allokation). Semantisch identisch zu `cut(_ samples: [Int16])`.
+    public func cut(frameCount: Int, rmsAt: (Int) -> Float) -> Int? {
+        let fps = rate / Self.frame
+        let minF = Int(minChunk * Double(fps)), maxF = Int(maxChunk * Double(fps)), pauseF = max(1, Int(pause * Double(fps)))
+        guard frameCount >= minF + pauseF else { return nil }
+        // erste Pause nach minChunk: Schnitt in ihrer Mitte
+        var run = 0
+        for f in minF..<min(frameCount, maxF) {
+            run = rmsAt(f) < quietRMS ? run + 1 : 0
+            if run >= pauseF { return (f - pauseF / 2) * Self.frame }
+        }
+        guard frameCount >= maxF else { return nil }
+        // keine Pause: leisester 120-ms-Moment in den letzten 3 s vor maxChunk
+        let win = 12
+        let searchStart = max(minF, maxF - 3 * fps)
+        let searchEnd = maxF - win
+        guard searchStart <= searchEnd else { return maxF * Self.frame }
+        var best = searchEnd, bestE = Float.greatestFiniteMagnitude
+        for f in searchStart...searchEnd {
+            var e: Float = 0
+            for k in f..<(f + win) { e += rmsAt(k) }
+            if e < bestE { bestE = e; best = f }
+        }
+        return (best + win / 2) * Self.frame
+    }
+
+    /// Schnittindex (Samples ab Anfang) aus einem vorberechneten Frame-RMS-Array.
+    public func cut(frameRMS rms: [Float]) -> Int? {
+        cut(frameCount: rms.count) { rms[$0] }
     }
 
     /// Schnittindex (Samples ab Anfang) oder nil = weiter sammeln.
     public func cut(_ s: [Int16]) -> Int? {
         let fps = rate / Self.frame
         let minF = Int(minChunk * Double(fps)), maxF = Int(maxChunk * Double(fps)), pauseF = max(1, Int(pause * Double(fps)))
-        let rms = frameRMS(s)
-        guard rms.count >= minF + pauseF else { return nil }
-        // erste Pause nach minChunk: Schnitt in ihrer Mitte
-        var run = 0
-        for f in minF..<min(rms.count, maxF) {
-            run = rms[f] < quietRMS ? run + 1 : 0
-            if run >= pauseF { return (f - pauseF / 2) * Self.frame }
+        let frameCount = s.count / Self.frame
+        guard frameCount >= minF + pauseF else { return nil }
+        return s.withUnsafeBufferPointer { buf in
+            let upper = min(frameCount, maxF)
+            var run = 0
+            for f in minF..<upper {
+                run = Self.rmsOfFrame(buf, offset: f * Self.frame) < quietRMS ? run + 1 : 0
+                if run >= pauseF { return (f - pauseF / 2) * Self.frame }
+            }
+            guard frameCount >= maxF else { return nil }
+            let win = 12
+            let searchStart = max(minF, maxF - 3 * fps)
+            let searchEnd = maxF - win
+            guard searchStart <= searchEnd else { return maxF * Self.frame }
+            var tailRMS = [Float](repeating: 0, count: maxF - searchStart)
+            for f in searchStart..<maxF {
+                tailRMS[f - searchStart] = Self.rmsOfFrame(buf, offset: f * Self.frame)
+            }
+            var best = searchEnd, bestE = Float.greatestFiniteMagnitude
+            for f in searchStart...searchEnd {
+                var e: Float = 0
+                for k in f..<(f + win) { e += tailRMS[k - searchStart] }
+                if e < bestE { bestE = e; best = f }
+            }
+            return (best + win / 2) * Self.frame
         }
-        guard rms.count >= maxF else { return nil }
-        // keine Pause: leisester 120-ms-Moment in den letzten 3 s vor maxChunk
-        let win = 12
-        var best = maxF - win, bestE = Float.greatestFiniteMagnitude
-        for f in max(minF, maxF - 3 * fps)...(maxF - win) {
-            let e = rms[f..<(f + win)].reduce(0, +)
-            if e < bestE { bestE = e; best = f }
-        }
-        return (best + win / 2) * Self.frame
     }
 
     /// Nur Stille (Raumrauschen): gar nicht erst erkennen lassen.
     public func isSilent(_ s: [Int16]) -> Bool {
-        let rms = frameRMS(s)
-        let loud = rms.filter { $0 >= quietRMS * 2 }.count
-        return Double(loud) / Double(max(1, rms.count)) < 0.03
+        let frames = s.count / Self.frame
+        guard frames > 0 else { return true }
+        let threshold = quietRMS * 2
+        let loud = s.withUnsafeBufferPointer { buf in
+            var count = 0
+            for f in 0..<frames where Self.rmsOfFrame(buf, offset: f * Self.frame) >= threshold {
+                count += 1
+            }
+            return count
+        }
+        return Double(loud) / Double(frames) < 0.03
+    }
+
+    /// Stille-Erkennung direkt auf vorberechneten Frame-RMS-Werten.
+    public func isSilent(frameCount: Int, rmsAt: (Int) -> Float) -> Bool {
+        guard frameCount > 0 else { return true }
+        let threshold = quietRMS * 2
+        var loud = 0
+        for f in 0..<frameCount where rmsAt(f) >= threshold { loud += 1 }
+        return Double(loud) / Double(frameCount) < 0.03
     }
 }
 

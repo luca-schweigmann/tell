@@ -36,12 +36,21 @@ final class LiveFieldTyping {
     }
 
     /// Words typed in an earlier keyboard that hid before the dictation went in, resumed while
-    /// the text before the cursor still ends with them, for `takeBack`.
+    /// the text before the cursor still ends with them, for `takeBack`. A host that reports only
+    /// the end of a long field may show just a suffix of the words: they still end the field,
+    /// and the context before them is read afresh once they are taken back.
     init?(resuming typed: String, in target: KeyboardTextTarget) {
-        guard !typed.isEmpty, (target.selectedText ?? "").isEmpty, let before = target.documentContextBeforeInput,
-              SmartPunctuation.plain(before).hasSuffix(SmartPunctuation.plain(typed)) else { return nil }
+        guard !typed.isEmpty, (target.selectedText ?? "").isEmpty, let before = target.documentContextBeforeInput else { return nil }
+        let plainBefore = SmartPunctuation.plain(before)
+        let plainTyped = SmartPunctuation.plain(typed)
+        if plainBefore.hasSuffix(plainTyped) {
+            base = String(before.dropLast(typed.count))
+        } else if !before.isEmpty, plainTyped.hasSuffix(plainBefore) {
+            base = nil
+        } else {
+            return nil
+        }
         self.target = target
-        base = String(before.dropLast(typed.count))
         self.typed = typed
     }
 
@@ -66,7 +75,7 @@ final class LiveFieldTyping {
         while same < min(old.count, new.count), old[same] == new[same] { same += 1 }
         let remove = old.count - same
         guard remove > 0 || same < new.count else { return }
-        guard fieldEndsWithTyped(removing: remove) else {
+        guard fieldEndsWithTyped() else {
             stopped = true
             return
         }
@@ -81,7 +90,7 @@ final class LiveFieldTyping {
     func takeBack() -> Bool {
         defer { stopped = true }
         guard !typed.isEmpty else { return true }
-        guard !stopped, fieldEndsWithTyped(removing: typed.count) else { return false }
+        guard fieldEndsWithTyped() else { return false }
         for _ in typed { target.deleteBackward() }
         typed = ""
         return true
@@ -90,8 +99,12 @@ final class LiveFieldTyping {
     /// Whether the text before the cursor still ends with what it typed (quotes as a host's
     /// smart punctuation leaves them), nothing selected. A host that shows only the end of a
     /// long dictation passes when all it shows is the end of what was typed, and holds every
-    /// character to remove. Before anything is typed, the text must be as it was.
-    private func fieldEndsWithTyped(removing remove: Int) -> Bool {
+    /// character to remove. UIKit truncates `documentContextBeforeInput` to a suffix of a long
+    /// field (often 150–400 characters, and at line breaks), so the reported text can be
+    /// shorter than `typed`: its being a non-empty suffix of what we typed is enough evidence
+    /// that the whole of `typed` still ends the field. Before anything is typed, the text must
+    /// be as it was.
+    private func fieldEndsWithTyped() -> Bool {
         guard (target.selectedText ?? "").isEmpty else { return false }
         let reported = target.documentContextBeforeInput
         let before = SmartPunctuation.plain(reported ?? "")
@@ -99,6 +112,6 @@ final class LiveFieldTyping {
         guard reported != nil else { return false }
         let mine = SmartPunctuation.plain(typed)
         if before.hasSuffix(mine) { return true }
-        return !before.isEmpty && mine.hasSuffix(before) && before.count >= remove
+        return !before.isEmpty && mine.hasSuffix(before)
     }
 }

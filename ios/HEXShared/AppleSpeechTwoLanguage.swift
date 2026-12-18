@@ -120,8 +120,10 @@ nonisolated enum AppleSpeechTwoLanguage {
             }
         }
 
-        async let primaryReading = reading(of: primaryTranscriber)
-        async let secondaryReading = reading(of: secondaryStarted ? secondaryTranscriber : nil)
+        async let primaryReading = reading(of: primaryTranscriber, locale: pair.primary, audioURL: audioURL)
+        async let secondaryReading = reading(
+            of: secondaryStarted ? secondaryTranscriber : nil, locale: pair.secondary, audioURL: audioURL
+        )
 
         let primary: Reading
         do {
@@ -234,15 +236,22 @@ nonisolated enum AppleSpeechTwoLanguage {
         try? await analyzer.setContext(context)
     }
 
-    /// Final results' text and words; a transcriber that didn't start has no reading.
-    private static func reading(of transcriber: SpeechTranscriber?) async throws -> Reading {
+    /// Final results' text and words, without words the model made up for the recording's noise;
+    /// a transcriber that didn't start has no reading.
+    private static func reading(of transcriber: SpeechTranscriber?, locale: Locale, audioURL: URL) async throws -> Reading {
         guard let transcriber else { return Reading() }
         var reading = Reading()
         for try await result in transcriber.results where result.isFinal {
             reading.text += String(result.text.characters)
             reading.words += words(in: result.text)
         }
-        reading.text = reading.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let heard = AppleSpeechModule.withoutInvented(reading.words, locale: locale, audioURL: audioURL)
+        if heard.count < reading.words.count {
+            reading.words = Array(heard)
+            reading.text = reading.words.map(\.text).joined()
+        }
+        reading.text = await SpeechCheck.heard(reading.text.trimmingCharacters(in: .whitespacesAndNewlines), in: audioURL)
+        if reading.text.isEmpty { reading.words = [] }
         return reading
     }
 

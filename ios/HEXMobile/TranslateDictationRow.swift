@@ -59,7 +59,7 @@ struct TranslateDictationRow: View {
                     Text("Translate what I say")
                         .font(.body)
                         .foregroundStyle(HexTheme.textBase)
-                    Text("Speak one language, insert another")
+                    Text("Your text goes in already translated")
                         .font(.footnote)
                         .foregroundStyle(HexTheme.textMuted)
                 }
@@ -67,11 +67,12 @@ struct TranslateDictationRow: View {
             .tint(HexTheme.success)
 
             if enabled {
-                HStack {
+                SettingsAdaptiveRow(stacksFrom: .accessibility1) {
+                    // A live choice reads in the row's own ink, not greyed out like a disabled one.
                     Text("Translate to")
-                        .font(.subheadline)
-                        .foregroundStyle(HexTheme.textMuted)
-                    Spacer()
+                        .font(.body)
+                        .foregroundStyle(HexTheme.textBase)
+                } control: {
                     Menu {
                         ForEach(languages, id: \.minimalIdentifier) { language in
                             Button {

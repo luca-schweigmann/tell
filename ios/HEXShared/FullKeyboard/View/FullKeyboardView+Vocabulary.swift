@@ -26,7 +26,8 @@ extension FullKeyboardView {
         return KeyboardStripNotice(
             title: "“\(word)”",
             detail: String(localized: "Never autocorrected"),
-            button: String(localized: "Add to vocabulary")
+            button: String(localized: "Add to vocabulary"),
+            dismissible: true
         )
     }
 

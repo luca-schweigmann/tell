@@ -114,11 +114,16 @@ enum LongBench {
         var virtualNow = 0.0
         var busyUntil = 0.0
         let read: (Int) -> [Int16] = { off in off < have ? Array(pcm[off..<have]) : [] }
+        let readRange: (Range<Int>) -> [Int16] = { range in
+            let lo = max(0, range.lowerBound), hi = min(have, range.upperBound)
+            return lo < hi ? Array(pcm[lo..<hi]) : []
+        }
         let spec = SpeculativeASR(read: read, ready: { true },
                                   transcribe: { p, terms in try await LatencyGate.stt(p, terms) },
                                   clock: { virtualNow })
         let stream = StreamingASR(read: read, ready: { await LocalSTT.shared.streamingReady },
-                                  transcribe: { try await LocalSTT.shared.pieces(samples: $0) }, clock: { virtualNow })
+                                  transcribe: { try await LocalSTT.shared.pieces(samples: $0) }, clock: { virtualNow },
+                                  readRange: readRange)
         var run = Run()
         let cpu0 = cpuSeconds()
         var peak = footprintMB()
@@ -169,7 +174,7 @@ enum LongBench {
         }
         run.phases.sttMs = Date().timeIntervalSince(s0) * 1000
         let g0 = Date()
-        _ = SpeechGate.pre(LocalSTT.floats(samples))
+        _ = SpeechGate.pre(samples)
         run.phases.gateMs = Date().timeIntervalSince(g0) * 1000
         let (out, pMs) = await LatencyGate.polish(text, polisher)
         run.phases.polishMs = pMs

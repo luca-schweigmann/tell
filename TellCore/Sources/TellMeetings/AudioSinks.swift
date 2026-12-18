@@ -18,8 +18,51 @@ public extension TrackSink {
 public final class MemoryOnlyAudioBuffer: TrackSink, @unchecked Sendable {
     public static let rate = 16_000
     public let blockSeconds: Double
+    private struct FrameRMSRing {
+        private var storage: [Float] = []
+        private var head = 0
+        private(set) var count = 0
+
+        mutating func append(_ value: Float) {
+            if count == storage.count { grow() }
+            storage[(head + count) % storage.count] = value
+            count += 1
+        }
+
+        subscript(index: Int) -> Float {
+            storage[(head + index) % storage.count]
+        }
+
+        mutating func removeFirst(_ n: Int) {
+            let k = min(n, count)
+            guard k > 0 else { return }
+            for i in 0..<k { storage[(head + i) % storage.count] = 0 }
+            head = (head + k) % storage.count
+            count -= k
+            if count == 0 { head = 0 }
+        }
+
+        mutating func removeAll(keepingCapacity: Bool) {
+            for i in 0..<storage.count { storage[i] = 0 }
+            head = 0
+            count = 0
+            if !keepingCapacity { storage.removeAll(keepingCapacity: false) }
+        }
+
+        private mutating func grow() {
+            let newCap = max(256, storage.count * 2)
+            var next = [Float](repeating: 0, count: newCap)
+            for i in 0..<count { next[i] = storage[(head + i) % storage.count] }
+            for i in 0..<storage.count { storage[i] = 0 }
+            storage = next
+            head = 0
+        }
+    }
+
     private let lock = NSLock()
     private var samples: [Int16] = []
+    /// Laufend beim `append` nachgeführte 10-ms-Frame-RMS-Werte (synchron zu `samples[0..<(frameRMS.count * 160)]`)
+    private var frameRMS = FrameRMSRing()
     private var startT: Double?
     private var newRoute = false
     public func routeChanged() { lock.withLock { newRoute = true } }
@@ -61,14 +104,36 @@ public final class MemoryOnlyAudioBuffer: TrackSink, @unchecked Sendable {
             }
             evictions.append((from, from + Double(drop - index) / Double(Self.rate)))
             removeFront(drop)
+        } else {
+            syncFrameRMSTailLocked()
         }
     }
 
-    /// Vorne `n` Samples überschreiben und entfernen; Startzeit und Zeitsprünge nachführen.
+    /// Berechnet nur neu vervollständigte 10-ms-Frames (kein vollständiger Puffer-Scan).
+    private func syncFrameRMSTailLocked() {
+        let targetFrames = samples.count / PauseCutter.frame
+        guard targetFrames > frameRMS.count else { return }
+        samples.withUnsafeBufferPointer { buf in
+            for f in frameRMS.count..<targetFrames {
+                frameRMS.append(PauseCutter.rmsOfFrame(buf, offset: f * PauseCutter.frame))
+            }
+        }
+    }
+
+    /// Vorne `n` Samples überschreiben und entfernen; Startzeit, Zeitsprünge und Frame-RMS nachführen.
     private func removeFront(_ n: Int) {
         wipe(0..<n)
         samples.removeFirst(n)
         discardedSamples += n
+        if samples.isEmpty {
+            frameRMS.removeAll(keepingCapacity: true)
+        } else if n % PauseCutter.frame == 0 {
+            frameRMS.removeFirst(n / PauseCutter.frame)
+            syncFrameRMSTailLocked()
+        } else {
+            frameRMS.removeAll(keepingCapacity: true)
+            syncFrameRMSTailLocked()
+        }
         guard let s = startT else { return }
         if samples.isEmpty { startT = nil; breaks = []; return }
         var start = s + Double(n) / Double(Self.rate)
@@ -127,12 +192,39 @@ public final class MemoryOnlyAudioBuffer: TrackSink, @unchecked Sendable {
         return (chunk, t)
     }
 
+    /// Live-Transkript mit inkrementellem Frame-RMS: prüft `cutter` direkt auf dem beim `append` mitgeführten
+    /// 10-ms-RMS-Ringpuffer ohne erneuten Sample-Scan und ohne `[Float]`-Allokation unter dem Lock.
+    public func takeChunk(using cutter: PauseCutter) -> (samples: [Int16], t: Double)? {
+        lock.lock(); defer { lock.unlock() }
+        guard let t = startT, !samples.isEmpty else { return nil }
+        let take: Int
+        if let b = breaks.first?.index {
+            let bFrames = min(frameRMS.count, b / PauseCutter.frame)
+            let cutIndex = cutter.cut(frameCount: bFrames) { frameRMS[$0] }
+            take = min(cutIndex ?? b, b)
+        } else {
+            guard let n = cutter.cut(frameCount: frameRMS.count, rmsAt: { frameRMS[$0] }), n > 0 else { return nil }
+            take = min(n, samples.count)
+        }
+        guard take > 0 else { return nil }
+        let chunk = Array(samples[0..<take])
+        removeFront(take)
+        return (chunk, t)
+    }
+
+    /// Kopie der aktuell zwischengespeicherten 10-ms-Frame-RMS-Werte (für Paritäts-Tests).
+    func snapshotFrameRMS() -> [Float] {
+        lock.lock(); defer { lock.unlock() }
+        return (0..<frameRMS.count).map { frameRMS[$0] }
+    }
+
     /// Alles sofort verwerfen (Stopp, Abbruch, Profilwechsel).
     public func purge() {
         lock.lock(); defer { lock.unlock() }
         wipe(0..<samples.count)
         discardedSamples += samples.count
         samples.removeAll(keepingCapacity: false)
+        frameRMS.removeAll(keepingCapacity: false)
         startT = nil
         breaks = []
     }

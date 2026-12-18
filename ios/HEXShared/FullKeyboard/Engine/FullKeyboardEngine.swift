@@ -21,12 +21,10 @@ final class FullKeyboardEngine {
     /// slide is still a tap, or with two or more languages a language swipe.
     /// Apple's space bar turns into the trackpad 330 to 365 ms after touch-down (iOS 27.2, the
     /// cursor's first move after holds of 250 to 550 ms), and travel before then doesn't count.
-    static let trackpadHoldDelay: TimeInterval = 0.35
+    static let trackpadHoldDelay = SpaceLanguageSwipe.maxDuration
     /// A finger on the strip's lower half this soon after a key went down or came up (or
     /// while one is down) types the row-1 key below it (`takesStripTouch(at:)`).
     static let stripTouchGuard: TimeInterval = 0.25
-    /// How far along the space bar a language swipe must go; a shorter one types a space.
-    static let languageSwipeDistance: CGFloat = 24
 
     var shift = ShiftStateMachine()
     var layerState = KeyboardLayerState()
@@ -64,11 +62,14 @@ final class FullKeyboardEngine {
                 continuationCache = nil
                 wordStartMass = nil
                 autocorrect.contextModel = letterOdds
+                prepareSpatialKeys()
             }
         }
     }
     /// How far past its own target a likelier letter may reach, in points.
-    var letterReach: CGFloat = 5
+    var letterReach: CGFloat = 5 {
+        didSet { if letterReach != oldValue { prepareSpatialKeys() } }
+    }
     /// Nats of odds (ln of how many times likelier) a letter needs for each point it claims.
     var letterOddsPerPoint = 0.8
     private var continuationCache: (prefix: [UInt8], mass: [Double]?)?
@@ -163,10 +164,6 @@ final class FullKeyboardEngine {
             refreshSuggestions()
         }
     }
-    /// The letters and long presses on the keys when not `language`'s (`KeyboardLanguageList.layout`).
-    var layoutLanguage: KeyboardLanguage? {
-        didSet { if layoutLanguage != oldValue { cancelAllTouches(); rebuildLayout(cause: "language") } }
-    }
     /// How the keys' language arranges its letters (Settings › Keyboard › Languages › Layout);
     /// nil, or one it doesn't offer, is its own.
     var letterLayout: KeyboardLetterLayout? {
@@ -186,7 +183,14 @@ final class FullKeyboardEngine {
     /// switches language (`onLanguageSwipe`) and the cursor slides once the space bar is held
     /// (`trackpadHoldDelay`), as on SwiftKey. With one, a slide before the hold is still a tap.
     var switchesLanguage = false
+    /// The view can also route a swipe to dictation when it has Full Access.
+    var spaceLanguageSwipeEnabled = false
     private(set) var layout = KeyboardLayout(width: 375)
+    /// `TypingDecoder.Keys` for this layout, built once per layout change instead of on every
+    /// swipe preview and final decode.
+    var cachedSwipeKeys: TypingDecoder.Keys?
+    /// Letter keys, their reachable neighbours and keyed letter codes, prepared on layout change.
+    var spatialKeys = SpatialKeys()
 
     var clock: () -> TimeInterval = { CACurrentMediaTime() }
     /// Called whenever something visible changed (page, shift, pressed keys, suggestions, accents).
@@ -277,13 +281,15 @@ final class FullKeyboardEngine {
 
     /// Call after the text or the cursor changed outside these keys.
     func textDidChange() {
-        lastSpaceAt = nil
+        if !settleTypingContext() {
+            lastSpaceAt = nil
+            tokenTaps.removeAll()
+        }
         // The host's report may be an echo of the keys' own insert, or still lag it: either
         // leaves the text as the keys left it (`typingContext`, `SwipedWord.before`).
         if textBefore != suggestionSpaceBefore, typingContext != suggestionSpaceBefore {
             suggestionSpaceBefore = nil
         }
-        tokenTaps.removeAll()
         if let swipe = swipedWord, !hostEchoed(swipe) {
             swipedWord = nil
         }
@@ -298,7 +304,6 @@ final class FullKeyboardEngine {
         syncAdaptiveField()
         adaptiveLearning?.hostChanged(before: textBefore)
         autocorrect.hostDidChange(beforeInput: typingContext)
-        settleTypingContext()
         refreshAutoCapitalization()
         refreshSuggestions()
         trackpadFieldChanged()
@@ -463,7 +468,7 @@ final class FullKeyboardEngine {
 
     // MARK: - Touches
 
-    func touchBegan(id: Int, at point: CGPoint) {
+    func touchBegan(id: Int, at point: CGPoint, time: TimeInterval? = nil) {
         // A key while a selection's actions show only dismisses them: it types nothing, and
         // neither does a third finger while both thumbs are still down.
         if selectionActionsShown {
@@ -478,14 +483,15 @@ final class FullKeyboardEngine {
         let downPoint = point
         let point = pointOnKeys(point)
         guard let key = key(at: point) else { return }
-        lastKeyTouchAt = clock()
+        let touchStartedAt = time ?? clock()
+        lastKeyTouchAt = touchStartedAt
         // Read before the rollover below commits a held space: a second finger's shift press
         // must not unlock Caps Lock.
         let capsLockHolds = capsLockHoldsThroughRollover(for: key)
         // Rollover: a new key going down commits any character, space or accent picker still held.
         for other in touchOrder {
             guard var touch = touches[other], !touch.committed else { continue }
-            if touch.key.kind == .space, !touch.isLanguageSwipe {
+            if touch.key.kind == .space {
                 typeSpace(at: touch.startPoint)
             } else if touch.key.character == nil {
                 continue
@@ -513,6 +519,8 @@ final class FullKeyboardEngine {
             committed: false,
             returnLayer: nil
         )
+        touch.startedAt = touchStartedAt
+        touch.allowsLanguageSwipe = key.kind == .space && touches.isEmpty && (switchesLanguage || spaceLanguageSwipeEnabled)
         touch.claimed = !key.takes(point)
         touch.downPoint = downPoint
         // A claimed key is not where the finger went down: its tap would teach the journal an
@@ -551,8 +559,9 @@ final class FullKeyboardEngine {
         let dx = touch.point.x - touch.startPoint.x
         let dy = touch.point.y - touch.startPoint.y
         guard (dx * dx + dy * dy).squareRoot() <= Self.accentSlop else { return false }
-        guard let options = AccentCatalog.options(for: base, uppercase: isUppercase, language: layout.language, letters: layout.letters),
-              options.count > 1 else { return false }
+        guard let options = AccentCatalog.options(
+            for: base, uppercase: isUppercase, language: layout.language, letters: layout.letters, field: layout.field
+        ), options.count > 1 else { return false }
         if let cell = layout.metrics.accentCellWidth {
             // Docked on an iPad: Apple's iPad menu, two rows, in place of the iPhone's arrangement.
             let arrangement = AccentMenu.padArrangement(options, opensLeft: touch.key.frame.midX > layout.width * 0.52)
@@ -560,7 +569,9 @@ final class FullKeyboardEngine {
                 for: touch.key.frame, arrangement: arrangement, in: layout.width, horizontalInset: layout.horizontalInset,
                 cellWidth: cell, cellHeight: AccentMenu.padCellHeight
             )
-        } else if let arrangement = AccentCatalog.arrangement(for: base, uppercase: isUppercase, language: layout.language, letters: layout.letters) {
+        } else if let arrangement = AccentCatalog.arrangement(
+            for: base, uppercase: isUppercase, language: layout.language, letters: layout.letters, field: layout.field
+        ) {
             activeAccentMenu = AccentMenu.build(
                 for: touch.key.frame,
                 arrangement: arrangement,
@@ -642,9 +653,9 @@ final class FullKeyboardEngine {
             return
         }
 
-        // 2. Spacebar cursor trackpad (`moveSpaceBar`): with two or more languages a slide of
-        // 10 pt is a language swipe, and once held it moves the cursor.
-        if touch.key.kind == .space, moveSpaceBar(&touch, id: id, to: point, time: time) {
+        // 2. Only a hold latches the trackpad. Decide a language swipe on lift.
+        if touch.key.kind == .space {
+            moveSpaceBar(&touch, id: id, to: point, time: time)
             touches[id] = touch
             return
         }
@@ -714,11 +725,12 @@ final class FullKeyboardEngine {
         refreshSuggestions()
     }
 
-    func touchEnded(id: Int, at point: CGPoint) {
+    func touchEnded(id: Int, at point: CGPoint, time: TimeInterval? = nil) {
         if endTwoThumbSelection(id: id, at: point) { return }
         guard var touch = touches.removeValue(forKey: id) else { return }
         touchOrder.removeAll { $0 == id }
-        lastKeyTouchAt = clock()
+        let endedAt = time ?? clock()
+        lastKeyTouchAt = endedAt
         touch.point = point
 
         if activeAccentTouchID == id, let menu = activeAccentMenu {
@@ -766,12 +778,18 @@ final class FullKeyboardEngine {
                     TypingLogField("offset", .int(touch.trackpadOffset)),
                 ])
                 typingLog?.context("trackpad")
-            } else if touch.isLanguageSwipe, let step = Self.languageSwipeStep(from: touch.startPoint, to: point) {
+            } else if !touch.committed, touch.allowsLanguageSwipe,
+                      switchesLanguage || spaceLanguageSwipeEnabled, let onLanguageSwipe,
+                      let step = SpaceLanguageSwipe.step(
+                          from: touch.startPoint,
+                          to: point,
+                          duration: endedAt - touch.startedAt
+                      ) {
                 typingLog?.ui("language_swipe", [
                     TypingLogField("id", .int(id)),
                     TypingLogField("step", .int(step)),
                 ])
-                onLanguageSwipe?(step)
+                onLanguageSwipe(step)
             } else if !touch.committed {
                 typeSpace(at: touch.startPoint)
             }
@@ -784,6 +802,7 @@ final class FullKeyboardEngine {
                 break
             }
             let afterSwipe = swipedWord != nil
+            let send = target.returnKeyType == .send
             swipedWord = nil
             learning?.didFinish(word: AutocorrectEngine.currentToken(in: textBefore), language: autocorrect.language.rawValue)
             syncLearning()
@@ -795,8 +814,9 @@ final class FullKeyboardEngine {
             onReturn?()
             // A text replacement and the word's own correction go in on return too, as on
             // Apple's keyboard; the new line goes in on its own, so a field's return (Send,
-            // Search) still sees just "\n". finishWord respects takesWords and autocorrection.
-            if !afterSwipe, !applyTextReplacement(ending: "") {
+            // Search) still sees just "\n". A Send key never changes the last word at the last
+            // moment: what is on screen is what gets sent.
+            if !afterSwipe, !send, !applyTextReplacement(ending: "") {
                 autocorrect.decoderTaps = currentTokenTaps
                 _ = finishWord(ending: "")
             }
@@ -886,6 +906,9 @@ final class FullKeyboardEngine {
         }
         if let last = textBefore?.last, last.isLetter || last == "'", !tokenTaps.isEmpty {
             tokenTaps.removeLast()
+            if !tokenTaps.isEmpty, let before, (target.selectedText ?? "").isEmpty {
+                rememberTypingContext(before: String(before.dropLast()), inserted: "")
+            }
         } else {
             tokenTaps.removeAll()
         }
@@ -1397,7 +1420,7 @@ final class FullKeyboardEngine {
             showsGlobe: showsGlobe,
             showsEmoji: showsEmoji,
             horizontalInset: horizontalInset,
-            language: layoutLanguage ?? language,
+            language: language,
             letters: letterLayout,
             hexPlacement: hexPlacement,
             phoneSize: phoneSize,
@@ -1406,8 +1429,10 @@ final class FullKeyboardEngine {
             commaPeriodKeys: commaPeriodKeys,
             availableHeight: availableHeight
         )
+        cachedSwipeKeys = nil
         autocorrect.setKeys(layout.language, letters: layout.letters)
         syncDecoderKeys()
+        prepareSpatialKeys()
         logState(cause)
     }
 }

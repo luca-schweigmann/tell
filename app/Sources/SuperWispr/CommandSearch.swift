@@ -1,9 +1,10 @@
 import AppKit
 import SwiftUI
+import TellClips
 import TellCore
 import TellMeetings
 
-// MARK: - ⌘K: reine Trefferliste über Verlauf, Meetings und Wörter (T9, D-006)
+// MARK: - ⌘K: reine Trefferliste über Verlauf, Meetings, Videos und Wörter (T9, D-006)
 //
 // Unter dem Suchfeld stehen die letzten Diktate und Sprungziele oder gruppierte, wörtliche Treffer.
 // Return öffnet den gewählten Eintrag an seiner Stelle.
@@ -11,11 +12,12 @@ import TellMeetings
 /// Ein Treffer: wörtlicher Ausschnitt (Suchwort fett), Ort und Zeit, Sprungziel.
 struct CommandHit: Identifiable, Equatable {
     enum Group: String, CaseIterable {
-        case history, meetings, words
+        case history, meetings, videos, words
         var title: String {
             switch self {
             case .history: return "Verlauf"
             case .meetings: return "Meetings"
+            case .videos: return "Videos"
             case .words: return "Wörter"
             }
         }
@@ -23,6 +25,7 @@ struct CommandHit: Identifiable, Equatable {
     enum Target: Equatable {
         case dictation(Int)
         case meeting(MeetingSearch.Hit)
+        case video(UUID)
         case word(String)
         case snippet(String)
     }
@@ -55,6 +58,8 @@ struct CommandSearchIndex {
         var bundleID: String?
         var symbol: String
         var target: CommandHit.Target
+        /// Nur bei Videos: Transkript für Suche und Ausschnitt
+        var transcript: String? = nil
     }
 
     private(set) var docs: [Doc] = []
@@ -66,9 +71,9 @@ struct CommandSearchIndex {
 
     /// `appName`: Anzeigename je Bundle-ID (in der App `AppNames`, im Test fest)
     init(history: [HistoryItem], meetings: [Meeting], words: [WordEntry], snippets: [Snippet],
-         appName: (String?) -> String? = { _ in nil }) {
+         clips: [ClipPackage] = [], appName: (String?) -> String? = { _ in nil }) {
         self.meetings = meetings
-        docs.reserveCapacity(history.count + words.count + snippets.count)
+        docs.reserveCapacity(history.count + words.count + snippets.count + clips.count)
         for h in history {
             let text = h.displayText
             guard !text.isEmpty else { continue }
@@ -87,23 +92,43 @@ struct CommandSearchIndex {
             docs.append(Doc(id: "s\(s.id)", group: .words, text: s.trigger, folded: MeetingSearch.fold(s.trigger + " " + line),
                             place: line, date: nil, bundleID: nil, symbol: "text.quote", target: .snippet(s.id)))
         }
+        for c in clips {
+            let title = c.manifest.displayTitle
+            let transcript = c.transcript().map(\.text).joined(separator: " ")
+            let folded = MeetingSearch.fold(title + " " + transcript)
+            docs.append(Doc(id: "v\(c.id.uuidString)", group: .videos, text: title, folded: folded,
+                            place: "Video", date: c.manifest.createdAt, bundleID: nil, symbol: "video",
+                            target: .video(c.id), transcript: transcript.isEmpty ? nil : transcript))
+        }
     }
 
     static func terms(_ query: String) -> [String] {
         MeetingSearch.fold(query).split(whereSeparator: { $0.isWhitespace || $0 == "," }).map(String.init).filter { !$0.isEmpty }
     }
 
-    /// Treffer in fester Gruppen-Reihenfolge (Verlauf, Meetings, Wörter), je Gruppe höchstens `perGroup`.
+    /// Treffer in fester Gruppen-Reihenfolge (Verlauf, Meetings, Videos, Wörter), je Gruppe höchstens `perGroup`.
     /// Mehrere Wörter müssen alle vorkommen. Verlauf in Quell-Reihenfolge (neueste zuerst).
     func search(_ query: String, perGroup: Int = 5) -> [CommandHit] {
         let q = Self.terms(query)
         guard !q.isEmpty else { return [] }
-        var history: [CommandHit] = [], words: [CommandHit] = []
+        var buckets: [CommandHit.Group: [CommandHit]] = [:]
         for d in docs {
-            if d.group == .history ? history.count >= perGroup : words.count >= perGroup { continue }
+            guard (buckets[d.group]?.count ?? 0) < perGroup else { continue }
             guard q.allSatisfy({ d.folded.contains($0) }) else { continue }
             var place = d.place
-            var (text, match) = d.group == .history ? Self.excerpt(d.text, term: q[0]) : (d.text, Self.range(of: q[0], in: d.text))
+            var text = d.text
+            var match = Self.range(of: q[0], in: d.text)
+            switch d.group {
+            case .history:
+                (text, match) = Self.excerpt(d.text, term: q[0])
+            case .videos:
+                if match == nil, let transcript = d.transcript, !transcript.isEmpty {
+                    (text, match) = Self.excerpt(transcript, term: q[0])
+                    place = d.text
+                }
+            default:
+                break
+            }
             // Snippet passt nur im Text: den Textausschnitt fett zeigen, der Auslöser wandert nach rechts
             if match == nil, case .snippet = d.target, let line = d.place, Self.range(of: q[0], in: line) != nil {
                 (text, match) = Self.excerpt(line, term: q[0], lead: 16, length: 70)
@@ -111,8 +136,8 @@ struct CommandSearchIndex {
             }
             let hit = CommandHit(id: d.id, group: d.group, text: text, match: match, place: place, date: d.date,
                                  bundleID: d.bundleID, symbol: d.symbol, target: d.target)
-            if d.group == .history { history.append(hit) } else { words.append(hit) }
-            if history.count >= perGroup && words.count >= perGroup { break }
+            buckets[d.group, default: []].append(hit)
+            if CommandHit.Group.allCases.allSatisfy({ $0 == .meetings || (buckets[$0]?.count ?? 0) >= perGroup }) { break }
         }
         // Meetings: höchstens 2 Treffer je Meeting, damit ein langes Transkript die Gruppe nicht füllt
         var perMeeting: [String: Int] = [:]
@@ -127,7 +152,7 @@ struct CommandSearchIndex {
                                           date: h.startedAt.addingTimeInterval(h.t ?? 0), bundleID: nil,
                                           symbol: h.field == .note ? "note.text" : "person.2", target: .meeting(h)))
         }
-        return history + meetingHits + words
+        return (buckets[.history] ?? []) + meetingHits + (buckets[.videos] ?? []) + (buckets[.words] ?? [])
     }
 
     /// Bereich des Suchworts im Originaltext als Zeichen-Offsets (Groß/Klein und Akzente egal)
@@ -160,7 +185,10 @@ struct CommandSearchIndex {
 /// Zustand der ⌘K-Suche (eine je Hauptfenster, gehört dem `AppState`)
 @MainActor
 final class CommandSearchModel: ObservableObject {
-    static let placeholder = "Verlauf, Meetings und Wörter durchsuchen"
+    static let placeholder = "Verlauf, Meetings, Videos und Wörter durchsuchen"
+    static let idleCopy = "Was hast du gesagt? Finde Wörter, Nachrichten und Gesprächsstellen wieder."
+    static let noResultsTitle = "Keine Treffer"
+    static let noResultsHint = "Prüfe die Schreibweise oder versuche ein anderes Wort. Durchsucht werden Verlauf, Meetings, Videos und Wörter."
 
     struct Jump: Identifiable {
         let id: String
@@ -226,9 +254,10 @@ final class CommandSearchModel: ObservableObject {
     private func rebuild(history: [HistoryItem]? = nil) {
         guard let state else { return }
         let items = history ?? state.previewHistory ?? []
+        let clips = state.previewClips ?? (state.previewHistory == nil ? ClipStore.standard.list() : [])
         index = CommandSearchIndex(history: items, meetings: state.meetings.archive,
                                    words: WordList.entries(state.localGlossary), snippets: state.snippets,
-                                   appName: { AppNames.name(for: $0) })
+                                   clips: clips, appName: { AppNames.name(for: $0) })
         refresh()
     }
 
@@ -282,6 +311,9 @@ final class CommandSearchModel: ObservableObject {
         case .meeting(let h):
             state.section = .meetings
             state.meetings.open(h)
+        case .video(let id):
+            state.section = .videos
+            state.videoHighlight = id
         case .word(let key):
             state.wordsSegment = .dictionary
             state.section = .words
@@ -307,10 +339,12 @@ struct CommandSearchHost: View {
                     .contentShape(Rectangle())
                     .onTapGesture { model.dismiss() }
                     .accessibilityHidden(true)
-                CommandSearchPanel(model: model)
-                    .padding(.top, 64)
-                    .padding(.bottom, DS.cardGap)
-                    .zIndex(1)
+                GeometryReader { area in
+                    let top = min(64, max(14, area.size.height * 0.12 - 34))
+                    CommandSearchPanel(model: model)
+                        .frame(maxWidth: .infinity, maxHeight: area.size.height - top - DS.cardGap, alignment: .top)
+                        .padding(.top, top)
+                }.zIndex(1)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
@@ -351,7 +385,7 @@ struct CommandSearchPanel: View {
                 if model.selection != nil { Text("↵ Öffnen") }
                 Spacer()
                 if model.showsSuggestions || !model.hits.isEmpty { Text("↑↓ Auswählen") }
-                Text("esc Schließen")
+                Text("Esc Schließen")
             }
             .font(DS.Typo.rowSubtitle)
             .foregroundStyle(DS.detail)
@@ -370,23 +404,46 @@ struct CommandSearchPanel: View {
 
     @ViewBuilder private var results: some View {
         if model.hits.isEmpty && !model.showsSuggestions {
-            Text("Keine Treffer")
-                .font(DS.Typo.pageSubtitle)
-                .foregroundStyle(DS.detail)
-                .frame(maxWidth: .infinity, minHeight: 56)
+            VStack(spacing: DS.Clip.tight) {
+                Text(CommandSearchModel.noResultsTitle).font(DS.Typo.rowTitle)
+                Text(CommandSearchModel.noResultsHint)
+                    .font(DS.Typo.rowSubtitle)
+                    .foregroundStyle(DS.detail)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(.horizontal, DS.cardGap)
+            .padding(.vertical, DS.cardGap)
+            .frame(maxWidth: .infinity)
         } else {
             ScrollViewReader { proxy in
                 ScrollView {
                     VStack(alignment: .leading, spacing: 0) {
                         if model.showsSuggestions {
-                            heading("Zuletzt")
-                            if model.hits.isEmpty {
-                                Text(model.loadingHistory ? "Verlauf lädt …" : "Noch keine Diktate")
-                                    .font(DS.Typo.pageSubtitle).foregroundStyle(DS.detail)
-                                    .padding(.horizontal, DS.searchInset)
-                                    .frame(height: 34)
+                            if model.loadingHistory || !model.hits.isEmpty {
+                                heading("Zuletzt")
+                                if model.loadingHistory && model.hits.isEmpty {
+                                    Text("Verlauf lädt …")
+                                        .font(DS.Typo.pageSubtitle).foregroundStyle(DS.detail)
+                                        .padding(.horizontal, DS.searchInset)
+                                        .frame(height: 34)
+                                }
+                                hitRows(model.hits)
+                            } else {
+                                VStack(spacing: DS.textLineGap) {
+                                    Image(systemName: "magnifyingglass")
+                                        .font(DS.Typo.smallGlyph)
+                                        .foregroundStyle(DS.detail)
+                                    Text(CommandSearchModel.idleCopy)
+                                        .font(DS.Typo.pageSubtitle)
+                                        .foregroundStyle(DS.detail)
+                                        .multilineTextAlignment(.center)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                                .padding(.horizontal, DS.searchInset)
+                                .padding(.vertical, DS.cardGap)
+                                .frame(maxWidth: .infinity)
                             }
-                            hitRows(model.hits)
                             heading("Springen zu")
                             ForEach(model.jumps) { jump in
                                 row(id: jump.id, action: { model.activate(jump) }) {

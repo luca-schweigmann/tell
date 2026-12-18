@@ -16,8 +16,13 @@ nonisolated enum TellAppGroup {
         return fallback
     }
 
+    /// One App Group store for this process, shared by TellIOS and TellKeyboard. Creating
+    /// `UserDefaults(suiteName:)` on every poll hits `cfprefsd` at keyboard rate; every
+    /// App Group settings type reuses this handle.
+    nonisolated(unsafe) static let sharedGroupDefaults: UserDefaults? = UserDefaults(suiteName: identifier)
+
     static var defaults: UserDefaults {
-        UserDefaults(suiteName: identifier) ?? .standard
+        sharedGroupDefaults ?? .standard
     }
 }
 

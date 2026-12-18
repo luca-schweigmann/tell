@@ -1,10 +1,10 @@
 #!/bin/bash
-# TELL_COHERE_BEAM=1 bash app/scripts/bench-cohere-beam.sh dev200 test400
+# TELL_COHERE_BEAM=1 voice-mlrun bash app/scripts/bench-cohere-beam.sh dev200 test400
 set -euo pipefail
 umask 077
 cd "$(dirname "$0")/../.."
 if [[ "$#" == 0 || "${TELL_COHERE_BEAM:-}" != 1 ]]; then
-    echo "TELL_COHERE_BEAM=1 bash app/scripts/bench-cohere-beam.sh dev200 [test400]" >&2
+    echo "TELL_COHERE_BEAM=1 voice-mlrun bash app/scripts/bench-cohere-beam.sh dev200 [test400]" >&2
     exit 2
 fi
 for set in "$@"; do

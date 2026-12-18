@@ -1,6 +1,5 @@
 import Foundation
-import TellCore
-import TellSync
+import TellShared
 import XCTest
 @testable import Tell
 

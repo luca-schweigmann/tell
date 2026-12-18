@@ -4,6 +4,17 @@ import XCTest
 
 @MainActor
 final class RecoveryRenderTests: XCTestCase {
+    /// Ein verspätetes T3-Ergebnis (show, onStatus, hideAfter) darf weder eine laufende Aufnahme überschreiben
+    /// noch nach dem Start einer neueren Sitzung das HUD steuern.
+    func testStaleT3SessionCannotDriveHUD() {
+        XCTAssertTrue(AppController.isCurrentSession(id: 7, recordingActive: false, sessionCounter: 7))
+        XCTAssertFalse(AppController.isCurrentSession(id: 7, recordingActive: true, sessionCounter: 7))
+        XCTAssertFalse(AppController.isCurrentSession(id: 7, recordingActive: false, sessionCounter: 8))
+        XCTAssertFalse(AppController.isCurrentSession(id: 7, recordingActive: true, sessionCounter: 8))
+        XCTAssertTrue(AppController.isCurrentSession(id: 0, recordingActive: false, sessionCounter: 8))
+        XCTAssertFalse(AppController.isCurrentSession(id: 0, recordingActive: true, sessionCounter: 8))
+    }
+
     func testPillsFitPanel() async throws {
         let cases: [HUDPhase] = [.rescued(.secureField, privateUntil: "23:59:58"), .rescued(.appSwitched), .rescued(.clipboardChanged),
                                  .rescued(.notDelivered), .rescued(.sendUnconfirmed),

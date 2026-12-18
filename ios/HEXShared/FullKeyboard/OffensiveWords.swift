@@ -73,7 +73,7 @@ nonisolated struct OffensiveWords: Equatable, Sendable {
 
     /// The list for a keyboard layout's language ("en", "es", "de", "nb"; the shared `*` lines
     /// for the others), read once per process from the bundle (the keyboard's, or the app's
-    /// for its keyboard preview).
+    /// embedded keyboard extension for its keyboard preview and tests).
     @MainActor static func bundled(_ language: String) -> OffensiveWords {
         if let cached = loaded[language] { return cached }
         let words = OffensiveWords(tsv: bundledTSV, language: language)
@@ -83,6 +83,17 @@ nonisolated struct OffensiveWords: Equatable, Sendable {
 
     @MainActor private static var loaded: [String: OffensiveWords] = [:]
 
-    @MainActor private static let bundledTSV: String = Bundle.main.url(forResource: "never-suggest", withExtension: "tsv")
+    private static func bundledURL() -> URL? {
+        if let url = Bundle.main.url(forResource: "never-suggest", withExtension: "tsv") {
+            return url
+        }
+        guard let plugIns = Bundle.main.builtInPlugInsURL,
+              let keyboard = Bundle(url: plugIns.appendingPathComponent("TellKeyboard.appex")) else {
+            return nil
+        }
+        return keyboard.url(forResource: "never-suggest", withExtension: "tsv")
+    }
+
+    @MainActor private static let bundledTSV: String = bundledURL()
         .flatMap { try? String(contentsOf: $0, encoding: .utf8) } ?? ""
 }

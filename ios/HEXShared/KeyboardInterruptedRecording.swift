@@ -1,12 +1,32 @@
 import Foundation
 
+/// The idle keyboard's cadence for looking for a recording an earlier keyboard left without
+/// its text. A normal poll waits `interval` (5 s: weak hardware), but reopening the keyboard
+/// (`reopen()`) ignores the wait so recovery starts on the first appearance.
+nonisolated struct KeyboardLeftRecordingCheck: Equatable, Sendable {
+    static let interval: TimeInterval = 5
+    private(set) var lastCheck: TimeInterval = -.greatestFiniteMagnitude
+
+    /// The keyboard came back on screen: the next check is due immediately.
+    mutating func reopen() {
+        lastCheck = -.greatestFiniteMagnitude
+    }
+
+    /// True when a check may run at `now`; an allowed check starts the next interval.
+    mutating func shouldCheck(now: TimeInterval, interval: TimeInterval = KeyboardLeftRecordingCheck.interval) -> Bool {
+        guard now < lastCheck || now - lastCheck >= interval else { return false }
+        lastCheck = now
+        return true
+    }
+}
+
 /// An in-keyboard recording whose text isn't stored yet. The keyboard writes this entry before
 /// the first audio buffer reaches the file, so a recording iOS ends mid-way (memory, the screen
 /// locking, WebKit's process dying) is still found by the next keyboard. Entries form a queue in
 /// the App Group: a second interrupted dictation never takes the first one's place. Each stays,
 /// with its file in `recordingsDirectory`, until its text is in the spool (`persistTranscript`),
-/// it is cancelled or found empty; a failed try leaves it for the next one. Past `keptFor` the
-/// keyboard stops trying it by itself, and Tell takes it into its own recovery list
+/// it is cancelled or found empty; a failed try leaves it for the next one. After `maxAttempts` tries
+/// or past `keptFor` the keyboard stops trying it by itself, and Tell takes it into its own recovery list
 /// (`DictationRecordings.adopt`), where it is transcribed or discarded on the person's word:
 /// an unrecovered recording is never deleted for its age.
 nonisolated struct KeyboardInterruptedRecording: Codable, Equatable, Sendable {
@@ -24,14 +44,23 @@ nonisolated struct KeyboardInterruptedRecording: Codable, Equatable, Sendable {
     /// Its text already reached the field (inserted or held for the next keyboard): a later
     /// try only stores it in Verlauf.
     var delivered: Bool? = nil
+    /// Its finished text is already in the Verlauf spool while the WAV/entry stay protected as
+    /// an open keyboard draft until `insertText` actually succeeds (`markDelivered`).
+    var spooled: Bool? = nil
     /// Tries that failed so far, and when the last one did.
     var attempts: Int? = nil
     var lastAttemptAt: TimeInterval? = nil
+    /// When the try now running began. Still there in a later process, that try ended with its
+    /// keyboard (out of memory, say): it counts as a failed one, or it would repeat forever.
+    var tryStartedAt: TimeInterval? = nil
 
     /// How long a later keyboard still tries a recording an earlier one left by itself; after
     /// that its automatic retries pause and the file waits for Tell (`pausedForManualRecovery`).
     static let keptFor: TimeInterval = 24 * 60 * 60
-    /// A failed try waits this long before the next one, so an offline keyboard doesn't retry on every poll.
+    /// Tries a recording gets by itself, its own dictation's included. One that is too quiet fails
+    /// the same way every time, and each try loads the speech model beside the keyboard.
+    static let maxAttempts = 3
+    /// The wait after a failed try.
     static let retryInterval: TimeInterval = 30
     /// One UserDefaults key per job so App (`adopt`/`forget`) and Keyboard (`save`/`clear`)
     /// never overwrite each other's concurrent queue mutations across processes.
@@ -90,9 +119,21 @@ nonisolated struct KeyboardInterruptedRecording: Codable, Equatable, Sendable {
         return appGroupURL
     }
 
-    /// Past `keptFor`: no more automatic retries, the file stays.
+    /// After `maxAttempts` tries or past `keptFor`: no more automatic retries, the file stays.
     func isAutoRetryPaused(at now: TimeInterval) -> Bool {
-        now - at > Self.keptFor
+        if now - at > Self.keptFor || (attempts ?? 0) >= Self.maxAttempts { return true }
+        // The last try may still be running in the keyboard; past the watchdog's limit it can't be.
+        guard let tryStartedAt, now - tryStartedAt > 2 * KeyboardJobWatchdog.transcription else { return false }
+        return triesSoFar >= Self.maxAttempts
+    }
+
+    /// Failed tries, and one that ended with its keyboard.
+    private var triesSoFar: Int { (attempts ?? 0) + (tryStartedAt == nil ? 0 : 1) }
+
+    /// Whether the wait after the last try is over.
+    private func isDue(at now: TimeInterval) -> Bool {
+        guard let last = [lastAttemptAt, tryStartedAt].compactMap({ $0 }).max() else { return true }
+        return now - last >= Self.retryInterval
     }
 
     /// The Verlauf entry ID of `jobID`'s text: the same on the first save and on every retry,
@@ -251,15 +292,55 @@ nonisolated struct KeyboardInterruptedRecording: Codable, Equatable, Sendable {
     ) {
         guard let defaults, var record = loadItem(jobID: jobID, defaults: defaults) else { return }
         record.inProgress = false
+        record.tryStartedAt = nil
         record.attempts = (record.attempts ?? 0) + 1
         record.lastAttemptAt = now
         if delivered { record.delivered = true }
         record.save(defaults: defaults)
     }
 
+    /// Its text came back empty although words were heard (`EmptyCapture.cleanupEmptiedSpeech`):
+    /// trying again gives the same, so its automatic tries end and the file waits for Tell
+    /// (`pausedForManualRecovery`), where the person converts or discards it.
+    static func keepForTell(
+        jobID: String,
+        at now: TimeInterval = Date().timeIntervalSince1970,
+        defaults: UserDefaults? = UserDefaults(suiteName: KeyboardBridge.appGroup)
+    ) {
+        guard let defaults, var record = loadItem(jobID: jobID, defaults: defaults) else { return }
+        record.inProgress = false
+        record.tryStartedAt = nil
+        record.attempts = max(record.attempts ?? 0, maxAttempts)
+        record.lastAttemptAt = now
+        record.save(defaults: defaults)
+    }
+
+    /// A try by itself begins: noted first, so one that takes the keyboard down with it counts.
+    static func beginTry(
+        jobID: String,
+        at now: TimeInterval = Date().timeIntervalSince1970,
+        defaults: UserDefaults? = UserDefaults(suiteName: KeyboardBridge.appGroup)
+    ) {
+        guard let defaults, var record = loadItem(jobID: jobID, defaults: defaults) else { return }
+        if record.tryStartedAt != nil { record.attempts = record.triesSoFar }
+        record.tryStartedAt = now
+        record.save(defaults: defaults)
+    }
+
+    /// The running try made way for a new dictation or ended with its keyboard's view: it says
+    /// nothing about the recording, so it doesn't count.
+    static func dropTry(
+        jobID: String,
+        defaults: UserDefaults? = UserDefaults(suiteName: KeyboardBridge.appGroup)
+    ) {
+        guard let defaults, var record = loadItem(jobID: jobID, defaults: defaults) else { return }
+        record.tryStartedAt = nil
+        record.save(defaults: defaults)
+    }
+
     /// The oldest recording due for a try, skipping `busy` jobs (still recording or
-    /// transcribing in this process), ones whose last try was under `retryInterval` ago, and
-    /// ones past `keptFor`, whose files stay for Tell (`pausedForManualRecovery`). Entries whose
+    /// transcribing in this process), ones still waiting after their last try (`retryInterval`), and
+    /// paused ones (`isAutoRetryPaused`), whose files stay for Tell (`pausedForManualRecovery`). Entries whose
     /// file is gone are dropped.
     static func nextDue(
         now: TimeInterval,
@@ -272,13 +353,13 @@ nonisolated struct KeyboardInterruptedRecording: Codable, Equatable, Sendable {
                 continue
             }
             if record.isAutoRetryPaused(at: now) { continue }
-            if let last = record.lastAttemptAt, now - last < retryInterval { continue }
+            guard record.isDue(at: now) else { continue }
             return record
         }
         return nil
     }
 
-    /// Recordings past `keptFor` whose automatic retries paused, with their files: Tell takes
+    /// Recordings whose automatic retries paused, with their files: Tell takes
     /// them into its recovery list, where the person retries or discards them.
     static func pausedForManualRecovery(
         now: TimeInterval,
@@ -336,9 +417,13 @@ nonisolated struct KeyboardInterruptedRecording: Codable, Equatable, Sendable {
         record.save(defaults: defaults)
     }
 
-    /// Stores a keyboard dictation's text in the App Group spool, and only then lets its
-    /// recording go. Returns false when the spool refused it (a full disk): the recording and
-    /// its entry stay for a later try, marked `delivered` if its text already went in.
+    /// Stores a keyboard dictation's text in the App Group spool. With `delivered: true` the
+    /// recording and its queue entry may go only after the spool took it. With `delivered:
+    /// false` the text is durable as an open keyboard draft (Verlauf spool plus the durable
+    /// `KeyboardHeldDictation`), while the WAV and its queue entry stay protected until the
+    /// keyboard has actually executed `insertText` and called `markDelivered`.
+    /// Returns false when the spool refused it (a full disk): the recording and its entry stay
+    /// for a later try, marked `delivered` if its text already went in.
     @discardableResult
     static func persistTranscript(
         _ entry: TellHistoryEntry,
@@ -348,22 +433,79 @@ nonisolated struct KeyboardInterruptedRecording: Codable, Equatable, Sendable {
         defaults: UserDefaults? = UserDefaults(suiteName: KeyboardBridge.appGroup)
     ) -> Bool {
         if spool.enqueue(entry) {
-            clear(jobID: jobID, defaults: defaults)
+            if delivered {
+                clear(jobID: jobID, defaults: defaults)
+            } else if let defaults, var record = loadItem(jobID: jobID, defaults: defaults) {
+                record.inProgress = false
+                record.tryStartedAt = nil
+                record.delivered = false
+                record.spooled = true
+                record.save(defaults: defaults)
+            }
             return true
         }
-        noteFailedAttempt(jobID: jobID, delivered: delivered, defaults: defaults)
+        if let defaults, var record = loadItem(jobID: jobID, defaults: defaults) {
+            record.inProgress = false
+            record.tryStartedAt = nil
+            record.attempts = (record.attempts ?? 0) + 1
+            record.lastAttemptAt = Date().timeIntervalSince1970
+            if delivered { record.delivered = true }
+            record.spooled = false
+            record.save(defaults: defaults)
+        }
         return false
     }
 
+    /// The keyboard executed `insertText` for this recording's draft: clean up its WAV and
+    /// recovery entry once its Verlauf text was stored. If the spool was refused (a full disk),
+    /// keep the recording marked delivered so a later recovery only stores its history and never
+    /// inserts it twice.
+    @discardableResult
+    static func markDelivered(
+        jobID: String,
+        defaults: UserDefaults? = UserDefaults(suiteName: KeyboardBridge.appGroup)
+    ) -> Bool {
+        guard let defaults else { return false }
+        guard var record = loadItem(jobID: jobID, defaults: defaults) else { return true }
+        if record.spooled == false {
+            record.inProgress = false
+            record.tryStartedAt = nil
+            record.delivered = true
+            record.save(defaults: defaults)
+            return false
+        }
+        clear(jobID: jobID, defaults: defaults)
+        return true
+    }
+
+    /// Delivers a durable keyboard draft after `insertText` succeeded: stores its text in
+    /// Verlauf (idempotent by recording job ID) and only then clears the WAV/queue entry.
+    static func completeDelivery(
+        of draft: KeyboardHeldDictation,
+        spool: TellDictationSpool = .shared,
+        defaults: UserDefaults? = UserDefaults(suiteName: KeyboardBridge.appGroup)
+    ) {
+        guard let recordingID = draft.recordingID else { return }
+        let entry = historyEntry(
+            jobID: recordingID,
+            text: draft.text,
+            language: draft.language,
+            seconds: draft.seconds ?? 0,
+            createdAt: Date(timeIntervalSince1970: draft.finishedAt)
+        )
+        if !persistTranscript(entry, jobID: recordingID, delivered: true, spool: spool, defaults: defaults) {
+            markDelivered(jobID: recordingID, defaults: defaults)
+        }
+    }
+
     /// What the keyboard says for a few seconds beside a dictation it offers that the keyboard
-    /// closing cut short: where it stopped, and why. A keyboard can't tell the screen locking
-    /// from another app coming forward, so it names both.
+    /// closing cut short: where it stopped, and a concise confirmation that the recording was saved.
     static func note(stoppedAfter seconds: TimeInterval) -> (title: String, detail: String) {
         let whole = max(0, Int(seconds))
         let point = String(format: "%d:%02d", whole / 60, whole % 60)
         return (
             String(localized: "Stopped at \(point)"),
-            String(localized: "The screen locked or you left the app")
+            String(localized: "Recording saved")
         )
     }
 }

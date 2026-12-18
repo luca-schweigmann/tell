@@ -130,6 +130,10 @@ final class RescueBuffer {
     private var items: [Item] = []
     private(set) var shortcut: Shortcut = .lastPublic
     private var latestResult = Date.distantPast
+    /// Meldet Änderungen an den Einträgen (nur im Speicher, für die Karte im Verlauf).
+    var onChange: (() -> Void)?
+
+    private func changed() { onChange?() }
 
     func keep(_ text: String, isPrivate: Bool, reason: RescueReason, now: Date = Date(), queuedAt: Date? = nil) {
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
@@ -154,6 +158,7 @@ final class RescueBuffer {
                   let oldest = items.firstIndex(where: { !$0.isPrivate }) {
             items.remove(at: oldest)
         }
+        changed()
     }
 
     private func prune(_ now: Date) {
@@ -164,6 +169,17 @@ final class RescueBuffer {
     func current(now: Date = Date()) -> Item? {
         prune(now)
         guard case .saved(let id) = shortcut else { return nil }
+        return items.first { $0.id == id }
+    }
+
+    /// Jüngster Eintrag im Puffer, auch wenn ein späteres Diktat den Kurzbefehl abgelöst hat.
+    func latest(now: Date = Date()) -> Item? {
+        prune(now)
+        return items.last
+    }
+
+    func item(id: UUID, now: Date = Date()) -> Item? {
+        prune(now)
         return items.first { $0.id == id }
     }
 
@@ -197,11 +213,13 @@ final class RescueBuffer {
     func didDeliver(isPrivate: Bool = false, now: Date = Date()) {
         latestResult = now
         shortcut = isPrivate ? .unavailable : .lastPublic
+        changed()
     }
 
     func updateReason(id: UUID, to reason: RescueReason) {
         guard let index = items.firstIndex(where: { $0.id == id }) else { return }
         items[index].reason = reason
+        changed()
     }
 
     /// „Steht schon da“: kein zweites Einfügen über den Umweg des letzten Verlaufs-Eintrags.
@@ -211,6 +229,7 @@ final class RescueBuffer {
         if item.isPrivate {
             // Der einzige Text bleibt bis zum Ablauf über das Menü erreichbar.
             shortcut = .unavailable
+            changed()
         } else {
             remove(id)
         }
@@ -220,6 +239,7 @@ final class RescueBuffer {
     private func remove(_ id: UUID) {
         items.removeAll { $0.id == id }
         if shortcut == .saved(id) { shortcut = .unavailable }
+        changed()
     }
 
     func take(now: Date = Date()) -> Item? {
@@ -228,21 +248,149 @@ final class RescueBuffer {
         return item
     }
 
+    @discardableResult
+    func take(id: UUID, now: Date = Date()) -> Item? {
+        guard let found = self.item(id: id, now: now) else { return nil }
+        remove(found.id)
+        return found
+    }
+
     func clear() {
         items.removeAll()
         latestResult = .distantPast
         shortcut = .unavailable
+        changed()
     }
 }
 
-/// Eben eingefügten Text gezielt ersetzen oder markieren, ohne die Zwischenablage zu brauchen: zuerst über AX
-/// (Text links vom Cursor muss exakt dem Eingefügten entsprechen, sonst passiert nichts), sonst über ⇧← und Einfügen.
+/// Eben eingefügter Text wird nur ersetzt oder markiert, wenn Prozess, Feld und Textbereich/Text eindeutig belegt sind:
+/// derselbe Prozess, dasselbe AX-Feld, unveränderter Feldwert und genau der eingefügte Text am belegten Bereich.
+struct InsertionProof: Sendable {
+    let app: String?
+    let pid: pid_t
+    let element: AXRef
+    let rangeLocation: Int
+    let rangeLength: Int
+    let valueAfter: String
+    let inserted: String
+
+    var range: NSRange { NSRange(location: rangeLocation, length: rangeLength) }
+
+    /// Direkt nach erfolgreichem Einfügen aufnehmen. nil = kein positiver Beleg (z. B. kein lesbares AX-Feld).
+    @MainActor static func capture(inserted: String, app: String?) -> InsertionProof? {
+        guard !inserted.isEmpty, let front = FrontApp.current() else { return nil }
+        if let app, front.bundleID != app { return nil }
+        guard !ContextCapture.secureNow(pid: front.pid, bundleID: front.bundleID),
+              let el = ContextCapture.focusedElement(), !ContextCapture.isSecure(el) else { return nil }
+        var pid: pid_t = 0
+        guard AXUIElementGetPid(el, &pid) == .success, pid == front.pid else { return nil }
+        let (value, range) = ContextCapture.cursorState(of: el)
+        guard let value, let range, range.length == 0,
+              let r = TextReplacer.rangeOfJustInserted(inserted, value: value, cursor: range.location) else { return nil }
+        return InsertionProof(app: front.bundleID ?? app, pid: front.pid, element: AXRef(element: el),
+                              rangeLocation: r.location, rangeLength: r.length, valueAfter: value, inserted: inserted)
+    }
+
+    /// Rein & testbar: Prozess, Feld, Textstelle und unveränderter Text müssen übereinstimmen.
+    nonisolated static func verifies(app: String?, pid: pid_t?, inserted: String, range: NSRange, valueAfter: String,
+                                     currentApp: String?, currentPID: pid_t?, sameField: Bool,
+                                     currentValue: String?, secure: Bool) -> Bool {
+        guard !secure, sameField, currentPID == pid, app == nil || currentApp == app,
+              let currentValue, currentValue == valueAfter else { return false }
+        let ns = currentValue as NSString
+        let len = (inserted as NSString).length
+        guard len > 0, range.location >= 0, range.length == len,
+              range.location <= ns.length, range.location + range.length <= ns.length else { return false }
+        return ns.substring(with: range) == inserted
+    }
+
+    /// Positive Prüfung am lebenden Feld. nil = Ziel nicht mehr eindeutig -> nichts automatisch ersetzen.
+    @MainActor func verify() -> VerifiedInsertion? {
+        guard let current = FrontApp.current(),
+              !ContextCapture.secureNow(pid: current.pid, bundleID: current.bundleID),
+              let el = ContextCapture.focusedElement(), !ContextCapture.isSecure(el) else { return nil }
+        let sameField = CFEqual(el, element.element)
+        let (value, _) = ContextCapture.cursorState(of: el)
+        guard Self.verifies(app: app, pid: pid, inserted: inserted, range: range, valueAfter: valueAfter,
+                            currentApp: current.bundleID, currentPID: current.pid, sameField: sameField,
+                            currentValue: value, secure: false) else { return nil }
+        return VerifiedInsertion(element: element.element, app: current, range: range, inserted: inserted)
+    }
+}
+
+struct VerifiedInsertion {
+    let element: AXUIElement
+    let app: FrontApp
+    let range: NSRange
+    let inserted: String
+}
+
+/// Ursprüngliches Ziel eines Voice-Edits: App/PID, Fokus-Element, Auswahlbereich und Ausgangstext werden vor dem
+/// Umschreiben gebunden und unmittelbar vor dem Ersetzen erneut geprüft. Bei jeder Abweichung wird nichts
+/// überschrieben; der Text landet im Rettungs-Puffer/Zwischenablage.
+struct VoiceEditTarget: @unchecked Sendable {
+    let app: String?
+    let pid: pid_t
+    let element: AXRef
+    let rangeLocation: Int
+    let rangeLength: Int
+    let selectedText: String
+    let valueBefore: String?
+
+    var range: NSRange { NSRange(location: rangeLocation, length: rangeLength) }
+
+    @MainActor static func capture(element: AXUIElement, app: String?, selectedText: String) -> VoiceEditTarget? {
+        guard !selectedText.isEmpty, !ContextCapture.isSecure(element), let front = FrontApp.current(),
+              app == nil || front.bundleID == app else { return nil }
+        var pid: pid_t = 0
+        guard AXUIElementGetPid(element, &pid) == .success, pid == front.pid,
+              !ContextCapture.secureNow(pid: pid, bundleID: front.bundleID) else { return nil }
+        let (value, range) = ContextCapture.cursorState(of: element)
+        guard let value, let range, range.location >= 0, range.length > 0,
+              range.location + range.length <= (value as NSString).length else { return nil }
+        let selection = NSRange(location: range.location, length: range.length)
+        guard (value as NSString).substring(with: selection) == selectedText else { return nil }
+        return VoiceEditTarget(app: front.bundleID ?? app, pid: pid, element: AXRef(element: element),
+                               rangeLocation: selection.location, rangeLength: selection.length,
+                               selectedText: selectedText, valueBefore: value)
+    }
+
+    /// Rein & testbar: App/PID, Feld, Auswahlbereich und unveränderter Ausgangstext müssen exakt übereinstimmen.
+    nonisolated static func verifies(app: String?, pid: pid_t, selectedText: String, rangeLocation: Int, rangeLength: Int,
+                                     valueBefore: String?, currentApp: String?, currentPID: pid_t?, sameField: Bool,
+                                     currentValue: String?, currentRangeLocation: Int?, currentRangeLength: Int?,
+                                     secure: Bool) -> Bool {
+        guard !secure, sameField, currentPID == pid, app == nil || currentApp == app,
+              currentRangeLocation == rangeLocation, currentRangeLength == rangeLength,
+              let currentValue, let valueBefore, currentValue == valueBefore else { return false }
+        let ns = currentValue as NSString
+        let len = (selectedText as NSString).length
+        guard len > 0, rangeLength == len, rangeLocation >= 0, rangeLocation <= ns.length,
+              rangeLocation + rangeLength <= ns.length else { return false }
+        return ns.substring(with: NSRange(location: rangeLocation, length: rangeLength)) == selectedText
+    }
+
+    /// Positive Prüfung am lebenden Feld. false = Ziel nicht mehr eindeutig -> nichts überschreiben.
+    @MainActor func verify() -> Bool {
+        guard let current = FrontApp.current(),
+              !ContextCapture.secureNow(pid: current.pid, bundleID: current.bundleID),
+              let el = ContextCapture.focusedElement(), !ContextCapture.isSecure(el) else { return false }
+        let sameField = CFEqual(el, element.element)
+        let (value, range) = ContextCapture.cursorState(of: el)
+        return Self.verifies(app: app, pid: pid, selectedText: selectedText, rangeLocation: rangeLocation, rangeLength: rangeLength,
+                             valueBefore: valueBefore, currentApp: current.bundleID, currentPID: current.pid,
+                             sameField: sameField, currentValue: value,
+                             currentRangeLocation: range.map { Int($0.location) },
+                             currentRangeLength: range.map { Int($0.length) }, secure: false)
+    }
+}
+
+/// Eben eingefügten Text gezielt ersetzen oder markieren, ohne die Zwischenablage zu brauchen: nur über einen
+/// positiven Einfügebeleg (Prozess, Feld, Textbereich/Text). Blindes ⇧← gibt es nicht mehr; ohne Beleg bleibt der
+/// Text unangetastet und die App bietet sicheres Kopieren an.
 /// Für `Wörtlich` (Snippet), `Original` (Chamäleon) und die stehende Markierung nach dem Voice-Edit (D-007).
 @MainActor
 enum TextReplacer {
-    /// Mehr Zeichen markiert Tell nie per Tastatur (danach wäre ⇧← zu langsam und zu unsicher)
-    static let keyboardLimit = 1_500
-
     /// Wo steht `inserted` direkt links vom Cursor? (UTF-16, rein, testbar). nil = Feld wurde inzwischen geändert.
     nonisolated static func rangeOfJustInserted(_ inserted: String, value: String, cursor: Int) -> NSRange? {
         let ns = value as NSString
@@ -258,60 +406,51 @@ enum TextReplacer {
         return String(replacement.dropFirst(inserted.count))
     }
 
-    /// Ersetzt den eben eingefügten Text. `app`: Bundle-ID beim Einfügen (vorne muss noch dieselbe sein).
+    /// Ersetzt den eben eingefügten Text nur, wenn der Einfügebeleg noch exakt auf dasselbe Feld und denselben
+    /// Textbereich zeigt. `app`: Bundle-ID beim Einfügen (vorne muss noch dieselbe sein).
     static func replaceJustInserted(_ inserted: String, with replacement: String, app: String?,
+                                    proof: InsertionProof?,
                                     paste: @MainActor (String) async -> PasteResult) async -> Bool {
-        guard inserted != replacement, let front = FrontApp.current(), front.bundleID == app, !ContextCapture.secureNow() else { return false }
+        guard inserted != replacement, let proof, proof.inserted == inserted,
+              let target = proof.verify(), app == nil || target.app.bundleID == app,
+              !ModeTable.isTerminal(target.app.bundleID) else { return false }
         if let tail = appendOnly(from: inserted, to: replacement) {
+            let end = proof.range.location + proof.range.length
+            guard selectRange(CFRange(location: end, length: 0), in: target.element) else { return false }
+            if let result = await Paster.insertDirectAX(tail, target: target.element, app: target.app) { return result == .pasted }
             return await paste(tail) == .pasted
         }
-        if ModeTable.isTerminal(app) { return false }   // ⇧← markiert im Terminal nichts
-        if !ContextCapture.isChromiumBased(front), select(inserted, viaAXIn: front) {
-            if let result = await Paster.insertDirectAX(replacement, app: front) { return result == .pasted }
-            return await paste(replacement) == .pasted
+        guard selectRange(CFRange(location: proof.range.location, length: proof.range.length), in: target.element) else {
+            return false
         }
-        guard selectByKeyboard(inserted) else { return false }
+        if let result = await Paster.insertDirectAX(replacement, target: target.element, app: target.app) { return result == .pasted }
         return await paste(replacement) == .pasted
     }
 
-    /// Nach dem Voice-Edit: neuen Text markiert lassen, damit „noch kürzer“ direkt weiterarbeitet.
+    /// Rein: steht der Cursor (leere Auswahl) noch exakt am Ende des eingefügten Texts?
+    nonisolated static func cursorAtSelectionEnd(range: NSRange, cursorLocation: Int?, cursorLength: Int?) -> Bool {
+        guard cursorLength == 0, let cursorLocation else { return false }
+        return cursorLocation == range.location + range.length
+    }
+
+    /// Nach dem Voice-Edit: neuen Text markiert lassen, aber nur mit positivem Einfügebeleg, bestätigter Auswahl
+    /// und Cursor noch am Ende des eben eingefügten Texts (sonst hat der Nutzer/eine App weitergeschrieben).
     @discardableResult
-    static func selectJustInserted(_ inserted: String, app: String?) -> Bool {
-        guard let front = FrontApp.current(), front.bundleID == app, !ModeTable.isTerminal(app), !ContextCapture.secureNow() else { return false }
-        if !ContextCapture.isChromiumBased(front), select(inserted, viaAXIn: front) { return true }
-        return selectByKeyboard(inserted)
+    static func selectJustInserted(_ inserted: String, app: String?, proof: InsertionProof? = nil) -> Bool {
+        guard let front = FrontApp.current(), front.bundleID == app, !ModeTable.isTerminal(app),
+              !ContextCapture.secureNow(), let proof, proof.inserted == inserted,
+              let target = proof.verify() else { return false }
+        let (_, cursor) = ContextCapture.cursorState(of: target.element)
+        guard Self.cursorAtSelectionEnd(range: target.range, cursorLocation: cursor.map { Int($0.location) },
+                                        cursorLength: cursor.map { Int($0.length) }) else { return false }
+        return selectRange(CFRange(location: target.range.location, length: target.range.length), in: target.element)
     }
 
-    private static func select(_ inserted: String, viaAXIn app: FrontApp) -> Bool {
-        guard Paster.accessibilityTrusted, let el = ContextCapture.focusedElement(), !ContextCapture.isSecure(el) else { return false }
-        let (value, range) = ContextCapture.cursorState(of: el)
-        guard let value, let range, range.length == 0,
-              let r = rangeOfJustInserted(inserted, value: value, cursor: range.location) else { return false }
-        guard ContextCapture.setSelectedRange(el, CFRange(location: r.location, length: r.length)) else { return false }
-        // gegenprüfen: hat das Feld die Auswahl wirklich übernommen?
-        return ContextCapture.cursorState(of: el).range.map { $0.location == r.location && $0.length == r.length } ?? false
-    }
-
-    private static func selectByKeyboard(_ inserted: String) -> Bool {
-        let n = inserted.count
-        guard Paster.accessibilityTrusted, n > 0, n <= keyboardLimit else { return false }
-        for e in shiftLeftEvents(count: n) { e.post(tap: .cghidEventTap) }
+    private static func selectRange(_ range: CFRange, in element: AXUIElement) -> Bool {
+        guard ContextCapture.setSelectedRange(element, range),
+              let read = ContextCapture.selectedRange(of: element),
+              read.location == range.location, read.length == range.length else { return false }
         return true
-    }
-
-    /// ⇧← als markierte eigene Events (im Selftest nur gebaut, nie gesendet)
-    nonisolated static func shiftLeftEvents(count: Int) -> [CGEvent] {
-        let src = CGEventSource(stateID: .hidSystemState)
-        var out: [CGEvent] = []
-        for _ in 0..<max(0, count) {
-            for down in [true, false] {
-                guard let e = CGEvent(keyboardEventSource: src, virtualKey: 123, keyDown: down) else { continue }
-                e.flags = .maskShift
-                e.setIntegerValueField(.eventSourceUserData, value: Paster.eventTag)
-                out.append(e)
-            }
-        }
-        return out
     }
 }
 
@@ -384,27 +523,31 @@ struct DeliveryProbe {
         }
     }
 
-    /// Adaptiver Poll-Takt (2 → 4 → 8 → 15 ms): native Apps verarbeiten ⌘V in 1–3 ms, statt blind 15 ms zu warten.
+    /// Adaptiver Poll-Takt: sehr schnelle Erstchecks (native Apps bestätigen ⌘V oft in 1–8 ms), danach
+    /// feinere späte Stufen bis 120 ms. Die letzte Wartezeit wird am 350-ms-Budget gekappt, damit auch
+    /// träge Electron-/Chromium-Apps das volle Fenster behalten und nicht vorzeitig als Fehlschlag gelten.
+    static let pollDelaysMs = [2, 4, 8, 15, 25, 45, 80, 120]
+    static let confirmTimeoutMs = 350
+
     static func pollDelayMs(attempt: Int) -> Int {
-        switch attempt {
-        case 0: return 2
-        case 1: return 4
-        case 2: return 8
-        default: return 15
-        }
+        pollDelaysMs[min(max(0, attempt), pollDelaysMs.count - 1)]
     }
 
     /// Direktes Schreiben liest sofort. Nur solange der alte Wert sichtbar ist, denselben Prüftakt
     /// wie bei ⌘V nutzen. Bei fremdem Inhalt, Abbruch oder unlesbarem Feld sofort aufhören.
     func confirmed(immediate: Bool, timeoutMs: Int = 350) async -> Bool {
         guard let expected else { return false }
-        let deadline = ContinuousClock.now.advanced(by: .milliseconds(timeoutMs))
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: .milliseconds(timeoutMs))
         var attempt = 0
         while !Task.isCancelled {
             if !immediate || attempt > 0 {
-                let wait = Self.pollDelayMs(attempt: immediate ? attempt - 1 : attempt)
-                guard ContinuousClock.now.advanced(by: .milliseconds(wait)) <= deadline else { return false }
-                do { try await Task.sleep(for: .milliseconds(wait)) } catch { return false }
+                let waitMs = Self.pollDelayMs(attempt: immediate ? attempt - 1 : attempt)
+                let remaining = clock.now.duration(to: deadline)
+                guard remaining > .zero else { return false }
+                let planned = Duration.milliseconds(waitMs)
+                let sleepFor = planned < remaining ? planned : remaining
+                do { try await Task.sleep(for: sleepFor) } catch { return false }
             }
             guard !Task.isCancelled, let now = read() else { return false }
             if now != before { return now == expected }

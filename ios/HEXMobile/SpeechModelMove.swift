@@ -1,4 +1,4 @@
-import FluidAudio
+import TellShared
 import Foundation
 
 extension SpeechModelStore {
@@ -31,13 +31,13 @@ extension SpeechModelStore {
         )
         // Auto-heal completion markers for models already fully present on disk so restarts
         // or TestFlight updates never trigger redundant re-downloads.
-        if AsrModels.modelsExist(at: ParakeetTranscriber.cacheDirectory, version: .v2),
-           !isComplete(ParakeetTranscriber.cacheDirectory) {
+        if !isComplete(ParakeetTranscriber.cacheDirectory),
+           AsrModels.modelsExist(at: ParakeetTranscriber.cacheDirectory, version: .v2) {
             markComplete(ParakeetTranscriber.cacheDirectory)
         }
         // Ultra's files are each checked against their digest as they land, so a complete
         // folder from before the marker is complete.
-        if ParakeetUltraModel.isDownloaded(), !isComplete(ParakeetUltraModel.directory) {
+        if !isComplete(ParakeetUltraModel.directory), ParakeetUltraModel.isDownloaded() {
             markComplete(ParakeetUltraModel.directory)
         }
     }

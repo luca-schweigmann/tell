@@ -102,7 +102,7 @@ final class Settings: ObservableObject {
     @Published var showMenuBarIcon: Bool { didSet { if !isReloading { d.set(showMenuBarIcon, forKey: "showMenuBarIcon") } } }
     /// „Direkt an T3“: Bildschirmfoto gleich beim Start anhängen (Standard an; S schaltet es je Nachricht um)
     @Published var t3ScreenshotDefault: Bool { didSet { if !isReloading { d.set(t3ScreenshotDefault, forKey: "t3ScreenshotDefault") } } }
-    /// Bereich des App-Shot-Bildes (Standard: aktives Fenster mit automatischem Rückfall auf aktiven Monitor)
+    /// Bereich des App-Shot-Bildes (Standard: aktives Fenster; schlägt die Fensteraufnahme fehl, bleibt das Bild aus)
     @Published var t3ShotScope: T3ShotScope { didSet { if !isReloading { d.set(t3ShotScope.rawValue, forKey: "t3ShotScope") } } }
     /// Dezenter Fokus-Ring an der Mausposition auf dem App-Shot-Screenshot (wenn nicht gezeichnet wurde)
     @Published var t3CursorMarker: Bool { didSet { if !isReloading { d.set(t3CursorMarker, forKey: "t3CursorMarker") } } }
@@ -138,6 +138,8 @@ final class Settings: ObservableObject {
     @Published var clipsDefaultAutoZoom: Bool { didSet { if !isReloading { d.set(clipsDefaultAutoZoom, forKey: "clips.autoZoom") } } }
     /// Standard-Schutzprofil für neue Meetings (gespiegelt in `meetingsProfile`)
     @Published var meetingsDefaultProfile: MeetingPrivacyProfile { didSet { if !isReloading { d.set(meetingsDefaultProfile.rawValue, forKey: "meetingsProfile") } } }
+    /// „Leave dictation out of meetings“: Während eines Diktats bleibt die Meeting-Mikrofonspur still (Standard an).
+    @Published var leaveDictationOutOfMeetings: Bool { didSet { if !isReloading { d.set(leaveDictationOutOfMeetings, forKey: "leaveDictationOutOfMeetings") } } }
 
     /// Wie oft die Tasten-Legende unter der App-Shot-Pille schon gezeigt wurde (nur die ersten `appShotHintLimit` Male)
     static let appShotHintLimit = 3
@@ -199,7 +201,9 @@ final class Settings: ObservableObject {
         d = defaults
         triggers = TriggerConfig.load(d)
         pasteEnabled = d.object(forKey: "pasteEnabled") as? Bool ?? true
-        keepInClipboard = d.object(forKey: "keepInClipboard") as? Bool ?? true
+        // Neustand: Direktes AX-Einfügen aktiv (Text bleibt nicht in der Zwischenablage). Bestehende gespeicherte
+        // Einstellungen (true/false) bleiben unverändert; nur fehlender Schlüssel fällt auf false.
+        keepInClipboard = d.object(forKey: "keepInClipboard") as? Bool ?? false
         restoreDelayMs = d.object(forKey: "restoreDelayMs") as? Int ?? 150
         contextEnabled = d.object(forKey: "contextEnabled") as? Bool ?? true
         autoLearn = d.object(forKey: "autoLearn") as? Bool ?? true
@@ -236,6 +240,7 @@ final class Settings: ObservableObject {
         clipsDefaultProfile = (MeetingPrivacyProfile(rawValue: d.string(forKey: "clips.profile") ?? "") ?? .privat).publicNormalized
         clipsDefaultAutoZoom = d.object(forKey: "clips.autoZoom") as? Bool ?? false
         meetingsDefaultProfile = (MeetingPrivacyProfile(rawValue: d.string(forKey: "meetingsProfile") ?? "") ?? .point).publicNormalized
+        leaveDictationOutOfMeetings = d.object(forKey: "leaveDictationOutOfMeetings") as? Bool ?? true
         appShotHintCount = max(0, d.integer(forKey: "appShotHintCount"))
         settingsTab = d.string(forKey: "settingsTab") ?? ""
         firstUseTimestamp = max(0, d.double(forKey: "firstUseTimestamp"))
@@ -292,6 +297,7 @@ final class Settings: ObservableObject {
         take("clipsDefaultProfile", \.clipsDefaultProfile)
         take("clipsDefaultAutoZoom", \.clipsDefaultAutoZoom)
         take("meetingsDefaultProfile", \.meetingsDefaultProfile)
+        take("leaveDictationOutOfMeetings", \.leaveDictationOutOfMeetings)
         // `isReloading` unterdrückt die didSet-Spiegelung: die MCP-Sperrliste hier ausdrücklich nachziehen; ist eine der
         // Listen in den Defaults unlesbar, sperrt `refresh` den Diktatzugang für Agents (fail-closed)
         isReloading = false

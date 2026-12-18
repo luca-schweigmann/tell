@@ -148,14 +148,12 @@ private struct KeyboardKeyButtonStyle: ButtonStyle {
 
 /// The top row's tap band: the 26 pt pills keep their size and centre in it.
 private enum TopBarMetrics {
-    static let height: CGFloat = 40
+    static let height: CGFloat = 44
     static let hitWidth: CGFloat = 44
     /// The surface's side inset, owned by the end controls so taps reach the edges.
     static let sideInset: CGFloat = 10
     /// The Hex mark's label before its side inset.
     static let hexMarkWidth: CGFloat = 22
-    /// How far the mark's tap area reaches into the status group's slot.
-    static let hexMarkOverlap = hitWidth - sideInset - hexMarkWidth
 }
 
 /// The row's full height and at least 44 pt of width, without drawing any of it:
@@ -260,9 +258,11 @@ private struct RepeatDeleteKey: View {
 private struct TrackpadSpaceKey: View {
     let palette: KeyboardChromePalette
     let minWidth: CGFloat
+    let languageHint: String?
     @Binding var isTrackpad: Bool
     let onPress: () -> Void
     let onSpace: () -> Void
+    let onLanguageSwipe: (Int) -> Void
     let onMove: (Int) -> Void
     let onStep: () -> Void
 
@@ -270,14 +270,17 @@ private struct TrackpadSpaceKey: View {
     @GestureState private var isTouching = false
     @State private var isPressing = false
     @State private var startX: CGFloat = 0
-    @State private var anchorX: CGFloat = 0
+    @State private var startY: CGFloat = 0
     @State private var lastX: CGFloat = 0
+    @State private var lastY: CGFloat = 0
+    @State private var pressStartedAt: TimeInterval = 0
+    @State private var anchorX: CGFloat = 0
     @State private var holdTask: Task<Void, Never>?
 
     var body: some View {
-        Text("space")
-            .font(.system(size: 15, weight: .regular))
-            .foregroundStyle(palette.textMuted)
+        Text(languageHint ?? String(localized: "space"))
+            .font(.system(size: languageHint == nil ? 15 : 13, weight: languageHint == nil ? .regular : .semibold))
+            .foregroundStyle(languageHint == nil ? palette.textMuted : palette.textBase)
             .lineLimit(1)
             .opacity(isTrackpad ? 0 : 1)
             .frame(minWidth: minWidth, maxWidth: .infinity)
@@ -291,8 +294,14 @@ private struct TrackpadSpaceKey: View {
             .gesture(
                 DragGesture(minimumDistance: 0)
                     .updating($isTouching) { _, touching, _ in touching = true }
-                    .onChanged { value in moved(to: value.location.x, from: value.startLocation.x) }
-                    .onEnded { _ in finish(typesSpace: true) }
+                    .onChanged { value in
+                        moved(to: value.location.x, y: value.location.y, from: value.startLocation.x, y: value.startLocation.y)
+                    }
+                    .onEnded { value in
+                        lastX = value.location.x
+                        lastY = value.location.y
+                        finish(typesSpace: true)
+                    }
             )
             .onChange(of: isTouching) { _, touching in
                 guard !touching else { return }
@@ -301,14 +310,19 @@ private struct TrackpadSpaceKey: View {
             }
             .accessibilityElement(children: .combine)
             .accessibilityAddTraits(.isButton)
+            .accessibilityLabel(languageHint == nil ? String(localized: "space") : String(localized: "Dictation language: \(languageHint ?? "")"))
             .accessibilityAction { onSpace() }
     }
 
-    private func moved(to x: CGFloat, from start: CGFloat) {
+    private func moved(to x: CGFloat, y: CGFloat, from start: CGFloat, y startYValue: CGFloat) {
+        let now = Date().timeIntervalSince1970
         lastX = x
+        lastY = y
         if !isPressing {
             isPressing = true
             startX = start
+            startY = startYValue
+            pressStartedAt = now
             onPress()
             holdTask?.cancel()
             holdTask = Task { @MainActor in
@@ -317,18 +331,25 @@ private struct TrackpadSpaceKey: View {
                 begin(at: lastX)
             }
         }
-        guard isTrackpad else {
-            if abs(x - startX) >= FullKeyboardEngine.trackpadActivationDistance {
-                begin(at: x)
-            }
+        guard !isTrackpad else {
+            let step = FullKeyboardEngine.trackpadPointsPerCharacter
+            let steps = Int(((x - anchorX) / step).rounded(.towardZero))
+            guard steps != 0 else { return }
+            anchorX += CGFloat(steps) * step
+            onMove(steps)
+            onStep()
             return
         }
-        let step = FullKeyboardEngine.trackpadPointsPerCharacter
-        let steps = Int(((x - anchorX) / step).rounded(.towardZero))
-        guard steps != 0 else { return }
-        anchorX += CGFloat(steps) * step
-        onMove(steps)
-        onStep()
+        // A quick horizontal drag stays a language-swipe candidate until lift; a vertical or
+        // longer drag keeps the familiar sliding trackpad.
+        let startPoint = CGPoint(x: startX, y: startY)
+        let current = CGPoint(x: x, y: y)
+        if SpaceLanguageSwipe.isSwipeCandidate(from: startPoint, to: current, duration: now - pressStartedAt) {
+            return
+        }
+        if hypot(x - startX, y - startY) >= FullKeyboardEngine.trackpadActivationDistance {
+            begin(at: x)
+        }
     }
 
     private func begin(at x: CGFloat) {
@@ -346,7 +367,18 @@ private struct TrackpadSpaceKey: View {
         isPressing = false
         if isTrackpad {
             setTrackpad(false)
-        } else if typesSpace {
+            return
+        }
+        let now = Date().timeIntervalSince1970
+        let elapsed = now - pressStartedAt
+        // A still hold that outlived the trackpad delay belongs to the cursor, never a space.
+        if elapsed >= FullKeyboardEngine.trackpadHoldDelay { return }
+        guard typesSpace else { return }
+        let start = CGPoint(x: startX, y: startY)
+        let end = CGPoint(x: lastX, y: lastY)
+        if let step = SpaceLanguageSwipe.step(from: start, to: end, duration: elapsed) {
+            onLanguageSwipe(step)
+        } else {
             onSpace()
         }
     }
@@ -400,25 +432,152 @@ extension View {
     }
 }
 
-/// Beside the dictation bar's Hex mark while dictations paste translated: the target's code
+/// While dictations paste translated, show the target's code
 /// ("EN"), so a dictation never comes out in another language by surprise.
 private struct TranslationBadge: View {
     let target: String
     let palette: KeyboardChromePalette
 
     var body: some View {
-        HStack(spacing: 2) {
+        HStack(spacing: 4) {
             Image(systemName: "arrow.right")
-                .font(.system(size: 8, weight: .bold))
+                .font(.system(size: 11, weight: .medium))
             Text(TranslationPasteChoice.badge(target: target))
-                .font(.system(size: 10, weight: .semibold))
+                .font(.system(size: 13, weight: .medium))
         }
         .foregroundStyle(palette.textBase)
-        .padding(.horizontal, 5)
-        .frame(height: 16)
+        .padding(.horizontal, 11)
+        .frame(height: 26)
         .background(palette.chipActiveFill, in: Capsule())
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(TranslationPasteChoice.translatingLabel(target: target))
+    }
+}
+
+extension TellHistoryEntry.Source {
+    /// Localised source label for the app and keyboard surfaces.
+    var localizedLabel: String {
+        switch self {
+        case .keyboard: String(localized: "Keyboard")
+        case .app: String(localized: "iPhone")
+        case .mac: String(localized: "Mac")
+        }
+    }
+}
+
+/// Recent dictations open from the full keyboard’s style menu or a hold on the
+/// compact bar’s Tell mark. The compact bar places its entries side by side so
+/// they fit its height; the full keyboard uses a vertical bottom card. Every row is a 44 pt+
+/// target, text follows Dynamic Type, and the solid card uses the keyboard's popup palette.
+struct RecentDictationsOverlay: View {
+    let entries: [TellHistoryEntry]
+    var compactLayout = false
+    var palette = FullKeyboardPalette(isDark: false)
+    let onSelect: (TellHistoryEntry) -> Void
+    let onDismiss: () -> Void
+
+    @Environment(\.dynamicTypeSize) private var typeSize
+
+    private var textBase: Color { Color(uiColor: palette.textBase) }
+    private var textMuted: Color { Color(uiColor: palette.textMuted) }
+
+    var body: some View {
+        ZStack {
+            Color.black.opacity(palette.isDark ? 0.42 : 0.28)
+                .ignoresSafeArea()
+                .contentShape(Rectangle())
+                .onTapGesture(perform: onDismiss)
+                .accessibilityHidden(true)
+
+            panel
+                .frame(maxWidth: compactLayout ? .infinity : 420, alignment: .leading)
+                .frame(maxHeight: .infinity, alignment: compactLayout ? .center : .bottom)
+                .padding(compactLayout ? 4 : 12)
+        }
+        .accessibilityAddTraits(.isModal)
+    }
+
+    private var panel: some View {
+        VStack(alignment: .leading, spacing: compactLayout ? 2 : 6) {
+            HStack(spacing: 4) {
+                Text("Recent dictations")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(textBase)
+                    .lineLimit(typeSize.isAccessibilitySize ? 2 : 1)
+                Spacer(minLength: 4)
+                Button(action: onDismiss) {
+                    Image(systemName: "xmark")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(textMuted)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(Text("Close"))
+            }
+            .frame(minHeight: 44)
+            if entries.isEmpty {
+                Text("No dictations yet")
+                    .font(.footnote)
+                    .foregroundStyle(textMuted)
+                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            } else if compactLayout {
+                HStack(spacing: 6) {
+                    ForEach(entries) { entry in
+                        entryButton(entry, compact: true)
+                    }
+                }
+            } else {
+                VStack(spacing: 0) {
+                    ForEach(Array(entries.enumerated()), id: \.element.id) { index, entry in
+                        if index > 0 { Divider() }
+                        entryButton(entry, compact: false)
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, compactLayout ? 8 : 14)
+        .padding(.vertical, compactLayout ? 2 : 10)
+        .background(
+            Color(uiColor: palette.popupFill),
+            in: RoundedRectangle(cornerRadius: compactLayout ? 16 : 20, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: compactLayout ? 16 : 20, style: .continuous)
+                .stroke(Color(uiColor: palette.popupBorder), lineWidth: 0.5)
+        )
+        .shadow(color: Color(uiColor: palette.popupShadow), radius: 12, x: 0, y: 4)
+    }
+
+    private func entryButton(_ entry: TellHistoryEntry, compact: Bool) -> some View {
+        Button {
+            onSelect(entry)
+        } label: {
+            VStack(alignment: .leading, spacing: compact ? 2 : 4) {
+                Text(entry.text)
+                    .font(compact ? .caption.weight(.medium) : .subheadline)
+                    .foregroundStyle(textBase)
+                    .lineLimit(compact ? 3 : 2)
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                if !compact {
+                    Text("\(entry.source.localizedLabel) · \(entry.createdAt.formatted(date: .abbreviated, time: .shortened))")
+                        .font(.caption)
+                        .foregroundStyle(textMuted)
+                        .lineLimit(1)
+                }
+            }
+            .frame(maxWidth: .infinity, minHeight: compact ? 60 : 48, alignment: .leading)
+            .padding(.horizontal, compact ? 6 : 2)
+            .padding(.vertical, compact ? 4 : 8)
+            .background(
+                compact ? Color(uiColor: palette.chipFill) : Color.clear,
+                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(Text(verbatim: "\(entry.text). \(String(localized: "Tap to insert"))"))
     }
 }
 
@@ -442,11 +601,14 @@ struct KeyboardSurfaceView: View {
     @State private var pressBegan = false
     /// This press's hold started the dictation, so the Dictate button's tap action skips it.
     @State private var holdTookPress = false
+    /// The Tell mark's long press opened recent dictations; its Button tap must not dictate too.
+    @State private var tellMarkLongPressFired = false
     @GestureState private var isPressingWell = false
     /// That long press's own touch-up, so it doesn't also pick the language.
     @State private var removeTookPress = false
     /// The space bar slides the cursor: the keys' glyphs blank out, as on the full keyboard.
     @State private var isTrackpadActive = false
+    @State private var dismissedMessage = false
 
     private static let wellHeight: CGFloat = 44
     private static let controlHeight: CGFloat = 34
@@ -490,16 +652,30 @@ struct KeyboardSurfaceView: View {
             }
             .padding(.horizontal, TopBarMetrics.sideInset)
         }
+        .onChange(of: model.statusSlot) { _, _ in dismissedMessage = false }
         .onChange(of: model.activeTray) { _, _ in
             removeTookPress = false
         }
-        .padding(.top, 4)
-        .padding(.bottom, 6)
+        .padding(.top, 2)
+        .padding(.bottom, 4)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(isHostedExtension ? Color.clear : HexTheme.bgDeep)
+        .overlay {
+            if model.showsRecentDictations {
+                RecentDictationsOverlay(
+                    entries: model.recentDictations,
+                    compactLayout: true,
+                    palette: FullKeyboardPalette(isDark: palette.isDark),
+                    onSelect: { model.selectRecentDictation(id: $0.id) },
+                    onDismiss: { model.dismissRecentDictations() }
+                )
+                .transition(.opacity)
+            }
+        }
+        .zIndex(model.showsRecentDictations ? 10 : 0)
     }
 
-    // MARK: - Top Bar (40 pt around 26 pt visuals, permanently mounted ZStack)
+    // MARK: - Top Bar (44 pt around 26 pt visuals, permanently mounted ZStack)
 
     private var topBar: some View {
         let p = palette
@@ -522,63 +698,106 @@ struct KeyboardSurfaceView: View {
     private func defaultTopBar(palette p: KeyboardChromePalette) -> some View {
         HStack(spacing: 8) {
             Button {
-                model.onKeyFeedback?()
-                switch model.route {
-                case .setUp:
-                    // The bar already says that dictation needs Full Access.
-                    break
-                case .warm:
-                    // As Dictate, which shows only while nothing records.
-                    if !isStageActive { model.onDictateTap?() }
-                case .inKeyboard:
-                    model.onLocalDictateTap?()
-                case .needsModel, .opensHex:
-                    model.dictateWhereUnavailable()
+                if tellMarkLongPressFired {
+                    tellMarkLongPressFired = false
+                    return
                 }
+                model.dismissRecentDictations()
+                handleIdleStageTap()
             } label: {
-                HexMarkView(
-                    size: 16,
-                    color: isStageActive && p.isDark ? HexTheme.warmPearl : p.textBase
+                TellMarkView(
+                    size: 18,
+                    color: p.textBase,
+                    coreColor: model.stagePhase == .recording ? HexTheme.warmMic : nil
                 )
                 .frame(width: TopBarMetrics.hexMarkWidth, height: 26, alignment: .leading)
                 .padding(.leading, TopBarMetrics.sideInset)
                 .topBarHitTarget(alignment: .leading)
             }
             .buttonStyle(.plain)
+            .simultaneousGesture(
+                LongPressGesture(minimumDuration: 0.45)
+                    .onEnded { _ in
+                        guard !isStageActive else { return }
+                        tellMarkLongPressFired = true
+                        model.onSelectionStep?()
+                        model.onShowRecentDictations?()
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+                            tellMarkLongPressFired = false
+                        }
+                    }
+            )
             .accessibilityLabel(hexMarkLabel)
-
-            // The mark's tap area reaches past its pill into this group's slot: the
-            // outdent keeps the badge and the status where they were.
-            HStack(spacing: 8) {
-                if let target = model.translatingTo {
-                    TranslationBadge(target: target, palette: p)
-                }
-
-                leadingAccessory(palette: p)
+            .accessibilityHint(Text("Hold for recent dictations"))
+            .accessibilityAction(named: Text("Recent dictations")) {
+                model.onShowRecentDictations?()
             }
-            .padding(.leading, -TopBarMetrics.hexMarkOverlap)
+            .disabled(isStageActive)
 
-            Spacer(minLength: 4)
+            Spacer(minLength: 0)
+            barContext(palette: p)
+            Spacer(minLength: 0)
 
-            if showsPasteDictation {
-                pasteDictationChip(palette: p)
-                Spacer(minLength: 4)
-            }
-
-            // A note (the translation's, or why a dictation tap can't dictate here) takes the
-            // bar's width with ✕ for its few seconds.
             if let note = barNote {
                 noteActions(note, palette: p)
-            } else if model.showsLanguageSwitch || model.showsTranslationSwitch {
-                languageTrigger(palette: p)
-            }
-
-            if barNote == nil {
+            } else if model.hasFullAccess {
                 styleTrigger(palette: p)
-                    .hexTrayReveal(model.hasFullAccess, reduceMotion: reduceMotion, offsetY: 0)
             }
         }
         .frame(height: TopBarMetrics.height)
+    }
+
+    /// A blocking message temporarily owns the context slot. At rest only the
+    /// highest-priority action shows, and the translation badge opens its tray.
+    @ViewBuilder
+    private func barContext(palette p: KeyboardChromePalette) -> some View {
+        switch model.statusSlot {
+        case .noAccess:
+            Text(KeyboardSetupCopy.fullAccessNeeded)
+                .font(.system(size: 13))
+                .foregroundStyle(p.textMuted)
+                .lineLimit(2)
+                .accessibilityLabel("Full Access is off. \(KeyboardSetupCopy.fullAccessNeeded)")
+        case .translationNote(let note):
+            translationNote(note, palette: p)
+        case .dictationBlock(let block):
+            Text(block.line)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(p.textBase)
+                .lineLimit(2)
+                .minimumScaleFactor(0.8)
+        case .message(let text, let isFailure) where !dismissedMessage:
+            Text(text)
+                .font(.system(size: isFailure ? 11 : 13))
+                .foregroundStyle(isFailure ? p.textBase : p.textMuted)
+                .lineLimit(2)
+                .minimumScaleFactor(0.85)
+        case .none, .warm, .starting, .recording, .message:
+            if let status = model.recoveryStatusText {
+                Text(status)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(p.textMuted)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+                    .accessibilityLabel(status)
+            } else if let target = model.translatingTo {
+                Button {
+                    model.onKeyFeedback?()
+                    model.setActiveTray(.language, reduceMotion: reduceMotion)
+                } label: {
+                    TranslationBadge(target: target, palette: p)
+                }
+                .buttonStyle(TopBarChipButtonStyle())
+            } else if showsPasteDictation {
+                pasteDictationOffer(palette: p)
+            } else if model.stagePhase == .recording {
+                KeyboardRecordingClockText(clock: model.clock, color: p.textBase)
+            } else if model.showsLanguageSwitch || model.showsTranslationSwitch {
+                languageTrigger(palette: p)
+            } else if model.statusSlot == .warm {
+                KeyboardWarmRemainingText(clock: model.clock, color: p.textMuted)
+            }
+        }
     }
 
     /// What the Hex mark does, for VoiceOver.
@@ -589,12 +808,14 @@ struct KeyboardSurfaceView: View {
     private enum BarNote {
         case translation
         case dictationBlock
+        case message
     }
 
     private var barNote: BarNote? {
         switch model.statusSlot {
         case .translationNote: .translation
         case .dictationBlock: .dictationBlock
+        case .message where !dismissedMessage: .message
         default: nil
         }
     }
@@ -607,6 +828,7 @@ struct KeyboardSurfaceView: View {
                 switch note {
                 case .translation: model.onDismissTranslationNote?()
                 case .dictationBlock: model.dismissDictationBlock()
+                case .message: dismissedMessage = true
                 }
             } label: {
                 Image(systemName: "xmark")
@@ -631,20 +853,45 @@ struct KeyboardSurfaceView: View {
 
     private func pasteDictationChip(palette p: KeyboardChromePalette) -> some View {
         Button {
-            model.onKeyFeedback?()
+            model.setActiveTray(.none, reduceMotion: reduceMotion)
             model.onPasteDictation?()
         } label: {
-            Text("Paste dictation")
-                .font(.system(size: 13, weight: .medium))
+            Text(model.offeredDictationIsHeld ? String(localized: "Insert last dictation") : String(localized: "Paste dictation"))
+                .font(.system(size: model.offeredDictationIsHeld ? 12 : 13, weight: .medium))
                 .foregroundStyle(p.textBase)
                 .lineLimit(1)
-                .fixedSize()
+                .minimumScaleFactor(0.8)
                 .padding(.horizontal, 11)
                 .frame(height: 26)
                 .background(p.chipActiveFill, in: Capsule())
         }
         .buttonStyle(TopBarChipButtonStyle())
+        .accessibilityLabel(model.offeredDictationIsHeld ? String(localized: "Insert last dictation") : String(localized: "Paste dictation"))
         .layoutPriority(1)
+    }
+
+    /// The offered dictation chip, with ✕ for the keyboard's fresh leftover from another
+    /// field: tapping inserts it, ✕ drops the hint and leaves the text in Verlauf.
+    private func pasteDictationOffer(palette p: KeyboardChromePalette) -> some View {
+        HStack(spacing: 4) {
+            pasteDictationChip(palette: p)
+            if model.offeredDictationIsHeld {
+                Button {
+                    model.onKeyFeedback?()
+                    model.onDismissOfferedDictation?()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(p.textMuted)
+                        .frame(width: 26, height: 26)
+                        .background(p.chipIdleFill, in: Circle())
+                        .frame(width: 28, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(String(localized: "Dismiss"))
+            }
+        }
     }
 
     private func styleTrayBar(palette p: KeyboardChromePalette) -> some View {
@@ -672,93 +919,6 @@ struct KeyboardSurfaceView: View {
             closeTrayButton(palette: p)
         }
         .frame(height: TopBarMetrics.height)
-    }
-
-    private func leadingAccessory(palette p: KeyboardChromePalette) -> some View {
-        let slot = model.statusSlot
-        let messageSlot: (text: String, isFailure: Bool)? = if case .message(let text, let isFailure) = slot {
-            (text, isFailure)
-        } else {
-            nil
-        }
-        let noteSlot: TranslationFailure? = if case .translationNote(let note) = slot {
-            note
-        } else {
-            nil
-        }
-        let blockSlot: KeyboardDictationBlock? = if case .dictationBlock(let block) = slot {
-            block
-        } else {
-            nil
-        }
-
-        return ZStack(alignment: .leading) {
-            HStack(spacing: 6) {
-                HexStatusDot(color: HexTheme.warmMic, size: 6)
-                Text(KeyboardSetupCopy.fullAccessNeeded)
-                    .font(.system(size: 13, weight: .regular))
-                    .foregroundStyle(p.textMuted)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.78)
-            }
-            .accessibilityElement(children: .combine)
-            .accessibilityLabel("Full Access is off. \(KeyboardSetupCopy.fullAccessNeeded)")
-            .hexTrayReveal(slot == .noAccess, reduceMotion: reduceMotion, offsetY: 2)
-
-            Text("Starting…")
-                .font(.system(size: 13, weight: .regular))
-                .foregroundStyle(p.textMuted)
-                .lineLimit(1)
-                .hexTrayReveal(slot == .starting, reduceMotion: reduceMotion, offsetY: 2)
-
-            HStack(spacing: 6) {
-                HexStatusDot(color: HexTheme.danger, size: 6.5)
-                KeyboardRecordingClockText(clock: model.clock, color: p.textBase)
-            }
-            .hexTrayReveal(slot == .recording, reduceMotion: reduceMotion, offsetY: 2)
-
-            Group {
-                if let messageSlot {
-                    HStack(spacing: 6) {
-                        if messageSlot.isFailure {
-                            HexStatusDot(color: HexTheme.danger, size: 6)
-                        }
-                        // A failure gets two smaller lines: it has to be read in full.
-                        Text(messageSlot.text)
-                            .font(.system(size: messageSlot.isFailure ? 11 : 13, weight: .regular))
-                            .foregroundStyle(p.textMuted)
-                            .lineLimit(messageSlot.isFailure ? 2 : 1)
-                            .minimumScaleFactor(0.85)
-                    }
-                }
-            }
-            .hexTrayReveal(messageSlot != nil, reduceMotion: reduceMotion, offsetY: 2)
-
-            HStack(spacing: 5) {
-                HexStatusDot(color: HexTheme.warmMic, size: 6)
-                KeyboardWarmRemainingText(clock: model.clock, color: p.textMuted)
-            }
-            .hexTrayReveal(slot == .warm, reduceMotion: reduceMotion, offsetY: 2)
-
-            Group {
-                if let noteSlot {
-                    translationNote(noteSlot, palette: p)
-                }
-            }
-            .hexTrayReveal(noteSlot != nil, reduceMotion: reduceMotion, offsetY: 2)
-
-            // Why a dictation tap can't dictate here; ✕ sits at the bar's end.
-            Group {
-                if let blockSlot {
-                    Text(blockSlot.line)
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(p.textBase)
-                        .lineLimit(2)
-                        .minimumScaleFactor(0.8)
-                }
-            }
-            .hexTrayReveal(blockSlot != nil, reduceMotion: reduceMotion, offsetY: 2)
-        }
     }
 
     /// "Couldn't translate, pasted as spoken" over its fix.
@@ -797,9 +957,7 @@ struct KeyboardSurfaceView: View {
     }
 
     private func languageTrigger(palette p: KeyboardChromePalette) -> some View {
-        // While translating, the badge beside the Hex mark says where dictations go ("→ EN").
-        let summary = model.translatingTo == nil ? model.languageSummary : model.languageLabel
-        let label = summary ?? "Automatic"
+        let label = model.languageSummary ?? String(localized: "Automatic")
         return Button {
             model.onKeyFeedback?()
             model.setActiveTray(.language, reduceMotion: reduceMotion)
@@ -817,9 +975,6 @@ struct KeyboardSurfaceView: View {
             .frame(height: 26)
         }
         .buttonStyle(TopBarTriggerButtonStyle(palette: p))
-        // "Español → English" before the status beside the Hex mark, which is short whenever
-        // the switch shows (it needs Full Access).
-        .layoutPriority(1)
         .accessibilityLabel("Dictation language: \(label)")
     }
 
@@ -836,6 +991,9 @@ struct KeyboardSurfaceView: View {
         return HStack(spacing: hasTranslationChip ? 4 : -4) {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 4) {
+                    if model.translatingTo != nil && showsPasteDictation {
+                        pasteDictationOffer(palette: p)
+                    }
                     if model.showsLanguageSwitch {
                         languageChip(id: nil, label: String(localized: "Auto"), palette: p)
                         ForEach(model.languageChoices, id: \.self) { id in
@@ -1070,15 +1228,14 @@ struct KeyboardSurfaceView: View {
     private var primaryStage: some View {
         let p = palette
         let showStarting = model.stagePhase == .starting
-        let showRecordingControls = model.stagePhase == .recording
-        let showCancelControl = showStarting || showRecordingControls
+        let showSessionControls = showStarting || model.stagePhase == .recording
         let showIdleTrigger = model.stagePhase == .idle || model.stagePhase == .failed
         let spec = idleTriggerSpec
 
-        let leadInset: Float = showCancelControl
+        let leadInset: Float = showSessionControls
             ? Float(Self.wellInset + Self.cancelWidth + 6)
             : 0.0
-        let trailInset: Float = if showCancelControl {
+        let trailInset: Float = if showSessionControls {
             Float(Self.wellInset + Self.doneWidth + 6)
         } else if showIdleTrigger {
             Float(Self.wellInset + spec.width + 6)
@@ -1101,7 +1258,7 @@ struct KeyboardSurfaceView: View {
             .clipShape(Capsule())
             .allowsHitTesting(false)
 
-            // Recording peer controls (`✕`, starting spinner, and `Done`), always mounted so enter/exit springs stay continuous.
+            // The wave already breathes in .starting. Keep both controls in place as the mic opens.
             HStack(spacing: 8) {
                 Button {
                     model.onKeyFeedback?()
@@ -1118,7 +1275,7 @@ struct KeyboardSurfaceView: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel("Cancel dictation")
                 .hexControlReveal(
-                    showCancelControl,
+                    showSessionControls,
                     reduceMotion: reduceMotion,
                     scale: 0.90,
                     blur: 2.5,
@@ -1127,49 +1284,33 @@ struct KeyboardSurfaceView: View {
 
                 Spacer(minLength: 0)
 
-                ZStack(alignment: .trailing) {
-                    ProgressView()
-                        .controlSize(.small)
-                        .tint(p.textMuted)
+                Button {
+                    model.onStopTap?()
+                } label: {
+                    Text("Done")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(showStarting ? p.textMuted : p.textBase)
                         .frame(width: Self.doneWidth, height: Self.controlHeight)
-                        .background(p.controlSubtleFill, in: Capsule())
-                        .accessibilityLabel("Starting microphone")
-                        .hexControlReveal(
-                            showStarting,
-                            reduceMotion: reduceMotion,
-                            scale: 0.90,
-                            blur: 2.5,
-                            anchor: .trailing
-                        )
-
-                    Button {
-                        model.onKeyFeedback?()
-                        model.onStopTap?()
-                    } label: {
-                        Text("Done")
-                            .font(.system(size: 15, weight: .semibold))
-                            .foregroundStyle(p.textBase)
-                            .frame(width: Self.doneWidth, height: Self.controlHeight)
-                            .background(p.controlProminentFill, in: Capsule())
-                            .frame(minHeight: Self.wellHeight, alignment: .trailing)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .hexControlReveal(
-                        showRecordingControls,
-                        reduceMotion: reduceMotion,
-                        scale: 0.90,
-                        blur: 2.5,
-                        anchor: .trailing
-                    )
+                        .background(showStarting ? p.controlSubtleFill : p.controlProminentFill, in: Capsule())
+                        .frame(minHeight: Self.wellHeight, alignment: .trailing)
+                        .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
+                .disabled(showStarting)
+                .accessibilityHint(showStarting ? Text("Starting microphone") : Text(""))
+                .hexControlReveal(
+                    showSessionControls,
+                    reduceMotion: reduceMotion,
+                    scale: 0.90,
+                    blur: 2.5,
+                    anchor: .trailing
+                )
             }
             .padding(.horizontal, Self.wellInset)
 
             // Single permanently mounted idle trigger (never swapped across 3 Button branches).
             Button {
                 guard !holdTookPress else { return }
-                model.onKeyFeedback?()
                 handleIdleStageTap()
             } label: {
                 HStack(spacing: 0) {
@@ -1251,7 +1392,6 @@ struct KeyboardSurfaceView: View {
                         try? await Task.sleep(for: .seconds(HexKeyGesture.holdDuration))
                         guard !Task.isCancelled, hold.holdElapsed() == .hold else { return }
                         holdTookPress = true
-                        model.onKeyFeedback?()
                         handleIdleStageTap()
                     }
                     return
@@ -1283,6 +1423,7 @@ struct KeyboardSurfaceView: View {
         case .inKeyboard:
             model.onLocalDictateTap?()
         case .needsModel, .opensHex:
+            model.onKeyFeedback?()
             model.dictateWhereUnavailable()
         }
     }
@@ -1358,9 +1499,19 @@ struct KeyboardSurfaceView: View {
             TrackpadSpaceKey(
                 palette: p,
                 minWidth: Self.minSpaceWidth,
+                languageHint: model.spaceLanguageHint,
                 isTrackpad: $isTrackpadActive,
                 onPress: { model.onKeyFeedback?() },
                 onSpace: { model.onSpace?() },
+                onLanguageSwipe: { step in
+                    model.onSelectionStep?()
+                    if let target = model.swipeDictationLanguage(by: step) {
+                        UIAccessibility.post(
+                            notification: .announcement,
+                            argument: String(localized: "Dictation language: \(DictationLanguageSwitch.nativeName(for: target))")
+                        )
+                    }
+                },
                 onMove: { model.onMoveCursor?($0) },
                 onStep: { model.onSelectionStep?() }
             )

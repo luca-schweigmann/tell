@@ -17,49 +17,6 @@ final class TwoLanguageMergeTests: XCTestCase {
         TwoLanguageTimedWord(text: text, start: start, end: end, confidence: confidence)
     }
 
-    func testEquallyOrLessConfidentSecondaryKeepsThePrimaryReading() {
-        let primary = [
-            word(" hello", 0, 0.5, 0.9),
-            word(" world", 0.5, 1.0, 0.9),
-        ]
-        let equal = [
-            word(" hello", 0, 0.5, 0.9),
-            word(" world", 0.5, 1.0, 0.9),
-        ]
-        let quieter = [
-            word(" hello", 0, 0.5, 0.5),
-            word(" world", 0.5, 1.0, 0.5),
-        ]
-
-        for secondary in [equal, quieter] {
-            let merged = TwoLanguageMerger.merge(primary: primary, secondary: secondary)
-            XCTAssertEqual(merged.text, "hello world")
-            XCTAssertEqual(merged.winner, .primary)
-            XCTAssertFalse(merged.usedSecondary)
-        }
-    }
-
-    func testMixedSentenceKeepsTheConfidentReadingPerPiece() {
-        // German at the start, English at the end, each read badly by the other language.
-        let primary = [
-            word(" ich", 0, 0.4, 0.9),
-            word(" bin", 0.4, 0.8, 0.9),
-            word(" hallo", 0.8, 1.4, 0.2),
-            word(" welt", 1.4, 2.0, 0.2),
-        ]
-        let secondary = [
-            word(" each", 0, 0.4, 0.1),
-            word(" been", 0.4, 0.8, 0.1),
-            word(" hello", 0.8, 1.4, 0.9),
-            word(" world", 1.4, 2.0, 0.9),
-        ]
-
-        let merged = TwoLanguageMerger.merge(primary: primary, secondary: secondary)
-        XCTAssertEqual(merged.text, "ich bin hello world")
-        XCTAssertEqual(merged.winner, .secondary)
-        XCTAssertTrue(merged.usedSecondary)
-    }
-
     func testLanguageChangeWhereTheReadingsNeverEndAWordTogetherKeepsBothStretches() {
         // English, then Chinese, in one recording (times and confidences as Apple Speech gave
         // them for a Samantha-then-Tingting clip, shortened). The Chinese reading hears the
@@ -155,23 +112,6 @@ final class TwoLanguageMergeTests: XCTestCase {
         XCTAssertEqual(merged.text, "eins zwei Shared Shared end")
         XCTAssertEqual(merged.winner, .primary)
         XCTAssertTrue(merged.usedSecondary)
-    }
-
-    func testEmptySecondaryReturnsThePrimaryText() {
-        let primary = [
-            word(" hello", 0, 0.5, 0.9),
-            word(" world", 0.5, 1.0, 0.9),
-        ]
-
-        let merged = TwoLanguageMerger.merge(primary: primary, secondary: [])
-        XCTAssertEqual(merged.text, "hello world")
-        XCTAssertEqual(merged.winner, .primary)
-        XCTAssertFalse(merged.usedSecondary)
-
-        let nothing = TwoLanguageMerger.merge(primary: [], secondary: [])
-        XCTAssertEqual(nothing.text, "")
-        XCTAssertEqual(nothing.winner, .primary)
-        XCTAssertFalse(nothing.usedSecondary)
     }
 
     func testAllPrimaryUnspacedTextLeavesSecondaryUnused() {

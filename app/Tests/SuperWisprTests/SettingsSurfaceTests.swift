@@ -61,7 +61,7 @@ final class SettingsSurfaceTests: XCTestCase {
         }
         let sheets: [AdvancedTopic: [String]] = [
             .keys: ["So reagiert die Taste", "Zweite Taste", "Taste zum Absenden", "Mit Umschalttaste stoppen sendet ab", "Eingabetaste beim Diktieren sendet ab"],
-            .recognition: ["Modell", "Text glätten", "Text neben dem Cursor beachten"],
+            .recognition: ["Modell", "Text glätten", "Text neben dem Cursor beachten", "AirPods-Ton schützen"],
             .capture: ["Bild mitschicken", "Bild zeigt", "Beim Sprechen zeichnen", "Markierte Stelle vergrößert anhängen", "Mauszeiger markieren",
                        "Adresse und Datei mitschicken", "Auf Klicks zoomen"],
             .privacy: ["Alles nur auf diesem Mac", "Ausgenommene Apps", "Geschützte Wörter"],

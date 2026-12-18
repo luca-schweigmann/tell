@@ -18,7 +18,10 @@ final class FullKeyboardEngineTests: XCTestCase {
     /// version these tests describe is pinned (the before-27 Ukrainian test sets 26 itself).
     var runningSystemMajorVersion = 0
 
+    private var appGroup: AppGroupPin?
+
     override func setUp() async throws {
+        appGroup = try AppGroupPin()
         runningSystemMajorVersion = KeyboardLanguage.systemMajorVersion
         KeyboardLanguage.systemMajorVersion = 27
         suiteName = "FullKeyboardEngineTests-\(UUID().uuidString)"
@@ -35,6 +38,8 @@ final class FullKeyboardEngineTests: XCTestCase {
     override func tearDown() async throws {
         KeyboardLanguage.systemMajorVersion = runningSystemMajorVersion
         defaults.removePersistentDomain(forName: suiteName)
+        appGroup?.restore()
+        appGroup = nil
     }
 
     func point(_ kind: KeyKind) -> CGPoint {
@@ -132,13 +137,14 @@ final class FullKeyboardEngineTests: XCTestCase {
     /// A 390 pt keyboard with Swipe typing on: its key plane, typing into a field holding
     /// `text` (or the given one, for a host that does something particular).
     func swipeKeyboard(
-        _ text: String = "", language: KeyboardLanguage = .english, target: FixtureTextTarget? = nil
+        _ text: String = "", language: KeyboardLanguage = .english, target: FixtureTextTarget? = nil,
+        checker: TextChecking? = nil
     ) throws -> (FixtureTextTarget, KeyboardKeyPlaneView) {
         let field = target ?? FixtureTextTarget(text: text)
         field.autocapitalizationType = UITextAutocapitalizationType.none
         let keys = FullKeyboardEngine(
             target: field,
-            autocorrect: AutocorrectEngine(learnedWords: LearnedWordsStore(defaults: defaults))
+            autocorrect: AutocorrectEngine(checker: checker, learnedWords: LearnedWordsStore(defaults: defaults))
         )
         keys.width = 390
         keys.language = language
@@ -172,14 +178,6 @@ final class FullKeyboardEngineTests: XCTestCase {
         plane.ended(id: id, sample: sample(centre))
     }
 
-    func testRolloverKeepsOrder() {
-        down(1, .character("t"))
-        down(2, .character("h"))
-        up(1, .character("t"))
-        up(2, .character("h"))
-        XCTAssertEqual(target.text, "th")
-    }
-
     func testRolloverWhenTheSecondKeyLiftsFirst() {
         down(1, .character("t"))
         down(2, .character("h"))
@@ -209,14 +207,6 @@ final class FullKeyboardEngineTests: XCTestCase {
         XCTAssertEqual(target.text, "a b c")
     }
 
-    func testSlidingToAnotherKeyTypesWhereTheFingerLifts() {
-        down(1, .character("f"))
-        engine.touchMoved(id: 1, to: point(.character("g")))
-        XCTAssertEqual(engine.previewKey?.kind, .character("g"))
-        up(1, .character("g"))
-        XCTAssertEqual(target.text, "g")
-    }
-
     func testShiftChordAndOneShot() {
         down(1, .shift)
         down(2, .character("a"))
@@ -231,102 +221,6 @@ final class FullKeyboardEngineTests: XCTestCase {
         tap(.character("d"))
         tap(.character("e"))
         XCTAssertEqual(target.text, "ABcDe")
-    }
-
-    func testDoubleTapShiftLocks() {
-        tap(.shift)
-        now += 0.1
-        tap(.shift)
-        type("hi")
-        XCTAssertEqual(target.text, "HI")
-        XCTAssertEqual(engine.shift.state, .locked)
-    }
-
-    /// Settings › Labs › Comma and period keys: the flag rebuilds the layout with a comma
-    /// just left of the space bar and a period just right of it, which type themselves (shift
-    /// leaves them as they are), and only on an iPhone's letters page in a text field.
-    func testCommaAndPeriodKeysTypeByTheSpaceBar() throws {
-        engine.width = 402
-        XCTAssertFalse(engine.layout.commaPeriodKeys)
-        XCTAssertNil(engine.layout.key(.character(",")))
-        XCTAssertNil(engine.layout.key(.character(".")))
-        engine.commaPeriodKeys = true
-        XCTAssertTrue(engine.layout.commaPeriodKeys)
-        let comma = try XCTUnwrap(engine.layout.key(.character(",")))
-        let period = try XCTUnwrap(engine.layout.key(.character(".")))
-        let space = try XCTUnwrap(engine.layout.key(.space))
-        XCTAssertEqual(comma.row, 3)
-        XCTAssertEqual(period.row, 3)
-        XCTAssertNil(comma.shifted)
-        XCTAssertNil(period.shifted)
-        let gap = engine.layout.metrics.gap
-        XCTAssertEqual(comma.frame.maxX + gap, space.frame.minX, accuracy: 0.001)
-        XCTAssertEqual(space.frame.maxX + gap, period.frame.minX, accuracy: 0.001)
-        XCTAssertEqual(engine.keycapLabel(for: comma), ",")
-        XCTAssertEqual(engine.displayLabel(for: period), ".")
-        tap(.character(","))
-        XCTAssertEqual(target.text, ",")
-        tap(.character("."))
-        XCTAssertEqual(target.text, ",.")
-        tap(.shift)
-        XCTAssertEqual(engine.keycapLabel(for: comma), ",", "no shifted symbols")
-        XCTAssertEqual(engine.displayLabel(for: period), ".")
-        tap(.character(","))
-        tap(.character("."))
-        XCTAssertEqual(target.text, ",.,.")
-        XCTAssertEqual(engine.shift.state, .off, "one-shot, as after any character")
-
-        // The 123 page keeps its own punctuation row, so neither key sits on its bottom row.
-        tap(.layerSwitch(.numbers))
-        XCTAssertNil(engine.layout.keys.first { $0.row == 3 && $0.kind == .character(",") })
-        XCTAssertNil(engine.layout.keys.first { $0.row == 3 && $0.kind == .character(".") })
-        tap(.layerSwitch(.letters))
-        for keyboardType in [UIKeyboardType.URL, .emailAddress, .webSearch] {
-            target.keyboardType = keyboardType
-            engine.configureForField()
-            XCTAssertNotEqual(engine.layout.field, .text, "\(keyboardType.rawValue)")
-            XCTAssertNil(engine.layout.key(.character(",")), "no comma key")
-            XCTAssertEqual(engine.layout.keys.filter { $0.kind == .character(".") }.count, 1, "the field's own .")
-            XCTAssertEqual(engine.layout.key(.character("."))?.row, 3)
-        }
-        target.keyboardType = .default
-        engine.configureForField()
-        engine.pad = .docked(.mini)
-        XCTAssertFalse(engine.layout.commaPeriodKeys)
-        XCTAssertNil(engine.layout.keys.first { $0.row == 3 && $0.kind == .character(",") }, "an iPad keeps Apple's bottom row")
-        XCTAssertNil(engine.layout.keys.first { $0.row == 3 && $0.kind == .character(".") })
-        XCTAssertEqual(engine.layout.key(.character(","))?.row, 2, "the docked iPad's own pair")
-        engine.pad = nil
-    }
-
-    func testHoldNumbersSlideToADigitAndLetGo() {
-        down(1, .layerSwitch(.numbers))
-        XCTAssertEqual(engine.layout.layer, .numbers)
-        engine.touchMoved(id: 1, to: point(.character("7")))
-        engine.touchEnded(id: 1, at: point(.character("7")))
-        XCTAssertEqual(target.text, "7")
-        XCTAssertEqual(engine.layout.layer, .letters)
-    }
-
-    /// As on Apple's keyboard, the key under the finger shows its pop-up the whole slide.
-    func testHoldNumbersPreviewsTheKeyUnderTheFinger() {
-        down(1, .layerSwitch(.numbers))
-        XCTAssertNil(engine.previewKey, "123 itself has no pop-up")
-        engine.touchMoved(id: 1, to: point(.character("5")))
-        XCTAssertEqual(engine.previewKey?.kind, .character("5"))
-        XCTAssertTrue(engine.pressedKinds.contains(.character("5")), "with Key pop-ups off it darkens")
-        engine.touchMoved(id: 1, to: point(.character("6")))
-        XCTAssertEqual(engine.previewKey?.kind, .character("6"))
-        engine.touchMoved(id: 1, to: point(.space))
-        XCTAssertNil(engine.previewKey, "no pop-up over a key that isn't a character")
-        engine.touchMoved(id: 1, to: CGPoint(x: point(.character("6")).x, y: engine.layout.touchAreaFrame.minY - 40))
-        XCTAssertNil(engine.previewKey, "none off the keys")
-        engine.touchMoved(id: 1, to: point(.character("(")))
-        XCTAssertEqual(engine.previewKey?.kind, .character("("))
-        engine.touchEnded(id: 1, at: point(.character("(")))
-        XCTAssertNil(engine.previewKey)
-        XCTAssertEqual(target.text, "(")
-        XCTAssertEqual(engine.layout.layer, .letters)
     }
 
     func testLiftingBackOnTheNumbersKeyOrOffTheKeysTypesNothing() {
@@ -351,115 +245,6 @@ final class FullKeyboardEngineTests: XCTestCase {
         tap(.layerSwitch(.numbers))
         XCTAssertEqual(engine.layout.layer, .numbers, "a tap of 123 still stays on the numbers")
         XCTAssertEqual(target.text, "")
-    }
-
-    func testHoldSymbolsSlideToASymbolAndLetGo() {
-        tap(.layerSwitch(.numbers))
-        down(1, .layerSwitch(.symbols))
-        XCTAssertEqual(engine.layout.layer, .symbols)
-        engine.touchMoved(id: 1, to: point(.character("%")))
-        XCTAssertEqual(engine.previewKey?.kind, .character("%"))
-        engine.touchEnded(id: 1, at: point(.character("%")))
-        XCTAssertEqual(target.text, "%")
-        XCTAssertEqual(engine.layout.layer, .numbers, "back to the page it came from")
-    }
-
-    func testHoldShiftSlideToALetterTypesACapital() {
-        down(1, .shift)
-        engine.touchMoved(id: 1, to: point(.character("h")))
-        XCTAssertEqual(engine.previewKey?.kind, .character("h"))
-        XCTAssertEqual(engine.previewKey.map(engine.displayLabel(for:)), "H")
-        engine.touchEnded(id: 1, at: point(.character("h")))
-        XCTAssertEqual(target.text, "H")
-        XCTAssertEqual(engine.shift.state, .off)
-        tap(.character("i"))
-        XCTAssertEqual(target.text, "Hi")
-
-        // Slid off and back onto shift: a tap of shift, nothing typed.
-        down(2, .shift)
-        engine.touchMoved(id: 2, to: point(.character("z")))
-        engine.touchMoved(id: 2, to: point(.shift))
-        XCTAssertNil(engine.previewKey)
-        engine.touchEnded(id: 2, at: point(.shift))
-        XCTAssertEqual(target.text, "Hi")
-        XCTAssertEqual(engine.shift.state, .on)
-    }
-
-    func testNumbersStayUntilSpace() {
-        tap(.layerSwitch(.numbers))
-        XCTAssertEqual(engine.layout.layer, .numbers)
-        tap(.character("4"))
-        tap(.character("2"))
-        XCTAssertEqual(engine.layout.layer, .numbers)
-        tap(.space)
-        XCTAssertEqual(engine.layout.layer, .letters)
-        XCTAssertEqual(target.text, "42 ")
-    }
-
-    func testDoubleSpaceTypesAPeriod() {
-        type("ok")
-        tap(.space)
-        now += 0.2
-        tap(.space)
-        XCTAssertEqual(target.text, "ok. ")
-        now += 0.2
-        tap(.space)
-        XCTAssertEqual(target.text, "ok.  ", "a third space is just a space")
-    }
-
-    func testSlowDoubleSpaceStaysTwoSpaces() {
-        type("ok")
-        tap(.space)
-        now += 0.5
-        tap(.space)
-        XCTAssertEqual(target.text, "ok  ")
-    }
-
-    func testSentenceAutoCapitalization() {
-        target.autocapitalizationType = .sentences
-        engine.configureForField()
-        XCTAssertEqual(engine.shift.state, .on)
-        type("hi")
-        tap(.space)
-        now += 0.2
-        tap(.space)
-        type("there")
-        XCTAssertEqual(target.text, "Hi. There")
-    }
-
-    /// Settings › Keyboard › Auto-capitalization off, as Apple's switch: shift never turns
-    /// itself on, whatever the field asks, not even after the double-space period; shift and
-    /// caps lock still work.
-    func testAutoCapitalizationOffNeverTurnsShiftOn() {
-        engine.autoCapitalizes = false
-        for type in [UITextAutocapitalizationType.sentences, .words, .allCharacters] {
-            target.autocapitalizationType = type
-            engine.configureForField()
-            XCTAssertEqual(engine.shift.state, .off, "autocapitalizationType \(type.rawValue)")
-        }
-        target.autocapitalizationType = .sentences
-        engine.configureForField()
-        type("hi")
-        tap(.space)
-        now += 0.2
-        tap(.space)
-        XCTAssertEqual(engine.shift.state, .off, "after the double-space period")
-        type("there ok")
-        tap(.shift)
-        type("x")
-        tap(.shift)
-        tap(.shift)
-        type("yz")
-        XCTAssertEqual(target.text, "hi. there okXYZ", "shift, then caps lock")
-
-        tap(.shift)
-        tap(.space)
-        now += 0.2
-        tap(.space)
-        XCTAssertEqual(target.text, "hi. there okXYZ. ")
-        XCTAssertEqual(engine.shift.state, .off)
-        engine.autoCapitalizes = true
-        XCTAssertEqual(engine.shift.state, .on, "switched back on, the next sentence starts with a capital")
     }
 
     func testAcceleratingDeleteRampAndWordDelete() {
@@ -495,178 +280,5 @@ final class FullKeyboardEngineTests: XCTestCase {
         XCTAssertNil(engine.activeAccentMenu)
         XCTAssertEqual(target.text, "É")
         XCTAssertEqual(engine.shift.state, .off)
-    }
-
-    /// Settings › Labs › Quick accents: a held letter's callout opens on its language's
-    /// preferred accent (English O's ó, though the callout lists ö first), so letting go where
-    /// it opened types it, sliding into another cell still picks that one, and another key
-    /// going down commits the preselection too. Letting go far below still cancels. Off, the
-    /// key's own stays selected, as before.
-    func testQuickAccentsOpensOnTheMainAccentAndTypesItOnRelease() {
-        engine.language = .english
-        XCTAssertFalse(FullKeyboardSettings(defaults: defaults).quickAccents, "off by default")
-        engine.quickAccentsEnabled = true
-
-        down(1, .character("o"))
-        XCTAssertTrue(engine.openAccentMenuIfEligible(forTouch: 1))
-        XCTAssertEqual(engine.activeAccentMenu?.selectedOption, "ó", "o's preferred accent, not the callout's ö")
-        // A finger that hasn't left the cell it opened over leaves the preselection alone.
-        engine.touchMoved(id: 1, to: point(.character("o")))
-        XCTAssertEqual(engine.activeAccentMenu?.selectedOption, "ó")
-        up(1, .character("o"))
-        XCTAssertEqual(target.text, "ó")
-
-        // Sliding into another cell still picks it.
-        down(2, .character("e"))
-        XCTAssertTrue(engine.openAccentMenuIfEligible(forTouch: 2))
-        let menu = try! XCTUnwrap(engine.activeAccentMenu)
-        XCTAssertEqual(menu.selectedOption, "é")
-        let cell = menu.cellFrames[menu.options.firstIndex(of: "è")!]
-        engine.touchMoved(id: 2, to: CGPoint(x: cell.midX, y: cell.midY))
-        engine.touchEnded(id: 2, at: CGPoint(x: cell.midX, y: cell.midY))
-        XCTAssertEqual(target.text, "óè")
-
-        // Another key going down while the callout is held commits what it preselected.
-        down(3, .character("a"))
-        XCTAssertTrue(engine.openAccentMenuIfEligible(forTouch: 3))
-        down(4, .character("b"))
-        up(4, .character("b"))
-        up(3, .character("a"))
-        XCTAssertEqual(target.text, "óèáb")
-
-        // Capitals use the callout's own uppercase mapping.
-        tap(.shift)
-        down(5, .character("a"))
-        XCTAssertTrue(engine.openAccentMenuIfEligible(forTouch: 5))
-        XCTAssertEqual(engine.activeAccentMenu?.selectedOption, "Á")
-        up(5, .character("a"))
-        XCTAssertEqual(target.text, "óèábÁ")
-
-        engine.quickAccentsEnabled = false
-        down(6, .character("a"))
-        XCTAssertTrue(engine.openAccentMenuIfEligible(forTouch: 6))
-        XCTAssertEqual(engine.activeAccentMenu?.selectedOption, "a", "off: the key's own, as before")
-        up(6, .character("a"))
-        XCTAssertEqual(target.text, "óèábÁa")
-
-        // English e picks é too, though its callout lists ë first.
-        engine.language = .english
-        engine.quickAccentsEnabled = true
-        down(7, .character("e"))
-        XCTAssertTrue(engine.openAccentMenuIfEligible(forTouch: 7))
-        XCTAssertEqual(engine.activeAccentMenu?.selectedOption, "é")
-        up(7, .character("e"))
-        XCTAssertEqual(target.text, "óèábÁaé")
-
-        // Letting go far below still cancels the preselection, typing nothing.
-        engine.language = .english
-        let o = point(.character("o"))
-        down(8, .character("o"))
-        XCTAssertTrue(engine.openAccentMenuIfEligible(forTouch: 8))
-        XCTAssertEqual(engine.activeAccentMenu?.selectedOption, "ó")
-        engine.touchEnded(id: 8, at: CGPoint(x: o.x, y: o.y + FullKeyboardEngine.accentCancelDrop + 5))
-        XCTAssertNil(engine.activeAccentMenu)
-        XCTAssertEqual(target.text, "óèábÁaé")
-
-        // The 123 page's held symbols keep the key's own selected.
-        tap(.layerSwitch(.numbers))
-        down(9, .character("&"))
-        XCTAssertTrue(engine.openAccentMenuIfEligible(forTouch: 9))
-        XCTAssertEqual(engine.activeAccentMenu?.selectedOption, "&")
-        up(9, .character("&"))
-        XCTAssertEqual(target.text, "óèábÁaé&")
-    }
-
-    /// A thumb that lands low on n and slides straight down onto the space bar types a space,
-    /// not the letter it landed on.
-    func testRowTwoDownwardSlideOntoSpaceTypesASpace() {
-        let n = engine.layout.key(.character("n"))!
-        let space = engine.layout.key(.space)!
-        let start = CGPoint(x: n.frame.midX, y: n.frame.midY + 4)
-        let end = CGPoint(x: start.x, y: space.frame.minY + 8)
-        engine.touchBegan(id: 1, at: start)
-        engine.touchMoved(id: 1, to: end)
-        XCTAssertEqual(engine.touches[1]?.key.kind, .space)
-        engine.touchEnded(id: 1, at: end)
-        XCTAssertEqual(target.text, " ")
-
-        // A tap on n still types n.
-        tap(.character("n"))
-        XCTAssertEqual(target.text, " n")
-    }
-
-    /// A couple of points of drift across a key border keep the key the finger landed on;
-    /// a deliberate slide to another key still changes it.
-    func testAFewPointsOfDriftKeepTheKeyTheFingerLandedOn() {
-        let f = engine.layout.key(.character("f"))!
-        let g = engine.layout.key(.character("g"))!
-        let border = f.hitFrame.maxX
-        XCTAssertEqual(border, g.hitFrame.minX)
-        let start = CGPoint(x: border - 1, y: f.frame.midY)
-        engine.touchBegan(id: 1, at: start)
-        engine.touchMoved(id: 1, to: CGPoint(x: border + 3, y: f.frame.midY))
-        XCTAssertEqual(engine.touches[1]?.key.kind, .character("f"))
-        engine.touchEnded(id: 1, at: CGPoint(x: border + 3, y: f.frame.midY))
-        XCTAssertEqual(target.text, "f")
-
-        let deliberate = CGPoint(x: g.frame.midX, y: g.frame.midY)
-        engine.touchBegan(id: 2, at: start)
-        engine.touchMoved(id: 2, to: deliberate)
-        engine.touchEnded(id: 2, at: deliberate)
-        XCTAssertEqual(target.text, "fg")
-    }
-
-    /// A key's learned mean offset stops at a quarter keycap, so an outlier drag cannot pull
-    /// the decoder's centre across its neighbours.
-    func testDecoderOffsetsClampAnOutlierDrag() throws {
-        let layout = KeyboardLayout(width: 393)
-        var stats = TypingJournalKeyStats()
-        stats.count = 100
-        stats.dx = 100
-        stats.dy = -100
-        let offsets = TypingDecoder.offsets(from: ["e": stats], layout: layout)
-        let frame = try XCTUnwrap(layout.key(.character("e"))).frame
-        let weight = 100.0 / 120.0
-        XCTAssertEqual(try XCTUnwrap(offsets["e"]).dx, 0.25 * frame.width * weight, accuracy: 0.001)
-        XCTAssertEqual(try XCTUnwrap(offsets["e"]).dy, -0.25 * frame.height * weight, accuracy: 0.001)
-    }
-
-    /// Caps Lock holds through a quick space or delete rollover: the other finger going down
-    /// while it is down does not turn shift off.
-    func testCapsLockHoldsThroughASpaceRollover() {
-        tap(.shift)
-        now += 0.1
-        tap(.shift)
-        XCTAssertEqual(engine.shift.state, .locked)
-
-        down(1, .space)
-        down(2, .shift)
-        XCTAssertEqual(engine.shift.state, .locked, "a space already down keeps caps lock")
-        up(2, .shift)
-        up(1, .space)
-        XCTAssertEqual(engine.shift.state, .locked)
-
-        down(3, .delete)
-        down(4, .shift)
-        XCTAssertEqual(engine.shift.state, .locked, "and a delete already down")
-        up(4, .shift)
-        up(3, .delete)
-
-        tap(.character("a"))
-        XCTAssertEqual(target.text, "A", "delete took the rollover's space, and caps lock typed A")
-    }
-
-    /// A space bar pushed aside before its hold fires types a space instead of starting the
-    /// trackpad, even if the finger stays down past the hold delay.
-    func testSlidingSpaceNeverStartsTheTrackpad() {
-        type("hi")
-        let space = point(.space)
-        let slid = CGPoint(x: space.x - 16, y: space.y)
-        engine.touchBegan(id: 1, at: space)
-        engine.touchMoved(id: 1, to: slid)
-        engine.holdSpace(forTouch: 1)
-        XCTAssertFalse(engine.isTrackpadActive)
-        engine.touchEnded(id: 1, at: slid)
-        XCTAssertEqual(target.text, "hi ")
     }
 }

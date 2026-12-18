@@ -116,7 +116,7 @@ struct FeedbackDiagnostics: Equatable {
 enum FeedbackKind: String, CaseIterable, Identifiable, Codable {
     case bug, idea
     var id: String { rawValue }
-    var title: String { self == .bug ? "Bug melden" : "Idee" }
+    var title: String { self == .bug ? "Problem" : "Idee" }
     var detailsPrompt: String { self == .bug ? "Was ist passiert?" : "Was wünschst du dir?" }
 }
 

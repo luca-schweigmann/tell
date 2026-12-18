@@ -4,6 +4,7 @@ Taste halten, sprechen, loslassen: der Text steht im fokussierten Feld. Alles l�
 
 ```sh
 tar xzf tell-linux-x86_64.tar.gz && tell-*/install.sh   # lädt einmalig das Sprachmodell (640 MB)
+./Tell-linux-x86_64.AppImage                            # oder AppImage: erster Start lädt dasselbe Modell, dann läuft der Dienst
 tell setup                                              # eigener Name, Diktat-Taste, Start-Check
 tell doctor                                             # was fehlt noch?
 tell update                                             # nur auf Aufruf, signiert
@@ -66,8 +67,10 @@ Den ausgegebenen Block in die Konfiguration des gewünschten Agents übernehmen.
 
 ## Bauen und prüfen
 
-`package.sh` baut Tarball, Manifest und AppImage nach `dist/`; Signieren steht im Kopf der Datei. Vor jedem Release läuft `e2e.sh` auf echter Hardware unter Hyprland: schwache Hardware (2 Kerne, 2 GB), installieren, per Taste in Terminal und GTK-Feld diktieren, gute und manipulierte Updates bei laufender Aufnahme, eine signierte, aber kaputte Version (Tell bleibt), Absturz mitten im Diktat. Ohne Hyprland und GPU (Boat-Box) läuft dasselbe unter sway headless: `e2e-boat.sh` holt Pakete, Modell und eine lange LibriVox-Lesung. `live-check.sh` prüft X11-Taste und langes Tippen unter Xvfb sowie den echten Einfüge-Weg unter sway.
+`package.sh` baut Tarball, Manifest und AppImage nach `dist/`; Signieren steht im Kopf der Datei. Das Sprachmodell lädt `share/fetch-model.sh` (aus `install.sh` und dem AppImage) von einer festen Hugging-Face-Revision (`rev=`), weil sich `main` ändern kann; `check-model-pin.sh` prüft das vor jedem Paket, mit `--online` auch jede Prüfsumme gegen Hugging Face. Vor jedem Release läuft `e2e.sh` auf echter Hardware unter Hyprland: schwache Hardware (2 Kerne, 2 GB), installieren, per Taste in Terminal und GTK-Feld diktieren, gute und manipulierte Updates bei laufender Aufnahme, eine signierte, aber kaputte Version (Tell bleibt), Absturz mitten im Diktat. Ohne Hyprland und GPU (Boat-Box) läuft dasselbe unter sway headless: `e2e-boat.sh` holt Pakete, Modell und eine lange LibriVox-Lesung. `live-check.sh` prüft X11-Taste und langes Tippen unter Xvfb sowie den echten Einfüge-Weg unter sway.
 
 `e2e-webhooks-ui-boat.sh` ist der Lauf für Webhooks, `tell ui` und die Budgets aus `docs/performance-budgets.md` auf einer frischen Boat-Box: Gate (Tests, `cargo check` für `x86_64-pc-windows-gnu`), Release-Binary mit sherpa, echter Dienst mit echtem Modell und virtuellem Mikrofon unter Xvfb, dann `e2e_webhooks_ui.py` mit einem echten Loopback-Empfänger (HMAC unabhängig in Python), `tell history`, `tell ui` per HTTP und der Messung von Leerlauf-CPU, RAM und 3-s-Latenz. Die Zahlen landen in `e2e-webhooks-ui.json`.
 
-Das AppImage enthält nur Dienst und Befehle. Es aktualisiert sich nicht selbst.
+Das AppImage enthält nur Dienst und Befehle. Ohne Befehl gestartet lädt es fehlende Modelldateien (`share/fetch-model.sh`, dieselbe Revision und Prüfsummen wie `install.sh`) und startet dann den Dienst; `Tell-linux-x86_64.AppImage install-model` lädt nur das Modell. Es aktualisiert sich nicht selbst: neue Datei ersetzt die alte, Daten unter `~/.local/share/tell` bleiben.
+
+**Release-Kandidat:** `release.sh --verify [<commit>]` baut den Commit zweimal von null in der festen Umgebung aus `Containerfile` (Ubuntu 24.04 per Digest, Rust 1.100.1, appimagetool 1.9.1, Laufzeit 20251108, alles mit SHA-256) und vergleicht jedes Byte; Ergebnis in `dist/`: Tarball, AppImage, `manifest.json`, `SHA256SUMS`, `release.json` (Commit, Werkzeuge, Modell-Revision und -Summen, Artefakte). `release-check.sh dist [--old <tell mit Testschlüssel> --key <PEM>] [--model <Ordner>] [--public <Ordner>]` prüft ihn auf frischem Ubuntu 24.04 ohne Desktop und Mikrofon: Neuinstallation und Update für Tarball und AppImage, abgelehnte manipulierte Updates, Erkennung einer echten deutschen Aufnahme. Freigabeschritte: `RELEASE.md`.

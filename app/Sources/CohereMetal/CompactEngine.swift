@@ -64,6 +64,7 @@ public final class CompactEngine {
     let entries: [String: Entry]
     let detok: Detokenizer
     let compactLib: MTLLibrary
+    let compactCache: MetalBinaryCache
 
     let maxFrames, maxT1, maxT2, maxT3, maxLen: Int
     private static let subChunkT3 = 32  // tiled subsampler chunk size (93.3 MiB -> 10.1 MiB!)
@@ -119,12 +120,10 @@ public final class CompactEngine {
         }
         buffer = buf
 
-        // Compile Compact.metal
-        guard let url = KernelSource.url("Compact") else {
-            throw EngineError.missingKernels
-        }
-        let lib = try dev.makeLibrary(source: String(contentsOf: url, encoding: .utf8), options: GPU.metal4Options())
+        // Compile Compact.metal with binary archive caching
+        let (lib, compactCache) = try gpu.makeLibraryWithCache(named: "Compact")
         compactLib = lib
+        self.compactCache = compactCache
 
         func cPipe(_ name: String, epi: Int32 = 0, hasBias: Bool = false, norm: Bool = false, skipInv: Bool = false) throws -> MTLComputePipelineState {
             let cv = MTLFunctionConstantValues()
@@ -134,7 +133,7 @@ public final class CompactEngine {
             cv.setConstantValue(&nm, type: .bool, index: 2)
             cv.setConstantValue(&si, type: .bool, index: 3)
             let fn = try lib.makeFunction(name: name, constantValues: cv)
-            return try dev.makeComputePipelineState(function: fn)
+            return try compactCache.makeComputePipelineState(function: fn)
         }
         func off(_ name: String) -> Int { entriesMap[name]!.offset }
         func floats(_ name: String) -> [Float] {
@@ -143,12 +142,12 @@ public final class CompactEngine {
             let p = buf.contents().advanced(by: e.offset).assumingMemoryBound(to: Float.self)
             return Array(UnsafeBufferPointer(start: p, count: n))
         }
-        let deqNF2 = try dev.makeComputePipelineState(function: lib.makeFunction(name: "dequant_nf2_to_f16")!)
-        let deqNF3 = try dev.makeComputePipelineState(function: lib.makeFunction(name: "dequant_nf3_to_f16")!)
-        let deqNF4 = try dev.makeComputePipelineState(function: lib.makeFunction(name: "dequant_nf4_to_f16")!)
-        let deqQ3BP = try dev.makeComputePipelineState(function: lib.makeFunction(name: "dequant_q3bp_to_f16")!)
-        let deqT158 = try dev.makeComputePipelineState(function: lib.makeFunction(name: "dequant_t158_to_f16")!)
-        let profile = GPUProfile.detect(device: dev).profile
+        let deqNF2 = try compactCache.makeComputePipelineState(function: lib.makeFunction(name: "dequant_nf2_to_f16")!)
+        let deqNF3 = try compactCache.makeComputePipelineState(function: lib.makeFunction(name: "dequant_nf3_to_f16")!)
+        let deqNF4 = try compactCache.makeComputePipelineState(function: lib.makeFunction(name: "dequant_nf4_to_f16")!)
+        let deqQ3BP = try compactCache.makeComputePipelineState(function: lib.makeFunction(name: "dequant_q3bp_to_f16")!)
+        let deqT158 = try compactCache.makeComputePipelineState(function: lib.makeFunction(name: "dequant_t158_to_f16")!)
+        let profile = gpu.profile
         let gpuRef = gpu
 
         func bitsOf(_ dtype: String) -> Int {
@@ -302,8 +301,8 @@ public final class CompactEngine {
 
         melFrames = try gpu.pipeline("mel_frames")
         melStatsPipe = try gpu.pipeline("mel_stats")
-        rmsnormH32Pipe = try dev.makeComputePipelineState(function: lib.makeFunction(name: "rmsnorm_h32_rows")!)
-        hadamardInplacePipe = try dev.makeComputePipelineState(function: lib.makeFunction(name: "hadamard32_inplace")!)
+        rmsnormH32Pipe = try compactCache.makeComputePipelineState(function: lib.makeFunction(name: "rmsnorm_h32_rows")!)
+        hadamardInplacePipe = try compactCache.makeComputePipelineState(function: lib.makeFunction(name: "hadamard32_inplace")!)
         qkNormRope96 = try gpu.pipeline("qk_norm_rope96")
         attnEnc = try gpu.pipeline("attn_enc")
         dwconvSilu = try gpu.pipeline("dwconv_silu")
@@ -313,12 +312,12 @@ public final class CompactEngine {
         decSelfAttnOne = try gpu.pipeline("dec_self_attn_one")
         decCrossAttn = try gpu.pipeline("dec_cross_attn")
 
-        subConv0Tile = try dev.makeComputePipelineState(function: compactLib.makeFunction(name: "sub_conv0_tile")!)
-        subDwTile = try dev.makeComputePipelineState(function: compactLib.makeFunction(name: "sub_dw_tile")!)
+        subConv0Tile = try compactCache.makeComputePipelineState(function: compactLib.makeFunction(name: "sub_conv0_tile")!)
+        subDwTile = try compactCache.makeComputePipelineState(function: compactLib.makeFunction(name: "sub_dw_tile")!)
         let embDtype = entriesMap["dec.embed"]?.dtype ?? "nf4_g64"
         let embSfx = embDtype == "q4_g32" ? "q4" : (embDtype.hasPrefix("nf3") ? "nf3" : "nf4")
-        decEmbedPipe = try dev.makeComputePipelineState(function: compactLib.makeFunction(name: "dec_embed_\(embSfx)")!)
-        decNextPipe = try dev.makeComputePipelineState(function: compactLib.makeFunction(name: "dec_next_\(embSfx)")!)
+        decEmbedPipe = try compactCache.makeComputePipelineState(function: compactLib.makeFunction(name: "dec_embed_\(embSfx)")!)
+        decNextPipe = try compactCache.makeComputePipelineState(function: compactLib.makeFunction(name: "dec_next_\(embSfx)")!)
 
         melFiltersOff = off("mel.filters"); melWindowOff = off("mel.window")
         subConv0B = off("sub.conv0.b"); subDw1B = off("sub.dw1.b"); subDw2B = off("sub.dw2.b")
@@ -368,6 +367,8 @@ public final class CompactEngine {
         }
         decHead = try decMat("dec.embed", role: "head", epi: 6, norm: true, skipInv: true, r: 4, sgs: 8)
         decFinalNorm = off("dec.norm")
+        compactCache.scheduleFlush()
+        gpu.binaryCache.scheduleFlush()
     }
 
     public func transcribe(_ audio: [Float], mode: Engine.Mode = .clean, language: String = "en") throws -> (text: String, timing: Engine.Timing) {

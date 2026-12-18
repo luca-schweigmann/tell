@@ -132,8 +132,15 @@ fn search_groups_highlights_and_stays_fast_on_1000_dictations() {
     g.set_alias("projekt nort", "Projekt Nord");
     let snippets = SnippetStore::at_home(home);
     snippets.upsert("signatur", "Viele Grüße aus dem Projekt Nord Team", 1.);
+    let clip = ClipStore::new(home)
+        .create("Editor".into(), "Notiz zum Header-Abstand im Projekt Nord".into(), 1_700_200_000., &encode_png(1, 1, &[0, 0, 0, 255]).unwrap())
+        .unwrap();
 
     let r = search_all(home, "projekt nord");
+    assert_eq!(r.clips.len(), 1, "Strg+K findet auch Videos und Fotos");
+    assert_eq!(r.clips[0].route, "clips");
+    assert_eq!(r.clips[0].target_id, clip.id);
+    assert_eq!(r.clips[0].place.as_deref(), Some("Foto"));
     assert_eq!(r.history.len(), 5, "höchstens 5 je Gruppe");
     assert!(r.history.iter().all(|h| h.route == "history" && h.text.contains("Projekt Nord")));
     assert_eq!(r.history[0].target_id, "rec-0996", "neueste zuerst");

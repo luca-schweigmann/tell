@@ -92,6 +92,32 @@ fn normal_dictation_is_typed_with_umlauts_and_marked_delivered() {
 }
 
 #[test]
+fn focus_switch_into_a_password_field_keeps_the_recording_local_and_never_types_or_clips() {
+    let home = tempfile::tempdir().unwrap();
+    let (store, released) = record(home.path(), TestMic::new(1.0));
+    let rec = ready(released);
+    assert!(rec.wav.exists(), "Aufnahme liegt zunächst auf der Platte");
+    let injector = SafeInjector::new(
+        FakeOs::with(|s| {
+            // Beim Start war das Fenster zulässig; erst während der Erkennung wird der Fokus zum Passwortfeld.
+            s.foreground = Some(5);
+            s.password_fields = vec![5];
+        }),
+        true,
+    );
+    let report = deliver(&store, home.path(), &rec, &MockAsr::text(SPOKEN), &injector, Target::Window(5));
+    assert_eq!(report.text.as_deref(), Some("Die Größe beträgt fünf € für Müller, Maß und Söhne."));
+    assert_eq!(report.notice.as_deref(), Some(tell_win::insert::LATE_PASSWORD_FIELD_NOTICE));
+    assert!(!report.on_clipboard);
+    assert!(rec.text_path().exists(), "Text bleibt lokal im Verlauf gesichert");
+    assert!(rec.done_path().exists() || rec.wav.exists(), "Aufnahme wird nicht gelöscht");
+    assert!(store.dictation_text(Some(&rec.id)).is_some());
+    let os = injector.os().0.lock().unwrap();
+    assert!(os.typed.is_empty() && os.pastes.is_empty());
+    assert_eq!(os.sequence, 0, "Zwischenablage bleibt unberührt");
+}
+
+#[test]
 fn admin_window_text_lands_in_history_and_clipboard_with_a_german_notice() {
     let home = tempfile::tempdir().unwrap();
     let (store, released) = record(home.path(), TestMic::new(1.0));
@@ -450,4 +476,231 @@ fn delivery_waits_for_a_running_early_piece_instead_of_decoding_beside_it() {
     assert!(t.elapsed() >= Duration::from_millis(200), "erst nach dem laufenden Stück: {:?}", t.elapsed());
     assert!(!hung && report.text.is_some());
     early.join().unwrap();
+}
+
+/// Mikrofon, das eine pausenreiche Eingabe liefert: Sprache → Stille → Sprache
+struct PauseMic {
+    pcm: Vec<i16>,
+    held: Option<SafeRecorder>,
+}
+
+impl MicCapture for PauseMic {
+    fn start(&mut self, mut recorder: SafeRecorder, tap: Option<Sender<Vec<i16>>>) -> Result<u64, (Option<SafeRecorder>, String)> {
+        for block in self.pcm.chunks(1600) {
+            recorder.write_block(block).unwrap();
+            if let Some(tap) = &tap {
+                tap.send(block.to_vec()).unwrap();
+            }
+        }
+        self.held = Some(recorder);
+        Ok(0)
+    }
+    fn stop(&mut self) -> Option<(SafeRecorder, Option<String>)> {
+        self.held.take().map(|r| (r, None))
+    }
+}
+
+#[test]
+fn pause_rich_dictation_commits_phrase_before_release_and_decodes_only_tail() {
+    let home = tempfile::tempdir().unwrap();
+    let rate = SAMPLE_RATE as usize;
+    let speech = |secs: usize| -> Vec<i16> { (0..secs * rate).map(|i| ((i as f32 * 0.2).sin() * 6000.0) as i16).collect() };
+    let mut pcm = Vec::new();
+    pcm.extend(speech(5));
+    pcm.extend(vec![0i16; 15 * (rate / 10)]); // 1,5 s Denkpause
+    pcm.extend(speech(3));
+
+    let early_count = Arc::new(Count(Mutex::new(0)));
+    let source: tell_win::session::EngineSource = {
+        let e = early_count.clone();
+        Arc::new(move || Some(e.clone() as SharedEngine))
+    };
+    let store = RecordingStore::new(home.path().join("data").join("recordings"));
+    let gate = Arc::new(DecodeGate::default());
+    let mut session = Session::new(RecordingStore::new(store.dir()), PauseMic { pcm: pcm.clone(), held: None }).with_early(source, gate.clone());
+    session.press().unwrap();
+    let rec = ready(session.release());
+    let early = session.take_early();
+
+    let tail_count = Arc::new(Count(Mutex::new(0)));
+    let injector = SafeInjector::new(FakeOs::with(|s| s.foreground = Some(5)), true);
+    let (report, hung) = deliver_guarded(&store, home.path(), &rec, tail_count.clone(), early, Duration::from_secs(5), &gate, &injector, Target::Window(5));
+    assert!(!hung);
+    let text = report.text.unwrap();
+    assert!(text.contains("w5") && text.contains("w4"), "erster und zweiter Satz zusammengesetzt: {text}");
+    let decoded_early = *early_count.0.lock().unwrap();
+    let decoded_tail = *tail_count.0.lock().unwrap();
+    // Die Pause committet bei 5,4 s (5 s Sprache + 400 ms Rand); Spekulationen davor zählen nur im early_engine
+    let committed = 54 * (rate / 10);
+    assert_eq!(decoded_tail, pcm.len() - committed, "nach dem Loslassen nur der Rest hinter der Pause");
+    assert!(decoded_early >= committed, "die Pause wurde vorab erkannt ({decoded_early} / {committed})");
+    assert!(decoded_tail < pcm.len() / 2, "über die Hälfte wurde schon während der Pause erkannt (Rest: {decoded_tail} / {})", pcm.len());
+}
+
+struct PrerollOnlyMic {
+    pre_roll_secs: f64,
+    fresh_secs: f64,
+    held: Option<SafeRecorder>,
+}
+
+impl MicCapture for PrerollOnlyMic {
+    fn start(&mut self, mut recorder: SafeRecorder, _tap: Option<Sender<Vec<i16>>>) -> Result<u64, (Option<SafeRecorder>, String)> {
+        let pre = (self.pre_roll_secs * SAMPLE_RATE as f64) as usize;
+        let fresh = (self.fresh_secs * SAMPLE_RATE as f64) as usize;
+        let total = pre + fresh;
+        let block: Vec<i16> = (0..1600).map(|i| ((i as f32 * 0.2).sin() * 6000.0) as i16).collect();
+        let mut written = 0;
+        while written < total {
+            let n = block.len().min(total - written);
+            recorder.write_block(&block[..n]).unwrap();
+            written += n;
+        }
+        self.held = Some(recorder);
+        Ok(pre as u64)
+    }
+    fn stop(&mut self) -> Option<(SafeRecorder, Option<String>)> {
+        self.held.take().map(|r| (r, None))
+    }
+}
+
+#[test]
+fn held_press_without_fresh_samples_reports_no_audio_and_never_submits_only_pre_roll() {
+    use tell_win::session::{RecordingBinding, NO_AUDIO_NOTICE};
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join("recordings");
+    let store = RecordingStore::new(&dir);
+    let mut session = Session::new(
+        RecordingStore::new(&dir),
+        PrerollOnlyMic { pre_roll_secs: 0.5, fresh_secs: 0.0, held: None },
+    );
+    let binding = RecordingBinding::new(tell_core::platform::TriggerId::Primary, 1);
+    session.press_bound(binding).unwrap();
+    let released = session.release_bound_at(binding, Some(Duration::from_secs(2)));
+    assert_eq!(released, Released::NoAudio);
+    assert_eq!(NO_AUDIO_NOTICE, "Kein Ton aufgenommen – bitte erneut diktieren");
+    assert!(fs::read_dir(&dir).unwrap().count() == 0, "Vorpuffer allein wird verworfen und nicht zugestellt");
+    assert!(store.pending().is_empty());
+
+    // Kurzer physischer Tipp bleibt der stille Kurztipp.
+    let mut session = Session::new(
+        RecordingStore::new(&dir),
+        PrerollOnlyMic { pre_roll_secs: 0.5, fresh_secs: 0.0, held: None },
+    );
+    session.press_bound(binding).unwrap();
+    assert_eq!(session.release_bound_at(binding, Some(Duration::from_millis(100))), Released::TooShort);
+}
+
+#[test]
+fn physical_long_hold_with_fresh_samples_is_delivered_even_when_short() {
+    use tell_win::session::RecordingBinding;
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join("recordings");
+    let mut session = Session::new(
+        RecordingStore::new(&dir),
+        PrerollOnlyMic { pre_roll_secs: 0.2, fresh_secs: 0.1, held: None },
+    );
+    let binding = RecordingBinding::new(tell_core::platform::TriggerId::Primary, 1);
+    session.press_bound(binding).unwrap();
+    let rec = match session.release_bound_at(binding, Some(Duration::from_secs(1))) {
+        Released::Ready(rec) => rec,
+        other => panic!("{other:?}"),
+    };
+    assert!((rec.seconds() - 0.3).abs() < 0.01);
+}
+
+#[test]
+fn incomplete_recognition_keeps_audio_and_partial_text_locally() {
+    struct IncompleteAsr;
+    impl AsrEngine for IncompleteAsr {
+        fn name(&self) -> String {
+            "incomplete".into()
+        }
+        fn transcribe(&self, _: &[f32], _: u32) -> Result<String, AsrError> {
+            Err(AsrError::Incomplete { text: "bisheriger Teiltext".into(), reason: "Token-Grenze".into() })
+        }
+    }
+    let home = tempfile::tempdir().unwrap();
+    let (store, released) = record(home.path(), TestMic::new(1.0));
+    let rec = ready(released);
+    let injector = SafeInjector::new(FakeOs::with(|s| s.foreground = Some(5)), true);
+    let report = deliver(&store, home.path(), &rec, &IncompleteAsr, &injector, Target::Window(5));
+    assert_eq!(report.text.as_deref(), Some("bisheriger Teiltext"));
+    assert!(report.notice.unwrap().contains("unvollständig"));
+    assert!(rec.wav.exists(), "Audio bleibt gesichert");
+    assert!(rec.text_path().exists(), "Teiltext bleibt gesichert");
+    assert_eq!(fs::read_to_string(rec.text_path()).unwrap(), "bisheriger Teiltext");
+    let os = injector.os().0.lock().unwrap();
+    assert!(os.typed.is_empty() && os.pastes.is_empty());
+}
+
+#[test]
+fn mark_done_failure_after_successful_insertion_is_reported_separately() {
+    let home = tempfile::tempdir().unwrap();
+    let (store, released) = record(home.path(), TestMic::new(1.0));
+    let rec = ready(released);
+    // Zielpfad blockieren, damit `mark_done()` (Umbenennen) scheitert, nachdem das Einfügen schon geklappt hat.
+    fs::create_dir(rec.done_path()).unwrap();
+    let injector = SafeInjector::new(FakeOs::with(|s| s.foreground = Some(5)), true);
+    let report = deliver(&store, home.path(), &rec, &MockAsr::text(SPOKEN), &injector, Target::Window(5));
+    assert!(report.text.is_some());
+    let notice = report.notice.unwrap();
+    assert!(notice.contains("Eingefügt") && notice.contains("nicht als zugestellt markieren"), "{notice}");
+    assert!(!notice.contains("Diktat ist fehlgeschlagen"));
+    assert_eq!(injector.os().0.lock().unwrap().typed.concat(), report.text.unwrap());
+}
+
+#[test]
+fn user_copy_during_recognition_keeps_its_clipboard_and_text_stays_in_history() {
+    let home = tempfile::tempdir().unwrap();
+    let (store, released) = record(home.path(), TestMic::new(1.0));
+    let rec = ready(released);
+    let injector = SafeInjector::new(
+        FakeOs::with(|s| {
+            s.foreground = Some(5);
+            s.clipboard = Some(ClipboardContent::Text("alt".into()));
+        }),
+        true,
+    );
+    injector.remember_clipboard_sequence(0);
+    {
+        let mut os = injector.os().0.lock().unwrap();
+        os.foreground = Some(6); // Fokuswechsel erzwingt den Clipboard-Fallback
+        os.clipboard = Some(ClipboardContent::Text("vom Nutzer kopiert".into()));
+        os.sequence = 1;
+    }
+    let report = deliver(&store, home.path(), &rec, &MockAsr::text(SPOKEN), &injector, Target::Window(5));
+    assert_eq!(injector.os().clipboard(), ClipboardContent::Text("vom Nutzer kopiert".into()));
+    assert_eq!(injector.os().0.lock().unwrap().sequence, 1, "kein keep_on_clipboard-Überschreiben");
+    assert_eq!(report.notice.as_deref(), Some(tell_win::insert::NOTICE_HISTORY_ONLY));
+    assert!(report.notice.unwrap().contains("Kopieren"));
+    assert!(rec.text_path().exists());
+}
+
+#[test]
+fn finish_text_honors_style_and_invalidates_stat_cache_on_config_or_glossary_change() {
+    let home = tempfile::tempdir().unwrap();
+    let paths = tell_core::home::Paths::new(home.path());
+    tell_core::glossary::GlossaryStore::at_home(home.path()).set_alias("moritz", "Mauritz");
+    let raw = "Ähm, hallo moritz, bitte. Bitte. Bitte. Bitte";
+
+    // Standard: auto
+    let auto = tell_win::session::finish_text(home.path(), raw);
+    assert!(!auto.contains("Ähm") && auto.contains("Mauritz"), "auto: {auto}");
+
+    // Umstellen auf light: Füllwort bleibt, Alias greift
+    let mut cfg = tell_core::config::Config::load(&paths.config());
+    cfg.set("style", "light").unwrap();
+    let light = tell_win::session::finish_text(home.path(), raw);
+    assert!(light.contains("Ähm") && light.contains("Mauritz"), "light: {light}");
+
+    // Umstellen auf raw: unveränderter Rohtext
+    cfg.set("style", "raw").unwrap();
+    let verbatim = tell_win::session::finish_text(home.path(), raw);
+    assert_eq!(verbatim, raw);
+
+    // Zurück auf auto + neues Glossarwort: Cache erkennt Änderung sofort
+    cfg.set("style", "auto").unwrap();
+    tell_core::glossary::GlossaryStore::at_home(home.path()).set_alias("tellwin", "TellWin");
+    let updated = tell_win::session::finish_text(home.path(), "Ähm, teste tellwin.");
+    assert_eq!(updated, "Teste TellWin.");
 }

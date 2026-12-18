@@ -11,6 +11,11 @@ private func snippets(_ n: Int, _ version: Int) -> SyncSnapshot {
     SyncSnapshot(snippets: (0..<n).map { SyncSnippet(id: "s\($0)", trigger: "t\($0)", text: "v\(version)-\($0)", updated: Double(version)) })
 }
 
+private func snippetPayload(_ id: String, _ text: String) -> Data {
+    let e = JSONEncoder(); e.outputFormatting = [.sortedKeys]
+    return try! e.encode(SyncSnippet(id: id, trigger: "t", text: text, updated: 1))
+}
+
 @Suite("TellSync: begrenztes Wachstum (Snapshot-Verdichtung, Grabstein-Frist, Cursor)")
 struct CompactionTests {
     @Test("300 Runden auf zwei Geräten über einen Sequenz-Transport: Spiegel, Transport und Idempotenz-Caches bleiben begrenzt, Stand konvergiert")
@@ -58,7 +63,7 @@ struct CompactionTests {
         let mirror = FolderTransport(dir: dir)
         var a = SyncReplica(device: "a")
         for i in 0..<30 {
-            try a.put(.snippet, "s\(i)", Data(String(repeating: "x", count: 400).utf8))
+            try a.put(.snippet, "s\(i)", snippetPayload("s\(i)", String(repeating: "x", count: 400)))
             _ = try SyncEngine.send(&a, via: mirror, key: key)
         }
         _ = try SyncEngine.receive(&a, via: mirror, key: key)
@@ -92,8 +97,8 @@ struct CompactionTests {
         let mirror = FolderTransport(dir: dir)
         let day = 24.0 * 3600, t0 = 1_800_000_000.0
         var a = SyncReplica(device: "a"), stale = SyncReplica(device: "stale")
-        try a.put(.snippet, "alt", Data("weg damit".utf8), now: t0)
-        try a.put(.snippet, "bleibt", Data("bleibt".utf8), now: t0)
+        try a.put(.snippet, "alt", snippetPayload("alt", "weg damit"), now: t0)
+        try a.put(.snippet, "bleibt", snippetPayload("bleibt", "bleibt"), now: t0)
         _ = try SyncEngine.sync(&a, via: mirror, key: key, now: t0)
         _ = try SyncEngine.sync(&stale, via: mirror, key: key, now: t0)
         #expect(stale.value(.snippet, "alt") != nil)
@@ -105,7 +110,7 @@ struct CompactionTests {
         #expect(a.tombstoneCount == 1)
         // nach Ablauf: Grabstein entfällt, Replikat und Spiegel schrumpfen
         _ = try SyncEngine.send(&a, via: mirror, key: key)
-        try a.put(.snippet, "neu", Data("neu".utf8), now: t0 + 200 * day)
+        try a.put(.snippet, "neu", snippetPayload("neu", "neu"), now: t0 + 200 * day)
         _ = try SyncEngine.sync(&a, via: mirror, key: key, now: t0 + 200 * day)
         _ = try SyncEngine.compact(&a, via: mirror, key: key, now: t0 + 200 * day, threshold: 1)
         #expect(a.tombstoneCount == 0 && a.record(.snippet, "alt") == nil)

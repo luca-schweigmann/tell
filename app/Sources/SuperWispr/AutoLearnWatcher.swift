@@ -23,6 +23,10 @@ final class AutoLearnWatcher {
     private var pid: pid_t = 0
     private var timer: Timer?
     private var startedAt = Date()
+    /// Session-ID des Diktats, das den Watcher gestartet hat (verhindert späte Starts nach Folgediktat).
+    private(set) var sessionID: Int?
+    /// Prüft bei jedem Poll, ob die gebundene Session noch die aktuelle ist.
+    var isSessionCurrent: ((Int) -> Bool)?
 
     // Position des eingefuegten Textes
     private var located = false
@@ -36,8 +40,9 @@ final class AutoLearnWatcher {
     private var stableCount = 0
     private var failedReads = 0
 
-    func start(element: AXUIElement?, pasted: String, valueBefore: String?, bundleID: String?) {
+    func start(element: AXUIElement?, pasted: String, valueBefore: String?, bundleID: String?, sessionID: Int? = nil) {
         stop()
+        self.sessionID = sessionID
         guard let element, AXIsProcessTrusted() else { return }
         let text = pasted.trimmingCharacters(in: .whitespacesAndNewlines)
         guard text.split(whereSeparator: \.isWhitespace).count >= Self.minWords, text.utf16.count <= 4000 else { return }
@@ -62,6 +67,7 @@ final class AutoLearnWatcher {
         element = nil
         located = false
         valueBefore = nil
+        sessionID = nil
     }
 
     // MARK: Polling
@@ -75,6 +81,7 @@ final class AutoLearnWatcher {
 
     private func poll() {
         guard let element else { return }
+        if let sessionID, let isSessionCurrent, !isSessionCurrent(sessionID) { stop(); return }
         if Date().timeIntervalSince(startedAt) > Self.maxDuration { stop(); return }
         if NSWorkspace.shared.frontmostApplication?.processIdentifier != pid { stop(); return }
         if ContextCapture.isSecure(element) { stop(); return }

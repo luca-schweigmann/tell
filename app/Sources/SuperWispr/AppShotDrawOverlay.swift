@@ -39,18 +39,30 @@ struct AppShotDrawing: Sendable, Equatable {
         }
     }
 
+    /// Wann eine Markierung entstand (Sekunden ab Aufnahmebeginn)
+    struct Stamp: Sendable, Equatable { var start: Double; var end: Double }
+
     var marks: [Mark] = []
+    /// App-Shot: jede sichtbare Markierung bekommt eine Nummer. Videos nummerieren weiter nur Pins.
+    var numbersAll = false
+    /// Läuft neben `marks`; fehlt ein Eintrag, ist der Zeitpunkt unbekannt
+    private var stamps: [Stamp?] = []
     /// Redo-Stapel (⇧⌘Z). Jede neue Markierung leert ihn, wie in jeder Mac-App.
     private(set) var undone: [Mark] = []
+    private var undoneStamps: [Stamp?] = []
+    init(marks: [Mark] = [], numbersAll: Bool = false) { self.marks = marks; self.numbersAll = numbersAll }
     var canUndo: Bool { !marks.isEmpty }
     var canRedo: Bool { !undone.isEmpty }
     /// Gleichheit über das sichtbare Ergebnis, der Redo-Stapel zählt nicht
     static func == (a: AppShotDrawing, b: AppShotDrawing) -> Bool { a.marks == b.marks }
 
-    private mutating func push(_ m: Mark) {
+    private mutating func push(_ m: Mark, _ stamp: Stamp?) {
+        while stamps.count < marks.count { stamps.append(nil) }
+        stamps = Array(stamps.prefix(marks.count)) + [stamp]
         marks.append(m)
-        undone.removeAll()
+        undone.removeAll(); undoneStamps.removeAll()
     }
+    private func stamp(_ i: Int) -> Stamp? { i < stamps.count ? stamps[i] : nil }
     var isEmpty: Bool { marks.isEmpty }
     var count: Int { marks.count }
 
@@ -84,16 +96,16 @@ struct AppShotDrawing: Sendable, Equatable {
     /// Ein fast gerade gezogener Blur-Streifen deckt trotzdem eine Textzeile ab.
     static let blurMinSide: CGFloat = 14
 
-    mutating func addStroke(_ points: [CGPoint]) {
+    mutating func addStroke(_ points: [CGPoint], stamp: Stamp? = nil) {
         guard let first = points.first else { return }
         if Self.pathLength(points) <= Self.clickMaxDistance {
             let nextNum = marks.reduce(0) { n, m in
                 if case .pin(let p) = m { return max(n, p.number) }
                 return n
             } + 1
-            push(.pin(Pin(number: nextNum, point: first)))
+            push(.pin(Pin(number: nextNum, point: first)), stamp)
         } else {
-            push(.stroke(Stroke(points: points)))
+            push(.stroke(Stroke(points: points)), stamp)
         }
     }
 
@@ -113,10 +125,10 @@ struct AppShotDrawing: Sendable, Equatable {
     }
 
     /// Abgeschlossene Geste übernehmen: Stift (Strich oder Pin) bzw. Form. `end` = Mausposition beim Loslassen.
-    mutating func addGesture(_ tool: Tool, points: [CGPoint], end: CGPoint) {
-        if tool == .pen { addStroke(points); return }
+    mutating func addGesture(_ tool: Tool, points: [CGPoint], end: CGPoint, stamp: Stamp? = nil) {
+        if tool == .pen { addStroke(points, stamp: stamp); return }
         guard let start = points.first, let mark = Self.shape(tool, from: start, to: end) else { return }
-        push(mark)
+        push(mark, stamp)
     }
 
     /// ⌘Z / Z / ⌫: letzte Markierung (Strich, Pin, Pfeil, Rahmen, Blur) zurück. false = nichts zu tun.
@@ -124,6 +136,8 @@ struct AppShotDrawing: Sendable, Equatable {
     mutating func undo() -> Bool {
         guard let last = marks.popLast() else { return false }
         undone.append(last)
+        undoneStamps.append(stamp(marks.count))
+        stamps = Array(stamps.prefix(marks.count))
         return true
     }
 
@@ -131,6 +145,8 @@ struct AppShotDrawing: Sendable, Equatable {
     @discardableResult
     mutating func redo() -> Bool {
         guard let m = undone.popLast() else { return false }
+        while stamps.count < marks.count { stamps.append(nil) }
+        stamps.append(undoneStamps.popLast() ?? nil)
         marks.append(m)
         return true
     }
@@ -138,56 +154,88 @@ struct AppShotDrawing: Sendable, Equatable {
     mutating func clear() {
         marks.removeAll()
         undone.removeAll()
+        stamps.removeAll(); undoneStamps.removeAll()
     }
 
-    /// Schlüsselpunkte für Stroke-aware AX-Kontext: Pin-Zentrum, Strich-Mittelpunkt (und Ende falls weit weg),
-    /// Pfeilspitze, Rahmen-Mitte. Blur wird nie abgetastet. Maximal 6 deduplizierte Punkte (AX-Sampling unter 20 ms).
-    func sampleTargets(maxCount: Int = 6) -> [(tag: String, point: CGPoint)] {
-        var out: [(tag: String, point: CGPoint)] = []
-        var strokeIndex = 0, arrowIndex = 0, rectIndex = 0
-        func add(_ tag: String, _ p: CGPoint) {
-            guard out.count < maxCount else { return }
-            if out.contains(where: { hypot($0.point.x - p.x, $0.point.y - p.y) < 24 }) { return }
-            out.append((tag, p))
-        }
-        for mark in marks {
+    // MARK: Nummern
+
+    /// Eine nummerierte Stelle: ein oder mehrere Striche, die zusammengehören (z. B. ein Kreuz)
+    struct Spot: Sendable, Equatable {
+        var number: Int
+        var kind: String
+        /// hier sitzt die Nummer
+        var badge: CGPoint
+        /// worauf gezeigt wird
+        var point: CGPoint
+        var region: CGRect
+        var stamp: Stamp?
+        var isPin: Bool
+    }
+
+    /// Striche gehören zusammen, wenn der nächste gleich danach und direkt daneben beginnt
+    static let groupSeconds = 0.6
+    static let groupDistance: CGFloat = 40
+
+    /// Alle sichtbaren Markierungen in Reihenfolge, ab 1 fortlaufend nummeriert. Schwärzungen zählen nie.
+    var spots: [Spot] {
+        var out: [Spot] = []
+        var lastWasStroke = false
+        for (i, mark) in marks.enumerated() {
+            let n = out.count + 1, t = stamp(i)
+            func box(_ c: CGPoint, _ r: CGFloat) -> CGRect { CGRect(x: c.x - r, y: c.y - r, width: r * 2, height: r * 2) }
             switch mark {
-            case .pin(let pin):
-                add("Pin \(pin.number)", pin.point)
-            case .stroke(let s):
-                strokeIndex += 1
-                // Schwerpunkt der Bounding-Box trifft eingekreiste Buttons/Karten in der Mitte
-                guard let box = Self.boundingBox(s.points) else { continue }
-                let center = CGPoint(x: box.midX, y: box.midY)
-                add("Markierung \(strokeIndex)", center)
-                if let last = s.points.last, hypot(last.x - center.x, last.y - center.y) > 90 {
-                    add("Markierung \(strokeIndex) Ende", last)
-                }
-            case .arrow(_, let end):
-                arrowIndex += 1
-                add("Pfeil \(arrowIndex)", end)
+            case .blur: continue
+            case .pin(let p):
+                out.append(Spot(number: n, kind: "Punkt", badge: p.point, point: p.point, region: box(p.point, 24), stamp: t, isPin: true))
+            case .arrow(let a, let b):
+                out.append(Spot(number: n, kind: "Pfeil", badge: a, point: b, region: box(b, 24), stamp: t, isPin: false))
             case .rect(let r):
-                rectIndex += 1
-                add("Rahmen \(rectIndex)", CGPoint(x: r.midX, y: r.midY))
-            case .blur:
-                continue
+                out.append(Spot(number: n, kind: "Rahmen", badge: r.origin, point: CGPoint(x: r.midX, y: r.midY), region: r, stamp: t, isPin: false))
+            case .stroke(let s):
+                guard let b = Self.boundingBox(s.points) else { continue }
+                if lastWasStroke, var prev = out.last, let t, let before = prev.stamp, t.start - before.end < Self.groupSeconds,
+                   prev.region.insetBy(dx: -Self.groupDistance, dy: -Self.groupDistance).intersects(b.insetBy(dx: -1, dy: -1)) {
+                    prev.region = prev.region.union(b)
+                    prev.point = CGPoint(x: prev.region.midX, y: prev.region.midY)
+                    prev.stamp?.end = t.end
+                    out[out.count - 1] = prev
+                    continue
+                }
+                // Nummer an die obere linke Schulter des Strichs, nicht auf das Umkreiste
+                let corner = s.points.min { $0.x + $0.y < $1.x + $1.y } ?? b.origin
+                out.append(Spot(number: n, kind: Self.isLoop(s.points) ? "Kreis" : "Strich", badge: corner,
+                                point: CGPoint(x: b.midX, y: b.midY), region: b, stamp: t, isPin: false))
             }
+            if case .stroke = mark { lastWasStroke = true } else { lastWasStroke = false }
         }
         return out
     }
 
-    /// Zeige-Ziele aller Bilder zusammen (höchstens `maxCount`). Bei mehreren Bildern mit Bildnummer.
-    /// Was in demselben Bild unter einer Schwärzung liegt, wird nie als Ziel gelesen.
-    static func markedSampleTargets(_ drawings: [AppShotDrawing], maxCount: Int = 6) -> [(tag: String, point: CGPoint)] {
-        var out: [(tag: String, point: CGPoint)] = []
-        for (i, drawing) in drawings.enumerated() {
-            let hidden = drawing.blurRects
-            for t in drawing.sampleTargets(maxCount: maxCount) where !hidden.contains(where: { $0.contains(t.point) }) {
-                guard out.count < maxCount else { return out }
-                out.append((drawings.count > 1 ? "Bild \(i + 1) · \(t.tag)" : t.tag, t.point))
-            }
+    private static func isLoop(_ p: [CGPoint]) -> Bool {
+        guard p.count > 5, let a = p.first, let b = p.last, let box = boundingBox(p) else { return false }
+        return hypot(a.x - b.x, a.y - b.y) < 0.45 * max(box.width, box.height) && min(box.width, box.height) > 8
+    }
+
+    /// So wird gezeichnet: Pins tragen im App-Shot ihre laufende Nummer, die übrigen Markierungen ein Schild
+    func painted(in bounds: CGRect?) -> (marks: [Mark], badges: [Pin]) {
+        guard numbersAll else { return (marks, []) }
+        let spots = spots
+        var pins = spots.filter(\.isPin)[...]
+        let shown = marks.map { m -> Mark in
+            guard case .pin(var p) = m, let s = pins.popFirst() else { return m }
+            p.number = s.number
+            return .pin(p)
         }
-        return out
+        let inset: CGFloat = 15
+        let badges = spots.filter { !$0.isPin }.map { s -> Pin in
+            var p = s.badge
+            if let b = bounds, b.width > 2 * inset, b.height > 2 * inset {   // nie angeschnitten am Bildrand
+                p.x = min(max(p.x, b.minX + inset), b.maxX - inset)
+                p.y = min(max(p.y, b.minY + inset), b.maxY - inset)
+            }
+            return Pin(number: s.number, point: p)
+        }
+        return (shown, badges)
     }
 
     static func boundingBox(_ pts: [CGPoint]) -> CGRect? {
@@ -226,7 +274,8 @@ struct AppShotDrawing: Sendable, Equatable {
         guard let ctx = CGContext(data: nil, width: cgImage.width, height: cgImage.height, bitsPerComponent: 8, bytesPerRow: 0,
                                   space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return cgImage }
         ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: pw, height: ph))
-        AppShotMarkPainter.paint(marks, in: ctx, scale: max(1, min(sx, sy))) { p in
+        let shown = painted(in: bounds)
+        AppShotMarkPainter.paint(shown.marks, badges: shown.badges, in: ctx, scale: max(1, min(sx, sy))) { p in
             CGPoint(x: (p.x - bounds.minX) * sx, y: ph - (p.y - bounds.minY) * sy)
         }
         return ctx.makeImage() ?? cgImage
@@ -245,7 +294,7 @@ enum AppShotMarkPainter {
     static let arrowHeadWidth: CGFloat = 18
 
     /// Zeichnet alle sichtbaren Markierungen (Blur wird übersprungen).
-    static func paint(_ marks: [AppShotDrawing.Mark], in ctx: CGContext, scale: CGFloat, map: (CGPoint) -> CGPoint) {
+    static func paint(_ marks: [AppShotDrawing.Mark], badges: [AppShotDrawing.Pin] = [], in ctx: CGContext, scale: CGFloat, map: (CGPoint) -> CGPoint) {
         ctx.saveGState()
         defer { ctx.restoreGState() }
         ctx.setLineCap(.round)
@@ -277,6 +326,7 @@ enum AppShotMarkPainter {
                 continue
             }
         }
+        for b in badges { pin(b.number, at: map(b.point), in: ctx, scale: scale) }
     }
 
     private static func strokeLayers(_ path: CGPath, in ctx: CGContext, scale: CGFloat) {
@@ -337,14 +387,15 @@ enum AppShotMarkPainter {
         NSGraphicsContext.restoreGraphicsState()
     }
 
-    /// Live-Vorschau einer Schwärzung: dunkles Milchglas mit Pixelraster und dunklem Rahmen, unverwechselbar zu Vermilion.
+    /// Schwärzung auf der Zeichenfläche: deckende Platte mit Pixelraster und dunklem Rahmen, unverwechselbar zu Vermilion.
+    /// Nie durchscheinend: was darunter steht, darf auch beim Ziehen niemand mehr lesen.
     static func paintBlurPreview(_ rect: CGRect, in ctx: CGContext, scale: CGFloat = 1) {
         let box = rect.standardized
         guard box.width > 0, box.height > 0 else { return }
         ctx.saveGState()
         defer { ctx.restoreGState() }
         ctx.clip(to: box)
-        ctx.setFillColor(CGColor(srgbRed: 0.07, green: 0.08, blue: 0.10, alpha: 0.90))
+        ctx.setFillColor(CGColor(srgbRed: 0.07, green: 0.08, blue: 0.10, alpha: 1))
         ctx.fill(box)
         let cell = 9 * scale
         let columns = Int((box.width / cell).rounded(.up)), rows = Int((box.height / cell).rounded(.up))
@@ -386,24 +437,35 @@ final class AppShotDrawOverlay {
     var activeFrameBounds: CGRect? = nil { didSet { redrawAll() } }
     /// App-Bedien-Modus (1× ⌘ oder Taste D): Overlay wird komplett ausgeblendet (`orderOut`), App ist 100 % frei bedienbar
     var drawPaused = false { didSet { applyMouseMode() } }
+    /// App-Shot: Markierungen nummerieren und mit der Uhr der Aufnahme stempeln
+    var clock: (() -> Double)?
+    /// Eingefrorenes Foto unter der Leinwand: gezeichnet wird genau auf dem Bild, das mitgeht (auch bei laufendem Video)
+    private(set) var backdrop: AppShotPhoto?
+    /// Verpixelte Stellen genau wie im fertigen Bild. Bis sie gerechnet sind (und beim Ziehen) deckt die Platte.
+    private(set) var patches: [AppShotRender.Patch] = []
+    private var patching: Task<Void, Never>?
     /// Vorübergehend für `screencapture` ausgeblendet, damit weder Rahmen noch Leinwand mit aufs Foto kommen
     private var hiddenForCapture = false
     var isClickThrough: Bool { drawPaused }
+    /// Prüfungen laufen ohne Fenster
+    var headless = false
 
     /// Unsichtbarer Treffer-Hintergrund (Alpha > 0): verhindert, dass macOS WindowServer Klicks durch `.clear`
     /// nach Fokus-Wechsel oder `orderOut`/`orderFrontRegardless` an das Fenster darunter durchfallen lässt.
     nonisolated static let hitCatcherColor = NSColor(white: 0, alpha: 0.005)
 
-    func begin(frameBounds: CGRect? = nil, initiallyHidden: Bool = false) {
+    func begin(frameBounds: CGRect? = nil, initiallyHidden: Bool = false, clock: (() -> Double)? = nil) {
         finish()
         drawing = AppShotDrawing()
+        drawing.numbersAll = clock != nil
+        self.clock = clock
         blurMode = false
         drawPaused = false
         hiddenForCapture = initiallyHidden
         activeFrameBounds = frameBounds
         isActive = true
         let belowHUD = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue - 1)
-        for screen in NSScreen.screens {
+        for screen in headless ? [] : NSScreen.screens {
             let p = DrawCanvasPanel(contentRect: screen.frame,
                                     styleMask: [.borderless, .nonactivatingPanel],
                                     backing: .buffered, defer: false)
@@ -425,28 +487,63 @@ final class AppShotDrawOverlay {
             }
             panels.append(p)
         }
-        if !initiallyHidden {
+        if !initiallyHidden, !headless {
             NSCursor.crosshair.push()
             cursorPushed = true
         }
     }
 
+    /// Nächstes (oder wieder geöffnetes) Bild: Foto darunter, dessen Markierungen darauf
+    func present(_ photo: AppShotPhoto?, drawing next: AppShotDrawing) {
+        guard isActive else { return }
+        backdrop = photo
+        drawing = next
+        patches = []
+        if let photo { activeFrameBounds = photo.bounds }
+        // Foto und Abdeckung in einem Zug: sonst stünde das Rohbild beim Wiederöffnen einen Moment offen da
+        CATransaction.begin()
+        for p in panels {
+            guard let v = p.contentView as? DrawCanvasView else { continue }
+            v.repaint(now: true)
+            v.setBackdrop(photo)
+        }
+        CATransaction.commit()
+        cover()
+    }
+
+    /// Ersetzt die Platten durch dieselben verpixelten Stellen wie im fertigen Bild
+    private func cover() {
+        patching?.cancel()
+        let rects = drawing.blurRects
+        guard let photo = backdrop, !rects.isEmpty else { patches = []; return }
+        patches.removeAll { !rects.contains($0.mark) }
+        guard !rects.allSatisfy({ r in patches.contains { $0.mark == r } }) else { return }
+        patching = Task { [weak self] in
+            let done = await Task.detached(priority: .userInitiated) { AppShotRender.patches(photo, blurs: rects) }.value
+            guard let self, !Task.isCancelled, isActive, drawing.blurRects == rects else { return }
+            patches = done
+            redrawAll()
+        }
+    }
+
+    func setBackdrop(_ photo: AppShotPhoto?) { present(photo, drawing: drawing) }
+
     func undo() {
         guard isActive, drawing.undo() else { return }
-        redrawAll()
+        cover(); redrawAll()
         onChanged?(drawing.count)
     }
 
     func redo() {
         guard isActive, drawing.redo() else { return }
-        redrawAll()
+        cover(); redrawAll()
         onChanged?(drawing.count)
     }
 
     func clear() {
         guard isActive else { return }
         drawing.clear()
-        redrawAll()
+        cover(); redrawAll()
         onChanged?(drawing.count)
     }
 
@@ -462,7 +559,7 @@ final class AppShotDrawOverlay {
                 p.orderFrontRegardless()
                 if let v = p.contentView {
                     p.invalidateCursorRects(for: v)
-                    v.needsDisplay = true
+                    (v as? DrawCanvasView)?.repaint()
                 }
             } else {
                 p.ignoresMouseEvents = true
@@ -471,7 +568,7 @@ final class AppShotDrawOverlay {
         }
         if !shouldShow, cursorPushed {
             NSCursor.pop(); cursorPushed = false
-        } else if shouldShow, !cursorPushed {
+        } else if shouldShow, !cursorPushed, !headless {
             NSCursor.crosshair.push(); cursorPushed = true
         }
     }
@@ -483,11 +580,37 @@ final class AppShotDrawOverlay {
         applyMouseMode()
     }
 
+    #if DEBUG || TELL_DEV
+    /// Prüfungen: Markierungen setzen, ohne Mausereignisse zu erzeugen
+    func testCommit(_ d: AppShotDrawing) {
+        for m in d.marks {
+            switch m {
+            case .stroke(let s): commitGesture(.pen, points: s.points, end: s.points.last ?? .zero, startedAt: clock?())
+            case .pin(let p): commitGesture(.pen, points: [p.point], end: p.point, startedAt: clock?())
+            case .arrow(let a, let b): commitGesture(.arrow, points: [a], end: b, startedAt: clock?())
+            case .rect(let r): commitGesture(.rect, points: [r.origin], end: CGPoint(x: r.maxX, y: r.maxY), startedAt: clock?())
+            case .blur(let r): commitGesture(.blur, points: [r.origin], end: CGPoint(x: r.maxX, y: r.maxY), startedAt: clock?())
+            }
+        }
+    }
+
+    /// Die Zeichenfläche über `area` als Bild, wie sie auf dem Schirm steht, auch ohne Fenster. `drag`: mitten im Ziehen.
+    func debugCanvas(_ area: CGRect, scale: CGFloat, drag: (tool: AppShotDrawing.Tool, from: CGPoint, to: CGPoint)? = nil) -> CGImage? {
+        let h = NSScreen.screens.first?.frame.height ?? 0
+        let v = DrawCanvasView(frame: NSRect(origin: .zero, size: area.size), owner: self,
+                               screenFrame: NSRect(x: area.minX, y: h - area.maxY, width: area.width, height: area.height))
+        v.setBackdrop(backdrop)
+        return v.debugImage(scale: scale, drag: drag)
+    }
+    #endif
+
     /// Für den Selftest: prüft, ob alle Overlay-Panels nach Fokus-Wechsel/Pause wieder wirklich klickfangend aktiv sind.
     var debugPanelsCapturing: Bool {
         isActive && !drawPaused && !hiddenForCapture && !panels.isEmpty
             && panels.allSatisfy { !$0.ignoresMouseEvents && $0.isVisible && ($0.backgroundColor?.alphaComponent ?? 0) > 0 }
     }
+    /// Die gemalten Markierungen sind die gesetzten: ohne das sieht Luca beim Zeichnen nichts
+    var debugInkCurrent: Bool { !panels.isEmpty && panels.allSatisfy { ($0.contentView as? DrawCanvasView)?.paintedMarks == drawing.count } }
     var debugPanelsOrderedOut: Bool {
         isActive && drawPaused && panels.allSatisfy { $0.ignoresMouseEvents && !$0.isVisible }
     }
@@ -504,21 +627,25 @@ final class AppShotDrawOverlay {
             p.close()
         }
         panels.removeAll()
+        patching?.cancel(); patches = []
+        backdrop = nil
+        clock = nil
         drawing = AppShotDrawing()   // sonst bekäme ein späterer App-Shot ohne Stift die alten Markierungen
         return result
     }
 
-    fileprivate func commitGesture(_ tool: AppShotDrawing.Tool, points: [CGPoint], end: CGPoint) {
+    fileprivate func commitGesture(_ tool: AppShotDrawing.Tool, points: [CGPoint], end: CGPoint, startedAt: Double?) {
         guard isActive else { return }
         let before = drawing.count
-        drawing.addGesture(tool, points: points, end: end)
+        drawing.addGesture(tool, points: points, end: end,
+                           stamp: clock.map { let now = $0(); return .init(start: startedAt ?? now, end: now) })
         if drawing.count > before, case .blur(let rect)? = drawing.marks.last { onBlurCommitted?(rect) }
-        redrawAll()
+        cover(); redrawAll()
         onChanged?(drawing.count)
     }
 
     fileprivate func redrawAll() {
-        for p in panels { p.contentView?.needsDisplay = true }
+        for p in panels { (p.contentView as? DrawCanvasView)?.repaint() }
     }
 
     /// Wandelt ein globales NS-Punkt (unten links am Hauptbildschirm) in globale CG-Koordinaten (oben links) um.
@@ -547,13 +674,65 @@ private final class DrawCanvasView: NSView {
     private var livePoints: [CGPoint] = []
     private var liveEnd: CGPoint = .zero
     private var liveTool: AppShotDrawing.Tool = .pen
+    private var liveStart: Double?
+    private let backdropLayer = CALayer()
+    private let ink = InkView()
+
+    func setBackdrop(_ photo: AppShotPhoto?) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        backdropLayer.contents = photo?.image
+        if let photo {
+            let a = AppShotDrawOverlay.toLocal(CGPoint(x: photo.bounds.minX, y: photo.bounds.maxY), screenFrame: screenFrame)
+            backdropLayer.frame = CGRect(origin: a, size: photo.bounds.size)
+        }
+        backdropLayer.isHidden = photo == nil
+        CATransaction.commit()
+    }
 
     init(frame: NSRect, owner: AppShotDrawOverlay, screenFrame: NSRect) {
         self.owner = owner
         self.screenFrame = screenFrame
         super.init(frame: frame)
+        wantsLayer = true
+        backdropLayer.isHidden = true
+        backdropLayer.contentsGravity = .resize
+        layer?.addSublayer(backdropLayer)
+        ink.frame = bounds
+        ink.autoresizingMask = [.width, .height]
+        ink.paint = { [weak self] in self?.paintInk() }
+        addSubview(ink)
     }
     @available(*, unavailable) required init?(coder: NSCoder) { nil }
+
+    /// Die Leinwand selbst malt nichts: AppKit lässt ihr `needsDisplay` auf false, deshalb immer die Tinte direkt
+    func repaint(now: Bool = false) {
+        ink.needsDisplay = true
+        if now { ink.display() }
+    }
+
+    #if DEBUG || TELL_DEV
+    func debugImage(scale: CGFloat, drag: (tool: AppShotDrawing.Tool, from: CGPoint, to: CGPoint)?) -> CGImage? {
+        guard let ctx = CGContext(data: nil, width: Int(bounds.width * scale), height: Int(bounds.height * scale), bitsPerComponent: 8, bytesPerRow: 0,
+                                  space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        if let drag { liveTool = drag.tool; livePoints = [drag.from]; liveEnd = drag.to }
+        ctx.scaleBy(x: scale, y: scale)
+        ctx.saveGState()
+        ctx.translateBy(x: backdropLayer.frame.minX, y: backdropLayer.frame.minY)
+        backdropLayer.render(in: ctx)
+        ctx.restoreGState()
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: false)
+        paintInk()
+        NSGraphicsContext.restoreGraphicsState()
+        return ctx.makeImage()
+    }
+    #endif
+
+    /// Wie viele fertige Markierungen zuletzt wirklich gemalt wurden (Prüfung auf der Bühne)
+    private(set) var paintedMarks = 0
+    /// Alle Mausereignisse gehören der Leinwand, nie der Tinte darüber
+    override func hitTest(_ point: NSPoint) -> NSView? { super.hitTest(point) == nil ? nil : self }
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
@@ -569,7 +748,8 @@ private final class DrawCanvasView: NSView {
         liveTool = currentTool(event)
         liveEnd = AppShotDrawOverlay.toCG(NSEvent.mouseLocation)
         livePoints = [liveEnd]
-        needsDisplay = true
+        liveStart = owner?.clock?()
+        repaint()
     }
 
     override func mouseDragged(with event: NSEvent) {
@@ -580,7 +760,7 @@ private final class DrawCanvasView: NSView {
         liveTool = tool
         liveEnd = pt
         if moved { livePoints.append(pt) }
-        needsDisplay = true
+        repaint()
     }
 
     override func mouseUp(with event: NSEvent) {
@@ -589,15 +769,15 @@ private final class DrawCanvasView: NSView {
         let pts = livePoints
         livePoints.removeAll()
         liveTool = .pen
-        owner?.commitGesture(tool, points: pts, end: end)
-        needsDisplay = true
+        owner?.commitGesture(tool, points: pts, end: end, startedAt: liveStart)
+        repaint()
     }
 
     override func rightMouseDown(with event: NSEvent) {
         owner?.clear()
     }
 
-    override func draw(_ dirtyRect: NSRect) {
+    private func paintInk() {
         guard let owner, let ctx = NSGraphicsContext.current?.cgContext else { return }
         let frame = screenFrame
         let map: (CGPoint) -> CGPoint = { AppShotDrawOverlay.toLocal($0, screenFrame: frame) }
@@ -622,7 +802,9 @@ private final class DrawCanvasView: NSView {
                 ctx.restoreGState()
             }
         }
-        var marks = owner.drawing.marks
+        let shown = owner.drawing.painted(in: owner.activeFrameBounds)
+        paintedMarks = owner.drawing.count
+        var marks = shown.marks
         if let start = livePoints.first {
             if liveTool == .pen {
                 if livePoints.count >= 2 { marks.append(.stroke(.init(points: livePoints))) }
@@ -635,6 +817,19 @@ private final class DrawCanvasView: NSView {
             let a = map(CGPoint(x: r.minX, y: r.minY)), b = map(CGPoint(x: r.maxX, y: r.maxY))
             AppShotMarkPainter.paintBlurPreview(CGRect(x: a.x, y: b.y, width: b.x - a.x, height: a.y - b.y), in: ctx)
         }
-        AppShotMarkPainter.paint(marks, in: ctx, scale: 1, map: map)
+        ctx.saveGState()
+        ctx.interpolationQuality = .none
+        for p in owner.patches {
+            ctx.draw(p.image, in: CGRect(origin: map(CGPoint(x: p.area.minX, y: p.area.maxY)), size: p.area.size))
+        }
+        ctx.restoreGState()
+        AppShotMarkPainter.paint(marks, badges: shown.badges, in: ctx, scale: 1, map: map)
     }
+}
+
+/// Tinte über dem eingefrorenen Foto
+private final class InkView: NSView {
+    var paint: (() -> Void)?
+    override func draw(_ dirtyRect: NSRect) { paint?() }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
 }

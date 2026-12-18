@@ -9,7 +9,7 @@ use ab_glyph::{Font, FontVec, GlyphId, PxScale, VariableFont};
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::OnceLock;
 use tiny_skia::{
-    BlendMode, Color, FillRule, GradientStop, LineCap, LineJoin, LinearGradient, Mask, Paint, Path, PathBuilder, Pixmap, PixmapPaint, Point, RadialGradient,
+    Color, FillRule, GradientStop, LineCap, LineJoin, LinearGradient, Mask, Paint, Path, PathBuilder, Pixmap, PixmapPaint, Point, RadialGradient,
     Rect as SkRect, Shader, SpreadMode, Stroke, Transform,
 };
 
@@ -50,111 +50,118 @@ fn stroke(width: f32, cap: LineCap) -> Stroke {
     Stroke { width, line_cap: cap, line_join: LineJoin::Round, ..Default::default() }
 }
 
-// MARK: TellMark-Geometrie (18-Einheiten-Raster, y nach unten)
+// MARK: TellMark-Geometrie (Zeichen C, design/tell-mark/C; 18-Einheiten-Raster, y nach unten)
 
 pub mod mark {
     use std::f32::consts::FRAC_1_SQRT_2;
-    use tiny_skia::{Path, PathBuilder};
+    use tiny_skia::{Path, PathBuilder, Transform};
 
-    /// Flugrichtung (45°, ↗) und Querachse (↘)
-    pub const DIRECTION: (f32, f32) = (FRAC_1_SQRT_2, -FRAC_1_SQRT_2);
-    const ACROSS: (f32, f32) = (FRAC_1_SQRT_2, FRAC_1_SQRT_2);
-    /// Achse des Apfels; der Pfeil läuft auf x + y = 18 durch die Apfelmitte
-    const CX: f32 = 8.4;
-    const CY: f32 = 9.6;
-    /// Apfel + Stiel um (CX, CY) verkleinert
-    const APPLE_SCALE: f32 = 0.9;
-    /// Pfeilspitze und Ende der Finne (Ruhelage)
-    pub const TIP: (f32, f32) = (17.2, 0.8);
-    pub const TAIL: (f32, f32) = (1.15, 16.85);
-    const HEAD_LENGTH: f32 = 4.0;
-    const HEAD_HALF: f32 = 2.0;
-    const HEAD_NOTCH: f32 = 0.6;
-    const FIN_SPAN: f32 = 1.45;
-    const FIN_LENGTH: f32 = 2.5;
-    /// Gespannter Bogen (`TellStateMark.drawBack`): Pfeil 1,5 Einheiten zurück
-    pub const DRAW_BACK: f32 = 1.5;
-    /// Freistellung des Pfeils um den Apfel (Strichbreite der ausgestanzten Kontur)
-    pub const CLEARANCE: f32 = 2.6;
+    /// Strichbreite des Umrisses (Einheiten)
+    pub const OUTLINE_WIDTH: f32 = 2.0 * GRID;
+    /// Die Vorlagen liegen im 32er-Raster. Pille und Tray zeigen das Zeichen immer 16 dp groß, darum gilt auf jeder
+    /// Bildschirm-Skalierung die kleine Fassung (`14-20-*.svg`), wie auf dem Mac bis 20 pt.
+    const GRID: f32 = 18.0 / 32.0;
 
-    pub fn along(p: (f32, f32), t: f32, s: f32) -> (f32, f32) {
-        (p.0 + DIRECTION.0 * t + ACROSS.0 * s, p.1 + DIRECTION.1 * t + ACROSS.1 * s)
-    }
-
-    fn pt(x: f32, y: f32) -> (f32, f32) {
-        (CX + x * APPLE_SCALE, CY + (y - CY) * APPLE_SCALE)
-    }
-
-    /// rechte Hälfte (Ziel, Kontrollpunkt 1, Kontrollpunkt 2), vermessen am 1024er-Master
-    type Segment = ((f32, f32), (f32, f32), (f32, f32));
-    const RIGHT: [Segment; 5] = [
-        ((2.95, 4.05), (0.8, 4.2), (1.8, 3.95)),
-        ((6.05, 8.3), (5.0, 4.15), (6.1, 5.9)),
-        ((4.6, 13.8), (6.05, 10.6), (5.5, 12.6)),
-        ((1.9, 15.25), (3.8, 14.9), (2.8, 15.25)),
-        ((0.0, 14.85), (1.1, 15.25), (0.5, 14.85)),
-    ];
-
-    /// Apfelkörper: breite Schultern, mittige Kerbe oben, zwei sanfte Backen unten (gespiegelt um CX)
-    pub fn apple() -> Path {
-        let r = |p: (f32, f32)| pt(p.0, p.1);
-        let l = |p: (f32, f32)| pt(-p.0, p.1);
+    fn path(build: impl FnOnce(&mut PathBuilder)) -> Path {
         let mut pb = PathBuilder::new();
-        let start = r((0.0, 4.85));
-        pb.move_to(start.0, start.1);
-        for (to, c1, c2) in RIGHT {
-            let (a, b, c) = (r(c1), r(c2), r(to));
-            pb.cubic_to(a.0, a.1, b.0, b.1, c.0, c.1);
-        }
-        let mut starts = vec![(0.0, 4.85)];
-        starts.extend(RIGHT.iter().map(|r| r.0));
-        for i in (0..RIGHT.len()).rev() {
-            let (_, c1, c2) = RIGHT[i];
-            let (a, b, c) = (l(c2), l(c1), l(starts[i]));
-            pb.cubic_to(a.0, a.1, b.0, b.1, c.0, c.1);
-        }
+        build(&mut pb);
         pb.close();
-        pb.finish().expect("Apfel")
+        pb.finish().and_then(|p| p.transform(Transform::from_scale(GRID, GRID))).expect("Zeichen C")
     }
 
-    /// Stiel: wächst senkrecht aus der Kerbe und biegt kräftig nach rechts (Strich 1,6, runde Enden)
+    /// Pfeil mit Spitze und Finne; `shift` schiebt entlang der Flugrichtung (45°, ↗) zurück
+    pub fn arrow(shift: f32) -> Path {
+        let d = shift * FRAC_1_SQRT_2;
+        path(|p| {
+            p.move_to(31.8, 0.2);
+            p.line_to(29.8, 8.6);
+            p.line_to(28.1, 5.5);
+            p.line_to(6.1, 27.5);
+            p.quad_to(6.1, 30.3, 2.95, 31.85);
+            p.line_to(3.5, 28.5);
+            p.line_to(0.15, 29.05);
+            p.quad_to(1.7, 25.9, 4.5, 25.9);
+            p.line_to(26.5, 3.9);
+            p.line_to(23.4, 2.2);
+        })
+        .transform(Transform::from_translate(-d, d))
+        .expect("Pfeil")
+    }
+
+    /// Wo der Pfeil sichtbar ist: alles außer dem Streifen hinter dem Apfel
+    pub fn window() -> Path {
+        path(|p| {
+            p.move_to(-32.0, -14.8);
+            p.line_to(46.8, 64.0);
+            p.line_to(-32.0, 64.0);
+            p.close();
+            p.move_to(-15.7, -32.0);
+            p.line_to(64.0, -32.0);
+            p.line_to(64.0, 47.7);
+        })
+    }
+
     pub fn stem() -> Path {
-        let mut pb = PathBuilder::new();
-        let (a, b, c, d) = (pt(0.0, 5.1), pt(-0.1, 3.3), pt(0.55, 1.8), pt(1.9, 1.3));
-        pb.move_to(a.0, a.1);
-        pb.cubic_to(b.0, b.1, c.0, c.1, d.0, d.1);
-        pb.finish().expect("Stiel")
+        path(|p| {
+            p.move_to(14.5, 8.35);
+            p.cubic_to(13.8, 5.4, 15.9, 2.1, 19.15, 1.1);
+            p.line_to(20.0, 3.6);
+            p.quad_to(16.55, 5.1, 16.5, 8.35);
+            p.quad_to(15.5, 8.8, 14.5, 8.35);
+        })
     }
 
-    /// Schaft von der Finne bis in die Spitze (als Linie, wird mit der Schaftbreite gestrichen)
-    pub fn shaft(shift: f32) -> Path {
-        let a = along(TAIL, 0.9 - shift, 0.0);
-        let b = along(TIP, -HEAD_LENGTH + HEAD_NOTCH + 0.2 - shift, 0.0);
-        let mut pb = PathBuilder::new();
-        pb.move_to(a.0, a.1);
-        pb.line_to(b.0, b.1);
-        pb.finish().expect("Schaft")
+    fn fruit(p: &mut PathBuilder) {
+        p.move_to(15.5, 10.4);
+        p.cubic_to(13.75, 10.4, 12.85, 8.55, 10.75, 8.55);
+        p.cubic_to(7.4, 8.55, 5.0, 11.5, 5.25, 15.7);
+        p.cubic_to(5.5, 20.25, 9.35, 26.6, 12.65, 26.6);
+        p.cubic_to(13.85, 26.6, 14.45, 25.8, 15.5, 25.8);
+        p.cubic_to(16.55, 25.8, 17.15, 26.6, 18.35, 26.6);
+        p.cubic_to(21.65, 26.6, 25.5, 20.25, 25.75, 15.7);
+        p.cubic_to(26.0, 11.5, 23.6, 8.55, 20.25, 8.55);
+        p.cubic_to(18.15, 8.55, 17.25, 10.4, 15.5, 10.4);
     }
 
-    fn polygon(pb: &mut PathBuilder, pts: &[(f32, f32)]) {
-        pb.move_to(pts[0].0, pts[0].1);
-        for p in &pts[1..] {
-            pb.line_to(p.0, p.1);
-        }
-        pb.close();
+    fn highlight(p: &mut PathBuilder) {
+        p.move_to(8.0, 16.9);
+        p.cubic_to(7.15, 14.35, 8.25, 11.25, 10.9, 11.25);
+        p.cubic_to(12.1, 11.25, 12.36, 12.5, 11.28, 12.86);
+        p.quad_to(9.42, 13.52, 8.8, 16.8);
+        p.quad_to(8.45, 17.7, 8.0, 16.9);
     }
 
-    /// Spitze und Finne (zwei nach hinten gepfeilte Flügel) als Flächen
-    pub fn head_and_fletching(shift: f32) -> Path {
-        let mut pb = PathBuilder::new();
-        let t = along(TIP, -shift, 0.0);
-        let base = along(TIP, -HEAD_LENGTH - shift, 0.0);
-        polygon(&mut pb, &[t, along(base, 0.0, HEAD_HALF), along(base, HEAD_NOTCH, 0.0), along(base, 0.0, -HEAD_HALF)]);
-        let e = along(TAIL, -shift, 0.0);
-        for side in [1.0, -1.0] {
-            polygon(&mut pb, &[along(e, FIN_LENGTH, 0.0), along(e, FIN_LENGTH * 0.5, side * FIN_SPAN), along(e, -0.05, side * FIN_SPAN), along(e, 0.6, 0.0)]);
-        }
-        pb.finish().expect("Spitze")
+    pub fn apple() -> Path {
+        path(fruit)
+    }
+
+    /// Glanzlicht auf der linken Schulter
+    pub fn glint() -> Path {
+        path(highlight)
+    }
+
+    /// Einfarbiger Apfel, Glanzlicht ausgespart (mit `FillRule::EvenOdd` füllen)
+    pub fn apple_mono() -> Path {
+        path(|p| {
+            fruit(p);
+            p.close();
+            highlight(p);
+        })
+    }
+
+    /// Mittellinie des Umrisses (Ruhe, kalt), Strichbreite `OUTLINE_WIDTH`
+    pub fn contour() -> Path {
+        path(|p| {
+            p.move_to(15.5, 11.181);
+            p.cubic_to(13.942, 11.181, 13.142, 9.535, 11.273, 9.535);
+            p.cubic_to(8.291, 9.535, 6.155, 12.16, 6.377, 15.898);
+            p.cubic_to(6.6, 19.948, 10.026, 25.599, 12.963, 25.599);
+            p.cubic_to(14.031, 25.599, 14.566, 24.887, 15.5, 24.887);
+            p.cubic_to(16.434, 24.887, 16.968, 25.599, 18.037, 25.599);
+            p.cubic_to(20.973, 25.599, 24.4, 19.948, 24.623, 15.898);
+            p.cubic_to(24.845, 12.16, 22.709, 9.535, 19.727, 9.535);
+            p.cubic_to(17.858, 9.535, 17.058, 11.181, 15.5, 11.181);
+        })
     }
 
     /// Umrandung des Apfels in Einheiten (links, oben, rechts, unten)
@@ -169,9 +176,12 @@ pub mod mark {
 /// Wie der Apfel gefüllt ist
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum AppleFill {
-    /// nur Kontur (Strichbreite in Einheiten)
-    Outline(Color, f32),
+    /// nur Kontur
+    Outline(Color),
+    /// einfarbig, Glanzlicht ausgespart
     Solid(Color),
+    /// Vermilion mit elfenbeinfarbenem Glanzlicht
+    Vermilion,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -179,7 +189,6 @@ pub struct ArrowSpec {
     pub color: Color,
     /// zurück entlang der Flugrichtung (Einheiten)
     pub shift: f32,
-    pub width: f32,
     pub alpha: f32,
 }
 
@@ -212,7 +221,7 @@ pub struct MarkSpec {
 pub enum MarkState {
     /// Umriss, Elfenbein 45 %: Fehler, kein Signal
     Cold,
-    /// Elfenbein, Pfeil gespannt: Taste unten, noch kein Audio
+    /// Elfenbein: Taste unten, noch kein Audio
     Ready,
     /// Vermilion, atmet mit dem Pegel; `fly` = Sekunden seit dem ersten echten Audio (Pfeil schießt herein)
     Listening { level: f32, fly: Option<f64> },
@@ -230,45 +239,43 @@ impl MarkSpec {
     /// Signet in der Pille (auf Obsidian, Tinte Elfenbein)
     pub fn pill(state: MarkState) -> Self {
         let ivory = col(IVORY, 1.0);
-        let verm = col(VERMILION, 1.0);
-        let back = mark::DRAW_BACK;
         match state {
             MarkState::Cold => {
                 let dim = col(IVORY, 0.45);
-                let mut m = Self::base(AppleFill::Outline(dim, 1.2), dim);
-                m.arrows.push(ArrowSpec { color: ivory, shift: 0.0, width: 1.3, alpha: 0.45 });
+                let mut m = Self::base(AppleFill::Outline(dim), dim);
+                m.arrows.push(ArrowSpec { color: ivory, shift: 0.0, alpha: 0.45 });
                 m
             }
             MarkState::Ready => {
                 let mut m = Self::base(AppleFill::Solid(ivory), ivory);
-                m.arrows.push(ArrowSpec { color: ivory, shift: back, width: 1.6, alpha: 1.0 });
+                m.arrows.push(ArrowSpec { color: ivory, shift: 0.0, alpha: 1.0 });
                 m
             }
             MarkState::Listening { level, fly } => {
-                let mut m = Self::base(AppleFill::Solid(verm), ivory);
+                let mut m = Self::base(AppleFill::Vermilion, ivory);
                 m.scale = 1.0 + 0.06 * level.clamp(0.0, 1.0);
                 match fly {
                     Some(t) if t < 0.6 => {
-                        // Start-Animation: der Pfeil schießt einmal durch den Apfel und rastet gespannt ein
+                        // Start-Animation: der Pfeil schießt einmal durch den Apfel und rastet ein
                         let f = (t / HIT_IMPACT).clamp(0.0, 1.0);
-                        let shift = back + (1.0 - hud::ease_out_cubic(f)) as f32 * 30.0;
+                        let shift = (1.0 - hud::ease_out_cubic(f)) as f32 * 30.0;
                         if f < 1.0 {
-                            m.arrows.push(ArrowSpec { color: ivory, shift: shift + 5.0, width: 1.6, alpha: 0.30 * (1.0 - f as f32) });
-                            m.arrows.push(ArrowSpec { color: ivory, shift: shift + 10.0, width: 1.6, alpha: 0.14 * (1.0 - f as f32) });
+                            m.arrows.push(ArrowSpec { color: ivory, shift: shift + 5.0, alpha: 0.30 * (1.0 - f as f32) });
+                            m.arrows.push(ArrowSpec { color: ivory, shift: shift + 10.0, alpha: 0.14 * (1.0 - f as f32) });
                         }
-                        m.arrows.push(ArrowSpec { color: ivory, shift, width: 1.6, alpha: (f as f32 * 4.0).min(1.0) });
+                        m.arrows.push(ArrowSpec { color: ivory, shift, alpha: (f as f32 * 4.0).min(1.0) });
                         let w = (t - HIT_IMPACT).max(0.0);
                         if t >= HIT_IMPACT {
                             m.twang = ((w * std::f64::consts::PI * 16.0).sin() * (-9.0 * w).exp() * 5.0) as f32;
                         }
                     }
-                    _ => m.arrows.push(ArrowSpec { color: ivory, shift: back, width: 1.6, alpha: 1.0 }),
+                    _ => m.arrows.push(ArrowSpec { color: ivory, shift: 0.0, alpha: 1.0 }),
                 }
                 m
             }
             MarkState::Processing { sheen } => {
-                let mut m = Self::base(AppleFill::Solid(verm), ivory);
-                m.arrows.push(ArrowSpec { color: ivory, shift: back, width: 1.6, alpha: 1.0 });
+                let mut m = Self::base(AppleFill::Vermilion, ivory);
+                m.arrows.push(ArrowSpec { color: ivory, shift: 0.0, alpha: 1.0 });
                 m.sheen = Some(sheen);
                 m
             }
@@ -279,18 +286,17 @@ impl MarkSpec {
     /// Tray-Symbol: Tinte nach Taskleiste (hell: Tinte dunkel, dunkel: Elfenbein)
     pub fn tray(state: TrayState, light_taskbar: bool) -> Self {
         let ink = if light_taskbar { col(INK_LIGHT, 1.0) } else { col(IVORY, 1.0) };
-        let verm = col(VERMILION, 1.0);
         match state {
             // Ruhe: monochromer Umriss (`TellMark.drawOutline`)
             TrayState::Idle => {
-                let mut m = Self::base(AppleFill::Outline(ink, 1.25), ink);
-                m.arrows.push(ArrowSpec { color: ink, shift: 0.0, width: 1.4, alpha: 1.0 });
+                let mut m = Self::base(AppleFill::Outline(ink), ink);
+                m.arrows.push(ArrowSpec { color: ink, shift: 0.0, alpha: 1.0 });
                 m
             }
             // Aufnahme: Apfel Signal-Vermilion, Pfeil und Stiel in Label-Farbe (`TellMark.draw`)
             TrayState::Recording | TrayState::Busy => {
-                let mut m = Self::base(AppleFill::Solid(verm), ink);
-                m.arrows.push(ArrowSpec { color: ink, shift: 0.0, width: 1.6, alpha: 1.0 });
+                let mut m = Self::base(AppleFill::Vermilion, ink);
+                m.arrows.push(ArrowSpec { color: ink, shift: 0.0, alpha: 1.0 });
                 if state == TrayState::Busy {
                     m.sheen = Some(0.42);
                 }
@@ -306,8 +312,7 @@ pub const HIT_IMPACT: f64 = 0.24;
 /// Ein Bild der Treffer-Animation (`TellHitCanvas`) zur Zeit `t`
 fn hit(t: f64) -> MarkSpec {
     let ivory = col(IVORY, 1.0);
-    let verm = col(VERMILION, 1.0);
-    let mut m = MarkSpec::base(AppleFill::Solid(verm), ivory);
+    let mut m = MarkSpec::base(AppleFill::Vermilion, ivory);
     let fly = (t / HIT_IMPACT).clamp(0.0, 1.0);
     let ease = hud::ease_out_cubic(fly);
     let shift = ((1.0 - ease) * 30.0) as f32;
@@ -317,10 +322,10 @@ fn hit(t: f64) -> MarkSpec {
     m.twang = ((w * std::f64::consts::PI * 16.0).sin() * (-9.0 * w).exp() * hit * 5.0) as f32;
     if t > 0.0 {
         if fly < 1.0 {
-            m.arrows.push(ArrowSpec { color: ivory, shift: shift + 5.0, width: 1.6, alpha: 0.30 * (1.0 - fly as f32) });
-            m.arrows.push(ArrowSpec { color: ivory, shift: shift + 10.0, width: 1.6, alpha: 0.14 * (1.0 - fly as f32) });
+            m.arrows.push(ArrowSpec { color: ivory, shift: shift + 5.0, alpha: 0.30 * (1.0 - fly as f32) });
+            m.arrows.push(ArrowSpec { color: ivory, shift: shift + 10.0, alpha: 0.14 * (1.0 - fly as f32) });
         }
-        m.arrows.push(ArrowSpec { color: ivory, shift, width: 1.6, alpha: (fly as f32 * 4.0).min(1.0) });
+        m.arrows.push(ArrowSpec { color: ivory, shift, alpha: (fly as f32 * 4.0).min(1.0) });
     }
     let rp = (w / 0.38).clamp(0.0, 1.0);
     if hit > 0.0 && rp < 1.0 {
@@ -345,14 +350,39 @@ fn hit(t: f64) -> MarkSpec {
     m
 }
 
-fn fill_arrow(pm: &mut Pixmap, shift: f32, width: f32, color: Color, t: Transform) {
-    let paint = solid(color);
-    pm.stroke_path(&mark::shaft(shift), &paint, &stroke(width, LineCap::Butt), t, None);
-    pm.fill_path(&mark::head_and_fletching(shift), &paint, FillRule::Winding, t, None);
+/// Wiederverwendbare Zeichenpuffer für `HudRenderer` (0 Allokationen pro Frame im eingeschwungenen Zustand)
+#[derive(Default)]
+struct HudScratch {
+    scratch_pm: Option<Pixmap>,
+    glow_buf: Vec<f32>,
+    blur_tmp: Vec<f32>,
+    mark_pm: Option<Pixmap>,
+    mark_window: Option<Mask>,
+    mark_sheen: Option<Mask>,
 }
 
-/// Signet mit linker oberer Ecke `(x, y)` (Pixel) und Kantenlänge `size` (Pixel) auf `dst` zeichnen
-pub fn draw_mark(dst: &mut Pixmap, x: f32, y: f32, size: f32, spec: &MarkSpec) {
+fn ensure_pixmap(slot: &mut Option<Pixmap>, w: u32, h: u32) -> Option<&mut Pixmap> {
+    let (w, h) = (w.max(1), h.max(1));
+    let needs_new = slot.as_ref().is_none_or(|pm| pm.width() != w || pm.height() != h);
+    if needs_new {
+        *slot = Pixmap::new(w, h);
+    } else if let Some(pm) = slot.as_mut() {
+        pm.data_mut().fill(0);
+    }
+    slot.as_mut()
+}
+
+fn ensure_mask(slot: &mut Option<Mask>, w: u32, h: u32) -> Option<&mut Mask> {
+    let needs_new = slot.as_ref().is_none_or(|m| m.width() != w || m.height() != h);
+    if needs_new {
+        *slot = Mask::new(w, h);
+    } else if let Some(m) = slot.as_mut() {
+        m.data_mut().fill(0);
+    }
+    slot.as_mut()
+}
+
+fn draw_mark_with_scratch(dst: &mut Pixmap, x: f32, y: f32, size: f32, spec: &MarkSpec, scratch: &mut HudScratch) {
     let u = size / 18.0;
     // Zeichenfläche wie `TellHitCanvas`: 22 Einheiten links, 6 oben/unten zusätzlich, rechts Platz für Spritzer
     let (pad_l, pad_r, pad_v) = (22.0, 10.0, 6.0);
@@ -360,35 +390,34 @@ pub fn draw_mark(dst: &mut Pixmap, x: f32, y: f32, size: f32, spec: &MarkSpec) {
     let oy = (y - pad_v * u).floor();
     let w = ((18.0 + pad_l + pad_r) * u).ceil() as u32 + 2;
     let h = ((18.0 + 2.0 * pad_v) * u).ceil() as u32 + 2;
-    let Some(mut local) = Pixmap::new(w, h) else { return };
+    let Some(local) = ensure_pixmap(&mut scratch.mark_pm, w, h) else { return };
     let base = Transform::from_row(u, 0.0, 0.0, u, x - ox, y - oy);
     let t = base.pre_translate(9.0, 9.0).pre_scale(spec.scale, spec.scale).pre_translate(-9.0, -9.0);
     let apple = mark::apple();
     let (bl, bt, br, bb) = mark::apple_bounds();
     let (bcx, bcy) = ((bl + br) / 2.0, (bt + bb) / 2.0);
 
-    for a in &spec.arrows {
-        if a.alpha <= 0.0 {
-            continue;
-        }
-        let Some(mut layer) = Pixmap::new(w, h) else { continue };
+    if let Some(window) = ensure_mask(&mut scratch.mark_window, w, h) {
+        window.fill_path(&mark::window(), FillRule::Winding, true, t);
         let ta = t.pre_translate(bcx, bcy).pre_rotate(spec.twang).pre_translate(-bcx, -bcy);
-        fill_arrow(&mut layer, a.shift, a.width, a.color, ta);
-        // Freistellung: Apfel + 1,3 Einheiten Rand aus dem Pfeil ausstanzen
-        let mut clear = Paint { blend_mode: BlendMode::Clear, anti_alias: true, ..Default::default() };
-        clear.set_color(Color::BLACK);
-        layer.fill_path(&apple, &clear, FillRule::Winding, t, None);
-        layer.stroke_path(&apple, &clear, &stroke(mark::CLEARANCE, LineCap::Round), t, None);
-        local.draw_pixmap(0, 0, layer.as_ref(), &PixmapPaint { opacity: a.alpha, ..Default::default() }, Transform::identity(), None);
+        for a in &spec.arrows {
+            let mut color = a.color;
+            color.apply_opacity(a.alpha);
+            local.fill_path(&mark::arrow(a.shift), &solid(color), FillRule::Winding, ta, Some(window));
+        }
     }
 
     let tp = t.pre_translate(bcx, bb).pre_rotate(spec.apple_rot).pre_scale(spec.apple_sx, spec.apple_sy).pre_translate(-bcx, -bb);
     match spec.apple {
-        AppleFill::Solid(c) => local.fill_path(&apple, &solid(c), FillRule::Winding, tp, None),
-        AppleFill::Outline(c, width) => local.stroke_path(&apple, &solid(c), &stroke(width, LineCap::Round), tp, None),
+        AppleFill::Solid(c) => local.fill_path(&mark::apple_mono(), &solid(c), FillRule::EvenOdd, tp, None),
+        AppleFill::Vermilion => {
+            local.fill_path(&apple, &solid(col(VERMILION, 1.0)), FillRule::Winding, tp, None);
+            local.fill_path(&mark::glint(), &solid(col(IVORY, 1.0)), FillRule::Winding, tp, None);
+        }
+        AppleFill::Outline(c) => local.stroke_path(&mark::contour(), &solid(c), &stroke(mark::OUTLINE_WIDTH, LineCap::Round), tp, None),
     }
     if let Some(s) = spec.sheen {
-        if let Some(mut mask) = Mask::new(w, h) {
+        if let Some(mask) = ensure_mask(&mut scratch.mark_sheen, w, h) {
             mask.fill_path(&apple, FillRule::Winding, true, tp);
             let bw = br - bl;
             let x0 = bl - bw * 0.6 + bw * 2.2 * s.clamp(0.0, 1.0);
@@ -402,11 +431,11 @@ pub fn draw_mark(dst: &mut Pixmap, x: f32, y: f32, size: f32, spec: &MarkSpec) {
                 LinearGradient::new(Point::from_xy(x0, 0.0), Point::from_xy(x0 + band, 0.0), stops, SpreadMode::Pad, Transform::identity()),
                 SkRect::from_xywh(x0, bt - 1.0, band, bb - bt + 2.0),
             ) {
-                local.fill_rect(rect, &shader_paint(shader), tp, Some(&mask));
+                local.fill_rect(rect, &shader_paint(shader), tp, Some(mask));
             }
         }
     }
-    local.stroke_path(&mark::stem(), &solid(spec.stem), &stroke(1.6, LineCap::Round), tp, None);
+    local.fill_path(&mark::stem(), &solid(spec.stem), FillRule::Winding, tp, None);
     if let Some((r, a, width)) = spec.ring {
         if let Some(circle) = PathBuilder::from_circle(bcx, bcy, r) {
             local.stroke_path(&circle, &solid(col(VERMILION, a)), &stroke(width, LineCap::Round), t, None);
@@ -420,6 +449,12 @@ pub fn draw_mark(dst: &mut Pixmap, x: f32, y: f32, size: f32, spec: &MarkSpec) {
         }
     }
     dst.draw_pixmap(ox as i32, oy as i32, local.as_ref(), &PixmapPaint { opacity: spec.opacity, ..Default::default() }, Transform::identity(), None);
+}
+
+/// Signet mit linker oberer Ecke `(x, y)` (Pixel) und Kantenlänge `size` (Pixel) auf `dst` zeichnen
+pub fn draw_mark(dst: &mut Pixmap, x: f32, y: f32, size: f32, spec: &MarkSpec) {
+    let mut scratch = HudScratch::default();
+    draw_mark_with_scratch(dst, x, y, size, spec, &mut scratch);
 }
 
 /// Tray-Symbol in Kantenlänge `size` (Pixel)
@@ -608,27 +643,39 @@ fn box_pass(src: &[f32], dst: &mut [f32], w: usize, h: usize, r: usize, horizont
     }
 }
 
-/// Gaußsche Unschärfe (drei Kastenfilter) auf einem Alpha-Puffer
-pub fn blur(buf: &mut [f32], w: usize, h: usize, sigma: f32) {
+fn blur_with_tmp(buf: &mut [f32], tmp: &mut Vec<f32>, w: usize, h: usize, sigma: f32) {
     if sigma < 0.3 || w == 0 || h == 0 {
         return;
     }
-    let mut tmp = vec![0.0f32; buf.len()];
+    tmp.resize(buf.len(), 0.0);
     for b in boxes_for_gauss(sigma, 3) {
         let r = (b - 1) / 2;
-        box_pass(buf, &mut tmp, w, h, r, true);
-        box_pass(&tmp, buf, w, h, r, false);
+        box_pass(buf, tmp, w, h, r, true);
+        box_pass(tmp, buf, w, h, r, false);
     }
 }
 
+/// Gaußsche Unschärfe (drei Kastenfilter) auf einem Alpha-Puffer
+pub fn blur(buf: &mut [f32], w: usize, h: usize, sigma: f32) {
+    let mut tmp = Vec::new();
+    blur_with_tmp(buf, &mut tmp, w, h, sigma);
+}
+
+fn alpha_into(pm: &Pixmap, dst: &mut Vec<f32>) {
+    dst.clear();
+    dst.extend(pm.pixels().iter().map(|p| p.alpha() as f32 / 255.0));
+}
+
 fn alpha_of(pm: &Pixmap) -> Vec<f32> {
-    pm.pixels().iter().map(|p| p.alpha() as f32 / 255.0).collect()
+    let mut out = Vec::with_capacity((pm.width() * pm.height()) as usize);
+    alpha_into(pm, &mut out);
+    out
 }
 
 /// Einfarbige Fläche mit Deckkraft aus `alpha` (gleich groß wie `dst`) per Source-over auftragen
 fn composite_alpha(dst: &mut Pixmap, alpha: &[f32], color: Rgb, opacity: f32, dy: i32, clip: Option<&Mask>) {
     let (w, h) = (dst.width() as i32, dst.height() as i32);
-    let clip = clip.map(|m| m.data().to_vec());
+    let clip = clip.map(|m| m.data());
     let px = dst.pixels_mut();
     for y in 0..h {
         let sy = y - dy;
@@ -637,7 +684,7 @@ fn composite_alpha(dst: &mut Pixmap, alpha: &[f32], color: Rgb, opacity: f32, dy
         }
         for x in 0..w {
             let mut a = alpha[(sy * w + x) as usize] * opacity;
-            if let Some(c) = &clip {
+            if let Some(c) = clip {
                 a *= c[(y * w + x) as usize] as f32 / 255.0;
             }
             if a > 0.001 {
@@ -834,11 +881,9 @@ fn shape_alpha(w: u32, h: u32, path: &Path, paint: &Paint, t: Transform) -> Vec<
     alpha_of(&pm)
 }
 
-fn draw_waveform(pm: &mut Pixmap, levels: &[f32], style: PillStyle, x: f32, cy: f32, k: f32) {
+fn draw_waveform(pm: &mut Pixmap, levels: &[f32], style: PillStyle, x: f32, cy: f32, k: f32, scratch: &mut HudScratch) {
     let bars = hud::center_bars(levels, style.bars());
     let (bw, gap, max) = (style.bar_width() * k, style.bar_spacing() * k, style.bar_max());
-    // Glühen der lauten Spitzen (Schatten r 2,5) unter den Balken
-    let mut glow = vec![0.0f32; (pm.width() * pm.height()) as usize];
     let mut any = false;
     let rects: Vec<(SkRect, f32)> = bars
         .iter()
@@ -849,20 +894,23 @@ fn draw_waveform(pm: &mut Pixmap, levels: &[f32], style: PillStyle, x: f32, cy: 
             SkRect::from_xywh(x + i as f32 * (bw + gap), cy - bh / 2.0, bw, bh).map(|r| (r, l))
         })
         .collect();
-    for (r, l) in &rects {
-        let peak = ((l - 0.55) * 1.8).clamp(0.0, 1.0);
-        if peak > 0.0 {
-            any = true;
-            let path = capsule(r.x(), r.y(), r.width(), r.height(), r.width() / 2.0);
-            let a = shape_alpha(pm.width(), pm.height(), &path, &solid(col(BLACK, 1.0)), Transform::identity());
-            for (g, v) in glow.iter_mut().zip(a) {
-                *g = (*g + v * peak * 0.7).min(1.0);
+    // Glühen der lauten Spitzen (Schatten r 2,5) unter den Balken: alle Balken in eine wiederverwendete Scratch-Pixmap
+    if rects.iter().any(|(_, l)| ((*l - 0.55) * 1.8).clamp(0.0, 1.0) > 0.0) {
+        if let Some(spm) = ensure_pixmap(&mut scratch.scratch_pm, pm.width(), pm.height()) {
+            for (r, l) in &rects {
+                let peak = ((l - 0.55) * 1.8).clamp(0.0, 1.0);
+                if peak > 0.0 {
+                    any = true;
+                    let path = capsule(r.x(), r.y(), r.width(), r.height(), r.width() / 2.0);
+                    spm.fill_path(&path, &solid(col(BLACK, peak * 0.7)), FillRule::Winding, Transform::identity(), None);
+                }
+            }
+            if any {
+                alpha_into(spm, &mut scratch.glow_buf);
+                blur_with_tmp(&mut scratch.glow_buf, &mut scratch.blur_tmp, pm.width() as usize, pm.height() as usize, 1.25 * k);
+                composite_alpha(pm, &scratch.glow_buf, VERMILION, 1.0, 0, None);
             }
         }
-    }
-    if any {
-        blur(&mut glow, pm.width() as usize, pm.height() as usize, 1.25 * k);
-        composite_alpha(pm, &glow, VERMILION, 1.0, 0, None);
     }
     for (r, l) in rects {
         let path = capsule(r.x(), r.y(), r.width(), r.height(), r.width() / 2.0);
@@ -963,130 +1011,273 @@ fn draw_grip(pm: &mut Pixmap, x: f32, cy: f32, k: f32) {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ShellKey {
+    wdp_bits: u32,
+    hdp_bits: u32,
+    scale_bits: u32,
+    style: PillStyle,
+}
+
+/// Vorberechnete statische Ebenen einer Kapselgröße `(wdp, hdp, scale, style)`:
+/// Schatten, Glas, Specular-Rand sowie vorberechnete Unschärfe-Masken für Unterlicht und Kernglühen.
+struct CachedShell {
+    cw: u32,
+    ch: u32,
+    px: f32,
+    py: f32,
+    pw: f32,
+    ph: f32,
+    /// Umgebungs-/Kontaktschatten + Obsidian-Glas (hinter Kernglühen und Rand)
+    base_shell: Pixmap,
+    /// Specular-Rand + äußere Haarlinie (über Kernglühen)
+    rim_overlay: Pixmap,
+    /// `base_shell` + `rim_overlay` zusammen (direkt kopierbar, wenn `glow == 0` oder `Compact`)
+    full_shell: Pixmap,
+    /// Vorberechneter unscharfer Alpha-Puffer für das Ambient-Unterlicht
+    underlight_alpha: Option<Vec<f32>>,
+    /// Vorberechneter unscharfer, bereits auf die Kapsel beschnittener Alpha-Puffer für das Kernglühen
+    core_glow_alpha: Option<Vec<f32>>,
+}
+
+impl CachedShell {
+    fn build(wdp: f32, hdp: f32, style: PillStyle, scale: f32, blur_tmp: &mut Vec<f32>) -> Self {
+        let k = scale;
+        let pad = CANVAS_PAD;
+        let cw = (((wdp + 2.0 * pad) * k).ceil() as u32).max(1);
+        let ch = (((hdp + 2.0 * pad) * k).ceil() as u32).max(1);
+        let (px, py, pw, ph) = (pad * k, pad * k, wdp * k, hdp * k);
+        let radius = (style.height() / 2.0) * k;
+        let body = capsule(px, py, pw, ph, radius);
+        let (w, h) = (cw as usize, ch as usize);
+
+        // Unterlicht-Maske (nur Ambient)
+        let underlight_alpha = if style.underlight() > 0.0 {
+            SkRect::from_xywh(px + pw / 2.0 - 60.0 * k, py + ph + 2.0 * k - 8.0 * k, 120.0 * k, 16.0 * k).map(|r| {
+                let oval = PathBuilder::from_oval(r).expect("Oval");
+                let mut a = shape_alpha(cw, ch, &oval, &solid(col(BLACK, 1.0)), Transform::identity());
+                blur_with_tmp(&mut a, blur_tmp, w, h, 6.5 * k);
+                a
+            })
+        } else {
+            None
+        };
+
+        // Basis: Umgebungs- und Kontaktschatten + Obsidian-Glas
+        let mut base_shell = Pixmap::new(cw, ch).expect("Größe");
+        let shape = shape_alpha(cw, ch, &body, &solid(col(BLACK, 1.0)), Transform::identity());
+        let mut ambient = shape.clone();
+        blur_with_tmp(&mut ambient, blur_tmp, w, h, 7.0 * k);
+        composite_alpha(&mut base_shell, &ambient, BLACK, 0.30 * PILL_OPACITY, (5.0 * k).round() as i32, None);
+        let mut contact = shape;
+        blur_with_tmp(&mut contact, blur_tmp, w, h, 0.5 * k);
+        composite_alpha(&mut base_shell, &contact, BLACK, 0.30 * PILL_OPACITY, (0.5 * k).round().max(1.0) as i32, None);
+
+        let stops = vec![GradientStop::new(0.0, col(PILL_TOP, PILL_OPACITY)), GradientStop::new(1.0, col(PILL_BOTTOM, PILL_OPACITY))];
+        if let Some(sh) = LinearGradient::new(Point::from_xy(0.0, py), Point::from_xy(0.0, py + ph), stops, SpreadMode::Pad, Transform::identity()) {
+            base_shell.fill_path(&body, &shader_paint(sh), FillRule::Winding, Transform::identity(), None);
+        }
+
+        // Kernglühen-Maske (Sculpted, Ambient), direkt mit der Kapselmaske vormultipliziert
+        let core_glow_alpha = if style.core_glow() > 0.0 {
+            let (gw, gh) = (104.0 * k, style.height() * 1.15 * k);
+            let (gcx, gcy) = (px + pw / 2.0, py + ph / 2.0);
+            if let (Some(r), Some(sh)) = (
+                SkRect::from_xywh(gcx - gw / 2.0, gcy - gh / 2.0, gw, gh),
+                RadialGradient::new(
+                    Point::from_xy(gcx, gcy),
+                    Point::from_xy(gcx, gcy),
+                    46.0 * k,
+                    vec![GradientStop::new(0.0, col(BLACK, 1.0)), GradientStop::new(1.0, col(BLACK, 0.0))],
+                    SpreadMode::Pad,
+                    Transform::identity(),
+                ),
+            ) {
+                let oval = PathBuilder::from_oval(r).expect("Oval");
+                let mut a = shape_alpha(cw, ch, &oval, &shader_paint(sh), Transform::identity());
+                blur_with_tmp(&mut a, blur_tmp, w, h, 3.0 * k);
+                let mut clip = Mask::new(cw, ch).expect("Maske");
+                clip.fill_path(&body, FillRule::Winding, true, Transform::identity());
+                for (v, &c) in a.iter_mut().zip(clip.data()) {
+                    *v *= c as f32 / 255.0;
+                }
+                Some(a)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        // Specular-Rand (innen, 0,75 dp) und äußere Haarlinie (0,5 dp)
+        let mut rim_overlay = Pixmap::new(cw, ch).expect("Größe");
+        let rim_w = 0.75 * k;
+        let rim = capsule(px + rim_w / 2.0, py + rim_w / 2.0, pw - rim_w, ph - rim_w, radius - rim_w / 2.0);
+        let stops = vec![GradientStop::new(0.0, col(WHITE, 0.24)), GradientStop::new(1.0, col(WHITE, 0.07))];
+        if let Some(sh) = LinearGradient::new(Point::from_xy(0.0, py), Point::from_xy(0.0, py + ph), stops, SpreadMode::Pad, Transform::identity()) {
+            rim_overlay.stroke_path(&rim, &shader_paint(sh), &stroke(rim_w, LineCap::Round), Transform::identity(), None);
+        }
+        let hw = 0.5 * k;
+        let hair = capsule(px - hw / 2.0, py - hw / 2.0, pw + hw, ph + hw, radius + hw / 2.0);
+        rim_overlay.stroke_path(&hair, &solid(col(BLACK, 0.5)), &stroke(hw, LineCap::Round), Transform::identity(), None);
+
+        let mut full_shell = base_shell.clone();
+        full_shell.draw_pixmap(0, 0, rim_overlay.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+
+        Self { cw, ch, px, py, pw, ph, base_shell, rim_overlay, full_shell, underlight_alpha, core_glow_alpha }
+    }
+}
+
+const MAX_CACHED_SHELLS: usize = 8;
+
+/// Wiederverwendbarer Pillen-Renderer für 30–60 fps: cacht statische Glas-/Schatten-Ebenen je `(Größe, Stil, Skalierung)`
+/// und verwendet Arbeits-`Pixmap`, Alpha-/Blur-Puffer sowie BGRA-Ausgabepuffer wieder.
+#[derive(Default)]
+pub struct HudRenderer {
+    shells: Vec<(ShellKey, CachedShell)>,
+    canvas: Option<Pixmap>,
+    scratch: HudScratch,
+    bgra: Vec<u32>,
+}
+
+impl HudRenderer {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Anzahl aktuell gecachter Kapsel-Ebenen (für Tests/Diagnose)
+    pub fn cached_shells(&self) -> usize {
+        self.shells.len()
+    }
+
+    fn shell_index(&mut self, wdp: f32, hdp: f32, style: PillStyle, scale: f32) -> usize {
+        let key = ShellKey { wdp_bits: wdp.to_bits(), hdp_bits: hdp.to_bits(), scale_bits: scale.to_bits(), style };
+        if let Some(pos) = self.shells.iter().position(|(k, _)| *k == key) {
+            // LRU: zuletzt genutzten Eintrag ans Ende ziehen
+            if pos + 1 < self.shells.len() {
+                let entry = self.shells.remove(pos);
+                self.shells.push(entry);
+            }
+            return self.shells.len() - 1;
+        }
+        if self.shells.len() >= MAX_CACHED_SHELLS {
+            self.shells.remove(0);
+        }
+        let shell = CachedShell::build(wdp, hdp, style, scale, &mut self.scratch.blur_tmp);
+        self.shells.push((key, shell));
+        self.shells.len() - 1
+    }
+
+    /// Pille in den internen Arbeits-`Pixmap` zeichnen (ohne Neu-Allokation bei gleicher Größe).
+    pub fn render_pill(&mut self, scene: &PillScene, scale: f32) -> (&Pixmap, PillGeometry) {
+        let k = scale;
+        let style = scene.style;
+        let (wdp, hdp) = pill_size(scene);
+        let idx = self.shell_index(wdp, hdp, style, scale);
+        let shell = &self.shells[idx].1;
+        let (cw, ch, px, py, pw, ph) = (shell.cw, shell.ch, shell.px, shell.py, shell.pw, shell.ph);
+        let glow = match scene.content {
+            PillContent::Recording { audio: AudioState::Live, .. } | PillContent::Preview => hud::glow(&scene.levels),
+            _ => 0.0,
+        };
+
+        let needs_new = self.canvas.as_ref().is_none_or(|pm| pm.width() != cw || pm.height() != ch);
+        if needs_new {
+            self.canvas = Pixmap::new(cw, ch);
+        }
+        let pm = self.canvas.as_mut().expect("Größe");
+
+        if glow > 0.0 && (shell.underlight_alpha.is_some() || shell.core_glow_alpha.is_some()) {
+            if let Some(under) = &shell.underlight_alpha {
+                pm.data_mut().fill(0);
+                composite_alpha(pm, under, VERMILION, style.underlight() * glow, 0, None);
+                pm.draw_pixmap(0, 0, shell.base_shell.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+            } else {
+                pm.data_mut().copy_from_slice(shell.base_shell.data());
+            }
+            if let Some(core) = &shell.core_glow_alpha {
+                composite_alpha(pm, core, VERMILION, style.core_glow() * glow, 0, None);
+            }
+            pm.draw_pixmap(0, 0, shell.rim_overlay.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+        } else {
+            pm.data_mut().copy_from_slice(shell.full_shell.data());
+        }
+
+        // Inhalt
+        let cy = py + ph / 2.0;
+        let mut x = px + style.padding() * k;
+        let mut cancel = None;
+        let its = items(scene);
+        for (it, gap) in &its {
+            let (iw, _) = item_size(it, style);
+            match it {
+                Item::Mark(spec, slot) => {
+                    let size = 16.0 * k;
+                    draw_mark_with_scratch(pm, x + (slot * k - size) / 2.0, cy - size / 2.0, size, spec, &mut self.scratch);
+                }
+                Item::Cancel => {
+                    draw_cancel(pm, x, cy, k);
+                    cancel = Some((x, cy - 9.0 * k, 18.0 * k, 18.0 * k));
+                }
+                Item::Wave(levels) => draw_waveform(pm, levels, style, x, cy, k, &mut self.scratch),
+                Item::Text { lines, color, alpha, tabular, size } => {
+                    let lh = size * LINE_GAP * k;
+                    let top = cy - lh * lines.len() as f32 / 2.0;
+                    for (i, line) in lines.iter().enumerate() {
+                        let lcy = top + lh * (i as f32 + 0.5);
+                        draw_text(pm, line, x, baseline_for(lcy, size * k), size * k, *color, *alpha, *tabular);
+                    }
+                }
+                Item::Triangle => draw_triangle(pm, x, cy, k),
+                Item::MicSlash => draw_mic_slash(pm, x, cy, k),
+                Item::Grip => draw_grip(pm, x, cy, k),
+            }
+            x += (iw + gap) * k;
+        }
+        (self.canvas.as_ref().expect("Größe"), PillGeometry { x: px, y: py, w: pw, h: ph, cancel })
+    }
+
+    /// Pille zeichnen und direkt in den wiederverwendeten BGRA-Puffer wandeln (`(pixel, breite, höhe, geometrie)`).
+    pub fn render_pill_bgra(&mut self, scene: &PillScene, scale: f32, premultiplied: bool) -> (&[u32], u32, u32, PillGeometry) {
+        let (_, g) = self.render_pill(scene, scale);
+        let pm = self.canvas.as_ref().expect("Größe");
+        let (w, h) = (pm.width(), pm.height());
+        let len = (w as usize) * (h as usize);
+        self.bgra.resize(len, 0);
+        to_bgra_into(pm, premultiplied, &mut self.bgra);
+        (&self.bgra, w, h, g)
+    }
+}
+
 /// Pille in ein Bild mit transparentem Rand (Schatten) zeichnen. `scale` = Pixel je dp (1 = 100 %, 2 = 200 %).
 pub fn render_pill(scene: &PillScene, scale: f32) -> (Pixmap, PillGeometry) {
-    let k = scale;
-    let style = scene.style;
-    let (wdp, hdp) = pill_size(scene);
-    let pad = CANVAS_PAD;
-    let cw = ((wdp + 2.0 * pad) * k).ceil() as u32;
-    let ch = ((hdp + 2.0 * pad) * k).ceil() as u32;
-    let mut pm = Pixmap::new(cw.max(1), ch.max(1)).expect("Größe");
-    let (px, py, pw, ph) = (pad * k, pad * k, wdp * k, hdp * k);
-    let radius = (style.height() / 2.0) * k;
-    let body = capsule(px, py, pw, ph, radius);
-    let glow = match scene.content {
-        PillContent::Recording { audio: AudioState::Live, .. } | PillContent::Preview => hud::glow(&scene.levels),
-        _ => 0.0,
-    };
-    let (w, h) = (cw as usize, ch as usize);
-
-    // Unterlicht (nur Ambient), hinter allem
-    if style.underlight() > 0.0 && glow > 0.0 {
-        if let Some(r) = SkRect::from_xywh(px + pw / 2.0 - 60.0 * k, py + ph + 2.0 * k - 8.0 * k, 120.0 * k, 16.0 * k) {
-            let oval = PathBuilder::from_oval(r).expect("Oval");
-            let mut a = shape_alpha(cw, ch, &oval, &solid(col(BLACK, 1.0)), Transform::identity());
-            blur(&mut a, w, h, 6.5 * k);
-            composite_alpha(&mut pm, &a, VERMILION, style.underlight() * glow, 0, None);
-        }
-    }
-    // Umgebungs- und Kontaktschatten
-    let shape = shape_alpha(cw, ch, &body, &solid(col(BLACK, 1.0)), Transform::identity());
-    let mut ambient = shape.clone();
-    blur(&mut ambient, w, h, 7.0 * k);
-    composite_alpha(&mut pm, &ambient, BLACK, 0.30 * PILL_OPACITY, (5.0 * k).round() as i32, None);
-    let mut contact = shape;
-    blur(&mut contact, w, h, 0.5 * k);
-    composite_alpha(&mut pm, &contact, BLACK, 0.30 * PILL_OPACITY, (0.5 * k).round().max(1.0) as i32, None);
-
-    // Obsidian-Glas
-    let stops = vec![GradientStop::new(0.0, col(PILL_TOP, PILL_OPACITY)), GradientStop::new(1.0, col(PILL_BOTTOM, PILL_OPACITY))];
-    if let Some(sh) = LinearGradient::new(Point::from_xy(0.0, py), Point::from_xy(0.0, py + ph), stops, SpreadMode::Pad, Transform::identity()) {
-        pm.fill_path(&body, &shader_paint(sh), FillRule::Winding, Transform::identity(), None);
-    }
-    // Vermilion-Kernglühen hinter den mittleren Balken (Sculpted, Ambient)
-    if style.core_glow() > 0.0 && glow > 0.0 {
-        let (gw, gh) = (104.0 * k, style.height() * 1.15 * k);
-        let (gcx, gcy) = (px + pw / 2.0, py + ph / 2.0);
-        if let (Some(r), Some(sh)) = (
-            SkRect::from_xywh(gcx - gw / 2.0, gcy - gh / 2.0, gw, gh),
-            RadialGradient::new(
-                Point::from_xy(gcx, gcy),
-                Point::from_xy(gcx, gcy),
-                46.0 * k,
-                vec![GradientStop::new(0.0, col(BLACK, 1.0)), GradientStop::new(1.0, col(BLACK, 0.0))],
-                SpreadMode::Pad,
-                Transform::identity(),
-            ),
-        ) {
-            let oval = PathBuilder::from_oval(r).expect("Oval");
-            let mut a = shape_alpha(cw, ch, &oval, &shader_paint(sh), Transform::identity());
-            blur(&mut a, w, h, 3.0 * k);
-            let mut clip = Mask::new(cw, ch).expect("Maske");
-            clip.fill_path(&body, FillRule::Winding, true, Transform::identity());
-            composite_alpha(&mut pm, &a, VERMILION, style.core_glow() * glow, 0, Some(&clip));
-        }
-    }
-    // Specular-Rand oben hell, unten zart (innen, 0,75 dp) und äußere Haarlinie (0,5 dp)
-    let rim_w = 0.75 * k;
-    let rim = capsule(px + rim_w / 2.0, py + rim_w / 2.0, pw - rim_w, ph - rim_w, radius - rim_w / 2.0);
-    let stops = vec![GradientStop::new(0.0, col(WHITE, 0.24)), GradientStop::new(1.0, col(WHITE, 0.07))];
-    if let Some(sh) = LinearGradient::new(Point::from_xy(0.0, py), Point::from_xy(0.0, py + ph), stops, SpreadMode::Pad, Transform::identity()) {
-        pm.stroke_path(&rim, &shader_paint(sh), &stroke(rim_w, LineCap::Round), Transform::identity(), None);
-    }
-    let hw = 0.5 * k;
-    let hair = capsule(px - hw / 2.0, py - hw / 2.0, pw + hw, ph + hw, radius + hw / 2.0);
-    pm.stroke_path(&hair, &solid(col(BLACK, 0.5)), &stroke(hw, LineCap::Round), Transform::identity(), None);
-
-    // Inhalt
-    let cy = py + ph / 2.0;
-    let mut x = px + style.padding() * k;
-    let mut cancel = None;
-    let its = items(scene);
-    for (it, gap) in &its {
-        let (iw, _) = item_size(it, style);
-        match it {
-            Item::Mark(spec, slot) => {
-                let size = 16.0 * k;
-                draw_mark(&mut pm, x + (slot * k - size) / 2.0, cy - size / 2.0, size, spec);
-            }
-            Item::Cancel => {
-                draw_cancel(&mut pm, x, cy, k);
-                cancel = Some((x, cy - 9.0 * k, 18.0 * k, 18.0 * k));
-            }
-            Item::Wave(levels) => draw_waveform(&mut pm, levels, style, x, cy, k),
-            Item::Text { lines, color, alpha, tabular, size } => {
-                let lh = size * LINE_GAP * k;
-                let top = cy - lh * lines.len() as f32 / 2.0;
-                for (i, line) in lines.iter().enumerate() {
-                    let lcy = top + lh * (i as f32 + 0.5);
-                    draw_text(&mut pm, line, x, baseline_for(lcy, size * k), size * k, *color, *alpha, *tabular);
-                }
-            }
-            Item::Triangle => draw_triangle(&mut pm, x, cy, k),
-            Item::MicSlash => draw_mic_slash(&mut pm, x, cy, k),
-            Item::Grip => draw_grip(&mut pm, x, cy, k),
-        }
-        x += (iw + gap) * k;
-    }
-    (pm, PillGeometry { x: px, y: py, w: pw, h: ph, cancel })
+    let mut renderer = HudRenderer::new();
+    let (_, g) = renderer.render_pill(scene, scale);
+    (renderer.canvas.take().expect("Größe"), g)
 }
 
 // MARK: Ausgabe
 
+/// BGRA-Pixel (0xAARRGGBB) direkt in einen Ziel-Slice schreiben (ohne Allokation, z. B. direkt in eine DIBSection).
+pub fn to_bgra_into(pm: &Pixmap, premultiplied: bool, dst: &mut [u32]) {
+    debug_assert_eq!(dst.len(), pm.pixels().len());
+    for (out, p) in dst.iter_mut().zip(pm.pixels()) {
+        let c = if premultiplied {
+            (p.red(), p.green(), p.blue(), p.alpha())
+        } else {
+            let d = p.demultiply();
+            (d.red(), d.green(), d.blue(), d.alpha())
+        };
+        *out = (c.3 as u32) << 24 | (c.0 as u32) << 16 | (c.1 as u32) << 8 | c.2 as u32;
+    }
+}
+
 /// BGRA-Pixel als `u32` (0xAARRGGBB), Zeilen von oben; `premultiplied` für `UpdateLayeredWindow`, sonst gerades Alpha
 /// (Symbole per `CreateIconIndirect`)
 pub fn to_bgra(pm: &Pixmap, premultiplied: bool) -> Vec<u32> {
-    pm.pixels()
-        .iter()
-        .map(|p| {
-            let c = if premultiplied { (p.red(), p.green(), p.blue(), p.alpha()) } else {
-                let d = p.demultiply();
-                (d.red(), d.green(), d.blue(), d.alpha())
-            };
-            (c.3 as u32) << 24 | (c.0 as u32) << 16 | (c.1 as u32) << 8 | c.2 as u32
-        })
-        .collect()
+    let mut out = vec![0u32; pm.pixels().len()];
+    to_bgra_into(pm, premultiplied, &mut out);
+    out
 }
 
 /// PNG (RGBA, gerades Alpha) schreiben
@@ -1129,12 +1320,12 @@ pub fn sheet_rows() -> Vec<(&'static str, PillScene)> {
         ("Aufnahme ab 5 s mit Timer", rec(12.0, AudioState::Live, false)),
         ("Bereit, noch kein Audio", rec(0.4, AudioState::Waiting, false)),
         ("Hover: × bricht ab", rec(8.0, AudioState::Live, true)),
-        ("Verarbeitung", other(PillContent::Processing { sheen: 0.45, label: Some("Wandle um".into()) })),
+        ("Verarbeitung", other(PillContent::Processing { sheen: 0.45, label: Some("Wandle um …".into()) })),
         ("Fertig", other(PillContent::Hit { label: "Eingefügt".into(), t: 2.0 })),
         ("Gesendet", other(PillContent::Hit { label: "Gesendet".into(), t: 2.0 })),
         ("Mikrofon stumm", rec(3.0, AudioState::Silent, false)),
         ("Kein Signal", rec(3.0, AudioState::NoSignal, false)),
-        ("Hinweis / Schutz", other(PillContent::Warning { text: "Passwortfeld – nichts eingefügt".into() })),
+        ("Hinweis / Schutz", other(PillContent::Warning { text: "Passwortfeld: nicht gespeichert".into() })),
         ("Vorschau aus Einstellungen", PillScene { style: PillStyle::Compact, content: PillContent::Preview, levels: hud::preview_levels(1.3), hovering: false }),
         ("Ruhige Bestätigung", other(PillContent::Info { text: "Rückgängig gemacht".into() })),
         ("Sculpted Obsidian (38 dp)", PillScene { style: PillStyle::Sculpted, ..rec(12.0, AudioState::Live, false) }),
@@ -1255,12 +1446,12 @@ mod tests {
     fn apple_geometry_is_symmetric_and_fits_the_18_unit_box() {
         let (l, t, r, b) = mark::apple_bounds();
         assert!(l > 0.0 && t > 0.0 && r < 18.0 && b < 18.0, "{l} {t} {r} {b}");
-        // symmetrisch um die Apfelachse 8,4
-        assert!(((l + r) / 2.0 - 8.4).abs() < 0.05);
-        // Pfeil im 45°-Schuss auf x + y = 18
-        assert!((mark::TIP.0 + mark::TIP.1 - 18.0).abs() < 1e-4 && (mark::TAIL.0 + mark::TAIL.1 - 18.0).abs() < 1e-4);
-        let head = mark::head_and_fletching(0.0).bounds();
-        assert!(head.right() <= 18.0 && head.top() >= 0.0 && head.left() >= 0.0 && head.bottom() <= 18.0);
+        // symmetrisch um die Apfelachse (15,5 im 32er-Raster)
+        assert!(((l + r) / 2.0 - 15.5 * 18.0 / 32.0).abs() < 1e-3);
+        // Pfeil im 45°-Schuss auf x + y = 18, ganz im Kasten
+        let arrow = mark::arrow(0.0).bounds();
+        assert!((arrow.right() + arrow.top() - 18.0).abs() < 1e-3 && (arrow.left() + arrow.bottom() - 18.0).abs() < 1e-3);
+        assert!(arrow.right() <= 18.0 && arrow.top() >= 0.0 && arrow.left() >= 0.0 && arrow.bottom() <= 18.0);
     }
 
     #[test]
@@ -1298,9 +1489,9 @@ mod tests {
         assert_eq!(end.arrows.len(), 1);
         assert!(end.arrows[0].shift.abs() < 1e-4 && end.ring.is_none() && end.droplets.is_empty());
         assert!((end.apple_sx - 1.0).abs() < 1e-3 && end.twang.abs() < 1e-3);
-        // Bereit: gespannt um 1,5, Elfenbein; Hören atmet mit dem Pegel
+        // Bereit: Pfeil in Ruhelage wie auf dem Mac, Elfenbein; Hören atmet mit dem Pegel
         let ready = MarkSpec::pill(MarkState::Ready);
-        assert_eq!(ready.arrows[0].shift, mark::DRAW_BACK);
+        assert_eq!(ready.arrows[0].shift, 0.0);
         assert!(matches!(ready.apple, AppleFill::Solid(c) if c.red() > 0.9 && c.green() > 0.9));
         assert!((MarkSpec::pill(MarkState::Listening { level: 1.0, fly: None }).scale - 1.06).abs() < 1e-6);
         assert!(matches!(MarkSpec::pill(MarkState::Cold).apple, AppleFill::Outline(..)));
@@ -1365,5 +1556,36 @@ mod tests {
             assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
             assert!(bytes.len() > 10_000, "{}", f.display());
         }
+    }
+
+    #[test]
+    fn hud_renderer_reuses_shell_cache_and_matches_fresh_render() {
+        let mut renderer = HudRenderer::new();
+        for style in PillStyle::ALL {
+            let s1 = PillScene {
+                style,
+                content: PillContent::Recording { elapsed: 2.0, audio: AudioState::Live, fly: None },
+                levels: hud::sample_levels(),
+                hovering: false,
+            };
+            let (fresh_pm, fresh_g) = render_pill(&s1, 1.5);
+            let (cached_pm, cached_g) = renderer.render_pill(&s1, 1.5);
+            assert_eq!(cached_g, fresh_g);
+            assert_eq!(cached_pm.data(), fresh_pm.data(), "erster Lauf identisch für {style:?}");
+            let shells_after_first = renderer.cached_shells();
+
+            // Zweiter Frame mit geänderten Pegeln, aber gleicher Kapselgröße -> Cache-Treffer
+            let mut loud = hud::sample_levels();
+            for v in &mut loud {
+                *v = (*v * 0.8 + 0.2).min(1.0);
+            }
+            let s2 = PillScene { levels: loud, ..s1.clone() };
+            let (fresh2, _) = render_pill(&s2, 1.5);
+            let (bgra, w, h, _) = renderer.render_pill_bgra(&s2, 1.5, true);
+            assert_eq!((w, h), (fresh2.width(), fresh2.height()));
+            assert_eq!(bgra, to_bgra(&fresh2, true).as_slice());
+            assert_eq!(renderer.cached_shells(), shells_after_first, "Shell-Cache wiederverwendet");
+        }
+        assert_eq!(renderer.cached_shells(), PillStyle::ALL.len());
     }
 }

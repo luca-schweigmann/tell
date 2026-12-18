@@ -8,10 +8,17 @@ struct ExpandableText: View {
     let text: String
     let lines: Int
     let expanded: Bool
+    /// Aufgeklappt: jedes Wort anklickbar für die Klick-auf-Wort-Korrektur im Verlauf.
+    var onTapWord: ((Int) -> Void)? = nil
 
     var body: some View {
         if expanded {
-            Text(text).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+            if let onTapWord {
+                TappableWordsText(text: text, onTap: onTapWord)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                Text(text).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+            }
         } else {
             Text(text).lineLimit(lines)
         }

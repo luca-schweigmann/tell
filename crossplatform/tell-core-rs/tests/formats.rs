@@ -187,6 +187,23 @@ fn glossary_limit_and_broken_file() {
 }
 
 #[test]
+fn editing_one_term_keeps_all_terms_beyond_the_ui_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("glossary.json");
+    let store = GlossaryStore::new(&path);
+    let terms: Vec<String> = (0..550).map(|i| format!("Begriff{i}")).collect();
+    std::fs::write(&path, serde_json::to_vec(&serde_json::json!({"terms": terms})).unwrap()).unwrap();
+    assert_eq!(store.load().terms.len(), 550, "alle Begriffe lesen, nicht bei 500 abschneiden");
+    assert!(store.remove_term("Begriff0"));
+    let g = store.load();
+    assert_eq!(g.terms.len(), 549, "ein gelöschter Begriff darf nicht 51 weitere mitlöschen");
+    assert!(!g.terms.iter().any(|t| t == "Begriff0"));
+    assert!(g.terms.iter().any(|t| t == "Begriff549"), "Begriff #550 bleibt erhalten");
+    let raw: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(raw["terms"].as_array().unwrap().len(), 549);
+}
+
+#[test]
 fn learn_correction_weak_then_alias_on_second_time() {
     let dir = tempfile::tempdir().unwrap();
     let store = GlossaryStore::new(dir.path().join("glossary.json"));

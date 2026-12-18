@@ -9,16 +9,16 @@ use crate::hud::{
     self, dock_duration, dock_ease, ease_out_cubic, AudioState, AudioWatchdog, HudAnchor, HudFlick, HudLevels, PillStyle, Rect, TrayState, MARGIN_DP,
     POP_IN, POP_OFFSET_DP, POP_OUT, PROCESSING_GATE, PROCESSING_LABEL_DELAY, REDUCED_FADE,
 };
-use crate::hud_render::{self, PillContent, PillGeometry, PillScene};
+use crate::hud_render::{self, HudRenderer, PillContent, PillScene};
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    CreateBitmap, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, GetMonitorInfoW, MonitorFromPoint, ReleaseDC, SelectObject,
-    AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, MONITORINFO, MONITOR_DEFAULTTONEAREST,
-    MONITOR_DEFAULTTONULL,
+    CreateBitmap, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetMonitorInfoW, MonitorFromPoint, SelectObject, AC_SRC_ALPHA,
+    AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
@@ -202,6 +202,22 @@ pub fn busy_finished() {
     });
 }
 
+/// Gibt den `busy`-Zähler eines Zustell-Jobs auch bei einem Panic per `Drop` frei.
+pub struct BusyGuard;
+
+impl BusyGuard {
+    pub fn new() -> Self {
+        busy_started();
+        Self
+    }
+}
+
+impl Drop for BusyGuard {
+    fn drop(&mut self) {
+        busy_finished();
+    }
+}
+
 pub fn set_pending(n: usize) {
     change(|s| s.pending = n);
 }
@@ -232,7 +248,7 @@ pub fn notify(text: &str, toast: bool) {
     post_notice(text, toast, NoticeKind::Info);
 }
 
-/// Hinweis mit Handlungsbedarf (Warndreieck), z. B. `Passwortfeld – nichts eingefügt`
+/// Hinweis mit Handlungsbedarf (Warndreieck), z. B. `Passwortfeld: nicht gespeichert`
 pub fn warn(text: &str, toast: bool) {
     post_notice(text, toast, NoticeKind::Warning);
 }
@@ -344,7 +360,7 @@ fn desired(s: &mut State, now: Instant) -> Option<PillContent> {
         // Verarbeitung erst nach 250 ms (schnelle Diktate springen direkt auf den Treffer), das Wort erst nach 1 s
         let t = now.duration_since(since).as_secs_f64() - PROCESSING_GATE;
         if t >= 0.0 {
-            let label = (t >= PROCESSING_LABEL_DELAY).then(|| "Wandle um".to_string());
+            let label = (t >= PROCESSING_LABEL_DELAY).then(|| "Wandle um …".to_string());
             return Some(PillContent::Processing { sheen: (t / 0.7).min(1.0) as f32, label });
         }
     }
@@ -369,6 +385,113 @@ struct Drag {
     moved: bool,
 }
 
+/// Dauerhafte GDI-Zeichenfläche (Speicher-DC + DIBSection) für die Pille: vermeidet pro Frame `GetDC`/
+/// `CreateCompatibleDC`/`CreateDIBSection` + Zerstörung; legt nur bei Größenänderung neu an.
+struct LayeredSurface {
+    mem_dc: HDC,
+    dib: HBITMAP,
+    old_bmp: HGDIOBJ,
+    bits: *mut u32,
+    w: i32,
+    h: i32,
+}
+
+impl Default for LayeredSurface {
+    fn default() -> Self {
+        Self {
+            mem_dc: std::ptr::null_mut(),
+            dib: std::ptr::null_mut(),
+            old_bmp: std::ptr::null_mut(),
+            bits: std::ptr::null_mut(),
+            w: 0,
+            h: 0,
+        }
+    }
+}
+
+impl LayeredSurface {
+    unsafe fn release_dib(&mut self) {
+        if !self.mem_dc.is_null() && !self.old_bmp.is_null() {
+            SelectObject(self.mem_dc, self.old_bmp);
+            self.old_bmp = std::ptr::null_mut();
+        }
+        if !self.dib.is_null() {
+            DeleteObject(self.dib as _);
+            self.dib = std::ptr::null_mut();
+        }
+        self.bits = std::ptr::null_mut();
+        self.w = 0;
+        self.h = 0;
+    }
+
+    unsafe fn ensure(&mut self, w: i32, h: i32) -> bool {
+        if w <= 0 || h <= 0 {
+            return false;
+        }
+        if self.mem_dc.is_null() {
+            self.mem_dc = CreateCompatibleDC(std::ptr::null_mut());
+            if self.mem_dc.is_null() {
+                return false;
+            }
+        }
+        if self.w == w && self.h == h && !self.dib.is_null() && !self.bits.is_null() {
+            return true;
+        }
+        self.release_dib();
+        let mut bmi: BITMAPINFO = std::mem::zeroed();
+        bmi.bmiHeader = BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w,
+            biHeight: -h,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB,
+            ..std::mem::zeroed()
+        };
+        let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+        let dib = CreateDIBSection(self.mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
+        if dib.is_null() || bits.is_null() {
+            if !dib.is_null() {
+                DeleteObject(dib as _);
+            }
+            return false;
+        }
+        self.old_bmp = SelectObject(self.mem_dc, dib as _);
+        self.dib = dib;
+        self.bits = bits.cast::<u32>();
+        self.w = w;
+        self.h = h;
+        true
+    }
+
+    /// Pixel direkt in die bestehende DIBSection schreiben und per `UpdateLayeredWindow` übergeben
+    unsafe fn present(&mut self, hwnd: HWND, pm: &tiny_skia::Pixmap, x: i32, y: i32, alpha: u8) {
+        let (w, h) = (pm.width() as i32, pm.height() as i32);
+        if !self.ensure(w, h) {
+            return;
+        }
+        let dst_pixels = std::slice::from_raw_parts_mut(self.bits, (w as usize) * (h as usize));
+        hud_render::to_bgra_into(pm, true, dst_pixels);
+        let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: alpha, AlphaFormat: AC_SRC_ALPHA as u8 };
+        let (dst, size, src) = (POINT { x, y }, SIZE { cx: w, cy: h }, POINT { x: 0, y: 0 });
+        UpdateLayeredWindow(hwnd, std::ptr::null_mut(), &dst, &size, self.mem_dc, &src, 0, &blend, ULW_ALPHA);
+        SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
+    }
+}
+
+impl Drop for LayeredSurface {
+    fn drop(&mut self) {
+        // SAFETY: Gibt nur eigene GDI-Objekte in umgekehrter Reihenfolge frei.
+        unsafe {
+            self.release_dib();
+            if !self.mem_dc.is_null() {
+                DeleteDC(self.mem_dc);
+                self.mem_dc = std::ptr::null_mut();
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 struct Pill {
     shown: bool,
@@ -391,6 +514,8 @@ struct Pill {
     fast: bool,
     transparent: bool,
     window_visible: bool,
+    renderer: HudRenderer,
+    surface: Option<LayeredSurface>,
 }
 
 thread_local! {
@@ -448,38 +573,6 @@ fn light_taskbar() -> bool {
         )
     };
     rc == 0 && value != 0
-}
-
-/// Pixel per `UpdateLayeredWindow` an die Pille übergeben
-unsafe fn present(hwnd: HWND, pm: &tiny_skia::Pixmap, x: i32, y: i32, alpha: u8) {
-    let (w, h) = (pm.width() as i32, pm.height() as i32);
-    let screen = GetDC(std::ptr::null_mut());
-    let mem = CreateCompatibleDC(screen);
-    let mut bmi: BITMAPINFO = std::mem::zeroed();
-    bmi.bmiHeader = BITMAPINFOHEADER {
-        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-        biWidth: w,
-        biHeight: -h,
-        biPlanes: 1,
-        biBitCount: 32,
-        biCompression: BI_RGB,
-        ..std::mem::zeroed()
-    };
-    let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
-    let dib = CreateDIBSection(screen, &bmi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
-    if !dib.is_null() && !bits.is_null() {
-        let px = hud_render::to_bgra(pm, true);
-        std::ptr::copy_nonoverlapping(px.as_ptr(), bits as *mut u32, px.len());
-        let old = SelectObject(mem, dib);
-        let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: alpha, AlphaFormat: AC_SRC_ALPHA as u8 };
-        let (dst, size, src) = (POINT { x, y }, SIZE { cx: w, cy: h }, POINT { x: 0, y: 0 });
-        UpdateLayeredWindow(hwnd, screen, &dst, &size, mem, &src, 0, &blend, ULW_ALPHA);
-        SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
-        SelectObject(mem, old);
-        DeleteObject(dib);
-    }
-    DeleteDC(mem);
-    ReleaseDC(std::ptr::null_mut(), screen);
 }
 
 /// Klicks gehen nur über der Kapsel an die Pille, daneben (Schatten) an das Fenster darunter
@@ -584,7 +677,7 @@ unsafe fn frame(hwnd: HWND) {
         let Some(content) = p.last.clone() else { return };
         let hovering = p.hover && recording;
         let scene = PillScene { style, content, levels, hovering };
-        let (pm, g): (tiny_skia::Pixmap, PillGeometry) = hud_render::render_pill(&scene, p.scale);
+        let (pm, g) = p.renderer.render_pill(&scene, p.scale);
         let work = p.work.unwrap_or(Rect { left: 0, top: 0, right: 1920, bottom: 1080 });
         let margin = (MARGIN_DP * p.scale).round() as i32;
         let docked = anchor.origin(work, g.w.round() as i32, g.h.round() as i32, margin);
@@ -605,7 +698,7 @@ unsafe fn frame(hwnd: HWND) {
         }
         let cx = (pos.0 - g.x).round() as i32;
         let cy = (pos.1 - g.y + offset * p.scale).round() as i32;
-        present(hwnd, &pm, cx, cy, (alpha * 255.0).round() as u8);
+        p.surface.get_or_insert_with(LayeredSurface::default).present(hwnd, pm, cx, cy, (alpha * 255.0).round() as u8);
         if !p.window_visible {
             // erst zeigen, wenn das erste Bild schon im Fenster liegt (kein Aufblitzen)
             ShowWindow(hwnd, SW_SHOWNOACTIVATE);
@@ -794,7 +887,7 @@ unsafe fn show_menu(hwnd: HWND) -> Option<MenuAction> {
     AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
     item(MenuAction::Quit, "Tell beenden", 0);
     let p = cursor();
-    // Ohne Vordergrund schließt sich ein Tray-Menü nicht, wenn man daneben klickt.
+    // Ohne Vordergrund schließt sich das Kontextmenü im Infobereich nicht, wenn man daneben klickt.
     SetForegroundWindow(hwnd);
     let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, 0, hwnd, std::ptr::null());
     DestroyMenu(menu);
@@ -895,6 +988,10 @@ unsafe extern "system" fn pill_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
             }
             0
         }
+        WM_DESTROY => {
+            PILL_UI.with(|c| c.borrow_mut().surface = None);
+            0
+        }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
 }
@@ -962,6 +1059,7 @@ pub fn run(instance_name: String, url: String, home: std::path::PathBuf, open_on
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+        PILL_UI.with(|c| c.borrow_mut().surface = None);
         super::os::set_clipboard_owner(0);
         MAIN.store(0, Ordering::Relaxed);
     }
@@ -998,4 +1096,25 @@ pub fn set_hotkey_label(label: &str) {
 pub fn rpc_status() -> serde_json::Value {
     let s = state().lock().unwrap();
     serde_json::json!({"recording":s.recording,"busy":s.busy>0,"pending":s.pending})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn busy_guard_releases_counter_on_panic() {
+        let before = state().lock().unwrap().busy;
+        let result = std::panic::catch_unwind(|| {
+            let _guard = BusyGuard::new();
+            assert_eq!(state().lock().unwrap().busy, before + 1);
+            panic!("simulierter Zustell-Panic");
+        });
+        assert!(result.is_err());
+        let s = state().lock().unwrap();
+        assert_eq!(s.busy, before);
+        if before == 0 {
+            assert!(s.busy_since.is_none());
+        }
+    }
 }

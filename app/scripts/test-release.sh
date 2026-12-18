@@ -15,4 +15,4 @@ if [ -d "$HOME/.local/share/apple-lab" ]; then
 else
   echo "HINWEIS: kein Apple Lab auf diesem Rechner, die Klickwege liefen nicht." >&2
 fi
-echo "Vor jeder Installation zusätzlich: bash bench/real/long-gate.sh <Tell.app> <label> (Parakeet und Cohere, Abdeckung ≥ 0,9)"
+echo "Vor jeder Installation zusätzlich: voice-mlrun bash bench/real/long-gate.sh <Tell.app> <label> (Parakeet und Cohere, Abdeckung ≥ 0,9)"

@@ -63,7 +63,8 @@ public final class TellDatabase: @unchecked Sendable {
         do {
             chmod(url.path, 0o600)
             // secure_delete: gelöschte Transkripte und Notizen werden in freien Seiten genullt, nicht nur ausgehängt
-            try exec("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000; PRAGMA secure_delete = ON;")
+            // WAL + synchronous=NORMAL: SQLite-Standard für WAL, crash-sicher für App-Abstürze, ohne F_FULLFSYNC je Commit.
+            try exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA temp_store = MEMORY; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000; PRAGMA secure_delete = ON;")
             let appID = try int("PRAGMA application_id")
             if Self.syncEngineContext, appID == Kind.protected.applicationID { throw Failure.protectedFromSync }
             if appID == 0 {
@@ -72,6 +73,7 @@ public final class TellDatabase: @unchecked Sendable {
             } else if appID != kind.applicationID {
                 throw Failure.wrongKind(String(format: "application_id %08x", appID))
             }
+            try exec(TellDatabaseSchema.extraIndexes)
             chmod(url.path, 0o600)
             if kind == .protected { try seal() }
         } catch {
@@ -201,9 +203,30 @@ public final class TellDatabase: @unchecked Sendable {
     public func setSegments(_ segments: [Segment], for itemID: String) throws {
         try transaction {
             try run("DELETE FROM item_segments WHERE item_id = ?", [.text(itemID)])
+            guard !segments.isEmpty else { return }
+            let sql = "INSERT INTO item_segments (item_id, idx, t_start, t_end, speaker, text) VALUES (?, ?, ?, ?, ?, ?)"
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
+                throw Failure.sql(String(cString: sqlite3_errmsg(db)))
+            }
+            defer { sqlite3_finalize(stmt) }
+            let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
             for s in segments {
-                try run("INSERT INTO item_segments (item_id, idx, t_start, t_end, speaker, text) VALUES (?, ?, ?, ?, ?, ?)",
-                        [.text(itemID), .int(Int64(s.index)), .real(s.start), .real(s.end), .opt(s.speaker), .text(s.text)])
+                sqlite3_reset(stmt)
+                sqlite3_clear_bindings(stmt)
+                sqlite3_bind_text(stmt, 1, itemID, -1, transient)
+                sqlite3_bind_int64(stmt, 2, Int64(s.index))
+                sqlite3_bind_double(stmt, 3, s.start)
+                sqlite3_bind_double(stmt, 4, s.end)
+                if let speaker = s.speaker {
+                    sqlite3_bind_text(stmt, 5, speaker, -1, transient)
+                } else {
+                    sqlite3_bind_null(stmt, 5)
+                }
+                sqlite3_bind_text(stmt, 6, s.text, -1, transient)
+                guard sqlite3_step(stmt) == SQLITE_DONE else {
+                    throw Failure.sql(String(cString: sqlite3_errmsg(db)))
+                }
             }
         }
     }
@@ -286,7 +309,65 @@ public final class TellDatabase: @unchecked Sendable {
     }
 
     public func meetings() throws -> [MeetingRecord] {
-        try items(kind: "meeting", limit: Int(Int32.max)).map(record)
+        try locked {
+            let meetingItems = try query(
+                "SELECT id, kind, created, updated, profile, title, body, meta, version, base_version FROM items WHERE kind = 'meeting' ORDER BY updated DESC",
+                [],
+                Self.readItem
+            )
+            guard !meetingItems.isEmpty else { return [] }
+
+            var segmentsByItem: [String: [Segment]] = [:]
+            try forEachRow(
+                """
+                SELECT s.item_id, s.idx, s.t_start, s.t_end, s.speaker, s.text
+                FROM item_segments s
+                JOIN items i ON i.id = s.item_id
+                WHERE i.kind = 'meeting'
+                ORDER BY s.item_id, s.idx
+                """,
+                []
+            ) { s in
+                let itemID = Self.col(s, 0) ?? ""
+                let seg = Segment(
+                    index: Int(sqlite3_column_int64(s, 1)),
+                    start: sqlite3_column_double(s, 2),
+                    end: sqlite3_column_double(s, 3),
+                    speaker: Self.col(s, 4),
+                    text: Self.col(s, 5) ?? ""
+                )
+                segmentsByItem[itemID, default: []].append(seg)
+            }
+
+            var notesByItem: [String: [MeetingRecord.Note]] = [:]
+            try forEachRow(
+                """
+                SELECT n.item_id, n.id, n.text
+                FROM item_notes n
+                JOIN items i ON i.id = n.item_id
+                WHERE i.kind = 'meeting'
+                """,
+                []
+            ) { s in
+                let itemID = Self.col(s, 0) ?? ""
+                let rawID = Self.col(s, 1) ?? ""
+                let prefix = itemID + "/"
+                let noteID = String(rawID.dropFirst(prefix.count))
+                notesByItem[itemID, default: []].append(MeetingRecord.Note(id: noteID, text: Self.col(s, 2) ?? ""))
+            }
+
+            return meetingItems.map { i in
+                MeetingRecord(
+                    id: i.id,
+                    title: i.title,
+                    started: i.created,
+                    profile: i.profile ?? "",
+                    meta: i.meta,
+                    segments: segmentsByItem[i.id] ?? [],
+                    notes: notesByItem[i.id] ?? []
+                )
+            }
+        }
     }
 
     /// Meeting samt Transkript und Notizen löschen. Rückgabe: war vorhanden?
@@ -447,6 +528,19 @@ public final class TellDatabase: @unchecked Sendable {
                 if rc == SQLITE_ROW { out.append(row(s)); continue }
                 guard rc == SQLITE_DONE else { throw Failure.sql(String(cString: sqlite3_errmsg(db))) }
                 return out
+            }
+        }
+    }
+
+    private func forEachRow(_ sql: String, _ args: [Value] = [], _ row: (OpaquePointer) -> Void) throws {
+        try locked {
+            let s = try prepare(sql, args)
+            defer { sqlite3_finalize(s) }
+            while true {
+                let rc = sqlite3_step(s)
+                if rc == SQLITE_ROW { row(s); continue }
+                guard rc == SQLITE_DONE else { throw Failure.sql(String(cString: sqlite3_errmsg(db))) }
+                return
             }
         }
     }

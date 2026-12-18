@@ -7,19 +7,19 @@ pub fn payload(input: &Value, os_version: &str) -> RpcResult {
         input[key]
             .as_str()
             .filter(|s| !s.trim().is_empty() && s.len() <= max)
-            .ok_or_else(|| RpcError::bad(format!("Invalid {key}")))
+            .ok_or_else(|| RpcError::bad(format!("Angabe fehlt oder ist ungültig: {key}")))
     };
     let kind = field("kind", 32)?;
     if !matches!(
         kind,
         "bug" | "feature" | "other" | "feedback" | "idea" | "question"
     ) {
-        return Err(RpcError::bad("Invalid kind"));
+        return Err(RpcError::bad("Ungültige Art der Meldung."));
     }
     let mut out = json!({"kind":kind,"title":field("title",200)?,"body":field("body",16000)?,"platform":"windows","source":"app","appVersion":env!("CARGO_PKG_VERSION"),"osVersion":os_version});
     if let Some(email) = input["email"].as_str().filter(|s| !s.trim().is_empty()) {
         if email.len() > 254 || email.contains(['\r', '\n']) {
-            return Err(RpcError::bad("Invalid email"));
+            return Err(RpcError::bad("Ungültige E-Mail-Adresse."));
         }
         out["email"] = json!(email);
     }
@@ -80,10 +80,7 @@ pub fn send(input: &Value) -> RpcResult {
         }
     }
     fn failure() -> RpcError {
-        RpcError(
-            503,
-            format!("Feedback HTTPS: {}", std::io::Error::last_os_error()),
-        )
+        RpcError(503, "Feedback konnte nicht gesendet werden.".into())
     }
     // Windows trust store and system proxy; redirects forbidden so form data never reaches another endpoint.
     unsafe {
@@ -149,7 +146,10 @@ pub fn send(input: &Value) -> RpcResult {
             return Err(failure());
         }
         if !(200..300).contains(&code) {
-            return Err(RpcError(503, format!("Feedback server returned {code}")));
+            return Err(RpcError(
+                503,
+                format!("Der Feedback-Server hat mit Status {code} geantwortet."),
+            ));
         }
     }
     Ok(json!({"ok":true}))

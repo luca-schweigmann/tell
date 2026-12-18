@@ -1,12 +1,14 @@
 import SwiftUI
 import UIKit
 
-/// Settings › Dictation language: Automatic, the first iPhone language Apple Speech
+/// Einstellungen › Sprachen › Diktat: Automatic, the first iPhone language Apple Speech
 /// transcribes, or any language `SpeechTranscriber` or `DictationTranscriber` has (before
 /// iOS 26, any language Apple's recognizer has on the iPhone: `OnDeviceSpeechLanguages`).
 /// Remove a quick-switch language takes a language off the keyboard's quick switch.
 struct DictationLanguageRow: View {
     @Bindable var dictation: DictationController
+    /// A line above the row, under the one before it in the same card.
+    var divided = true
     @Environment(\.scenePhase) private var scenePhase
     @State private var options: [SpeechLanguageOption] = []
     @State private var automaticName: String?
@@ -20,7 +22,7 @@ struct DictationLanguageRow: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            LanguageRowDivider()
+            if divided { LanguageRowDivider() }
             SettingsAdaptiveRow(stacksFrom: .accessibility1) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Dictation language")
@@ -80,8 +82,11 @@ struct DictationLanguageRow: View {
                 } label: {
                     LanguageMenuValue(value: selectedName)
                 }
+                .accessibilityLabel("Dictation language")
+                .accessibilityValue(selectedName)
             }
             .padding(.horizontal, 16)
+            .padding(.vertical, 8)
             .frame(minHeight: 48)
             if listsOnDeviceLanguages {
                 Text("To add a language, turn on its keyboard and dictation in Settings › General › Keyboard.")
@@ -177,66 +182,21 @@ private func automaticKeyboardLanguage() -> KeyboardLanguage {
     )
 }
 
-/// Settings › Keyboard › Languages (while the full keyboard is on): Automatic with the
-/// layout it picks, or the languages chosen, in order. Opens `KeyboardLanguagesPage`.
-struct KeyboardLanguagesRow: View {
-    @State private var chosen = LanguageSettings().keyboardLanguages
-    @State private var showsPage = SettingsSnapshotFixture.opensKeyboardLanguages
-
-    private var summary: String {
-        guard !chosen.isEmpty else {
-            return String(localized: "\(automaticKeyboardLanguage().displayName), same as dictation")
-        }
-        return chosen.map(\.displayName).joined(separator: ", ")
-    }
-
-    var body: some View {
-        VStack(spacing: 0) {
-            LanguageRowDivider()
-            Button {
-                showsPage = true
-            } label: {
-                HStack(spacing: 12) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Languages")
-                            .font(.body)
-                            .foregroundStyle(HexTheme.textBase)
-                        Text(summary)
-                            .font(.footnote)
-                            .foregroundStyle(HexTheme.textMuted)
-                            .lineLimit(1)
-                    }
-                    Spacer(minLength: 8)
-                    Image(systemName: "chevron.right")
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(HexTheme.textMuted)
-                }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 10)
-                .frame(minHeight: 50)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-        }
-        .navigationDestination(isPresented: $showsPage) {
-            KeyboardLanguagesPage()
-        }
-        .onAppear { chosen = LanguageSettings().keyboardLanguages }
-        .onChange(of: showsPage) { _, shown in
-            if !shown { chosen = LanguageSettings().keyboardLanguages }
-        }
-    }
-}
-
-/// Settings › Keyboard › Languages: Automatic (the dictation language's layout, as before),
-/// or one or more languages ticked and dragged into order; with two or more the space bar
-/// switches between them, and Switch dictation too makes dictation follow. The iPhone's own
+/// Einstellungen › Sprachen: the dictation language, and for the full keyboard Automatic (the
+/// dictation language's layout) or one or more languages ticked and dragged into order; with
+/// two or more the space bar switches between them, and Switch dictation too makes dictation follow. The iPhone's own
 /// keyboards' and languages' layouts are offered first. Ticking a language while Automatic
 /// is on keeps Automatic's language beside it; unticking the last goes back to Automatic.
-struct KeyboardLanguagesPage: View {
+struct LanguagesSettingsPage: View {
+    @Bindable var dictation: DictationController
+    private let fullKeyboard = FullKeyboardSettings().isEnabled
     @State private var chosen = LanguageSettings().keyboardLanguages
     @State private var switchDictation = LanguageSettings().dictationFollowsKeyboard
     @State private var letterLayouts = LanguageSettings().letterLayouts
+    #if DEBUG
+    @State private var cohereNano = CohereNanoSettings().isEnabled
+    @State private var showsCohere = CohereNanoSettings().isEnabled || CohereOffer.isOffered()
+    #endif
     private let automatic = automaticKeyboardLanguage()
     private let suggested = KeyboardLanguage.suggested(
         inputModes: UITextInputMode.activeInputModes.compactMap(\.primaryLanguage),
@@ -248,90 +208,31 @@ struct KeyboardLanguagesPage: View {
         let others = KeyboardLanguage.allCases.filter { !chosen.contains($0) && !onPhone.contains($0) }
         List {
             Section {
-                LanguageChoiceRow(
-                    title: String(localized: "Automatic"),
-                    detail: String(localized: "\(automatic.displayName), same as dictation"),
-                    isChosen: chosen.isEmpty
-                ) {
-                    choose([])
-                }
-            }
-
-            if !chosen.isEmpty {
-                Section {
-                    ForEach(chosen, id: \.self) { language in
-                        languageRow(language)
-                    }
-                    .onMove { from, to in
-                        var next = chosen
-                        next.move(fromOffsets: from, toOffset: to)
-                        choose(next)
-                    }
-                    // A row added in edit mode gets no drag handle until its rows are rebuilt.
-                    .id(chosen.map(\.rawValue).joined(separator: ","))
-                } footer: {
-                    if chosen.count > 1 {
-                        Text("Slide the space bar to switch. Hold it first to move the cursor.")
-                            .font(.footnote)
-                            .foregroundStyle(HexTheme.textMuted)
-                    }
-                }
-            }
-
-            if !arranged.isEmpty {
-                Section {
-                    ForEach(arranged, id: \.self) { language in
-                        layoutRow(language)
-                    }
-                } header: {
-                    LanguageSectionHeader(title: "Layout")
-                } footer: {
-                    Text("Accents and autocorrect still follow the language.")
-                        .font(.footnote)
-                        .foregroundStyle(HexTheme.textMuted)
-                }
-            }
-
-            if !onPhone.isEmpty {
-                Section {
-                    ForEach(onPhone, id: \.self) { language in
-                        languageRow(language)
-                    }
-                } header: {
-                    LanguageSectionHeader(title: "On this iPhone")
-                }
-            }
-
-            if !others.isEmpty {
-                Section {
-                    ForEach(others, id: \.self) { language in
-                        languageRow(language)
-                    }
-                } header: {
-                    LanguageSectionHeader(title: "More languages")
-                }
-            }
-
-            if chosen.count > 1, #available(iOS 26.0, *) {
-                Section {
-                    Toggle(isOn: $switchDictation) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Switch dictation too")
-                                .font(.body)
-                                .foregroundStyle(HexTheme.textBase)
-                            Text("Dictate in the keyboard's language")
-                                .font(.footnote)
-                                .foregroundStyle(HexTheme.textMuted)
-                        }
-                    }
-                    .tint(HexTheme.success)
+                DictationLanguageRow(dictation: dictation, divided: false)
+                    .listRowInsets(EdgeInsets())
                     .listRowBackground(HexTheme.bgBase)
+            } header: {
+                if fullKeyboard { LanguageSectionHeader(title: "What do you speak?") }
+            }
+
+            #if DEBUG
+            if showsCohere {
+                Section {
+                    CohereOfferCard(dictation: dictation, isOn: $cohereNano, dismiss: { showsCohere = false })
+                        .listRowInsets(EdgeInsets())
+                        .listRowBackground(HexTheme.bgBase)
                 }
+            }
+            #endif
+
+            if fullKeyboard {
+                keyboardSections(onPhone: onPhone, others: others)
             }
         }
         // Always in edit mode, so the chosen languages show their drag handles.
         .environment(\.editMode, .constant(.active))
         .listSectionSpacing(12)
+        .contentMargins(.top, 8, for: .scrollContent)
         .scrollContentBackground(.hidden)
         .background(HexTheme.bgDeep.ignoresSafeArea())
         .navigationTitle("Languages")
@@ -347,21 +248,98 @@ struct KeyboardLanguagesPage: View {
         }
     }
 
-    /// The languages whose keys the keyboard shows, with more than one layout to pick: each
-    /// chosen one (Automatic's while none is), but only the first of English and Spanish, or
-    /// English and German, together, whose keys both type on (`KeyboardLanguageList.layout`).
+    @ViewBuilder
+    private func keyboardSections(onPhone: [KeyboardLanguage], others: [KeyboardLanguage]) -> some View {
+        // What the keyboard types in: Automatic, or the languages ticked, in one card.
+        Section {
+            LanguageChoiceRow(
+                title: String(localized: "Automatic"),
+                detail: String(localized: "\(appLanguageName(automatic)), same as dictation"),
+                mark: chosen.isEmpty ? .chosen : .choice
+            ) {
+                choose([])
+            }
+            ForEach(chosen, id: \.self) { language in
+                languageRow(language)
+            }
+            .onMove { from, to in
+                var next = chosen
+                next.move(fromOffsets: from, toOffset: to)
+                choose(next)
+            }
+            // A row added in edit mode gets no drag handle until its rows are rebuilt.
+            .id(chosen.map(\.rawValue).joined(separator: ","))
+        } header: {
+            LanguageSectionHeader(title: "What do you type in?")
+        } footer: {
+            if chosen.count > 1 {
+                Text("Slide the space bar to switch. Hold it first to move the cursor.")
+                    .font(.footnote)
+                    .foregroundStyle(HexTheme.textMuted)
+            }
+        }
+
+        if chosen.count > 1, #available(iOS 26.0, *) {
+            Section {
+                Toggle(isOn: $switchDictation) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Switch dictation too")
+                            .font(.body)
+                            .foregroundStyle(HexTheme.textBase)
+                        Text("Dictate in the keyboard's language")
+                            .font(.footnote)
+                            .foregroundStyle(HexTheme.textMuted)
+                    }
+                }
+                .tint(HexTheme.success)
+                .listRowBackground(HexTheme.bgBase)
+            }
+        }
+
+        if !arranged.isEmpty {
+            Section {
+                ForEach(arranged, id: \.self) { language in
+                    layoutRow(language)
+                }
+            } header: {
+                LanguageSectionHeader(title: "Layout")
+            } footer: {
+                Text("Accents and autocorrect still follow the language.")
+                    .font(.footnote)
+                    .foregroundStyle(HexTheme.textMuted)
+            }
+        }
+
+        if !onPhone.isEmpty {
+            Section {
+                ForEach(onPhone, id: \.self) { language in
+                    languageRow(language)
+                }
+            } header: {
+                LanguageSectionHeader(title: "On this iPhone")
+            }
+        }
+
+        if !others.isEmpty {
+            Section {
+                ForEach(others, id: \.self) { language in
+                    languageRow(language)
+                }
+            } header: {
+                LanguageSectionHeader(title: "More languages")
+            }
+        }
+    }
+
+    /// Each selected language can have its own letter layout.
     private var arranged: [KeyboardLanguage] {
-        let typing = chosen.isEmpty ? [automatic] : chosen
-        var seen = Set<KeyboardLanguage>()
-        return typing
-            .map { KeyboardLanguageList(languages: typing, current: $0).layout }
-            .filter { $0.letterLayouts.count > 1 && seen.insert($0).inserted }
+        (chosen.isEmpty ? [automatic] : chosen).filter { $0.letterLayouts.count > 1 }
     }
 
     private func layoutRow(_ language: KeyboardLanguage) -> some View {
         let current = language.offered(letterLayouts[language.rawValue].flatMap(KeyboardLetterLayout.init(rawValue:)))
         return HStack(spacing: 12) {
-            Text(language.displayName)
+            Text(appLanguageName(language))
                 .font(.body)
                 .foregroundStyle(HexTheme.textBase)
             Spacer(minLength: 8)
@@ -372,15 +350,18 @@ struct KeyboardLanguagesPage: View {
                         letterLayouts = LanguageSettings().letterLayouts
                     } label: {
                         if letters == current {
-                            Label(language.layoutName(letters), systemImage: "checkmark")
+                            Label(layoutName(letters, of: language), systemImage: "checkmark")
                         } else {
-                            Text(language.layoutName(letters))
+                            Text(layoutName(letters, of: language))
                         }
                     }
                 }
             } label: {
-                LanguageMenuValue(value: language.layoutName(current))
+                LanguageMenuValue(value: layoutName(current, of: language))
             }
+            // „Layout für Englisch“, not just „Englisch“: the language row above already has that name.
+            .accessibilityLabel(String(localized: "Layout for \(appLanguageName(language))"))
+            .accessibilityValue(layoutName(current, of: language))
         }
         .frame(minHeight: 34)
         .listRowBackground(HexTheme.bgBase)
@@ -388,15 +369,21 @@ struct KeyboardLanguagesPage: View {
     }
 
     private func languageRow(_ language: KeyboardLanguage) -> some View {
-        // The language's own name, and under it its name in the iPhone's language when that differs.
-        let local = Locale.current.localizedString(forIdentifier: language.rawValue)
-        return LanguageChoiceRow(
-            title: language.displayName,
-            detail: local.flatMap { $0.caseInsensitiveCompare(language.displayName) == .orderedSame ? nil : $0 },
-            isChosen: chosen.contains(language)
+        // Named in the app's language, as everywhere else in Settings.
+        LanguageChoiceRow(
+            title: appLanguageName(language),
+            detail: nil,
+            mark: chosen.contains(language) ? .chosen : .add
         ) {
             toggle(language)
         }
+    }
+
+    /// The keyboard's name for a layout (`KeyboardLanguage.layoutName`), with the language in
+    /// the app's language: "QWERTZ (Deutsch)" on a German iPhone, "QWERTZ (German)" on an English one.
+    private func layoutName(_ letters: KeyboardLetterLayout, of language: KeyboardLanguage) -> String {
+        guard letters == .own else { return language.layoutName(letters) }
+        return language == .german ? "QWERTZ (\(appLanguageName(language)))" : appLanguageName(language)
     }
 
     private func toggle(_ language: KeyboardLanguage) {
@@ -418,19 +405,43 @@ struct KeyboardLanguagesPage: View {
     }
 }
 
-/// A row that is ticked or not: a filled check circle when chosen, an empty one otherwise.
+/// A language's name in the app's language ("Englisch" in German, "English" in English).
+@MainActor
+private func appLanguageName(_ language: KeyboardLanguage) -> String {
+    SpeechLanguagePicker.shortNames(for: [language.rawValue])[language.rawValue] ?? language.displayName
+}
+
+/// What a language row's mark says: chosen (a filled check), the other choice of the same kind
+/// (an empty ring, as Automatic beside ticked languages), or one more to add (a plus).
+private enum LanguageRowMark {
+    case chosen, choice, add
+
+    var symbol: String {
+        switch self {
+        case .chosen: "checkmark.circle.fill"
+        case .choice: "circle"
+        case .add: "plus.circle"
+        }
+    }
+}
+
+/// A row that is ticked or not: a filled check circle when chosen; a plus where tapping adds
+/// the language, so an empty ring never stands alone without saying what it does.
 private struct LanguageChoiceRow: View {
     let title: String
     let detail: String?
-    let isChosen: Bool
+    let mark: LanguageRowMark
     let action: () -> Void
+
+    private var isChosen: Bool { mark == .chosen }
 
     var body: some View {
         Button(action: action) {
             HStack(spacing: 12) {
-                Image(systemName: isChosen ? "checkmark.circle.fill" : "circle")
+                Image(systemName: mark.symbol)
                     .font(.title3)
-                    .foregroundStyle(isChosen ? HexTheme.success : HexTheme.textFaint)
+                    .foregroundStyle(isChosen ? HexTheme.success : HexTheme.textMuted)
+                    .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(title)
                         .font(.body)
@@ -439,7 +450,7 @@ private struct LanguageChoiceRow: View {
                         Text(detail)
                             .font(.footnote)
                             .foregroundStyle(HexTheme.textMuted)
-                            .lineLimit(1)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
                 Spacer(minLength: 0)
@@ -449,6 +460,7 @@ private struct LanguageChoiceRow: View {
         }
         .buttonStyle(.plain)
         .accessibilityAddTraits(isChosen ? .isSelected : [])
+        .accessibilityHint(mark == .add ? Text("Adds it to the keyboard") : Text(""))
         .listRowBackground(HexTheme.bgBase)
         .listRowSeparatorTint(HexTheme.borderWeak)
     }
@@ -490,6 +502,7 @@ private struct LanguageMenuValue: View {
             Image(systemName: "chevron.up.chevron.down")
                 .font(.caption.weight(.medium))
                 .foregroundStyle(HexTheme.textMuted)
+                .accessibilityHidden(true)
         }
         .padding(.vertical, 6)
         .contentShape(Rectangle())

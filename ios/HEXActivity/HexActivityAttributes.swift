@@ -7,6 +7,9 @@ nonisolated struct HexDictationActivityAttributes: ActivityAttributes {
         case recording
         case transcribing
         case copied
+        /// Build 37 D1: a warm dictation finished while the keyboard was hidden — the text is
+        /// ready for the keyboard's 1-tap chip; shown briefly before returning to `.warmReady`.
+        case readyToPaste
         /// Warm session (Build 20): Tell stays ready with music playing, 1-tap "Aus".
         case warmReady
     }
@@ -33,6 +36,12 @@ nonisolated struct HexDictationActivityAttributes: ActivityAttributes {
         /// Whether „Kopiert“ shows: only once the text really was copied.
         func showsCopied(isStale: Bool) -> Bool {
             displayedStage(isStale: isStale) == .copied
+        }
+
+        /// Whether the completion banner „Fertig · Tastatur öffnen“ shows for a warm dictation
+        /// that finished with the keyboard hidden.
+        func showsReadyToPaste(isStale: Bool) -> Bool {
+            displayedStage(isStale: isStale) == .readyToPaste
         }
     }
 
@@ -90,7 +99,7 @@ nonisolated enum HexSystemCommandError: Error, Equatable, CustomLocalizedStringR
     var localizedStringResource: LocalizedStringResource {
         switch self {
         case .tellNotReady:
-            "Tell hat nicht rechtzeitig geantwortet. Öffne Tell einmal und versuch es dann noch einmal."
+            "Tell hat nicht rechtzeitig geantwortet. Öffne Tell einmal und versuche es dann noch einmal."
         case .dictationDidNotStart:
             "Das Diktat konnte nicht starten. Öffne Tell, dort steht, was fehlt."
         case .warmSessionDidNotStart:

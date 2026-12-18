@@ -79,10 +79,62 @@ enum MainRoute: Hashable {
 }
 
 struct MainRootView: View {
+    private static let sidebarMaximum: CGFloat = 215
     @ObservedObject var state: AppState
     @ObservedObject var settings: Settings
 
     var body: some View {
+        Group {
+            if #available(macOS 26, *) {
+                systemWindow
+            } else {
+                legacyWindow
+            }
+        }
+        .overlay { CommandSearchHost(model: state.search) }
+        .frame(minWidth: MainWindowController.minSize.width, minHeight: 0)
+        .environment(\.showHitboxes, state.previewHitboxes)
+    }
+
+    @available(macOS 26, *)
+    private var systemWindow: some View {
+        NavigationSplitView {
+            List(selection: Binding<MainSection?>(get: { state.section }, set: {
+                if let section = $0 { state.section = section }
+            })) {
+                ForEach(MainSection.primary) { section in
+                    SidebarSectionLabel(section: section, selected: state.section == section).tag(section)
+                }
+            }
+            .listStyle(.sidebar)
+            .environment(\.defaultMinListRowHeight, 28)
+            .navigationSplitViewColumnWidth(min: 168, ideal: 188, max: Self.sidebarMaximum)
+            .safeAreaInset(edge: .bottom) {
+                SidebarItem(title: "Einstellungen", symbol: "gearshape", selected: false,
+                            shortcutLabel: "⌘,", showsShortcut: true) { state.open(.settings) }
+                    .padding(10)
+            }
+        } detail: {
+            detail
+                // Bei der Mindestmessung mit Breite null würde der Rechte-Hinweis
+                // buchstabenweise umbrechen und die ganze Split View nach oben schieben.
+                .frame(minWidth: MainWindowController.minSize.width - Self.sidebarMaximum - 1)
+                .navigationTitle(state.section.title)
+                .toolbar {
+                    if state.section == .history {
+                        ToolbarItem { HistoryMoreMenu(state: state) }
+                    }
+                    ToolbarItem {
+                        Button("Suchen", systemImage: "magnifyingglass") { state.search.present() }
+                            .labelStyle(.titleAndIcon)
+                            .help("In Tell suchen (⌘K)")
+                    }
+                }
+        }
+
+    }
+
+    private var legacyWindow: some View {
         HStack(spacing: 0) {
             MainSidebar(state: state)
                 .frame(width: DS.sidebarWidth)
@@ -93,9 +145,6 @@ struct MainRootView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                 .background(DS.canvas.ignoresSafeArea())
         }
-        .overlay { CommandSearchHost(model: state.search) }
-        .frame(minWidth: MainWindowController.minSize.width, minHeight: MainWindowController.minSize.height)
-        .environment(\.showHitboxes, state.previewHitboxes)
     }
 
     @ViewBuilder private var detail: some View {
@@ -227,6 +276,28 @@ struct SidebarItem: View {
     }
 }
 
+/// Ein Bereich in der nativen macOS-26-Sidebar (`List` mit `.sidebar`).
+/// Das Symbol bekommt eine eigene semantische Farbe wie `SidebarItem` („Einstellungen“). Ein nacktes
+/// `Label(_, systemImage:)` überlässt die Farbe der Sidebar-Liste; die zeichnete die vier Symbole schwarz,
+/// im Dunkelmodus also fast unsichtbar auf Anthrazit. `.listItemTint(.monochrome)` allein ändert daran nichts.
+struct SidebarSectionLabel: View {
+    let section: MainSection
+    let selected: Bool
+
+    /// Symbolfarbe: ausgewählt wie der Titel, sonst die leise Detailfarbe der Einstellungen-Zeile
+    static func symbolStyle(selected: Bool) -> Color { selected ? Color.primary : DS.detail }
+
+    var body: some View {
+        Label {
+            Text(section.title)
+        } icon: {
+            Image(systemName: section.symbol)
+                .symbolRenderingMode(.monochrome)
+                .foregroundStyle(Self.symbolStyle(selected: selected))
+        }
+    }
+}
+
 /// ⌘-Kürzel nur, wenn eins gesetzt ist (⌘, gehört dem App-Menü)
 private struct OptionalShortcut: ViewModifier {
     let key: KeyEquivalent?
@@ -237,6 +308,27 @@ private struct OptionalShortcut: ViewModifier {
 
 // MARK: - Seitenrahmen
 
+struct PagePrimaryAction: View {
+    let title: String
+    let action: () -> Void
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        if #available(macOS 26, *) {
+            let dark = scheme == .dark
+            Button(action: action) {
+                Text(title).fontWeight(.semibold).foregroundStyle(dark ? Color.black : Color.white)
+            }
+            .buttonStyle(.glassProminent)
+            .buttonBorderShape(.capsule)
+            .controlSize(.extraLarge)
+            .tint(dark ? Color.white : Color.black)
+        } else {
+            Button(title, action: action).buttonStyle(TellPrimaryButtonStyle())
+        }
+    }
+}
+
 /// Seitenkopf: klarer Titel (20 pt), höchstens eine kurze Zeile darunter, Werkzeuge rechts.
 struct PageHeader<Subtitle: View, Accessory: View>: View {
     let title: String
@@ -244,6 +336,19 @@ struct PageHeader<Subtitle: View, Accessory: View>: View {
     @ViewBuilder var accessory: Accessory
 
     var body: some View {
+        if #available(macOS 26, *) {
+            HStack(spacing: 0) { subtitle }
+                .font(DS.Typo.pageSubtitle)
+                .foregroundStyle(DS.detail)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, DS.pageHorizontal)
+                .toolbar { ToolbarItem { accessory }.sharedBackgroundVisibility(.hidden) }
+        } else {
+            legacyHeader
+        }
+    }
+
+    private var legacyHeader: some View {
         HStack(alignment: .center, spacing: 12) {
             VStack(alignment: .leading, spacing: DS.inlineGap) {
                 Text(title).font(DS.Typo.pageTitle).tracking(-0.2).accessibilityAddTraits(.isHeader)
@@ -326,18 +431,18 @@ struct CohereRows: View {
 
     static func engineLine(selected: ASREngine, installed: Bool, active: String?, failed: Bool, last: String?) -> String {
         if selected == .parakeet {
-            return active == LocalSTT.parakeetName ? "Bereit." : "Parakeet ist noch nicht bereit."
+            return active == LocalSTT.parakeetName ? "Bereit." : "Die Erkennung ist noch nicht bereit."
         }
         if active == LocalSTT.parakeetName {
-            if !installed { return "Cohere fehlt. Parakeet übernimmt." }
-            return failed ? "Cohere ist nicht bereit. Parakeet übernimmt." : "Parakeet ist bereit, bis Cohere geladen ist."
+            if !installed { return "Neues Modell fehlt. Die bisherige Erkennung läuft." }
+            return failed ? "Neues Modell nicht bereit. Die bisherige Erkennung läuft." : "Bisherige Erkennung läuft, bis das neue Modell geladen ist."
         }
         guard let active else {
-            if failed { return "Cohere ist nicht bereit. Kein Modell bereit." }
-            return installed ? "Cohere ist noch nicht bereit." : "Cohere fehlt. Kein Modell bereit."
+            if failed { return "Neues Modell nicht bereit. Keine Erkennung bereit." }
+            return installed ? "Neues Modell ist noch nicht bereit." : "Neues Modell fehlt. Keine Erkennung bereit."
         }
         let ready = "Bereit."
-        return last == LocalSTT.parakeetName ? ready + " Letztes Diktat mit Parakeet." : ready
+        return last == LocalSTT.parakeetName ? ready + " Letztes Diktat mit der bisherigen Erkennung." : ready
     }
 
     private var downloadLine: String {
@@ -359,7 +464,7 @@ struct CohereRows: View {
         }
         if !state.cohereInstalled {
             TellDivider()
-            TellRow(title: "Cohere 2.0 Nano laden", subtitle: downloadLine,
+            TellRow(title: "Neues Modell laden", subtitle: downloadLine,
                     subtitleColor: state.cohereDownloadError == nil ? DS.detail : DS.warning) {
                 if state.cohereDownloadProgress == nil {
                     Button("Laden und verwenden") { state.onDownloadCohere() }
@@ -416,10 +521,21 @@ struct DeviceSyncRow: View {
     @ObservedObject var sync: DeviceSync
     var onManage: () -> Void
     static let title = "Mit iPhone und anderen Geräten abgleichen"
-    private var failed: Bool { if case .failed = sync.phase { return true }; return false }
+    private var failed: Bool {
+        switch sync.phase {
+        case .failed, .rotationFailed: return true
+        default: return false
+        }
+    }
+
+    private var subtitle: String? {
+        if failed || sync.deviceOnly { return sync.statusLine }
+        if sync.isEnabled { return DeviceSync.lastSyncedText(sync.lastSync) }
+        return nil
+    }
 
     var body: some View {
-        TellRow(title: Self.title, subtitle: sync.isEnabled || sync.deviceOnly || failed ? sync.statusLine : nil, subtitleColor: failed ? DS.warning : DS.detail) {
+        TellRow(title: Self.title, subtitle: subtitle, subtitleColor: failed ? DS.warning : DS.detail) {
             Button(sync.isEnabled ? "Verwalten …" : "Einrichten …", action: onManage)
                 .buttonStyle(TellSecondaryButtonStyle())
                 .accessibilityLabel("\(Self.title) \(sync.isEnabled ? "verwalten" : "einrichten")")
@@ -512,45 +628,16 @@ struct UpdateRow: View {
 
     var body: some View {
         TellRow(title: "Updates", subtitle: updater.checkStatus ?? AboutTell.versionLine(info: Bundle.main.infoDictionary)) {
-            VStack(alignment: .trailing) {
+            VStack(alignment: .trailing, spacing: DS.Clip.tight) {
                 Button(updater.checkTitle) { updater.checkForUpdates() }
+                    .buttonStyle(TellSecondaryButtonStyle())
                     .disabled(!updater.canCheckForUpdates && updater.availableVersion == nil)
-                if let title = updater.pendingAction { Button(title) { updater.showPendingUpdate() } }
+                if let title = updater.pendingAction {
+                    Button(title) { updater.showPendingUpdate() }
+                        .buttonStyle(TellPrimaryButtonStyle())
+                }
             }
         }
-    }
-}
-
-/// „Über Tell“ im Programmmenü: Version und alles Mitgelieferte mit Lizenz. Die Volltexte liegen im Programm (`build-app.sh`).
-@MainActor
-final class AboutTell: NSObject {
-    static let shared = AboutTell()
-    nonisolated static let credits = [
-        "Spracherkennung",
-        "Parakeet TDT v3 und Parakeet CTC 110M, NVIDIA (CC-BY-4.0), für Core ML umgewandelt von FluidInference",
-        "Cohere Transcribe 2.0 Nano, Cohere Labs (Apache-2.0)",
-        "cohere-metal, Bradley Farquharson (MIT)",
-        "FluidAudio, FluidInference (Apache-2.0), mit Teilen unter Apache-2.0, MIT und BSD",
-        "",
-        "Updates",
-        "Sparkle (MIT), mit Teilen unter BSD, MIT und zlib",
-    ]
-
-    nonisolated static func versionLine(info: [String: Any]?) -> String {
-        guard let version = info?["CFBundleShortVersionString"] as? String else { return "Tell (Entwicklungs-Build)" }
-        return "Tell \(version)" + ((info?["CFBundleVersion"] as? String).map { " (Build \($0))" } ?? "")
-    }
-
-    @objc func show(_ sender: Any?) {
-        let center = NSMutableParagraphStyle()
-        center.alignment = .center
-        let style: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: NSFont.smallSystemFontSize),
-                                                    .foregroundColor: NSColor.secondaryLabelColor, .paragraphStyle: center]
-        let text = NSMutableAttributedString(string: Self.credits.joined(separator: "\n"), attributes: style)
-        if let folder = Bundle.main.url(forResource: "Licenses", withExtension: nil) {
-            text.append(NSAttributedString(string: "\n\nLizenztexte zeigen", attributes: style.merging([.link: folder]) { $1 }))
-        }
-        NSApp.orderFrontStandardAboutPanel(options: [.credits: text])
     }
 }
 
@@ -864,13 +951,14 @@ struct IconButton: View {
     var tint: Color = .secondary
     let action: () -> Void
     @State private var hover = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         Button(action: action) {
             Image(systemName: systemImage)
                 .font(DS.Typo.rowTitle)
                 .foregroundStyle(hover ? Color.primary.opacity(0.85) : tint)
-                .contentTransition(.symbolEffect(.replace))
+                .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
                 .frame(width: 28, height: 28)
                 .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Color.primary.opacity(hover ? 0.08 : 0)))
                 .contentShape(Rectangle())

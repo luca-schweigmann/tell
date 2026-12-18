@@ -13,7 +13,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         self.state = state
         let host = NSHostingController(rootView: MainRootView(state: state, settings: state.settings))
         host.sizingOptions = [.minSize]
-        host.sceneBridgingOptions = []
+        if #unavailable(macOS 26) { host.sceneBridgingOptions = [] }
         let w = NSWindow(contentRect: NSRect(origin: .zero, size: Self.size),
                          styleMask: Self.styleMask, backing: .buffered, defer: false)
         w.contentViewController = host
@@ -34,10 +34,14 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
 
     static let styleMask: NSWindow.StyleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
 
-    /// Gemeinsame Fenster-Optik (echtes Fenster und Offscreen-Render): transparente Titelleiste ohne Toolbar,
-    /// Sidebar-Vibrancy und Fenstergrund laufen bis oben durch, der Seitentitel steht im Inhalt.
+    /// SwiftUI owns the unified toolbar on current systems. Keep the original full-height
+    /// sidebar and in-content title on earlier systems.
     static func style(_ w: NSWindow) {
         w.title = "Tell"
+        if #available(macOS 26, *) {
+            w.toolbarStyle = .unified
+            return
+        }
         w.titlebarAppearsTransparent = true
         w.titleVisibility = .hidden
         w.toolbar = nil
@@ -76,7 +80,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
 /// Hauptmenü der App: als Hintergrund-App unsichtbar, aber Tastenkürzel (⌘, ⌘K ⌘W ⌘Q, Bearbeiten) laufen darüber.
 @MainActor
 enum MainMenu {
-    static func install(target: AnyObject, openSettings: Selector, openSearch: Selector, closeWindows: Selector) {
+    static func install(target: AnyObject, openSettings: Selector, openSearch: Selector,
+                        openSection: Selector, closeWindows: Selector) {
         NSWindow.allowsAutomaticWindowTabbing = false   // sonst stehen sieben tote Tab-Einträge im Menü „Fenster“
         let main = NSMenu()
 
@@ -104,6 +109,19 @@ enum MainMenu {
         file.addItem(withTitle: "Fenster schließen", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
         fileItem.submenu = file
         main.addItem(fileItem)
+
+        if #available(macOS 26, *) {
+            let navigation = NSMenu(title: "Gehe zu")
+            for section in MainSection.primary {
+                let item = navigation.addItem(withTitle: section.title, action: openSection,
+                                              keyEquivalent: String(section.shortcut))
+                item.representedObject = section.rawValue
+                item.target = target
+            }
+            let root = NSMenuItem()
+            root.submenu = navigation
+            main.addItem(root)
+        }
 
         let editItem = NSMenuItem()
         let edit = NSMenu(title: "Bearbeiten")

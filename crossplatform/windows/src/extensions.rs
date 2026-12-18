@@ -618,7 +618,7 @@ impl SyncExtension {
                 "lastSummary": Value::Null,
                 "pairingUri": Value::Null,
                 "qrSvg": Value::Null,
-                "words": Value::Null,
+                "hasRecoveryKey": false,
             }));
         };
         let pairing = SyncPairing::from_uri(&stored.uri)
@@ -639,7 +639,7 @@ impl SyncExtension {
             "lastSummary": stored.last_summary,
             "pairingUri": pairing.uri(),
             "qrSvg": qr_svg,
-            "words": pairing.key.words(),
+            "hasRecoveryKey": true,
         }))
     }
 
@@ -667,7 +667,7 @@ impl SyncExtension {
 impl Extension for SyncExtension {
     fn handle(&self, method: &str, path: &str, body: &Value) -> RpcResult {
         match (method, path) {
-            ("GET", "/api/sync") => self.status_json(),
+            ("GET", "/api/sync") | ("GET", "/api/sync/status") => self.status_json(),
             ("POST", "/api/sync/create") => {
                 let key = SyncKey::random().map_err(|e| RpcError::failed(e.to_string()))?;
                 let relay = body["relayUrl"]
@@ -685,7 +685,20 @@ impl Extension for SyncExtension {
                     })?;
                 }
                 let _ = self.run_sync(&pairing);
-                self.status_json()
+                // Nur diese direkte Create-Antwort enthält die 12 Wörter einmalig zur Sicherung.
+                // `status_json()` und `GET /api/sync` bleiben strikt ohne Klartext-Wörter.
+                let mut status = self.status_json()?;
+                status["recovery_words"] = json!(pairing.key.words());
+                Ok(status)
+            }
+            ("POST", "/api/sync/recovery-words") => {
+                if body["confirm"].as_bool() != Some(true) {
+                    return Err(RpcError::bad("Bestätigung fehlt: confirm muss true sein."));
+                }
+                let stored = self.load_stored().ok_or_else(|| RpcError::bad("Geräte-Sync ist nicht eingerichtet."))?;
+                let pairing = SyncPairing::from_uri(&stored.uri)
+                    .map_err(|e| RpcError::failed(e.to_string()))?;
+                Ok(json!({ "ok": true, "recovery_words": pairing.key.words() }))
             }
             ("POST", "/api/sync/pair") => {
                 let raw = body["input"]
@@ -842,7 +855,22 @@ impl ClipsExtension {
         }
     }
 
+    fn share_job(&self, id: &str) -> Option<ShareJob> {
+        self.shares.lock().unwrap().get(id).cloned()
+    }
+
     fn clip_json(&self, c: &Clip) -> Value {
+        self.clip_json_with(c, self.share_job(&c.id))
+    }
+
+    /// Clip samt Upload-Stand lesen. Der Auftrag kommt zuerst: wird der Upload zwischen beiden Blicken fertig, heißt es noch
+    /// einmal „uploading“ statt „none“ (Clip ohne Link gelesen, Auftrag schon weg).
+    fn get_with_job(&self, id: &str) -> Result<(Clip, Option<ShareJob>), RpcError> {
+        let job = self.share_job(id);
+        Ok((self.get(id)?, job))
+    }
+
+    fn clip_json_with(&self, c: &Clip, job: Option<ShareJob>) -> Value {
         let mut v = json!({
             "id": c.id,
             "kind": match c.kind { ClipKind::Shot => "shot", ClipKind::Video => "video" },
@@ -863,7 +891,6 @@ impl ClipsExtension {
         if c.kind == ClipKind::Video {
             v["videoUrl"] = format!("/api/clips/{}/video", c.id).into();
         }
-        let job = self.shares.lock().unwrap().get(&c.id).cloned();
         v["shareState"] = match (&job, &c.share_url) {
             (Some(ShareJob::Uploading), _) => "uploading".into(),
             (Some(ShareJob::Failed(e, _)), _) => {
@@ -879,7 +906,7 @@ impl ClipsExtension {
     fn get(&self, id: &str) -> Result<Clip, RpcError> {
         self.store
             .get(id)
-            .map_err(|_| RpcError(404, "Clip nicht gefunden.".into()))
+            .map_err(|_| RpcError(404, "Video nicht gefunden.".into()))
     }
 
     fn recording_json(rec: &dyn ActiveVideoClip) -> Value {
@@ -992,12 +1019,14 @@ impl Extension for ClipsExtension {
     fn handle(&self, method: &str, path: &str, body: &Value) -> RpcResult {
         match (method, path) {
             ("GET", "/api/clips") => {
+                // Aufträge vor den Clips lesen, siehe `get_with_job`
+                let jobs = self.shares.lock().unwrap().clone();
                 let items: Vec<Value> = self
                     .store
                     .list()
                     .map_err(|e| RpcError::failed(e.to_string()))?
                     .iter()
-                    .map(|c| self.clip_json(c))
+                    .map(|c| self.clip_json_with(c, jobs.get(&c.id).cloned()))
                     .collect();
                 // Liegengebliebene Aufnahmen (Absturz, Encoder-Fehler): Audio ist gesichert, die UI kann sie anbieten
                 let active = self.active.lock().unwrap().as_ref().map(|r| r.id().to_string());
@@ -1082,15 +1111,15 @@ impl Extension for ClipsExtension {
             _ => {
                 let tail = path
                     .strip_prefix("/api/clips/")
-                    .ok_or_else(|| RpcError(404, "Unbekannte Clip-Route".into()))?;
+                    .ok_or_else(|| RpcError(404, "Unbekannte Video-Route".into()))?;
                 let (id, action) = tail.split_once('/').unwrap_or((tail, ""));
                 if id.is_empty() || action.contains('/') {
-                    return Err(RpcError(404, "Unbekannte Clip-Route".into()));
+                    return Err(RpcError(404, "Unbekannte Video-Route".into()));
                 }
                 match (method, action) {
                     ("GET", "") => {
-                        let clip = self.get(id)?;
-                        Ok(json!({ "ok": true, "item": self.clip_json(&clip) }))
+                        let (clip, job) = self.get_with_job(id)?;
+                        Ok(json!({ "ok": true, "item": self.clip_json_with(&clip, job) }))
                     }
                     ("POST" | "PATCH", "") => {
                         let mut clip = self.get(id)?;
@@ -1121,8 +1150,8 @@ impl Extension for ClipsExtension {
                         self.start_share(id)
                     }
                     ("GET", "share") => {
-                        let clip = self.get(id)?;
-                        let item = self.clip_json(&clip);
+                        let (clip, job) = self.get_with_job(id)?;
+                        let item = self.clip_json_with(&clip, job);
                         Ok(json!({
                             "ok": true,
                             "state": item["shareState"],
@@ -1169,7 +1198,7 @@ impl Extension for ClipsExtension {
                         // Geteilter Clip: Link zuerst widerrufen, sonst bliebe er ohne lokale ID im Netz
                         if clip.as_ref().is_some_and(|c| c.share_id.is_some()) && body["force"].as_bool() != Some(true) {
                             self.revoke_share(id).map_err(|e| {
-                                RpcError(e.0, format!("{} Clip bleibt, bis der Link widerrufen ist.", e.1))
+                                RpcError(e.0, format!("{} Video bleibt, bis der Link widerrufen ist.", e.1))
                             })?;
                         }
                         let existed = self
@@ -1177,12 +1206,12 @@ impl Extension for ClipsExtension {
                             .delete(id)
                             .map_err(|e| RpcError::bad(e.to_string()))?;
                         if !existed {
-                            return Err(RpcError(404, "Clip nicht gefunden.".into()));
+                            return Err(RpcError(404, "Video nicht gefunden.".into()));
                         }
                         self.shares.lock().unwrap().remove(id);
                         Ok(json!({ "ok": true }))
                     }
-                    _ => Err(RpcError(404, "Unbekannte Clip-Route".into())),
+                    _ => Err(RpcError(404, "Unbekannte Video-Route".into())),
                 }
             }
         }
@@ -1201,7 +1230,7 @@ impl Extension for ClipsExtension {
             .thumb_path(id)
             .and_then(fs::read)
             .map(|bytes| ("image/png".to_string(), bytes))
-            .map_err(|_| RpcError(404, "Clip-Bild nicht gefunden.".into()));
+            .map_err(|_| RpcError(404, "Video-Bild nicht gefunden.".into()));
         Some(res)
     }
 
@@ -1219,7 +1248,7 @@ impl Extension for ClipsExtension {
             .ok()
             .filter(|p| p.is_file())
             .map(|p| ("video/mp4".to_string(), p))
-            .ok_or_else(|| RpcError(404, "Clip-Video nicht gefunden.".into()));
+            .ok_or_else(|| RpcError(404, "Video nicht gefunden.".into()));
         Some(res)
     }
 }
@@ -1408,22 +1437,56 @@ mod tests {
         app.route("DELETE", &format!("/api/meetings/{mid}"), &Value::Null)
             .unwrap();
 
-        // 2. Sync: create -> QR + 12 words -> sync now -> disable -> pair back with 12 words
+        // 2. Sync: create -> QR + status flag (never the mnemonic words) -> sync now -> disable -> pair back
         let s0 = app.route("GET", "/api/sync", &Value::Null).unwrap();
         assert_eq!(s0["enabled"], false);
+        assert_eq!(s0["hasRecoveryKey"], false);
+        assert!(s0.get("words").is_none());
         let s1 = app
             .route("POST", "/api/sync/create", &json!({}))
             .unwrap();
         assert_eq!(s1["enabled"], true);
         assert!(s1["qrSvg"].as_str().unwrap().starts_with("<svg"));
-        assert_eq!(s1["words"].as_array().unwrap().len(), 12);
-        let words: Vec<&str> = s1["words"]
+        assert_eq!(s1["hasRecoveryKey"], true);
+        assert!(s1.get("words").is_none(), "status_json darf die 12 Wörter nie ausgeben");
+        let recovery: Vec<&str> = s1["recovery_words"]
             .as_array()
-            .unwrap()
+            .expect("Create-Antwort liefert die 12 Wörter einmalig")
             .iter()
             .map(|w| w.as_str().unwrap())
             .collect();
-        let phrase = words.join(" ");
+        assert_eq!(recovery.len(), 12);
+        let uri = s1["pairingUri"].as_str().unwrap();
+        let phrase = uri
+            .trim_start_matches("tell-sync://v1/")
+            .split('-')
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(recovery.join(" "), phrase);
+        let status = app.route("GET", "/api/sync", &Value::Null).unwrap();
+        assert_eq!(status["hasRecoveryKey"], true);
+        assert!(status.get("words").is_none(), "auch der Statusabruf enthält keine Wörter");
+        assert!(status.get("recovery_words").is_none());
+        assert!(!status.to_string().contains("\"words\""));
+        assert!(!status.to_string().contains("\"recovery_words\""));
+        let alias = app.route("GET", "/api/sync/status", &Value::Null).unwrap();
+        assert_eq!(alias["hasRecoveryKey"], true);
+        assert!(!alias.to_string().contains("\"recovery_words\""));
+        assert!(
+            app.route("POST", "/api/sync/recovery-words", &json!({})).is_err(),
+            "ohne ausdrückliche Bestätigung keine Wörter"
+        );
+        assert!(app
+            .route("POST", "/api/sync/recovery-words", &json!({"confirm": false}))
+            .is_err());
+        let revealed = app
+            .route("POST", "/api/sync/recovery-words", &json!({"confirm": true}))
+            .unwrap();
+        assert_eq!(revealed["recovery_words"].as_array().unwrap().len(), 12);
+        assert_eq!(
+            revealed["recovery_words"].as_array().unwrap().iter().map(|w| w.as_str().unwrap()).collect::<Vec<_>>(),
+            recovery
+        );
         assert_eq!(
             app.route("GET", "/api/status", &Value::Null).unwrap()["syncEnabled"],
             true

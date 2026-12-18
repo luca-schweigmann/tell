@@ -155,9 +155,22 @@ nonisolated final class EmojiLibrary: @unchecked Sendable {
         isDrawable: (String) -> Bool = EmojiLibrary.fontDraws
     ) -> EmojiLibrary? {
         let language = languages.contains(language) ? language : "en"
-        guard let url = bundle.url(forResource: "emoji-index-\(language)", withExtension: "txt"),
+        guard let url = emojiIndexURL("emoji-index-\(language)", in: bundle),
               let data = try? Data(contentsOf: url, options: .alwaysMapped) else { return nil }
         return load(data: data, language: language, isDrawable: isDrawable)
+    }
+
+    /// The keyboard extension ships the indexes in its own bundle; the app (keyboard preview
+    /// and tests) finds them inside the embedded keyboard when its own bundle has none.
+    private static func emojiIndexURL(_ name: String, in bundle: Bundle) -> URL? {
+        if let url = bundle.url(forResource: name, withExtension: "txt") {
+            return url
+        }
+        guard let plugIns = Bundle.main.builtInPlugInsURL,
+              let keyboard = Bundle(url: plugIns.appendingPathComponent("TellKeyboard.appex")) else {
+            return nil
+        }
+        return keyboard.url(forResource: name, withExtension: "txt")
     }
 
     static func load(data: Data, language: String, isDrawable: (String) -> Bool = EmojiLibrary.fontDraws) -> EmojiLibrary? {

@@ -332,9 +332,14 @@ struct OnboardingView: View {
                     Text(OnboardingCopy.sampleSpoken).font(DS.Onboard.field)
                     Text(OnboardingCopy.trialLocal).font(DS.Onboard.rowDetail).foregroundStyle(DS.detail)
                 case .waiting, .recognizing, .failed:
-                    Text(trial == .failed ? OnboardingCopy.trialFailed :
-                            (trial == .waiting ? queuedHint : OnboardingCopy.trialWorking))
-                        .font(DS.Onboard.rowTitle)
+                    HStack(spacing: DS.Onboard.gapS) {
+                        if trial == .waiting || trial == .recognizing {
+                            TellStateMark(state: .processing, size: 16, onDark: false)
+                        }
+                        Text(trial == .failed ? OnboardingCopy.trialFailed :
+                                (trial == .waiting ? queuedHint : OnboardingCopy.trialWorking))
+                            .font(DS.Onboard.rowTitle)
+                    }
                     if trial == .failed && (state.sttReady || preview != nil) {
                         Button(OnboardingCopy.trialRetry) {
                             firstSentence.process()
@@ -342,9 +347,13 @@ struct OnboardingView: View {
                     }
                 case .result(let text):
                     Text(OnboardingCopy.trialResult).font(DS.Onboard.capText).foregroundStyle(DS.detail)
-                    Text(text).font(DS.Onboard.field)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .privacySensitive()
+                    // 0 ms Textfreigabe: der Satz steht sofort da, der Treffer bestätigt nur daneben.
+                    HStack(alignment: .firstTextBaseline, spacing: DS.Onboard.gapS) {
+                        TellStateMark(state: .hit, size: 16, onDark: false)
+                        Text(text).font(DS.Onboard.field)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .privacySensitive()
+                    }
                     trialAction(OnboardingCopy.trialDone, button: OnboardingCopy.trialAgain)
                 case .silent, .unavailable:
                     trialAction(trial == .silent ? OnboardingCopy.trialSilent : OnboardingCopy.trialNoMic,
@@ -719,7 +728,7 @@ struct OnboardingView: View {
     // MARK: Schritt 4 · Fertig
 
     /// Ruhiger Abschluss: Taste, Mikrofon und Menüleiste in einer Zeile, darunter vier Fähigkeiten zum Entdecken
-    /// (Sync direkt einrichtbar) und eine leise Zeile für Entwickler.
+    /// (Sync direkt einrichtbar).
     private var done: some View {
         VStack(spacing: 0) {
             VStack(spacing: 0) {
@@ -758,9 +767,6 @@ struct OnboardingView: View {
                     featureRow(OnboardingCopy.features[i], sync: i == OnboardingCopy.features.count - 1)
                 }
             }
-            Text(OnboardingCopy.developerHint)
-                .font(DS.Onboard.footnote).foregroundStyle(DS.detail)
-                .padding(.top, DS.Onboard.gapM)
         }
     }
 
