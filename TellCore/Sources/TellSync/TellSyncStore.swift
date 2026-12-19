@@ -931,7 +931,7 @@ public final class TellSyncStore: @unchecked Sendable {
         guard Self.validRemoteID(id) else { throw Failure.invalidRemoteID }
         let prepared: (state: RemoteSyncState, key: SyncKey, locks: PrivacyLocks) = try lock.withLock {
             try settleInterruptedVaultChangeLocked()
-            guard let key = key() else { throw Failure.notEnabled }
+            guard let key = self.key() else { throw Failure.notEnabled }
             var (replica, recovered) = loadReplica(key: key)
             if !replica.privacyLocks.isEmpty, try purgeBlockedBlobsLocked(&replica, key: key) {
                 _ = try SyncEngine.sendReporting(&replica, via: blobs, key: key)
