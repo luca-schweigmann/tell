@@ -1,0 +1,4 @@
+{
+  "permission_mode": "request_review",
+  "setup": "bash scripts/cloud-setup.sh"
+}
