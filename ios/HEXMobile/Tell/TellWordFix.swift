@@ -66,7 +66,7 @@ struct TellTappableWordsText: View {
     }
 }
 
-/// „Wie schreibt man den Namen?“ with „Gehört als …“ already filled in. „Korrigieren und merken“ fixes the sentence
+/// „Gehört als …“ starts with the tapped word. „Korrigieren und merken“ fixes the sentence
 /// and saves the word to `Wörter`; „Nur diesmal ändern“ fixes only this sentence.
 struct TellWordFixSheet: View {
     @Environment(\.dismiss) private var dismiss
@@ -135,7 +135,7 @@ struct TellWordFixSheet: View {
             .padding(.top, 12)
             .padding(.bottom, 16)
             .background(HexTheme.bgDeep.ignoresSafeArea())
-            .navigationTitle("How do you spell the name?")
+            .navigationTitle("Correct word")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {

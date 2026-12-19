@@ -353,34 +353,34 @@
         }
       }
     },
-    "Tell is active. Now turn on Allow Full Access.": {
+    "Tell is active. Turn on “Allow Full Access”.": {
       "localizations": {
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Tell ist aktiv. Schalte jetzt noch „Vollen Zugriff erlauben“ ein."
+            "value": "Tell ist aktiv. Schalte „Vollen Zugriff erlauben“ ein."
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Tell is active. Now turn on Allow Full Access."
+            "value": "Tell is active. Turn on “Allow Full Access”."
           }
         }
       }
     },
-    "Settings › Apps › Tell › Keyboards › Allow Full Access": {
+    "Apps › Tell › Keyboards": {
       "localizations": {
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Einstellungen › Apps › Tell › Tastaturen › Vollen Zugriff erlauben"
+            "value": "Apps › Tell › Tastaturen"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Settings › Apps › Tell › Keyboards › Allow Full Access"
+            "value": "Apps › Tell › Keyboards"
           }
         }
       }
@@ -5996,18 +5996,18 @@
         }
       }
     },
-    "Say anything…": {
+    "Your message…": {
       "localizations": {
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Sag irgendwas…"
+            "value": "Deine Nachricht …"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Say anything…"
+            "value": "Your message…"
           }
         }
       }
@@ -9433,18 +9433,18 @@
         }
       }
     },
-    "I didn't hear anything. Tap Speak to try again.": {
+    "I didn’t hear anything.": {
       "localizations": {
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Ich habe nichts gehört. Tippe nochmal auf Sprechen."
+            "value": "Ich habe nichts gehört."
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "I didn't hear anything. Tap Speak to try again."
+            "value": "I didn’t hear anything."
           }
         }
       }
@@ -9690,34 +9690,34 @@
         }
       }
     },
-    "That’s how you dictate in WhatsApp, Mail, and every other app from now on.": {
+    "You can do the same in Messages and Mail.": {
       "localizations": {
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "So diktierst du ab jetzt in WhatsApp, Mail und jeder anderen App."
+            "value": "In Nachrichten und Mail geht es genauso."
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "That’s how you dictate in WhatsApp, Mail, and every other app from now on."
+            "value": "You can do the same in Messages and Mail."
           }
         }
       }
     },
-    "Word spelled wrong? Remember it": {
+    "Correct and remember a word": {
       "localizations": {
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Wort falsch geschrieben? Merken"
+            "value": "Wort korrigieren und merken"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Word spelled wrong? Remember it"
+            "value": "Correct and remember a word"
           }
         }
       }
@@ -12958,18 +12958,18 @@
         }
       }
     },
-    "Tell needs the microphone to turn your voice into text on this iPhone.": {
+    "Tell uses your microphone. Your voice stays on this iPhone.": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Tell needs the microphone to turn your voice into text on this iPhone."
+            "value": "Tell uses your microphone. Your voice stays on this iPhone."
           }
         },
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Tell braucht das Mikrofon, um deine Worte direkt auf dem iPhone in Text zu verwandeln."
+            "value": "Tell nutzt dein Mikrofon. Deine Stimme bleibt auf dem iPhone."
           }
         }
       }
@@ -12990,18 +12990,18 @@
         }
       }
     },
-    "Turn on the microphone for Tell to dictate.": {
+    "Turn on the microphone for Tell in Settings.": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Turn on the microphone for Tell to dictate."
+            "value": "Turn on the microphone for Tell in Settings."
           }
         },
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Schalte das Mikrofon für Tell ein, um zu diktieren."
+            "value": "Aktiviere das Mikrofon für Tell in den Einstellungen."
           }
         }
       }
@@ -13023,18 +13023,18 @@
       },
       "extractionState": "stale"
     },
-    "Open Apps › Tell. If “Keyboards” is missing, close Settings completely and reopen it.": {
+    "Can’t find Keyboards? Close Settings and open Apps › Tell again.": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Open Apps › Tell. If “Keyboards” is missing, close Settings completely and reopen it."
+            "value": "Can’t find Keyboards? Close Settings and open Apps › Tell again."
           }
         },
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Öffne Apps › Tell. Fehlt „Tastaturen“, schließe die Einstellungen ganz und öffne sie erneut."
+            "value": "„Tastaturen“ fehlt? Schließe die Einstellungen und öffne Apps › Tell erneut."
           }
         }
       }
@@ -13138,18 +13138,18 @@
       },
       "extractionState": "stale"
     },
-    "Tell couldn’t recognize your words.": {
+    "Please say that again.": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Tell couldn’t recognize your words."
+            "value": "Please say that again."
           }
         },
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Tell konnte deine Worte nicht erkennen."
+            "value": "Sag das bitte noch einmal."
           }
         }
       }
@@ -13483,18 +13483,18 @@
         }
       }
     },
-    "Add to your message. “Shall I bring you a coffee?”": {
+    "Try “Shall I bring you a coffee?”": {
       "localizations": {
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Ergänze deine Nachricht. ‚Soll ich dir einen Kaffee mitbringen?‘"
+            "value": "Sag „Soll ich Kaffee mitbringen?“"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Add to your message. “Shall I bring you a coffee?”"
+            "value": "Try “Shall I bring you a coffee?”"
           }
         }
       }
@@ -13579,6 +13579,22 @@
         }
       }
     },
+    "Tap a word to correct it.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tippe zum Korrigieren auf ein Wort."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tap a word to correct it."
+          }
+        }
+      }
+    },
     "Test the keyboard here": {
       "localizations": {
         "de": {
@@ -13595,18 +13611,18 @@
         }
       }
     },
-    "Try it on the keyboard now": {
+    "Try it on the keyboard": {
       "localizations": {
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Jetzt auf der Tastatur ausprobieren"
+            "value": "Auf der Tastatur ausprobieren"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Try it on the keyboard now"
+            "value": "Try it on the keyboard"
           }
         }
       }
@@ -13643,18 +13659,18 @@
         }
       }
     },
-    "Why full access? So the Tell keyboard and the app can process your dictation together. Speech recognition runs right on your iPhone. Without full access you can still type.": {
+    "Full Access connects the keyboard and the app. Your voice stays on this iPhone.": {
       "localizations": {
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Warum voller Zugriff? Damit die Tell-Tastatur und die App dein Diktat gemeinsam verarbeiten können. Die Spracherkennung läuft direkt auf deinem iPhone. Ohne vollen Zugriff kannst du weiterhin tippen."
+            "value": "Vollzugriff verbindet Tastatur und App. Deine Stimme bleibt auf dem iPhone."
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Why full access? So the Tell keyboard and the app can process your dictation together. Speech recognition runs right on your iPhone. Without full access you can still type."
+            "value": "Full Access connects the keyboard and the app. Your voice stays on this iPhone."
           }
         }
       }
@@ -13959,12 +13975,18 @@
         }
       }
     },
-    "How do you spell the name?": {
+    "Correct word": {
       "localizations": {
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Wie schreibt man den Namen?"
+            "value": "Wort korrigieren"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Correct word"
           }
         }
       }
@@ -14025,6 +14047,262 @@
           "stringUnit": {
             "state": "translated",
             "value": "Sag zum Beispiel „meine Adresse“, und Tell schreibt die ganze Adresse aus."
+          }
+        }
+      }
+    },
+    "Support Tell": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tell unterstützen"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Support Tell"
+          }
+        }
+      }
+    },
+    "A voluntary tip for development": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Freiwilliges Trinkgeld für die Entwicklung"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "A voluntary tip for development"
+          }
+        }
+      }
+    },
+    "Free, local and open source.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kostenlos, lokal und Open Source."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Free, local and open source."
+          }
+        }
+      }
+    },
+    "Give %@": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ geben"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Give %@"
+          }
+        }
+      }
+    },
+    "Loading tips…": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Trinkgelder werden geladen …"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Loading tips…"
+          }
+        }
+      }
+    },
+    "Tips are unavailable right now. Please try again later.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Trinkgelder sind gerade nicht verfügbar. Versuche es später noch einmal."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tips are unavailable right now. Please try again later."
+          }
+        }
+      }
+    },
+    "Thank you.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Danke dir."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Thank you."
+          }
+        }
+      }
+    },
+    "Your tip helps Tell keep growing.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Dein Trinkgeld hilft Tell, weiterzuwachsen."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Your tip helps Tell keep growing."
+          }
+        }
+      }
+    },
+    "Approval pending.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Freigabe ausstehend."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Approval pending."
+          }
+        }
+      }
+    },
+    "The tip goes through once it is approved.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Das Trinkgeld geht durch, sobald es freigegeben ist."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The tip goes through once it is approved."
+          }
+        }
+      }
+    },
+    "The purchase couldn't be verified.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Der Kauf konnte nicht bestätigt werden."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The purchase couldn't be verified."
+          }
+        }
+      }
+    },
+    "The purchase didn't go through. Please try again later.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Der Kauf hat nicht geklappt. Versuche es später noch einmal."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The purchase didn't go through. Please try again later."
+          }
+        }
+      }
+    },
+    "Small coffee": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kleiner Kaffee"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Small coffee"
+          }
+        }
+      }
+    },
+    "Large coffee": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Großer Kaffee"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Large coffee"
+          }
+        }
+      }
+    },
+    "Tailwind": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Rückenwind"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tailwind"
+          }
+        }
+      }
+    },
+    "Retry loading tips": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Erneut versuchen"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Try again"
           }
         }
       }

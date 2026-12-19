@@ -229,8 +229,14 @@ final class TellWarmStartTests: XCTestCase {
     func testFailedReclaimStillReleasesThePreCaptureSession() {
         let session = WarmStartSession()
         session.failActivation = true
-        XCTAssertThrowsError(try TellAudio.release(session, ownsPlayback: true))
-        XCTAssertEqual(session.calls, [.category(.playback, .default, []), .active(true, []), .active(false, [])])
+        XCTAssertThrowsError(try TellAudio.release(session, ownsPlayback: true)) { error in
+            XCTAssertEqual((error as? CocoaError)?.code, .userCancelled)
+        }
+        XCTAssertEqual(session.calls, [
+            .category(.playback, .default, []),
+            .active(true, []),
+            .active(false, .notifyOthersOnDeactivation),
+        ])
     }
 
     private func makeController(
@@ -418,15 +424,14 @@ final class TellWarmStartTests: XCTestCase {
         XCTAssertEqual(controller.warmSession.expiresAt, now + 3600)
 
         // Locking with an active meeting leaves the session untouched.
-        var meetingActive = true
-        controller.isMeetingRecording = { meetingActive }
+        controller.isMeetingRecording = { true }
         controller.deviceDidLock()
         XCTAssertTrue(controller.warmSession.isWarm)
         XCTAssertEqual(controller.warmSession.expiresAt, now + 3600)
 
         // Locking without a meeting ends the idle session at once, microphone released.
         controller.deviceDidUnlock()
-        meetingActive = false
+        controller.isMeetingRecording = { false }
         controller.deviceDidLock()
         XCTAssertEqual(controller.warmSession, .cold)
         XCTAssertFalse(audio.isKeepaliveRunning)

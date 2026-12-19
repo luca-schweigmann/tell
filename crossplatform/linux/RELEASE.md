@@ -49,3 +49,20 @@ Hochgeladen in obiger Reihenfolge mit `Cache-Control: no-cache`; alle fünf 0.1.
 (Mac Studio `~/Developer/agent-scratch/tell-linux-0.1.1-release/backup/`, Rückweg `upload.sh` daneben). Danach öffentlich
 geladen: `sha256sum -c` grün, beide Tarball-Pfade identisch, Signatur gültig, `release-check.sh --public` gegen 0.1.0 grün,
 und ein echtes öffentliches 0.1.0 holt per `tell update` 0.1.1 vom Live-Kanal.
+## 0.2.0 veröffentlicht (18.12.2026)
+
+Gebaut aus `2e3eaa7bca53ad28a58b8780afb2750d217c85df` mit `release.sh --verify` (zwei Bauten bytegleich), geprüft mit
+`release-check.sh` (frisches Ubuntu 24.04, echter Modell-Download, Update von 0.1.1 mit Testschlüssel, AppImage) und
+130/130 Chrome-UI-E2E-Checks.
+
+```
+063ab515661c621bdbbb95f1db7218e371b7a675d9dcf474dec26762ccf06de6  tell-linux-x86_64.tar.gz
+61c4d1368232c220dddf07bf46b4b5af9e24fb8ef530078cbf4015c52c69a82b  Tell-linux-x86_64.AppImage
+23fe3afd2f36ae8c80c66143f7ddf69ae340eac5dd5d7d778ddd3a1a2b717929  manifest.json
+```
+
+Signiert am Mac Studio (`sign_update -p`, Keychain), doppelt gegen `app/sparkle-public-key.txt` geprüft:
+`manifest.json.sig` = `tljFkzIfNkR+R+zLf0gB6ci3GbBkGJ3JJEc/fgCVVn+40Ip1ig6/7pLueztbN2ccsVmybfnkUUNQqdPYcLoCCA==`.
+Hochgeladen in obiger Reihenfolge mit `Cache-Control: no-cache`; alle fünf 0.1.1-Objekte vorher gesichert
+(Mac Studio `~/Developer/agent-scratch/tell-linux-0.2.0-release/backup/`, Rückweg `upload.sh` daneben). Live-Readback
+aller fünf Endpunkte grün, `tell update --json` gegen den öffentlichen Kanal liefert `ok: true, version: 0.2.0`.

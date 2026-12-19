@@ -59,10 +59,9 @@ fn short_partial_recording_is_preserved_on_write_failure() {
 
     assert_eq!(request(&socket, "start").unwrap()["state"], "recording");
     let store = RecordingStore::new(&rec_dir);
-    for _ in 0..500 {
-        if !store.pending().is_empty() && !hints.lock().unwrap().is_empty() {
-            break;
-        }
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while store.pending().is_empty() || hints.lock().unwrap().is_empty() {
+        assert!(std::time::Instant::now() < deadline, "Teilaufnahme wurde nicht rechtzeitig gesichert und gemeldet");
         std::thread::sleep(Duration::from_millis(10));
     }
     stopper.stop();

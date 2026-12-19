@@ -159,9 +159,9 @@ impl AsrEngine for MissingEngine {
     }
 }
 
-/// Erkennung nach Einstellung `asr-engine`; fehlt für Cohere etwas, übernimmt Parakeet (`tell_core::asr::load_engine`)
+/// Erkennung nach Einstellung `asr-engine`. Fehlt für Cohere etwas, übernimmt Parakeet.
 fn load_engine(layout: &Layout, config: &Config) -> Result<SharedEngine, String> {
-    let loaded = tell_core::asr::load_engine(&selftest::engine_spec(layout, config)).map_err(|e| e.to_string())?;
+    let loaded = tell_core::asr::load_service_engine(&selftest::engine_spec(layout, config)).map_err(|e| e.to_string())?;
     if let Some(note) = &loaded.fallback {
         log(&layout.home, note);
     }
@@ -1178,14 +1178,15 @@ struct RpcPlatform {
 impl crate::server::Platform for RpcPlatform {
     fn status(&self) -> serde_json::Value {
         let mut value = ui::rpc_status();
-        let (loaded, engine_name, model_error, load_ms) = {
+        let (ready, loaded, engine_name, model_error, load_ms) = {
             let st = self.slot.lock().unwrap_or_else(|e| e.into_inner());
-            (st.engine.is_some(), st.name.clone(), st.error.clone(), st.load_ms)
+            let loaded = st.engine.as_ref().is_some_and(|e| e.model_loaded());
+            (st.engine.is_some(), loaded, st.name.clone(), st.error.clone(), st.load_ms)
         };
         let portable = self.layout.mode == Mode::Portable;
         let store = autostart::store_package();
         value["modelLoaded"] = serde_json::json!(loaded);
-        value["engineReady"] = serde_json::json!(loaded);
+        value["engineReady"] = serde_json::json!(ready);
         if let Some(name) = engine_name {
             value["engineName"] = serde_json::json!(name);
         }
@@ -1290,7 +1291,7 @@ impl crate::server::Platform for RpcPlatform {
                 .pending()
                 .len();
             let mic_count = audio::list_mics().map(|m| m.len()).unwrap_or(0);
-            let loaded = slot_engine(&self.slot).is_some();
+            let loaded = slot_engine(&self.slot).is_some_and(|e| e.model_loaded());
             let portable = self.layout.mode == Mode::Portable;
             let auto = autostart::enabled().unwrap_or(false);
             enriched["diagnostics"] = serde_json::json!({

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { runInNewContext } from "node:vm";
+import { createContext, runInContext, runInNewContext } from "node:vm";
 
 const source = readFileSync(new URL("../HEXKeyboard/KeyboardWebCapture.swift", import.meta.url), "utf8");
 const frames = Number(source.match(/static let processorFrames = ([\d_]+)/)[1].replaceAll("_", ""));
@@ -92,7 +92,7 @@ function page({ getUserMedia, enumerateDevices = async () => [], resume = async 
     getUserMedia, enumerateDevices,
     addEventListener(name, callback) { if (name === "devicechange") deviceChange = callback; },
   } } : { audioSession };
-  const program = runInNewContext(script + "\n({ hexStart, hexStop, hexPrepare, hexRelease });", {
+  const sandbox = createContext({
     navigator: navigation,
     AudioContext: audioContext ? AudioContext : undefined,
     AudioWorkletNode, Blob,
@@ -100,12 +100,15 @@ function page({ getUserMedia, enumerateDevices = async () => [], resume = async 
       createObjectURL(blob) { const url = "blob:" + contexts.length; modules.set(url, blob); return url; },
       revokeObjectURL(url) { modules.delete(url); },
     },
-    btoa, setTimeout, clearTimeout,
+    atob, btoa, setTimeout, clearTimeout,
     setInterval(fn) { intervals.add(fn); return fn; },
     clearInterval(fn) { intervals.delete(fn); },
     webkit: { messageHandlers: { hex: { postMessage: (message) => events.push(message) } } },
   });
+  const evaluate = input => runInContext(input, sandbox);
+  const program = evaluate(script + "\n({ hexStart, hexStop, hexPrepare, hexRelease });");
   return {
+    evaluate, AudioContext,
     events, contexts, nodes, modules, types: () => events.map(e => e.type),
     tick: () => intervals.forEach(fn => fn()),
     start: (builtIn = false, label = "") => program.hexStart(label, builtIn, false, ++number),
@@ -263,6 +266,27 @@ test("preparation only lists devices, reuses the iPhone label and invalidates it
   assert.equal(session.type, "auto");
   assert.deepEqual(requested, []);
   assert.equal(c.contexts.length, 1, "the AudioContext is prewarmed without a microphone");
+  assert.equal(c.contexts[0].state, "suspended", "preparation must not claim playback behind the keyboard");
+  const permission = deferred();
+  let opens = 0;
+  const delayed = page({
+    worklet: async () => {},
+    getUserMedia: () => ++opens === 1 ? permission.promise : microphone("second").media,
+  });
+  await delayed.prepare();
+  const opening = delayed.start();
+  await settle();
+  assert.equal(delayed.contexts[0].state, "running", "resume overlaps the microphone request after a tap");
+  assert.deepEqual(delayed.types(), [], "warming up cannot report a capture");
+  await delayed.stop();
+  await settle();
+  await delayed.start();
+  const stale = microphone("cancelled");
+  permission.resolve(stale.media);
+  await opening;
+  assert.equal(stale.track.stops, 1);
+  assert.deepEqual(delayed.types(), ["stopped", "closed", "started"]);
+  await delayed.stop();
   await c.start(true);
   assert.equal(reads, 1);
   assert.equal(session.type, "play-and-record");
@@ -478,6 +502,19 @@ test("warm context reuses only the module, releases tracks and restores music on
   await c.prepare();
   assert.equal(requests, 0);
   assert.equal(loads, 1, "the worklet module prewarms without a microphone");
+  assert.equal(c.contexts[0].state, "suspended");
+  const warmupSuspends = c.contexts[0].suspends;
+  assert.equal(warmupSuspends, 1);
+  const order = [];
+  const original = c.contexts[0].suspend.bind(c.contexts[0]);
+  c.contexts[0].suspend = () => {
+    order.push("suspend");
+    return original();
+  };
+  for (const mic of mics) {
+    const stop = mic.track.stop.bind(mic.track);
+    mic.track.stop = () => { order.push("stop"); stop(); };
+  }
   for (let index = 0; index < 2; index++) {
     await c.start();
     assert.equal(session.type, "play-and-record");
@@ -491,11 +528,12 @@ test("warm context reuses only the module, releases tracks and restores music on
     assert.equal(session.type, "auto");
     assert.equal(mics[index].track.stops, 1);
     assert.equal(c.contexts[0].state, "suspended");
-    assert.equal(c.contexts[0].suspends, index + 1);
+    assert.equal(c.contexts[0].suspends - warmupSuspends, index + 1);
   }
   assert.equal(c.contexts.length, 1);
   assert.equal(requests, 2);
   assert.equal(loads, 1);
+  assert.deepEqual(order, ["suspend", "stop", "suspend", "stop"]);
   assert.deepEqual(c.events.filter(e => e.type === "pcm").map(e => e.capture), [1, 2]);
 });
 
@@ -513,6 +551,30 @@ test("a late suspend cannot displace or close a subsequent capture", async () =>
   assert.equal(c.contexts[1].state, "running");
   assert.deepEqual(c.types(), ["started", "stopped", "started"]);
   await c.stop();
+  const resuming = deferred(), permission = deferred(), abandoned = microphone(), next = microphone();
+  let requests = 0, resumes = 0;
+  const delayed = page({
+    worklet: async () => {},
+    getUserMedia: () => ++requests === 1 ? permission.promise : next.media,
+    resume: () => ++resumes === 1 ? resuming.promise : undefined,
+  });
+  await delayed.prepare();
+  const first = delayed.start();
+  await settle();
+  assert.equal(resumes, 1);
+  await delayed.stop();
+  await settle();
+  assert.equal(delayed.contexts[0].state, "closed", "never cache a context with a pending resume");
+  await delayed.start();
+  resuming.resolve();
+  permission.resolve(abandoned.media);
+  await first;
+  assert.equal(abandoned.track.stops, 1);
+  assert.equal(next.track.stops, 0);
+  assert.equal(delayed.contexts[1].state, "running");
+  assert.deepEqual(delayed.types(), ["stopped", "closed", "started"]);
+  await delayed.stop();
+  assert.equal(next.track.stops, 1);
 });
 
 test("a hung worklet load falls back while the same microphone stays open", async () => {
@@ -931,28 +993,40 @@ test("an interruption ending the held microphone mid second dictation reopens th
 test("the debug keyboard plays a fresh sentence on the same held stream for each tap", async () => {
   const swift = readFileSync(new URL("../HEXShared/DebugAudioInput.swift", import.meta.url), "utf8");
   const input = swift.split('return """')[1].split('"""')[0].replace("\\(audio)", "YQ==");
-  const track = { stop() {} }, stream = { getAudioTracks: () => [track] };
-  let contexts = 0, starts = 0, stops = 0;
-  class AudioContext {
-    constructor() { contexts++; }
-    createMediaStreamDestination() { return { stream }; }
+  const c = page({ getUserMedia: assert.fail, worklet: async () => {} });
+  const mic = microphone();
+  let starts = 0, stops = 0;
+  Object.assign(c.AudioContext.prototype, {
+    createMediaStreamDestination() { return { stream: mic.media }; },
     createBufferSource() {
       return { connect() {}, start() { starts++; }, stop() { stops++; }, disconnect() {} };
-    }
-    async decodeAudioData() { return {}; }
-    async resume() {}
-    async close() {}
-  }
-  const page = { navigator: { mediaDevices: {} }, AudioContext, atob, held: null };
-  runInNewContext(input, page);
-  page.held = await page.navigator.mediaDevices.getUserMedia();
+    },
+    async decodeAudioData() { return {}; },
+  });
+
+  c.evaluate(input);
+  await c.start();
   assert.equal(starts, 1);
-  runInNewContext(input, page);
-  assert.equal(starts, 2);
-  assert.equal(stops, 1);
-  assert.equal(contexts, 1);
-  assert.equal(page.held, stream);
-  track.stop();
+  const holding = c.stop(60_000);
+  c.nodes[0].feed(new Float32Array(128));
+  await holding;
+  try {
+    assert.equal(c.events.at(-1).type, "held");
+    const count = c.contexts.length;
+    c.evaluate(input);
+    await c.start();
+    assert.equal(c.events.at(-1).held, true);
+    assert.equal(starts, 2);
+    assert.equal(stops, 1);
+    assert.equal(c.contexts.length, count);
+    assert.equal(mic.track.stops, 0);
+  } finally {
+    const closing = c.stop();
+    c.nodes[0].feed(new Float32Array(128));
+    await closing;
+    await settle();
+  }
+  assert.equal(mic.track.stops, 1);
 });
 
 test("a cold context stuck at the music handoff recovers on the original track", async () => {

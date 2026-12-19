@@ -49,6 +49,24 @@ final class SidebarIconContrastTests: XCTestCase {
                 }
             }
         }
+        for (selectedIndex, selected) in SettingsTab.allCases.enumerated() {
+            for dark in [true, false] {
+                let url = home.appendingPathComponent("s-settings-\(selected.rawValue)-\(dark ? "dark" : "light").png")
+                let rep = try XCTUnwrap(NSBitmapImageRep(data: Data(contentsOf: url)), url.lastPathComponent)
+                XCTAssertEqual(rep.pixelsWide, 1560)
+                XCTAssertEqual(rep.pixelsHigh, 1160)
+                // Das native Zeilenraster hängt vom verlinkten SDK ab. Rechts vom Text
+                // zeigt die Auswahl ihre volle Höhe, auf dem Test-Mac 56 bzw. 64 Pixel.
+                let background = Self.luminance(rep, x: 290, y: 510)
+                let highlight = (96..<440).filter { abs(Self.luminance(rep, x: 290, y: $0) - background) > 0.04 }
+                XCTAssertTrue((52...68).contains(highlight.count), url.lastPathComponent)
+                XCTAssertEqual(highlight.first, 104 + selectedIndex * highlight.count, url.lastPathComponent)
+                for (index, tab) in SettingsTab.allCases.enumerated() {
+                    let value = Self.contrast(rep, rowTop: 104 + highlight.count * index, dark: dark)
+                    XCTAssertGreaterThan(value, Self.minContrast, "\(url.lastPathComponent): Symbol „\(tab.title)“ hat Kontrast \(value)")
+                }
+            }
+        }
     }
 
     /// Wie weit sich die Symbolstriche in Gegenrichtung zum Hintergrund abheben: im Dunkelmodus heller, im

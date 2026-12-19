@@ -295,13 +295,12 @@ final class TellVoiceWaveView: UIView {
     }
 
     private func handlePhaseChange(from old: DotScopePhase, to next: DotScopePhase) {
-        if old == .hidden, next != .hidden, engine.isHiddenSettled {
+        if next == .starting {
+            // A tap acknowledges the request. Only the first PCM buffer may move the meter.
+            engine.primeStarting()
+        } else if old == .hidden, next != .hidden, engine.isHiddenSettled {
             engine.reset(shown: hostFades || reduceMotion)
         }
-        // Build 44: the tap shows `.starting` until WebKit's first audio, up to about a second.
-        // It breathes from its first frame instead of fading up out of a flat line, so the
-        // keyboard never looks as if the tap went unheard.
-        if next == .starting { engine.primeStarting() }
         if next == .idle, reduceMotion || window == nil {
             engine.settleIdle()
         }
@@ -357,7 +356,9 @@ final class TellVoiceWaveView: UIView {
                 wantsFrames = !engine.isHiddenSettled
             case .idle:
                 wantsFrames = !engine.isIdleSettled
-            case .starting, .recording, .processing, .failed:
+            case .starting:
+                wantsFrames = false
+            case .recording, .processing, .failed:
                 wantsFrames = !reduceMotion || phase == .recording || !engine.isPhaseSettled(for: phase)
             }
         }
@@ -492,12 +493,10 @@ final class TellVoiceWaveView: UIView {
             let procLevel = (0.12 + 0.36 * scanWave) * (0.35 + 0.65 * bell)
             // Unmistakable Tell bar silhouette at rest (taller in center, tapering at edges — never flat dots).
             let idleSilhouette: Float = isStrip ? (0.06 + 0.14 * bell) : (0.08 + 0.22 * bell)
-            let startLevel = Self.startingBreath(time: engine.time, bell: bell, u: u, isStrip: isStrip, reduceMotion: reduceMotion)
 
             let heightNorm =
                 liveLevel * engine.live
                 + procLevel * engine.cool
-                + startLevel * engine.starting
                 + idleSilhouette * max(0, 1 - engine.live - engine.cool - engine.starting - engine.fail)
                 + 0.06 * engine.fail
 
@@ -691,8 +690,7 @@ final class TellVoiceWaveView: UIView {
                 + sin(3 * .pi * s) * m3 * 0.20
             )
             let procY = pin * sin(3.0 * .pi * s - t * 4.2) * (reduceMotion ? 0.0 : 0.42)
-            let startY = pin * sin(.pi * s) * (reduceMotion ? 0.12 : 0.12 + 0.10 * sin(t * 2.8))
-            return maxAmp * CGFloat(recY * live + procY * cool + startY * engine.starting)
+            return maxAmp * CGFloat(recY * live + procY * cool)
         }
     }
 
@@ -727,7 +725,7 @@ final class TellVoiceWaveView: UIView {
                 )
                 let procY = -pin * ampScale * (reduceMotion ? 0.08 : 0.34 * sin(2.5 * .pi * s - t * 3.4 + phaseShift))
                 let idleY = -pin * 0.12 * sin(2.0 * .pi * s + phaseShift)
-                let y = midY + maxAmp * CGFloat(recY * live + procY * cool + idleY * max(0, 1 - live - cool))
+                let y = midY + maxAmp * CGFloat(recY * live + procY * cool + idleY * max(0, 1 - live - cool - engine.starting))
                 pts.append(CGPoint(x: x0 + CGFloat(s) * span, y: y))
             }
             return pts
@@ -815,16 +813,6 @@ final class TellVoiceWaveView: UIView {
 // MARK: - Signal & Asymmetric Spring Engine
 
 extension TellVoiceWaveView {
-    /// The bars' height while the microphone opens (`.starting`): never below the resting
-    /// silhouette, swelling from the centre at about half a breath per second, so the tap
-    /// reads as heard from the first frame. Reduce Motion holds a still, raised silhouette.
-    nonisolated static func startingBreath(time: Float, bell: Float, u: Float, isStrip: Bool, reduceMotion: Bool) -> Float {
-        let rest: Float = isStrip ? (0.06 + 0.14 * bell) : (0.08 + 0.22 * bell)
-        guard !reduceMotion else { return rest + 0.06 * bell }
-        let swell = 0.5 + 0.5 * sin(time * 3.1 - u * 3.0)
-        return rest + (0.04 + 0.16 * swell) * bell
-    }
-
     /// How far the wave shows `.starting` (0 to 1), for tests.
     var startingMix: Float { engine.starting }
 }
@@ -948,6 +936,8 @@ private extension TellVoiceWaveView {
             prevFastEnv = 0
             barHeights = Array(repeating: 0, count: Self.maxBars)
             history = Array(repeating: 0, count: Self.historySize)
+            historyCursor = 0
+            historyAccum = 0
             mode1 = HarmonicOscillator()
             mode2 = HarmonicOscillator()
             mode3 = HarmonicOscillator()
@@ -955,6 +945,7 @@ private extension TellVoiceWaveView {
 
         /// `.starting` shows at once, not after the phase blend (`phaseTau`).
         mutating func primeStarting() {
+            reset(shown: true)
             starting = 1
         }
 
@@ -1003,6 +994,7 @@ private extension TellVoiceWaveView {
         }
 
         mutating func step(dt: Float, phase: DotScopePhase, loudnessDB: Float, hostFades: Bool, reduceMotion: Bool) {
+            guard phase != .starting else { return }
             time += dt
             scanPhase += dt * 0.78
 
@@ -1011,7 +1003,6 @@ private extension TellVoiceWaveView {
             let targetLive: Float = phase == .recording ? 1 : 0
             let targetCool: Float = phase == .processing ? 1 : 0
             let targetFail: Float = phase == .failed ? 1 : 0
-            let targetStart: Float = phase == .starting ? 1 : 0
 
             if hostFades && phase != .hidden {
                 opacity = 1
@@ -1021,7 +1012,7 @@ private extension TellVoiceWaveView {
             live = follow(live, target: targetLive, tau: phaseTau, dt: dt)
             cool = follow(cool, target: targetCool, tau: phaseTau, dt: dt)
             fail = follow(fail, target: targetFail, tau: phaseTau, dt: dt)
-            starting = follow(starting, target: targetStart, tau: phaseTau, dt: dt)
+            starting = follow(starting, target: 0, tau: phaseTau, dt: dt)
 
             // One absolute dB curve with a soft knee (`TellVoiceLevel`). No auto-level: stretching each
             // take to its own maximum held normal speech at the top (Build 39).

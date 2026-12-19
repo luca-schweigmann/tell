@@ -61,7 +61,7 @@ nonisolated enum InterruptedAudio {
             return needsResume
         } catch {
             // The pre-capture activation may still be ours even if reclaim failed.
-            try? session.setActive(false, options: [])
+            try? session.setActive(false, options: .notifyOthersOnDeactivation)
             throw error
         }
     }

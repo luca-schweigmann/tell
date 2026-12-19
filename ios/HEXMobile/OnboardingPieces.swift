@@ -1,9 +1,6 @@
 import SwiftUI
 import UIKit
 
-// Shared building blocks for Tell's 3-step iOS 27 Liquid Glass onboarding.
-
-/// Critically damped zero-bounce springs for onboarding transitions.
 enum OnboardingMotion {
     static let enter = Animation.spring(duration: 0.26, bounce: 0)
 }
@@ -17,32 +14,57 @@ func openSettings(_ openURL: OpenURLAction) {
 
 // MARK: - Top Bar & Progress
 
-/// Keep the optional trailing action clear of the flight path.
+struct OnboardingBackdrop: View {
+    @Environment(\.colorScheme) private var scheme
+    let step: OnboardingStep
+
+    var body: some View {
+        ZStack {
+            scheme == .dark ? HexTheme.bgDeep : Color(red: 0.99, green: 0.978, blue: 0.962)
+            RadialGradient(
+                colors: [HexTheme.signalVermilion.opacity(strength), .clear],
+                center: UnitPoint(x: 0.50, y: step == .speak ? 0.37 : 0.22),
+                startRadius: 0, endRadius: step == .speak ? 268 : 225
+            )
+        }
+        .ignoresSafeArea()
+    }
+
+    private var strength: Double {
+        switch step {
+        case .speak: scheme == .dark ? 0.32 : 0.22
+        case .keyboard: scheme == .dark ? 0.19 : 0.14
+        case .practice: scheme == .dark ? 0.11 : 0.07
+        }
+    }
+}
+
 struct OnboardingTopBar: View {
     let activeSegment: Int?
     let trailingTitle: LocalizedStringKey?
     let trailingAction: (() -> Void)?
 
     var body: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 16) {
             if let activeSegment {
-                TellFlightProgress(step: activeSegment)
-            }
-            HStack {
-                Spacer(minLength: 0)
-                if let trailingTitle, let trailingAction {
-                    Button(action: trailingAction) {
-                        Text(trailingTitle)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .frame(minWidth: 44, minHeight: 44, alignment: .trailing)
-                            .contentShape(Rectangle())
+                let count = OnboardingStep.progressSegmentCount
+                HStack(spacing: 6) {
+                    ForEach(0..<count, id: \.self) { step in
+                        Capsule()
+                            .fill(step <= activeSegment ? HexTheme.signalVermilion : HexTheme.textMuted.opacity(0.35))
+                            .frame(width: step == activeSegment ? 23 : 7, height: 7)
                     }
-                    .font(.body.weight(.medium))
-                    .foregroundStyle(HexTheme.textMuted)
-                    .buttonStyle(.plain)
+                }
+                .accessibilityRepresentation {
+                    ProgressView(value: Double(activeSegment + 1), total: Double(count))
                 }
             }
+            Spacer(minLength: 0)
+            if let trailingTitle, let trailingAction {
+                OnboardingQuietButton(title: trailingTitle, action: trailingAction)
+            }
         }
+        .padding(.horizontal, 6)
         .frame(maxWidth: .infinity, minHeight: 44)
     }
 }
@@ -52,60 +74,46 @@ struct OnboardingTopBar: View {
 struct OnboardingTitle: View {
     let title: LocalizedStringKey
 
-    init(_ title: LocalizedStringKey) {
+    private let compact: Bool
+
+    init(_ title: LocalizedStringKey, compact: Bool = false) {
         self.title = title
+        self.compact = compact
     }
 
     var body: some View {
         Text(title)
-            .font(.title.weight(.semibold))
-            .tracking(-0.4)
+            .font(compact ? .title.bold() : .largeTitle.bold())
+            .tracking(compact ? -0.6 : -0.9)
+            .accessibilityAddTraits(.isHeader)
             .foregroundStyle(HexTheme.textBase)
             .multilineTextAlignment(.center)
             .fixedSize(horizontal: false, vertical: true)
     }
 }
 
-/// Full-width primary action using iOS 26/27 `.glassProminent` with a clean iOS 18 fallback.
-/// Never applies `scaleEffect(0.9x)` so Liquid Glass buttons grow and glow natively on press.
 struct OnboardingGlassPrimaryButton: View {
     let title: LocalizedStringKey
-    var tint: Color = HexTheme.bgContrast
-    var foreground: Color = HexTheme.textContrast
+    var tint: Color = HexTheme.signalVermilionFill
+    var foreground: Color = .white
     var enabled = true
     let action: () -> Void
 
     var body: some View {
-        Group {
-            if #available(iOS 26.0, *) {
-                Button(action: action) {
-                    Text(title)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .multilineTextAlignment(.center)
-                        .font(.headline)
-                        .foregroundStyle(enabled ? foreground : HexTheme.textFaint)
-                        .frame(maxWidth: .infinity, minHeight: 36)
-                        .padding(.vertical, 6)
-                }
-                .buttonStyle(.glassProminent)
-                .buttonBorderShape(.capsule)
-                .tint(enabled ? tint : TellTheme.surfaceMuted)
-                .disabled(!enabled)
-            } else {
-                Button(action: action) {
-                    Text(title)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .multilineTextAlignment(.center)
-                        .font(.headline)
-                        .foregroundStyle(enabled ? foreground : HexTheme.textFaint)
-                        .frame(maxWidth: .infinity, minHeight: 50)
-                        .background(enabled ? tint : TellTheme.surfaceMuted, in: Capsule())
-                        .contentShape(Capsule())
-                }
-                .buttonStyle(OnboardingPressStyle())
-                .disabled(!enabled)
-            }
+        Button(action: action) {
+            Text(title)
+                .font(.headline)
+                .foregroundStyle(enabled ? foreground : HexTheme.textMuted)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, 18)
+                .padding(.vertical, 10)
+                .frame(maxWidth: .infinity, minHeight: 56)
+                .background(enabled ? tint : TellTheme.surfaceMuted, in: Capsule())
+                .contentShape(Capsule())
         }
+        .buttonStyle(OnboardingPressStyle())
+        .disabled(!enabled)
         .animation(HexMotion.reducedFade, value: enabled)
     }
 }
@@ -116,13 +124,15 @@ struct OnboardingQuietButton: View {
 
     var body: some View {
         Button(action: action) {
-            Text(title).frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+            Text(title)
+                .fixedSize(horizontal: false, vertical: true)
+                .multilineTextAlignment(.center)
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(Rectangle())
         }
-            .font(.body.weight(.medium))
-            .foregroundStyle(HexTheme.textMuted)
-            .frame(minHeight: 44)
-            .contentShape(Rectangle())
-            .buttonStyle(.plain)
+        .font(.body.weight(.medium))
+        .foregroundStyle(HexTheme.textMuted)
+        .buttonStyle(.plain)
     }
 }
 

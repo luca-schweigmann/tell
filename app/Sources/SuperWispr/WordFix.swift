@@ -6,13 +6,32 @@ import TellCore
 /// Klick-auf-Wort-Korrektur im Verlauf: ein falsch verstandenes Wort sofort im sichtbaren Text ersetzen und auf
 /// Wunsch dauerhaft ins Glossar legen (mit Alias „gehört als …“). Rein und ohne UI testbar.
 enum WordFix {
-    /// Die Wörter von `text` mit ihren Bereichen in Lesereihenfolge.
-    static func words(in text: String) -> [(range: Range<String.Index>, word: String)] {
-        var result: [(range: Range<String.Index>, word: String)] = []
-        text.enumerateSubstrings(in: text.startIndex..<text.endIndex, options: .byWords) { word, range, _, _ in
+    typealias Word = (range: Range<String.Index>, word: String)
+
+    private static func enumerateWords(in text: String, _ visit: @escaping (Word, inout Bool) -> Void) {
+        text.enumerateSubstrings(in: text.startIndex..<text.endIndex, options: .byWords) { word, range, _, stop in
             // ICU meldet vor kurzen Fragen („ x?“, „ T3? Ja“) auch Leerraum als Wort. Der wäre im Verlauf klickbar und eine
             // Korrektur würde ihn ersetzen und zwei Wörter verkleben.
-            if let word, !word.allSatisfy(\.isWhitespace) { result.append((range, word)) }
+            if let word, !word.allSatisfy(\.isWhitespace) { visit((range, word), &stop) }
+        }
+    }
+
+    static func words(in text: String) -> [Word] {
+        var result: [Word] = []
+        enumerateWords(in: text) { word, _ in result.append(word) }
+        return result
+    }
+
+    static func word(at index: Int, in text: String) -> Word? {
+        guard index >= 0 else { return nil }
+        var result: Word?
+        var position = 0
+        enumerateWords(in: text) { word, stop in
+            if position == index {
+                result = word
+                stop = true
+            }
+            position += 1
         }
         return result
     }
@@ -20,10 +39,9 @@ enum WordFix {
     /// `text` mit nur dem Wort an `index` ersetzt; Satzzeichen und Leerraum drumherum bleiben unverändert.
     static func replacingWord(at index: Int, in text: String, with written: String) -> String {
         let written = written.trimmingCharacters(in: .whitespacesAndNewlines)
-        let all = words(in: text)
-        guard !written.isEmpty, all.indices.contains(index) else { return text }
+        guard !written.isEmpty, let match = word(at: index, in: text) else { return text }
         var copy = text
-        copy.replaceSubrange(all[index].range, with: written)
+        copy.replaceSubrange(match.range, with: written)
         return copy
     }
 

@@ -333,6 +333,7 @@
 		8CD4C39867F56AADB4521C7A /* FullKeyboardEngineTests+AdaptiveTouch.swift in Sources */ = {isa = PBXBuildFile; fileRef = CDA51310AD3C57159AEAD738 /* FullKeyboardEngineTests+AdaptiveTouch.swift */; };
 		8CF7BF428EA5285C1F647F9F /* DebugAudioInput.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3A233281BE9B881FA11A473A /* DebugAudioInput.swift */; };
 		8D38D0D2D70E82E027B3A98D /* TellKeyboard.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = D03FE648C55AA5A0C5FCEE65 /* TellKeyboard.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		8D55B5CEA68C3FBB2B044860 /* TellTipJarView.swift in Sources */ = {isa = PBXBuildFile; fileRef = EF650138489C7444DA52B6EB /* TellTipJarView.swift */; };
 		8D70C5696500C3BFD117ABBF /* ParakeetUltraDownload.swift in Sources */ = {isa = PBXBuildFile; fileRef = D6B8BE338F25041CA719DBCF /* ParakeetUltraDownload.swift */; };
 		8D797D8E9A2F739CE2CE6618 /* KeyboardKeyPlaneView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0F0F0EE72DD885E1247E7EBE /* KeyboardKeyPlaneView.swift */; };
 		8D92EF10A8E2C07AB25B6DF8 /* TellVoiceLevel.swift in Sources */ = {isa = PBXBuildFile; fileRef = DB17D4E202206AE8B200291C /* TellVoiceLevel.swift */; };
@@ -365,6 +366,7 @@
 		9BF1933E8E82B16D4704ABC8 /* TranslationSessionHost.swift in Sources */ = {isa = PBXBuildFile; fileRef = DC00BB2D366E48E1C8B9A2DD /* TranslationSessionHost.swift */; };
 		9C6E80244960F4BA32D70FA7 /* TellWaveRenderTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 10E0D88A22DDA2A89BA36FD5 /* TellWaveRenderTests.swift */; };
 		9C86E43228C5BEEFFF28FE05 /* TypingJournalLearning.swift in Sources */ = {isa = PBXBuildFile; fileRef = 332E24B1D913C2BC2BC9A6C4 /* TypingJournalLearning.swift */; };
+		9CC94E20D806F5C6C21F48E4 /* TellTipJarStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6DB6A199DCF3B44A15B8AFD9 /* TellTipJarStore.swift */; };
 		9D31AB14295555480E9793F0 /* KeyboardTapFeedbackTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 106A8FDFB766EEF34B9AF155 /* KeyboardTapFeedbackTests.swift */; };
 		9DB47E510046F9B6719584C4 /* SpokenLists.swift in Sources */ = {isa = PBXBuildFile; fileRef = AE2794C135BD8CBB9ADCFA35 /* SpokenLists.swift */; };
 		9DF5A131A2C2EDE34B3B168A /* AppleSpeechTwoLanguage.swift in Sources */ = {isa = PBXBuildFile; fileRef = 23203598F8DC53C080BF9A0B /* AppleSpeechTwoLanguage.swift */; };
@@ -567,12 +569,14 @@
 		F78B0B7726BE44D038575DB6 /* LiveFieldTyping.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7933082B29494B88A8166EDC /* LiveFieldTyping.swift */; };
 		F7DDD6F1B7C1FE972FB1CD47 /* FullKeyboardEngine+SmartSpace.swift in Sources */ = {isa = PBXBuildFile; fileRef = FA0CD3FFBC446886CD344ABF /* FullKeyboardEngine+SmartSpace.swift */; };
 		F8193CFB5261BE4A86FAE53D /* SpokenNumbers.swift in Sources */ = {isa = PBXBuildFile; fileRef = CEC7C56F65B2C2C599DC1803 /* SpokenNumbers.swift */; };
+		F82DEE0B8B05D1A54F34B4CF /* TellTipJar.storekit in Resources */ = {isa = PBXBuildFile; fileRef = 2B485035DB3229B3F0034002 /* TellTipJar.storekit */; };
 		F84B23C5A595941DEADF1317 /* AutocorrectEngine+Vocabulary.swift in Sources */ = {isa = PBXBuildFile; fileRef = A416D91B63FAF9109434ABF1 /* AutocorrectEngine+Vocabulary.swift */; };
 		F8562713AA9B5399311C4B4E /* OneShotInput.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5200F2E104B6ACC8D8124D7E /* OneShotInput.swift */; };
 		F958C2DC7BB5B320BDB9197B /* AutocorrectEngine+Vocabulary.swift in Sources */ = {isa = PBXBuildFile; fileRef = A416D91B63FAF9109434ABF1 /* AutocorrectEngine+Vocabulary.swift */; };
 		FA5F705BEB29F27F95C7A508 /* TellAppScenarioTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7C803939C26B5A89A11D835C /* TellAppScenarioTests.swift */; };
 		FA5FDFE84CAF7F2E87124CB3 /* TypingDecoder.swift in Sources */ = {isa = PBXBuildFile; fileRef = 004DE2D0FAE6A577F3C1CB19 /* TypingDecoder.swift */; };
 		FAB587B07D4241D348864DF7 /* TellSync in Frameworks */ = {isa = PBXBuildFile; productRef = D6E367AF58B725681D01BB74 /* TellSync */; };
+		FB14FF2668EF942F8592BA37 /* TellTipJarTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0CBFDC7460D53831F4044482 /* TellTipJarTests.swift */; };
 		FB7D3574278491690B8F2E4A /* LICENSE-Unicode.txt in Resources */ = {isa = PBXBuildFile; fileRef = 65264C58B21F07A5D7403BB5 /* LICENSE-Unicode.txt */; };
 		FC892AE4947CB66D9A578776 /* DictationStateMachineTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C6FA224C32838242AD85DBAC /* DictationStateMachineTests.swift */; };
 		FCF0569B2387917ECE02B004 /* HexWordsMerge.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6C6E531129D0F99CB67A0EBA /* HexWordsMerge.swift */; };
@@ -682,6 +686,7 @@
 		0A6D9E7A05618BDF9BB44E81 /* OnboardingRealUserFlowTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OnboardingRealUserFlowTests.swift; sourceTree = "<group>"; };
 		0AD046CD7C697FABA683C422 /* HexWordsReviewSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HexWordsReviewSheet.swift; sourceTree = "<group>"; };
 		0BE3DFA3F24891032E88A77D /* KeyboardParakeet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeyboardParakeet.swift; sourceTree = "<group>"; };
+		0CBFDC7460D53831F4044482 /* TellTipJarTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TellTipJarTests.swift; sourceTree = "<group>"; };
 		0DA034776D89FE30CD092996 /* GermanCapitals.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GermanCapitals.swift; sourceTree = "<group>"; };
 		0DED5DCAAED80DF5E98D47CC /* CleanupV2Post.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CleanupV2Post.swift; sourceTree = "<group>"; };
 		0EDF67C661FB04406D2E764C /* FullKeyboardEngine+Keys.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "FullKeyboardEngine+Keys.swift"; sourceTree = "<group>"; };
@@ -732,6 +737,7 @@
 		2A647BA90884345294661435 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
 		2ABA7A7D8F540D266DC629F7 /* KeyboardNumberPad.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeyboardNumberPad.swift; sourceTree = "<group>"; };
 		2B44895A3A34982D130DB577 /* TellSettingsSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TellSettingsSheet.swift; sourceTree = "<group>"; };
+		2B485035DB3229B3F0034002 /* TellTipJar.storekit */ = {isa = PBXFileReference; path = TellTipJar.storekit; sourceTree = "<group>"; };
 		2B7C2D560036C2E854B0EA12 /* WarmAudioPipeTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WarmAudioPipeTests.swift; sourceTree = "<group>"; };
 		2BE0A176778AD8C8D09BC3E5 /* DebugAudioInputTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DebugAudioInputTests.swift; sourceTree = "<group>"; };
 		2D0645B8704C7C4EB2838174 /* DictationController+State.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DictationController+State.swift"; sourceTree = "<group>"; };
@@ -837,6 +843,7 @@
 		6C6E531129D0F99CB67A0EBA /* HexWordsMerge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HexWordsMerge.swift; sourceTree = "<group>"; };
 		6C80C807BBCF6E3241823A66 /* KeyboardClipboard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeyboardClipboard.swift; sourceTree = "<group>"; };
 		6D8DC417BC319BBCB1DAA683 /* CleanupTokenizer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CleanupTokenizer.swift; sourceTree = "<group>"; };
+		6DB6A199DCF3B44A15B8AFD9 /* TellTipJarStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TellTipJarStore.swift; sourceTree = "<group>"; };
 		6E05C6542E5F7B38E3BEEA20 /* TellMeetingControl.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TellMeetingControl.swift; sourceTree = "<group>"; };
 		6E8C983DAA78D509742B0CEC /* KeyboardLanguage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeyboardLanguage.swift; sourceTree = "<group>"; };
 		6E9DDC66C295C7EECF9D38D5 /* TellWordsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TellWordsView.swift; sourceTree = "<group>"; };
@@ -1041,6 +1048,7 @@
 		ED12BB62B0BC7E77349B35D5 /* Localizable.xcstrings */ = {isa = PBXFileReference; lastKnownFileType = text.json.xcstrings; path = Localizable.xcstrings; sourceTree = "<group>"; };
 		EE54624B78A29E267C30FEA7 /* CoreMLCompileGuard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CoreMLCompileGuard.swift; sourceTree = "<group>"; };
 		EED87509459A2AC246AF3FE4 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
+		EF650138489C7444DA52B6EB /* TellTipJarView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TellTipJarView.swift; sourceTree = "<group>"; };
 		EF9662F2B0D4CC617858DD94 /* OnboardingPersonalize.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OnboardingPersonalize.swift; sourceTree = "<group>"; };
 		EFA93991EC055819989876A7 /* TellIntroChecklistTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TellIntroChecklistTests.swift; sourceTree = "<group>"; };
 		EFC6BAA49A2852A50F019691 /* AccentPicker.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AccentPicker.swift; sourceTree = "<group>"; };
@@ -1284,6 +1292,8 @@
 				3EF231A01EC965BC94815A9A /* TellSearchView.swift */,
 				2B44895A3A34982D130DB577 /* TellSettingsSheet.swift */,
 				5663305DD566E3BA0983EAB6 /* TellSyncController.swift */,
+				6DB6A199DCF3B44A15B8AFD9 /* TellTipJarStore.swift */,
+				EF650138489C7444DA52B6EB /* TellTipJarView.swift */,
 				22420BCFB44A97A008321E03 /* TellVerlaufView.swift */,
 				94144A1509E08B0D3BDC1372 /* TellWarmTelemetry.swift */,
 				080B93009DAF844A86234397 /* TellWordFix.swift */,
@@ -1544,6 +1554,8 @@
 				EFA93991EC055819989876A7 /* TellIntroChecklistTests.swift */,
 				DA3BEAD2DBB9C920B9A264E8 /* TellRelayDeleteTests.swift */,
 				716A02B3BDB0E69DA5EB46D0 /* TellSpecCompleteTests.swift */,
+				2B485035DB3229B3F0034002 /* TellTipJar.storekit */,
+				0CBFDC7460D53831F4044482 /* TellTipJarTests.swift */,
 				90FF7108A7E2D7EEA59F87FA /* TellVoiceLevelTests.swift */,
 				10E0D88A22DDA2A89BA36FD5 /* TellWaveRenderTests.swift */,
 				D40A0D19FE96DB0F57F86FC4 /* ThumbOffsetBenchmarkTests.swift */,
@@ -2024,6 +2036,7 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				F82DEE0B8B05D1A54F34B4CF /* TellTipJar.storekit in Resources */,
 				C95036A8BE384945446FBED2 /* cleanup-reconstruct.json in Resources */,
 				13153077E158ED51EAF57E5E /* cleanup-tagger-handwritten.json in Resources */,
 				7379AEE2E90D93D63CBC4C7E /* cleanup-tokenizer.json in Resources */,
@@ -2314,6 +2327,8 @@
 				26829738BADC04FCA31CD2AD /* TellSettingsSheet.swift in Sources */,
 				E26013EBAE9BBB3152C3E568 /* TellSnippets.swift in Sources */,
 				AD26E51A5944A854561C53CC /* TellSyncController.swift in Sources */,
+				9CC94E20D806F5C6C21F48E4 /* TellTipJarStore.swift in Sources */,
+				8D55B5CEA68C3FBB2B044860 /* TellTipJarView.swift in Sources */,
 				C96DD94A4D0F8D26CE5DAEE0 /* TellVerlaufView.swift in Sources */,
 				5180275E578E731DEF48890D /* TellVoiceLevel.swift in Sources */,
 				F2CB4D514B020983C809C651 /* TellVoiceSilk.swift in Sources */,
@@ -2427,6 +2442,7 @@
 				069B4C633DDF038A7C691A8A /* TellIntroChecklistTests.swift in Sources */,
 				B3718EF5F91E9E2135FF3CD9 /* TellRelayDeleteTests.swift in Sources */,
 				39C5A55339BD4D91EA9F02BB /* TellSpecCompleteTests.swift in Sources */,
+				FB14FF2668EF942F8592BA37 /* TellTipJarTests.swift in Sources */,
 				6D55E80FAF3A9CC0460FB68E /* TellVoiceLevelTests.swift in Sources */,
 				9C6E80244960F4BA32D70FA7 /* TellWaveRenderTests.swift in Sources */,
 				0500FB0326E0D870D97CC4FC /* ThumbOffsetBenchmarkTests.swift in Sources */,
@@ -2844,7 +2860,7 @@
 				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
 				CODE_SIGN_STYLE = Automatic;
 				COPY_PHASE_STRIP = NO;
-				CURRENT_PROJECT_VERSION = 47;
+				CURRENT_PROJECT_VERSION = 49;
 				DEAD_CODE_STRIPPING = YES;
 				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
 				ENABLE_NS_ASSERTIONS = NO;
@@ -2859,7 +2875,7 @@
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
 				LOCALIZATION_PREFERS_STRING_CATALOGS = YES;
-				MARKETING_VERSION = 1.0.7;
+				MARKETING_VERSION = 1.0.9;
 				MTL_ENABLE_DEBUG_INFO = NO;
 				MTL_FAST_MATH = YES;
 				PRODUCT_NAME = "$(TARGET_NAME)";
@@ -3095,7 +3111,7 @@
 				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
 				CODE_SIGN_STYLE = Automatic;
 				COPY_PHASE_STRIP = NO;
-				CURRENT_PROJECT_VERSION = 47;
+				CURRENT_PROJECT_VERSION = 49;
 				DEBUG_INFORMATION_FORMAT = dwarf;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
 				ENABLE_TESTABILITY = YES;
@@ -3115,7 +3131,7 @@
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
 				LOCALIZATION_PREFERS_STRING_CATALOGS = YES;
-				MARKETING_VERSION = 1.0.7;
+				MARKETING_VERSION = 1.0.9;
 				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
 				MTL_FAST_MATH = YES;
 				ONLY_ACTIVE_ARCH = YES;

@@ -122,7 +122,7 @@ enum SettingsProof {
             view = AnyView(AdvancedSheet(topic: topic, state: state, settings: state.settings) {})
         }
         let host = NSHostingView(rootView: view.environment(\.controlActiveState, .key))
-        let win = SnapshotWindow(contentRect: CGRect(x: -20_000, y: -20_000, width: SettingsWindowController.width, height: 1_000),
+        let win = SnapshotWindow(contentRect: CGRect(x: -20_000, y: -20_000, width: SettingsWindowController.size.width, height: 1_000),
                                  styleMask: [.titled], backing: .buffered, defer: false)
         win.isReleasedWhenClosed = false
         win.contentView = host

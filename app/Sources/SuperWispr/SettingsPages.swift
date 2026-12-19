@@ -40,12 +40,20 @@ struct GeneralPage: View {
                 TellDivider()
                 ToggleRow(title: "Verlauf speichern", subtitle: "Sonst verwirft Tell Text und Ton nach dem Einfügen.",
                           isOn: Binding(get: { !settings.incognitoMode }, set: { settings.incognitoMode = !$0 }))
-                TellDivider()
+            }
+            TellSection(title: nil) {
                 DeviceSyncRow(sync: sync) { state.deviceSyncPresented = true }
                     .disabled(sync.deviceOnly)
                 if let updater = state.updater, updater.isAvailable {
                     TellDivider()
                     UpdateRow(updater: updater)
+                }
+            }
+            TellSection(title: nil) {
+                TellRow(title: "Tell unterstützen",
+                        subtitle: "Tell ist kostenlos und Open Source. Wenn es dir hilft, spendier gern einen Kaffee.") {
+                    Button("Kaffee spendieren ↗") { NSWorkspace.shared.open(AboutTell.supportURL) }
+                        .buttonStyle(TellSecondaryButtonStyle())
                 }
             }
         }
@@ -77,9 +85,10 @@ struct DictationPage: View {
         }
     }
 
-    /// Nur bei „Automatisch“ oder Ersatz, sonst steht das Mikrofon schon rechts
-    static func micSubtitle(automatic: Bool, fellBack: Bool, active: String) -> String? {
-        automatic || fellBack ? "Gerade: \(active)" : nil
+    private var micSubtitle: String? {
+        if state.inputFellBack || state.inputAvoidedBluetooth != nil { return "Gerade: \(state.micText)" }
+        guard settings.inputDeviceUID.isEmpty else { return nil }
+        return "Gerade: \(state.inputInUse ?? "kein Mikrofon")"
     }
 
     private var cohere: Bool { settings.asrEngine == .cohereNano && state.cohereInstalled }
@@ -102,15 +111,15 @@ struct DictationPage: View {
                     TriggerAssign.assign(t, role: .primary, settings: settings)
                 }
                 TellDivider()
-                TellRow(title: "Mikrofon", subtitle: Self.micSubtitle(automatic: settings.inputDeviceUID.isEmpty, fellBack: state.inputFellBack,
-                                                                      active: state.micText),
+                TellRow(title: "Mikrofon", subtitle: micSubtitle,
                         subtitleColor: state.inputFellBack ? DS.warning : DS.detail, namedControl: true) { microphone }
                 if testsMic {
                     TellDivider()
                     MicLevelRow(meter: state.micMeter, bluetooth: selectedIsBluetooth) { state.onMicTest() }
                 }
-                if cohere {
-                    TellDivider()
+            }
+            if cohere {
+                TellSection(title: nil) {
                     TellRow(title: "Sprache", namedControl: true) {
                         Picker("Sprache", selection: $settings.cohereLanguage) {
                             ForEach(CohereLanguage.allCases) { Text($0.title).tag($0) }
@@ -121,7 +130,8 @@ struct DictationPage: View {
                     ToggleRow(title: "Füllwörter weglassen", subtitle: "Ohne „äh“ und doppelte Wörter.",
                               isOn: Binding(get: { settings.cohereMode == .clean }, set: { settings.cohereMode = $0 ? .clean : .verbatim }))
                 }
-                TellDivider()
+            }
+            TellSection(title: nil) {
                 ToggleRow(title: "Aus meinen Korrekturen lernen", isOn: $settings.autoLearn)
                 TellDivider()
                 ToggleRow(title: "Diktate auch kopieren",
@@ -134,7 +144,7 @@ struct DictationPage: View {
     }
 
     private var microphone: some View {
-        Menu(micName) {
+        Menu(settings.inputDeviceUID.isEmpty ? "Automatisch" : micName) {
             Picker("Mikrofon", selection: $settings.inputDeviceUID) {
                 Text(AppState.micChoiceLabel(automatic: true, active: state.inputInUse)).tag("")
                 ForEach(state.inputDevices) { Text($0.name).tag($0.uid) }
@@ -148,6 +158,7 @@ struct DictationPage: View {
         .fixedSize()
         .accessibilityLabel("Mikrofon")
         .accessibilityValue(micName)
+        .help(micName)
     }
 
     private var missingMic: Bool {
@@ -218,7 +229,7 @@ struct CapturePage: View {
 
     var body: some View {
         TellPage(title: SettingsTab.capture.title) {
-            TellSection(title: nil, footer: "An heißt: kein Abgleich und kein Teilen. KI-Agents sehen von Meetings nur Ausschnitte, die du freigibst, von Videos nichts.") {
+            TellSection(title: nil) {
                 TriggerRecorder(label: "Taste für App-Shots", trigger: settings.triggers.t3Quick?.trigger,
                                 hint: "Ein Bild deines Fensters mit dem, was du dazu sagst.", state: state,
                                 onRecord: { TriggerAssign.assign($0, role: .t3Quick, settings: settings) },
@@ -237,7 +248,8 @@ struct CapturePage: View {
                 TriggerRecorder(label: "Taste für Videos", trigger: settings.triggers.video, state: state,
                                 onRecord: { TriggerAssign.assign($0, role: .video, settings: settings) },
                                 onClear: { settings.triggers.video = nil })
-                TellDivider()
+            }
+            TellSection(title: nil, footer: "An heißt: kein Abgleich und kein Teilen. KI-Agents sehen von Meetings nur Ausschnitte, die du freigibst, von Videos nichts.") {
                 ToggleRow(title: "Neue Videos nur auf diesem Mac",
                           isOn: Binding(get: { settings.clipsDefaultProfile.isLocalOnly },
                                         set: { settings.clipsDefaultProfile = settings.clipsDefaultProfile.local($0) }))

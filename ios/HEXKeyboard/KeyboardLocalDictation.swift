@@ -471,11 +471,18 @@ final class KeyboardLocalDictation {
         }
     }
 
-    private func stopAndListenWhileIdleIfOwned() {
-        if let capture, capture !== Self.sharedCapture || Self.ownership.owner == ownerID {
-            listenWhileIdle(capture)
-            capture.stop()
+    @discardableResult
+    private func stopAndListenWhileIdleIfOwned() -> Bool {
+        guard let capture, capture !== Self.sharedCapture || Self.ownership.owner == ownerID else { return false }
+        let closing = session.job.flatMap { job in
+            job.id == startAudio?.jobID && !job.interrupted ? job.id : nil
         }
+        if let closing {
+            expectWebAudioCloseBeforeStop(jobID: closing, holding: false, interrupted: false)
+        }
+        listenWhileIdle(capture)
+        capture.stop()
+        return closing != nil
     }
 
     /// Detaches the capture web view when this keyboard hides, only if this keyboard still owns
@@ -639,9 +646,9 @@ final class KeyboardLocalDictation {
             state.resources.discard()
         }
         endCaptureOwnership()
-        stopAndListenWhileIdleIfOwned()
+        let closing = stopAndListenWhileIdleIfOwned()
         setSession(.idle)
-        releaseAudioSession(captureID: armed.job.id, reason: "discarded")
+        releaseAudioSession(captureID: armed.job.id, waitForWebAudioClose: closing, reason: "discarded")
         KeyboardProbeLog.shared.write("touch-down capture discarded after \(Int((Date().timeIntervalSince1970 - startedAt) * 1000)) ms (\(reason))")
     }
 
@@ -699,6 +706,22 @@ final class KeyboardLocalDictation {
         let jobID = UUID().uuidString
         let requestedAt = Date()
         let requestedTime = requestedAt.timeIntervalSince1970
+        let timeline = CaptureTimeline(
+            pressedAt: min(pressedAt ?? requestedTime, requestedTime),
+            requestedAt: requestedTime
+        )
+        let holdingMicrophone = KeyboardMicHold.secondsLeft(until: micHeldUntil, now: requestedTime) != nil
+        activeAudioCaptureID = jobID
+        let capture = acquireCaptureForStart(in: host)
+        capture.bindCapture { [weak self] event in
+            self?.handle(event, jobID: jobID, requestedAt: requestedAt)
+        }
+        // The page hops back to this actor and checks the job ID. Start the route
+        // lookup while this turn builds the job and its document-specific speech hints.
+        startAudioSession(
+            for: jobID, capture: capture, microphone: microphone, pressed: timeline.pressedAt,
+            holdingMicrophone: holdingMicrophone, armed: armed, appAllowed: appAllowed
+        )
         let preferences = jobPreferences(style: Self.bridge.style, now: requestedTime)
         let speechHints = AppleSpeechContext.contextualStrings(
             contextBeforeInput: contextBeforeInput(),
@@ -711,28 +734,40 @@ final class KeyboardLocalDictation {
             speechHints: speechHints,
             recordedAt: requestedTime
         )
-        let timeline = CaptureTimeline(
-            pressedAt: min(pressedAt ?? requestedTime, requestedTime),
-            requestedAt: requestedTime
-        )
         let state = CapturingState(
             job: job,
             requestedAt: requestedTime,
             watch: KeyboardCaptureWatch(startedAt: requestedTime),
             resources: .awaitingAudioSession(timeline: timeline)
         )
-        let holdingMicrophone = KeyboardMicHold.secondsLeft(until: micHeldUntil, now: requestedTime) != nil
         setSession(armed ? .armed(.capturing(state)) : .active(state))
-        activeAudioCaptureID = jobID
-        let capture = acquireCaptureForStart(in: host)
-        capture.bindCapture { [weak self] event in
-            self?.handle(event, jobID: jobID, requestedAt: requestedAt)
+        // Prepare Apple's live analyzer as soon as the key is down, in parallel to the audio
+        // session and WebKit's getUserMedia: `.started` later only hands the 16 kHz chunks to
+        // an analyzer that is already warming or running. Build 44: after the audio queue's
+        // work is queued, so the microphone's start never waits for the analyzer's setup.
+        // `.started` arrives on a later main-queue turn, so the prewarm is always installed first.
+        if let prewarmed = KeyboardLiveDictation.start(
+            sampleRate: KeyboardStreamingResampler.targetSampleRate,
+            text: liveText,
+            hints: speechHints
+        ) {
+            livePrewarm.install(prewarmed, for: jobID)
+            log.write("live: prewarm started at touch-down \(KeyboardProbeLog.memory())")
         }
-        // The audio session's calls AND `TellAudioSessionOwner` mutations all run serialized on
-        // `audioSessionQueue` (Oracle 2nd Audit P1.2): an expiring fallback timeout from Capture A
-        // and a new `beginCapture` from Capture B NEVER interleave between decision and side effect!
+        return jobID
+    }
+
+    private func startAudioSession(
+        for jobID: String,
+        capture: KeyboardWebCapture,
+        microphone: MicrophoneChoice,
+        pressed: TimeInterval,
+        holdingMicrophone: Bool,
+        armed: Bool,
+        appAllowed: Bool
+    ) {
+        let log = KeyboardProbeLog.shared
         let label = armed ? ", touch-down" : ""
-        let pressed = timeline.pressedAt
         Self.audioSessionQueue.async { [weak self, weak capture] in
             @Sendable func since() -> Int { Int(((Date().timeIntervalSince1970 - pressed) * 1000).rounded()) }
             let queued = since()
@@ -756,7 +791,6 @@ final class KeyboardLocalDictation {
             let startPage: @Sendable () -> Void = {
                 DispatchQueue.main.async {
                     MainActor.assumeIsolated {
-                        self?.startAudio = (jobID, startedOverOtherAudio, bluetooth)
                         guard let self, let capture, self.capture === capture,
                               self.advanceFromAudioSession(jobID: jobID) else {
                             // The job went meanwhile: hand the player back on the serial audio queue,
@@ -770,6 +804,7 @@ final class KeyboardLocalDictation {
                             }
                             return
                         }
+                        self.startAudio = (jobID, startedOverOtherAudio, bluetooth)
                         KeyboardProbeLog.shared.write("cold start page +\(since())")
                         // Without a name to ask for, every choice but Bluetooth asks for the iPhone's own.
                         capture.start(
@@ -780,23 +815,23 @@ final class KeyboardLocalDictation {
                     }
                 }
             }
-            // Over music the page starts while the player fades (`TellAudio.pageDelay`): iOS holds
-            // WebKit's microphone until our activation is done, so the player still gets shouldResume.
-            // Failure to take focus must never prevent a recording.
-            if otherAudio {
-                DispatchQueue.global(qos: .userInitiated).asyncAfter(
-                    deadline: .now() + TellAudio.pageDelay, execute: startPage
-                )
-            }
+            // A slow category change must not let WebKit interrupt the player first.
+            // Start the overlap timer only once the playback category is in place.
+            var pageScheduled = false
             var musicState: TellAudio.MusicState = .none
             do {
-                musicState = try TellAudio.musicStateIfNeeded(session, otherAudio: otherAudio)
+                musicState = try TellAudio.musicStateIfNeeded(session, otherAudio: otherAudio) {
+                    pageScheduled = true
+                    DispatchQueue.global(qos: .userInitiated).asyncAfter(
+                        deadline: .now() + TellAudio.pageDelay, execute: startPage
+                    )
+                }
             } catch {
                 log.write("playback activation failed: \(Self.describe(error))")
             }
             let active = since()
             TellAudioSessionOwner.shared.beginCapture(captureID: jobID, musicState: musicState)
-            if !otherAudio { startPage() }
+            if !pageScheduled { startPage() }
             // Timings only, from touch-down, so the probe log shows where a cold start spends its time.
             let musicLabel = otherAudio ? "over music" : (inheritedOtherAudio ? "inherited music" : "quiet")
             log.write("cold start \(musicLabel): queue +\(queued) read +\(read) active +\(active)")
@@ -804,20 +839,6 @@ final class KeyboardLocalDictation {
             log.write("start(web\(label)): mic=\(Self.describe(AVAudioApplication.shared.recordPermission)) app=\(appAllowed ? "granted" : "no") speech=\(Self.describe(SFSpeechRecognizer.authorizationStatus())) \(KeyboardProbeLog.memory())")
             log.write("\(route.line("before")) otherAudio=\(otherAudio)\(playing != otherAudio ? " (held microphone's own audio)" : "")")
         }
-        // Prepare Apple's live analyzer as soon as the key is down, in parallel to the audio
-        // session and WebKit's getUserMedia: `.started` later only hands the 16 kHz chunks to
-        // an analyzer that is already warming or running. Build 44: after the audio queue's
-        // work is queued, so the microphone's start never waits for the analyzer's setup.
-        // `.started` arrives on a later main-queue turn, so the prewarm is always installed first.
-        if let prewarmed = KeyboardLiveDictation.start(
-            sampleRate: KeyboardStreamingResampler.targetSampleRate,
-            text: liveText,
-            hints: speechHints
-        ) {
-            livePrewarm.install(prewarmed, for: jobID)
-            log.write("live: prewarm started at touch-down \(KeyboardProbeLog.memory())")
-        }
-        return jobID
     }
 
     /// The job's preferences: warmed after the keyboard's first frame (`warmJobInputs`), or
@@ -867,14 +888,11 @@ final class KeyboardLocalDictation {
         }
     }
 
-    /// Sets `awaitingWebClose` in `TellAudioSessionOwner` before the WebKit stop command goes
-    /// out, so a fast `.audioClosed` can never be lost and fall through to the 450 ms timeout.
+    /// Queue after activation and before the page can enqueue its close, even on a quick cancel.
     private func expectWebAudioCloseBeforeStop(jobID: String, holding: Bool, interrupted: Bool) {
         guard !holding, !interrupted else { return }
-        let action = TellAudioSessionOwner.shared.beginWebAudioClose(captureID: jobID, reason: "stopped")
-        guard case .awaitWebClose = action else { return }
-        Self.audioSessionQueue.async {
-            Self.performAudioReleaseActionOnQueue(action)
+        Self.dispatchAudioReleaseOnQueue {
+            TellAudioSessionOwner.shared.beginWebAudioClose(captureID: jobID, reason: "stopped")
         }
     }
 
@@ -892,7 +910,9 @@ final class KeyboardLocalDictation {
         if !waitForWebAudioClose, targetID == activeAudioCaptureID {
             activeAudioCaptureID = nil
         }
-        Self.dispatchAudioReleaseOnQueue(logRouteWhenNoOp: true) {
+        // A duplicate stop can race the page's close. Reading the route here blocks
+        // that close on the same queue for the duration of WebKit's deactivation.
+        Self.dispatchAudioReleaseOnQueue(logRouteWhenNoOp: !waitForWebAudioClose) {
             TellAudioSessionOwner.shared.requestRelease(
                 captureID: targetID,
                 waitForWebClose: waitForWebAudioClose,
@@ -942,29 +962,31 @@ final class KeyboardLocalDictation {
         case .releaseNow(let captureID, let reason):
             let session = AVAudioSession.sharedInstance()
             let log = KeyboardProbeLog.shared
+            var needsRetry = true
             do {
                 switch try TellAudio.release(session, musicState: .interruptedByUs) {
                 case .askedToResume:
+                    needsRetry = false
                     log.write("asked the audio the capture interrupted to resume (\(reason))")
                 case .nothing:
                     log.write("other audio already playing at release (\(reason))")
-                    // WebKit's media process can linger just past .audioClosed: retry once on
-                    // the serial audio queue, fenced by the owner so a new capture cancels it.
-                    if allowRetry {
-                        audioSessionQueue.asyncAfter(deadline: .now() + TellAudio.releaseRetryDelay) {
-                            let retryAction = TellAudioSessionOwner.shared.retryRelease(
-                                captureID: captureID,
-                                reason: "\(reason)-retry"
-                            )
-                            performAudioReleaseActionOnQueue(retryAction, allowRetry: false)
-                        }
-                    }
                 }
             } catch {
                 let ns = error as NSError
                 log.write("handing interrupted audio back failed (\(reason)): \(ns.domain) \(ns.code)")
             }
-            log.write("\(TellAudioRoute.current(session).line("after")) otherAudio=\(session.isOtherAudioPlaying)")
+            if needsRetry, allowRetry, TellAudioSessionOwner.shared.deferRelease(captureID: captureID) {
+                let delay = session.isOtherAudioPlaying ? TellAudio.releaseRetryDelay : 0
+                audioSessionQueue.asyncAfter(deadline: .now() + delay) {
+                    let retry = TellAudioSessionOwner.shared.retryRelease(
+                        captureID: captureID, reason: "\(reason)-retry"
+                    )
+                    performAudioReleaseActionOnQueue(retry, allowRetry: false)
+                }
+            }
+            if !needsRetry || !allowRetry {
+                log.write("\(TellAudioRoute.current(session).line("after")) otherAudio=\(session.isOtherAudioPlaying)")
+            }
         }
     }
 
@@ -1199,9 +1221,9 @@ final class KeyboardLocalDictation {
             break
         }
         endCaptureOwnership()
-        stopAndListenWhileIdleIfOwned()
+        let closing = stopAndListenWhileIdleIfOwned()
         setSession(.idle)
-        releaseAudioSession(captureID: captureID, reason: "cancelled")
+        releaseAudioSession(captureID: captureID, waitForWebAudioClose: closing, reason: "cancelled")
         KeyboardProbeLog.shared.write("cancelled")
     }
 
@@ -1228,6 +1250,7 @@ final class KeyboardLocalDictation {
                     : nil
                 if let refusal {
                     KeyboardProbeLog.shared.write("microphone not held: \(refusal)")
+                    expectWebAudioCloseBeforeStop(jobID: jobID, holding: false, interrupted: interrupted)
                     capture?.stop(holdingFor: 0)
                     return
                 }
@@ -1312,8 +1335,8 @@ final class KeyboardLocalDictation {
         if case .active(var state) = session {
             state.resources.discard()
         }
-        stopAndListenWhileIdleIfOwned()
-        endQuietly(reason)
+        let closing = stopAndListenWhileIdleIfOwned()
+        endQuietly(reason, waitForWebAudioClose: closing)
     }
 
     /// Type as I speak's words were sent: the dictation so far is over and the same capture goes

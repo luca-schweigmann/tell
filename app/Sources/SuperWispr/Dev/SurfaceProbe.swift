@@ -29,6 +29,13 @@ enum SurfaceProbe {
         win.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
         win.contentView = host
         defer { win.close() }
+        return nodes(in: win) {
+            readsImage ? SettingsRenderer.png(of: host.superview ?? host) : nil
+        }
+    }
+
+    private static func nodes(in win: NSWindow, image: () -> Data?) -> [Node] {
+        guard let host = win.contentView else { return [] }
         for _ in 0..<3 {
             RunLoop.main.run(until: Date().addingTimeInterval(0.15))
             host.layoutSubtreeIfNeeded()
@@ -36,6 +43,15 @@ enum SurfaceProbe {
         // SwiftUI legt die Knoten erst auf Anfrage an: einmal fragen, Lauf drehen lassen, dann lesen
         _ = host.accessibilityChildren()
         for _ in 0..<2 { RunLoop.main.run(until: Date().addingTimeInterval(0.15)); _ = host.accessibilityChildren() }
+        var out = accessibilityNodes(in: host)
+        // sichtbarer Text: Bild in 2× wie auf Retina, lokal erkannt (Vision, ohne Netz)
+        if let png = image() {
+            out += ocr(png).map { Node(role: "OCR", text: $0) }
+        }
+        return out
+    }
+
+    private static func accessibilityNodes(in host: NSView) -> [Node] {
         var out: [Node] = []
         var seen = Set<ObjectIdentifier>()
         /// Getter der Bedienungshilfen (NSView, NSAccessibilityElement und SwiftUIs eigene Knoten) per Selektor
@@ -45,6 +61,7 @@ enum SurfaceProbe {
         func walk(_ any: Any, depth: Int) {
             guard depth < 40, let o = any as? NSObject, seen.insert(ObjectIdentifier(o)).inserted else { return }
             let role = (get(o, "accessibilityRole") as? String) ?? ""
+            guard role != "AXScrollBar" else { return }
             var parts = ["accessibilityTitle", "accessibilityLabel", "accessibilityValue", "accessibilityValueDescription"]
                 .compactMap { get(o, $0) as? String }.filter { !$0.isEmpty }
             // ältere Attribut-API (so liest VoiceOver Symbol-Knöpfe und Menüs)
@@ -63,10 +80,6 @@ enum SurfaceProbe {
             for c in kids { walk(c, depth: depth + 1) }
         }
         walk(host, depth: 0)
-        // sichtbarer Text: Bild in 2× wie auf Retina, lokal erkannt (Vision, ohne Netz)
-        if readsImage, let png = SettingsRenderer.png(of: win.contentView?.superview ?? host) {
-            out += ocr(png).map { Node(role: "OCR", text: $0) }
-        }
         return out
     }
 
@@ -88,18 +101,14 @@ enum SurfaceProbe {
         NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
         var out: [String: [Node]] = [:]
         out["sidebar"] = surface(MainSidebar(state: SettingsRenderer.sampleState()), size: CGSize(width: DS.sidebarWidth, height: 600))
-        let tabsState = SettingsRenderer.sampleState()
-        let toolbar = SettingsToolbar(state: tabsState)
-        out["settings-toolbar"] = toolbar.toolbarDefaultItemIdentifiers(toolbar.toolbar).compactMap { id in
-            toolbar.toolbar(toolbar.toolbar, itemForItemIdentifier: id, willBeInsertedIntoToolbar: false)
-        }.map { Node(role: "AXToolbarItem", text: "\($0.label) | \($0.image == nil ? "ohne Symbol" : "Symbol")") }
-            + [toolbar.feedbackButton].map { Node(role: "AXButton", text: "\($0.toolTip ?? "") | \($0.image == nil ? "ohne Symbol" : "Symbol")") }
         for tab in SettingsTab.allCases {
-            let st = SettingsRenderer.sampleState()
-            st.settingsTab = tab
-            // ganze Seite in der Größe des echten Fensters (SwiftUI meldet nur gezeichnete Zeilen)
-            out["settings-\(tab.rawValue)"] = surface(SettingsRootView(state: st, settings: st.settings),
-                                                       size: CGSize(width: SettingsWindowController.width, height: SettingsRenderer.settingsHeight(st)))
+            let state = SettingsRenderer.sampleState()
+            state.settingsTab = tab
+            let window = SettingsRenderer.settingsWindow(state: state, size: SettingsWindowController.size, dark: false)
+            defer { window.close() }
+            out["settings-\(tab.rawValue)"] = nodes(in: window) { SettingsRenderer.settingsImage(window) }
+            let items = window.toolbar?.items.compactMap(\.view) ?? []
+            out["settings-toolbar-\(tab.rawValue)"] = items.flatMap { accessibilityNodes(in: $0) }
         }
         for topic in AdvancedTopic.allCases {
             let st = SettingsRenderer.sampleState()

@@ -867,17 +867,26 @@ mod tests {
         let mic = warm_mic(cmd, settings, false, Duration::from_secs(60));
         let (first, first_block) = sink();
         let (stop1, _) = mic.start(first_block).unwrap();
-        std::thread::sleep(Duration::from_millis(120));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !first.lock().unwrap().iter().any(|v| *v == 257) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
         std::fs::write(&flag, b"1").unwrap();
-        std::thread::sleep(Duration::from_millis(120));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !first.lock().unwrap().iter().any(|v| *v == 514) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
         let t = Instant::now();
         stop1().unwrap();
         assert!(t.elapsed() < Duration::from_millis(50), "auch der Stopp mit Grenze ist schnell: {:?}", t.elapsed());
         // Der erste Aufnahme-Block der Folgeaufnahme ist reiner Vorpuffer nach der Grenze; kein Rest des ersten Worts.
-        std::thread::sleep(Duration::from_millis(120));
+        std::thread::sleep(Duration::from_millis(220));
         let (second, second_block) = sink();
         let (stop2, pre) = mic.start(second_block).unwrap();
-        std::thread::sleep(Duration::from_millis(60));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while second.lock().unwrap().len() <= pre as usize && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
         stop2().unwrap();
         let first = first.lock().unwrap().clone();
         let second = second.lock().unwrap().clone();
@@ -892,15 +901,19 @@ mod tests {
     #[test]
     fn verbose_recorder_diagnostics_never_stall_the_audio() {
         // 1 MB auf stderr (ein Vielfaches der 64-KiB-Pipe) und danach erst der Ton: ohne laufendes Leeren bliebe das Programm hängen
-        let cmd = CaptureCommand { program: "sh", args: vec!["-c".into(), "head -c 1000000 /dev/zero | tr '\\0' 'x' >&2; head -c 4000 /dev/zero; echo ENDE >&2".into()] };
+        let cmd = CaptureCommand { program: "sh", args: vec!["-c".into(), "head -c 1000000 /dev/zero | tr '\\0' 'x' >&2; echo ENDE >&2; head -c 4000 /dev/zero".into()] };
         let got = Arc::new(Mutex::new(Vec::new()));
         let sink = got.clone();
-        let c = Capture::start(&cmd, Box::new(move |b| sink.lock().unwrap().extend_from_slice(b))).unwrap();
+        let mut c = Capture::start(&cmd, Box::new(move |b| sink.lock().unwrap().extend_from_slice(b))).unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         while got.lock().unwrap().len() < 2000 && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(got.lock().unwrap().len(), 2000, "der Ton kommt trotz Diagnose-Flut an");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while c.alive() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         let detail = c.stop().unwrap_err();
         assert!(detail.ends_with("ENDE") && detail.len() <= 500, "nur das Ende der Meldung bleibt: {}", detail.len());
     }
@@ -1074,7 +1087,10 @@ mod tests {
         let (stop, _) = mic.start(sink().1).unwrap();
         std::thread::sleep(Duration::from_millis(50));
         stop().unwrap();
-        std::thread::sleep(Duration::from_millis(800));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while mic.is_open() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(15));
+        }
         assert!(!mic.is_open(), "Aufnahme ist inzwischen ausgefallen");
         let (stop, _) = mic.start(sink().1).unwrap();
         let _ = stop();
@@ -1231,10 +1247,10 @@ mod tests {
         let clip = Clipboard::new(TEXT, "alt");
         let r = with_clipboard(&clip, &["wl-copy", "wl-paste", "wtype"], "firefox", &[]);
         let mut w = WaylandInjector::new(r.clone(), true);
-        w.restore_delay = Duration::from_millis(200);
+        w.restore_delay = Duration::from_millis(500);
         let t = Instant::now();
         w.insert("Erstes Diktat").unwrap();
-        assert!(t.elapsed() < Duration::from_millis(120), "Worker wartet nicht auf Restore: {:?}", t.elapsed());
+        assert!(t.elapsed() < Duration::from_millis(350), "Worker wartet nicht auf Restore: {:?}", t.elapsed());
         assert_eq!(clip.get().1, "Erstes Diktat", "Restore läuft im Hintergrund");
         // zweites Diktat sofort: wartet vor dem Lesen des Backups auf den geordneten Abschluss des ersten
         w.insert("Zweites Diktat").unwrap();

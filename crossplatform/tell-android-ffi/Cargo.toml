@@ -1,0 +1,37 @@
+[package]
+name = "tell-android-ffi"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+tell-core = { path = "../tell-core-rs" }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+aes-gcm = "0.10"
+base64 = "0.22"
+bip39 = { version = "2", default-features = false, features = ["zeroize"] }
+getrandom = "0.4"
+hkdf = "0.12"
+sha2 = "0.10"
+unicode-normalization = "0.1"
+url = "2"
+zeroize = "1"
+
+[target.'cfg(target_os = "android")'.dependencies]
+tell-core = { path = "../tell-core-rs", features = ["sherpa"] }
+jni = "0.21.1"
+
+[dev-dependencies]
+tempfile = "3"
+
+[target.'cfg(not(target_os = "android"))'.dev-dependencies]
+tell-win = { path = "../windows" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

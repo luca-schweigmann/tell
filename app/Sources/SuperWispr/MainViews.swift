@@ -103,7 +103,8 @@ struct MainRootView: View {
                 if let section = $0 { state.section = section }
             })) {
                 ForEach(MainSection.primary) { section in
-                    SidebarSectionLabel(section: section, selected: state.section == section).tag(section)
+                    SidebarSectionLabel(title: section.title, symbol: section.symbol, selected: state.section == section)
+                        .tag(section)
                 }
             }
             .listStyle(.sidebar)
@@ -281,19 +282,24 @@ struct SidebarItem: View {
 /// `Label(_, systemImage:)` überlässt die Farbe der Sidebar-Liste; die zeichnete die vier Symbole schwarz,
 /// im Dunkelmodus also fast unsichtbar auf Anthrazit. `.listItemTint(.monochrome)` allein ändert daran nichts.
 struct SidebarSectionLabel: View {
-    let section: MainSection
+    let title: String
+    let symbol: String
     let selected: Bool
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.controlActiveState) private var activeState
 
-    /// Symbolfarbe: ausgewählt wie der Titel, sonst die leise Detailfarbe der Einstellungen-Zeile
-    static func symbolStyle(selected: Bool) -> Color { selected ? Color.primary : DS.detail }
+    /// Auf der grauen, inaktiven Auswahl bleibt die Beschriftung im Hellmodus dunkel.
+    private var labelColor: Color {
+        colorScheme == .light && activeState == .key ? .primary : Color(nsColor: .labelColor)
+    }
 
     var body: some View {
         Label {
-            Text(section.title)
+            Text(title).foregroundStyle(labelColor)
         } icon: {
-            Image(systemName: section.symbol)
+            Image(systemName: symbol)
                 .symbolRenderingMode(.monochrome)
-                .foregroundStyle(Self.symbolStyle(selected: selected))
+                .foregroundStyle(selected ? labelColor : DS.detail)
         }
     }
 }
@@ -381,7 +387,6 @@ struct TellPage<Content: View>: View {
 
     /// Im Einstellungsfenster steht der Titel in der Fensterleiste (Apple-Stil), der Inhalt beginnt direkt
     @Environment(\.inSettingsWindow) private var inSettingsWindow
-    @Environment(\.settingsWindowState) private var settingsWindowState
 
     var body: some View {
         VStack(spacing: 0) {
@@ -395,7 +400,6 @@ struct TellPage<Content: View>: View {
                     .padding(.top, inSettingsWindow ? 20 : 2)
                     .padding(.bottom, 20)
                     .frame(maxWidth: .infinity)
-                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { settingsWindowState?.settingsPageHeight = $0 }
             }
         }
     }
@@ -437,7 +441,7 @@ struct CohereRows: View {
             if !installed { return "Neues Modell fehlt. Die bisherige Erkennung läuft." }
             return failed ? "Neues Modell nicht bereit. Die bisherige Erkennung läuft." : "Bisherige Erkennung läuft, bis das neue Modell geladen ist."
         }
-        guard let active else {
+        guard active != nil else {
             if failed { return "Neues Modell nicht bereit. Keine Erkennung bereit." }
             return installed ? "Neues Modell ist noch nicht bereit." : "Neues Modell fehlt. Keine Erkennung bereit."
         }
@@ -827,8 +831,6 @@ extension EnvironmentValues {
     @Entry var showHitboxes = false
     /// Ansicht steht im ⌘,-Einstellungsfenster (Titel in der Fensterleiste statt im Inhalt)
     @Entry var inSettingsWindow = false
-    /// Bekommt die Höhe des Seiteninhalts, danach richtet sich das Einstellungsfenster
-    @Entry var settingsWindowState: AppState?
 }
 
 /// Schalter-Zeile, bei der die ganze Zeile klickt (nicht nur der kleine Schalter rechts).
@@ -848,9 +850,7 @@ struct ToggleRow: View {
                 Spacer(minLength: 8)
                 TellSwitch(isOn: isOn)
             }
-            .padding(.horizontal, DS.rowInset)
-            .padding(.vertical, 7)
-            .frame(maxWidth: .infinity, minHeight: DS.rowMinHeight, alignment: .leading)
+            .modifier(TellRowLayout())
             .background(showHitboxes ? Color.accentColor.opacity(0.20) : (hover ? DS.rowHover : Color.clear))
             .contentShape(Rectangle())
         }

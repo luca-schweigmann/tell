@@ -48,7 +48,7 @@ final class AgentSettings: ObservableObject {
         let privacy = AgentPrivacyStore().load()
         deviceOnly = privacy.deviceOnly
         let keys = privacy.selectedDictations ?? []
-        let shots = keys.filter(Self.isAppShot).count
+        let shots = keys.count { Self.isAppShot($0, policy: privacy) }
         singles = Singles(dictations: keys.count - shots,
                           meetings: Set(AgentShareStore().all().filter(\.isActive).map(\.meetingID)).union(privacy.excerptMeetings).count,
                           appShots: shots, videos: privacy.clips.count)
@@ -100,7 +100,10 @@ final class AgentSettings: ObservableObject {
 
     /// Verlaufs-ID eines App-Shots (ältere stehen nur im Verlauf selbst)
     nonisolated static func isAppShot(_ key: String) -> Bool {
-        let policy = AgentPrivacyStore().load()
+        isAppShot(key, policy: AgentPrivacyStore().load())
+    }
+
+    nonisolated private static func isAppShot(_ key: String, policy: AgentPrivacy) -> Bool {
         guard let id = key.split(separator: "-").first.flatMap({ Int($0) }) else { return false }
         if let ts = policy.appShots[id], AgentPrivacy.historyID(id, ts) == key { return true }
         return DictationHistory.shared.row(id: id)?.mode == "appshot"

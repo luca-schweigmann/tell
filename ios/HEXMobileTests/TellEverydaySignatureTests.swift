@@ -9,7 +9,7 @@ final class TellEverydaySignatureTests: XCTestCase {
         let live = TellVoiceSilk.frameInterval(live: true, calm: false)
         let calm = TellVoiceSilk.frameInterval(live: true, calm: true)
         let resting = TellVoiceSilk.frameInterval(live: false, calm: false)
-        XCTAssertEqual(1 / live, 30, accuracy: 0.001)
+        XCTAssertEqual(1 / live, 60, accuracy: 0.001)
         XCTAssertEqual(1 / calm, 20, accuracy: 0.001)
         XCTAssertEqual(1 / resting, 15, accuracy: 0.001)
         XCTAssertEqual(TellVoiceSilk.frameInterval(live: false, calm: true), resting)

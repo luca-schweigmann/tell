@@ -20,7 +20,7 @@ enum VariantsRenderer {
         ok = ok && c
         ok = motion(to: dir.appendingPathComponent("pill-popin-motion.mp4")) && ok
         ok = HUDRenderer.run(outPath: dir.appendingPathComponent("hud-sheet.png").path) == 0 && ok
-        let w = SettingsRenderer.windowSize
+        let w = SettingsWindowController.size
         ok = SettingsRenderer.render([
             .init(name: "settings-light", section: .history, size: w, dark: false, settingsTab: .general),
             .init(name: "settings-dark", section: .history, size: w, dark: true, settingsTab: .general),

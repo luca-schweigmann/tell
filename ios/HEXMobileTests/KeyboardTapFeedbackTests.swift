@@ -4,9 +4,7 @@ import UIKit
 import XCTest
 @testable import Tell
 
-/// Build 44: a Hex key tap shows its recording capsule in the tap's own frame, the wave
-/// breathes from its first `.starting` frame, and the start's disk reads are warmed before
-/// the touch-down.
+/// The keyboard acknowledges the tap synchronously. Only captured audio may move its meter.
 @MainActor
 final class KeyboardTapFeedbackTests: XCTestCase {
     private func makeKeyboard() -> (KeyboardViewModel, FullKeyboardView) {
@@ -53,22 +51,55 @@ final class KeyboardTapFeedbackTests: XCTestCase {
         XCTAssertEqual(wave.startingMix, 1, "no blend up from a flat line")
     }
 
-    func testStartingBreathNeverDipsBelowTheRestingSilhouetteAndMoves() {
-        for isStrip in [true, false] {
-            let rest: Float = isStrip ? 0.20 : 0.30 // centre (bell 1) at rest
-            var levels: [Float] = []
-            // One breath takes about two seconds (3.1 rad/s): sample a whole one.
-            for frame in 0..<120 {
-                levels.append(TellVoiceWaveView.startingBreath(time: Float(frame) / 60, bell: 1, u: 0, isStrip: isStrip, reduceMotion: false))
+    func testStartingIsStillThroughTwoSecondsAndCannotReuseTheLastDictation() throws {
+        for style in TellVoiceWaveStyle.allCases {
+            for reduced in [false, true] {
+                let wave = TellVoiceWaveView(style: style)
+                defer { wave.tearDown() }
+                wave.frame = CGRect(x: 0, y: 0, width: 156, height: 44)
+                wave.reduceMotion = reduced
+                let renderer = UIGraphicsImageRenderer(bounds: wave.bounds)
+                func frame() throws -> Data {
+                    wave.layer.displayIfNeeded()
+                    let image = renderer.image { wave.layer.render(in: $0.cgContext) }
+                    return try XCTUnwrap(image.pngData())
+                }
+                wave.phase = .starting
+                let first = try frame()
+                XCTAssertEqual(wave.debugPose.opacity, 1)
+                for tick in 1...120 {
+                    wave.debugStep(dt: 1 / 60, loudnessDB: -8)
+                    if tick.isMultiple(of: 20) { XCTAssertEqual(try frame(), first) }
+                }
+                XCTAssertEqual(wave.debugVoiceEnvelope, 0)
+                XCTAssertEqual(wave.debugTallestBar, 0)
+                wave.phase = .recording
+                for _ in 0..<14 { wave.debugStep(dt: 1 / 60, loudnessDB: -18) }
+                XCTAssertGreaterThan(wave.debugVoiceEnvelope, 0.4)
+                XCTAssertNotEqual(try frame(), first)
+                wave.phase = .starting
+                XCTAssertEqual(wave.debugVoiceEnvelope, 0)
+                XCTAssertEqual(try frame(), first, "A quick second tap cannot display the last take")
             }
-            XCTAssertGreaterThanOrEqual(levels.min() ?? 0, rest, "starting is never flatter than idle")
-            XCTAssertGreaterThan((levels.max() ?? 0) - (levels.min() ?? 0), 0.12, "it visibly breathes")
-            let still = (0..<120).map {
-                TellVoiceWaveView.startingBreath(time: Float($0) / 60, bell: 1, u: 0, isStrip: isStrip, reduceMotion: true)
-            }
-            XCTAssertEqual(Set(still).count, 1, "Reduce Motion holds still")
-            XCTAssertGreaterThan(still[0], rest)
         }
+    }
+
+    func testVisibleStartingWaveDoesNotRunTheDisplayLink() {
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 200, height: 54))
+        let wave = TellVoiceWaveView()
+        defer {
+            wave.tearDown()
+            window.isHidden = true
+        }
+        window.isHidden = false
+        window.addSubview(wave)
+        wave.frame = window.bounds
+        wave.phase = .starting
+        XCTAssertTrue(wave.debugIsPaused)
+        wave.phase = .recording
+        XCTAssertFalse(wave.debugIsPaused)
+        wave.phase = .starting
+        XCTAssertTrue(wave.debugIsPaused)
     }
 
     // MARK: Prewarm order

@@ -1,6 +1,6 @@
 [package]
 name = "tell-win"
-version = "0.5.0"
+version = "0.5.1"
 edition = "2021"
 description = "Tell für Windows 10/11 (x64): Tray, Pille, Hotkey, WASAPI, SendInput und Velopack-Updates auf dem Rust-Kern tell-core-rs"
 publish = false

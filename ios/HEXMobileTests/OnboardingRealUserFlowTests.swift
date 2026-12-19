@@ -93,6 +93,27 @@ final class OnboardingRealUserFlowTests: XCTestCase {
         XCTAssertFalse(KeyboardExtensionProbe.isExtension(className: ""))
     }
 
+    func testSetupActionsAndHintsStayShortInBothLanguages() throws {
+        let actions = [
+            OnboardingCopy.tryOnKeyboardKey, OnboardingCopy.openSettingsKey,
+            OnboardingCopy.openKeyboardsStepKey, OnboardingCopy.turnOnTellStepKey,
+            OnboardingCopy.allowFullAccessKey, OnboardingCopy.continueToTryKey,
+        ]
+        let hints = [
+            OnboardingCopy.speakSubcopyKey, OnboardingCopy.fullAccessTrustKey,
+            OnboardingCopy.practiceHintKey, OnboardingCopy.tellActiveAllowAccessKey,
+            OnboardingCopy.keyboardsMissingBodyKey, OnboardingCopy.micDeniedBodyKey,
+        ]
+        for key in actions + hints {
+            let german = try XCTUnwrap(OnboardingCopy.expectedGermanCopy[key])
+            for text in [key, german] {
+                XCTAssertLessThanOrEqual(text.count, actions.contains(key) ? 32 : 80, text)
+                XCTAssertFalse(text.contains("\n"), text)
+                XCTAssertTrue(text.allSatisfy { !"①②③".contains($0) }, text)
+            }
+        }
+    }
+
     func testNewOnboardingCopyIsBilingualAndCalm() throws {
         let appBundle = Bundle(for: DictationController.self)
         let de = try XCTUnwrap(appBundle.path(forResource: "de", ofType: "lproj").flatMap(Bundle.init(path:)))

@@ -389,6 +389,17 @@ struct TellSection<Content: View>: View {
     }
 }
 
+struct TellRowLayout: ViewModifier {
+    @Environment(\.inSettingsWindow) private var inSettingsWindow
+
+    func body(content: Content) -> some View {
+        content
+            .padding(.horizontal, DS.rowInset)
+            .padding(.vertical, inSettingsWindow ? 10 : 7)
+            .frame(maxWidth: .infinity, minHeight: inSettingsWindow ? 44 : DS.rowMinHeight, alignment: .leading)
+    }
+}
+
 /// Zeile in einer Karte: Titel + höchstens eine kurze Unterzeile links, Bedienelement rechts.
 struct TellRow<Trailing: View>: View {
     let title: String
@@ -412,9 +423,7 @@ struct TellRow<Trailing: View>: View {
             }
             .fixedSize(horizontal: true, vertical: false)
         }
-        .padding(.horizontal, DS.rowInset)
-        .padding(.vertical, 7)
-        .frame(maxWidth: .infinity, minHeight: DS.rowMinHeight, alignment: .leading)
+        .modifier(TellRowLayout())
     }
 }
 
@@ -674,11 +683,6 @@ extension DS {
         /// Bestätigung: Ticket-Nummer in Monospace, auswählbar
         static let ticketFont = Font.system(size: 12, design: .monospaced)
         static let confirmGlyph = Font.system(size: 22, weight: .regular)
-        /// Melden-Knopf in der Titelleiste des Einstellungsfensters: Trefferfläche und Abstand zum Fensterrand
-        static let titlebarButton: CGFloat = 28
-        static let titlebarTrailing: CGFloat = 10
-        /// Höhe des Zubehörs = Höhe der Reiter (Symbol + Beschriftung) im `.preference`-Stil
-        static let titlebarAccessoryHeight: CGFloat = 52
     }
 }
 

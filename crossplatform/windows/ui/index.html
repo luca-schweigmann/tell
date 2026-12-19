@@ -2587,7 +2587,9 @@ function tabGeneral(mics) {
   const helpCard = cp.feedback ? el("div", { class: "card" }, row("Problem oder Idee melden", "Ohne Konto und ohne Tracking, direkt an mich.", btnI("message", "Melden …", "", openFeedback))) : null;
   const supportCard = el("div", { class: "card" },
     row("Open Source & kostenlos", "Tell läuft komplett lokal auf deinem Gerät — ohne Abo, ohne Konto und ohne Werbung.",
-      el("a", { class: "btn", href: "https://github.com/luca-schweigmann/tell", target: "_blank", rel: "noopener noreferrer", style: "text-decoration:none" }, "GitHub öffnen ↗")));
+      el("a", { class: "btn", href: "https://github.com/luca-schweigmann/tell", target: "_blank", rel: "noopener noreferrer", style: "text-decoration:none" }, "GitHub öffnen ↗")),
+    row("Tell unterstützen", "Tell bleibt kostenlos und Open Source. Freiwillige Unterstützung hilft der Weiterentwicklung.",
+      el("a", { class: "btn", href: "https://usetell.app/support#unterstuetzen", target: "_blank", rel: "noopener noreferrer", style: "text-decoration:none" }, "Kaffee spendieren ↗")));
   return [el("div", { class: "sect" }, "Auslöser"), dictate, el("div", { class: "sect" }, "Mikrofon"), micCard,
     el("div", { class: "sect" }, "Darstellung"), lookCard, el("div", { class: "sect" }, "Start und Updates"), sysCard,
     el("div", { class: "sect" }, "Open Source"), supportCard,

@@ -302,7 +302,7 @@ struct FeedbackSheet: View {
 
     private var form: some View {
         VStack(alignment: .leading, spacing: DS.Feedback.gap) {
-            TellRowLabel(title: SettingsToolbar.feedbackLabel, subtitle: "Ohne Konto und ohne Tracking, direkt an mich.")
+            TellRowLabel(title: SettingsRootView.feedbackLabel, subtitle: "Ohne Konto und ohne Tracking, direkt an mich.")
 
             Picker("Art", selection: $model.kind) {
                 ForEach(FeedbackKind.allCases) { Text($0.title).tag($0) }

@@ -5,28 +5,19 @@ import Foundation
 /// interrupts the player, iOS ends the interruption without shouldResume.
 /// The keyboard must own that interruption for its later notification to work.
 ///
-/// `setActive` waits about 750 ms for the player's fade-out. Measured on iOS 27.2.1 (iPhone 13):
-/// playback with default, spoken audio, movie, short-form video or long-form policy and solo
-/// ambient all fade that long and all give shouldResume; voice and video chat (WebKit's own too)
-/// do neither, and taking over later changes nothing. iOS holds WebKit's getUserMedia until our
-/// activation is done, so the page starts `pageDelay` after it, in parallel: its setup hides
-/// behind the fade and the microphone opens about 140 ms after it (926 instead of 1265 ms).
-/// The music always comes back after the dictation.
+/// Playback activation takes about 750 ms on iPhone 13. WebKit can prepare during
+/// the fade, but iOS holds getUserMedia until the player yields the audio route.
 nonisolated enum TellAudio {
     /// Our activation reaches the audio server first; WebKit's request waits behind it.
     static let pageDelay: TimeInterval = 0.03
-    /// How long a cold stop path waits for the page's `.audioClosed` before handing the
-    /// interrupted player back anyway. WebKit normally reports it within 10–60 ms.
+    /// Upper bound if WebKit never acknowledges the stop.
     static let webCloseFallbackDelay: TimeInterval = 0.45
     /// One delayed retry when mediaserverd still reports WebKit's teardown as other audio
     /// shortly after `.audioClosed`.
     static let releaseRetryDelay: TimeInterval = 0.12
 
     static func takePlaybackIfNeeded(_ session: AudioSessionControlling, otherAudio: Bool) throws -> Bool {
-        guard otherAudio else { return false }
-        try session.setCategory(.playback, mode: .default, options: [])
-        try session.setActive(true, options: [])
-        return true
+        try musicStateIfNeeded(session, otherAudio: otherAudio).claimsPlayback
     }
 
     /// What a capture does to audio already playing in another app:
@@ -50,10 +41,14 @@ nonisolated enum TellAudio {
     static func musicStateIfNeeded(
         _ session: AudioSessionControlling,
         otherAudio: Bool,
-        mixed: Bool = false
+        mixed: Bool = false,
+        beforeActivation: () -> Void = {}
     ) throws -> MusicState {
         guard otherAudio, !mixed else { return mixed ? .mixed : .none }
-        return try takePlaybackIfNeeded(session, otherAudio: true) ? .interruptedByUs : .none
+        try session.setCategory(.playback, mode: .default, options: [])
+        beforeActivation()
+        try session.setActive(true, options: [])
+        return .interruptedByUs
     }
 
     /// The music state after applying a capture category/options. `.mixWithOthers` never
@@ -274,6 +269,16 @@ nonisolated final class TellAudioSessionOwner: @unchecked Sendable {
                 return .none
             }
             return releaseNowLocked(captureID: captureID, reason: "web-close-timeout", retryable: true)
+        }
+    }
+
+    /// Only a handback that actually failed or met WebKit still playing can be inherited.
+    /// A new dictation during the retry window must return that pause when it finishes.
+    func deferRelease(captureID: String) -> Bool {
+        lock.withLock {
+            guard state.retryCaptureID == captureID, state.retryToken == state.token else { return false }
+            state.musicState = .interruptedByUs
+            return true
         }
     }
 

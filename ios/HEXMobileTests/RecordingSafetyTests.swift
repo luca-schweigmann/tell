@@ -320,7 +320,11 @@ final class RecordingSafetyTests: XCTestCase {
             XCTAssertEqual((error as NSError).domain, NSOSStatusErrorDomain)
             XCTAssertEqual((error as NSError).code, 560030580)
         }
-        XCTAssertEqual(session.calls, reclaim + [.active(false, [])], "a failed deactivation must not be reported as success")
+        XCTAssertEqual(
+            session.calls,
+            reclaim + [.active(false, .notifyOthersOnDeactivation)],
+            "Cleanup must still notify the interrupted player and propagate the first failure"
+        )
         session.calls.removeAll()
         let result = try TellAudio.release(session, ownsPlayback: true)
         XCTAssertEqual(result, .askedToResume)

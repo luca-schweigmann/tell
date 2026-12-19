@@ -62,8 +62,6 @@ struct ContentView: View {
 
     @ScaledMetric(relativeTo: .title3) private var headerMarkSize: CGFloat = 22
     @Environment(\.dynamicTypeSize) private var typeSize
-    /// Each touch on the handoff screen; the voice draws at full rate again.
-    @State private var handoffTouches = 0
     private let handoffRibbonHeight: CGFloat = 196
 
     private static var simulatesHomeButtonDevice: Bool {
@@ -343,8 +341,7 @@ struct ContentView: View {
                             .hexTrayReveal(!showRecordingControls && status != nil, reduceMotion: reduceMotion, offsetY: 2)
 
                         ZStack {
-                            TellVoiceRibbon(phase: handoffRibbonPhase, meter: { dictation.loudnessDB },
-                                            interaction: handoffTouches)
+                            TellVoiceRibbon(phase: handoffRibbonPhase, meter: { dictation.loudnessDB })
                                 .frame(height: handoffRibbonHeight)
                                 // Calm air at both display edges for the outer lenses; the bar's
                                 // capsule in the History keeps its own width.
@@ -418,8 +415,6 @@ struct ContentView: View {
             .animation(HexMotion.settleAnimation(reduceMotion: reduceMotion), value: showHomeSwipeCue)
         }
         .background { TellVoiceBackdrop(center: UnitPoint(x: 0.5, y: 0.5)).ignoresSafeArea() }
-        // Any touch wakes the voice to its full frame rate again (`TellVoiceSilk.calmAfter`).
-        .simultaneousGesture(TapGesture().onEnded { handoffTouches &+= 1 })
         .persistentSystemOverlays(.hidden)
     }
 

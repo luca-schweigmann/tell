@@ -456,6 +456,7 @@ fn status(shared: &Shared) -> Value {
     let live = daemon::request(&ctx.socket, "status").ok().filter(|v| v["ok"] == true);
     let state = live.as_ref().and_then(|v| v["state"].as_str()).unwrap_or("off");
     let model = live.as_ref().and_then(|v| v["model"].as_str()).unwrap_or("off");
+    let loaded = live.as_ref().and_then(|v| v["model_loaded"].as_bool()).unwrap_or(model == "ready");
     let model_error = live.as_ref().and_then(|v| v["model_error"].as_str());
     let hotkey_state = live.as_ref().and_then(|v| v["hotkey"].as_object()).map(|h| json!({"ok": h.get("ok").and_then(Value::as_bool), "detail": h.get("detail").and_then(Value::as_str)}));
     let hotkey_ok = hotkey_state.as_ref().and_then(|h| h["ok"].as_bool());
@@ -474,7 +475,7 @@ fn status(shared: &Shared) -> Value {
             "pill": false,
         },
         "daemon": live.is_some(), "state": state, "model": model, "model_error": model_error, "modelError": model_error,
-        "modelLoaded": model == "ready", "engineReady": model == "ready",
+        "modelLoaded": loaded, "engineReady": model == "ready",
         "recording": state == "recording", "busy": state == "transcribing",
         "pending": pending_count(&store, &shared.cache), "onboardingDone": true, "hotkey": hotkey, "mic": mic,
         "hotkey_ok": hotkey_ok, "hotkey_detail": hotkey_detail, "daemon_hotkey": hotkey_state,
@@ -801,8 +802,7 @@ mod tests {
         assert!(!shell.contains("\"style\""), "Stil liegt nur in config.json: {shell}");
     }
 
-    #[test]
-    fn status_passes_through_hotkey_detail_and_model_error() {
+    fn status_with_reply(answer: Value) -> Value {
         use std::io::{BufRead, BufReader};
         let tmp = tempfile::tempdir().unwrap();
         let socket = tmp.path().join("tell.sock");
@@ -811,8 +811,6 @@ mod tests {
             if let Ok((stream, _)) = listener.accept() {
                 let mut line = String::new();
                 let _ = BufReader::new((&stream).take(4096)).read_line(&mut line);
-                let answer = json!({"ok": true, "state": "idle", "model": "failed", "model_error": "modell kaputt",
-                                    "hotkey": {"ok": false, "detail": "Taste belegt"}});
                 let _ = writeln!(&stream, "{answer}");
             }
         });
@@ -821,7 +819,22 @@ mod tests {
             0,
         )
         .unwrap();
-        let st = status(&server.shared);
+        status(&server.shared)
+    }
+
+    #[test]
+    fn ready_service_with_unloaded_model_can_still_take_dictation() {
+        let cold = status_with_reply(json!({"ok": true, "state": "idle", "model": "ready", "model_loaded": false}));
+        assert_eq!(cold["modelLoaded"], false);
+        assert_eq!(cold["engineReady"], true);
+        let previous = status_with_reply(json!({"ok": true, "state": "idle", "model": "ready"}));
+        assert_eq!(previous["modelLoaded"], true);
+    }
+
+    #[test]
+    fn status_passes_through_hotkey_detail_and_model_error() {
+        let st = status_with_reply(json!({"ok": true, "state": "idle", "model": "failed", "model_error": "modell kaputt",
+                                         "hotkey": {"ok": false, "detail": "Taste belegt"}}));
         assert_eq!(st["model_error"], "modell kaputt");
         assert_eq!(st["modelError"], "modell kaputt");
         assert_eq!(st["hotkey_ok"], false);

@@ -95,11 +95,7 @@ struct OnboardingView: View {
         .clipped()
         .padding(.horizontal, HexTheme.pageMargin)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background {
-            if machine.step == .speak {
-                TellVoiceBackdrop().ignoresSafeArea()
-            }
-        }
+        .background { OnboardingBackdrop(step: machine.step) }
         .task {
             while !Task.isCancelled {
                 monitor.refresh()
@@ -219,6 +215,7 @@ struct OnboardingView: View {
 // MARK: - Screen 1: "Sprich einfach."
 
 private struct OnboardingSpeakScreen: View {
+    @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.openURL) private var openURL
 
@@ -294,16 +291,19 @@ private struct OnboardingSpeakScreen: View {
                 } : nil
             )
 
-            ScrollView {
-                VStack(spacing: 24) {
-                    voice
-                    content
+            GeometryReader { bounds in
+                ScrollView {
+                    VStack(spacing: 18) {
+                        voice(height: voiceHeight(in: bounds.size.height))
+                        content
+                    }
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.vertical, 16)
+                    .frame(maxWidth: .infinity)
                 }
-                .multilineTextAlignment(.center)
-                .fixedSize(horizontal: false, vertical: true)
-                .padding(.vertical, 20)
+                .onboardingScrollEdge()
             }
-            .onboardingScrollEdge()
 
             VStack(spacing: 8) {
                 primaryAction
@@ -334,9 +334,18 @@ private struct OnboardingSpeakScreen: View {
         }
     }
 
-    private var voice: some View {
+    private func voiceHeight(in available: CGFloat) -> CGFloat {
+        switch shownPhase {
+        case .micDenied, .failed, .silent: 144
+        case .result: 108
+        default: typeSize.isAccessibilitySize ? 148 : min(312, max(166, available * 0.48))
+        }
+    }
+
+    private func voice(height: CGFloat) -> some View {
         TellVoiceStage(
             phase: shownPhase,
+            height: height,
             meter: { dictation.loudnessDB },
             onTapWord: shownSentence.map { sentence in
                 { index in
@@ -348,9 +357,9 @@ private struct OnboardingSpeakScreen: View {
         )
     }
 
-    /// Compact switchers under the sentence: „Ausformuliert ⌄ · Deutsch ⌄“.
     private var switchers: some View {
-        HStack(spacing: 8) {
+        let layout = typeSize >= .xxLarge ? AnyLayout(VStackLayout(spacing: 8)) : AnyLayout(HStackLayout(spacing: 8))
+        return layout {
             Menu {
                 ForEach(OnboardingStyleChoice.allCases, id: \.self) { choice in
                     Button { selectStyle(choice) } label: {
@@ -366,7 +375,6 @@ private struct OnboardingSpeakScreen: View {
                 switcherLabel(LocalizedStringKey(styleChoice.titleKey))
             }
             .accessibilityIdentifier("onboarding-style-menu")
-            Text(verbatim: "·").accessibilityHidden(true)
             Menu {
                 ForEach(OnboardingLanguageChoice.allCases, id: \.self) { choice in
                     Button { selectLanguage(choice) } label: {
@@ -385,16 +393,20 @@ private struct OnboardingSpeakScreen: View {
             .accessibilityIdentifier("onboarding-language-menu")
         }
         .font(.subheadline.weight(.medium))
-        .foregroundStyle(HexTheme.textMuted)
+        .foregroundStyle(HexTheme.textBase)
     }
 
     private func switcherLabel(_ title: LocalizedStringKey) -> some View {
         HStack(spacing: 4) {
-            Text(title)
+            Text(title).fixedSize(horizontal: false, vertical: true)
             Image(systemName: "chevron.down").font(.caption2.weight(.semibold))
         }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
         .frame(minHeight: 44)
-        .contentShape(Rectangle())
+        .background(.thinMaterial, in: Capsule())
+        .overlay(Capsule().strokeBorder(HexTheme.borderWeak))
+        .contentShape(Capsule())
     }
 
     private func selectStyle(_ choice: OnboardingStyleChoice) {
@@ -416,7 +428,7 @@ private struct OnboardingSpeakScreen: View {
     @ViewBuilder private var content: some View {
         switch machine.firstSpeak {
         case .result(let sentence):
-            VStack(spacing: 6) {
+            VStack(spacing: 12) {
                 switchers
                 if styleChoice.soundsLikeAnother(sentence, language: formattingLanguage) {
                     Text(LocalizedStringKey(OnboardingCopy.soundsSameKey))
@@ -424,12 +436,13 @@ private struct OnboardingSpeakScreen: View {
                         .foregroundStyle(HexTheme.textMuted)
                         .accessibilityIdentifier("onboarding-sounds-same")
                 }
-                Text(LocalizedStringKey(OnboardingCopy.recognizedLocallyKey))
-                    .font(.footnote)
-                    .foregroundStyle(HexTheme.textMuted)
                 Text(LocalizedStringKey(OnboardingCopy.tapWordHintKey))
-                    .font(.footnote)
+                    .font(.callout)
                     .foregroundStyle(HexTheme.textMuted)
+                Label(LocalizedStringKey(OnboardingCopy.recognizedLocallyKey), systemImage: "checkmark.shield")
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(HexTheme.textMuted)
+                    .padding(.top, 12)
             }
             .transition(reduceMotion ? .opacity : .opacity.animation(.easeIn(duration: 0.14).delay(0.22)))
         case .transcribing:
@@ -444,30 +457,28 @@ private struct OnboardingSpeakScreen: View {
         case .micDenied:
             OnboardingTitle(LocalizedStringKey(OnboardingCopy.micDeniedTitleKey))
             Text(LocalizedStringKey(OnboardingCopy.micDeniedBodyKey))
+                .foregroundStyle(HexTheme.textMuted)
         case .failed, .silent:
             OnboardingTitle(LocalizedStringKey(machine.firstSpeak == .failed ? OnboardingCopy.failedKey : OnboardingCopy.silentHintKey))
         default:
-            Text(LocalizedStringKey(OnboardingCopy.speakHeadlineKey))
-                .font(.largeTitle.weight(.bold))
-                .tracking(-1.1)
-                .foregroundStyle(HexTheme.textBase)
-                .fixedSize(horizontal: false, vertical: true)
-            if machine.firstSpeak == .needsMic {
-                // The example sentence is visible before iOS asks for the microphone.
-                VStack(spacing: 6) {
-                    Text(LocalizedStringKey(OnboardingCopy.trySayingLabelKey)).foregroundStyle(HexTheme.textMuted)
-                    Text(LocalizedStringKey(OnboardingCopy.suggestionSentenceKey)).font(.title3)
-                        .accessibilityIdentifier("onboarding-example-sentence")
-                }
-                Text(LocalizedStringKey(OnboardingCopy.speakSubcopyKey))
-                    .foregroundStyle(HexTheme.textMuted)
-            } else if waiting {
+            OnboardingTitle(LocalizedStringKey(OnboardingCopy.speakHeadlineKey))
+            if waiting {
                 Text(LocalizedStringKey(OnboardingCopy.preparingKey)).font(.headline)
                 Text(LocalizedStringKey(OnboardingCopy.waitHintKey)).foregroundStyle(HexTheme.textMuted)
             } else {
-                VStack(spacing: 6) {
-                    Text(LocalizedStringKey(OnboardingCopy.trySayingLabelKey)).foregroundStyle(HexTheme.textMuted)
-                    Text(LocalizedStringKey(OnboardingCopy.suggestionSentenceKey)).font(.title3)
+                VStack(spacing: 5) {
+                    Text(LocalizedStringKey(OnboardingCopy.trySayingLabelKey))
+                        .font(.subheadline)
+                        .foregroundStyle(HexTheme.textMuted)
+                    Text(LocalizedStringKey(OnboardingCopy.suggestionSentenceKey))
+                        .font(.title3.weight(.medium))
+                        .accessibilityIdentifier("onboarding-example-sentence")
+                }
+                if machine.firstSpeak == .needsMic {
+                    Text(LocalizedStringKey(OnboardingCopy.speakSubcopyKey))
+                        .font(.subheadline)
+                        .foregroundStyle(HexTheme.textMuted)
+                        .padding(.horizontal, 12)
                 }
             }
         }
@@ -562,7 +573,8 @@ private struct OnboardingSpeakScreen: View {
 
     private func finishListening() {
         guard !OnboardingFixture.isSnapshot else {
-            machine.completeFirstSpeak(transcript: String(localized: String.LocalizationValue(OnboardingCopy.suggestionSentenceKey)))
+            let example = String(localized: String.LocalizationValue(OnboardingCopy.suggestionSentenceKey))
+            machine.completeFirstSpeak(transcript: example.trimmingCharacters(in: CharacterSet(charactersIn: "„“”")))
             return
         }
         machine.beginTranscribing()
@@ -643,37 +655,9 @@ private struct OnboardingKeyboardScreen: View {
                 trailingTitle: LocalizedStringKey(OnboardingCopy.laterKey),
                 trailingAction: onLater
             )
-            ScrollView {
-                VStack(alignment: .leading, spacing: 24) {
-                    OnboardingTitle(LocalizedStringKey(OnboardingCopy.keyboardHeadlineKey))
-                        .frame(maxWidth: .infinity)
-                    OnboardingKeyboardSteps(guide: guide, onOpenSettings: openKeyboardSettings)
-                    if keyboardListMissing && guide == .add {
-                        Text(LocalizedStringKey(OnboardingCopy.keyboardsMissingBodyKey))
-                            .font(.callout.weight(.medium))
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text(LocalizedStringKey(OnboardingCopy.fullAccessTrustKey))
-                            .font(.subheadline)
-                            .foregroundStyle(HexTheme.textMuted)
-                            .fixedSize(horizontal: false, vertical: true)
-                        Button {
-                            SafariSheet.present(HexLinks.privacyPolicy)
-                        } label: {
-                            Text(LocalizedStringKey(OnboardingCopy.whatTellStoresKey))
-                                .font(.subheadline.weight(.medium))
-                                .frame(minHeight: 44)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .foregroundStyle(HexTheme.textBase)
-                        .accessibilityIdentifier("onboarding-what-tell-stores")
-                    }
-                }
-                .padding(.vertical, 20)
+            GeometryReader { bounds in
+                guideContent(height: bounds.size.height)
             }
-            .onboardingScrollEdge()
 
             VStack(spacing: 4) {
                 // Never a dead end while Full Access isn't confirmed: „Open Settings“ stays one tap
@@ -711,8 +695,6 @@ private struct OnboardingKeyboardScreen: View {
         }
         .sensoryFeedback(.success, trigger: confirmedTrigger) { _, _ in TellMomentFeedback.haptics }
         .task(id: shouldAutoAdvance) {
-            // Confirmed Full Access, or back from Settings with Tell listed: the practice step
-            // checks Full Access in a real field, so nobody waits here on a grey ③.
             guard shouldAutoAdvance, OnboardingFixture.autoAdvances else { return }
             confirmedTrigger += 1
             try? await Task.sleep(for: OnboardingStateMachine.keyboardAdvanceDelay)
@@ -720,88 +702,189 @@ private struct OnboardingKeyboardScreen: View {
             onConfirmed()
         }
     }
+
+    private func guideContent(height: CGFloat) -> some View {
+        let compact = height < 562
+        return ScrollView {
+            VStack(spacing: compact ? 8 : 18) {
+                if !(keyboardListMissing && guide == .add && height < 594) {
+                    OnboardingKeys()
+                        .scaleEffect(compact ? 0.6 : 1)
+                        .frame(height: compact ? 54 : 94)
+                }
+                VStack(spacing: compact ? 4 : 8) {
+                    OnboardingTitle(LocalizedStringKey(OnboardingCopy.keyboardHeadlineKey), compact: compact)
+                    if guide != .ready {
+                        Text(LocalizedStringKey(OnboardingCopy.fullAccessPathKey))
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(HexTheme.textMuted)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                OnboardingKeyboardSteps(guide: guide, onOpenSettings: openKeyboardSettings)
+                if keyboardListMissing && guide == .add {
+                    Text(LocalizedStringKey(OnboardingCopy.keyboardsMissingBodyKey))
+                        .font(.callout.weight(.medium))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                VStack(spacing: 0) {
+                    Text(LocalizedStringKey(OnboardingCopy.fullAccessTrustKey))
+                        .font(.subheadline)
+                        .foregroundStyle(HexTheme.textMuted)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Button {
+                        SafariSheet.present(HexLinks.privacyPolicy)
+                    } label: {
+                        Text(LocalizedStringKey(OnboardingCopy.whatTellStoresKey))
+                            .font(.subheadline.weight(.medium))
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(HexTheme.textBase)
+                    .accessibilityIdentifier("onboarding-what-tell-stores")
+                }
+            }
+            .multilineTextAlignment(.center)
+            .padding(.vertical, compact ? 5 : 14)
+        }
+        .onboardingScrollEdge()
+    }
 }
 
-/// ① Tastaturen öffnen ② Tell einschalten ③ Vollen Zugriff erlauben. A static list, no animation:
-/// a step shows a check only when iOS reported it, and access that can't be known yet says so.
-private struct OnboardingKeyboardSteps: View {
-    let guide: KeyboardGuide
-    /// Every open row is a way to Settings, so the list itself is never a dead end.
-    let onOpenSettings: () -> Void
-
-    private static let keys = [
-        OnboardingCopy.openKeyboardsStepKey,
-        OnboardingCopy.turnOnTellStepKey,
-        OnboardingCopy.allowFullAccessKey,
-    ]
+private struct OnboardingKeys: View {
+    @Environment(\.colorScheme) private var scheme
 
     var body: some View {
-        VStack(spacing: 0) {
-            ForEach(Self.keys.indices, id: \.self) { index in
-                if index > 0 { Divider().padding(.leading, 52) }
-                row(index)
+        ZStack {
+            key("globe").rotationEffect(.degrees(-12)).offset(x: -58, y: 8)
+            key("return").rotationEffect(.degrees(12)).offset(x: 58, y: 8)
+            key("waveform", accent: true).offset(y: -5)
+        }
+        .frame(height: 94)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+
+    private func key(_ symbol: String, accent: Bool = false) -> some View {
+        let shape = RoundedRectangle(cornerRadius: accent ? 21 : 15, style: .continuous)
+        let size: CGFloat = accent ? 76 : 58
+        let surface = scheme == .dark ? Color(white: 0.25) : .white
+        let base = accent ? HexTheme.signalVermilionFill : surface
+        return Image(systemName: symbol)
+            .font(.system(size: accent ? 32 : 23, weight: accent ? .bold : .medium))
+            .foregroundStyle(accent ? .white : HexTheme.textMuted)
+            .frame(width: size, height: size)
+            .background {
+                shape.fill(base).brightness(-0.14).offset(y: 4)
+                shape.fill(base.gradient)
+                shape.strokeBorder(.linearGradient(colors: [.white.opacity(0.68), .white.opacity(0.08)],
+                                                    startPoint: .topLeading, endPoint: .bottomTrailing), lineWidth: 1.5)
+            }
+            .shadow(color: accent ? base.opacity(0.32) : .black.opacity(0.10), radius: 11, y: 9)
+    }
+}
+
+private struct OnboardingKeyboardSteps: View {
+    @Environment(\.dynamicTypeSize) private var typeSize
+    let guide: KeyboardGuide
+    let onOpenSettings: () -> Void
+
+    private enum Step: Int {
+        case keyboards, tell, access
+
+        var title: String {
+            switch self {
+            case .keyboards: OnboardingCopy.openKeyboardsStepKey
+            case .tell: OnboardingCopy.turnOnTellStepKey
+            case .access: OnboardingCopy.allowFullAccessKey
             }
         }
-        .background(HexTheme.bgBase, in: .rect(cornerRadius: HexTheme.cardRadius))
+
+        var symbol: String {
+            switch self {
+            case .keyboards: "keyboard"
+            case .tell: "switch.2"
+            case .access: "hand.raised"
+            }
+        }
+    }
+
+    var body: some View {
+        let layout = typeSize >= .xxLarge ? AnyLayout(VStackLayout(spacing: 10)) : AnyLayout(HStackLayout(spacing: 10))
+        VStack(spacing: 10) {
+            layout {
+                card(.keyboards)
+                card(.tell)
+            }
+            card(.access)
+        }
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("onboarding-keyboard-steps")
     }
 
     @ViewBuilder
-    private func row(_ index: Int) -> some View {
-        if guide.rowOpensSettings(index) {
+    private func card(_ step: Step) -> some View {
+        if guide.rowOpensSettings(step.rawValue) {
             Button(action: onOpenSettings) {
-                rowContent(index, opens: true)
+                cardContent(step, done: false)
             }
             .buttonStyle(OnboardingPressStyle())
             .accessibilityHint(Text(LocalizedStringKey(OnboardingCopy.openSettingsKey)))
-            .accessibilityIdentifier("onboarding-keyboard-step-\(index + 1)")
+            .accessibilityIdentifier("onboarding-keyboard-step-\(step.rawValue + 1)")
         } else {
-            rowContent(index, opens: false)
+            cardContent(step, done: true)
+                .accessibilityAddTraits(.isSelected)
         }
     }
 
-    private func rowContent(_ index: Int, opens: Bool) -> some View {
-        let done = index < guide.completed
-        let checkedLater = index == 2 && guide.accessRow == .checkedWhenTrying
-        return HStack(spacing: 12) {
-            Group {
-                if done {
-                    Image(systemName: "checkmark.circle.fill").foregroundStyle(HexTheme.warmMic)
-                } else {
-                    Text(verbatim: String(index + 1))
-                        .font(.subheadline.bold().monospacedDigit())
-                        .foregroundStyle(HexTheme.textMuted)
-                        .frame(width: 26, height: 26)
-                        .overlay(Circle().strokeBorder(HexTheme.textMuted.opacity(0.5), lineWidth: 1))
+    private func cardContent(_ step: Step, done: Bool) -> some View {
+        let wide = step == .access || typeSize >= .xxLarge
+        let shape = RoundedRectangle(cornerRadius: 20, style: .continuous)
+        let layout = wide ? AnyLayout(HStackLayout(spacing: 12)) : AnyLayout(VStackLayout(alignment: .leading, spacing: 9))
+        return layout {
+            HStack {
+                Image(systemName: step.symbol)
+                    .font(.title3.weight(.medium))
+                    .foregroundStyle(step == .access ? HexTheme.signalVermilion : HexTheme.textBase)
+                    .frame(minWidth: 26, minHeight: 26)
+                    .accessibilityHidden(true)
+                if !wide {
+                    Spacer()
+                    status(done: done)
                 }
             }
-            .frame(width: 28)
-            .accessibilityHidden(true)
-            Text(LocalizedStringKey(Self.keys[index]))
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .fixedSize(horizontal: false, vertical: true)
-            if checkedLater {
-                Text("Checked when you try it")
-                    .font(.footnote)
-                    .foregroundStyle(HexTheme.textMuted)
-                    .multilineTextAlignment(.trailing)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(LocalizedStringKey(step.title))
+                    .font(.body.weight(.semibold))
+                    .lineLimit((wide ? 1 : 2)...)
                     .fixedSize(horizontal: false, vertical: true)
+                if step == .access && guide.accessRow == .checkedWhenTrying {
+                    Text("Checked when you try it")
+                        .font(.footnote)
+                        .foregroundStyle(HexTheme.textMuted)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
-            if opens {
-                // A quiet hint that the row leaves for iOS Settings, as on the Help page.
-                Image(systemName: "arrow.up.right")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(HexTheme.textFaint)
-                    .accessibilityHidden(true)
-            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            if wide { status(done: done) }
         }
         .foregroundStyle(HexTheme.textBase)
-        .padding(.horizontal, 14)
-        .padding(.vertical, 12)
-        .frame(minHeight: 52)
-        .contentShape(Rectangle())
+        .multilineTextAlignment(.leading)
+        .padding(.horizontal, 15)
+        .padding(.vertical, 14)
+        .frame(maxWidth: .infinity, minHeight: 62)
+        .background(HexTheme.bgBase.opacity(0.85), in: shape)
+        .overlay(shape.strokeBorder(HexTheme.borderWeak))
+        .contentShape(shape)
         .accessibilityElement(children: .combine)
-        .accessibilityAddTraits(done ? .isSelected : [])
+    }
+
+    private func status(done: Bool) -> some View {
+        Image(systemName: done ? "checkmark.circle.fill" : "arrow.up.right")
+            .font(done ? .body : .footnote.weight(.semibold))
+            .foregroundStyle(done ? HexTheme.signalVermilion : HexTheme.textMuted)
+            .accessibilityHidden(true)
     }
 }
 
@@ -831,7 +914,7 @@ private struct OnboardingPracticeScreen: View {
         return false
     }
 
-    var body: some View {
+    private func practice(compact: Bool) -> some View {
         VStack(spacing: 0) {
             OnboardingTopBar(
                 activeSegment: isHit ? nil : OnboardingStep.practice.progressIndex,
@@ -840,11 +923,13 @@ private struct OnboardingPracticeScreen: View {
             )
 
             ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    header
+                VStack(alignment: .leading, spacing: compact ? 8 : 14) {
+                    header(compact: compact)
                         .frame(maxWidth: .infinity)
+                    if machine.practiceGuidance == .enableFullAccess {
+                        guidance
+                    }
 
-                    // The field always stays, also while Full Access is unclear.
                     TextField(
                         LocalizedStringKey(OnboardingCopy.practicePlaceholderKey),
                         text: $machine.practiceText,
@@ -853,43 +938,21 @@ private struct OnboardingPracticeScreen: View {
                     )
                     .font(.title3)
                     .focused($fieldFocused)
-                    .lineLimit(3...6)
-                    .padding(16)
-                    .background(HexTheme.bgBase, in: .rect(cornerRadius: HexTheme.cardRadius))
+                    .lineLimit((compact ? 1 : 2)...5)
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, compact ? 12 : 18)
+                    .background(HexTheme.bgBase, in: .rect(cornerRadius: 22))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 22)
+                            .strokeBorder(fieldFocused ? HexTheme.signalVermilion.opacity(0.6) : HexTheme.borderWeak)
+                    }
                     .accessibilityIdentifier("onboarding-practice-field")
 
-                    if !isHit {
+                    if !isHit && machine.practiceGuidance != .enableFullAccess {
                         guidance
-                            // Leaves at once: the moving sentence card must not pass over a fading hint.
+                            .font(.callout)
+                            .fixedSize(horizontal: false, vertical: true)
                             .transition(.asymmetric(insertion: .opacity, removal: .identity))
-                    }
-
-                    if machine.practiceShowsSettingsLink {
-                        // The safety net: until iOS confirms Full Access, Settings is one tap away
-                        // under every hint, also before Tell's silent keyboard is recognised.
-                        Button {
-                            openSettings(openURL)
-                        } label: {
-                            HStack(spacing: 8) {
-                                Image(systemName: "gearshape")
-                                    .font(.footnote.weight(.medium))
-                                    .accessibilityHidden(true)
-                                Text(LocalizedStringKey(OnboardingCopy.openFullAccessSettingsKey))
-                                    .font(.subheadline.weight(.medium))
-                                    .fixedSize(horizontal: false, vertical: true)
-                                Spacer(minLength: 4)
-                                Image(systemName: "arrow.up.right")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(HexTheme.textFaint)
-                                    .accessibilityHidden(true)
-                            }
-                            .foregroundStyle(HexTheme.textMuted)
-                            .frame(minHeight: 44)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(OnboardingPressStyle())
-                        .accessibilityIdentifier("onboarding-practice-full-access-link")
-                        .transition(.opacity)
                     }
 
                     if isHit {
@@ -916,18 +979,30 @@ private struct OnboardingPracticeScreen: View {
                         .transition(.opacity)
                     }
                 }
-                .padding(.top, 12)
-                .padding(.bottom, 20)
+                .padding(.top, compact ? 4 : 12)
+                .padding(.bottom, compact ? 4 : 20)
             }
             .onboardingScrollEdge()
 
             if machine.practiceGuidance == .enableFullAccess && !isHit {
-                // Anchored like every other step's main action, not floating in the middle.
                 OnboardingGlassPrimaryButton(title: LocalizedStringKey(OnboardingCopy.openSettingsKey)) {
                     openSettings(openURL)
                 }
                 .accessibilityIdentifier("onboarding-practice-open-settings")
-                .padding(.vertical, 12)
+                .padding(.vertical, compact ? 4 : 8)
+            } else if machine.practiceShowsSettingsLink {
+                Button {
+                    openSettings(openURL)
+                } label: {
+                    Label(LocalizedStringKey(OnboardingCopy.openFullAccessSettingsKey), systemImage: "gearshape")
+                        .font(.subheadline.weight(.semibold))
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .foregroundStyle(HexTheme.textBase)
+                .buttonStyle(OnboardingPressStyle())
+                .accessibilityIdentifier("onboarding-practice-full-access-link")
             }
             if isHit {
                 VStack(spacing: 4) {
@@ -946,6 +1021,12 @@ private struct OnboardingPracticeScreen: View {
                 .padding(.bottom, 12)
                 .transition(.opacity)
             }
+        }
+    }
+
+    var body: some View {
+        GeometryReader { bounds in
+            practice(compact: bounds.size.height < 385)
         }
         .animation(HexMotion.settleAnimation(reduceMotion: reduceMotion), value: isHit)
         .animation(HexMotion.settleAnimation(reduceMotion: reduceMotion), value: machine.practiceGuidance == .enableFullAccess)
@@ -1048,28 +1129,28 @@ private struct OnboardingPracticeScreen: View {
             Text(LocalizedStringKey(OnboardingCopy.nothingHeardKey))
                 .accessibilityIdentifier("onboarding-practice-nothing-heard")
         case .enableFullAccess:
-            VStack(alignment: .leading, spacing: 12) {
+            VStack(spacing: 6) {
                 Text(LocalizedStringKey(OnboardingCopy.tellActiveAllowAccessKey))
                     .font(.callout.weight(.medium))
                     .foregroundStyle(HexTheme.textBase)
                     .fixedSize(horizontal: false, vertical: true)
                     .accessibilityIdentifier("onboarding-practice-tell-active")
-                // Build 45: one calm path line instead of the settings miniature, which the
-                // open keyboard and the anchored „Einstellungen öffnen“ button cut in half.
                 Text(LocalizedStringKey(OnboardingCopy.fullAccessPathKey))
                     .font(.footnote.weight(.medium))
                     .foregroundStyle(HexTheme.textMuted)
                     .fixedSize(horizontal: false, vertical: true)
                     .accessibilityIdentifier("onboarding-practice-full-access-path")
             }
+            .multilineTextAlignment(.center)
+            .frame(maxWidth: .infinity)
         case .hit:
             EmptyView()
         }
     }
 
     @ViewBuilder
-    private var header: some View {
-        VStack(spacing: 10) {
+    private func header(compact: Bool) -> some View {
+        VStack(spacing: compact ? 4 : 10) {
             if isHit {
                 HStack(alignment: .center, spacing: 10) {
                     TellHit(size: 58, feedback: hitTrigger == 1 ? .practice : .none,
@@ -1086,14 +1167,16 @@ private struct OnboardingPracticeScreen: View {
                     .multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
             } else {
-                OnboardingTitle(LocalizedStringKey(OnboardingCopy.practiceHeadlineKey))
+                OnboardingTitle(LocalizedStringKey(OnboardingCopy.practiceHeadlineKey), compact: compact)
                     .transition(.identity)
-                Text(LocalizedStringKey(OnboardingCopy.practiceHintKey))
-                    .font(.body)
-                    .foregroundStyle(HexTheme.textMuted)
-                    .multilineTextAlignment(.center)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .accessibilityIdentifier("onboarding-practice-hint")
+                if machine.practiceGuidance != .enableFullAccess {
+                    Text(LocalizedStringKey(OnboardingCopy.practiceHintKey))
+                        .font(compact ? .subheadline : .callout)
+                        .foregroundStyle(HexTheme.textMuted)
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("onboarding-practice-hint")
+                }
             }
         }
     }

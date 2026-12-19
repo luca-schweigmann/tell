@@ -58,10 +58,6 @@ final class AppState: ObservableObject {
         switch modelsInternal { case true?: return "intern"; case false?: return "extern"; case nil: return "unbekannt" }
     }
 
-    /// Kopfzeile: drei kurze Fakten, Warnung nur wenn etwas fehlt
-    var statusLine: String {
-        "Erkennung: \(recognitionText) · Modelle: \(modelPlaceText) · Mikrofon: \(micText)"
-    }
     var statusIsHealthy: Bool { sttReady && modelsInternal != false }
 
     static func percent(_ p: Double) -> String { "\(Int((max(0, min(1, p)) * 100).rounded(.down))) %" }
@@ -105,9 +101,6 @@ final class AppState: ObservableObject {
     @Published var settingsTab: SettingsTab = SettingsTab(stored: Settings.shared.settingsTab) {
         didSet { if persistsSettingsTab, settings.settingsTab != settingsTab.rawValue { settings.settingsTab = settingsTab.rawValue } }
     }
-    /// Höhe der gezeigten Seite, das Fenster richtet sich danach
-    var settingsPageHeight: CGFloat = 0 { didSet { if settingsPageHeight != oldValue { onSettingsPageHeight(settingsPageHeight) } } }
-    var onSettingsPageHeight: (CGFloat) -> Void = { _ in }
     /// Render und Selftest: Reiterwahl nie in die echten Einstellungen schreiben
     var persistsSettingsTab = true
     /// Einstellungsfenster: Feedback-Sheet „Problem oder Idee melden“ offen (Titelleiste)

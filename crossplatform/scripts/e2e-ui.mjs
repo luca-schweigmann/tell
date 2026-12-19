@@ -301,15 +301,24 @@ async function main() {
 
     const auditPage = async label => {
       const r = await evaluate(`(() => {
-        const badLinks = [...document.querySelectorAll("a[href]")]
-          .map(a => a.getAttribute("href") || "")
-          .filter(h => h.includes("#unterstuetzen"));
+        const links = [...document.querySelectorAll("a[href]")].map(a => ({
+          href: a.getAttribute("href") || "",
+          target: a.getAttribute("target") || "",
+          rel: a.getAttribute("rel") || "",
+        }));
+        const badPlaceholders = links.filter(l => l.href.includes("TODO_"));
+        const supportLinks = links.filter(l => l.href === "https://usetell.app/support#unterstuetzen");
+        const badSupportRel = supportLinks.filter(l => l.target !== "_blank" || !l.rel.includes("noopener"));
         const sw = document.documentElement.scrollWidth;
         const iw = window.innerWidth;
-        const bh = document.body.scrollHeight;
-        return { badLinks, sw, iw, overflow: sw > iw };
+        return { badPlaceholders, supportCount: supportLinks.length, badSupportRel, sw, iw, overflow: sw > iw };
       })()`);
-      check(`${label}: keine #unterstuetzen-Links`, r.badLinks.length === 0, r.badLinks.join(", "));
+      check(`${label}: keine TODO-Platzhalter-Links`, r.badPlaceholders.length === 0);
+      if (label.includes("Onboarding")) {
+        check(`${label}: kein Unterstützen-Link im Onboarding`, r.supportCount === 0);
+      } else if (label.includes("Einstellungen/allgemein")) {
+        check(`${label}: Unterstützen-Link vorhanden & noopener`, r.supportCount === 1 && r.badSupportRel.length === 0);
+      }
       check(`${label}: kein horizontaler Overflow`, !r.overflow, `scrollWidth=${r.sw}, innerWidth=${r.iw}`);
     };
 

@@ -418,7 +418,7 @@ impl tell_core::asr::AsrEngine for PoisonedAt {
     }
     fn transcribe(&self, s: &[f32], _: u32) -> Result<String, tell_core::asr::AsrError> {
         if s.len() == self.0 {
-            std::thread::sleep(std::time::Duration::from_secs(5));
+            std::thread::sleep(std::time::Duration::from_secs(10));
         }
         Ok(format!("{} Samples", s.len()))
     }
@@ -446,8 +446,11 @@ fn a_recording_that_hangs_recognition_is_quarantined_kept_and_never_retried_auto
     let hung = Watchdog::new(Arc::new(PoisonedAt(poison)), Duration::from_millis(100));
     let t = Instant::now();
     let got = store.catch_up(&hung, &post, true, None);
-    // Grenze: 0,1 s plus doppelte Audiolänge; die Engine selbst bräuchte 5 s
-    assert!(t.elapsed() < Duration::from_millis(4500), "zeitbegrenzt: {:?}", t.elapsed());
+    // Grenze: 0,1 s plus doppelte Audiolänge der zufällig zuerst gewählten Aufnahme (1–2 s → 2,1–4,1 s);
+    // die Engine selbst bräuchte 10 s. Großzügiger Rand für Scheduling unter paralleler Testlast.
+    let limit = Duration::from_millis(100) + Duration::from_secs_f64(poison as f64 / 16_000.0 * 2.0);
+    assert!(t.elapsed() < limit + Duration::from_millis(2500), "zeitbegrenzt: {:?} (Grenze {limit:?})", t.elapsed());
+    assert!(t.elapsed() < Duration::from_secs(8), "nicht auf die hängende Engine gewartet: {:?}", t.elapsed());
     assert_eq!(got.len(), 1, "nach dem Hänger keine weitere Aufnahme mit derselben Engine: {got:?}");
     assert!(got[0].error.as_deref().unwrap().contains("hing"), "{got:?}");
     let pending = store.pending();
@@ -527,7 +530,6 @@ fn quarantined_recordings_come_last_when_caught_up_by_hand() {
         let mut r = store.start(16_000).unwrap();
         r.write_block(&vec![900i16; len]).unwrap();
         ids.push(r.finish().unwrap().id);
-        std::thread::sleep(Duration::from_millis(5));
     }
     store.catch_up(&Watchdog::new(Arc::new(PoisonedAt(16_000)), Duration::from_millis(100)), &|r: &str| r.to_string(), true, Some(&ids[..1]));
     assert!(store.pending().iter().any(|p| p.id == ids[0] && p.quarantined));

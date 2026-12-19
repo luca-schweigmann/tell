@@ -33,8 +33,8 @@ private extension DictationStyle {
     }
 }
 
-/// Settings sheet opened from the quiet gear icon: six rows, and Erweitert under them. What most
-/// people never change, Tell decides by itself (`ChangedSetting`).
+/// Settings sheet opened from the quiet gear icon: six rows, Erweitert under them, and last the
+/// voluntary tip jar. What most people never change, Tell decides by itself (`ChangedSetting`).
 struct TellSettingsSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
@@ -52,6 +52,8 @@ struct TellSettingsSheet: View {
     @State private var showFeedback = false
     @State private var fullKeyboard = FullKeyboardSettings().isEnabled
     @State private var keyboardLanguages = LanguageSettings().keyboardLanguages
+    @State private var showTipJar = false
+    private let tipJarCopy = TellTipJarCopy()
 
     var body: some View {
         NavigationStack(path: $path) {
@@ -139,6 +141,25 @@ struct TellSettingsSheet: View {
                         title: String(localized: "Advanced")
                     )
                 }
+
+                // Last and quiet: the only place the tip jar opens, and it loads nothing before.
+                SettingsCard {
+                    Button { showTipJar = true } label: {
+                        SettingsIconRow(icon: "heart") {
+                            HStack(spacing: 12) {
+                                SettingsRowLabel(title: tipJarCopy.title, detail: tipJarCopy.rowDetail)
+                                Spacer(minLength: 0)
+                                Image(systemName: "chevron.right")
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(HexTheme.textMuted)
+                                    .accessibilityHidden(true)
+                            }
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("settings-support-tell")
+                }
             }
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
@@ -164,6 +185,9 @@ struct TellSettingsSheet: View {
             }
         }
         .tint(HexTheme.textBase)
+        .sheet(isPresented: $showTipJar) {
+            TellTipJarView(store: .shared)
+        }
         .onAppear {
             reload()
         }

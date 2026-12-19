@@ -100,6 +100,31 @@ fn seconds(n: usize) -> Vec<i16> {
 
 const PATIENT: Duration = Duration::from_secs(20);
 
+/// Setzt `RLIMIT_FSIZE` für einen Test und stellt das Prozesslimit beim Verlassen (auch per Panic-Unwind) wieder her.
+struct FsizeGuard(libc::rlimit);
+
+impl FsizeGuard {
+    fn set(bytes: u64) -> Self {
+        unsafe {
+            libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+            let mut old: libc::rlimit = std::mem::zeroed();
+            assert_eq!(libc::getrlimit(libc::RLIMIT_FSIZE, &mut old), 0);
+            let mut limit = old;
+            limit.rlim_cur = bytes as _;
+            assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &limit), 0);
+            Self(old)
+        }
+    }
+}
+
+impl Drop for FsizeGuard {
+    fn drop(&mut self) {
+        unsafe {
+            libc::setrlimit(libc::RLIMIT_FSIZE, &self.0);
+        }
+    }
+}
+
 #[test]
 fn dictation_round_trip_over_a_private_socket() {
     let r = run(seconds(2), Screen::default(), PATIENT, || Ok(Arc::new(MockAsr::text("Hallo Welt"))));
@@ -163,13 +188,10 @@ fn long_dictation_is_recognized_while_speaking_with_identical_text() {
     let asr = Arc::new(Fingerprint(Mutex::default()));
     let engine = asr.clone();
     let r = run(pcm, Screen::default(), PATIENT, move || Ok(engine));
-    while r.ask("status")["model"] != "ready" {}
+    eventually("Modell bereit", || r.ask("status")["model"] == "ready");
     r.ask("start");
-    let early = || asr.0.lock().unwrap().len() - 1; // ohne Aufwärm-Durchgang
-    for _ in 0..500 {
-        if early() >= 4 { break }
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    let early = || asr.0.lock().unwrap().len().saturating_sub(1); // ohne Aufwärm-Durchgang
+    eventually("mindestens 4 Stücke vor dem Loslassen", || early() >= 4);
     let before = early();
     assert!(before >= 4, "nur {before} Stücke vor dem Loslassen");
     assert_eq!(r.ask("stop")["text"].as_str(), Some(offline.as_str()));
@@ -180,12 +202,15 @@ fn long_dictation_is_recognized_while_speaking_with_identical_text() {
 
 #[test]
 fn dictation_started_while_the_model_loads_is_kept() {
-    let r = run(seconds(1), Screen::default(), PATIENT, || {
-        std::thread::sleep(Duration::from_millis(400));
+    // Das Modell wartet kontrolliert auf die Freigabe: der Status ist deterministisch "loading", egal wie langsam der Rechner ist.
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let r = run(seconds(1), Screen::default(), PATIENT, move || {
+        release_rx.recv_timeout(PATIENT).expect("Freigabe für das Modell");
         Ok(Arc::new(MockAsr::text("früh gesprochen")))
     });
     assert_eq!(r.ask("status")["model"], "loading");
-    r.ask("start");
+    assert_eq!(r.ask("start")["state"], "recording", "Diktat startet schon während das Modell lädt");
+    release_tx.send(()).unwrap();
     assert_eq!(r.ask("stop")["text"], "früh gesprochen");
     r.end().unwrap();
 }
@@ -317,16 +342,13 @@ fn shutdown_while_recording_saves_the_audio() {
 fn push_to_talk_keeps_back_to_back_dictations_in_order() {
     let replies = (1..=6).map(|i| Ok(format!("Satz {i}"))).collect::<Vec<_>>();
     let r = run(seconds(1), Screen::default(), PATIENT, move || Ok(Arc::new(MockAsr::scripted(replies))));
-    while r.ask("status")["model"] != "ready" {} // Aufwärmen verbraucht „Satz 1“
+    eventually("Modell bereit", || r.ask("status")["model"] == "ready"); // Aufwärmen verbraucht „Satz 1“
     for _ in 0..5 {
         for pressed in [true, false] {
             r.keys.send(HotkeyEvent { trigger: TriggerId::Primary, pressed, cancelled: false }).unwrap();
         }
     }
-    for _ in 0..500 {
-        if r.screen.pasted.lock().unwrap().len() == 5 { break }
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    eventually("alle fünf Diktate in Reihenfolge eingefügt", || r.screen.pasted.lock().unwrap().len() == 5);
     assert_eq!(*r.screen.pasted.lock().unwrap(), ["Satz 2", "Satz 3", "Satz 4", "Satz 5", "Satz 6"]);
     r.end().unwrap();
 }
@@ -335,21 +357,12 @@ fn push_to_talk_keeps_back_to_back_dictations_in_order() {
 fn full_disk_ends_the_recording_and_keeps_what_was_saved() {
     // echter Schreibfehler: Dateien über 2 MB (62 s) lehnt der Kern ab, alle anderen Tests bleiben darunter
     const LIMIT: u64 = 2_000_000;
-    unsafe {
-        libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
-        let mut l: libc::rlimit = std::mem::zeroed();
-        libc::getrlimit(libc::RLIMIT_FSIZE, &mut l);
-        l.rlim_cur = LIMIT as _;
-        assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &l), 0);
-    }
+    let _limit = FsizeGuard::set(LIMIT);
     let r = run(seconds(70), Screen { refuse: true, ..Default::default() }, PATIENT, || Ok(Arc::new(MockAsr::text("bis hierhin"))));
     r.ask("start");
     // niemand lässt los: die Aufnahme endet von selbst und wird trotzdem erkannt
     let store = RecordingStore::new(r.dir.path().join("recordings"));
-    for _ in 0..500 {
-        if store.pending().iter().any(|p| p.text.is_some()) { break }
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    eventually("Teilaufnahme nach Schreibfehler erkannt", || store.pending().iter().any(|p| p.text.is_some()));
     let p = store.pending().remove(0);
     assert_eq!((p.partial, p.text.as_deref()), (true, Some("bis hierhin")));
     assert_eq!(tell_core::wav::read_pcm16(&p.wav).unwrap().samples.len() as u64, (LIMIT - 44) / 2);
@@ -401,21 +414,26 @@ fn a_dictation_racing_the_restart_arrives_or_is_refused() {
 fn stalled_clients_are_capped_and_thrown_out() {
     let r = run(vec![], Screen::default(), PATIENT, || Ok(Arc::new(MockAsr::text("x"))));
     let stalled: Vec<_> = (0..16).map(|_| std::os::unix::net::UnixStream::connect(&r.socket).unwrap()).collect();
+    // Der Annahme-Thread kann hinter den 16 Verbindungen zurückliegen: warten, bis alle belegt und die Kappe greift.
+    eventually("16 stumme Verbindungen belegen die Kappe", || r.ask("status")["error"]["code"] == "busy");
     assert_eq!(r.ask("status")["error"]["code"], "busy");
-    std::thread::sleep(Duration::from_millis(5500));
+    eventually("stumme Verbindungen werden nach dem Lese-Timeout verworfen", || r.ask("status")["ok"] == true);
     assert_eq!(r.ask("status")["ok"], true, "stumme Verbindungen blockieren nicht dauerhaft");
     drop(stalled);
     r.end().unwrap();
 }
 
 fn eventually(what: &str, check: impl Fn() -> bool) {
-    for _ in 0..500 {
+    let deadline = std::time::Instant::now() + PATIENT;
+    loop {
         if check() {
             return;
         }
+        if std::time::Instant::now() >= deadline {
+            panic!("nicht eingetreten: {what}");
+        }
         std::thread::sleep(Duration::from_millis(10));
     }
-    panic!("nicht eingetreten: {what}");
 }
 
 #[test]
@@ -503,12 +521,7 @@ fn a_short_dictation_queued_behind_slow_ones_is_not_called_hung() {
             r.keys.send(HotkeyEvent { trigger: TriggerId::Primary, pressed, cancelled: false }).unwrap();
         }
     }
-    for _ in 0..1500 {
-        if r.screen.pasted.lock().unwrap().len() == 3 {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    eventually("alle drei Diktate eingefügt", || r.screen.pasted.lock().unwrap().len() == 3);
     assert_eq!(r.screen.pasted.lock().unwrap().len(), 3, "{:?}", r.screen.hints.lock().unwrap());
     assert!(r.screen.hints.lock().unwrap().iter().all(|h| !h.contains("hängt")), "gesunder Dienst wird nicht beendet");
     // Der Text steht schon im Feld, bevor der Dienst das Diktat fertig verbucht hat
@@ -526,21 +539,42 @@ fn watch_throttles_level_updates_to_30hz_while_forwarding_state_transitions_imme
     let socket = dir.path().join("run/tell.sock");
     let stop_flag = Arc::new(AtomicBool::new(false));
     let capture_stop = stop_flag.clone();
+    // Die Capture-Schleife startet erst, wenn der Test das Aufnahmesignal gibt, und meldet, wenn alle Blöcke geliefert sind.
+    let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    let go_rx = Arc::new(Mutex::new(Some(go_rx)));
+    let done_tx = Arc::new(Mutex::new(done_tx));
     let d = Daemon::bind(&socket, Services {
         recordings: dir.path().join("recordings"),
         load_engine: Box::new(|| Ok(Arc::new(MockAsr::text("gedrosselt")))),
         capture: Box::new(move |mut on_block| {
             capture_stop.store(false, Ordering::SeqCst);
             let flag = capture_stop.clone();
+            let go = go_rx.clone();
+            let done = done_tx.clone();
             let t = std::thread::spawn(move || {
+                let rx = go.lock().unwrap_or_else(|p| p.into_inner()).take();
+                if let Some(rx) = rx {
+                    let _ = rx.recv_timeout(Duration::from_secs(10));
+                }
                 let block = vec![2000i16; 320]; // 20 ms
-                for _ in 0..25 {
+                let start = std::time::Instant::now();
+                for i in 0..25u64 {
+                    if flag.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    // Absolute 100-Hz-Taktung (10 ms je Block); unter Last werden fällige Blöcke gebündelt nachgeliefert,
+                    // statt den Test künstlich in die Länge zu ziehen.
+                    let due = start + Duration::from_millis(i * 10);
+                    if let Some(wait) = due.checked_duration_since(std::time::Instant::now()) {
+                        std::thread::sleep(wait);
+                    }
                     if flag.load(Ordering::SeqCst) {
                         break;
                     }
                     on_block(&block);
-                    std::thread::sleep(Duration::from_millis(10)); // 100 Hz Input > 30 Hz Drossel
                 }
+                let _ = done.lock().unwrap_or_else(|p| p.into_inner()).send(());
             });
             let flag = capture_stop.clone();
             let stop: StopCapture = Box::new(move || {
@@ -586,7 +620,8 @@ fn watch_throttles_level_updates_to_30hz_while_forwarding_state_transitions_imme
     ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
 
     assert_eq!(request(&socket, "start").unwrap()["state"], "recording");
-    std::thread::sleep(Duration::from_millis(280));
+    go_tx.send(()).unwrap();
+    done_rx.recv_timeout(Duration::from_secs(10)).expect("Capture-Blöcke geliefert");
     assert_eq!(request(&socket, "stop").unwrap()["text"], "gedrosselt");
 
     let events = watcher.join().unwrap();
@@ -745,14 +780,18 @@ fn recording_to_processing_is_one_atomic_state_change_and_delivery_time_covers_i
     }
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("run/tell.sock");
+    let capture_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let capture_done_thread = capture_done.clone();
     let d = Daemon::bind(&socket, Services {
         recordings: dir.path().join("recordings"),
         load_engine: Box::new(|| Ok(Arc::new(MockAsr::text("langsam")))), 
-        capture: Box::new(|mut on_block| {
+        capture: Box::new(move |mut on_block| {
+            let done = capture_done_thread.clone();
             let t = std::thread::spawn(move || {
                 for _ in 0..10 {
                     on_block(&vec![2000i16; 1600]);
                 }
+                done.store(true, std::sync::atomic::Ordering::SeqCst);
             });
             let stop: StopCapture = Box::new(move || t.join().map_err(|_| "weg".into()));
             Ok(stop.into())
@@ -768,6 +807,7 @@ fn recording_to_processing_is_one_atomic_state_change_and_delivery_time_covers_i
     eventually("Modell bereit", || request(&socket, "status").unwrap()["model"] == "ready");
     let watch_sock = socket.clone();
     let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let (recording_tx, recording_rx) = std::sync::mpsc::channel();
     let watcher = std::thread::spawn(move || {
         let mut stream = UnixStream::connect(&watch_sock).unwrap();
         stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
@@ -775,12 +815,17 @@ fn recording_to_processing_is_one_atomic_state_change_and_delivery_time_covers_i
         let mut reader = BufReader::new(stream);
         let mut events = Vec::new();
         let mut line = String::new();
+        let mut saw_recording = false;
         while reader.read_line(&mut line).unwrap_or(0) > 0 {
             let v: Value = serde_json::from_str(&line).unwrap();
             if events.is_empty() {
                 let _ = ready_tx.send(());
             }
-            let done = events.iter().any(|e: &Value| e["state"] == "recording") && v["state"] == "idle";
+            if !saw_recording && v["state"] == "recording" {
+                saw_recording = true;
+                let _ = recording_tx.send(());
+            }
+            let done = saw_recording && v["state"] == "idle";
             events.push(v);
             line.clear();
             if done {
@@ -791,7 +836,8 @@ fn recording_to_processing_is_one_atomic_state_change_and_delivery_time_covers_i
     });
     ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
     assert_eq!(request(&socket, "start").unwrap()["state"], "recording");
-    std::thread::sleep(Duration::from_millis(30));
+    recording_rx.recv_timeout(Duration::from_secs(10)).expect("watch hat den Aufnahme-Zustand gemeldet");
+    eventually("Aufnahme-Blöcke geliefert", || capture_done.load(std::sync::atomic::Ordering::SeqCst));
     let t = std::time::Instant::now();
     let answer = request(&socket, "stop").unwrap();
     let elapsed = t.elapsed().as_millis() as u64;
@@ -811,9 +857,12 @@ fn recording_to_processing_is_one_atomic_state_change_and_delivery_time_covers_i
 }
 
 
-/// Zählt die Recognition-Reihenfolge: alte Aufnahmen (Wert 100) und Live (Wert 500), jeweils 250 ms
+/// Zählt die Recognition-Reihenfolge: alte Aufnahmen (Wert 100) und Live (Wert 500).
+/// Das erste alte Stück hält an, bis der Test das Live-Diktat eingereiht hat.
 struct OrderedAsr {
     order: Mutex<Vec<&'static str>>,
+    first_started: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    first_release: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
 }
 
 impl AsrEngine for OrderedAsr {
@@ -824,9 +873,18 @@ impl AsrEngine for OrderedAsr {
         if s.iter().all(|x| *x == 0.0) {
             return Ok(String::new());
         }
-        std::thread::sleep(Duration::from_millis(250));
         let is_live = s.iter().any(|x| *x > 0.01);
         let tag = if is_live { "live" } else { "alt" };
+        if !is_live {
+            let started = self.first_started.lock().unwrap_or_else(|p| p.into_inner()).take();
+            if let Some(tx) = started {
+                let _ = tx.send(());
+                let release = self.first_release.lock().unwrap_or_else(|p| p.into_inner()).take();
+                if let Some(rx) = release {
+                    let _ = rx.recv_timeout(Duration::from_secs(10));
+                }
+            }
+        }
         self.order.lock().unwrap().push(tag);
         Ok(tag.into())
     }
@@ -841,15 +899,42 @@ fn live_dictation_jumps_between_recovery_items_and_is_never_marked_done_by_recov
         let mut rec = store.start(16_000).unwrap();
         rec.write_block(&vec![100i16; 16_000]).unwrap();
         old_ids.push(rec.finish().unwrap().id);
-        std::thread::sleep(Duration::from_millis(5));
     }
-    let asr = Arc::new(OrderedAsr { order: Mutex::default() });
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let asr = Arc::new(OrderedAsr {
+        order: Mutex::default(),
+        first_started: Mutex::new(Some(started_tx)),
+        first_release: Mutex::new(Some(release_rx)),
+    });
     let engine = asr.clone();
     let r = run_in(dir, vec![500i16; 16_000], 0, Screen::default(), PATIENT, move || Ok(engine));
     eventually("Modell bereit", || r.ask("status")["model"] == "ready");
-    std::thread::sleep(Duration::from_millis(30)); // Recovery hat das erste alte Stück begonnen
+    started_rx.recv_timeout(Duration::from_secs(10)).expect("Recovery hat das erste alte Stück begonnen");
     assert_eq!(r.ask("start")["state"], "recording");
-    let live = r.ask("stop");
+    let stop_socket = r.socket.clone();
+    let stopping = std::thread::spawn(move || request(&stop_socket, "stop").unwrap());
+    // Warten, bis die Zustellung das Live-Diktat abgeschlossen und in die Warteschlange gelegt hat:
+    // Zustand wechselt zu transcribing und die fertige Live-WAV (nicht eine der alten) liegt auf der Platte.
+    eventually("Live-Diktat beendet und eingereiht", || {
+        let live_wav = std::fs::read_dir(r.dir.path().join("recordings"))
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .filter(|e| {
+                        let name = e.file_name().to_string_lossy().to_string();
+                        name.ends_with(".wav") && !name.ends_with(".done.wav") && !old_ids.iter().any(|id| name == format!("{id}.wav"))
+                    })
+                    .count()
+            })
+            .unwrap_or(0);
+        r.ask("status")["state"] == "transcribing" && live_wav == 1
+    });
+    // Zwischen fertiger WAV (Ende close_live) und push_live liegen im Dienst nur noch wenige Anweisungen;
+    // das kurze Nachfassen gibt dem Annahme-Thread sicher Zeit, den Live-Job in die Prioritätswarteschlange zu legen.
+    std::thread::sleep(Duration::from_millis(50));
+    release_tx.send(()).unwrap();
+    let live = stopping.join().unwrap();
     assert_eq!(live["text"], "live", "{live}");
     assert_eq!(*r.screen.pasted.lock().unwrap(), ["live"]);
     eventually("beide alten Aufnahmen nachgeholt", || r.pending().iter().all(|p| p.1.is_some()));

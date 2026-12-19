@@ -1,6 +1,6 @@
 ENGLISH
 
-Tell is free, open source, and needs no account, no subscription, and no demo login. There are no in-app purchases and no external payment or donation links in this iOS app. Once the speech model is set up, dictation and meetings work offline.
+Tell is free, open source, and needs no account, no subscription, and no demo login. Under Settings > "Tell unterstützen", Tell offers three optional consumable tip-jar in-app purchases (app.usetell.Tell.tip.small, .medium, .large) powered by StoreKit 2 to support development. Tips are strictly voluntary and do not unlock any features; there are no external payment or donation links in this iOS app. Once the speech model is set up, dictation and meetings work offline.
 
 WHY TELL ASKS FOR THESE PERMISSIONS
 - Microphone and speech recognition: dictation and meeting transcripts. Speech is processed on the iPhone and never sent to a server.
@@ -23,7 +23,7 @@ Parts of the interface are in German.
 
 DEUTSCH
 
-Tell ist kostenlos, Open Source und braucht kein Konto, kein Abo und keinen Demo-Login. Diese iOS-App enthält keine In-App-Käufe und keine externen Zahlungs- oder Spenden-Links. Sobald das Sprachmodell eingerichtet ist, funktionieren Diktat und Meetings auch offline.
+Tell ist kostenlos, Open Source und braucht kein Konto, kein Abo und keinen Demo-Login. Unter Einstellungen > „Tell unterstützen“ bietet Tell drei freiwillige Consumable-Trinkgelder über StoreKit 2 (app.usetell.Tell.tip.small, .medium, .large) zur Unterstützung der Weiterentwicklung. Trinkgelder sind rein freiwillig und schalten keine Funktionen frei; es gibt keine externen Zahlungs- oder Spenden-Links in dieser iOS-App. Sobald das Sprachmodell eingerichtet ist, funktionieren Diktat und Meetings auch offline.
 
 WARUM TELL DIESE BERECHTIGUNGEN BRAUCHT
 - Mikrofon und Spracherkennung: Diktat und Meeting-Transkripte. Die Sprache wird auf dem iPhone verarbeitet und nie an einen Server geschickt.

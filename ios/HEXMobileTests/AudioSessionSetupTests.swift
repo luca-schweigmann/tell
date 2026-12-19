@@ -263,6 +263,34 @@ final class AudioSessionSetupTests: XCTestCase {
         }
     }
 
+    func testMusicFadeCanOverlapOnlyAfterTheCategoryWasAccepted() throws {
+        let session = FakeAudioSession()
+        var moments: [[FakeAudioSession.Call]] = []
+        for (playing, mixed) in [(false, false), (true, true)] {
+            _ = try TellAudio.musicStateIfNeeded(session, otherAudio: playing, mixed: mixed) {
+                moments.append(session.calls)
+            }
+        }
+        session.failsCategory = true
+        XCTAssertThrowsError(try TellAudio.musicStateIfNeeded(session, otherAudio: true) {
+            moments.append(session.calls)
+        })
+        XCTAssertTrue(moments.isEmpty)
+        session.failsCategory = false
+        XCTAssertEqual(try TellAudio.musicStateIfNeeded(session, otherAudio: true) {
+            moments.append(session.calls)
+        }, .interruptedByUs)
+        XCTAssertEqual(moments, [[.category(.playback, .default, [])]])
+        XCTAssertEqual(session.calls.last, .active(true, []))
+    }
+
+    func testReclaimFailureStillNotifiesTheInterruptedPlayer() {
+        let session = FakeAudioSession()
+        session.failsCategory = true
+        XCTAssertThrowsError(try TellAudio.release(session, musicState: .interruptedByUs))
+        XCTAssertEqual(session.calls, [.active(false, .notifyOthersOnDeactivation)])
+    }
+
     func testTheKeyboardAsksAudioItsCaptureStoppedToResume() throws {
         let session = FakeAudioSession()
         XCTAssertTrue(try InterruptedAudio.askToResume(session))

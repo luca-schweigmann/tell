@@ -4,6 +4,8 @@
 
 #[cfg(feature = "cohere-onnx")]
 mod cohere;
+#[cfg(any(target_os = "linux", windows))]
+mod idle;
 mod mock;
 mod select;
 #[cfg(feature = "sherpa")]
@@ -14,6 +16,10 @@ mod threads;
 #[cfg(feature = "cohere-onnx")]
 pub use cohere::{probe_runtime, runtime_candidates, runtime_file_name, CohereOnnxConfig, CohereOnnxEngine};
 pub use mock::MockAsr;
+#[cfg(any(target_os = "linux", windows))]
+pub use select::load_service_engine;
+#[cfg(not(any(target_os = "linux", windows)))]
+pub use select::load_engine as load_service_engine;
 pub use select::{
     cohere_complete, cohere_files, load_engine, CohereMode, EngineSpec, Loaded, COHERE_BUILT, COHERE_FILES, COHERE_LANGUAGES, COHERE_MODEL_NAME, ENGINE_BUILT,
     ENGINE_COHERE, ENGINE_PARAKEET,
@@ -59,6 +65,14 @@ impl AsrError {
 
 pub trait AsrEngine: Send + Sync {
     fn name(&self) -> String;
+
+    /// Fordert das Modell bei Aufnahmebeginn an, ohne auf den Ladevorgang zu warten.
+    fn prepare(&self) {}
+
+    /// Ist das Modell im Speicher? Eine entladene Engine kann weiter Aufträge annehmen.
+    fn model_loaded(&self) -> bool {
+        true
+    }
 
     /// Mono-Samples in [-1, 1] erkennen. Gibt den rohen Text (ohne Nachbearbeitung) zurück.
     fn transcribe(&self, samples: &[f32], sample_rate: u32) -> Result<String, AsrError>;

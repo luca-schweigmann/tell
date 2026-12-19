@@ -514,9 +514,8 @@ struct HistoryRow: View {
     }
 
     private func openWordFix(_ index: Int) {
-        let all = WordFix.words(in: text)
-        guard all.indices.contains(index) else { return }
-        fixingWord = WordFixSelection(index: index, heard: all[index].word)
+        guard let match = WordFix.word(at: index, in: text) else { return }
+        fixingWord = WordFixSelection(index: index, heard: match.word)
     }
 
     /// Klick-auf-Wort-Korrektur: Text sofort sichtbar aktualisieren, Verlauf sichern und auf Wunsch ins Glossar legen.

@@ -15,7 +15,101 @@ final class WaveO7DesignParityTests: XCTestCase {
         return url
     }
 
+    func testSettingsWindowKeepsItsFrameAcrossNavigationAndChangingContent() throws {
+        _ = NSApplication.shared
+        let state = SettingsRenderer.sampleState()
+        state.settingsTab = .general
+        let controller = SettingsWindowController(state: state)
+        let window = try XCTUnwrap(controller.window)
+        defer {
+            window.delegate = nil
+            window.close()
+        }
+        XCTAssertFalse(window.isVisible)
+        XCTAssertEqual(window.frameAutosaveName, "TellSettings7")
+        controller.windowFrameAutosaveName = ""
+        XCTAssertTrue(window.styleMask.isSuperset(of: [.titled, .closable, .miniaturizable, .resizable]))
+        let start = NSSize(width: 780, height: 580)
+        let minimum = NSSize(width: 700, height: 480)
+        XCTAssertEqual(window.frame.size, start)
+
+        func checkFrame(_ frame: NSRect, file: StaticString = #filePath, line: UInt = #line) {
+            for _ in 0..<5 {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+                window.contentView?.layoutSubtreeIfNeeded()
+                XCTAssertEqual(window.frame, frame, state.settingsTab.title, file: file, line: line)
+            }
+            XCTAssertEqual(window.title, state.settingsTab.title, file: file, line: line)
+            XCTAssertEqual(window.toolbar?.items.filter { $0.label == "Problem oder Idee melden" }.count, 1, file: file, line: line)
+        }
+        checkFrame(window.frame)
+        for size in [start, minimum, NSSize(width: 922, height: 650)] {
+            window.setContentSize(size)
+            let frame = window.frame
+            XCTAssertEqual(frame.size, size)
+            for tab in SettingsTab.allCases {
+                state.open(try XCTUnwrap(MainRoute(path: "einstellungen/\(tab.rawValue)")))
+                XCTAssertEqual(state.settingsTab, tab)
+                checkFrame(frame)
+                if tab == .general {
+                    state.accessibility = false
+                    checkFrame(frame)
+                    state.accessibility = true
+                    checkFrame(frame)
+                }
+            }
+        }
+        window.setContentSize(NSSize(width: 500, height: 300))
+        window.contentView?.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        checkFrame(window.frame)
+        XCTAssertEqual(window.frame.size, minimum)
+        XCTAssertFalse(window.isVisible)
+    }
+
+    func testSettingsOpenAtLastSelectionAndSyncRoutesToGeneral() {
+        let state = SettingsRenderer.sampleState()
+        var opened: [SettingsTab] = []
+        state.onOpenSettings = { [weak state] in
+            if let state { opened.append(state.settingsTab) }
+        }
+        state.open(.agents)
+        state.open(.settings)
+        XCTAssertFalse(state.deviceSyncPresented)
+        state.openDeviceSync()
+        XCTAssertEqual(opened, [.agents, .agents, .general])
+        XCTAssertTrue(state.deviceSyncPresented)
+        XCTAssertFalse(state.feedbackPresented)
+    }
+
     // MARK: Klick-auf-Wort-Korrektur
+
+    func testWordFixUsesTheSameRangesAsTheVisibleWordLinks() {
+        let texts = [
+            "", "  \t\n", "Hallo x? T3? Ja!", "Müller’s E-Mail, 1.234,56 €.",
+            "👩🏽‍💻 Gru\u{308}ße\u{00a0}aus Köln!\r\nこんにちは 世界. مرحبا", "a\u{200B}b 🏳️‍🌈 c",
+            String(repeating: "Eins, zwei, drei.\n", count: 50),
+        ]
+        for text in texts {
+            let links = WordFix.words(in: text)
+            for index in -1...links.count {
+                let match = WordFix.word(at: index, in: text)
+                var expected = text
+                if links.indices.contains(index) {
+                    let link = links[index]
+                    XCTAssertEqual(match?.range, link.range)
+                    XCTAssertEqual(match?.word, link.word)
+                    XCTAssertFalse(link.word.allSatisfy(\.isWhitespace))
+                    expected.replaceSubrange(link.range, with: "neu 👋")
+                } else {
+                    XCTAssertNil(match)
+                }
+                let result = WordFix.replacingWord(at: index, in: text, with: " neu 👋\n")
+                XCTAssertTrue(result.utf8.elementsEqual(expected.utf8), "Stelle \(index) in \(text)")
+                XCTAssertEqual(WordFix.replacingWord(at: index, in: text, with: " \t"), text)
+            }
+        }
+    }
 
     func testWordFixUpdatesVisibleTextAndPersistsGlossaryWithAlias() throws {
         let root = try tempDir("wordfix")

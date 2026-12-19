@@ -138,14 +138,27 @@ fn load_cohere(spec: &EngineSpec) -> Result<SharedEngine, String> {
 }
 
 pub fn load_engine(spec: &EngineSpec) -> Result<Loaded, AsrError> {
+    select(spec, || load_parakeet(spec))
+}
+
+/// Im Dienst bleibt Parakeet nach dem letzten Diktat so lange warm wie auf dem Mac.
+#[cfg(any(target_os = "linux", windows))]
+pub fn load_service_engine(spec: &EngineSpec) -> Result<Loaded, AsrError> {
+    select(spec, || {
+        let spec = spec.clone();
+        super::idle::load(std::time::Duration::from_secs(60), move || load_parakeet(&spec))
+    })
+}
+
+fn select(spec: &EngineSpec, parakeet: impl FnOnce() -> Result<SharedEngine, AsrError>) -> Result<Loaded, AsrError> {
     if !spec.wants_cohere() {
-        return Ok(Loaded { engine: load_parakeet(spec)?, fallback: None });
+        return Ok(Loaded { engine: parakeet()?, fallback: None });
     }
     let why = match load_cohere(spec) {
         Ok(engine) => return Ok(Loaded { engine, fallback: None }),
         Err(why) => why,
     };
-    match load_parakeet(spec) {
+    match parakeet() {
         Ok(engine) => {
             let note = format!("Cohere nicht nutzbar, Parakeet übernimmt: {why}");
             eprintln!("tell: {note}");

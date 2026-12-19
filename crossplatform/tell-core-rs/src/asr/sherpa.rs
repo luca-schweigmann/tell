@@ -22,6 +22,44 @@ pub struct SherpaOnnxEngine {
     variant: ModelVariant,
 }
 
+// sherpa-onnx 2.0.3 liest die Optionen aller drei ONNX-Sitzungen beim Erzeugen aus „cpu:<Datei>“.
+#[cfg(any(target_os = "linux", windows))]
+fn create_recognizer(c: &mut OfflineRecognizerConfig) -> Option<OfflineRecognizer> {
+    use std::fs::{self, File, OpenOptions};
+    use std::io::Write;
+
+    const CPU_OPTIONS: &[u8] = b"EnableCpuMemArena=0\nSessionConfig.session.intra_op.allow_spinning=0\n";
+    let path = std::env::temp_dir().join(format!("tell-ort-{}.conf", crate::fsutil::uuid_v4()));
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.share_mode(1); // FILE_SHARE_READ
+    }
+    let Ok(mut file) = options.open(&path) else { return OfflineRecognizer::create(c) };
+    // Bei einer unlesbaren Konfigurationsdatei beendet sherpa den Prozess.
+    if let Some(name) = path.to_str() {
+        if file.write_all(CPU_OPTIONS).is_ok() && File::open(&path).is_ok() {
+            c.model_config.provider = Some(format!("cpu:{name}"));
+        }
+    }
+    let recognizer = OfflineRecognizer::create(c);
+    drop(file);
+    let _ = fs::remove_file(path);
+    recognizer
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+fn create_recognizer(c: &mut OfflineRecognizerConfig) -> Option<OfflineRecognizer> {
+    OfflineRecognizer::create(c)
+}
+
 impl SherpaOnnxEngine {
     pub fn new(cfg: &SherpaConfig) -> Result<Self, AsrError> {
         let Some(variant) = model_variant(&cfg.model_dir) else {
@@ -40,7 +78,7 @@ impl SherpaOnnxEngine {
         c.model_config.model_type = Some("nemo_transducer".into());
         c.model_config.num_threads = cfg.num_threads.max(1);
         c.decoding_method = Some("greedy_search".into());
-        let recognizer = OfflineRecognizer::create(&c).ok_or_else(|| AsrError::ModelLoad(cfg.model_dir.display().to_string()))?;
+        let recognizer = create_recognizer(&mut c).ok_or_else(|| AsrError::ModelLoad(cfg.model_dir.display().to_string()))?;
         Ok(Self { recognizer, threads: c.model_config.num_threads, variant })
     }
 }

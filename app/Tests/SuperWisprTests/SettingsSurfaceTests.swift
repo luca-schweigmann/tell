@@ -40,19 +40,31 @@ final class SettingsSurfaceTests: XCTestCase {
             // Die Texterkennung verliert mitunter Umlaute („Worter“)
             XCTAssertTrue(texts("sidebar").contains { $0.range(of: title, options: .diacriticInsensitive) != nil }, "Sidebar: \(title)")
         }
-        // Feedback steht nur in der Titelleiste
-        XCTAssertEqual(texts("settings-toolbar"),
-                       SettingsTab.allCases.map { "\($0.title) | Symbol" } + ["\(SettingsToolbar.feedbackLabel) | Symbol"])
         let expected: [String: [String]] = [
-            "Allgemein": ["Beim Anmelden starten", "Töne abspielen", "Verlauf speichern", "Mit iPhone und anderen Geräten abgleichen"],
+            "Allgemein": ["Beim Anmelden starten", "Töne abspielen", "Verlauf speichern", "Mit iPhone und anderen Geräten abgleichen",
+                          "Tell unterstützen", "Kaffee spendieren ↗"],
             "Diktieren": ["Taste zum Diktieren", "Mikrofon", "Aus meinen Korrekturen lernen", "Diktate auch kopieren"],
             "Aufnehmen": ["Taste für App-Shots", "App-Shot geht an", "Taste für Videos", "Neue Videos nur auf diesem Mac", "Neue Meetings nur auf diesem Mac"],
             "KI-Agents": ["KI-Agents dürfen Tell lesen", "Diktate", "Meetings", "App-Shots und Videos", "Wörter", "Agent verbinden"],
             "Erweitert": AdvancedTopic.allCases.map(\.title),
         ]
         XCTAssertEqual(Set(expected.keys), Set(SettingsTab.allCases.map(\.title)))
+        let titles = SettingsTab.allCases.map(\.title)
         for tab in SettingsTab.allCases {
-            let lines = texts("settings-\(tab.rawValue)")
+            let key = "settings-\(tab.rawValue)"
+            let lines = texts(key)
+            let visible = try XCTUnwrap(nodes[key]).filter { $0.role == "OCR" }.map(\.text)
+            XCTAssertTrue((expected[tab.title] ?? []).contains { label in
+                visible.contains { $0.range(of: label, options: .diacriticInsensitive) != nil }
+            }, "\(tab.title): Seiteninhalt fehlt im Fensterabzug")
+            let page = try XCTUnwrap(nodes[key]).filter { $0.role != "OCR" }
+            let sidebar = page.filter { $0.role == "AXStaticText" && titles.contains($0.text) }
+            XCTAssertEqual(sidebar.map(\.text), titles, tab.title)
+            XCTAssertFalse(page.contains { $0.text == "Problem oder Idee melden" })
+            let toolbar = try XCTUnwrap(nodes["settings-toolbar-\(tab.rawValue)"])
+            XCTAssertEqual(toolbar.filter { $0.role == "AXButton" && $0.text == "Problem oder Idee melden" }.count, 1)
+            XCTAssertFalse(toolbar.contains { titles.contains($0.text) })
+            XCTAssertEqual(page.filter { $0.role == "AXButton" && $0.text == "Kaffee spendieren ↗" }.count, tab == .general ? 1 : 0)
             for label in expected[tab.title] ?? [] {
                 // Die Texterkennung verliert mitunter Umlaute
                 XCTAssertTrue(lines.contains { $0.range(of: label, options: .diacriticInsensitive) != nil }, "\(tab.title): \(label) fehlt")
@@ -108,10 +120,7 @@ final class SettingsSurfaceTests: XCTestCase {
     /// Ob der Ton stimmt und der Fokus auf die Pille kommt, bleibt Handprüfung.
     func testVoiceOverHearsNamesOnceAndInOrder() throws {
         let nodes = try surfaces()
-        let spoken = nodes.mapValues { all in
-            // System-Rollbalken (samt namenlosen Pfeilen dahinter) und die Texterkennung zählen nicht
-            all.filter { $0.role != "OCR" }.prefix { $0.role != "AXScrollBar" }
-        }
+        let spoken = nodes.mapValues { $0.filter { $0.role != "OCR" } }
         let controls: Set = ["AXButton", "AXCheckBox", "AXPopUpButton", "AXMenuButton", "AXRadioButton", "AXRadioGroup", "AXTextField",
                              "AXTextArea", "AXSlider", "AXImage"]
         let covered = spoken.keys.filter { $0.hasPrefix("pill-") || $0.hasPrefix("settings-") || $0.hasPrefix("videos") }

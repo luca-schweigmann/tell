@@ -15,6 +15,9 @@ final class AboutTell: NSObject, NSWindowDelegate {
         "Sparkle (MIT), mit Teilen unter BSD, MIT und zlib",
     ]
 
+    /// Freiwillige Unterstützung; öffnet nur auf Klick den Browser, kein Netz im Hintergrund.
+    nonisolated static let supportURL = URL(string: "https://usetell.app/support#unterstuetzen")!
+
     nonisolated static func versionLine(info: [String: Any]?) -> String {
         guard let version = info?["CFBundleShortVersionString"] as? String else { return "Tell (Entwicklungs-Build)" }
         return "Tell \(version)" + ((info?["CFBundleVersion"] as? String).map { " (Build \($0))" } ?? "")
@@ -104,6 +107,8 @@ struct AboutTellView: View {
                         }
                         .padding().frame(width: 340)
                     }
+                Button("Tell unterstützen") { NSWorkspace.shared.open(AboutTell.supportURL) }
+                    .buttonStyle(.link)
             }
             .font(.caption)
         }

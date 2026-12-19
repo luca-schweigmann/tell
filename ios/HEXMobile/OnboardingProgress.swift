@@ -186,14 +186,14 @@ enum PracticeGuidance: Equatable, Sendable {
 /// Source language of `Localizable.xcstrings` is English; every key carries explicit DE + EN entries.
 enum OnboardingCopy {
     static let speakHeadlineKey = "Just speak."
-    static let speakSubcopyKey = "Tell needs the microphone to turn your voice into text on this iPhone."
+    static let speakSubcopyKey = "Tell uses your microphone. Your voice stays on this iPhone."
     static let trySayingLabelKey = "Try saying"
     static let suggestionSentenceKey = "“I’ll be there in five minutes.”"
     static let recognizedLocallyKey = "Recognized on your iPhone"
     static let recognizingKey = "Recognizing…"
-    static let silentHintKey = "I didn't hear anything. Tap Speak to try again."
+    static let silentHintKey = "I didn’t hear anything."
     static let micDeniedTitleKey = "Microphone is off."
-    static let micDeniedBodyKey = "Turn on the microphone for Tell to dictate."
+    static let micDeniedBodyKey = "Turn on the microphone for Tell in Settings."
     static let continueKey = "Continue"
     static let speakKey = "Speak"
     static let doneKey = "Done"
@@ -202,8 +202,8 @@ enum OnboardingCopy {
     static let keyboardHeadlineKey = "In your messages, too."
     static let laterKey = "Later"
     static let allowFullAccessKey = "Allow Full Access"
-    static let fullAccessTrustKey = "Why full access? So the Tell keyboard and the app can process your dictation together. Speech recognition runs right on your iPhone. Without full access you can still type."
-    static let keyboardsMissingBodyKey = "Open Apps › Tell. If “Keyboards” is missing, close Settings completely and reopen it."
+    static let fullAccessTrustKey = "Full Access connects the keyboard and the app. Your voice stays on this iPhone."
+    static let keyboardsMissingBodyKey = "Can’t find Keyboards? Close Settings and open Apps › Tell again."
     static let openSettingsKey = "Open Settings"
     static let languageSectionKey = "Language"
     static let languageAutomaticKey = "Automatic"
@@ -212,12 +212,12 @@ enum OnboardingCopy {
     static let stylePolishedTitleKey = "Polished"
     static let styleCasualTitleKey = "Casual"
     static let practiceHeadlineKey = "On your keyboard"
-    static let practicePlaceholderKey = "Say anything…"
+    static let practicePlaceholderKey = "Your message…"
     static let enableFullAccessKey = "Allow full access to dictate"
     static let tapTellKeyKey = "Tap “Dictate” and speak."
     static let hitHeadlineKey = "Nailed it."
-    static let hitSubcopyKey = "That’s how you dictate in WhatsApp, Mail, and every other app from now on."
-    static let wordCorrectionChipKey = "Word spelled wrong? Remember it"
+    static let hitSubcopyKey = "You can do the same in Messages and Mail."
+    static let wordCorrectionChipKey = "Correct and remember a word"
     static let getStartedKey = "Get started"
     static let correctionSheetTitleKey = "Remember word"
     static let correctSpellingLabelKey = "Correct spelling"
@@ -230,7 +230,7 @@ enum OnboardingCopy {
     static let incompleteMicRowKey = "Turn on the microphone"
     static let preparingKey = "Getting speech recognition ready"
     static let waitHintKey = "You can set up the keyboard while you wait."
-    static let failedKey = "Tell couldn’t recognize your words."
+    static let failedKey = "Please say that again."
     static let retryKey = "Try again"
     static let styleNotesTitleKey = "Notes"
     static let keyboardsKey = "Keyboards"
@@ -252,20 +252,20 @@ enum OnboardingCopy {
     static let guideAllowKey = "Tell is on. Turn on Allow Full Access."
     static let guideReadyKey = "Tell and full access are on."
     static let personalSampleKey = "I’ll bring the coffee. We can start at nine."
-    static let tryOnKeyboardKey = "Try it on the keyboard now"
+    static let tryOnKeyboardKey = "Try it on the keyboard"
     static let soundsSameKey = "With this sentence, both sound the same."
     static let whatTellStoresKey = "What Tell stores ›"
     static let openKeyboardsStepKey = "Open Keyboards"
     static let turnOnTellStepKey = "Turn on Tell"
     static let testHereKey = "Test the keyboard here"
-    static let practiceHintKey = "Add to your message. “Shall I bring you a coffee?”"
+    static let practiceHintKey = "Try “Shall I bring you a coffee?”"
     static let keyboardSetUpKey = "Keyboard set up. Now try the Tell key."
     static let nothingHeardKey = "Nothing heard yet. Hold the key while you speak."
     static let copyMessageKey = "Copy message"
-    static let tapWordHintKey = "Tap a word to fix how it is spelled."
-    static let tellActiveAllowAccessKey = "Tell is active. Now turn on Allow Full Access."
+    static let tapWordHintKey = "Tap a word to correct it."
+    static let tellActiveAllowAccessKey = "Tell is active. Turn on “Allow Full Access”."
     static let openFullAccessSettingsKey = "Open Full Access in Settings"
-    static let fullAccessPathKey = "Settings › Apps › Tell › Keyboards › Allow Full Access"
+    static let fullAccessPathKey = "Apps › Tell › Keyboards"
     static let allLocalizationKeys = [
         tellActiveAllowAccessKey,
         fullAccessPathKey,
@@ -350,33 +350,33 @@ enum OnboardingCopy {
     ]
 
     static let expectedGermanCopy: [String: String] = [
-        tellActiveAllowAccessKey: "Tell ist aktiv. Schalte jetzt noch „Vollen Zugriff erlauben“ ein.",
-        fullAccessPathKey: "Einstellungen › Apps › Tell › Tastaturen › Vollen Zugriff erlauben",
+        tellActiveAllowAccessKey: "Tell ist aktiv. Schalte „Vollen Zugriff erlauben“ ein.",
+        fullAccessPathKey: "Apps › Tell › Tastaturen",
         openFullAccessSettingsKey: "Vollzugriff in Einstellungen öffnen",
-        tryOnKeyboardKey: "Jetzt auf der Tastatur ausprobieren",
+        tryOnKeyboardKey: "Auf der Tastatur ausprobieren",
         soundsSameKey: "Bei diesem Satz klingt beides gleich.",
         whatTellStoresKey: "Was Tell speichert ›",
         openKeyboardsStepKey: "Tastaturen öffnen",
         turnOnTellStepKey: "Tell einschalten",
         testHereKey: "Tastatur hier testen",
-        practiceHintKey: "Ergänze deine Nachricht. ‚Soll ich dir einen Kaffee mitbringen?‘",
+        practiceHintKey: "Sag „Soll ich Kaffee mitbringen?“",
         keyboardSetUpKey: "Tastatur eingerichtet. Probiere jetzt die Tell-Taste.",
         nothingHeardKey: "Noch nichts gehört. Halte die Taste beim Sprechen gedrückt.",
         copyMessageKey: "Nachricht kopieren",
-        tapWordHintKey: "Tippe auf ein Wort, um es zu korrigieren.",
+        tapWordHintKey: "Tippe zum Korrigieren auf ein Wort.",
         personalSampleKey: "Ich bringe Kaffee mit. Wir können um neun starten.",
         guideReadyKey: "Tell und voller Zugriff sind an.",
         guideAllowKey: "Tell ist an. Schalte „Vollen Zugriff erlauben“ ein.",
         guideAddKey: "Tippe auf „Tastaturen“. Schalte „Tell“ und dann „Vollen Zugriff erlauben“ ein.",
         speakHeadlineKey: "Sprich einfach.",
-        speakSubcopyKey: "Tell braucht das Mikrofon, um deine Worte direkt auf dem iPhone in Text zu verwandeln.",
+        speakSubcopyKey: "Tell nutzt dein Mikrofon. Deine Stimme bleibt auf dem iPhone.",
         trySayingLabelKey: "Sag zum Beispiel",
         suggestionSentenceKey: "„Bin in fünf Minuten da.“",
         recognizedLocallyKey: "Auf deinem iPhone erkannt",
         recognizingKey: "Wird erkannt…",
-        silentHintKey: "Ich habe nichts gehört. Tippe nochmal auf Sprechen.",
+        silentHintKey: "Ich habe nichts gehört.",
         micDeniedTitleKey: "Mikrofon ist deaktiviert.",
-        micDeniedBodyKey: "Schalte das Mikrofon für Tell ein, um zu diktieren.",
+        micDeniedBodyKey: "Aktiviere das Mikrofon für Tell in den Einstellungen.",
         continueKey: "Weiter",
         speakKey: "Sprechen",
         doneKey: "Fertig",
@@ -385,8 +385,8 @@ enum OnboardingCopy {
         keyboardHeadlineKey: "Auch in deinen Nachrichten.",
         laterKey: "Später",
         allowFullAccessKey: "Vollen Zugriff erlauben",
-        fullAccessTrustKey: "Warum voller Zugriff? Damit die Tell-Tastatur und die App dein Diktat gemeinsam verarbeiten können. Die Spracherkennung läuft direkt auf deinem iPhone. Ohne vollen Zugriff kannst du weiterhin tippen.",
-        keyboardsMissingBodyKey: "Öffne Apps › Tell. Fehlt „Tastaturen“, schließe die Einstellungen ganz und öffne sie erneut.",
+        fullAccessTrustKey: "Vollzugriff verbindet Tastatur und App. Deine Stimme bleibt auf dem iPhone.",
+        keyboardsMissingBodyKey: "„Tastaturen“ fehlt? Schließe die Einstellungen und öffne Apps › Tell erneut.",
         openSettingsKey: "Einstellungen öffnen",
         languageSectionKey: "Sprache",
         languageAutomaticKey: "Automatisch",
@@ -395,12 +395,12 @@ enum OnboardingCopy {
         stylePolishedTitleKey: "Ausformuliert",
         styleCasualTitleKey: "Locker",
         practiceHeadlineKey: "Auf deiner Tastatur",
-        practicePlaceholderKey: "Sag irgendwas…",
+        practicePlaceholderKey: "Deine Nachricht …",
         enableFullAccessKey: "Voller Zugriff fürs Diktieren",
         tapTellKeyKey: "Tippe auf „Diktieren“ und sprich.",
         hitHeadlineKey: "Treffer.",
-        hitSubcopyKey: "So diktierst du ab jetzt in WhatsApp, Mail und jeder anderen App.",
-        wordCorrectionChipKey: "Wort falsch geschrieben? Merken",
+        hitSubcopyKey: "In Nachrichten und Mail geht es genauso.",
+        wordCorrectionChipKey: "Wort korrigieren und merken",
         getStartedKey: "Loslegen",
         correctionSheetTitleKey: "Wort merken",
         correctSpellingLabelKey: "Richtig geschrieben",
@@ -413,7 +413,7 @@ enum OnboardingCopy {
         incompleteMicRowKey: "Mikrofon einschalten",
         preparingKey: "Spracherkennung wird vorbereitet",
         waitHintKey: "Du kannst schon die Tastatur einrichten.",
-        failedKey: "Tell konnte deine Worte nicht erkennen.",
+        failedKey: "Sag das bitte noch einmal.",
         retryKey: "Nochmal versuchen",
         styleNotesTitleKey: "Notizen",
         keyboardsKey: "Tastaturen",
@@ -666,7 +666,7 @@ final class OnboardingStateMachine {
     /// Moves on by itself once Tell is listed and either iOS confirmed Full Access or the user
     /// just came back from Settings. iOS reports Full Access only after the keyboard opened in a
     /// real text field, which happens on the practice step, never here: waiting for `.on` kept
-    /// every fresh install on a grey, uncheckable ③. The practice step opens its field at once
+    /// new users waiting on the setup screen. The practice step opens its field at once
     /// and either confirms Tell or asks for the missing switch within `extensionWithoutReportGrace`.
     func canAutoAdvanceFromKeyboard(keyboardAdded: Bool, fullAccess: KeyboardFullAccess) -> Bool {
         guard keyboardAdded else { return false }

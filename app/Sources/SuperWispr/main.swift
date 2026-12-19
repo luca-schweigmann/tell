@@ -17,6 +17,8 @@ if Bundle.main.bundleIdentifier == "dev.tell.GlassProduct" { GlassLab.run() }
 DevCommands.run(args)
 #endif
 
+// CoreAudio baut beim ersten Zugriff die Geräteliste auf. Das kann schon parallel zu AppKit laufen.
+DispatchQueue.global(qos: .userInitiated).async { _ = AudioDevices.hardwareSnapshot() }
 let app = NSApplication.shared
 let controller = AppController()
 app.delegate = controller

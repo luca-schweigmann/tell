@@ -403,6 +403,43 @@ final class KeyboardDictationLifecycleMBTTests: XCTestCase {
         return broken
     }
 
+    func testPlaybackHandoffAcrossCloseTimeoutRetryAndImmediateRestart() {
+        enum Close: CaseIterable { case web, timeout }
+        enum Restart: CaseIterable { case beforeClose, duringRetry, afterRetry, afterSuccess }
+        for close in Close.allCases {
+            for restart in Restart.allCases {
+                let owner = TellAudioSessionOwner()
+                owner.beginCapture(captureID: "first", musicState: .interruptedByUs)
+                guard case .awaitWebClose(_, let token) = owner.beginWebAudioClose(captureID: "first", reason: "done")
+                else { return XCTFail("No handoff for interrupted music") }
+                let inherits = restart == .beforeClose || restart == .duringRetry
+                if restart != .beforeClose {
+                    let action = close == .web
+                        ? owner.webAudioClosed(captureID: "first")
+                        : owner.fallbackTimeout(captureID: "first", token: token)
+                    guard case .releaseNow = action else { return XCTFail("Missing handoff on \(close)") }
+                    if restart != .afterSuccess {
+                        XCTAssertTrue(owner.deferRelease(captureID: "first"))
+                        XCTAssertTrue(owner.inheritsOtherAudio())
+                    }
+                    if restart == .afterRetry {
+                        XCTAssertEqual(owner.retryRelease(captureID: "first", reason: "retry"),
+                                       .releaseNow(captureID: "first", reason: "retry"))
+                    }
+                }
+                XCTAssertEqual(owner.inheritsOtherAudio(), inherits, "\(close) \(restart)")
+                XCTAssertEqual(owner.beginCapture(captureID: "second", musicState: .none), inherits)
+                XCTAssertFalse(owner.deferRelease(captureID: "first"))
+                XCTAssertEqual(owner.webAudioClosed(captureID: "first"), .none)
+                XCTAssertEqual(owner.retryRelease(captureID: "first", reason: "late"), .none)
+                XCTAssertEqual(owner.fallbackTimeout(captureID: "first", token: token), .none)
+                XCTAssertEqual(owner.requestRelease(captureID: "second", waitForWebClose: false, reason: "done"),
+                               inherits ? .releaseNow(captureID: "second", reason: "done") : .none)
+                XCTAssertFalse(owner.inheritsOtherAudio())
+            }
+        }
+    }
+
     // fängt: hängende Aufnahme/Transkription, eine Leiste, die etwas anderes zeigt als die Aufnahme,
     // still verworfenes Audio nach Stopp/Abbruch/Ausblenden/Kill, ein 60-s-Mikrofon-Hold über Musik
     // oder Bluetooth, Session-Aktivierung beim Öffnen über Musik, ein Routenwechsel mitten im

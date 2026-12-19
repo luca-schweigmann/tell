@@ -75,21 +75,3 @@ struct TellHit: View {
         }
     }
 }
-
-struct TellFlightProgress: View {
-    let step: Int
-    var body: some View {
-        HStack(spacing: 4) {
-            ForEach(0..<OnboardingStep.progressSegmentCount, id: \.self) { index in
-                if index == step {
-                    TellShaft().fill(HexTheme.warmMic).frame(width: 30, height: 9)
-                } else {
-                    Capsule().fill(index < step ? HexTheme.warmMic : HexTheme.textMuted.opacity(0.45))
-                        .frame(width: 22, height: 2)
-                }
-            }
-            TellHit(size: 30, arrow: false)
-        }
-        .accessibilityHidden(true)
-    }
-}

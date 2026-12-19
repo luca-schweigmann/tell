@@ -261,16 +261,16 @@ impl Shared {
     }
 
     fn snapshot(s: &State) -> Value {
-        let (model, error) = match &s.model {
-            Model::Loading => ("loading", None),
-            Model::Ready(_) => ("ready", None),
-            Model::Failed(e) => ("failed", Some(e)),
+        let (model, loaded, error) = match &s.model {
+            Model::Loading => ("loading", false, None),
+            Model::Ready(e) => ("ready", e.model_loaded(), None),
+            Model::Failed(e) => ("failed", false, Some(e)),
         };
         let activity = if s.recording_since.is_some() { "recording" } else if s.delivering > 0 { "transcribing" } else { "idle" };
         let hotkey = s.hotkey.as_ref().map(|(ok, detail)| json!({"ok": ok, "detail": detail}));
         json!({"ok": true, "state": activity, "seconds": s.recording_since.map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0),
                "level": s.level, "model": model, "model_error": error, "pid": std::process::id(), "version": env!("CARGO_PKG_VERSION"),
-               "hotkey": hotkey})
+               "model_loaded": loaded, "hotkey": hotkey})
     }
 
     /// Wartet, bis das Modell geladen ist

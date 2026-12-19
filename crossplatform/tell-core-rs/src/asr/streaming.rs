@@ -563,6 +563,11 @@ impl Early {
             }
             // (pending_blocks wird erst nach der Integration geleert; ein Disconnected darf noch gepufferte Blöcke nicht abschneiden.)
             let engine_now = engine();
+            if received == 0 && !pending_blocks.is_empty() {
+                if let Some(engine) = &engine_now {
+                    engine.prepare();
+                }
+            }
             let max_now = engine_now.as_ref().and_then(|e| e.stream_segment_seconds());
             while let Some(block) = pending_blocks.pop_front() {
                 received += block.len();
@@ -997,6 +1002,14 @@ impl Watchdog {
 impl AsrEngine for Watchdog {
     fn name(&self) -> String {
         self.inner.name()
+    }
+
+    fn prepare(&self) {
+        self.inner.prepare();
+    }
+
+    fn model_loaded(&self) -> bool {
+        self.inner.model_loaded()
     }
 
     fn transcribe(&self, samples: &[f32], rate: u32) -> Result<String, AsrError> {

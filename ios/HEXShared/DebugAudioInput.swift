@@ -70,7 +70,7 @@ nonisolated enum DebugAudioInput {
             return stream;
           };
           // Injected once per tap. A warm start skips getUserMedia entirely.
-          if (typeof held !== "undefined" && bytes.length) held?.replayTestSentence?.();
+          if (parked && bytes.length) stream?.replayTestSentence?.();
           0;
         }
         """

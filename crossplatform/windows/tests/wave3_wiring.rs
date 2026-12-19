@@ -609,7 +609,8 @@ fn wave_r1_onboarding_real_dictation_and_support_card_wiring() {
     let set_fn = &html[set_start..set_start + set_end];
     assert!(set_fn.contains("row(\"Open Source & kostenlos\", \"Tell läuft komplett lokal auf deinem Gerät — ohne Abo, ohne Konto und ohne Werbung.\""), "Open-Source-Karte fehlt");
     assert!(set_fn.contains("href: \"https://github.com/luca-schweigmann/tell\""), "GitHub-Link fehlt");
-    assert!(!set_fn.contains("usetell.app/support#unterstuetzen"), "toter #unterstuetzen-Anker darf nicht aktiv sein");
+    assert!(set_fn.contains("href: \"https://usetell.app/support#unterstuetzen\""), "Unterstützen-Link fehlt");
+    assert!(set_fn.contains("Kaffee spendieren ↗"), "Unterstützen-Linktext fehlt");
     assert!(set_fn.contains("target: \"_blank\""), "Link öffnet nicht im neuen Tab");
     assert!(set_fn.contains("rel: \"noopener noreferrer\""), "rel-Schutz fehlt");
     assert!(set_fn.contains("GitHub öffnen ↗"), "Linktext fehlt");

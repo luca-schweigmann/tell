@@ -386,6 +386,7 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKUIDelegate, WK
     let running = false, parked = false, parkedKey = "", parkedInfo = null;
     let generation = 0, capture = 0, activeCapture = 0, draining = 0;
     let revive = null, stopping = null, flushResolver = null;
+    const waking = new WeakSet();
     // A stop request's hold answer (`hexStop(holdMs)`) and its timer.
     let cancelHold = false, holdTimer = null, holdEndsAt = 0;
     // Capture constraints and the input the live graph was opened with.
@@ -395,7 +396,6 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKUIDelegate, WK
     let mutedAt = 0, reopening = false, nextReopen = 0, backoff = 1000, reported = "";
     // Fallback for a WebKit without AudioWorklet: its own small ring.
     let fallbackRing = null, fallbackWrite = 0, fallbackCount = 0;
-    // Legacy held microphone state kept for the page's API shape and logs.
     const post = (m, id = capture) => webkit.messageHandlers.hex.postMessage({ ...m, capture: id });
     // Request the recording-capable W3C Audio Session type where supported
     // ("ambient" is playback-only and can block getUserMedia or yield silence).
@@ -720,16 +720,19 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKUIDelegate, WK
       }
       return ctx;
     }
-    // Warm the AudioContext and its worklet module without a microphone: no orange dot,
-    // no audio session activation, and music keeps playing.
+    // An autoplaying context makes WebKit itself look like another player to the keyboard.
+    // Compile the worklet at page load, but leave rendering stopped until a real capture.
     function warmAudio() {
-      if (ctx && ctx.state !== "closed") return;
-      if (idleContext && idleContext.state === "suspended") return;
-      if (typeof AudioContext === "undefined") return;
+      if (capture || ctx || typeof AudioContext === "undefined") return;
       try {
         ctx = new AudioContext();
+        void ctx.suspend().catch(() => {});
         prepared = installProcessor(ctx);
-      } catch (_) { ctx = null; prepared = null; }
+      } catch (_) {
+        try { ctx?.close(); } catch (_) {}
+        ctx = null;
+        prepared = null;
+      }
     }
     const base = { channelCount: 1, echoCancellation: false, noiseSuppression: false, autoGainControl: false };
     // Labs › Voice isolation: WebKit's own voice processing, like iOS's voice modes.
@@ -958,9 +961,18 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKUIDelegate, WK
         const listed = Date.now();
         const keyValue = key;
         startKey = keyValue;
-        let s;
+        let s, wake;
         try {
-          s = await navigator.mediaDevices.getUserMedia({ audio: id ? { ...audio, deviceId: { exact: id } } : audio });
+          const opening = navigator.mediaDevices.getUserMedia({ audio: id ? { ...audio, deviceId: { exact: id } } : audio });
+          // Only after requesting the microphone. A suspended context takes several
+          // display frames to wake on iPhone, which can overlap the route change.
+          if (c.state === "suspended") {
+            const pending = c;
+            waking.add(pending);
+            wake = Promise.resolve().then(() => pending.resume())
+              .catch(() => {}).finally(() => waking.delete(pending));
+          }
+          s = await opening;
         } catch (error) {
           // A route may have changed without a devicechange event. Never retry
           // a permission denial, or revive a cancelled job.
@@ -996,7 +1008,7 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKUIDelegate, WK
         // player. Recover once, keeping the track, capture number and mic choice.
         // On the ordinary path resume and worklet compilation still overlap.
         c = ctx || c;
-        const awake = await completed(c.resume(), 250);
+        const awake = await completed(wake || c.resume(), 250);
         if (stale()) return;
         if (!awake || c.state !== "running") {
           const old = c;
@@ -1175,6 +1187,9 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKUIDelegate, WK
       source = null;
       stream = null;
       constraints = null;
+      // The flush has completed. Request suspension while the track still has
+      // its route, then release it in this same turn, even if suspension stalls.
+      const suspension = suspendContext(closing);
       release(closingStream);
       restoreSession();
       reopening = false;
@@ -1184,7 +1199,7 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKUIDelegate, WK
       const closingState = closing ? closing.state : "none";
       post({ type: "stopped", holding: false, asked: holdMs, drained, context: closingState,
              track: kept ? (kept.readyState + (kept.muted ? " muted" : "")) : "none" }, stopCapture);
-      void releaseContext(closing, closingPrepared, stopCapture);
+      void releaseContext(closing, closingPrepared, stopCapture, true, suspension);
       stopping = null;
       done();
     }
@@ -1223,16 +1238,20 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKUIDelegate, WK
       post({ type: "released", reason: reason || "asked" }, capture);
       await releaseContext(closing, closingPrepared, capture, postClosed);
     }
-    // Suspend the context after a final close, cache it for the next start, and tell
-    // native that every track is closed (`closed`). A late suspend is fenced.
-    async function releaseContext(closing, closingPrepared, captureId, postClosed = true) {
+    function suspendContext(closing) {
+      if (!closing || closing.state === "closed") return null;
+      closing.onstatechange = null;
+      try {
+        if (waking.has(closing)) return completed(closing.close(), 250);
+        if (closing.state !== "suspended") return completed(closing.suspend(), 250);
+      } catch (_) {}
+      return null;
+    }
+    async function releaseContext(closing, closingPrepared, captureId, postClosed = true, suspension = suspendContext(closing)) {
       const stopped = generation;
       if (closing) {
-        closing.onstatechange = null;
-        if (closing.state !== "suspended" && closing.state !== "closed") {
-          await completed(closing.suspend(), 250);
-        }
-        if (closing.state === "suspended" && generation === stopped) {
+        if (suspension) await suspension;
+        if (closing.state === "suspended" && generation === stopped && !waking.has(closing)) {
           idleContext = closing;
           idleWorklet = closingPrepared === true || !!(closingPrepared && closingPrepared.ready);
         } else if (closing.state !== "closed") {

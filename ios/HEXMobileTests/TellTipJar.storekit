@@ -1,0 +1,80 @@
+{
+  "identifier": "7C1A4E2B",
+  "nonRenewingSubscriptions": [],
+  "products": [
+    {
+      "displayPrice": "2.99",
+      "familyShareable": false,
+      "internalID": "6741000001",
+      "localizations": [
+        {
+          "description": "Ein freiwilliges kleines Trinkgeld für Tell.",
+          "displayName": "Kleiner Kaffee",
+          "locale": "de"
+        },
+        {
+          "description": "A small voluntary tip for Tell.",
+          "displayName": "Small coffee",
+          "locale": "en_US"
+        }
+      ],
+      "productID": "app.usetell.Tell.tip.small",
+      "referenceName": "Tip Small",
+      "type": "Consumable"
+    },
+    {
+      "displayPrice": "5.99",
+      "familyShareable": false,
+      "internalID": "6741000002",
+      "localizations": [
+        {
+          "description": "Ein freiwilliges Trinkgeld für Tell.",
+          "displayName": "Großer Kaffee",
+          "locale": "de"
+        },
+        {
+          "description": "A voluntary tip for Tell.",
+          "displayName": "Large coffee",
+          "locale": "en_US"
+        }
+      ],
+      "productID": "app.usetell.Tell.tip.medium",
+      "referenceName": "Tip Medium",
+      "type": "Consumable"
+    },
+    {
+      "displayPrice": "14.99",
+      "familyShareable": false,
+      "internalID": "6741000003",
+      "localizations": [
+        {
+          "description": "Ein großzügiges freiwilliges Trinkgeld für Tell.",
+          "displayName": "Rückenwind",
+          "locale": "de"
+        },
+        {
+          "description": "A generous voluntary tip for Tell.",
+          "displayName": "Tailwind",
+          "locale": "en_US"
+        }
+      ],
+      "productID": "app.usetell.Tell.tip.large",
+      "referenceName": "Tip Large",
+      "type": "Consumable"
+    }
+  ],
+  "settings": {
+    "_applicationInternalID": "6740000000",
+    "_developerTeamID": "",
+    "_failTransactionsEnabled": false,
+    "_lastSynchronizedDate": 0,
+    "_locale": "de_DE",
+    "_storefront": "DEU",
+    "_storeKitErrors": []
+  },
+  "subscriptionGroups": [],
+  "version": {
+    "major": 4,
+    "minor": 0
+  }
+}

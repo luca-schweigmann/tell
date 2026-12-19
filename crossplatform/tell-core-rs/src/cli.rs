@@ -1794,7 +1794,7 @@ mod linux {
     }
 
     fn load_engine(spec: crate::asr::EngineSpec) -> Result<Engine, crate::asr::AsrError> {
-        crate::asr::load_engine(&spec).map(|l| l.engine)
+        crate::asr::load_service_engine(&spec).map(|l| l.engine)
     }
 
     /// Mikrofon wie in `tell mic`: ausdrückliche Wahl, sonst automatisch ohne Bluetooth. Ohne `pactl` ist unbekannt, ob das

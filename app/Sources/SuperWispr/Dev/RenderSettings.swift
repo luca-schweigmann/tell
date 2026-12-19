@@ -143,27 +143,76 @@ enum SettingsRenderer {
         return s
     }
 
-    /// Einstellungsfenster (⌘,) samt Toolbar-Reitern in seiner echten Höhe: erst misst sich die Seite, dann zeichnen
-    static func snapshotSettingsWindow(state: AppState, dark: Bool) -> Data? {
-        let tabs = SettingsToolbar(state: state)
-        return withExtendedLifetime(tabs) {
-            let size = CGSize(width: SettingsWindowController.width, height: settingsHeight(state))
-            return snapshot(SettingsRootView(state: state, settings: state.settings), size: size, dark: dark,
-                     styleMask: SettingsWindowController.styleMask, style: { tabs.install(in: $0) })
-        }
+    static func settingsWindow(state: AppState, size: CGSize, dark: Bool) -> SnapshotWindow {
+        let window = SnapshotWindow(contentRect: CGRect(origin: CGPoint(x: -20_000, y: -20_000), size: size),
+                                    styleMask: SettingsWindowController.styleMask, backing: .buffered, defer: false)
+        window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+        let view = SettingsRootView(state: state, settings: state.settings)
+            .environment(\.displayScale, 2)
+        SettingsWindowController.install(view, in: window)
+        return window
     }
 
-    static func settingsHeight(_ state: AppState) -> CGFloat {
-        let probe = NSHostingView(rootView: SettingsRootView(state: state, settings: state.settings))
-        let win = SnapshotWindow(contentRect: CGRect(origin: CGPoint(x: -20_000, y: -20_000), size: SettingsWindowController.size),
-                                 styleMask: [.borderless], backing: .buffered, defer: false)
-        win.contentView = probe
-        defer { win.close() }
-        for _ in 0..<3 {
-            RunLoop.main.run(until: Date().addingTimeInterval(0.15))
-            probe.layoutSubtreeIfNeeded()
+    static func snapshotSettingsWindow(state: AppState, size: CGSize = SettingsWindowController.size, dark: Bool) -> Data? {
+        let window = settingsWindow(state: state, size: size, dark: dark)
+        defer { window.close() }
+        window.becomeMain()
+        for _ in 0..<4 {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.25))
+            window.contentView?.layoutSubtreeIfNeeded()
         }
-        return max(120, state.settingsPageHeight.rounded(.up))
+        return settingsImage(window)
+    }
+
+    static func settingsImage(_ window: NSWindow) -> Data? {
+        guard let host = window.contentView, let frame = host.superview else { return nil }
+        return scrollSnapshot(of: frame, host: host, settings: window)
+    }
+
+    /// Bei Scroll-Kanten liefert cacheDisplay unter macOS 26 leere Flächen, bei Glas weiße Masken.
+    /// Nur die sichtbaren Ausschnitte an ihrer Fensterposition zeichnen, ohne den Inhalt zu verschieben.
+    static func scrollSnapshot(of frame: NSView, host: NSView, settings: NSWindow? = nil) -> Data? {
+        guard #available(macOS 26, *) else { return png(of: frame) }
+        var clips: [NSClipView] = []
+        var hasGlass = false
+        func collect(_ view: NSView) {
+            for child in view.subviews where !child.isHidden && child.alphaValue > 0 {
+                if let scroll = child as? NSScrollView {
+                    clips.append(scroll.contentView)
+                } else {
+                    if child is NSGlassEffectView { hasGlass = true }
+                    collect(child)
+                }
+            }
+        }
+        collect(host)
+        if settings != nil && !hasGlass { return png(of: frame) }
+        guard let image = bitmap(of: frame), let graphics = NSGraphicsContext(bitmapImageRep: image) else { return nil }
+        NSGraphicsContext.saveGraphicsState()
+        defer { NSGraphicsContext.restoreGraphicsState() }
+        NSGraphicsContext.current = graphics
+        func draw(_ view: NSView, clear: Bool = false) {
+            let rect = frame.convert(view.bounds, from: view)
+            let visible = frame.convert(view.visibleRect, from: view).intersection(frame.bounds).intersection(rect)
+            guard !visible.isEmpty, let layer = bitmap(of: view) else { return }
+            NSGraphicsContext.saveGraphicsState()
+            visible.clip()
+            if clear { rect.fill(using: .copy) }
+            layer.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: false, hints: nil)
+            NSGraphicsContext.restoreGraphicsState()
+        }
+        frame.effectiveAppearance.performAsCurrentDrawingAppearance {
+            NSColor.windowBackgroundColor.setFill()
+            frame.bounds.fill(using: settings == nil ? .destinationOver : .copy)
+            for clip in clips { draw(clip) }
+            if let settings {
+                if let titleBar = settings.standardWindowButton(.closeButton)?.superview { draw(titleBar) }
+                for item in settings.toolbar?.items ?? [] {
+                    if let view = item.view { draw(view, clear: true) }
+                }
+            }
+        }
+        return image.representation(using: .png, properties: [:])
     }
 
     struct Job {
@@ -196,7 +245,7 @@ enum SettingsRenderer {
                 data = custom(j.dark)
             } else if let tab = j.settingsTab {
                 state.settingsTab = tab
-                data = snapshotSettingsWindow(state: state, dark: j.dark)
+                data = snapshotSettingsWindow(state: state, size: j.size, dark: j.dark)
             } else {
                 data = snapshotWindow(state: state, size: j.size, dark: j.dark)
             }
@@ -270,7 +319,7 @@ enum SettingsRenderer {
                     setup: { $0.micAuthorized = false; $0.accessibility = false }),
                 Job(name: "compact-search-\(mode)", section: .history, size: size, dark: dark,
                     setup: searchSetup(query: "Kein solcher Eintrag")),
-                Job(name: "compact-settings-\(mode)", section: .history, size: SettingsWindowController.size,
+                Job(name: "compact-settings-\(mode)", section: .history, size: SettingsWindowController.minSize,
                     dark: dark, settingsTab: .dictation, setup: {
                         $0.inputInUse = "Konferenzmikrofon im großen Besprechungsraum am Ende des Flurs"
                         $0.inputDevices[0].name = $0.inputInUse ?? ""

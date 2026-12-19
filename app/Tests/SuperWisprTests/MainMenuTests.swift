@@ -26,6 +26,9 @@ final class MainMenuTests: XCTestCase {
             XCTAssertEqual(matches.count, 1, key)
             return try XCTUnwrap(matches.first)
         }
+        let settings = try unique(",")
+        XCTAssertEqual(settings.action, #selector(AppController.openSettingsAction(_:)))
+        XCTAssertTrue(settings.target === target)
         let q = try unique("q")
         XCTAssertEqual(q.action, close)
         XCTAssertTrue(q.target === target)

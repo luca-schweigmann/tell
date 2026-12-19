@@ -133,11 +133,11 @@ struct TellVoiceSilk: View {
     /// Seconds without a touch before a live take drops to the calm rate.
     static let calmAfter: Duration = .seconds(6)
 
-    /// 30 fps while someone speaks and just touched the screen, 20 fps on a long
-    /// untouched take, 15 fps for the resting breath.
+    /// Sample the live meter at the phone's display rate. The apple slows down
+    /// on a long untouched take, and breathes at 15 Hz when idle.
     static func frameInterval(live: Bool, calm: Bool) -> Double {
         guard live else { return 1 / 15 }
-        return calm ? 1 / 20 : 1 / 30
+        return calm ? 1 / 20 : 1 / 60
     }
 
     var body: some View {
@@ -353,20 +353,18 @@ nonisolated enum TellHandoffWaveLayout {
 struct TellGlassVoiceWave: View {
     var meter: (() -> Float)?
     var tension = 0.0
-    var interaction = 0
     @Environment(\.colorScheme) private var scheme
     @Environment(\.scenePhase) private var scene
     @Environment(\.accessibilityReduceMotion) private var reduced
     @State private var started = Date()
     @State private var saving = ProcessInfo.processInfo.isLowPowerModeEnabled
-    @State private var calm = false
     @State private var visible = false
     @State private var voice = TellGlassVoice(count: TellGlassWave.barCount, travel: TellGlassWave.travel)
 
     var body: some View {
         let moving = !(reduced || saving)
         let paused = !moving || scene != .active || tension == 1 || !visible
-        TimelineView(.animation(minimumInterval: TellVoiceSilk.frameInterval(live: meter != nil, calm: calm), paused: paused)) { tick in
+        TimelineView(.animation(minimumInterval: TellVoiceSilk.frameInterval(live: meter != nil, calm: false), paused: paused)) { tick in
             let seconds = moving ? tick.date.timeIntervalSince(started) : 0
             let levels = voice.levels(at: tick.date.timeIntervalSinceReferenceDate,
                                       target: moving ? TellVoiceSilk.level(meter?(), at: seconds) : 0)
@@ -378,11 +376,6 @@ struct TellGlassVoiceWave: View {
         }
         .onAppear { visible = true }
         .onDisappear { visible = false }
-        .task(id: interaction) {
-            calm = false
-            do { try await Task.sleep(for: TellVoiceSilk.calmAfter) } catch { return }
-            calm = true
-        }
         .accessibilityHidden(true)
         .allowsHitTesting(false)
     }
@@ -436,6 +429,7 @@ private struct TellGlassWaveSurface: View, Animatable {
 /// across the first line while the transcript takes its place.
 struct TellVoiceStage: View {
     let phase: FirstSpeakPhase
+    let height: CGFloat
     let meter: () -> Float
     /// When set, each word of the result can be tapped to fix its spelling.
     var onTapWord: ((Int) -> Void)? = nil
@@ -452,21 +446,22 @@ struct TellVoiceStage: View {
 
     var body: some View {
         let done = result != nil && (!live || landed || reduced)
-        // Denied, failed or silent: the voice rests as one calm flat line, not a frozen swing.
         let quiet = phase == .micDenied || phase == .failed || phase == .silent
         ZStack {
             if quiet {
-                Capsule()
-                    .fill(HexTheme.textMuted.opacity(0.4))
-                    .frame(height: 3)
-                    .padding(.horizontal, 48)
+                Image(systemName: phase == .micDenied ? "mic.slash.fill" : "waveform.badge.exclamationmark")
+                    .font(.system(size: 46, weight: .medium))
+                    .foregroundStyle(HexTheme.signalVermilion)
+                    .frame(width: 112, height: 112)
+                    .background(.thinMaterial, in: Circle())
+                    .overlay(Circle().strokeBorder(.white.opacity(0.30)))
                     .accessibilityHidden(true)
                     .transition(.opacity)
             } else if !done {
                 TellVoiceSilk(meter: phase == .listening ? meter : nil,
                               tension: drawn && !reduced ? 1 : 0,
                               still: !live && phase != .needsMic && phase != .ready)
-                    .frame(height: 196)
+                    .frame(height: height)
                     .scaleEffect(x: drawn && !reduced ? 0.48 : 1, y: 1)
                     .animation(.easeInOut(duration: 0.20), value: drawn)
                     .opacity(drawn ? 0 : 1)
@@ -484,7 +479,7 @@ struct TellVoiceStage: View {
                             .animation(.easeInOut(duration: 0.23), value: drawn)
                             .animation(.timingCurve(0.48, 0, 0.86, 0.65, duration: 0.22), value: released)
                     }
-                    .frame(height: 196)
+                    .frame(height: height)
                 }
             }
             if let result {
@@ -496,11 +491,11 @@ struct TellVoiceStage: View {
                         Text(verbatim: result)
                     }
                 }
-                .font(.title.weight(.medium))
+                .font(.title.weight(.semibold))
                 .fixedSize(horizontal: false, vertical: true)
             }
         }
-        .frame(maxWidth: .infinity, minHeight: 196)
+        .frame(maxWidth: .infinity, minHeight: height)
         .animation(.easeOut(duration: 0.18), value: done)
         .clipped()
         .task(id: phase) {
@@ -538,7 +533,6 @@ struct TellVoiceRibbon: View {
     enum Phase: Equatable { case resting, live, released }
     let phase: Phase
     let meter: () -> Float
-    var interaction = 0
     /// The shaft's height relative to the ribbon's, so it reads at every size.
     var shaftRatio: CGFloat = 0.11
     @Environment(\.accessibilityReduceMotion) private var reduced
@@ -554,8 +548,7 @@ struct TellVoiceRibbon: View {
         GeometryReader { proxy in
             ZStack {
                 TellGlassVoiceWave(meter: phase == .resting ? nil : meter,
-                                   tension: drawn && !reduced ? 1 : 0,
-                                   interaction: interaction)
+                                   tension: drawn && !reduced ? 1 : 0)
                     .scaleEffect(x: drawn && !reduced ? 0.48 : 1, y: 1)
                     .animation(.easeInOut(duration: 0.20), value: drawn)
                     .opacity(drawn ? 0 : 1)
