@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
+export CI=true
 
 # The clip worker runs TypeScript directly with Node.
 node -e 'const [major, minor] = process.versions.node.split(".").map(Number)
