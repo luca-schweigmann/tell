@@ -172,7 +172,7 @@ struct MeetingEnhancedView: View {
     }
 
     private func rowView(_ row: MeetingNotesModel.Row, model: MeetingNotesModel) -> some View {
-        MeetingNoteRow(row: row, selected: meetings.evidenceFocus?.anchor == row.id,
+        MeetingNoteRow(meetings: meetings, row: row, selected: meetings.evidenceFocus?.anchor == row.id,
                        done: row.doneKey.map { meetings.meeting?.doneItems?.contains($0) == true } ?? false,
                        toggle: { if let k = row.doneKey { meetings.toggleDone(k) } }) {
             // Klick auf die Zeile: erster Beleg. Ein Klick auf eine Zahl kommt als Link und hat Vorrang.
@@ -225,6 +225,7 @@ struct MeetingEnhancedView: View {
 
 /// Eine Zeile im ergänzten Dokument. Stempel links in der 56-pt-Spalte, Zeit am Ende, Hover hebt die ganze Zeile.
 struct MeetingNoteRow: View {
+    @ObservedObject var meetings: MeetingsController
     let row: MeetingNotesModel.Row
     var selected = false
     var done = false
@@ -271,9 +272,11 @@ struct MeetingNoteRow: View {
         .onTapGesture(perform: open)
         .contextMenu {
             Button("Kopieren") {
+                guard meetings.mayExportCurrentMeeting() else { return }
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString(row.text, forType: .string)
             }
+            .disabled(!meetings.canExport)
         }
         .onHover { h in withAnimation(DS.Motion.respecting(.easeOut(duration: 0.1))) { hover = h } }
         .help(row.evidence.isEmpty ? "" : "Beleg zeigen")
@@ -340,7 +343,7 @@ struct MeetingEvidenceCard: View {
                 .font(.system(size: 13))
                 .lineSpacing(3)
                 .foregroundStyle(.primary)
-                .textSelection(.enabled)
+                .meetingSelection(allowed: meetings.canExport)
                 .fixedSize(horizontal: false, vertical: true)
             HStack(spacing: 16) {
                 if meetings.hasAudio() {

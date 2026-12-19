@@ -92,7 +92,7 @@ final class MeetingsController: ObservableObject {
 
     // MARK: Zustand für die Ansicht
     @Published var screen: Screen = .list
-    @Published private(set) var meeting: Meeting?
+    @Published private(set) var meeting: Meeting? { didSet { exportAllowed = nil } }
     @Published private(set) var session = MeetingSessionState()
     @Published var mode: RecordingMode = .memoryOnlyTranscript {
         // „Mit Audio“ gewählt: Platz sofort prüfen, damit die Warnung vor dem Start steht (P0 #8)
@@ -110,6 +110,7 @@ final class MeetingsController: ObservableObject {
         set { drawer = newValue ? .transcript : (drawer == .transcript ? nil : drawer) }
     }
     @Published private(set) var finishing = false
+    @Published private var processingStage: String?
     /// während `stop()` angefordertes Löschen (läuft, sobald der Stopp durch ist)
     private var deleteAfterStop: Set<String> = []
     @Published private(set) var exportState: ExportState = .idle
@@ -178,7 +179,8 @@ final class MeetingsController: ObservableObject {
     var onWillStartCapture: (() -> Void)?
     var makeCapture: MakeCapture = MeetingsController.liveCapture
     var now: () -> Date = Date.init
-    var archiveStore = MeetingArchive()
+    private var exportAllowed: Bool?
+    var archiveStore = MeetingArchive() { didSet { exportAllowed = nil } }
     /// schreibt das Journal während der Aufnahme im Hintergrund (koalesziert, D-022); Stopp, Schützen und Löschen
     /// laufen über `saveNow`/`fence`/`exclusive` in derselben Reihenfolge
     let journalWriter = MeetingJournalWriter()
@@ -186,6 +188,11 @@ final class MeetingsController: ObservableObject {
     var meetingDatabase = MeetingDatabase()
     /// `tell.db` hat sich geändert: Geräte-Sync anstoßen (Lokal-Meetings lösen das nie aus)
     var onSyncableChange: () -> Void = {}
+    private var pendingStop: (id: String, summarize: Bool)?
+    private var stopSummary: Task<Void, Never>?
+    static let stopSaveNotice = "Meeting nicht gesichert. Bitte erneut sichern."
+    private var pendingTranscript: String?
+    var emitMeeting: (Meeting, WebhookEvent) -> Void = { WebhookService.shared.emitMeeting($0, event: $1) }
     /// „Enhance“: Apples On-Device-Modell, ohne Modell der deterministische Rückfall (Selftest: `ExtractiveEnricher`)
     var enricher: any NoteEnricher = FoundationModelsEnricher()
     /// Nur Prüfungen und Render-Läufe setzen einen eigenen Ordner
@@ -225,6 +232,7 @@ final class MeetingsController: ObservableObject {
     var onClipImported: (ClipPackage) -> Void = { _ in }
     /// ⌘Q wartet höchstens so lange auf die laufende Erkennung und den RAM-Puffer, der Rest bleibt als Lücke sichtbar
     var terminationLimit: Double = 8
+    var stopRecognitionLimit: Double = 120
 
     // MARK: Laufende Aufnahme
     private var capture: (any MeetingCapture)?
@@ -306,6 +314,7 @@ final class MeetingsController: ObservableObject {
 
     /// Übersicht ohne Meetings, deren Löschen noch nachgeholt wird (sie gelten als gelöscht)
     func reloadArchive() {
+        exportAllowed = nil
         let gone = cleanup.pendingDeletes()
         archive = archiveStore.load().filter { !gone.contains($0.id) }
     }
@@ -409,6 +418,7 @@ final class MeetingsController: ObservableObject {
     /// Knopf „Neues Meeting“: Eine angefangene Vorbereitung geht weiter, statt still zu verschwinden.
     func newMeetingOrDraft() {
         guard !finishing else { problem = Self.finishingNotice; return }
+        guard pendingStop == nil else { holdUnsaved(Self.stopSaveNotice); return }
         newMeeting()
         guard !isRecording, let d = draft else { return }
         draft = nil
@@ -421,6 +431,7 @@ final class MeetingsController: ObservableObject {
     }
 
     func newMeeting() {
+        guard pendingStop == nil else { holdUnsaved(Self.stopSaveNotice); return }
         guard !isRecording, !finishing else {
             if finishing { problem = Self.finishingNotice }
             if isRecording { screen = .document }
@@ -453,6 +464,7 @@ final class MeetingsController: ObservableObject {
     }
 
     func open(_ m: Meeting) {
+        guard pendingStop == nil else { holdUnsaved(Self.stopSaveNotice); return }
         guard !isRecording, !finishing else {
             if finishing { problem = Self.finishingNotice }
             return
@@ -522,14 +534,19 @@ final class MeetingsController: ObservableObject {
             problem = "Ein laufendes Meeting lässt sich erst nach dem Stoppen löschen."
             return false
         }
-        // Stopp läuft noch (`drain`): merken, `stop()` löscht direkt danach und schreibt das Meeting nie zurück
+        // Während der Erkennung erst den Stopp abschließen. Kein Spiegeln oder Versand vor dem Löschen.
         if finishing, meeting?.id == m.id {
             deleteAfterStop.insert(m.id)
             problem = "Wird gelöscht, sobald das Meeting fertig gestoppt ist."
             return false
         }
         if retranscribingMeetingID == m.id { cancelRetranscribe() }
-        if meeting?.id == m.id { close() }
+        if meeting?.id == m.id {
+            pendingStop = nil
+            pendingTranscript = nil
+            deleteAfterStop.remove(m.id)
+            close()
+        }
         // ein laufender Hintergrund-Write ist danach fertig, jeder spätere für diese ID verworfen (nie wiederbelebt)
         journalWriter.fence(m.id)
         let o = journalWriter.exclusive { cleanup.delete(m.id, exportFolder: knownExportFolder) }
@@ -652,26 +669,18 @@ final class MeetingsController: ObservableObject {
         return m.profile.canChange(to: p)
     }
 
-    var canReleaseToStandard: Bool {
-        guard let m = meeting, isFinished, !AgentPrivacyStore().load().deviceOnly else { return false }
-        return m.profile.isLocalOnly
+    var canCopyNotes: Bool {
+        guard !profile.isLocalOnly, !AgentPrivacyStore().load().deviceOnly else { return false }
+        return !isFinished || canExportMeeting
     }
 
-    /// Bewusste Nutzer-Freigabe eines fertigen lokalen Meetings für den verschlüsselten Geräte-Sync.
-    func releaseToStandard() {
-        guard !AgentPrivacyStore().load().deviceOnly, var m = meeting, isFinished, m.releaseToStandard() else { return }
-        meeting = m
-        let o = journalWriter.exclusive { cleanup.releaseToStandard(m, now: now()) }
-        if !o.ok {
-            problem = "Freigabe für den Abgleich war nicht vollständig (\(Self.stepNames(o.failed)))."
-        } else {
-            problem = nil
-        }
-        protectionPending = nil
-        refreshShare()
-        refreshAudioState()
-        reloadArchive()
-        if o.standardChanged { onSyncableChange() }
+    var canExportMeeting: Bool {
+        guard let m = meeting, isFinished, !saveFailed, protectionPending == nil,
+              !AgentPrivacyStore().load().deviceOnly, AgentShareStore.canShare(m) else { return false }
+        if let exportAllowed { return exportAllowed }
+        let allowed = exportIsCurrent(m.id)
+        exportAllowed = allowed
+        return allowed
     }
 
     /// zuletzt kopierter § 201-StGB-Hinweis vor dem Start (für Einwilligungsprotokoll)
@@ -763,6 +772,7 @@ final class MeetingsController: ObservableObject {
         m.consent = consent
         m.startedAt = now()
         m.endedAt = nil
+        m.resultNotice = nil
         m.notes = notes
         m.clearVideo()
         m.videoRetentionDays = consent.mode.recordsVideo ? MeetingVideo.defaultRetentionDays : nil
@@ -852,7 +862,7 @@ final class MeetingsController: ObservableObject {
             }
         }
         if draft?.meeting.id == meeting?.id { draft = nil }
-        if let started = meeting { WebhookService.shared.emitMeeting(started, event: .meetingStarted) }
+        if let started = meeting { emitMeeting(started, .meetingStarted) }
         return true
     }
 
@@ -936,12 +946,14 @@ final class MeetingsController: ObservableObject {
         return warnings.first?.detail
     }
 
-    /// `drainLimit`: höchstens so lange auf Erkennung und RAM-Puffer warten (⌘Q), nil = bis alles erkannt ist
+    /// Auch ein hängender Erkenner darf den Stopp nicht dauerhaft blockieren.
     func stop(summarize: Bool = true, drainLimit: Double? = nil) async {
         guard isRecording, var m = meeting else { return }
         let meetingID = m.id
         let generation = recognitionGeneration
         finishing = true
+        processingStage = "Schritt 1 von 2 · Audio sichern"
+        defer { processingStage = nil }
         session.userStopped()
         let running = pump
         pump?.cancel(); pump = nil
@@ -950,8 +962,11 @@ final class MeetingsController: ObservableObject {
         capture?.stop()
         collectInterruptions(now: monotonic())
         await finishVideo(reason: nil)
+        guard generation == recognitionGeneration else { return }
         guard meeting?.id == meetingID else { finishing = false; return }
-        await finishRecognition(after: running, limit: drainLimit, meetingID: meetingID, generation: generation)
+        processingStage = "Schritt 2 von 2 · Transkript ergänzen"
+        await finishRecognition(after: running, limit: drainLimit ?? stopRecognitionLimit, meetingID: meetingID, generation: generation)
+        guard generation == recognitionGeneration else { return }
         guard meeting?.id == meetingID else { finishing = false; return }
         micBuffer?.purge(); systemBuffer?.purge()
         micBuffer = nil; systemBuffer = nil
@@ -961,7 +976,6 @@ final class MeetingsController: ObservableObject {
             if r.standardChanged { onSyncableChange() }
             protectionPending = r.ok ? nil : Self.protectionNotice(failed: r.failed)
         }
-        if deleteAfterStop.contains(m.id) { return finishStop(deleting: m) }
         guard let current = meeting, current.id == meetingID else { finishing = false; return }
         m = current
         m.endedAt = now()
@@ -972,6 +986,7 @@ final class MeetingsController: ObservableObject {
         m.notes = NoteParagraphs.notes(ids: noteIDs, stamps: noteStamps)
         m.title = MeetingTitle.make(current: m.title, calendarTitle: m.calendarEventTitle, attendees: m.attendees,
                                     owner: m.owner, segments: m.segments)
+        m.resultNotice = MeetingResultNotice(meeting: m, at: now())
         meeting = m
         micMeter = nil; systemMeter = nil
         micHealth = .ok; systemHealth = .ok
@@ -980,25 +995,59 @@ final class MeetingsController: ObservableObject {
         callAppActive = false
         backlog = 0
         reconnecting = []
-        commit()   // Stopp wartet auf den letzten Commit
-        if summarize { await refreshSummary() }
-        guard meeting?.id == meetingID else { finishing = false; return }
-        if deleteAfterStop.contains(m.id) { return finishStop(deleting: m) }
+        pendingStop = (m.id, summarize)
+        pendingTranscript = m.id
+        guard commit() else {
+            finishing = false
+            holdUnsaved(Self.stopSaveNotice)
+            return
+        }
+        await stopSummary?.value
+        stopSummary = nil
+    }
+
+    // Consume the transition before notifying observers. A summary can itself commit a title.
+    private func finalizeStop(_ finished: Meeting) {
+        guard let pending = pendingStop, pending.id == finished.id else { return }
+        pendingStop = nil
         finishing = false
+        if deleteAfterStop.contains(finished.id) {
+            pendingTranscript = nil
+            return finishStop(deleting: finished)
+        }
+        if problem == Self.stopSaveNotice { problem = nil }
         tab = .enhanced
         refreshShare()
         refreshAudioState()
         reloadArchive()
-        if let finished = meeting {
-            WebhookService.shared.emitMeeting(finished, event: .meetingCompleted)
-            if !finished.segments.isEmpty {
-                WebhookService.shared.emitMeeting(finished, event: .transcriptReady)
-            }
+        emitMeeting(finished, .meetingCompleted)
+        if finished.resultNotice?.phase != .ready { emitMeeting(finished, .meetingFailed) }
+        emitPendingTranscript(finished)
+        stopSummary = pending.summarize ? Task { [weak self] in
+            guard let self, self.meeting?.id == finished.id else { return }
+            await self.refreshSummary()
+        } : nil
+    }
+
+    private func emitPendingTranscript(_ finished: Meeting) {
+        guard pendingTranscript == finished.id else { return }
+        pendingTranscript = nil
+        if finished.resultNotice?.phase == .ready, MeetingAudioRecovery.transcriptReady(finished) {
+            emitMeeting(finished, .transcriptReady)
         }
+    }
+
+    func acknowledgeResult() {
+        guard !finishing, meeting?.resultNotice?.acknowledged == false else { return }
+        meeting?.resultNotice?.acknowledged = true
+        if !commit() { meeting?.resultNotice?.acknowledged = false }
+        else { reloadArchive() }
     }
 
     /// Während des Stopps gelöscht: Aufnahme-Reste abräumen, nichts mehr sichern, dann wie von Hand löschen
     private func finishStop(deleting m: Meeting) {
+        pendingStop = nil
+        pendingTranscript = nil
         deleteAfterStop.remove(m.id)
         capture = nil
         micDictationGate = nil
@@ -1016,22 +1065,20 @@ final class MeetingsController: ObservableObject {
 
     /// Laufende Erkennung der Pumpe abwarten, dann den RAM-Puffer ganz erkennen. Mit `limit` höchstens so lange: was
     /// dann noch nicht erkannt ist (laufendes Stück, Rest im Puffer), bleibt als Lücke sichtbar, nie still verloren.
-    private func finishRecognition(after running: Task<Void, Never>?, limit: Double?, meetingID: String, generation: Int) async {
+    private func finishRecognition(after running: Task<Void, Never>?, limit: Double, meetingID: String, generation: Int) async {
         let work = Task { @MainActor [weak self] in
             await running?.value
             await self?.drain(force: true, meetingID: meetingID, generation: generation)
         }
-        guard let limit else { return await work.value }
         if await ChunkedPolish.withDeadline(ms: max(1, limit * 1000), { await work.value }) != nil { return }
+        work.cancel()
         markUnfinishedRecognitionAsGaps(meetingID: meetingID, generation: generation)
     }
 
     /// Laufende Erkennungsstücke und ungesicherte RAM-Pufferreste bei Fristablauf als Lücken vermerken.
     private func markUnfinishedRecognitionAsGaps(meetingID: String? = nil, generation: Int? = nil) {
-        if let meetingID, meeting?.id != meetingID || generation.map({ $0 != recognitionGeneration }) == true {
-            recognizing = [:]
-            return
-        }
+        if let meetingID, meeting?.id != meetingID { return }
+        if let generation, generation != recognitionGeneration { return }
         for c in recognizing.values.sorted(by: { $0.t0 < $1.t0 }) {
             recordGap(t0: c.t0, t1: c.t1, source: c.source, cause: Self.quitGapCause)
         }
@@ -1144,6 +1191,7 @@ final class MeetingsController: ObservableObject {
     /// Hintergrund-Writes, ein wartender älterer Stand wird verworfen (Stopp, Schützen, Titel, fertige Meetings).
     @discardableResult
     func commit() -> Bool {
+        exportAllowed = nil
         guard var m = meeting else { return false }
         if isRecording { m.notes = notes }
         let through = elapsed
@@ -1154,7 +1202,11 @@ final class MeetingsController: ObservableObject {
             dirtySince = nil
             inFlightSince = nil
             saveFailed = false
-            if !isRecording { mirror(m) }
+            if !isRecording {
+                if !deleteAfterStop.contains(m.id) { mirror(m) }
+                if pendingStop?.id == m.id { finalizeStop(m) }
+                else { emitPendingTranscript(m) }
+            }
         } else {
             saveFailed = true
             markDirty()   // nicht verloren: der nächste Takt (oder „Erneut sichern“) schreibt den Stand erneut
@@ -1219,7 +1271,12 @@ final class MeetingsController: ObservableObject {
         while finishing, Date() < deadline { try? await Task.sleep(for: .milliseconds(20)) }
         if finishing {
             // laufender Stopp-Drain hängt über die Frist hinaus: offene Stücke und Pufferrest als Lücken sichern
+            // ⌘Q übernimmt den Abschluss. Der alte Stopp darf nach einem verspäteten
+            // Erkennungsergebnis weder erneut sichern noch das nächste Meeting verändern.
+            recognitionGeneration += 1
             markUnfinishedRecognitionAsGaps()
+            micBuffer?.purge(); systemBuffer?.purge()
+            micBuffer = nil; systemBuffer = nil
             capture?.stop()
             finishSpools()
             if let id = meeting?.id,
@@ -1227,14 +1284,14 @@ final class MeetingsController: ObservableObject {
                 if r.standardChanged { onSyncableChange() }
                 protectionPending = r.ok ? nil : Self.protectionNotice(failed: r.failed)
             }
-            if let m = meeting, deleteAfterStop.contains(m.id) {
-                finishStop(deleting: m)
-                journalWriter.flush()
-                return true
-            }
             if var m = meeting {
-                m.endedAt = m.endedAt ?? now()
+                if m.endedAt == nil {
+                    m.endedAt = now()
+                    pendingStop = (m.id, false)
+                    pendingTranscript = m.id
+                }
                 m.markers += capture?.markers ?? []
+                m.resultNotice = MeetingResultNotice(meeting: m, at: now())
                 capture = nil
                 micDictationGate = nil
                 m.notes = NoteParagraphs.notes(ids: noteIDs, stamps: noteStamps)
@@ -1245,6 +1302,7 @@ final class MeetingsController: ObservableObject {
             await stop(summarize: false, drainLimit: left())
         }
         let ok = saveBeforeExit()
+        finishing = false
         if !ok { holdUnsaved(Self.quitUnsavedNotice) }
         return ok
     }
@@ -1270,7 +1328,7 @@ final class MeetingsController: ObservableObject {
     @discardableResult
     func retrySave() -> Bool {
         let ok = commit()
-        if ok, [Self.unsavedNotice, Self.leaveUnsavedNotice, Self.quitUnsavedNotice].contains(problem) { problem = nil }
+        if ok, [Self.stopSaveNotice, Self.unsavedNotice, Self.leaveUnsavedNotice, Self.quitUnsavedNotice].contains(problem) { problem = nil }
         return ok
     }
 
@@ -1520,7 +1578,26 @@ final class MeetingsController: ObservableObject {
 
     // MARK: Export
 
+    var canExport: Bool { canExportMeeting }
+
+    private func exportIsCurrent(_ id: String) -> Bool {
+        archiveStore.exportableMeeting(id) != nil && (try? meetingDatabase.hasProtectedCopy(id)) == false
+    }
+
+    // Open buttons and menus may outlive the cached display state.
+    func mayExportCurrentMeeting() -> Bool {
+        guard let m = meeting, isFinished, !saveFailed, protectionPending == nil,
+              !AgentPrivacyStore().load().deviceOnly, AgentShareStore.canShare(m) else { return false }
+        let allowed = exportIsCurrent(m.id)
+        exportAllowed = allowed
+        return allowed
+    }
+
     func export() {
+        guard mayExportCurrentMeeting() else {
+            exportState = .failed("Dieses Meeting bleibt auf diesem Mac.")
+            return
+        }
         guard let m = meeting, let s = summary, isFinished else { return }
         do {
             let r = try GranolaBundleExporter.export(m, summary: s, to: exportFolder?() ?? MeetingExportLocation.folder())
@@ -1559,6 +1636,7 @@ final class MeetingsController: ObservableObject {
     var meta: MetaLine {
         var m = MetaLine(duration: isFinished ? MeetingFormat.duration(elapsed) : nil, profile: profileWords)
         if let p = protectionPending { m.status = p; m.warns = true; return m }
+        if finishing, let processingStage { m.status = processingStage; return m }
         if isRecording {
             if callSilent { m.status = "Call-Ton kommt nicht an"; m.warns = true }
             else if saveFailed { m.status = "Speichern angehalten"; m.warns = true }
@@ -1568,6 +1646,10 @@ final class MeetingsController: ObservableObject {
             m.status = "Nicht gesichert"; m.warns = true
         } else if let warning = recordingWarning {
             m.status = warning; m.warns = true
+        }
+        if m.status == nil, let result = meeting?.resultNotice, result.phase == .ready {
+            let time = Date(timeIntervalSince1970: Double(result.changedAtMS) / 1000)
+            m.status = "Transkript fertig " + time.formatted(date: .abbreviated, time: .standard)
         }
         if m.status == nil, isSharedWithAgent { m.status = "für deinen Agenten freigegeben" }
         return m
@@ -1592,7 +1674,7 @@ final class MeetingsController: ObservableObject {
 
     /// Entwurf bauen und in der Schublade zeigen
     func showFollowUp() async {
-        guard let m = meeting, isFinished else { return }
+        guard canExportMeeting, let m = meeting, isFinished else { return }
         if summary == nil { await refreshSummary() }
         guard let s = summary else { return }
         followUp = FollowUpDraft.make(meeting: m, summary: s)
@@ -1602,13 +1684,13 @@ final class MeetingsController: ObservableObject {
     /// `In Mail öffnen`: übergibt nur einen `mailto:`-Entwurf an die Mail-App
     @discardableResult
     func openFollowUpInMail() -> Bool {
-        guard let u = followUp?.mailto else { return false }
+        guard mayExportCurrentMeeting(), let u = followUp?.mailto else { return false }
         return openURL(u)
     }
 
     /// `Kopieren`: nur per Klick
     func copyFollowUp(to pb: NSPasteboard = .general) {
-        guard let d = followUp else { return }
+        guard mayExportCurrentMeeting(), let d = followUp else { return }
         pb.clearContents()
         pb.setString("\(d.subject)\n\n\(d.body)", forType: .string)
     }
@@ -1742,7 +1824,10 @@ final class MeetingsController: ObservableObject {
         // inzwischen geschlossen, ein anderes Meeting offen oder gelöscht: nichts zurückschreiben
         guard var cur = meeting, cur.id == id, !journalWriter.isFenced(id) else { return nil }
         if !r.added.isEmpty || !r.resolved.isEmpty || !r.opened.isEmpty {
+            let wasReady = cur.resultNotice?.phase == .ready
             cur = MeetingAudioRecovery.apply(r, to: cur)
+            cur.resultNotice = MeetingResultNotice(meeting: cur, at: now())
+            if !wasReady { pendingTranscript = cur.id }
             meeting = cur
             refreshSegments()
             markDirty()

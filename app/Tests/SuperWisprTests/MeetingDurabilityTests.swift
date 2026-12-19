@@ -2,13 +2,34 @@
 import Foundation
 import TellCore
 import TellMeetings
+import TellMCP
 import Testing
 @testable import SuperWispr
 
 struct MeetingDurabilityTests {
     // Eigener Prozess je Fall, damit SUPERWISPR_HOME und Webhooks nur im Test umgestellt werden.
     private enum Scenario {
-        case frozenTap, disk, sync, syncOnExit, noFrames, textOnly, startFailure, unavailableJournal, blockedJournal, ok
+        case deleteDuringStop, deleteAfterRetry, hungRecognizer, interruptedStop, finalWriteFailed, frozenTap, disk, sync, syncOnExit, noFrames, textOnly, startFailure, unavailableJournal, blockedJournal, ok
+    }
+
+    @Test func deleteDuringStop() async throws {
+        _ = try await #require(processExitsWith: .success) { try await Self.exercise(.deleteDuringStop) }
+    }
+
+    @Test func deleteAfterRetry() async throws {
+        _ = try await #require(processExitsWith: .success) { try await Self.exercise(.deleteAfterRetry) }
+    }
+
+    @Test func hungRecognizer() async throws {
+        _ = try await #require(processExitsWith: .success) { try await Self.exercise(.hungRecognizer) }
+    }
+
+    @Test func interruptedStop() async throws {
+        _ = try await #require(processExitsWith: .success) { try await Self.exercise(.interruptedStop) }
+    }
+
+    @Test func finalWriteFailed() async throws {
+        _ = try await #require(processExitsWith: .success) { try await Self.exercise(.finalWriteFailed) }
     }
 
     @Test func frozenTap() async throws {
@@ -115,6 +136,7 @@ struct MeetingDurabilityTests {
         controller.transcribe = { _ in "Gesprochen" }
         controller.callAudioExpected = { false }
         controller.newMeeting()
+        if scenario == .ok { controller.setProfile(.privat) }
         controller.mode = scenario == .textOnly ? .memoryOnlyTranscript : .consentAudio
         let id = try #require(controller.meeting?.id)
         var willStart = false
@@ -131,6 +153,8 @@ struct MeetingDurabilityTests {
             controller.monotonic = { clock.now }
             controller.now = { Date(timeIntervalSince1970: 1234 + clock.now) }
         }
+        var events: [WebhookEvent] = []
+        controller.emitMeeting = { _, event in events.append(event) }
         let started = controller.start(consentChannel: .chat)
         if scenario == .startFailure || scenario == .unavailableJournal || scenario == .blockedJournal {
             if started { await controller.stop(summarize: false) }
@@ -148,6 +172,87 @@ struct MeetingDurabilityTests {
         let initial = try #require(controller.archiveStore.meeting(id))
         try #require(initial.endedAt == nil && initial.consent.mode == controller.mode)
         let pcm = (0..<64_000).map { Int16($0 % 80 < 40 ? 6000 : -6000) }
+        if scenario == .interruptedStop || scenario == .hungRecognizer || scenario == .deleteDuringStop || scenario == .deleteAfterRetry {
+            let (started, signal) = AsyncStream<Void>.makeStream()
+            let (blocked, release) = AsyncStream<Void>.makeStream()
+            let (cancelled, observed) = AsyncStream<Bool>.makeStream()
+            controller.transcribe = { _ in
+                signal.yield(())
+                for await _ in blocked {}
+                observed.yield(Task.isCancelled)
+                return "Zu spät"
+            }
+            controller.terminationLimit = 0.05
+            if scenario == .hungRecognizer { controller.stopRecognitionLimit = 0.1 }
+            capture.mic.append(pcm, t: 0)
+            let stop = Task { await controller.stop(summarize: false) }
+            defer { release.finish() }
+            let entered = await ChunkedPolish.withDeadline(ms: 5_000) {
+                for await _ in started { return true }
+                return false
+            }
+            try #require(entered == true)
+            if scenario == .deleteDuringStop || scenario == .deleteAfterRetry {
+                try #require(!controller.delete(initial))
+                let archive = controller.archiveStore
+                if scenario == .deleteAfterRetry {
+                    let blocked = root.appendingPathComponent("full")
+                    try Data().write(to: blocked)
+                    controller.archiveStore = MeetingArchive(dir: blocked, keys: keys)
+                }
+                release.finish()
+                await stop.value
+                if scenario == .deleteAfterRetry {
+                    try #require(controller.saveFailed && archive.meeting(id)?.endedAt == nil)
+                    controller.archiveStore = archive
+                    try #require(controller.retrySave())
+                    try #require(controller.problem == nil && !controller.retrySave())
+                }
+                try #require(controller.archiveStore.meeting(id) == nil && controller.meeting == nil)
+                try #require(events == [.meetingStarted])
+                return
+            }
+            if scenario == .hungRecognizer {
+                let returned: Void? = await ChunkedPolish.withDeadline(ms: 5_000) { await stop.value }
+                try #require(returned != nil)
+                let didCancel = await ChunkedPolish.withDeadline(ms: 1000) {
+                    for await value in cancelled { return value }
+                    return false
+                }
+                try #require(didCancel == true)
+            } else {
+                try #require(await controller.prepareForTermination())
+            }
+            try #require(!controller.finishing && controller.isFinished)
+            try #require(events == [.meetingStarted, .meetingCompleted, .meetingFailed])
+            let saved = try #require(controller.archiveStore.meeting(id))
+            try #require(saved.markers.contains(where: MeetingAudioRecovery.isOpenGap))
+            release.finish()
+            await stop.value
+            let final = try #require(controller.archiveStore.meeting(id))
+            try #require(final.endedAt == saved.endedAt && final.segments.isEmpty)
+            try #require(events == [.meetingStarted, .meetingCompleted, .meetingFailed])
+            return
+        }
+        if scenario == .finalWriteFailed {
+            capture.mic.append(pcm, t: 0)
+            let archive = controller.archiveStore
+            let blocked = root.appendingPathComponent("full")
+            try Data().write(to: blocked)
+            controller.archiveStore = MeetingArchive(dir: blocked, keys: keys)
+            await controller.stop(summarize: false)
+            try #require(controller.saveFailed && archive.meeting(id)?.endedAt == nil)
+            try #require(controller.problem == "Meeting nicht gesichert. Bitte erneut sichern.")
+            try #require(controller.tab != .enhanced)
+            try #require(events == [.meetingStarted])
+            controller.archiveStore = archive
+            try #require(controller.retrySave())
+            try #require(controller.problem == nil && controller.tab == .enhanced)
+            try #require(controller.archive.first(where: { $0.id == id })?.resultNotice?.phase == .ready)
+            try #require(controller.retrySave())
+            try #require(events == [.meetingStarted, .meetingCompleted, .transcriptReady])
+            return
+        }
         if scenario == .frozenTap {
             let frame = Array(pcm.prefix(4000))
             for tick in 0..<32 {
@@ -166,6 +271,7 @@ struct MeetingDurabilityTests {
             try #require(saved.markers.filter { $0.kind == .gap }.map(\.t) == [4])
             try #require(controller.meta.warns && controller.meta.status?.hasPrefix("Systemton fehlt ab 00:04") == true)
             try #require(controller.audioSummary.end == 8)
+            try #require(events == [.meetingStarted, .meetingCompleted, .meetingFailed])
             return
         }
         if scenario != .noFrames {
@@ -227,6 +333,29 @@ struct MeetingDurabilityTests {
                 try #require(!controller.meta.warns)
                 try #require(controller.hasAudio() == (scenario == .ok))
             }
+        }
+        if scenario == .ok {
+            let folder = root.appendingPathComponent("exports")
+            controller.exportFolder = { folder }
+            await controller.refreshSummary()
+            controller.export()
+            guard case .done(let url) = controller.exportState else {
+                Issue.record("Standard export failed")
+                throw CocoaError(.fileWriteUnknown)
+            }
+            let files = try FileManager.default.contentsOfDirectory(atPath: url.path)
+            try #require(Set(files).isSuperset(of: ["note.json", "metadata.md", "summary.md", "transcript.json", "transcript.md", "notes.md"]))
+            let summary = try #require(controller.summary)
+            try #require(try GranolaBundleExporter.export(saved, summary: summary, to: folder) == .unchanged(url))
+            try #require(controller.canExportMeeting)
+            keys.revoke()
+            // Rendering reuses the cached decision. An actual export must recheck the journal.
+            try #require(controller.canExportMeeting)
+            controller.export()
+            guard case .failed = controller.exportState else { throw CocoaError(.fileWriteUnknown) }
+            try #require(!controller.canExportMeeting)
+            controller.reloadArchive()
+            try #require(!controller.canExportMeeting)
         }
         if scenario == .textOnly {
             try #require(!FileManager.default.fileExists(atPath: MeetingsController.audioRoot.path))

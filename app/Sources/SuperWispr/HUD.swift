@@ -114,7 +114,10 @@ enum HUDAnchor: String, CaseIterable, Codable, Identifiable, Sendable {
 final class HUDModel: ObservableObject {
     nonisolated static let barCount = 18
     @Published var phase: HUDPhase = .hidden {
-        didSet { if phase != .hidden { lastVisible = phase } }
+        didSet {
+            if !phase.isRecording { cancelHintUntil = nil }
+            if phase != .hidden { lastVisible = phase }
+        }
     }
     /// Zuletzt sichtbarer Zustand: wird beim Ausblenden weiter gezeichnet (kein leeres Schrumpfen)
     @Published private(set) var lastVisible: HUDPhase = .preview
@@ -133,7 +136,15 @@ final class HUDModel: ObservableObject {
     @Published var badge: ContextBadge = .none
     @Published var hovering = false
     @Published var anchor: HUDAnchor = .default
-    @Published var recordingStart = Date()
+    @Published var recordingStart = Date() {
+        didSet { cancelHintUntil = nil }
+    }
+    @Published var cancelHintUntil: TimeInterval?
+
+    func showsCancelHint(at uptime: TimeInterval) -> Bool {
+        guard phase.isRecording, let cancelHintUntil else { return false }
+        return uptime <= cancelHintUntil
+    }
     var pillSize = NSSize(width: 140, height: DS.pillHeight)
     var onUndo: (() -> Void)?
     var onCancel: (() -> Void)?
@@ -281,6 +292,7 @@ struct HUDView: View {
                     recordingKey: model.recordingStart,
                     hovering: model.hovering,
                     t3Hint: model.t3Hint,
+                    cancelHint: model.showsCancelHint(at: ProcessInfo.processInfo.systemUptime),
                     appShotLegend: model.appShotLegend,
                     legendEdge: Alignment(horizontal: a.alignment.horizontal, vertical: a.isTop ? .bottom : .top),
                     audio: model.audio,
@@ -321,6 +333,8 @@ struct HUDPill: View {
     /// Systemmaterial hinter der Tönung (Offscreen-Renderer können es nicht zeichnen)
     var vibrancy = true
     var t3Hint: String? = nil
+    static let cancelPrompt = "Nochmal Esc zum Abbrechen"
+    var cancelHint = false
     /// Tasten-Legende am App-Shot (erste drei Male); `legendEdge`: Kante der Pille, an der sie hängt (unten bei oberen Ankern)
     var appShotLegend = false
     var legendEdge: Alignment = .bottom
@@ -358,7 +372,7 @@ struct HUDPill: View {
         let speech = PillSpeech.of(phase, badge: badge, elapsed: elapsed, t3Hint: t3Hint, audio: audio)
         surface
             .accessibilityElement(children: .ignore)
-            .accessibilityLabel(speech.label)
+            .accessibilityLabel(cancelHint ? "\(speech.label). \(Self.cancelPrompt)" : speech.label)
             .accessibilityActions {
                 // SwiftUI gibt die Aktionen in umgekehrter Reihenfolge weiter
                 ForEach(Array(speech.actions.reversed().enumerated()), id: \.offset) { _, action in
@@ -367,7 +381,19 @@ struct HUDPill: View {
             }
             // Legende hängt außerhalb der Pille: Größe, Andocken und Hover der Pille bleiben unverändert
             .overlay(alignment: legendEdge) {
-                if showsLegend {
+                if cancelHint {
+                    Text(Self.cancelPrompt)
+                        .font(.body.weight(.medium))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1).fixedSize()
+                        .padding(.horizontal, 12)
+                        .frame(height: 24)
+                        .background(.background, in: Capsule())
+                        .overlay(Capsule().strokeBorder(.primary.opacity(0.25)))
+                        .offset(y: (legendEdge.vertical == .bottom ? 1 : -1) * (24 + AppShotLegend.gap))
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                } else if showsLegend {
                     AppShotLegend(vibrancy: vibrancy)
                         .offset(y: (legendEdge.vertical == .bottom ? 1 : -1) * (AppShotLegend.height + AppShotLegend.gap))
                         .transition(.opacity)
@@ -1169,7 +1195,14 @@ final class HUDController {
     private var gate = PillPhaseGate()
     private var gateTask: Task<Void, Never>?
 
+    func armCancel(until deadline: TimeInterval) {
+        guard model.phase.isRecording, deadline >= ProcessInfo.processInfo.systemUptime else { return }
+        model.cancelHintUntil = deadline
+        announce(HUDPill.cancelPrompt)
+    }
+
     func show(_ phase: HUDPhase, hideAfter: TimeInterval? = nil, sessionID: Int? = nil) {
+        if !phase.isRecording { model.cancelHintUntil = nil }
         gateTask?.cancel(); gateTask = nil
         hideTask?.cancel()
         orderOutTask?.cancel()

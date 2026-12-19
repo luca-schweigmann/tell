@@ -78,7 +78,7 @@ private struct AgentHome {
         #expect(try await MCPServerTests.call(s, "tell_list_snippets")["count"] as? Int == (words ? 1 : 0))
         if words { out.insert("wörter") }
 
-        // Gemeinsame Suche (dieselbe Funktion bedient `tell search`) zeigt genau dasselbe, dazu lokale Ausschnitte
+        // Gemeinsame Suche (dieselbe Funktion bedient `tell search`) zeigt genau dieselben freigegebenen Einträge
         var found: Set<String> = []
         for h in s.searchItems(["limit": 50])["hits"] as? [[String: Any]] ?? [] {
             let id = try #require(h["id"] as? String)
@@ -143,11 +143,11 @@ struct AgentAccessTests {
         let h = try await AgentHome()
         let key = AgentPrivacy.historyID(h.dictation.id, h.dictation.ts)
         try MCPAccessSettings(dictations: true).save(to: h.listsURL)
-        try h.privacy.update { $0.selectedDictations = [key]; $0.clips = [h.clips.privat.id, h.clips.point.id]; try $0.grant(h.local, h.local.segments[0]) }
+        try h.privacy.update { $0.selectedDictations = [key]; $0.clips = [h.clips.privat.id, h.clips.point.id]; try $0.grant(h.second, h.second.segments[0]) }
         _ = h.shares.share(h.standard)
         let before = try await h.seen()
         try h.access.settle(connected: { false })
-        #expect(before == ["wörter", "diktat", "video", h.standard.id, "ausschnitt"])
+        #expect(before == ["wörter", "diktat", "video", h.standard.id])
         #expect(try await h.seen() == before)
 
         for area in [AgentAccess.Area.meetings, .captures, .dictations] { try h.access.set(area, on: false) }
@@ -159,19 +159,19 @@ struct AgentAccessTests {
         #expect(try await h.seen() == ["wörter", h.second.id])
     }
 
-    @Test("Altstand „Nur auf diesem Gerät“: weiter nur der freigegebene Ausschnitt")
+    @Test("Altstand „Nur auf diesem Gerät“: auch freigegebene Ausschnitte bleiben gesperrt")
     func deviceOnly() async throws {
         let h = try await AgentHome()
         try MCPAccessSettings(dictations: true).save(to: h.listsURL)
-        try h.privacy.update { $0.deviceOnly = true; $0.clips = [h.clips.privat.id]; try $0.grant(h.local, h.local.segments[0]) }
+        try h.privacy.update { try $0.grant(h.second, h.second.segments[0]); $0.deviceOnly = true; $0.clips = [h.clips.privat.id] }
         _ = h.shares.share(h.standard)
         let before = try await h.seen()
         try h.access.settle(connected: { true })
-        #expect(before == ["ausschnitt"])
+        #expect(before.isEmpty)
         #expect(try await h.seen() == before && h.sent().isEmpty)
     }
 
-    @Test("Lokale Meetings: auch ein eingeschalteter Bereich zeigt nur freigegebene Ausschnitte")
+    @Test("Lokale Meetings: auch ein eingeschalteter Bereich erlaubt keine Ausschnitte")
     func localMeetings() async throws {
         let h = try await AgentHome()
         _ = h.shares.share(h.local)   // scheitert; zur Sicherheit auch von Hand eingetragen
@@ -183,8 +183,8 @@ struct AgentAccessTests {
         #expect(try await h.seen() == before)
         try h.access.set(.meetings, on: true)
         #expect(try await h.seen() == ["wörter", h.standard.id, h.second.id])
-        try h.privacy.update { try $0.grant(h.local, h.local.segments[0]) }
-        #expect(try await h.seen() == ["wörter", h.standard.id, h.second.id, "ausschnitt"])
+        #expect(throws: AgentPrivacy.Failure.self) { try h.privacy.update { try $0.grant(h.local, h.local.segments[0]) } }
+        #expect(try await h.seen() == ["wörter", h.standard.id, h.second.id])
     }
 
     @Test("Unlesbarer Altstand oder kaputte Freigabedatei: alles aus",
@@ -196,6 +196,18 @@ struct AgentAccessTests {
         try Data("{kaputt".utf8).write(to: h.url.appendingPathComponent(file))
         #expect(try h.access.settle(connected: { true }) == AgentAccess())
         #expect(try await h.seen().isEmpty && h.sent().isEmpty)
+    }
+
+    @Test("Unreadable exclusions block listing, direct retrieval and search")
+    func unreadableShares() async throws {
+        let h = try await AgentHome()
+        try h.access.update { $0.enabled = true; $0.meetings = .on }
+        let server = h.server()
+        #expect(!server.visibleMeetings().isEmpty)
+        try Data("{".utf8).write(to: h.url.appendingPathComponent("data/meetings/agent-shares.json"))
+        #expect(server.visibleMeetings().isEmpty)
+        #expect((server.searchItems(["type": "meeting"])["hits"] as? [[String: Any]])?.isEmpty == true)
+        _ = try await MCPServerTests.callError(server, "tell_get_meeting", ["id": h.standard.id])
     }
 
     @Test("Jeder Bereich einzeln an und aus, bei MCP, CLI und API; der Hauptschalter sperrt alles")

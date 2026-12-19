@@ -92,9 +92,20 @@ struct ExporterTests {
         #expect(entries == [dir3.lastPathComponent], "\(entries)")   // keine Reste, keine .tmp/.old-Ordner
     }
 
+    @Test(arguments: [MeetingPrivacyProfile.point, .kunde])
+    func localExportDenied(_ profile: MeetingPrivacyProfile) async throws {
+        let (m, summary) = try await Self.prepared(profile)
+        let root = Self.tempRoot().appendingPathComponent("export")
+        defer { try? FileManager.default.removeItem(at: root) }
+        #expect(throws: GranolaBundleExporter.ExportError.protectedMeeting) {
+            try GranolaBundleExporter.export(m, summary: summary, to: root)
+        }
+        #expect(!FileManager.default.fileExists(atPath: root.path))
+    }
+
     @Test("Export enthält nie Audio, auch bei Einwilligungs-Modus")
     func noAudio() async throws {
-        var (m, s) = try await Self.prepared(.point)
+        var (m, s) = try await Self.prepared(.privat)
         m.consent = ConsentRecord(mode: .consentAudio, givenAt: m.startedAt, by: .chat)
         let root = Self.tempRoot()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -102,7 +113,7 @@ struct ExporterTests {
         let all = try FileManager.default.subpathsOfDirectory(atPath: dir.path)
         #expect(!all.contains { $0.hasSuffix(".wav") || $0.hasSuffix(".part") || $0.hasSuffix(".m4a") })
         let note = try String(contentsOf: dir.appendingPathComponent("note.json"), encoding: .utf8)
-        #expect(note.contains("\"mode\" : \"consentAudio\"") && note.contains("\"name\" : \"POINT\""))
+        #expect(note.contains("\"mode\" : \"consentAudio\"") && note.contains("\"name\" : \"\(m.profile.folderName)\""))
     }
 
     @Test("Meeting-JSON ist versioniert und rund-trip-fähig")

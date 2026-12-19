@@ -112,24 +112,6 @@ public struct MeetingCleanup: Sendable {
         return o
     }
 
-    /// Bewusste Nutzer-Freigabe (Lokal -> Standard) nach dem Stopp: Journal als Standard sichern,
-    /// `tell-protected.db`-Kopie entfernen und in `tell.db` übernehmen, Audio-Ordner unter `privat` ablegen.
-    @discardableResult
-    public func releaseToStandard(_ m: Meeting, now: Date = Date()) -> Outcome {
-        var o = Outcome()
-        guard m.endedAt != nil, TellDatabase.route(profile: m.profile) == .standard else { return o }
-        if !archive.save(m) { o.failed.append(.journal) }
-        do {
-            if try database.save(m, now: now) { o.standardChanged = true }
-        } catch {
-            o.failed.append(.database)
-        }
-        if !run(.audio, kind: .protect, id: m.id, meeting: m, profile: m.profile, exportFolder: nil, now: now, into: &o) {
-            o.failed.append(.audio)
-        }
-        return o
-    }
-
     // MARK: Nacharbeit
 
     public func pending() -> [Task] { (try? loadPending()) ?? [] }

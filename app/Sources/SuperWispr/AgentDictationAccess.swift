@@ -10,7 +10,7 @@ struct DevicePrivacyRow: View {
     var body: some View {
         ToggleRow(title: "Alles nur auf diesem Mac",
                   subtitle: failed ? "Änderung konnte nicht gespeichert werden."
-                      : "Kein Abgleich. KI-Agents sehen nur Ausschnitte, die du freigibst.",
+                      : "Kein Abgleich und kein Zugriff durch KI-Agents.",
                   isOn: Binding(get: { sync.deviceOnly }, set: { on in
                       do {
                           try sync.setDeviceOnly(on)

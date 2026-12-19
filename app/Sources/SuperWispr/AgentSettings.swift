@@ -50,7 +50,7 @@ final class AgentSettings: ObservableObject {
         let keys = privacy.selectedDictations ?? []
         let shots = keys.count { Self.isAppShot($0, policy: privacy) }
         singles = Singles(dictations: keys.count - shots,
-                          meetings: Set(AgentShareStore().all().filter(\.isActive).map(\.meetingID)).union(privacy.excerptMeetings).count,
+                          meetings: Set(AgentShareStore().all().filter(\.isActive).map(\.meetingID)).count,
                           appShots: shots, videos: privacy.clips.count)
     }
 

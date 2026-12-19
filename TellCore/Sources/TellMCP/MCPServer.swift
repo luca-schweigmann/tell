@@ -13,7 +13,6 @@ import TellMeetings
 /// jedem Zugriff frisch, ein Widerruf (App oder `tell-meetings revoke`) gilt also sofort, auch in diesem Prozess.
 ///
 /// Das alte Startflag bleibt syntaktisch gültig. Es kann kein lokales Profil öffnen.
-/// Nur tell_search liefert ausdrücklich bestätigte, inhaltsgebundene Ausschnitte.
 public final class MCPServer: @unchecked Sendable {
     public static let name = "tell-mcp"
     public static let version = "1.0.0"
@@ -161,7 +160,7 @@ public final class MCPServer: @unchecked Sendable {
         Ablauf: tell_search_meetings oder tell_list_meetings, dann tell_get_meeting für Hybrid-Notizen mit wörtlichen \
         Zitat-Belegen (segment_id, t0, quote). Zahlen und Beschlüsse nur mit Beleg wiedergeben; tell_quote liefert eine \
         Stelle wörtlich samt Adresse (playback, tell://…), die in Tell genau diese Stelle öffnet. \
-        tell_search durchsucht freigegebene Texte. Lokale Meetings liefern dort nur bestätigte Ausschnitte. \
+        tell_search durchsucht freigegebene Texte. Lokale Meetings bleiben gesperrt. \
         Tell Clips (Bildschirmvideos mit Markierungen): tell_list_clips oder tell_search_clips, dann tell_get_clip_frame für \
         ein framegenaues Bild an einer Sekunde (ab Ausschnitt-Beginn) samt wörtlichem Zitat und Markierung, tell_get_clip für \
         Transkript und Markierungen eines Clips. \
@@ -250,7 +249,7 @@ public final class MCPServer: @unchecked Sendable {
             case .granted(let m):
                 guard let rev = revision(for: m) else { return toolError(code: Self.revoked, meeting: id, tool: name) }
                 payload = await get(m, revision: rev, transcript: args["include_transcript"] as? Bool ?? true)
-                guard gate().meeting(m, config.shares.record(id)) else {
+                guard (try? config.shares.isNotExcluded(id)) == true, gate().meeting(m, config.shares.record(id)) else {
                     return toolError(code: Self.revoked, meeting: id, tool: name)
                 }
             }
@@ -298,7 +297,7 @@ public final class MCPServer: @unchecked Sendable {
     func access(_ id: String, tool: String) -> Access {
         guard let m = config.meetings().first(where: { $0.id == id }) else { return .denied(toolError(code: Self.notFound, meeting: id, tool: tool)) }
         let gate = gate(), share = config.shares.record(id)
-        if gate.meeting(m, share) { return .granted(m) }
+        if (try? config.shares.isNotExcluded(id)) == true, gate.meeting(m, share) { return .granted(m) }
         if gate.agents.enabled, !gate.privacy.deviceOnly, let share, !share.isActive, AgentShareStore.canShare(m) {
             return .denied(toolError(code: Self.revoked, meeting: id, tool: tool))
         }
@@ -310,7 +309,7 @@ public final class MCPServer: @unchecked Sendable {
         let gate = gate()
         guard gate.isOpen(.meetings) else { return [] }
         let shares = config.shares.records()
-        return config.meetings().filter { gate.meeting($0, shares[$0.id]) }
+        return config.meetings().filter { (try? config.shares.isNotExcluded($0.id)) == true && gate.meeting($0, shares[$0.id]) }
     }
 
     /// Ist der ganze Bereich an, bekommt ein Meeting beim ersten Lesen seine Revision, sonst nur mit Einzelfreigabe

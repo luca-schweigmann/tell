@@ -96,6 +96,19 @@ public struct MeetingArchive: Sendable {
 
     public func load() -> [Meeting] { loadAll().meetings }
 
+    /// Read the current journal and outstanding protection/deletion tasks before releasing any bytes.
+    public func exportableMeeting(_ id: String) -> Meeting? {
+        guard let m = meeting(id), m.id == id, AgentShareStore.canShare(m) else { return nil }
+        do {
+            let data = try Data(contentsOf: dir.appendingPathComponent(".pending-cleanup.json"))
+            guard try !JSONDecoder().decode([MeetingCleanup.Task].self, from: data).contains(where: { $0.meetingID == id })
+            else { return nil }
+        } catch where GranolaBundleExporter.isMissing(error) {
+            return m
+        } catch { return nil }
+        return m
+    }
+
     public func meeting(_ id: String) -> Meeting? {
         (try? authoritativeMeeting(id)) ?? nil
     }
@@ -169,6 +182,7 @@ public struct MeetingArchive: Sendable {
             let end = max(last, audio.end, m.markers.map(\.t).max() ?? 0)
             m.endedAt = m.startedAt.addingTimeInterval(end)
             m.markers.append(TimelineMarker(kind: .gap, t: last, detail: Self.recoveredMarker))
+            m.resultNotice = MeetingResultNotice(meeting: m, at: Date())
             if save(m) { out.append(m) }
         }
         return out
@@ -180,8 +194,7 @@ public struct MeetingArchive: Sendable {
 }
 
 /// Agent-Schnittstelle (`tell-meetings list|show --json`): stabiles, flaches JSON für Ben, Hermes, Claude, Codex.
-/// POINT und Kunde: ohne ausdrückliches `includeProtected` nur Metadaten, nie Titel, Notizen, Transkript oder Zitate.
-/// Wer `includeProtected` setzt, sagt damit, dass der Empfänger lokal bleibt (kein Cloud-Modell, Profilregel).
+/// Geschützte Meetings bleiben auch mit historischen CLI-Optionen gesperrt.
 public enum MeetingAgentJSON {
     public static let schema = "tell-meetings/agent-v1"
 
@@ -209,23 +222,26 @@ public enum MeetingAgentJSON {
 
     /// Kopf je Meeting (für `list`): bei geschützten Profilen ohne Titel
     public static func header(_ m: Meeting, includeProtected: Bool) -> [String: Any] {
-        let withheld = isProtected(m.profile) && !includeProtected
+        guard !isProtected(m.profile) else { return [:] }
         var d: [String: Any] = [
             "id": m.id, "profile": m.profile.rawValue, "started_at": iso(m.startedAt), "ended_at": iso(m.endedAt),
             "duration_s": (m.endedAt ?? m.startedAt).timeIntervalSince(m.startedAt).rounded(),
             "recovered": MeetingArchive.isRecovered(m), "consent_mode": m.consent.mode.rawValue,
-            "notes_count": m.notes.count, "segments_count": m.segments.count, "withheld": withheld,
+            "notes_count": m.notes.count, "segments_count": m.segments.count, "withheld": false,
         ]
-        d["title"] = withheld ? NSNull() : m.title
-        if withheld { d["withheld_reason"] = "Profil \(m.profile.rawValue): Inhalt nur mit --include-protected für lokale Empfänger" }
+        d["title"] = m.title
+        if let result = m.resultNotice {
+            d["phase"] = result.phase.rawValue
+            if result.phase == .ready { d["ready_at_ms"] = result.changedAtMS }
+        }
         return d
     }
 
     /// Ganzes Meeting mit Hybrid-Notizen, Transkript und Belegen (für `show`)
     public static func full(_ m: Meeting, summary: MeetingSummary?, includeProtected: Bool) -> [String: Any] {
         var d = header(m, includeProtected: includeProtected)
+        guard !d.isEmpty else { return [:] }
         d["schema"] = schema
-        guard !(d["withheld"] as? Bool ?? true) else { return d }
         let merged = TurnMerger.merge(m.segments)
         d["notes"] = m.notes.map { n -> [String: Any] in
             ["id": n.id, "text": n.text, "typed_at_s": n.typedAtOffset, "edited_at_s": n.editedAtOffset as Any? ?? NSNull()]

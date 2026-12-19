@@ -76,7 +76,14 @@ enum WebhookE2EProbe {
         p("stage=blocked cases=7 queued=\(after - before) (erwartet 0: Tresor-App, Kunde, eigenes Etikett, Clip POINT, Clip Kunde, Meeting POINT, Meeting Kunde)")
 
         // Stufe 5: Gegenprobe, ein erlaubtes Meeting-Profil geht durch, nicht über App-Pfad, nur zum Beleg der Engine
-        svc.emit(WebhookPermit.meeting(finished(.privat), event: .meetingCompleted))
+        let probe = finished(.privat)
+        let archive = MeetingArchive()
+        do {
+            try FileManager.default.createDirectory(at: archive.dir, withIntermediateDirectories: true)
+            try MeetingArchive.encoder.encode(probe).write(to: archive.legacyURL(probe.id), options: .withoutOverwriting)
+        } catch { return 2 }
+        defer { try? FileManager.default.removeItem(at: archive.legacyURL(probe.id)) }
+        svc.emit(WebhookPermit.meeting(probe, event: .meetingCompleted))
         await svc.waitUntilIdle()
         let total = svc.outbox.count(.delivered)
         p("stage=done delivered=\(total) pending=\(svc.outbox.count(.pending)) dead=\(svc.outbox.count(.dead)) timer_running=\(flag(svc.pumping))")

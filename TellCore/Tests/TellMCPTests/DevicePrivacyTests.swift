@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 import Testing
 @testable import TellCore
 @testable import TellMeetings
@@ -6,7 +7,40 @@ import Testing
 
 @Suite("Nur auf diesem Gerät und gemeinsame Suche")
 struct DevicePrivacyTests {
-    @Test("Nur der bestätigte Wortlaut, keine Nachbarn, kein Vollzugriff, sofortiger Widerruf",
+    #if os(macOS)
+    @Test("CLI widerruft Freigaben auch für unsichtbare Meetings",
+          arguments: [MeetingPrivacyProfile.privat, .point, nil])
+    func cliRevokeHiddenMeeting(_ profile: MeetingPrivacyProfile?) throws {
+        final class TestBundle {}
+        let cli = Bundle(for: TestBundle.self).bundleURL.deletingLastPathComponent().appendingPathComponent("tell-meetings")
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: home) }
+        let store = AgentShareStore(url: home.appendingPathComponent("shares.json"))
+        var m = SyntheticMeeting.make(profile: .privat)
+        _ = try store.share(m).get()
+        if let profile {
+            m.profile = profile
+            let archive = MeetingArchive(dir: home, keys: InMemoryJournalKey())
+            try MeetingArchive.encoder.encode(m).write(to: archive.legacyURL(m.id))
+            if profile == .privat { try AgentPrivacyStore(home: home).update { $0.deviceOnly = true } }
+        }
+        func revoke(_ id: String) throws -> Int32 {
+            let process = Process()
+            process.executableURL = cli
+            process.environment = ["SUPERWISPR_HOME": home.path]
+            process.arguments = ["revoke", id, "--dir", home.path, "--shares", store.url.path]
+            try process.run()
+            process.waitUntilExit()
+            return process.terminationStatus
+        }
+        #expect(try revoke("../invalid") != 0)
+        #expect(store.isShared(m.id))
+        #expect(try revoke(m.id) == 0)
+        guard case .revoked = store.state(m.id) else { Issue.record("Freigabe blieb aktiv"); return }
+    }
+    #endif
+
+    @Test("Alte Ausschnittfreigaben öffnen lokale Meetings auch nach Neustart nicht",
           arguments: [MeetingPrivacyProfile.point, .kunde])
     func excerpt(_ profile: MeetingPrivacyProfile) async throws {
         let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -26,17 +60,22 @@ struct DevicePrivacyTests {
         let args = ["type": "meeting", "query": "Teamprobe"]
         let first = try await MCPServerTests.call(server, "tell_search", args)
         #expect(first["count"] as? Int == 0 && index.stats.opened == 0)
-        try store.update { try $0.grant(m, m.segments[1]) }
+        #expect(throws: AgentPrivacy.Failure.self) { try store.update { try $0.grant(m, m.segments[1]) } }
+        // Alte Clients konnten auch für lokale Profile einen passenden Beleg schreiben.
+        let segment = m.segments[1]
+        let fields = [m.id, m.profile.rawValue, String(floor(m.startedAt.timeIntervalSince1970)),
+                      segment.id, String(segment.t0.bitPattern), String(segment.t1.bitPattern), segment.text]
+        let digest = Data(SHA256.hash(data: try JSONEncoder().encode(fields))).base64EncodedString()
+        var legacy = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: store.url)) as? [String: Any])
+        legacy["excerpts"] = [m.id: [digest]]
+        try JSONSerialization.data(withJSONObject: legacy).write(to: store.url)
+        #expect(store.load().excerptMeetings.isEmpty)
         #expect(store.load().sync == "disabled")
         #expect(!String(decoding: try Data(contentsOf: store.url), as: UTF8.self).contains("Teamprobe"))
         let response = try await MCPServerTests.call(server, "tell_search")
         let hits = try #require(response["hits"] as? [[String: Any]])
-        #expect(hits.count == 1)
-        let row = try #require(hits.first)
-        #expect(row["id"] as? String == "meeting/\(m.id)/segment/s02")
-        #expect(row["at_unix"] as? Double == m.startedAt.timeIntervalSince1970 + 20.125)
-        #expect(row["text"] as? String == m.segments[1].text)
-        #expect(Set(row.keys) == ["type", "id", "at_unix", "text", "t0", "t1", "scope"])
+        #expect(hits.isEmpty)
+        #expect(!String(describing: response).contains("Teamprobe"))
         #expect(try await MCPServerTests.call(server, "tell_list_meetings")["total"] as? Int == 0)
         #expect(try await MCPServerTests.callError(server, "tell_get_meeting", ["id": m.id])["error"] as? String == "not_found")
         #expect(try await MCPServerTests.callError(server, "tell_quote", ["meeting_id": m.id, "segment_id": "s01"])["error"] as? String == "not_found")
@@ -46,7 +85,7 @@ struct DevicePrivacyTests {
         #expect(archive.save(m))
         #expect(try await MCPServerTests.call(server, "tell_search")["count"] as? Int == 0)
         #expect(archive.save(original))
-        #expect(try await MCPServerTests.call(server, "tell_search")["count"] as? Int == 1)
+        #expect(try await MCPServerTests.call(server, "tell_search")["count"] as? Int == 0)
         try AgentPrivacyStore(home: home).update { $0.revokeExcerpts(m.id) }
         #expect(try await MCPServerTests.call(server, "tell_search")["count"] as? Int == 0)
         try Data("invalid".utf8).write(to: store.url)
@@ -109,14 +148,14 @@ struct DevicePrivacyTests {
         let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: home) }
         let store = AgentPrivacyStore(home: home)
-        let m = SyntheticMeeting.make(profile: .kunde)
+        let m = SyntheticMeeting.make(profile: .privat)
         try store.update { try $0.grant(m, m.segments[0]) }
         let server = MCPServer(config: .init(meetings: {
             try? store.update { $0.revoke(m, m.segments[0]) }
             return [m]
         }, glossary: { .init() }, shares: MCPServerTests.tempShares(), privacy: { store.load() }))
         let result = try await MCPServerTests.call(server, "tell_search")
-        #expect(result["count"] as? Int == 0 && store.load().excerptMeetings.isEmpty)
+        #expect(result["count"] as? Int == 0)
     }
 
     @Test("Fehlerhafte Filter und Selbstfreigabe sind ungültig")

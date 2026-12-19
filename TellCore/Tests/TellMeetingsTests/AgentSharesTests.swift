@@ -54,7 +54,7 @@ struct AgentSharesTests {
         #expect(try store.share(m).get().revision == 5)
     }
 
-    @Test("POINT und Kunde sind nicht freigebbar; ein von Hand eingetragener Eintrag greift nur mit --include-protected")
+    @Test("POINT und Kunde bleiben auch mit manipuliertem Eintrag und --include-protected gesperrt")
     func protectedProfiles() throws {
         let store = AgentShareStore(url: Self.tempFile())
         for p in [MeetingPrivacyProfile.point, .kunde] {
@@ -72,7 +72,7 @@ struct AgentSharesTests {
         try MeetingArchive.encoder.encode(AgentShareStore.File(shares: [hand])).write(to: store.url)
         #expect(store.isShared(point.id))
         #expect(!store.isVisible(point, includeProtected: false))
-        #expect(store.isVisible(point, includeProtected: true))
+        #expect(!store.isVisible(point, includeProtected: true))
     }
 
     @Test("Datei: 0600, Ordner 0700, nur IDs, Zeiten, Revision, Prüfsumme – kein Titel, keine Notiz, kein Transkript")

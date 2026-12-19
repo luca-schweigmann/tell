@@ -14,12 +14,13 @@ public enum WebhookEvent: String, Codable, Sendable, CaseIterable {
     case dictationCreated = "dictation.created"
     case meetingStarted = "meeting.started"
     case meetingCompleted = "meeting.completed"
+    case meetingFailed = "meeting.failed"
     case transcriptReady = "transcript.ready"
     case clipCreated = "clip.created"
     /// Ping aus den Einstellungen: nicht abonnierbar, nie mit Inhalt
     case test = "webhook.test"
 
-    /// Abonnierbar sind nur die fünf v1-Ereignisse
+    /// Abonnierbar sind nur die v1-Ereignisse
     public static var subscribable: [WebhookEvent] { allCases.filter { $0 != .test } }
 }
 
@@ -123,34 +124,46 @@ public struct WebhookPermit: Sendable, Equatable {
                              privacyKey: AgentPrivacy.historyID(row.id, row.ts), inline: inline)
     }
 
-    /// `meeting.started`, `meeting.completed`, `transcript.ready`. POINT und Kunde: immer `nil`.
-    public static func meeting(_ m: Meeting, event: WebhookEvent, at now: Date = Date()) -> WebhookPermit? {
-        // Ausdrücklich je Profil (kein `default`): ein neues Profil muss hier entschieden werden, sonst baut es nicht
+    /// Validate the transition without rebuilding a long inline transcript on every retry.
+    static func meetingTime(_ m: Meeting, event: WebhookEvent) -> Date? {
         switch m.profile {
         case .point, .kunde: return nil
         case .privat, .genai: break
         }
+        switch event {
+        case .meetingStarted: return m.startedAt
+        case .meetingCompleted: return m.endedAt
+        case .meetingFailed:
+            guard let notice = m.resultNotice, notice.phase != .ready else { return nil }
+            return m.endedAt
+        case .transcriptReady:
+            guard let notice = m.resultNotice, notice.phase == .ready,
+                  MeetingAudioRecovery.transcriptReady(m) else { return nil }
+            return Date(timeIntervalSince1970: Double(notice.changedAtMS) / 1000)
+        case .dictationCreated, .clipCreated, .test: return nil
+        }
+    }
+
+    /// POINT und Kunde bleiben für alle Meeting-Ereignisse gesperrt.
+    public static func meeting(_ m: Meeting, event: WebhookEvent, at now: Date = Date()) -> WebhookPermit? {
+        guard let at = meetingTime(m, event: event) else { return nil }
         let iso = { (d: Date) in WebhookJSON.string(d.formatted(.iso8601)) }
         var inline: [String: WebhookJSON] = ["title": .string(m.title)]
-        let at: Date
         switch event {
         case .meetingStarted:
             inline["started_at"] = iso(m.startedAt)
-            at = m.startedAt
+        case .meetingFailed:
+            inline = [:]
         case .meetingCompleted:
-            guard let ended = m.endedAt else { return nil }
             inline["started_at"] = iso(m.startedAt)
-            inline["ended_at"] = iso(ended)
+            inline["ended_at"] = iso(at)
             inline["segment_count"] = .int(m.segments.count)
-            at = ended
         case .transcriptReady:
-            guard !m.segments.isEmpty else { return nil }
             inline["segments"] = .array(m.segments.map { s in
                 .object(["id": .string(s.id), "start_ms": .int(Int((s.t0 * 1000).rounded())), "end_ms": .int(Int((s.t1 * 1000).rounded())),
                          "channel": .string(MeetingAgentJSON.channel(s)), "text": .string(s.text)])
             })
-            at = m.endedAt ?? now
-        default: return nil
+        case .dictationCreated, .clipCreated, .test: return nil
         }
         return WebhookPermit(event: event, resource: .meeting, resourceID: m.id, occurredAt: at, inline: inline)
     }

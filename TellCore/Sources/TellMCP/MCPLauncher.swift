@@ -85,16 +85,16 @@ public enum MCPLauncher {
         return config
     }
 
-    /// Nur freigegebene IDs und Widerrufe laden, alle erst mit dem ganzen Bereich. Im Geräteschutz nur die Journale
-    /// mit Ausschnittfreigabe. Der Index selbst erteilt keine Berechtigung, das macht `AgentGate`.
+    /// Nur freigegebene IDs und Widerrufe laden, alle erst mit dem ganzen Bereich. Im Geräteschutz bleiben die Journale gesperrt.
+    /// Der Index selbst erteilt keine Berechtigung, das macht `AgentGate`.
     static func sharedMeetings(_ index: MeetingIndex, shares: AgentShareStore, privacy: AgentPrivacyStore? = nil,
                                agents: AgentAccessStore? = nil) -> @Sendable () -> [Meeting] {
         {
             let gate = AgentGate(agents: agents?.load(), privacy: privacy?.load() ?? AgentPrivacy(), lists: MCPAccessSettings())
-            var ids = gate.excerptMeetings
+            guard gate.agents.enabled, !gate.privacy.deviceOnly else { return [] }
             if gate.isOpen(.meetings), gate.agents.meetings == .on { return index.load() }
             // Widerrufene bleiben bekannt, damit ein Agent `access_revoked` statt `not_found` bekommt
-            if gate.agents.enabled, !gate.privacy.deviceOnly { ids.formUnion(shares.records().keys) }
+            let ids = Set(shares.records().keys)
             return ids.isEmpty ? [] : index.load(only: ids)
         }
     }
@@ -113,7 +113,7 @@ public enum MCPLauncher {
             exit(2)
         }
         if options.showHelp {
-            print("Nutzung: tell-mcp [--dir <journal>] [--glossary <glossary.json>] [--shares <agent-shares.json>] [--clips <clips-ordner>] [--validation-log <datei>]  (MCP über stdio, nur freigegebene Einträge und Ausschnitte)")
+            print("Nutzung: tell-mcp [--dir <journal>] [--glossary <glossary.json>] [--shares <agent-shares.json>] [--clips <clips-ordner>] [--validation-log <datei>]  (MCP über stdio, nur freigegebene Einträge)")
             return
         }
         let server = MCPServer(config: makeConfig(from: options))

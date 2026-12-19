@@ -164,6 +164,16 @@ final class NotesTextView: NSTextView {
     private var hoverLocation: Int? { didSet { if hoverLocation != oldValue { needsDisplay = true } } }
     private var hoverArea: NSTrackingArea?
 
+    override func writeSelection(to pboard: NSPasteboard, type: NSPasteboard.PasteboardType) -> Bool {
+        guard coordinator?.meetings.canCopyNotes == true else { return false }
+        return super.writeSelection(to: pboard, type: type)
+    }
+
+    override func cut(_ sender: Any?) {
+        guard coordinator?.meetings.canCopyNotes == true else { return }
+        super.cut(sender)
+    }
+
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
         if let hoverArea { removeTrackingArea(hoverArea) }

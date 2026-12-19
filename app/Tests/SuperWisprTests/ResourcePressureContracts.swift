@@ -168,12 +168,10 @@ enum ResourcePressureContracts {
         let added = await a.retranscribeFromAudio() ?? -1
         let rm = a.archiveStore.meeting(aid)
         let fresh = rm?.segments.filter { $0.id.hasPrefix("r") } ?? []
-        // Sprecher, wie ein Agent sie über `tell-meetings show --json` sieht
-        let freshIDs = Set(fresh.map(\.id))
-        let transcript = rm.map { MeetingAgentJSON.full($0, summary: nil, includeProtected: true)["transcript"] as? [[String: Any]] ?? [] } ?? []
-        let roles = Set(transcript.filter { freshIDs.contains($0["id"] as? String ?? "") }.compactMap { $0["speaker"] as? String })
+        let roles = Set(fresh.map { $0.role == .me ? "Du" : $0.role == .them ? "Gegenüber" : "Raum" })
+        let blocked = rm.map { MeetingAgentJSON.full($0, summary: nil, includeProtected: true).isEmpty } == true
         report("Weak-HW · Nachtranskription aus mic/system-WAV: Lücken gefüllt mit Du/Gegenüber, Firma, Notizen und Anker bleiben",
-               started && gapsBefore > 0 && offered && added >= 2 && roles == ["Du", "Gegenüber"] && rm?.profile == .point
+               started && gapsBefore > 0 && offered && added >= 2 && roles == ["Du", "Gegenüber"] && blocked && rm?.profile == .point
                && rm?.notes == a.notes && a.notes.map(\.text) == notesBefore.map(\.text) && !a.canRetranscribe
                && fresh.allSatisfy { $0.role == .me ? $0.text.hasPrefix("Ich") : $0.text.hasPrefix("Passt") },
                "Lücken \(gapsBefore), neu \(added), Rollen \(roles.sorted()), Profil \(rm?.profile.rawValue ?? "-")")

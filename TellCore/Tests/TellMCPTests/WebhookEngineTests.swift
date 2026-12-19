@@ -45,6 +45,7 @@ private struct Rig {
     let outbox: WebhookOutbox
     let transport: ScriptedTransport
     let clock = Clock()
+    let archive: MeetingArchive
     let dispatcher: WebhookDispatcher
     let secrets: InMemoryWebhookSecretStore
 
@@ -53,6 +54,7 @@ private struct Rig {
          secrets: [String: Data]? = nil, resolver: @escaping WebhookHostResolver = { _ in ["93.184.216.34"] }) {
         home = FileManager.default.temporaryDirectory.appendingPathComponent("tell-webhooks-\(UUID().uuidString)", isDirectory: true)
         try? FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        archive = MeetingArchive(dir: home.appendingPathComponent("data/meetings"), keys: InMemoryJournalKey())
         outbox = WebhookOutbox(url: home.appendingPathComponent("data/webhooks-outbox.db"))
         transport = ScriptedTransport(steps)
         let store = InMemoryWebhookSecretStore(secrets ?? Dictionary(uniqueKeysWithValues: endpoints.map { ($0.secretRef, secret) }))
@@ -60,7 +62,7 @@ private struct Rig {
         let cfg = WebhookConfig(sourceDevice: "tell-test", endpoints: endpoints)
         let clock = clock
         dispatcher = WebhookDispatcher(outbox: outbox, secrets: store, transport: transport, config: { cfg }, access: { access },
-                                       privacy: privacy, resolver: resolver, now: { clock.now })
+                                       privacy: privacy, archive: archive, resolver: resolver, now: { clock.now })
     }
 
     var homeIsEmpty: Bool { ((try? FileManager.default.contentsOfDirectory(atPath: home.path)) ?? []).isEmpty }
@@ -87,6 +89,7 @@ private func meeting(_ profile: MeetingPrivacyProfile, ended: Bool = true) -> Me
     var m = SyntheticMeeting.make(profile: profile)
     m.id = "tm_test_1"
     m.endedAt = ended ? m.startedAt.addingTimeInterval(600) : nil
+    if let end = m.endedAt { m.resultNotice = MeetingResultNotice(meeting: m, at: end) }
     return m
 }
 
@@ -138,13 +141,18 @@ struct WebhookSignatureTests {
 struct WebhookPermitTests {
     @Test("Meetings: POINT und Kunde sind für jedes Ereignis hart gesperrt, privat und genai erlaubt")
     func meetingProfiles() {
-        let events: [WebhookEvent] = [.meetingStarted, .meetingCompleted, .transcriptReady]
+        let events: [WebhookEvent] = [.meetingStarted, .meetingCompleted, .meetingFailed, .transcriptReady]
         for profile in [MeetingPrivacyProfile.point, .kunde] {
             for e in events { #expect(WebhookPermit.meeting(meeting(profile), event: e) == nil, "\(profile) \(e)") }
         }
         for profile in [MeetingPrivacyProfile.privat, .genai] {
             for e in events {
-                let p = WebhookPermit.meeting(meeting(profile), event: e)
+                var source = meeting(profile)
+                if e == .meetingFailed {
+                    source.segments = []
+                    source.resultNotice = MeetingResultNotice(meeting: source, at: source.startedAt)
+                }
+                let p = WebhookPermit.meeting(source, event: e)
                 #expect(p?.resource == .meeting && p?.resourceID == "tm_test_1" && p?.event == e, "\(profile) \(e)")
             }
         }
@@ -155,6 +163,16 @@ struct WebhookPermitTests {
 
     @Test("Meeting: completed braucht ein Ende, andere Ereignisse sind kein Meeting-Ereignis")
     func meetingEvents() {
+        var partial = meeting(.privat)
+        partial.resultNotice = nil
+        #expect(WebhookPermit.meeting(partial, event: .transcriptReady) == nil)
+        #expect(WebhookPermit.meeting(partial, event: .meetingFailed) == nil)
+        partial.segments = []
+        let stale = MeetingResultNotice(meeting: partial, at: Date())
+        partial = meeting(.privat)
+        partial.resultNotice = stale
+        #expect(WebhookPermit.meeting(partial, event: .transcriptReady) == nil)
+        #expect(WebhookPermit.meeting(partial, event: .meetingFailed) != nil)
         #expect(WebhookPermit.meeting(meeting(.privat, ended: false), event: .meetingCompleted) == nil)
         #expect(WebhookPermit.meeting(meeting(.privat), event: .dictationCreated) == nil)
         #expect(WebhookPermit.meeting(meeting(.privat), event: .clipCreated) == nil)
@@ -310,6 +328,26 @@ struct WebhookConfigTests {
 
 @Suite("Webhooks: Outbox, Retry, Dead-Letter, Payload-Modi")
 struct WebhookDeliveryTests {
+    @Test("Queued standard meeting locked before restart never retries", arguments: [MeetingPrivacyProfile.point, .kunde])
+    func retryAfterLock(_ profile: MeetingPrivacyProfile) async throws {
+        let ep = endpoint(mode: .inline)
+        let rig = Rig(endpoints: [ep], steps: [.status(503)])
+        #expect(rig.archive.save(meeting(.privat)))
+        let permit = try #require(WebhookPermit.meeting(meeting(.privat), event: .meetingCompleted))
+        #expect(rig.dispatcher.emit(permit) == 1)
+        #expect(await rig.dispatcher.deliverDue() == WebhookRunSummary(retrying: 1))
+        #expect(rig.archive.save(meeting(profile)))
+        rig.clock.advance(300)
+        let clock = rig.clock
+        let restarted = WebhookDispatcher(outbox: WebhookOutbox(url: rig.outbox.url), secrets: rig.secrets, transport: rig.transport,
+            config: { WebhookConfig(sourceDevice: "test", endpoints: [ep]) }, privacy: { AgentPrivacy() },
+            archive: rig.archive, resolver: { _ in Issue.record("DNS after lock"); return [] }, now: { clock.now })
+        #expect(await restarted.deliverDue() == WebhookRunSummary(cancelled: 1))
+        #expect(rig.transport.requests.count == 1)
+        #expect(rig.outbox.count(.pending) == 0)
+        #expect(!rig.onDisk(meeting(.privat).title))
+    }
+
     let permit = WebhookPermit.dictation(row(), access: MCPAccessSettings(dictations: true))!
 
     @Test("ohne aktiven Endpunkt entsteht keine Datenbank und kein Netzaufruf")
@@ -535,6 +573,23 @@ struct WebhookDeliveryTests {
         #expect(rig.transport.requests.count == 1 && !rig.onDisk("Nicht gewählt Gamma"))
     }
 
+    @Test("Gerätesperre während der DNS-Auflösung verbraucht keinen Versuch")
+    func deviceOnlyDuringResolution() async throws {
+        let box = PrivacyBox()
+        let rig = Rig(endpoints: [endpoint()], privacy: { box.get() }, resolver: { _ in
+            var locked = AgentPrivacy()
+            locked.deviceOnly = true
+            box.set(locked)
+            return ["93.184.216.34"]
+        })
+        try #require(rig.dispatcher.emit(permit) == 1)
+        #expect(await rig.dispatcher.deliverDue() == WebhookRunSummary())
+        #expect(rig.transport.requests.isEmpty)
+        let entry = try #require(rig.outbox.log().first)
+        #expect(entry.status == .pending && entry.attempts == 0)
+        #expect(rig.outbox.due(at: rig.clock.now).count == 1)
+    }
+
     @Test("Nur auf diesem Gerät pausiert fällige Zustellungen ohne Fehlversuch und sperrt Test-Events")
     func deviceOnlyDefersOutbox() async throws {
         let ep = endpoint(mode: .inline)
@@ -557,9 +612,10 @@ struct WebhookDeliveryTests {
     @Test("Meeting und Clip laufen über denselben Weg, POINT/Kunde erreichen die Outbox nie")
     func meetingAndClipFlow() async throws {
         let rig = Rig(endpoints: [endpoint(mode: .inline)])
-        for e in [WebhookEvent.meetingStarted, .meetingCompleted, .transcriptReady] {
+        for e in [WebhookEvent.meetingStarted, .meetingCompleted, .meetingFailed, .transcriptReady] {
             #expect(WebhookPermit.meeting(meeting(.point), event: e) == nil && WebhookPermit.meeting(meeting(.kunde), event: e) == nil)
         }
+        try #require(rig.archive.save(meeting(.privat)))
         #expect(rig.dispatcher.emit(WebhookPermit.meeting(meeting(.privat), event: .meetingCompleted)!) == 1)
         #expect(rig.dispatcher.emit(WebhookPermit.clip(clip(.genai), event: .clipCreated)!) == 1)
         _ = await rig.dispatcher.deliverDue()
@@ -709,4 +765,111 @@ private final class PrivacyBox: @unchecked Sendable {
     private var value = AgentPrivacy()
     func set(_ p: AgentPrivacy) { lock.withLock { value = p } }
     func get() -> AgentPrivacy { lock.withLock { value } }
+}
+
+struct MeetingLifecycleWebhookTests {
+    @Test(arguments: [MeetingPrivacyProfile.point, .kunde])
+    func lockedBeforeReconnect(_ profile: MeetingPrivacyProfile) async throws {
+        let rig = Rig(endpoints: [endpoint(mode: .inline)], steps: [.network])
+        defer { try? FileManager.default.removeItem(at: rig.home) }
+        let archive = rig.archive
+        var m = meeting(.privat)
+        try #require(archive.save(m))
+        let permit = try #require(WebhookPermit.meeting(m, event: .transcriptReady))
+        try #require(rig.dispatcher.emit(permit) == 1)
+        try #require(await rig.dispatcher.deliverDue() == WebhookRunSummary(retrying: 1))
+        let locked = m.changeProfile(to: profile)
+        try #require(locked)
+        try #require(archive.save(m))
+        rig.clock.advance(10)
+        #expect(await rig.dispatcher.deliverDue() == WebhookRunSummary(cancelled: 1))
+        #expect(rig.transport.requests.count == 1)
+        #expect(rig.outbox.count(.pending) == 0)
+    }
+
+    @Test(arguments: ["shares", "cleanup", "journal", "protected"])
+    func unverifiedStatusBlocksRetry(_ fault: String) async throws {
+        let rig = Rig(endpoints: [endpoint(mode: .inline)], steps: [.network])
+        defer { try? FileManager.default.removeItem(at: rig.home) }
+        let m = meeting(.privat)
+        try #require(rig.archive.save(m))
+        let permit = try #require(WebhookPermit.meeting(m, event: .transcriptReady))
+        try #require(rig.dispatcher.emit(permit) == 1)
+        try #require(await rig.dispatcher.deliverDue() == WebhookRunSummary(retrying: 1))
+        let broken = Data("invalid".utf8)
+        switch fault {
+        case "shares": try broken.write(to: rig.archive.dir.appendingPathComponent("agent-shares.json"))
+        case "cleanup": try broken.write(to: rig.archive.dir.appendingPathComponent(".pending-cleanup.json"))
+        case "journal": try broken.write(to: rig.archive.url(m.id))
+        default:
+            let db = MeetingDatabase(directory: rig.archive.dir.deletingLastPathComponent())
+            _ = try db.save(meeting(.point))
+        }
+        rig.clock.advance(10)
+        #expect(await rig.dispatcher.deliverDue() == WebhookRunSummary(cancelled: 1))
+        #expect(rig.transport.requests.count == 1)
+        #expect(rig.dispatcher.emit(permit) == 0)
+    }
+
+    @Test func tightenedDuringResolution() async throws {
+        let ep = endpoint(mode: .inline)
+        let rig = Rig(endpoints: [ep])
+        defer { try? FileManager.default.removeItem(at: rig.home) }
+        let archive = rig.archive
+        try #require(archive.save(meeting(.privat)))
+        let dispatcher = WebhookDispatcher(outbox: rig.outbox, secrets: rig.secrets, transport: rig.transport,
+                                          config: { WebhookConfig(sourceDevice: "test", endpoints: [ep]) },
+                                          access: { MCPAccessSettings() }, privacy: { AgentPrivacy() }, archive: archive,
+                                          resolver: { _ in
+            _ = archive.save(meeting(.kunde))
+            return ["93.184.216.34"]
+        })
+        let permit = try #require(WebhookPermit.meeting(meeting(.privat), event: .transcriptReady))
+        try #require(dispatcher.emit(permit) == 1)
+        #expect(await dispatcher.deliverDue() == WebhookRunSummary(cancelled: 1))
+        #expect(rig.transport.requests.isEmpty)
+        #expect(dispatcher.emit(permit) == 0)
+    }
+
+    @Test func noReadyEventForUnresolvedGap() {
+        var m = meeting(.privat)
+        m.markers.append(.init(kind: .gap, t: 12, detail: "Text fehlt · Mikrofon"))
+        #expect(WebhookPermit.meeting(m, event: .meetingCompleted) != nil)
+        #expect(WebhookPermit.meeting(m, event: .transcriptReady) == nil)
+        m.markers[m.markers.count - 1].detail += MeetingAudioRecovery.recoveredSuffix
+        #expect(WebhookPermit.meeting(m, event: .transcriptReady) != nil)
+        m.markers.append(.init(kind: .gap, t: 13, detail: "Systemton fehlt ab 00:13"))
+        #expect(WebhookPermit.meeting(m, event: .transcriptReady) == nil)
+    }
+
+    @Test func noReadyEventWhileStillRecording() {
+        #expect(WebhookPermit.meeting(meeting(.privat, ended: false), event: .transcriptReady) == nil)
+    }
+
+    @Test func replayAcrossRestartAndReconnect() async throws {
+        let endpoints = [endpoint("a"), endpoint("b", mode: .inline)]
+        let rig = Rig(endpoints: endpoints, steps: [.network, .network])
+        defer { try? FileManager.default.removeItem(at: rig.home) }
+        try #require(rig.archive.save(meeting(.privat)))
+        let ready = try #require(WebhookPermit.meeting(meeting(.privat), event: .transcriptReady))
+        #expect(rig.dispatcher.emit(ready) == 2)
+        _ = await rig.dispatcher.deliverDue()
+        #expect(rig.outbox.log().map(\.status) == [.pending, .pending])
+
+        let cfg = WebhookConfig(sourceDevice: "tell-test", endpoints: endpoints)
+        let clock = rig.clock
+        clock.advance(5)
+        let reopened = WebhookDispatcher(outbox: WebhookOutbox(url: rig.outbox.url), secrets: rig.secrets,
+                                         transport: rig.transport, config: { cfg }, access: { MCPAccessSettings() },
+                                         privacy: { AgentPrivacy() }, archive: rig.archive, resolver: { _ in ["93.184.216.34"] }, now: { clock.now })
+        #expect(reopened.emit(ready) == 0)
+        #expect(await reopened.deliverDue() == WebhookRunSummary(delivered: 2))
+        #expect(reopened.emit(ready) == 0)
+        #expect(await reopened.deliverDue() == WebhookRunSummary())
+        #expect(rig.transport.requests.count == 4)
+        #expect(Set(rig.outbox.log().map(\.eventID)).count == 1)
+        let completed = try #require(WebhookPermit.meeting(meeting(.privat), event: .meetingCompleted))
+        #expect(reopened.emit(completed) == 2)
+        #expect(reopened.emit(completed) == 0)
+    }
 }

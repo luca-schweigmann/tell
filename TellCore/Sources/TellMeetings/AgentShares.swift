@@ -113,6 +113,11 @@ public final class AgentShareStore: @unchecked Sendable {
 
     /// Alle Einträge je Meeting-ID, unlesbar = keine
     public func records() -> [String: AgentShare] { lock.withLock { visible() } }
+    /// Bei pauschaler Freigabe ist eine unlesbare Ausschlussliste kein leerer Altbestand.
+    public func isNotExcluded(_ meetingID: String) throws -> Bool {
+        try lock.withLock { try read()[meetingID]?.isExcluded != true }
+    }
+
     public func record(_ meetingID: String) -> AgentShare? { records()[meetingID] }
 
     public func state(_ meetingID: String) -> AgentShareState {
@@ -129,10 +134,9 @@ public final class AgentShareStore: @unchecked Sendable {
     /// Darf dieses Meeting überhaupt freigegeben werden? POINT/Kunde nie (Profil mit leerer Host-Liste).
     public static func canShare(_ m: Meeting) -> Bool { !MeetingAgentJSON.isProtected(m.profile) }
 
-    /// Sichtbar für einen Agenten: aktiv freigegeben und (bei POINT/Kunde) nur mit `includeProtected`
-    public func isVisible(_ m: Meeting, includeProtected: Bool) -> Bool {
-        guard isShared(m.id) else { return false }
-        return !MeetingAgentJSON.isProtected(m.profile) || includeProtected
+    /// Auch eine alte Freigabe darf den aktuellen Profilschutz nicht überstimmen.
+    public func isVisible(_ m: Meeting, includeProtected _: Bool) -> Bool {
+        Self.canShare(m) && isShared(m.id)
     }
 
     // MARK: Schreiben (nur die App und die CLI, nie ein MCP-Tool)
@@ -263,7 +267,8 @@ extension MeetingAgentJSON {
     /// Ein wörtliches Zitat mit Zeit, Spur, Sprecher-Label und Adresse, die die Stelle in Tell öffnet.
     /// `revision` kommt aus `AgentShareStore.revision(for:)`.
     public static func quote(_ m: Meeting, segment s: TranscriptSegment, revision: Int) -> [String: Any] {
-        [
+        guard AgentShareStore.canShare(m), m.segment(s.id) == s else { return [:] }
+        return [
             "schema": quoteSchema, "kind": "meeting.quote", "meeting": m.id, "revision": revision, "segment": s.id,
             "start_ms": Int((s.t0 * 1000).rounded()), "end_ms": Int((s.t1 * 1000).rounded()),
             "channel": channel(s), "speaker_label": speaker(s), "text": s.text, "source": "transcript",

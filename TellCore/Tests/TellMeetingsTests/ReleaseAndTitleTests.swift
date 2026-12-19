@@ -47,63 +47,23 @@ struct ReleaseAndTitleTests {
         #expect(kept == "Wochenplanung Team")
     }
 
-    @Test("Explicit releaseToStandard only unlocks finished local meetings while changeProfile stays one-way")
-    func explicitReleasePreservesOneWayInvariant() throws {
-        var activeLocal = Meeting(
-            id: "m-active",
-            title: "Vertraulich",
+    @Test("A local meeting cannot be unlocked after it ends", arguments: [MeetingPrivacyProfile.kunde, .point])
+    func oneWayLock(profile: MeetingPrivacyProfile) throws {
+        var meeting = Meeting(
+            id: "m-local",
+            title: "Test",
             startedAt: Date(timeIntervalSince1970: 1_700_000_000),
             endedAt: nil,
-            profile: .kunde,
+            profile: profile,
             consent: ConsentRecord(mode: .memoryOnlyTranscript, givenAt: nil, by: .none, noticeText: ""),
             owner: owner
         )
-        // Strict one-way changeProfile still blocks Lokal -> Standard (.privat)
-        let changedActive = activeLocal.changeProfile(to: .privat)
+        let changedActive = meeting.changeProfile(to: .privat)
         #expect(!changedActive)
-        #expect(activeLocal.profile == MeetingPrivacyProfile.kunde)
-        // Active recording cannot be released
-        let releasedActive = activeLocal.releaseToStandard()
-        #expect(!releasedActive)
-        #expect(activeLocal.profile == MeetingPrivacyProfile.kunde)
-
-        // Finished local meeting can be explicitly released to standard (.privat)
-        activeLocal.endedAt = Date(timeIntervalSince1970: 1_700_000_600)
-        let changedFinished = activeLocal.changeProfile(to: .privat)
+        meeting.endedAt = Date(timeIntervalSince1970: 1_700_000_600)
+        let changedFinished = meeting.changeProfile(to: .privat)
         #expect(!changedFinished)
-        let releasedFinished = activeLocal.releaseToStandard()
-        #expect(releasedFinished)
-        #expect(activeLocal.profile == MeetingPrivacyProfile.privat)
-
-        // Cleanup moves record from tell-protected.db to tell.db and scrubs protected copy
-        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("tell-release-test-\(UUID().uuidString)", isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: tmp) }
-        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
-        let archive = MeetingArchive(dir: tmp.appendingPathComponent("journal", isDirectory: true), keys: InMemoryJournalKey())
-        let db = MeetingDatabase(directory: tmp.appendingPathComponent("db", isDirectory: true))
-        let shares = AgentShareStore(url: tmp.appendingPathComponent("shares.json"))
-        let cleanup = MeetingCleanup(archive: archive, database: db, shares: shares, audioRoot: tmp.appendingPathComponent("audio", isDirectory: true))
-
-        var localFinished = Meeting(
-            id: "m-local-done",
-            title: "Meeting 07:50 Uhr",
-            startedAt: Date(timeIntervalSince1970: 1_700_000_000),
-            endedAt: Date(timeIntervalSince1970: 1_700_000_600),
-            profile: .kunde,
-            consent: ConsentRecord(mode: .memoryOnlyTranscript, givenAt: nil, by: .none, noticeText: ""),
-            owner: owner
-        )
-        #expect(archive.save(localFinished))
-        _ = try db.save(localFinished)
-        #expect(try !db.hasStandardCopy(localFinished.id))
-
-        let releasedDone = localFinished.releaseToStandard()
-        #expect(releasedDone)
-        let outcome = cleanup.releaseToStandard(localFinished)
-        #expect(outcome.ok)
-        #expect(outcome.standardChanged)
-        #expect(try db.hasStandardCopy(localFinished.id))
-        let reloaded = try archive.authoritativeMeeting(localFinished.id)
-        #expect(reloaded?.profile == MeetingPrivacyProfile.privat)
+        #expect(meeting.profile == profile)
+        #expect(!AgentShareStore.canShare(meeting))
     }
 }

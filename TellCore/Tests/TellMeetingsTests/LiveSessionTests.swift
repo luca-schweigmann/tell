@@ -237,9 +237,8 @@ struct ArchiveAndAgentTests {
         let s = try await HybridSynthesizer(enricher: ExtractiveEnricher()).synthesize(m)
         let d = MeetingAgentJSON.full(m, summary: s, includeProtected: false)
         let text = String(data: MeetingAgentJSON.data(d), encoding: .utf8) ?? ""
-        #expect(d["withheld"] as? Bool == true && d["notes"] == nil && d["transcript"] == nil && d["hybrid_notes"] == nil)
+        #expect(d.isEmpty)
         #expect(!text.contains("Budget") && !text.contains("Euro") && !text.contains("Yoga"))
-        #expect(d["schema"] as? String == "tell-meetings/agent-v1" && d["profile"] as? String == "point")
     }
 
     @Test("Agent-JSON: Privat bzw. freigegeben mit Hybrid-Notizen, Transkript, Belegen und Echo-Markierung")
@@ -257,10 +256,33 @@ struct ArchiveAndAgentTests {
         #expect(transcript.first { $0["id"] as? String == "s03" }?["suspected_echo"] as? Bool == true)
         #expect(Set(transcript.compactMap { $0["speaker"] as? String }) == ["Du", "Gegenüber"])
         #expect((d["todos"] as? [Any])?.count == 2 && (d["not_noted"] as? [Any])?.isEmpty == false)
-        // POINT mit ausdrücklicher Freigabe für lokale Empfänger: voller Inhalt
+        // Auch veraltete Aufrufer können den Profilschutz nicht abschalten.
         let p = MeetingAgentJSON.full(SyntheticMeeting.make(profile: .point), summary: s, includeProtected: true)
-        #expect(p["withheld"] as? Bool == false && (p["notes"] as? [Any])?.count == 4)
+        #expect(p.isEmpty)
         // gültiges JSON
         #expect((try? JSONSerialization.jsonObject(with: MeetingAgentJSON.data(d))) != nil)
+    }
+}
+
+@Test("Abschluss bleibt bis zur Bestätigung im Meeting-Journal")
+func resultNoticeSurvivesRestart() throws {
+    for gap in [false, true] {
+        for empty in [false, true] {
+            var m = SyntheticMeeting.make(profile: .privat)
+            m.markers = gap ? [TimelineMarker(kind: .gap, t: 1, detail: "Test")] : []
+            if empty { m.segments = [] }
+            m.resultNotice = MeetingResultNotice(meeting: m, at: Date(timeIntervalSince1970: 123.5))
+            for acknowledged in [false, true] {
+                m.resultNotice?.acknowledged = acknowledged
+                let restored = try JSONDecoder().decode(Meeting.self, from: JSONEncoder().encode(m))
+                let notice = try #require(restored.resultNotice)
+                let expected: MeetingResultNotice.Phase = empty ? .failedRetryable : gap ? .partialRecovery : .ready
+                #expect(notice.phase == expected)
+                #expect(notice.acknowledged == acknowledged)
+                #expect(notice.changedAtMS == 123500)
+                let header = MeetingAgentJSON.header(restored, includeProtected: false)
+                #expect((header["ready_at_ms"] != nil) == (expected == .ready))
+            }
+        }
     }
 }

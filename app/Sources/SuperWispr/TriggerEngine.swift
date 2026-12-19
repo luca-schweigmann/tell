@@ -38,6 +38,7 @@ struct TriggerEngine {
         case lock
         case stop(send: Bool)
         case discard
+        case armCancel(until: TimeInterval)
         case cancel
     }
 
@@ -55,6 +56,8 @@ struct TriggerEngine {
     }
 
     static let autoHoldThreshold: TimeInterval = 0.35
+    static let doubleTapCancelThreshold: TimeInterval = 30.0
+    static let doubleTapCancelWindow: TimeInterval = 2.5
     static let escape = 53
     static let returnKeys: Set<Int> = [36, 76]
     static let tab = 48
@@ -80,6 +83,11 @@ struct TriggerEngine {
     private(set) var config: TriggerConfig
     private(set) var pendingConfig: TriggerConfig?
     private(set) var phase: Phase = .idle
+    private struct Recording {
+        let startedAt: TimeInterval
+        var armedCancelAt: TimeInterval?
+    }
+    private var recording: Recording?
     private var holdMachine = HotkeyStateMachine()
     static let commandKeyCodes: Set<Int> = [54, 55]
     static let commandTapMaxDuration: TimeInterval = 0.65
@@ -124,7 +132,7 @@ struct TriggerEngine {
         holdMachine = HotkeyStateMachine()
         t3CmdTapStart = nil
         t3FreeMode = false
-        applyPendingIfIdle()
+        resetIfIdle()
     }
 
     mutating func setConfig(_ c: TriggerConfig) {
@@ -136,14 +144,17 @@ struct TriggerEngine {
     /// Verschluckte Tasten bleiben gemerkt, damit deren Loslassen nicht doch bei der App ankommt.
     private mutating func apply(_ c: TriggerConfig) {
         config = c
+        recording = nil
         phase = .idle
         holdMachine = HotkeyStateMachine()
         modifierDown = [:]
         t3CmdTapStart = nil
     }
 
-    private mutating func applyPendingIfIdle() {
-        guard let c = pendingConfig, !isRecording else { return }
+    private mutating func resetIfIdle() {
+        guard !isRecording else { return }
+        recording = nil
+        guard let c = pendingConfig else { return }
         pendingConfig = nil
         apply(c)
     }
@@ -152,7 +163,7 @@ struct TriggerEngine {
 
     mutating func handle(_ e: Event) -> Result {
         let r = handleEvent(e)
-        applyPendingIfIdle()
+        resetIfIdle()
         return r
     }
 
@@ -202,6 +213,14 @@ struct TriggerEngine {
             if isRecording {
                 if keyCode == Self.escape {
                     swallowedKeys.insert(keyCode)
+                    guard !isRepeat else { return Result(swallow: true) }
+                    if let recording, t >= recording.startedAt + Self.doubleTapCancelThreshold {
+                        if let first = recording.armedCancelAt, t >= first, t <= first + Self.doubleTapCancelWindow {
+                            return Result(swallow: true, actions: cancel(t: t))
+                        }
+                        self.recording?.armedCancelAt = t
+                        return Result(swallow: true, actions: [.armCancel(until: t + Self.doubleTapCancelWindow)])
+                    }
                     return Result(swallow: true, actions: cancel(t: t))
                 }
                 if isT3Recording, !t3FreeMode, Self.zKeys.contains(keyCode),
@@ -257,7 +276,9 @@ struct TriggerEngine {
             return Result()
 
         case let .keyUp(keyCode, flags, t):
-            guard swallowedKeys.remove(keyCode) != nil else { return Result() }
+            guard swallowedKeys.remove(keyCode) != nil else {
+                return Result(swallow: isRecording && keyCode == Self.escape)
+            }
             var r = Result(swallow: true)
             for (i, b) in bindings.enumerated() {
                 if case .key(let k, _) = b.trigger, k == keyCode { r.actions += press(i, down: false, flags: flags, t: t) }
@@ -297,14 +318,17 @@ struct TriggerEngine {
     /// mehr ist, wird das Loslassen nachgeholt (ein Stopp geht nie verloren). Nie ein Start aus dem Abgleich.
     mutating func reconcile(isPressed: (Trigger) -> Bool, flags: UInt64, t: TimeInterval) -> [Action] {
         var actions: [Action] = []
+        let escapeWasDown = swallowedKeys.contains(Self.escape)
         swallowedKeys = swallowedKeys.filter { isPressed(.key(keyCode: $0, modifiers: 0)) }
+        // Ein nachgeholtes Loslassen ist kein bestätigtes Esc-Up.
+        if escapeWasDown && !swallowedKeys.contains(Self.escape) { recording?.armedCancelAt = nil }
         swallowedButtons = swallowedButtons.filter { b in isPressed(.mouse(button: b, modifiers: 0)) }
         for (i, b) in bindings.enumerated() where isActive(i) && !isPressed(b.trigger) {
             if case .modifierOnly(let k) = b.trigger { modifierDown[k] = false }
             actions += press(i, down: false, flags: flags, t: t)
         }
         for (k, down) in modifierDown where down && !isPressed(.modifierOnly(keyCode: k)) { modifierDown[k] = false }
-        applyPendingIfIdle()
+        resetIfIdle()
         return actions
     }
 
@@ -340,6 +364,7 @@ struct TriggerEngine {
         switch phase {
         case .idle:
             guard down || mode == .hold else { return [] }
+            if down { recording = Recording(startedAt: t) }
             switch mode {
             case .hold:
                 let out = holdMachine.process(down ? .down(t) : .up(t))

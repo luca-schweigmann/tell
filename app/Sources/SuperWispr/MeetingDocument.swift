@@ -150,26 +150,32 @@ struct MeetingHeaderView: View {
     private var titleRow: some View {
         let title = meetings.meeting?.title ?? ""
         return HStack(spacing: DS.searchInset) {
-            // NSTextField schneidet sonst mitten im Buchstaben ab. Zum Bearbeiten bleibt
-            // das native Feld mit unverändertem Fokus, Auswahl und vollem Text erhalten.
-            TextField("", text: Binding(get: { meetings.meeting?.title ?? "" }, set: meetings.setTitle))
-                .textFieldStyle(.plain)
-                .labelsHidden()
-                .focused($editingTitle)
-                .foregroundStyle(editingTitle ? Color.primary : Color.clear)
-                .overlay(alignment: .leading) {
-                    if !editingTitle {
-                        Text(title.isEmpty ? "Ohne Titel" : title)
-                            .foregroundStyle(title.isEmpty ? DS.detail : Color.primary)
-                            .allowsHitTesting(false)
-                            .accessibilityHidden(true)
+            if meetings.profile.isLocalOnly {
+                Text(title.isEmpty ? "Ohne Titel" : title)
+                    .font(DS.Typo.pageTitle).lineLimit(1)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                // NSTextField schneidet sonst mitten im Buchstaben ab. Zum Bearbeiten bleibt
+                // das native Feld mit unverändertem Fokus, Auswahl und vollem Text erhalten.
+                TextField("", text: Binding(get: { meetings.meeting?.title ?? "" }, set: meetings.setTitle))
+                    .textFieldStyle(.plain)
+                    .labelsHidden()
+                    .focused($editingTitle)
+                    .foregroundStyle(editingTitle ? Color.primary : Color.clear)
+                    .overlay(alignment: .leading) {
+                        if !editingTitle {
+                            Text(title.isEmpty ? "Ohne Titel" : title)
+                                .foregroundStyle(title.isEmpty ? DS.detail : Color.primary)
+                                .allowsHitTesting(false)
+                                .accessibilityHidden(true)
+                        }
                     }
-                }
-                .font(DS.Typo.pageTitle)
-                .tracking(-0.2)
-                .lineLimit(1)
-                .help(title.isEmpty ? "Meeting benennen" : title)
-                .accessibilityLabel("Meeting-Titel")
+                    .font(DS.Typo.pageTitle)
+                    .tracking(-0.2)
+                    .lineLimit(1)
+                    .help(title.isEmpty ? "Meeting benennen" : title)
+                    .accessibilityLabel("Meeting-Titel")
+            }
             if meetings.isRecording { live }
             primary
         }
@@ -250,9 +256,6 @@ struct MeetingMetaRow: View {
     @ObservedObject var meetings: MeetingsController
     @State private var copied = false
     @State private var marked = false
-    @State private var askReleaseToStandard = false
-    @State private var showExcerpts = false
-
     var body: some View {
         TimelineView(.periodic(from: .now, by: 1)) { _ in
             let meta = meetings.meta
@@ -270,27 +273,14 @@ struct MeetingMetaRow: View {
             .foregroundStyle(DS.detail)
             .lineLimit(1)
         }
-        .sheet(isPresented: $showExcerpts) {
-            if let meeting = meetings.meeting { AgentExcerptSheet(meeting: meeting) }
-        }
-        .confirmationDialog("Auf Standard (Sync) umstellen?", isPresented: $askReleaseToStandard, titleVisibility: .visible) {
-            Button("In Sync übernehmen") { meetings.releaseToStandard() }
-            Button("Abbrechen", role: .cancel) {}
-        } message: {
-            Text("Dieses Meeting verlässt den lokalen Schutzbereich und wird künftig verschlüsselt mit deinen gekoppelten Geräten abgeglichen.")
-        }
     }
 
-    /// Hinter dem Profil-Wort: Profil nur strenger (oder nach dem Stopp bewusst freigeben), Audio behalten, Hinweis kopieren, Agent-Freigabe
     private func profileMenu(_ words: String) -> some View {
         Menu {
             Section("Datenschutz") {
                 ForEach(MeetingPrivacyProfile.publicCases(including: meetings.profile), id: \.self) { p in
                     Toggle(p.menuTitle, isOn: Binding(get: { meetings.profile.publicNormalized == p }, set: { if $0 { meetings.setProfile(p) } }))
                         .disabled(!meetings.canChoose(p))
-                }
-                if meetings.canReleaseToStandard {
-                    Button("Auf Standard (Sync) umstellen…") { askReleaseToStandard = true }
                 }
             }
             Toggle("Audio behalten", isOn: Binding(get: { meetings.mode.keepsAudio },
@@ -310,9 +300,6 @@ struct MeetingMetaRow: View {
                     .disabled(!meetings.isRecording && !meetings.isFinished)
                 } else {
                     Text(meetings.shareMenuTitle)
-                    if meetings.isFinished {
-                        Button("Ausschnitte für Agents …") { showExcerpts = true }
-                    }
                 }
             }
         } label: {
@@ -362,7 +349,7 @@ struct MeetingMetaRow: View {
                     if case .done = meetings.exportState { Text("Im Finder zeigen") } else { Text("Exportieren") }
                 }
                 .buttonStyle(MeetingQuietButtonStyle())
-                .disabled(meetings.summary == nil)
+                .disabled(meetings.summary == nil || !meetings.canExport)
                 .help("Legt Notizen und Transkript als Dateien in deinen Dokumenten ab")
             }
         } else {
@@ -425,6 +412,17 @@ struct MeetingNoticeArea: View {
             let settingsAction = Self.settingsAction(for: p)
             MeetingNoticeLine(icon: "exclamationmark.circle", text: p, urgent: true,
                               action: settingsAction?.title, perform: settingsAction?.open ?? {})
+        } else if meetings.isFinished, !meetings.finishing, !meetings.saveFailed,
+                  let notice = meetings.meeting?.resultNotice, !notice.acknowledged {
+            let time = Date(timeIntervalSince1970: Double(notice.changedAtMS) / 1000)
+            let label = switch notice.phase {
+            case .ready: "Transkript fertig"
+            case .partialRecovery: "Transkript unvollständig. Lücken im Transkript prüfen"
+            case .failedRetryable: "Kein Transkript. Aufnahme prüfen"
+            }
+            MeetingNoticeLine(icon: notice.phase == .ready ? "checkmark.circle" : "exclamationmark.circle",
+                              text: label + " · " + time.formatted(date: .abbreviated, time: .standard),
+                              urgent: notice.phase != .ready, action: "Gelesen", perform: meetings.acknowledgeResult)
         } else if !meetings.isRecording && !meetings.isFinished && !state.sttReady && !state.previewMeetings {
             if state.sttLoading {
                 MeetingNoticeLine(icon: "waveform", text: "Sprachmodell wird geladen … gleich kannst du starten.", urgent: false)
@@ -532,51 +530,5 @@ struct MeetingFooter: View {
         .frame(height: MeetingLayout.footerHeight)
         .padding(.bottom, 12)
         .animation(DS.Motion.respecting(.easeOut(duration: 0.18)), value: meetings.lastHeard?.id)
-    }
-}
-
-/// Freigabe nur nach dem Stopp. Der Agent erhält weder Nachbarsegmente noch Titel oder Teilnehmer.
-private struct AgentExcerptSheet: View {
-    let meeting: Meeting
-    @Environment(\.dismiss) private var dismiss
-    @State private var policy = AgentPrivacyStore().load()
-    @State private var failed = false
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: DS.Sheet.gap) {
-            Text("Ausschnitte für Agents").font(.headline)
-            Text("Nur der gewählte Wortlaut und seine Zeitmarke werden für CLI und MCP lesbar. Ein Agent kann den Text weitergeben. Widerrufen stoppt künftige Abrufe. Sync bleibt gesperrt.")
-            List(meeting.segments) { segment in
-                HStack {
-                    Text(MeetingTime.label(segment.t0)).monospacedDigit()
-                    Text(segment.text).textSelection(.enabled)
-                    Spacer()
-                    if policy.permits(meeting, segment) {
-                        Button("Widerrufen") { change { $0.revoke(meeting, segment) } }
-                            .buttonStyle(.bordered)
-                    } else {
-                        Button("Freigeben") { change(opens: true) { try $0.grant(meeting, segment) } }
-                            .buttonStyle(.bordered)
-                    }
-                }
-            }
-            if failed { Text("Freigabe konnte nicht geändert werden.").foregroundStyle(DS.warning) }
-            HStack {
-                Button("Alle Ausschnitte widerrufen") { change { $0.revokeExcerpts(meeting.id) } }
-                Spacer()
-                Button("Fertig") { dismiss() }
-            }
-        }
-        .padding()
-        .frame(width: 560, height: 440)
-    }
-
-    private func change(opens: Bool = false, _ update: (inout AgentPrivacy) throws -> Void) {
-        do {
-            if opens { try AgentSettings.openForSingle(.meetings) }
-            try AgentPrivacyStore().update(update)
-            policy = AgentPrivacyStore().load()
-            failed = false
-        } catch { failed = true }
     }
 }

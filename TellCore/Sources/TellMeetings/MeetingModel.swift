@@ -105,6 +105,27 @@ public struct Attendee: Codable, Sendable, Hashable {
     public init(name: String, email: String? = nil) { self.name = name; self.email = email }
 }
 
+public struct MeetingResultNotice: Codable, Sendable {
+    public enum Phase: String, Codable, Sendable {
+        case ready
+        case partialRecovery = "partial_recovery"
+        case failedRetryable = "failed_retryable"
+    }
+
+    public let phase: Phase
+    public let changedAtMS: Int64
+    public var acknowledged = false
+
+    public init(meeting: Meeting, at date: Date) {
+        changedAtMS = Int64(date.timeIntervalSince1970 * 1000)
+        if meeting.segments.isEmpty { phase = .failedRetryable }
+        else if meeting.markers.contains(where: { $0.kind == .gap && !$0.detail.hasSuffix(MeetingAudioRecovery.recoveredSuffix) }) {
+            phase = .partialRecovery
+        }
+        else { phase = .ready }
+    }
+}
+
 public struct Meeting: Codable, Sendable, Identifiable {
     public static let schemaVersion = 1
 
@@ -114,6 +135,7 @@ public struct Meeting: Codable, Sendable, Identifiable {
     public var title: String
     public var startedAt: Date
     public var endedAt: Date?
+    public var resultNotice: MeetingResultNotice?
     public var profile: MeetingPrivacyProfile
     public var consent: ConsentRecord
     public var owner: Attendee
@@ -145,15 +167,6 @@ public struct Meeting: Codable, Sendable, Identifiable {
         guard profile.canChange(to: new) else { return false }
         profile = new
         tightenVideoExpiry(now: Date())
-        return true
-    }
-
-    /// Bewusste Nutzer-Freigabe eines beendeten lokalen Meetings für den verschlüsselten Geräte-Sync.
-    /// Während einer laufenden Aufnahme nicht erlaubt; `changeProfile(to:)` bleibt streng einseitig.
-    @discardableResult
-    public mutating func releaseToStandard() -> Bool {
-        guard endedAt != nil, TellDatabase.route(profile: profile) == .protected else { return false }
-        profile = .privat
         return true
     }
 

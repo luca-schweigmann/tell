@@ -1088,6 +1088,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case .lock:
             if let s = session, !s.t3 { hud.show(.recording(mode: s.mode, locked: true)) }
         case .stop(let send): finishRecording(sendEnter: send, tapUptime: monitor.lastActionUptime)
+        case .armCancel(let deadline): hud.armCancel(until: deadline)
         case .discard, .cancel: abortRecording()
         }
     }
@@ -1580,39 +1581,50 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         stopWatchdog()
         let sp = spool
         let pendingCheck = ending?.fieldCheckTask
-        let maySpool = Self.shouldCreateDictationSpool(privateStart: ending?.privateStart ?? true,
-                                                       secure: ending?.ctx.secure ?? true)
+        let privateStart = settings.incognitoMode || (ending?.privateStart ?? true)
+        let secure = ending?.ctx.secure ?? true
         let deviceDir = (state.deviceSync.deviceOnly || (ending?.deviceOnly ?? false)) ? DeviceHistory.directory : RecordingStore.dir
         spool = nil; session = nil
         recordingActive = false
         updateIcon()
         hud.hide()
         afterCapture()
-        // Abgebrochene Aufnahmen über 3 s bleiben gesichert, außer privat/Passwortfeld und bis die Feldprüfung
-        // geschützt meldet (dann wird nie ein SSD-Spool angelegt).
-        if Double(samples.count) / 16_000 > RecordingStore.keepAbortedAbove {
-            if let sp {
-                if maySpool {
-                    sp.finalize()
-                    refreshRecordings()
-                } else {
-                    sp.discard()
-                }
-            } else if maySpool, let pendingCheck {
-                Task { [weak self] in
-                    let secure = await pendingCheck.value
-                    guard !secure else { return }
-                    let made = await Task.detached(priority: .utility) { () -> URL? in
-                        guard let spool = RecordingStore.newSpool(in: deviceDir) else { return nil }
-                        spool.append(samples)
-                        return spool.finalize()
-                    }.value
-                    if made != nil { self?.refreshRecordings() }
-                }
-            }
-        } else {
-            sp?.discard()
+        Task { [weak self] in
+            let saved = await Self.saveAbortedRecording(samples, spool: sp, privateStart: privateStart,
+                                                        secure: secure, pendingCheck: pendingCheck, in: deviceDir)
+            if saved != nil { self?.refreshRecordings() }
         }
+    }
+
+    nonisolated static func saveAbortedRecording(_ samples: [Int16], spool: RecordingSpool?, privateStart: Bool,
+                                                secure: Bool, pendingCheck: Task<Bool, Never>?, in directory: URL) async -> URL? {
+        guard shouldCreateDictationSpool(privateStart: privateStart, secure: secure),
+              Double(samples.count) / 16_000 > RecordingStore.keepAbortedAbove else {
+            spool?.discard()
+            return nil
+        }
+        if let pendingCheck, await pendingCheck.value {
+            spool?.discard()
+            return nil
+        }
+        if let spool { return spool.finalize() }
+        return saveBufferedAudio(samples, in: directory).url
+    }
+
+    /// Der Live-Spool verwirft einen einzelnen Block über seinem RAM-Limit vollständig.
+    nonisolated private static func saveBufferedAudio(_ samples: [Int16], in directory: URL) -> RecordingSpool.Finalized {
+        guard let spool = RecordingStore.newSpool(in: directory) else {
+            return RecordingSpool.Finalized(url: nil, lostSamples: samples.count)
+        }
+        samples.withUnsafeBufferPointer { buffer in
+            let limit = RecordingSpool.maxPendingSamples
+            for start in stride(from: 0, to: buffer.count, by: limit) {
+                let end = min(start + limit, buffer.count)
+                spool.append(UnsafeBufferPointer(rebasing: buffer[start..<end]))
+                if end < buffer.count { spool.flushNow() }
+            }
+        }
+        return spool.finish()
     }
 
     private func finishRecording(sendEnter: Bool, note: String? = nil, tapUptime: TimeInterval? = nil) {
@@ -1666,11 +1678,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
                 let start = DictationTimings.now
                 defer { timings.finish(.wav_ms, since: start) }
-                guard let made = RecordingStore.newSpool(in: spoolDir) else {
-                    return RecordingSpool.Finalized(url: nil, lostSamples: samples.count)
-                }
-                made.append(samples)
-                return made.finish()
+                return Self.saveBufferedAudio(samples, in: spoolDir)
             }
         }()
         // Unabhängig von AX, Vor-Erkennung und älteren Aufträgen sofort schützen; einmal aktiv bleibt der Schutz für dieses Diktat.

@@ -139,7 +139,7 @@ struct MeetingTranscriptView: View {
                         ForEach(items) { item in
                             switch item {
                             case .group(let g):
-                                MeetingTranscriptBlock(group: g, focused: meetings.focusedSegment, names: names)
+                                MeetingTranscriptBlock(canExport: meetings.canExportMeeting, group: g, focused: meetings.focusedSegment, names: names)
                             case .marker(let m, _):
                                 MeetingMarkerLine(marker: m)
                             }
@@ -185,6 +185,7 @@ struct MeetingTranscriptView: View {
 }
 
 struct MeetingTranscriptBlock: View {
+    let canExport: Bool
     let group: MeetingTranscriptGroups.Group
     var focused: String?
     let names: [SpeakerRole: String]
@@ -199,7 +200,7 @@ struct MeetingTranscriptBlock: View {
             Text(text)
                 .font(.system(size: 12.5))
                 .lineSpacing(3)
-                .textSelection(.enabled)
+                .meetingSelection(allowed: canExport)
                 .fixedSize(horizontal: false, vertical: true)
         }
         .padding(.horizontal, 8).padding(.vertical, 7)
@@ -288,7 +289,7 @@ struct MeetingFollowUpView: View {
                         }
                         .font(.system(size: 13))
                         .lineSpacing(2.5)
-                        .textSelection(.enabled)
+                        .meetingSelection(allowed: meetings.canExportMeeting)
                     }
                     .padding(.horizontal, 18)
                     .padding(.bottom, 16)
@@ -308,6 +309,7 @@ struct MeetingFollowUpView: View {
                 }
                 .padding(.horizontal, 18)
                 .padding(.vertical, 14)
+                .disabled(!meetings.canExportMeeting)
             }
         } else {
             ProgressView().controlSize(.small).frame(maxWidth: .infinity).padding(.top, 40)
@@ -335,5 +337,11 @@ struct MeetingFollowUpView: View {
                     .help("Beleg im Transkript zeigen")
             }
         }
+    }
+}
+
+extension View {
+    @ViewBuilder func meetingSelection(allowed: Bool) -> some View {
+        if allowed { textSelection(.enabled) } else { textSelection(.disabled) }
     }
 }

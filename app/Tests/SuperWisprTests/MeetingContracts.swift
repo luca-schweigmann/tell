@@ -165,26 +165,24 @@ enum MeetingsContracts {
                && (onDisk?.segments.count ?? 0) == 2 && (m.savedThrough ?? 0) >= 77 && !m.saveFailed,
                "notes=\(notesOnDisk) anchors=\(anchors) saved=\(m.savedThrough ?? -1)")
 
-        // 9) Kill während der Aufnahme: zweite App-Instanz stellt wieder her, Profil POINT bleibt, Export bleibt POINT
+        // 9) Kill während der Aufnahme: zweite App-Instanz stellt wieder her, Profil POINT bleibt, Export bleibt gesperrt
         let crashedID = m.meeting?.id ?? ""
         let other = make()
         let recovered = other.recoverAfterLaunch()
         let r = recovered.first { $0.id == crashedID }
-        var recoveredExport = false
+        var recoveredExportBlocked = false
         if let r {
             let s = try? await HybridSynthesizer(enricher: ExtractiveEnricher()).synthesize(r)
             let out = root.appendingPathComponent("recovered-export", isDirectory: true)
-            if let s, let res = try? GranolaBundleExporter.export(r, summary: s, to: out),
-               let data = try? Data(contentsOf: res.url.appendingPathComponent("note.json")),
-               let text = String(data: data, encoding: .utf8) {
-                let folder = MeetingPrivacyProfile.point.folderName
-                recoveredExport = text.contains("\"name\" : \"\(folder)\"") || text.contains("\"name\": \"\(folder)\"")
+            if let s {
+                recoveredExportBlocked = (try? GranolaBundleExporter.export(r, summary: s, to: out)) == nil
+                    && !FileManager.default.fileExists(atPath: out.path)
             }
         }
-        report("Meetings Recovery (P0 #3/#9): abgebrochenes Meeting kommt mit Ende, Lücken-Marke, Notizen und Profil Firma zurück, Export bleibt Firma",
+        report("Meetings Recovery (P0 #3/#9): abgebrochenes Meeting kommt mit Ende, Lücken-Marke, Notizen und Profil Firma zurück, Export bleibt gesperrt",
                r != nil && r?.profile == .point && r?.endedAt != nil && r.map(MeetingArchive.isRecovered) == true
-               && r?.notes.count == 2 && recoveredExport && other.archive.contains { $0.id == crashedID },
-               "recovered=\(recovered.count) profile=\(r?.profile.rawValue ?? "-") export=\(recoveredExport)")
+               && r?.notes.count == 2 && recoveredExportBlocked && other.archive.contains { $0.id == crashedID },
+               "recovered=\(recovered.count) profile=\(r?.profile.rawValue ?? "-") export=\(recoveredExportBlocked)")
 
         // 10) Stopp: letzter Commit, Hybrid-Notizen mit Lucas Wortlaut, sprechender Titel, Export wie Granola
         wall = wall.addingTimeInterval(30)
@@ -196,19 +194,13 @@ enum MeetingsContracts {
         let final = MeetingArchive(dir: archive, keys: keys).load().first { $0.id == crashedID }
         let bullets = m.summary?.bullets.map(\.original) ?? []
         m.export()
-        var bundleOK = false, again = false
-        if case .done(let u) = m.exportState {
-            let files = Set((try? FileManager.default.contentsOfDirectory(atPath: u.path)) ?? [])
-            bundleOK = files.isSuperset(of: ["note.json", "metadata.md", "summary.md", "transcript.json", "transcript.md", "notes.md"])
-                && u.path.contains("02_reference/sources/tell-meetings/") && u.lastPathComponent.hasSuffix(" -- tm_\(crashedID)")
-            again = (try? GranolaBundleExporter.export(m.meeting!, summary: m.summary!, to: u.deletingLastPathComponent())) == .unchanged(u)
-        }
+        let exportBlocked = !m.canExport && m.exportFolder.map { !FileManager.default.fileExists(atPath: $0().path) } == true
         let micBuf = unwrap(cap.mic) as? MemoryOnlyAudioBuffer
         let micLeft = micBuf?.bufferedSeconds ?? -1
-        report("Meetings Stopp: Audio im RAM verworfen, Ende gesichert, Notizen wörtlich als Gerüst, Titel nie leer, Export ins Vault-Bundle, zweiter Export idempotent, derselbe Call fragt danach nicht erneut",
+        report("Meetings Stopp: Audio im RAM verworfen, Ende gesichert, Notizen wörtlich als Gerüst, Titel nie leer, kein lokaler Export, derselbe Call fragt danach nicht erneut",
                m.isFinished && cap.stopped == 1 && micLeft == 0 && final?.endedAt != nil && bullets == ["Budget 50 Euro pro Stunde", "todo Flyer an Sam"]
-               && !(m.meeting?.title ?? "").isEmpty && bundleOK && again && noRepeat,
-               "noRepeat=\(noRepeat) title=\(m.meeting?.title ?? "") bullets=\(bullets.count) bundle=\(bundleOK) again=\(again)")
+               && !(m.meeting?.title ?? "").isEmpty && exportBlocked && noRepeat,
+               "noRepeat=\(noRepeat) title=\(m.meeting?.title ?? "") bullets=\(bullets.count) blocked=\(exportBlocked)")
 
         // 11) Nur Text schreibt nie Audio; Mit Audio nur mit Einwilligung in den Profil-Ordner (0600)
         let home = root.appendingPathComponent("home")
@@ -361,7 +353,7 @@ enum MeetingsContracts {
                && !notes.isEmpty && r.withheldMeetings == 0,
                "Treffer \(r.hits.count), Notizen \(notes.count), Fokus \(s.focusedSegment ?? "-")")
 
-        // 20) POINT-Meeting komplett rund: vor Start Schloss + „Nur Text“, 1-Klick Hinweis kopiert & speichert Zeit+Kanal, gezielter Einzel-Export
+        // 20) POINT-Meeting komplett rund: vor Start Schloss + „Nur Text“, 1-Klick Hinweis kopiert & speichert Zeit+Kanal, kein Einzel-Export
         let p = make()
         p.newMeeting()
         p.setProfile(.point)
@@ -379,13 +371,11 @@ enum MeetingsContracts {
         await p.stop()
         await p.refreshSummary()
         p.export()
-        let exportedURL: URL? = if case .done(let u) = p.exportState { u } else { nil }
-        let bundleOK = exportedURL.map { u in
-            ["note.json", "metadata.md", "summary.md", "transcript.json", "transcript.md", "notes.md"]
-                .allSatisfy { FileManager.default.fileExists(atPath: u.appendingPathComponent($0).path) }
-            && ((try? String(contentsOf: u.appendingPathComponent("transcript.md"), encoding: .utf8)) ?? "").contains("source: tell-meetings")
-        } ?? false
-        report("Firmen-Meeting komplett: vor Start „Lokal“ + Nur Text, 1-Klick-Hinweis (§ 201) protokolliert Zeit+Kanal, gezielter Einzel-Export ins Granola-Bundle",
+        await p.showFollowUp()
+        p.copyFollowUp(to: pb)
+        let bundleOK = !p.canExport && p.exportFolder.map { !FileManager.default.fileExists(atPath: $0().path) } == true
+            && (pb.string(forType: .string) ?? "").contains("kein Audio gespeichert")
+        report("Firmen-Meeting komplett: vor Start „Lokal“ + Nur Text, 1-Klick-Hinweis (§ 201) protokolliert Zeit+Kanal, kein Export oder Kopieren von Meeting-Inhalten",
                preMetaOK && noticeCopied && pStarted && pConsentOK && bundleOK,
                "meta=\(p.profileWords) hinweis=\(noticeCopied) einwilligung=\(pConsentOK) export=\(bundleOK)")
     }

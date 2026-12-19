@@ -9,17 +9,17 @@ import TellMeetings
 ///   tell-meetings notice [--mode memoryOnlyTranscript|consentAudio|consentVideo] [--profile point]
 ///   tell-meetings detect                     (nur lesen: welche App nutzt gerade das Mikrofon)
 ///   tell-meetings capture-probe --seconds N  (echte Zwei-Spur-Aufnahme nur im RAM; braucht Mikrofon- und Systemaudio-Freigabe)
-///   tell-meetings list [--json] [--include-protected] [--dir <ordner>]
-///   tell-meetings show <id> [--json] [--include-protected] [--dir <ordner>]
-///   tell-meetings search <wörter> [--json] [--include-protected] [--dir <ordner>]
+///   tell-meetings list [--json] [--dir <ordner>]
+///   tell-meetings show <id> [--json] [--dir <ordner>]
+///   tell-meetings search <wörter> [--json] [--dir <ordner>]
 ///   tell-meetings share <id> [--dir <ordner>] [--shares <datei>]     (Meeting für Agents freigeben; POINT/Kunde nie)
 ///   tell-meetings revoke <id> [--shares <datei>]                      (Freigabe sofort widerrufen)
 ///   tell-meetings shares [--json] [--shares <datei>]                  (aktive und widerrufene Freigaben, ohne Inhalt)
 ///   tell-meetings quote <id> <segment> [--json] [--dir <ordner>] [--shares <datei>]   (Zitat wie `tell_quote`, nur freigegeben)
-///   tell-meetings mcp [--include-protected] [--dir <ordner>] [--shares <datei>]   (MCP-Server über stdio, wie `tell-mcp`)
+///   tell-meetings mcp [--dir <ordner>] [--shares <datei>]   (MCP-Server über stdio, wie `tell-mcp`)
 ///   tell-meetings migrate [--dir <ordner>]                     (alte Klartext-Journale verschlüsseln)
 ///       `list`/`show`/`search` sind Lucas lokale Werkzeuge (alle Meetings). Der Agent-Pfad ist `tell-mcp`: nur freigegebene
-///       Meetings. POINT/Kunde nur Metadaten, außer mit --include-protected (nur für lokale Empfänger, nie ein Cloud-Modell).
+///       Meetings. Geschützte Meetings bleiben unsichtbar.
 @main
 struct TellMeetingsCLI {
     static func arg(_ name: String, _ args: [String]) -> String? {
@@ -69,7 +69,7 @@ struct TellMeetingsCLI {
     }
 
     static func usage() {
-        print("Nutzung: tell-meetings smoke --out <ordner> [--profile privat] | export --meeting <m.json> --out <ordner> | notice | detect | capture-probe --seconds 5 | list [--json] | show <id> [--json] [--include-protected] | search <wörter> [--json] | share <id> | revoke <id> | shares [--json] | quote <id> <segment> [--json] | mcp [--include-protected] | migrate  (Freigabe-Datei: --shares <datei>)")
+        print("Nutzung: tell-meetings smoke --out <ordner> [--profile privat] | export --meeting <m.json> --out <ordner> | notice | detect | capture-probe --seconds 5 | list [--json] | show <id> [--json] | search <wörter> [--json] | share <id> | revoke <id> | shares [--json] | quote <id> <segment> [--json] | mcp | migrate  (Freigabe-Datei: --shares <datei>)")
     }
 
     static func smoke(_ args: [String]) async throws -> Int32 {
@@ -77,6 +77,7 @@ struct TellMeetingsCLI {
         let root = URL(fileURLWithPath: (out as NSString).expandingTildeInPath, isDirectory: true)
         let profile = MeetingPrivacyProfile(rawValue: arg("--profile", args) ?? "") ?? .privat
         var meeting = SyntheticMeeting.make(profile: profile)
+        guard visible(meeting) else { return 1 }
         meeting.title = MeetingTitle.make(current: meeting.title, calendarTitle: meeting.calendarEventTitle,
                                           attendees: meeting.attendees, owner: meeting.owner, segments: meeting.segments)
         let t0 = Date()
@@ -139,9 +140,18 @@ struct TellMeetingsCLI {
         return out
     }
 
+    private static func visible(_ m: Meeting) -> Bool {
+        AgentShareStore.canShare(m) && !AgentPrivacyStore().load().deviceOnly
+    }
+
+    private static func visibleMeeting(_ id: String, _ args: [String]) -> Meeting? {
+        guard let m = archive(args).exportableMeeting(id), visible(m) else { return nil }
+        return m
+    }
+
     static func share(_ args: [String]) -> Int32 {
         guard let id = positional(args).first else { usage(); return 2 }
-        guard let m = archive(args).meeting(id) else { fputs("Kein Meeting mit ID \(id)\n", stderr); return 1 }
+        guard let m = visibleMeeting(id, args) else { fputs("Kein Meeting mit ID \(id)\n", stderr); return 1 }
         if let access = AgentAccessStore().recorded(), !access.enabled || access.meetings == .off {
             fputs("\(id): Meetings sind für Agents aus. Einschalten in Tell unter Einstellungen › KI-Agents.\n", stderr)
             return 1
@@ -161,6 +171,7 @@ struct TellMeetingsCLI {
 
     static func revoke(_ args: [String]) -> Int32 {
         guard let id = positional(args).first else { usage(); return 2 }
+        guard MeetingID.isSafe(id) else { return 1 }
         let store = shareStore(args)
         if case .never = store.state(id) { print("\(id): war nie freigegeben"); return 0 }
         guard store.revoke(id) else { fputs("\(id): Widerruf konnte nicht gespeichert werden (\(store.url.path)).\n", stderr); return 1 }
@@ -169,7 +180,7 @@ struct TellMeetingsCLI {
     }
 
     static func shares(_ args: [String]) -> Int32 {
-        let all = shareStore(args).all()
+        let all = shareStore(args).all().filter { visibleMeeting($0.meetingID, args) != nil }
         let iso = ISO8601DateFormatter()
         if args.contains("--json") {
             let rows = all.map { s -> [String: Any] in
@@ -191,9 +202,9 @@ struct TellMeetingsCLI {
     static func quote(_ args: [String]) -> Int32 {
         let p = positional(args)
         guard p.count >= 2 else { usage(); return 2 }
-        guard let m = archive(args).meeting(p[0]) else { fputs("Kein Meeting mit ID \(p[0])\n", stderr); return 1 }
+        guard let m = visibleMeeting(p[0], args) else { fputs("Kein Meeting mit ID \(p[0])\n", stderr); return 1 }
         let store = shareStore(args), gate = AgentGate.load()
-        guard gate.meeting(m, store.record(m.id)), let rev = store.revision(for: m, wholeArea: gate.agents.meetings == .on) else {
+        guard (try? store.isNotExcluded(m.id)) == true, gate.meeting(m, store.record(m.id)), let rev = store.revision(for: m, wholeArea: gate.agents.meetings == .on) else {
             if case .revoked = store.state(m.id) { fputs("\(m.id): Freigabe widerrufen (access_revoked)\n", stderr) }
             else { fputs("\(m.id): nicht freigegeben (tell-meetings share \(m.id))\n", stderr) }
             return 1
@@ -210,14 +221,13 @@ struct TellMeetingsCLI {
     }
 
     static func list(_ args: [String]) -> Int32 {
-        let include = args.contains("--include-protected")
-        let meetings = archive(args).load()
+        let meetings = archive(args).load().compactMap { visibleMeeting($0.id, args) }
         if args.contains("--json") {
-            let out: [String: Any] = ["schema": MeetingAgentJSON.schema, "meetings": meetings.map { MeetingAgentJSON.header($0, includeProtected: include) }]
+            let out: [String: Any] = ["schema": MeetingAgentJSON.schema, "meetings": meetings.map { MeetingAgentJSON.header($0, includeProtected: false) }]
             FileHandle.standardOutput.write(MeetingAgentJSON.data(out))
         } else {
             for m in meetings {
-                let h = MeetingAgentJSON.header(m, includeProtected: include)
+                let h = MeetingAgentJSON.header(m, includeProtected: false)
                 let title = (h["title"] as? String) ?? "(geschützt)"
                 print("\(m.id)  \(m.startedAt.formatted(date: .abbreviated, time: .shortened))  \(m.profile.rawValue)  \(title)")
             }
@@ -234,8 +244,7 @@ struct TellMeetingsCLI {
             words.append(args[i]); i += 1
         }
         guard !words.isEmpty else { usage(); return 2 }
-        let include = args.contains("--include-protected")
-        let r = MeetingSearch.search(words.joined(separator: " "), in: archive(args).load(), includeProtected: include)
+        let r = MeetingSearch.search(words.joined(separator: " "), in: archive(args).load().compactMap { visibleMeeting($0.id, args) }, includeProtected: false)
         if args.contains("--json") {
             let hits = r.hits.map { h -> [String: Any] in
                 ["meeting_id": h.meetingId, "meeting_title": h.meetingTitle, "field": h.field.rawValue, "ref_id": h.refId as Any? ?? NSNull(),
@@ -244,24 +253,20 @@ struct TellMeetingsCLI {
             FileHandle.standardOutput.write(MeetingAgentJSON.data(["schema": MeetingAgentJSON.schema, "hits": hits, "withheld_meetings": r.withheldMeetings]))
         } else {
             for h in r.hits { print("\(h.meetingId)  \(h.t.map(MeetingTime.label) ?? "     ")  \(h.speaker ?? h.field.rawValue): \(h.snippet)") }
-            if r.withheldMeetings > 0 { print("(\(r.withheldMeetings) geschützte Meetings nicht durchsucht, --include-protected)") }
         }
         return 0
     }
 
     static func show(_ args: [String]) async throws -> Int32 {
         guard args.count > 1, !args[1].hasPrefix("--") else { usage(); return 2 }
-        guard let m = archive(args).meeting(args[1]) else { fputs("Kein Meeting mit ID \(args[1])\n", stderr); return 1 }
-        let include = args.contains("--include-protected")
-        let summary = MeetingAgentJSON.isProtected(m.profile) && !include ? nil : try await HybridSynthesizer().synthesize(m)
-        let full = MeetingAgentJSON.full(m, summary: summary, includeProtected: include)
+        guard let m = visibleMeeting(args[1], args) else { fputs("Kein Meeting mit ID \(args[1])\n", stderr); return 1 }
+        let summary = try await HybridSynthesizer().synthesize(m)
+        let full = MeetingAgentJSON.full(m, summary: summary, includeProtected: false)
         if args.contains("--json") {
             FileHandle.standardOutput.write(MeetingAgentJSON.data(full))
-        } else if full["withheld"] as? Bool == true {
-            print("\(m.id): Profil \(m.profile.rawValue), Inhalt geschützt (--include-protected nur für lokale Empfänger)")
         } else {
             print("# \(m.title)")
-            for b in summary?.bullets ?? [] {
+            for b in summary.bullets {
                 print("- \(b.original)")
                 for c in b.claims { print("    \(c.text) [\(c.evidence.map { MeetingTime.label($0.t0) }.joined(separator: ", "))]") }
             }
@@ -273,6 +278,7 @@ struct TellMeetingsCLI {
         guard let m = arg("--meeting", args), let out = arg("--out", args) else { usage(); return 2 }
         let dec = JSONDecoder(); dec.dateDecodingStrategy = .iso8601
         var meeting = try dec.decode(Meeting.self, from: Data(contentsOf: URL(fileURLWithPath: (m as NSString).expandingTildeInPath)))
+        guard visible(meeting) else { return 1 }
         meeting.title = MeetingTitle.make(current: meeting.title, calendarTitle: meeting.calendarEventTitle,
                                           attendees: meeting.attendees, owner: meeting.owner, segments: meeting.segments)
         let summary = try await HybridSynthesizer().synthesize(meeting)

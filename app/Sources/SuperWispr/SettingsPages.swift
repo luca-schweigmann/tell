@@ -249,7 +249,7 @@ struct CapturePage: View {
                                 onRecord: { TriggerAssign.assign($0, role: .video, settings: settings) },
                                 onClear: { settings.triggers.video = nil })
             }
-            TellSection(title: nil, footer: "An heißt: kein Abgleich und kein Teilen. KI-Agents sehen von Meetings nur Ausschnitte, die du freigibst, von Videos nichts.") {
+            TellSection(title: nil, footer: "An heißt: kein Abgleich und kein Teilen. KI-Agents sehen keine Meetings oder Videos.") {
                 ToggleRow(title: "Neue Videos nur auf diesem Mac",
                           isOn: Binding(get: { settings.clipsDefaultProfile.isLocalOnly },
                                         set: { settings.clipsDefaultProfile = settings.clipsDefaultProfile.local($0) }))
@@ -309,8 +309,8 @@ struct AgentsPage: View {
             }
             if agents.access.enabled {
                 TellSection(title: "Das dürfen sie lesen", footer: agents.deviceOnly
-                    ? "„Alles nur auf diesem Mac“ ist an. KI-Agents sehen gerade nur Ausschnitte, die du freigibst."
-                    : "Ausgenommene Apps sind nie dabei, lokale Videos auch nicht. Von lokalen Meetings nur Ausschnitte, die du freigibst.") {
+                    ? "„Alles nur auf diesem Mac“ ist an. KI-Agents haben keinen Zugriff."
+                    : "Ausgenommene Apps, lokale Videos und lokale Meetings bleiben gesperrt.") {
                     ForEach(AgentAccess.Area.allCases, id: \.self) { area in
                         if area != AgentAccess.Area.allCases.first { TellDivider() }
                         ToggleRow(title: area.title, subtitle: agents.note(area),

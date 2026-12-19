@@ -126,7 +126,7 @@ public struct AgentAccessStore: Sendable {
         func subscribed(_ events: [WebhookEvent]) -> Bool { live.contains { e in events.contains(where: e.subscribes(to:)) } }
         return .inherited(access: access ?? MCPAccessSettings(), privacy: policy ?? AgentPrivacy(),
                           sharedMeetings: shared?.shares.contains(where: \.isActive) ?? false,
-                          meetingEvents: subscribed([.meetingStarted, .meetingCompleted, .transcriptReady]),
+                          meetingEvents: subscribed([.meetingStarted, .meetingCompleted, .meetingFailed, .transcriptReady]),
                           clipEvents: subscribed([.clipCreated]), connected: connected())
     }
 
@@ -189,7 +189,7 @@ public struct AgentGate: Sendable, Equatable {
                   lists: .load(from: home.appendingPathComponent(MCPAccessSettings.fileName)))
     }
 
-    /// Ist im Bereich überhaupt etwas lesbar? Lokale Ausschnitte zählen nicht, siehe `excerpt`.
+    /// Ist im Bereich überhaupt etwas lesbar?
     public func isOpen(_ area: AgentAccess.Area) -> Bool {
         guard agents.enabled, !privacy.deviceOnly, agents[area] != .off else { return false }
         switch area {
@@ -218,9 +218,9 @@ public struct AgentGate: Sendable, Equatable {
         return agents.meetings == .on ? share?.isExcluded != true : share?.isActive == true
     }
 
-    /// Ausdrücklich freigegebener Ausschnitt, auch aus einem lokalen Meeting und bei „Nur auf diesem Mac“
-    public func excerpt(_ m: Meeting, _ s: TranscriptSegment) -> Bool { excerptMeetings.contains(m.id) && privacy.permits(m, s) }
-    public var excerptMeetings: Set<String> { agents.enabled && agents.meetings != .off ? privacy.excerptMeetings : [] }
+    /// Legacy excerpt grants never override the meeting profile.
+    public func excerpt(_ m: Meeting, _ s: TranscriptSegment) -> Bool { false }
+    public var excerptMeetings: Set<String> { [] }
 
     public func clip(_ id: UUID) -> Bool {
         guard isOpen(.captures) else { return false }

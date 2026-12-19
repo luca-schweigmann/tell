@@ -105,6 +105,12 @@ public enum MeetingAudioRecovery {
         return (s.url, Double(s.first) / Double(rate) + local)
     }
 
+    /// Auch eine verlorene Spur ohne nachholbares Audio verhindert „Transkript fertig“.
+    public static func transcriptReady(_ meeting: Meeting) -> Bool {
+        meeting.endedAt != nil && !meeting.segments.isEmpty
+            && !meeting.markers.contains { $0.kind == .gap && !$0.detail.hasSuffix(recoveredSuffix) }
+    }
+
     /// Lücken-Marke, die noch auf Text wartet: „Text fehlt …“ oder das Ende eines abgestürzten Meetings
     public static func isOpenGap(_ marker: TimelineMarker) -> Bool {
         marker.kind == .gap && !marker.detail.hasSuffix(recoveredSuffix)

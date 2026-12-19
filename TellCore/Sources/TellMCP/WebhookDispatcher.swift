@@ -1,4 +1,6 @@
 import Foundation
+import CryptoKit
+import TellMeetings
 import TellCore
 
 // MARK: - Transport
@@ -130,6 +132,26 @@ public final class WebhookDispatcher: Sendable {
     private let now: @Sendable () -> Date
     public let outbox: WebhookOutbox
     private let busy = Busy()
+    private let meetings: MeetingCleanup
+
+    // Ein alter Outbox-Eintrag ist kein Freigabebeleg. Auch während des Profilwechsels
+    // und bei unlesbarem Journal oder Sperrstatus bleibt der Inhalt auf dem Gerät.
+    private func allowsMeeting(_ id: String, event: WebhookEvent) -> Bool {
+        do {
+            guard MeetingID.isSafe(id), try meetings.shares.isNotExcluded(id),
+                  try !meetings.heldFromMirroring().contains(id), try !meetings.database.hasProtectedCopy(id),
+                  let m = meetings.archive.exportableMeeting(id), m.id == id else { return false }
+            return WebhookPermit.meetingTime(m, event: event) != nil
+        } catch { return false }
+    }
+
+    // Gleicher Übergang nach einem Neustart, gleiche IDs. Die Outbox fügt atomar nur neue IDs ein.
+    private static func stableID(_ fields: [String]) -> String {
+        var bytes = Array(SHA256.hash(data: Data(fields.joined(separator: "\0").utf8)).prefix(16))
+        bytes[6] = (bytes[6] & 0x0f) | 0x80
+        bytes[8] = (bytes[8] & 0x3f) | 0x80
+        return bytes.withUnsafeBytes { UUID(uuid: $0.loadUnaligned(as: uuid_t.self)) }.uuidString.lowercased()
+    }
 
     private final class Busy: @unchecked Sendable {
         private let lock = NSLock()
@@ -143,9 +165,13 @@ public final class WebhookDispatcher: Sendable {
                 config: @escaping @Sendable () -> WebhookConfig = { WebhookConfig.load() },
                 access: @escaping @Sendable () -> MCPAccessSettings = { MCPAccessSettings.load() },
                 privacy: @escaping @Sendable () -> AgentPrivacy = { AgentPrivacyStore().load() },
+                archive: MeetingArchive = MeetingArchive(),
                 agents: (@Sendable () -> AgentAccess)? = nil,
                 resolver: @escaping WebhookHostResolver = systemWebhookResolve,
                 now: @escaping @Sendable () -> Date = { Date() }) {
+        meetings = MeetingCleanup(archive: archive, database: MeetingDatabase(directory: archive.dir.deletingLastPathComponent()),
+                                  shares: AgentShareStore(url: archive.dir.appendingPathComponent("agent-shares.json")),
+                                  audioRoot: archive.dir.appendingPathComponent("audio"))
         self.outbox = outbox; self.secrets = secrets; self.transport = transport; self.config = config
         self.access = access; self.privacy = privacy; self.agents = agents; self.resolver = resolver; self.now = now
     }
@@ -164,7 +190,9 @@ public final class WebhookDispatcher: Sendable {
         guard gate.event(permit.resource, id: permit.resourceID, key: permit.privacyKey) else { return 0 }
         let targets = cfg.activeEndpoints(secrets: secrets).filter { $0.subscribes(to: permit.event) }
         guard !targets.isEmpty else { return 0 }
-        let eventID = UUID().uuidString.lowercased()
+        let meeting = permit.resource == .meeting
+        guard !meeting || allowsMeeting(permit.resourceID, event: permit.event) else { return 0 }
+        let eventID = meeting ? Self.stableID([cfg.sourceDevice, permit.event.rawValue, permit.resourceID]) : UUID().uuidString.lowercased()
         var queued = 0
         for ep in targets {
             var data: [String: WebhookJSON] = ep.payloadMode == .inline ? permit.inline : [:]
@@ -173,7 +201,8 @@ public final class WebhookDispatcher: Sendable {
                                            sourceDevice: cfg.sourceDevice, resourceID: permit.resourceID, payloadMode: ep.payloadMode,
                                            data: data)
             guard let body = try? envelope.body() else { continue }
-            if outbox.enqueue(id: UUID().uuidString.lowercased(), endpointID: ep.id, event: permit.event.rawValue,
+            let deliveryID = meeting ? Self.stableID([eventID, ep.id]) : UUID().uuidString.lowercased()
+            if outbox.enqueue(id: deliveryID, endpointID: ep.id, event: permit.event.rawValue,
                               resource: permit.resource.rawValue, eventID: eventID, body: body,
                               privacyKey: permit.privacyKey, at: now()) { queued += 1 }
         }
@@ -193,7 +222,7 @@ public final class WebhookDispatcher: Sendable {
         let gate = gate()
         // Im Modus „Nur auf diesem Gerät“ bleiben ausstehende Zustellungen zurückgestellt ohne Fehlversuch.
         guard !gate.privacy.deviceOnly else { return summary }
-        var work: [(WebhookOutbox.Due, WebhookEndpoint, WebhookEvent)] = []
+        var work: [(WebhookOutbox.Due, WebhookEndpoint, WebhookEvent, String?)] = []
         for due in outbox.due(at: now()) {
             let e = due.entry
             // Widerruf gilt sofort: Endpunkt gelöscht oder aus, Abo weg, Diktat-Freigabe zurückgenommen
@@ -201,24 +230,37 @@ public final class WebhookDispatcher: Sendable {
                   ep.subscribes(to: event) else {
                 outbox.cancel(id: e.id, reason: "endpoint_changed", at: now()); summary.cancelled += 1; continue
             }
-            let resourceID = (try? JSONDecoder().decode(WebhookEnvelope.self, from: due.body))?.resourceID ?? ""
-            guard let resource = WebhookPermit.Resource(rawValue: e.resource), gate.event(resource, id: resourceID, key: e.privacyKey) else {
+            guard let envelope = try? JSONDecoder().decode(WebhookEnvelope.self, from: due.body),
+                  envelope.event == event, envelope.data["resource"] == .string(e.resource),
+                  let resource = WebhookPermit.Resource(rawValue: e.resource),
+                  gate.event(resource, id: envelope.resourceID, key: e.privacyKey),
+                  resource != .meeting || allowsMeeting(envelope.resourceID, event: event) else {
                 outbox.cancel(id: e.id, reason: "access_revoked", at: now()); summary.cancelled += 1; continue
             }
-            work.append((due, ep, event))
+            work.append((due, ep, event, resource == .meeting ? envelope.resourceID : nil))
         }
         let results = await withTaskGroup(of: (String, WebhookDeliveryResult).self) { group in
-            for (due, ep, event) in work {
-                group.addTask { (due.entry.id, await self.attempt(ep, deliveryID: due.entry.id, event: event, body: due.body)) }
+            for (due, ep, event, meetingID) in work {
+                group.addTask {
+                    let result = await self.attempt(ep, deliveryID: due.entry.id, event: event, body: due.body, meetingID: meetingID)
+                    return (due.entry.id, result)
+                }
             }
             var out: [String: WebhookDeliveryResult] = [:]
             for await (id, r) in group { out[id] = r }
             return out
         }
-        for (due, _, _) in work {
+        for (due, _, _, _) in work {
             guard let r = results[due.entry.id] else { continue }
-            if r.ok, let code = r.httpCode {
+            if r.error == "meeting_locked" {
+                outbox.cancel(id: due.entry.id, reason: "access_revoked", at: now())
+                summary.cancelled += 1
+            } else if r.ok, let code = r.httpCode {
                 outbox.markDelivered(id: due.entry.id, httpCode: code, at: now()); summary.delivered += 1
+            } else if r.error == "access_revoked" {
+                outbox.cancel(id: due.entry.id, reason: "access_revoked", at: now()); summary.cancelled += 1
+            } else if r.error == "device_only" {
+                continue
             } else if outbox.markFailure(id: due.entry.id, httpCode: r.httpCode, error: r.error ?? "unknown", at: now()) == .dead {
                 summary.dead += 1
             } else {
@@ -240,7 +282,7 @@ public final class WebhookDispatcher: Sendable {
     }
 
     /// Ein Sendeversuch: Ziel prüfen, DNS gegen die Sperrliste prüfen, Secret holen (fail-closed), signieren, senden
-    func attempt(_ ep: WebhookEndpoint, deliveryID: String, event: WebhookEvent, body: Data) async -> WebhookDeliveryResult {
+    func attempt(_ ep: WebhookEndpoint, deliveryID: String, event: WebhookEvent, body: Data, meetingID: String? = nil) async -> WebhookDeliveryResult {
         func fail(_ code: String, _ http: Int? = nil) -> WebhookDeliveryResult { WebhookDeliveryResult(ok: false, httpCode: http, error: code) }
         guard !privacy().deviceOnly else { return fail("device_only") }
         guard case .success(let target) = WebhookTargetValidator.validate(ep.url) else { return fail("target_rejected") }
@@ -249,6 +291,9 @@ public final class WebhookDispatcher: Sendable {
             let addresses = resolver(target.host)
             if addresses.isEmpty { return fail("dns_failed") }
             if addresses.contains(where: WebhookTargetValidator.isBlocked) { return fail("target_blocked") }
+        }
+        if let id = meetingID {
+            guard gate().event(.meeting, id: id, key: nil), allowsMeeting(id, event: event) else { return fail("meeting_locked") }
         }
         let ts = Int(now().timeIntervalSince1970)
         let request = WebhookRequest(url: target.url, headers: [

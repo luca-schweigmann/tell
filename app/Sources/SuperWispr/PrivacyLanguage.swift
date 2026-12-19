@@ -26,7 +26,7 @@ enum PrivacyMode: String, CaseIterable, Identifiable, Hashable {
     var detail: String {
         switch self {
         case .standard: "Lokale Erkennung. Verschlüsselter Sync und Agent-Zugriff sind getrennt wählbar."
-        case .local: "Kein Sync. Agents sehen nur ausdrücklich freigegebene Ausschnitte."
+        case .local: "Kein Sync, kein Export und kein Zugriff für Agents."
         }
     }
 }

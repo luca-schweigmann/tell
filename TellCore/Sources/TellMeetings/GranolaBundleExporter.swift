@@ -13,6 +13,7 @@ public enum GranolaBundleExporter {
     public enum ExportError: Error, Equatable {
         case refusingGranolaFolder(String)
         case writeFailed(String)
+        case protectedMeeting
     }
 
     public enum Outcome: Equatable, Sendable {
@@ -380,6 +381,7 @@ public enum GranolaBundleExporter {
     /// Exportiert `meeting` nach `root`. Vorhandenes Bundle gleicher ID wird ersetzt (neue Revision) oder in Ruhe gelassen.
     @discardableResult
     public static func export(_ meeting: Meeting, summary: MeetingSummary, to root: URL, exportedAt: Date = Date()) throws -> Outcome {
+        guard AgentShareStore.canShare(meeting) else { throw ExportError.protectedMeeting }
         guard !isGranolaFolder(root) else { throw ExportError.refusingGranolaFolder(root.path) }
         guard MeetingID.isSafe(meeting.id) else { throw ExportError.writeFailed(meeting.id) }
         var meeting = meeting

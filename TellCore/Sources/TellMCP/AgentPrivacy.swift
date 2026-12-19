@@ -9,7 +9,7 @@ public struct AgentPrivacy: Codable, Sendable, Equatable {
     public var deviceOnly = false
     public var recognition: String { "on_device" }
     public var sync: String { deviceOnly ? "disabled" : "optional_e2ee" }
-    public var agentAccess: String { deviceOnly ? "explicit_excerpts" : "by_permission" }
+    public var agentAccess: String { deviceOnly ? "disabled" : "by_permission" }
 
     public var clips: Set<UUID> = []
     public var hiddenDictations: Set<String> = []
@@ -19,7 +19,7 @@ public struct AgentPrivacy: Codable, Sendable, Equatable {
     public var hiddenClips: Set<UUID>?
     public var appShots: [Int: Double] = [:]
     private var excerpts: [String: Set<String>] = [:]
-    public var excerptMeetings: Set<String> { Set(excerpts.keys) }
+    public var excerptMeetings: Set<String> { [] }
 
     public init() {}
 
@@ -31,7 +31,7 @@ public struct AgentPrivacy: Codable, Sendable, Equatable {
     /// Kein Transkript in der Freigabedatei. Auch eine Korrektur bei gleicher Segment-ID
     /// braucht eine neue Freigabe. Das Journal speichert den Start als ganze UTC-Sekunde.
     private static func digest(_ m: Meeting, _ s: TranscriptSegment) -> String? {
-        guard m.endedAt != nil, m.profile.capabilities.networkAllowlist.isEmpty,
+        guard m.endedAt != nil, AgentShareStore.canShare(m),
               s.t0.isFinite, s.t1.isFinite, s.t0 >= 0, s.t1 >= s.t0 else { return nil }
         let fields = [m.id, m.profile.rawValue, String(floor(m.startedAt.timeIntervalSince1970)),
                       s.id, String(s.t0.bitPattern), String(s.t1.bitPattern), s.text]
@@ -40,8 +40,7 @@ public struct AgentPrivacy: Codable, Sendable, Equatable {
     }
 
     public func permits(_ m: Meeting, _ s: TranscriptSegment) -> Bool {
-        guard let grants = excerpts[m.id], let key = Self.digest(m, s) else { return false }
-        return grants.contains(key)
+        false
     }
 
     public enum Failure: Error { case invalidExcerpt }
@@ -53,7 +52,7 @@ public struct AgentPrivacy: Codable, Sendable, Equatable {
     }
 
     public mutating func grant(_ m: Meeting, _ s: TranscriptSegment) throws {
-        guard m.segment(s.id) == s, let key = Self.digest(m, s) else { throw Failure.invalidExcerpt }
+        guard !deviceOnly, m.segment(s.id) == s, let key = Self.digest(m, s) else { throw Failure.invalidExcerpt }
         excerpts[m.id, default: []].insert(key)
     }
 

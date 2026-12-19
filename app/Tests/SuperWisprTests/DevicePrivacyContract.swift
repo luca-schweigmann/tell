@@ -44,7 +44,10 @@ enum DevicePrivacyContract {
                                                         profile: m.profile, segments: [.init(index: 1, start: 20.125, end: 32, text: text)])])
         let request = #"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"tell_search","arguments":{}}}"#
         for phase in 0...2 {
-            if phase == 1 { try policy.update { try $0.grant(m, m.segments[1]) } }
+            if phase == 1 {
+                do { try policy.update { try $0.grant(m, m.segments[1]) }; return false }
+                catch AgentPrivacy.Failure.invalidExcerpt {}
+            }
             if phase == 2 { try AgentPrivacyStore(home: home).update { $0.revokeExcerpts(m.id) } }
             do {
                 _ = try await store.sync(local: local, remotes: [("relay", transport)], apply: { _ in })
@@ -56,12 +59,8 @@ enum DevicePrivacyContract {
                   let obj = try JSONSerialization.jsonObject(with: Data(reply.utf8)) as? [String: Any],
                   let result = obj["result"] as? [String: Any], result["isError"] as? Bool == false,
                   let data = result["structuredContent"] as? [String: Any],
-                  let hits = data["hits"] as? [[String: Any]], hits.count == (phase == 1 ? 1 : 0) else { return false }
-            if phase == 1 {
-                guard hits[0]["id"] as? String == "meeting/\(m.id)/segment/s02",
-                      hits[0]["at_unix"] as? Double == m.startedAt.timeIntervalSince1970 + 20.125,
-                      hits[0]["text"] as? String == text else { return false }
-            } else if reply.contains(text) { return false }
+                  let hits = data["hits"] as? [[String: Any]], hits.isEmpty,
+                  !reply.contains(text) else { return false }
         }
         return true
     }
