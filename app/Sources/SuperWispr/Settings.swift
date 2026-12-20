@@ -201,9 +201,7 @@ final class Settings: ObservableObject {
         d = defaults
         triggers = TriggerConfig.load(d)
         pasteEnabled = d.object(forKey: "pasteEnabled") as? Bool ?? true
-        // Neustand: Direktes AX-Einfügen aktiv (Text bleibt nicht in der Zwischenablage). Bestehende gespeicherte
-        // Einstellungen (true/false) bleiben unverändert; nur fehlender Schlüssel fällt auf false.
-        keepInClipboard = d.object(forKey: "keepInClipboard") as? Bool ?? false
+        keepInClipboard = d.object(forKey: "keepInClipboard") as? Bool ?? true
         restoreDelayMs = d.object(forKey: "restoreDelayMs") as? Int ?? 150
         contextEnabled = d.object(forKey: "contextEnabled") as? Bool ?? true
         autoLearn = d.object(forKey: "autoLearn") as? Bool ?? true

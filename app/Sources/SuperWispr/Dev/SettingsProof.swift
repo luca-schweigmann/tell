@@ -38,7 +38,7 @@ enum SettingsProof {
         Switch(title: "Verlauf speichern", place: .tab(.general)) { !$0.settings.incognitoMode },
         Switch(title: "Füllwörter weglassen", place: .tab(.dictation)) { _ in CohereConfig.current().mode == .clean },
         Switch(title: "Aus meinen Korrekturen lernen", place: .tab(.dictation)) { $0.settings.autoLearn },
-        Switch(title: "Diktate auch kopieren", place: .tab(.dictation)) { DictationDelivery($0.settings, deviceOnly: false).keepInClipboard },
+        Switch(title: "Diktat in Zwischenablage behalten", place: .tab(.dictation)) { DictationDelivery($0.settings, deviceOnly: false).keepInClipboard },
         Switch(title: "Neue Videos nur auf diesem Mac", place: .tab(.capture)) { _ in ClipOptions().profile.isLocalOnly },
         Switch(title: "Neue Meetings nur auf diesem Mac", place: .tab(.capture)) { $0.meetings.profile.isLocalOnly },
         Switch(title: "Diktate nicht im Meeting mitschreiben", place: .tab(.capture)) { $0.settings.leaveDictationOutOfMeetings },

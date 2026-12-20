@@ -43,6 +43,7 @@ struct AdvancedPage: View {
                             .buttonStyle(TellSecondaryButtonStyle())
                             .accessibilityLabel("\(t.title) öffnen")
                     }
+                    .settingsTarget(.advanced(t))
                 }
             }
         }

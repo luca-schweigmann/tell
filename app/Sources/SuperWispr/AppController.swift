@@ -810,6 +810,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
     /// „Suchen …“ (⌘K): Hauptfenster nach vorne, darüber die Trefferliste
     @objc func openSearchAction(_ sender: Any?) {
+        if SettingsWindowController.handleFind((sender as? NSMenuItem)?.keyEquivalent, in: NSApp.keyWindow) { return }
         openMainWindow()
         state.search.present()
     }
@@ -2321,7 +2322,6 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         pipeline.frontApp = { nil }
         // Secure Input und ausgeschlossene Apps gelten wie beim Diktat (`makePipeline`): ein privater App-Shot speichert
         // weder Text noch WAV. Zugestellt wird er trotzdem über den eigenen T3-Weg (Inkognito heißt: nichts speichern).
-        pipeline.pastePrivately = nil
         pipeline.onStatus = { [weak self] text in if current() { self?.hud.show(.working(text)) } }
         let box = T3SendBox()
         box.words = streamed.map { $0.words.map { .init(text: $0.text, start: $0.t) } } ?? []
@@ -2330,7 +2330,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         // Schon jetzt einsammeln, neben der Spracherkennung: der fertige Text soll nicht noch auf Bilder oder Kontext warten
         let collecting = Task { [drawing = run.result] in await AppShotMessage.collect(await drawing?.value ?? AppShotResult(), graceMs: 600) }
-        pipeline.paste = { text in
+        @MainActor func deliverShot(_ text: String, policy: AppShotDelivery.ClipboardPolicy) async -> PasteResult {
             if protectedShot || self.state.deviceSync.deviceOnly {
                 Paster.copyOnly(text, concealed: true)
                 return .clipboardOnly
@@ -2349,7 +2349,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 let doc = AppShotMessage.document(pkg.annotated, words: words, items: items, only: only, date: Date())
                 return notes.isEmpty ? doc : doc + "\n" + notes.map { "- \($0)" }.joined(separator: "\n") + "\n"
             }
-            let d = AppShotDelivery(pkg, files: files)
+            let d = AppShotDelivery(pkg, files: files, clipboardPolicy: policy)
             switch delivery {
             case .clipboard:
                 if toLastAgent {
@@ -2364,7 +2364,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 let r = await T3Bridge.send(threadID: target.id, message: AppShotMessage.inline(pkg, files: f.urls))
                 box.result = r
                 if r == .ok {
-                    if keepInClipboard { await d.copy() }
+                    if policy == .keep { await d.copy() }
                     return .pasted
                 }
                 await d.copy()   // nie verlieren
@@ -2373,10 +2373,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 let cr = T3Bridge.openInComposer(threadID: target.id, message: pkg.message)
                 box.composer = cr
                 guard cr == .opened else { await d.copy(); return .clipboardOnly }
-                box.attached = await d.attachInT3(keep: keepInClipboard, restoreDelayMs: Paster.restoreDelay(setting: self.settings.restoreDelayMs, app: FrontApp.current()))
+                box.attached = await d.attachInT3(restoreDelayMs: Paster.restoreDelay(setting: self.settings.restoreDelayMs, app: FrontApp.current()))
                 return .pasted
             }
         }
+        AppShotDelivery.wire(&pipeline, keepInClipboard: keepInClipboard, deliver: deliverShot)
         let out = await pipeline.run(samples: samples, req, recognized: streamed.map { ($0.text, $0.tailMs) })
         let finalRecording = await Self.resolvedRecording(req.recording, pipeline: pipeline)
         Task { [weak self] in await self?.refreshASRStatus() }

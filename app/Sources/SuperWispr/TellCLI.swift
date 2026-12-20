@@ -509,7 +509,7 @@ enum TellCLI {
             choiceKey("sound-theme", "Klang der Bestätigungstöne (studio, ceramic, timber)", \.soundTheme),
             boolKey("auto-learn", "Korrekturen still ins Wörterbuch lernen", \.autoLearn),
             boolKey("context-enabled", "Seitenkontext für Schreibweisen nutzen", \.contextEnabled),
-            boolKey("keep-in-clipboard", "Diktate auch kopieren", \.keepInClipboard),
+            boolKey("keep-in-clipboard", "Diktat in Zwischenablage behalten", \.keepInClipboard),
             boolKey("paste-enabled", "Text automatisch einfügen", \.pasteEnabled),
             ConfigKey(name: "restore-delay-ms", kind: .int(0...5000), summary: "Wartezeit, bis das vorher Kopierte zurückkommt",
                       get: { $0.restoreDelayMs }, set: { s, v in s.restoreDelayMs = v as! Int }),

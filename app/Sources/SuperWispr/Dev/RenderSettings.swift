@@ -143,11 +143,11 @@ enum SettingsRenderer {
         return s
     }
 
-    static func settingsWindow(state: AppState, size: CGSize, dark: Bool) -> SnapshotWindow {
+    static func settingsWindow(state: AppState, size: CGSize, dark: Bool, search: SettingsSearch = SettingsSearch()) -> SnapshotWindow {
         let window = SnapshotWindow(contentRect: CGRect(origin: CGPoint(x: -20_000, y: -20_000), size: size),
                                     styleMask: SettingsWindowController.styleMask, backing: .buffered, defer: false)
         window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
-        let view = SettingsRootView(state: state, settings: state.settings)
+        let view = SettingsRootView(state: state, settings: state.settings, search: search)
             .environment(\.displayScale, 2)
         SettingsWindowController.install(view, in: window)
         return window
@@ -174,12 +174,14 @@ enum SettingsRenderer {
     static func scrollSnapshot(of frame: NSView, host: NSView, settings: NSWindow? = nil) -> Data? {
         guard #available(macOS 26, *) else { return png(of: frame) }
         var clips: [NSClipView] = []
+        var searchField: NSSearchField?
         var hasGlass = false
         func collect(_ view: NSView) {
             for child in view.subviews where !child.isHidden && child.alphaValue > 0 {
                 if let scroll = child as? NSScrollView {
                     clips.append(scroll.contentView)
                 } else {
+                    if let field = child as? NSSearchField { searchField = field }
                     if child is NSGlassEffectView { hasGlass = true }
                     collect(child)
                 }
@@ -206,6 +208,7 @@ enum SettingsRenderer {
             frame.bounds.fill(using: settings == nil ? .destinationOver : .copy)
             for clip in clips { draw(clip) }
             if let settings {
+                if let searchField { draw(searchField) }
                 if let titleBar = settings.standardWindowButton(.closeButton)?.superview { draw(titleBar) }
                 for item in settings.toolbar?.items ?? [] {
                     if let view = item.view { draw(view, clear: true) }

@@ -32,21 +32,29 @@ struct GeneralPage: View {
                         }
                         .buttonStyle(TellSecondaryButtonStyle())
                     }
+                    .settingsTarget(.permissions)
                     TellDivider()
                 }
-                LaunchAtLoginRow()
+                VStack(spacing: 0) {
+                    LaunchAtLoginRow()
+                }
+                .settingsTarget(.login)
                 TellDivider()
                 ToggleRow(title: "Töne abspielen", isOn: $settings.soundEffects)
+                    .settingsTarget(.sounds)
                 TellDivider()
                 ToggleRow(title: "Verlauf speichern", subtitle: "Sonst verwirft Tell Text und Ton nach dem Einfügen.",
                           isOn: Binding(get: { !settings.incognitoMode }, set: { settings.incognitoMode = !$0 }))
+                    .settingsTarget(.history)
             }
             TellSection(title: nil) {
                 DeviceSyncRow(sync: sync) { state.deviceSyncPresented = true }
                     .disabled(sync.deviceOnly)
+                    .settingsTarget(.sync)
                 if let updater = state.updater, updater.isAvailable {
                     TellDivider()
                     UpdateRow(updater: updater)
+                        .settingsTarget(.updates)
                 }
             }
             TellSection(title: nil) {
@@ -55,6 +63,7 @@ struct GeneralPage: View {
                     Button("Kaffee spendieren ↗") { NSWorkspace.shared.open(AboutTell.supportURL) }
                         .buttonStyle(TellSecondaryButtonStyle())
                 }
+                .settingsTarget(.support)
             }
         }
         .task {
@@ -110,9 +119,11 @@ struct DictationPage: View {
                                 hint: Self.hint(settings.triggers.primary.mode), state: state) { t in
                     TriggerAssign.assign(t, role: .primary, settings: settings)
                 }
+                .settingsTarget(.dictationKey)
                 TellDivider()
                 TellRow(title: "Mikrofon", subtitle: micSubtitle,
                         subtitleColor: state.inputFellBack ? DS.warning : DS.detail, namedControl: true) { microphone }
+                    .settingsTarget(.microphone)
                 if testsMic {
                     TellDivider()
                     MicLevelRow(meter: state.micMeter, bluetooth: selectedIsBluetooth) { state.onMicTest() }
@@ -126,19 +137,23 @@ struct DictationPage: View {
                         }
                         .labelsHidden().fixedSize()
                     }
+                    .settingsTarget(.language)
                     TellDivider()
                     ToggleRow(title: "Füllwörter weglassen", subtitle: "Ohne „äh“ und doppelte Wörter.",
                               isOn: Binding(get: { settings.cohereMode == .clean }, set: { settings.cohereMode = $0 ? .clean : .verbatim }))
+                        .settingsTarget(.fillers)
                 }
             }
             TellSection(title: nil) {
                 ToggleRow(title: "Aus meinen Korrekturen lernen", isOn: $settings.autoLearn)
+                    .settingsTarget(.learn)
                 TellDivider()
-                ToggleRow(title: "Diktate auch kopieren",
+                ToggleRow(title: "Diktat in Zwischenablage behalten",
                           subtitle: settings.incognitoMode ? "Geht nur, solange „Verlauf speichern“ an ist."
-                              : "Jedes Diktat liegt danach auch in der Zwischenablage.",
+                              : "Jedes Diktat bleibt nach dem Einfügen auch in der Zwischenablage.",
                           isOn: $settings.keepInClipboard)
                     .disabled(settings.incognitoMode)
+                    .settingsTarget(.keepInClipboard)
             }
         }
     }
@@ -234,6 +249,7 @@ struct CapturePage: View {
                                 hint: "Ein Bild deines Fensters mit dem, was du dazu sagst.", state: state,
                                 onRecord: { TriggerAssign.assign($0, role: .t3Quick, settings: settings) },
                                 onClear: { settings.triggers.t3Quick = nil })
+                    .settingsTarget(.shotKey)
                 if settings.triggers.t3Quick != nil {
                     if settings.t3ScreenshotDefault { ScreenCaptureAccessRows(state: state) }
                     TellDivider()
@@ -243,24 +259,29 @@ struct CapturePage: View {
                         }
                         .labelsHidden().fixedSize()
                     }
+                    .settingsTarget(.shotTarget)
                 }
                 TellDivider()
                 TriggerRecorder(label: "Taste für Videos", trigger: settings.triggers.video, state: state,
                                 onRecord: { TriggerAssign.assign($0, role: .video, settings: settings) },
                                 onClear: { settings.triggers.video = nil })
+                    .settingsTarget(.videoKey)
             }
             TellSection(title: nil, footer: "An heißt: kein Abgleich und kein Teilen. KI-Agents sehen keine Meetings oder Videos.") {
                 ToggleRow(title: "Neue Videos nur auf diesem Mac",
                           isOn: Binding(get: { settings.clipsDefaultProfile.isLocalOnly },
                                         set: { settings.clipsDefaultProfile = settings.clipsDefaultProfile.local($0) }))
+                    .settingsTarget(.localVideos)
                 TellDivider()
                 ToggleRow(title: "Neue Meetings nur auf diesem Mac",
                           isOn: Binding(get: { settings.meetingsDefaultProfile.isLocalOnly },
                                         set: { settings.meetingsDefaultProfile = settings.meetingsDefaultProfile.local($0) }))
+                    .settingsTarget(.localMeetings)
                 TellDivider()
                 ToggleRow(title: "Diktate nicht im Meeting mitschreiben",
                           subtitle: "Während eines Diktats bleibt die Meeting-Mikrofonspur für genau diese Länge still.",
                           isOn: $settings.leaveDictationOutOfMeetings)
+                    .settingsTarget(.muteDictation)
             }
         }
     }
@@ -306,6 +327,7 @@ struct AgentsPage: View {
                 ?? (agents.access.enabled ? nil : "Mit KI-Agents sind Programme wie Claude Code, Codex oder Cursor gemeint.")) {
                 ToggleRow(title: Self.title, subtitle: agents.access.enabled ? nil : "Im Moment sieht kein Agent etwas.",
                           isOn: Binding(get: { agents.access.enabled }, set: { agents.setEnabled($0, settings: settings) }))
+                    .settingsTarget(.agents)
             }
             if agents.access.enabled {
                 TellSection(title: "Das dürfen sie lesen", footer: agents.deviceOnly
@@ -315,6 +337,7 @@ struct AgentsPage: View {
                         if area != AgentAccess.Area.allCases.first { TellDivider() }
                         ToggleRow(title: area.title, subtitle: agents.note(area),
                                   isOn: Binding(get: { agents.access[area] == .on }, set: { agents.set(area, on: $0, settings: settings) }))
+                            .settingsTarget(.access(area))
                     }
                 }
                 TellSection(title: nil) {
@@ -329,6 +352,7 @@ struct AgentsPage: View {
                             }
                         }
                     }
+                    .settingsTarget(.connect)
                 }
             }
         }

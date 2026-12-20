@@ -138,8 +138,7 @@ final class ClipboardPathTests: XCTestCase {
                         let name = "\(target), Altwert direkt \(direct), Feld stumm \(silent), \(text.count) Zeichen"
                         let d = Desk(); d.target = target; d.silent = silent
                         let s = d.settings(legacy: direct)
-                        XCTAssertFalse(s.keepInClipboard, "Neustand: Standard aus (direktes Einfügen)")
-                        s.keepInClipboard = true
+                        XCTAssertTrue(s.keepInClipboard, name)
                         await d.dictate(text, s)
                         XCTAssertEqual(d.content, text, name)
                         XCTAssertFalse(d.hidden, name)
@@ -148,7 +147,7 @@ final class ClipboardPathTests: XCTestCase {
 
                         let off = Desk(); off.target = target; off.silent = silent
                         let t = off.settings(legacy: direct)
-                        XCTAssertFalse(t.keepInClipboard, "Neustand: ohne Klick bleibt nichts in der Ablage")
+                        t.keepInClipboard = false
                         await off.dictate(text, t)
                         XCTAssertEqual(off.content, "vorher kopiert", "aus: \(name)")
                         XCTAssertFalse(off.recorded.contains(text), "aus: \(name)")
@@ -216,13 +215,12 @@ final class ClipboardPathTests: XCTestCase {
         }
     }
 
-    /// Neuinstallation: Direktes AX-Einfügen ist der Standard (keepInClipboard aus); bestehende Werte bleiben.
-    func testNewInstallDefaultsToDirectInsertAndKeepsStoredPreference() {
+    func testClipboardDefaultsToOnAndKeepsStoredPreference() {
         let suite = "test.clip-default.\(UUID().uuidString)"
         let d = UserDefaults(suiteName: suite)!
         defer { d.removePersistentDomain(forName: suite) }
         let fresh = Settings(defaults: d)
-        XCTAssertFalse(fresh.keepInClipboard, "Neuinstallation: direktes Einfügen, nicht in der Zwischenablage halten")
+        XCTAssertTrue(fresh.keepInClipboard)
         d.set(true, forKey: "keepInClipboard")
         XCTAssertTrue(Settings(defaults: d).keepInClipboard, "gespeichertes Alt-ja bleibt ja")
         d.set(false, forKey: "keepInClipboard")
@@ -234,6 +232,7 @@ final class ClipboardPathTests: XCTestCase {
             for (name, incognito, secure, excluded) in [("Inkognito", true, false, false), ("Passwortfeld", false, true, false), ("ausgeschlossen", false, false, true)] {
                 let d = Desk(); d.target = target
                 let s = d.settings()
+                XCTAssertTrue(s.keepInClipboard)
                 await d.dictate("Geheim.", s, incognito: incognito, secure: secure, excluded: excluded)
                 XCTAssertEqual(d.content, "vorher kopiert", "\(name) \(target)")
                 XCTAssertFalse(d.recorded.contains("Geheim."), "\(name) \(target)")
@@ -313,6 +312,41 @@ final class ClipboardPathTests: XCTestCase {
         let restored = await restore.value
         XCTAssertFalse(restored)
         XCTAssertEqual(second.text, "neu kopiert")
+    }
+
+    func testPrivateAppShotOverridesKeepAndMarksEveryAttachment() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let files = ["bild.png", "kontext.md"].map { folder.appendingPathComponent($0) }
+        for (incognito, keep, expected) in [(false, true, AppShotDelivery.ClipboardPolicy.keep),
+                                           (false, false, .restore), (true, true, .privateShot), (true, false, .privateShot)] {
+            let board = MemoryClipboard()
+            var pipeline = DictationPipeline(local: PipelineContracts.text("Kommentar"), paste: { _ in .notDelivered }, sendReturn: {})
+            pipeline.speechGate = false
+            AppShotDelivery.wire(&pipeline, keepInClipboard: keep) { text, policy in
+                XCTAssertEqual(policy, expected)
+                let delivery = AppShotDelivery(.init(message: text), files: Task { .init(urls: files) },
+                                               board: board, clipboardPolicy: policy)
+                for urls in [[], files] {
+                    XCTAssertGreaterThanOrEqual(delivery.writeAll(urls), 0)
+                    XCTAssertEqual(board.hostOnly, incognito)
+                    XCTAssertEqual(board.text, text)
+                    let items = board.pasteboardItems ?? []
+                    XCTAssertEqual(items.count, max(1, urls.count))
+                    XCTAssertEqual(items.compactMap { $0.string(forType: .fileURL) }, urls.map(\.absoluteString))
+                    for item in items {
+                        XCTAssertEqual(item.types.contains(Paster.transientType), incognito)
+                        XCTAssertEqual(item.types.contains(Paster.concealedType), incognito)
+                    }
+                }
+                return .pasted
+            }
+            let request = DictationRequest(mode: .chat, app: nil, ctx: .init(), terms: [], rawMode: true,
+                                           rewrite: false, boostTerms: [], sendEnter: false, incognito: incognito)
+            let out = await pipeline.run(samples: [Int16](repeating: 0, count: 16_000), request)
+            XCTAssertEqual(out.privacy != nil, incognito)
+            XCTAssertEqual(out.kind, .pasted(.pasted))
+            XCTAssertEqual(board.text, "Kommentar")
+        }
     }
 
     /// Bild und App-Shot bleiben auf diesem Mac (kein Universal Clipboard), auch der reine Text-Rückfall.

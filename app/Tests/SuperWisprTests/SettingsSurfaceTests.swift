@@ -1,4 +1,5 @@
-import Foundation
+import AppKit
+import TellMCP
 import TellCore
 import XCTest
 @testable import SuperWispr
@@ -6,6 +7,66 @@ import XCTest
 /// Liest die offscreen gezeichnete Oberfläche (Bedienungshilfen und sichtbarer Text) aus einem eigenen Prozess.
 @MainActor
 final class SettingsSurfaceTests: XCTestCase {
+    private final class Sheet: NSWindow {
+        weak var owner: NSWindow?
+        override var sheetParent: NSWindow? { owner }
+    }
+
+    func testFindRefocusesSettingsButLeavesSheetsAndGlobalSearchAlone() throws {
+        _ = NSApplication.shared
+        let state = AppState()
+        state.persistsSettingsTab = false
+        let controller = SettingsWindowController(state: state)
+        let window = try XCTUnwrap(controller.window)
+        let search = controller.search
+        let sheet = Sheet()
+        sheet.owner = window
+        XCTAssertTrue(SettingsWindowController.handleFind("f", in: sheet))
+        XCTAssertFalse(search.isPresented)
+        XCTAssertFalse(SettingsWindowController.handleFind("k", in: sheet))
+        XCTAssertFalse(SettingsWindowController.handleFind("k", in: window))
+        XCTAssertFalse(SettingsWindowController.handleFind("f", in: nil))
+
+        search.query = "Töne"
+        XCTAssertTrue(SettingsWindowController.handleFind("f", in: window))
+        XCTAssertTrue(search.isPresented)
+        window.contentView?.layoutSubtreeIfNeeded()
+        _ = window.makeFirstResponder(nil)
+        XCTAssertTrue(SettingsWindowController.handleFind("f", in: window))
+        let editor = try XCTUnwrap(window.firstResponder as? NSTextView)
+        XCTAssertEqual(editor.string, "Töne")
+        XCTAssertEqual(editor.selectedRange(), NSRange(location: 0, length: 4))
+        editor.setSelectedRange(NSRange(location: 2, length: 0))
+        XCTAssertTrue(SettingsWindowController.handleFind("f", in: window))
+        XCTAssertEqual(editor.selectedRange(), NSRange(location: 0, length: 4))
+        search.highlight = .sounds
+        XCTAssertFalse(controller.windowShouldClose(window))
+        XCTAssertFalse(search.isPresented)
+        XCTAssertTrue(search.query.isEmpty)
+        XCTAssertNil(search.highlight)
+    }
+
+    func testSettingsReloadAgentAccessBeforeVisitingAgents() throws {
+        _ = NSApplication.shared
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let old = ProcessInfo.processInfo.environment["SUPERWISPR_HOME"]
+        setenv("SUPERWISPR_HOME", home.path, 1)
+        defer {
+            if let old { setenv("SUPERWISPR_HOME", old, 1) } else { unsetenv("SUPERWISPR_HOME") }
+            try? FileManager.default.removeItem(at: home)
+        }
+        let state = AppState()
+        state.persistsSettingsTab = false
+        let controller = SettingsWindowController(state: state)
+        let root = SettingsRootView(state: state, settings: state.settings, search: controller.search)
+        for enabled in [true, false] {
+            try AgentAccessStore().update { $0.enabled = enabled }
+            controller.prepareToShow(tab: .general)
+            controller.search.query = "Agent verbinden"
+            XCTAssertEqual(root.matches.contains { $0.id == .connect }, enabled)
+        }
+    }
+
     private func surfaces() throws -> [String: [SurfaceProbe.Node]] {
         let home = FileManager.default.temporaryDirectory.appendingPathComponent("tell-surface-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
@@ -43,7 +104,7 @@ final class SettingsSurfaceTests: XCTestCase {
         let expected: [String: [String]] = [
             "Allgemein": ["Beim Anmelden starten", "Töne abspielen", "Verlauf speichern", "Mit iPhone und anderen Geräten abgleichen",
                           "Tell unterstützen", "Kaffee spendieren ↗"],
-            "Diktieren": ["Taste zum Diktieren", "Mikrofon", "Aus meinen Korrekturen lernen", "Diktate auch kopieren"],
+            "Diktieren": ["Taste zum Diktieren", "Mikrofon", "Aus meinen Korrekturen lernen", "Diktat in Zwischenablage behalten"],
             "Aufnehmen": ["Taste für App-Shots", "App-Shot geht an", "Taste für Videos", "Neue Videos nur auf diesem Mac", "Neue Meetings nur auf diesem Mac"],
             "KI-Agents": ["KI-Agents dürfen Tell lesen", "Diktate", "Meetings", "App-Shots und Videos", "Wörter", "Agent verbinden"],
             "Erweitert": AdvancedTopic.allCases.map(\.title),
@@ -58,6 +119,7 @@ final class SettingsSurfaceTests: XCTestCase {
                 visible.contains { $0.range(of: label, options: .diacriticInsensitive) != nil }
             }, "\(tab.title): Seiteninhalt fehlt im Fensterabzug")
             let page = try XCTUnwrap(nodes[key]).filter { $0.role != "OCR" }
+            XCTAssertTrue(page.contains { $0.role == "AXTextField" && $0.text.contains("Suchen") }, tab.title)
             let sidebar = page.filter { $0.role == "AXStaticText" && titles.contains($0.text) }
             XCTAssertEqual(sidebar.map(\.text), titles, tab.title)
             XCTAssertFalse(page.contains { $0.text == "Problem oder Idee melden" })
@@ -71,6 +133,10 @@ final class SettingsSurfaceTests: XCTestCase {
             }
             XCTAssertFalse(lines.contains { $0.contains("T3 Code") || $0.hasPrefix("Aus:") || $0.contains("0 MB extra") }, "\(tab.title): interner Name")
         }
+        XCTAssertTrue(nodes["settings-search"]?.contains {
+            $0.role == "AXButton" && $0.text.contains("Diktat in Zwischenablage behalten") && $0.text.contains("Diktieren")
+        } == true)
+        XCTAssertTrue(texts("settings-empty").contains { $0.contains("Keine passende Einstellung gefunden") })
         let sheets: [AdvancedTopic: [String]] = [
             .keys: ["So reagiert die Taste", "Zweite Taste", "Taste zum Absenden", "Mit Umschalttaste stoppen sendet ab", "Eingabetaste beim Diktieren sendet ab"],
             .recognition: ["Modell", "Text glätten", "Text neben dem Cursor beachten", "AirPods-Ton schützen"],
@@ -107,7 +173,7 @@ final class SettingsSurfaceTests: XCTestCase {
             let rows = (nodes["settings-\(tab.rawValue)"] ?? []).filter { $0.role == "AXCheckBox" || $0.role == "AXSwitch" }
             XCTAssertLessThanOrEqual(rows.count, 6, tab.title)
         }
-        XCTAssertEqual(nodes.filter { k, _ in k.hasPrefix("settings-") }.values.joined().filter { $0.role != "OCR" && $0.text.contains("kopieren") && $0.role == "AXCheckBox" }.count, 1)
+        XCTAssertEqual(nodes.filter { k, _ in k.hasPrefix("settings-") }.values.joined().filter { $0.role != "OCR" && $0.text.contains("Diktat in Zwischenablage behalten") && $0.role == "AXCheckBox" }.count, 1)
     }
 
     func testVoiceOverAnnouncesOutcome() {

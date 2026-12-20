@@ -134,7 +134,6 @@ enum MainMenu {
         edit.addItem(withTitle: "Einsetzen", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
         edit.addItem(withTitle: "Alles auswählen", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
         edit.addItem(.separator())
-        // ⌘F ist dieselbe Suche wie ⌘K: eine Textsuche im Fenster hat Tell nirgends, der Eintrag war immer grau
         let find = edit.addItem(withTitle: "Suchen …", action: openSearch, keyEquivalent: "f")
         find.target = target
         editItem.submenu = edit

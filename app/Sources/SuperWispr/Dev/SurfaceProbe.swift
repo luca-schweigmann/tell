@@ -70,6 +70,10 @@ enum SurfaceProbe {
                     o.perform(NSSelectorFromString("accessibilityAttributeValue:"), with: $0.rawValue)?.takeUnretainedValue() as? String
                 }.filter { !$0.isEmpty }
             }
+            if parts.isEmpty, get(o, "accessibilitySubrole") as? String == "AXSearchField",
+               let prompt = get(o, "accessibilityPlaceholderValue") as? String {
+                parts = [prompt]
+            }
             out.append(Node(role: role, text: parts.joined(separator: " | "), help: get(o, "accessibilityHelp") as? String ?? "",
                             actions: (get(o, "accessibilityCustomActions") as? [NSAccessibilityCustomAction] ?? []).map(\.name)))
             var kids = (get(o, "accessibilityChildren") as? [Any]) ?? []
@@ -115,6 +119,14 @@ enum SurfaceProbe {
             out["settings-advanced-\(topic.rawValue)"] = surface(AdvancedSheet(topic: topic, state: st, settings: st.settings) {},
                                                                  size: CGSize(width: DS.Clip.sheetWidth, height: 1_000))
         }
+        let settingsSearch = SettingsSearch()
+        settingsSearch.query = "clipboard"
+        let window = SettingsRenderer.settingsWindow(state: SettingsRenderer.sampleState(), size: SettingsWindowController.minSize,
+                                                     dark: true, search: settingsSearch)
+        out["settings-search"] = nodes(in: window) { SettingsRenderer.settingsImage(window) }
+        settingsSearch.query = "xxxzzz"
+        out["settings-empty"] = nodes(in: window) { SettingsRenderer.settingsImage(window) }
+        window.close()
         let search = SettingsRenderer.sampleState()
         SettingsRenderer.searchSetup(query: "budget")(search)
         out["cmdk"] = surface(CommandSearchPanel(model: search.search), size: CGSize(width: 600, height: 520), dark: true)

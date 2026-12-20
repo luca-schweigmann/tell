@@ -55,14 +55,14 @@ final class SidebarIconContrastTests: XCTestCase {
                 let rep = try XCTUnwrap(NSBitmapImageRep(data: Data(contentsOf: url)), url.lastPathComponent)
                 XCTAssertEqual(rep.pixelsWide, 1560)
                 XCTAssertEqual(rep.pixelsHigh, 1160)
-                // Das native Zeilenraster hängt vom verlinkten SDK ab. Rechts vom Text
-                // zeigt die Auswahl ihre volle Höhe, auf dem Test-Mac 56 bzw. 64 Pixel.
-                let background = Self.luminance(rep, x: 290, y: 510)
-                let highlight = (96..<440).filter { abs(Self.luminance(rep, x: 290, y: $0) - background) > 0.04 }
+                // Unter dem Suchfeld startet die Liste bei 2× je nach SDK bei y = 160 oder 196.
+                let background = Self.luminance(rep, x: 290, y: 560)
+                let highlight = (160..<530).filter { abs(Self.luminance(rep, x: 290, y: $0) - background) > 0.04 }
                 XCTAssertTrue((52...68).contains(highlight.count), url.lastPathComponent)
-                XCTAssertEqual(highlight.first, 104 + selectedIndex * highlight.count, url.lastPathComponent)
+                let firstRow = highlight.count == 64 ? 196 : 160
+                XCTAssertEqual(highlight.first, firstRow + selectedIndex * highlight.count, url.lastPathComponent)
                 for (index, tab) in SettingsTab.allCases.enumerated() {
-                    let value = Self.contrast(rep, rowTop: 104 + highlight.count * index, dark: dark)
+                    let value = Self.contrast(rep, rowTop: firstRow + highlight.count * index, dark: dark)
                     XCTAssertGreaterThan(value, Self.minContrast, "\(url.lastPathComponent): Symbol „\(tab.title)“ hat Kontrast \(value)")
                 }
             }

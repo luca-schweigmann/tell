@@ -10,10 +10,21 @@ final class AppShotDelivery {
     private(set) var package: AppShotPackage
     let files: Task<Files, Never>
     private let board: any Clipboard
+    private let clipboardPolicy: ClipboardPolicy
     /// Nach dem Einfügen im Eingabefeld gesehen. nil = das Feld lässt sich nicht lesen
     private(set) var seen: Bool?
 
-    init(_ package: AppShotPackage, files: Task<Files, Never>, board: any Clipboard = NSPasteboard.general) {
+    enum ClipboardPolicy { case keep, restore, privateShot }
+
+    static func wire(_ pipeline: inout DictationPipeline, keepInClipboard: Bool,
+                     deliver: @escaping @MainActor (String, ClipboardPolicy) async -> PasteResult) {
+        pipeline.paste = { await deliver($0, keepInClipboard ? .keep : .restore) }
+        pipeline.pastePrivately = { await deliver($0, .privateShot) }
+    }
+
+    init(_ package: AppShotPackage, files: Task<Files, Never>, board: any Clipboard = NSPasteboard.general,
+         clipboardPolicy: ClipboardPolicy = .keep) {
+        self.clipboardPolicy = clipboardPolicy
         self.package = package; self.files = files; self.board = board
     }
 
@@ -83,7 +94,9 @@ final class AppShotDelivery {
 
     /// Text und Dateien so in die Zwischenablage, dass jedes Ziel das Beste daraus nimmt
     @discardableResult
-    func writeAll(_ urls: [URL]) -> Int { Paster.writeFiles(text: package.message, files: urls, to: board) }
+    func writeAll(_ urls: [URL]) -> Int {
+        Paster.writeFiles(text: package.message, files: urls, to: board, transient: clipboardPolicy == .privateShot)
+    }
 
     /// Ohne Agent: Text sofort, Bilder nachreichen, solange die Zwischenablage noch uns gehört.
     func copy(graceMs: Double = 300) async {
@@ -91,7 +104,7 @@ final class AppShotDelivery {
         if case .done(let f) = await LocalSTT.withBudget(ms: graceMs, { [files] in await files.value }) {
             ours = writeAll(f.urls)
         } else {
-            ours = Paster.write(package.message, to: board, transient: false)
+            ours = writeAll([])
             let f = await files.value
             guard board.changeCount == ours else { return }
             ours = writeAll(f.urls)
@@ -165,7 +178,7 @@ final class AppShotDelivery {
     }
 
     /// Composer-Modus: T3 Code hat den Text über den Link schon, es fehlen nur die Dateien
-    func attachInT3(keep: Bool, restoreDelayMs: Int) async -> Bool {
+    func attachInT3(restoreDelayMs: Int) async -> Bool {
         let f = await files.value
         guard !f.urls.isEmpty, Paster.accessibilityTrusted else { return false }
         let probe = String(package.message.prefix(40)), end = Date().addingTimeInterval(1.5)
@@ -181,7 +194,7 @@ final class AppShotDelivery {
         let ours = writeAll(f.urls)
         guard ours >= 0, board.changeCount == ours, NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return false }
         Paster.sendCommandV()
-        if keep { AppShotPaste.shared.arm(self, count: ours) }
+        if clipboardPolicy == .keep { AppShotPaste.shared.arm(self, count: ours) }
         else { Paster.scheduleRestore(snap, to: board, ours: ours, delayMs: restoreDelayMs) }
         return true
     }

@@ -231,8 +231,8 @@ enum Paster {
     /// App-Shot mit beliebig vielen Dateien. Chromium-Apps nehmen davon die Dateien, Klartextfelder den Text und native
     /// Rich-Text-Felder (Mail, Notizen) über RTFD beides in einem ⌘V.
     @discardableResult
-    static func writeFiles(text: String, files: [URL], to pb: any Clipboard) -> Int {
-        guard let first = files.first else { return write(text, to: pb, transient: false) }
+    static func writeFiles(text: String, files: [URL], to pb: any Clipboard, transient: Bool = false) -> Int {
+        guard let first = files.first else { return write(text, to: pb, transient: transient) }
         let items = files.map { url -> NSPasteboardItem in
             let i = NSPasteboardItem()
             i.setString(url.absoluteString, forType: .fileURL)
@@ -245,7 +245,13 @@ enum Paster {
             // Bis 40 MB: vorbereitet wird nebenher, geliefert erst, wenn ein Ziel es verlangt
             items[0].setDataProvider(AppShotRTFD(text: text, images: images), forTypes: [.rtfd])
         }
-        let count = pb.clearContents()
+        if transient {
+            for item in items {
+                guard item.setData(Data(), forType: transientType),
+                      item.setData(Data(), forType: concealedType) else { return -1 }
+            }
+        }
+        let count = transient ? pb.prepareForNewContents(with: .currentHostOnly) : pb.clearContents()
         return pb.writeObjects(items) && pb.changeCount == count ? count : -1
     }
 
