@@ -1,10 +1,21 @@
 #if compiler(>=6.2)
 import Foundation
+import CryptoKit
+import os
 import TellCore
 import TellMeetings
 import TellMCP
 import Testing
 @testable import SuperWispr
+
+private final class RefreshKeys: JournalKeyStore {
+    let storage = InMemoryJournalKey()
+    let reads = OSAllocatedUnfairLock(initialState: [Bool]())
+    func key() -> SymmetricKey? {
+        reads.withLock { $0.append(Thread.isMainThread) }
+        return storage.key()
+    }
+}
 
 struct MeetingDurabilityTests {
     // Eigener Prozess je Fall, damit SUPERWISPR_HOME und Webhooks nur im Test umgestellt werden.
@@ -82,6 +93,58 @@ struct MeetingDurabilityTests {
         c.showList()
         c.newMeetingOrDraft()
         #expect(c.notes.isEmpty && c.meeting?.title == "")
+    }
+
+    @MainActor @Test func liveWritebackPreservesHumanNotesAndOpensEvidence() async throws {
+        let suite = "tell.meeting.\(UUID().uuidString)"
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+        defer {
+            UserDefaults.standard.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: root)
+        }
+        let c = MeetingsController(defaults: try #require(UserDefaults(suiteName: suite)))
+        let keys = RefreshKeys()
+        c.archiveStore = MeetingArchive(dir: root.appendingPathComponent("meetings"), keys: keys)
+        c.meetingDatabase = MeetingDatabase(directory: root)
+        c.agentShares = AgentShareStore(url: c.archiveStore.dir.appendingPathComponent("agent-shares.json"))
+        var events: [WebhookEvent] = []
+        c.emitMeeting = { _, event in events.append(event) }
+        var m = SyntheticMeeting.make(profile: .privat)
+        m.title = "Quarterly workshop"
+        try #require(c.archiveStore.save(m))
+        c.open(m)
+        let ref = try #require(m.segments.first?.id)
+        _ = try c.archiveStore.editStandard(m.id) { current in
+            var next = try #require(current)
+            next.agentNotes = [AgentNote(id: "brief", agentId: "Ben", templateId: nil, title: "Plan",
+                                         markdown: "Summary", segmentRefs: [ref], updatedAt: Date())]
+            return next
+        }
+        let reads = keys.reads
+        reads.withLock { $0 = [] }
+        for _ in 0..<10 { c.refreshWriteback() }
+        for _ in 0..<100 where c.archive.isEmpty {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(reads.withLock { $0 } == [false])
+        let link = try #require(c.meeting?.agentNotes.first?.segmentRefs.first)
+        c.reveal(link)
+        #expect(c.drawer == .transcript && c.focusedSegment == ref)
+        _ = try c.archiveStore.editStandard(m.id) { current in
+            var next = try #require(current)
+            next.title = "Agent"
+            next.attendees = [Attendee(name: "Agent")]
+            next.tags = ["Agent"]
+            return next
+        }
+        c.setAttendees([Attendee(name: "Sam")])
+        c.setTitle("User")
+        c.setOrganization(folders: "Team, team", tags: "Q1, Q1")
+        let saved = try #require(c.archiveStore.meeting(m.id))
+        #expect(saved.title == "User" && saved.attendees.map(\.name) == [m.owner.name, "Sam"])
+        #expect(saved.folders == ["Team"] && saved.tags == ["Q1"])
+        #expect(saved.notes == m.notes && saved.segments == m.segments && saved.agentNotes.count == 1)
+        #expect(events == [.meetingUpdated])
     }
 
     @Test func disk() async throws {
@@ -209,7 +272,7 @@ struct MeetingDurabilityTests {
                     try #require(controller.problem == nil && !controller.retrySave())
                 }
                 try #require(controller.archiveStore.meeting(id) == nil && controller.meeting == nil)
-                try #require(events == [.meetingStarted])
+                try #require(events == [.meetingCreated, .meetingStarted])
                 return
             }
             if scenario == .hungRecognizer {
@@ -224,14 +287,14 @@ struct MeetingDurabilityTests {
                 try #require(await controller.prepareForTermination())
             }
             try #require(!controller.finishing && controller.isFinished)
-            try #require(events == [.meetingStarted, .meetingCompleted, .meetingFailed])
+            try #require(events == [.meetingCreated, .meetingStarted, .meetingCompleted, .meetingFailed])
             let saved = try #require(controller.archiveStore.meeting(id))
             try #require(saved.markers.contains(where: MeetingAudioRecovery.isOpenGap))
             release.finish()
             await stop.value
             let final = try #require(controller.archiveStore.meeting(id))
             try #require(final.endedAt == saved.endedAt && final.segments.isEmpty)
-            try #require(events == [.meetingStarted, .meetingCompleted, .meetingFailed])
+            try #require(events == [.meetingCreated, .meetingStarted, .meetingCompleted, .meetingFailed])
             return
         }
         if scenario == .finalWriteFailed {
@@ -244,13 +307,13 @@ struct MeetingDurabilityTests {
             try #require(controller.saveFailed && archive.meeting(id)?.endedAt == nil)
             try #require(controller.problem == "Meeting nicht gesichert. Bitte erneut sichern.")
             try #require(controller.tab != .enhanced)
-            try #require(events == [.meetingStarted])
+            try #require(events == [.meetingCreated, .meetingStarted])
             controller.archiveStore = archive
             try #require(controller.retrySave())
             try #require(controller.problem == nil && controller.tab == .enhanced)
             try #require(controller.archive.first(where: { $0.id == id })?.resultNotice?.phase == .ready)
             try #require(controller.retrySave())
-            try #require(events == [.meetingStarted, .meetingCompleted, .transcriptReady])
+            try #require(events == [.meetingCreated, .meetingStarted, .meetingCompleted, .transcriptReady])
             return
         }
         if scenario == .frozenTap {
@@ -271,7 +334,7 @@ struct MeetingDurabilityTests {
             try #require(saved.markers.filter { $0.kind == .gap }.map(\.t) == [4])
             try #require(controller.meta.warns && controller.meta.status?.hasPrefix("Systemton fehlt ab 00:04") == true)
             try #require(controller.audioSummary.end == 8)
-            try #require(events == [.meetingStarted, .meetingCompleted, .meetingFailed])
+            try #require(events == [.meetingCreated, .meetingStarted, .meetingCompleted, .meetingFailed])
             return
         }
         if scenario != .noFrames {

@@ -1,4 +1,5 @@
 import SwiftUI
+import TellShared
 import UIKit
 
 private enum HistoryLayout {
@@ -14,6 +15,7 @@ struct TellVerlaufView: View {
     @Environment(\.openURL) private var openURL
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    @AppStorage(MobileProfiles.selectionKey, store: TellAppGroup.defaults) private var selectedProfile = ""
     @Bindable var dictation: DictationController
     @Bindable var companion: TellCompanionStore
     var setupMonitor: KeyboardSetupMonitor
@@ -54,6 +56,25 @@ struct TellVerlaufView: View {
                         status
                             .listRowInsets(EdgeInsets())
                             .listRowBackground(HexTheme.bgBase)
+                    }
+                }
+
+                if !companion.sync.profiles.isEmpty {
+                    Section {
+                        let choices = TellProfileChoice.all(companion.sync.profiles)
+                        SettingsMenuRow(
+                            icon: "person.crop.circle",
+                            title: String(localized: "Dictation profile"),
+                            items: choices,
+                            selected: TellProfileChoice.selected(selectedProfile, in: choices),
+                            label: \.name
+                        ) { selectedProfile = $0.id }
+                        // A dictation keeps the profile it started with: switch between dictations only.
+                        .disabled(stageMode == .recording || stageMode == .transcribing)
+                        .accessibilityIdentifier("tell.profile")
+                        .onChange(of: selectedProfile) { _, _ in dictation.followDictationLanguageSetting() }
+                        .listRowInsets(EdgeInsets())
+                        .listRowBackground(HexTheme.bgBase)
                     }
                 }
 
@@ -707,7 +728,7 @@ private struct HistoryRecordingEdge: ViewModifier {
 }
 
 @available(iOS 26, *)
-private struct HistoryRecorder: View {
+struct HistoryRecorder: View {
     let dictation: DictationController
     @Environment(\.dynamicTypeSize) private var size
     @Environment(\.accessibilityReduceMotion) private var still
@@ -750,10 +771,10 @@ private struct HistoryRecorder: View {
                 GlassEffectContainer(spacing: 8) {
                     HStack(spacing: 10) {
                         HStack(spacing: 8) {
-                            Button { dictation.cancelCurrentJob() } label: {
+                            CancelDictationButton(confirmation: dictation.cancelConfirmation, action: dictation.cancelTapped) {
                                 Image(systemName: "xmark").frame(width: 44, height: 44)
                                     .contentShape(Rectangle())
-                            }.accessibilityLabel("Cancel").buttonStyle(.plain)
+                            }
                             .opacity(releasing ? 0 : 1)
                             // Always a living sign of the recording, at large text too: the voice keeps 56 pt.
                             TellVoiceRibbon(phase: releasing ? .released : .live,
@@ -916,8 +937,9 @@ struct TellVerlaufStageBar: View {
         let showPermission = mode == .permission
         let idleWidth: CGFloat = (dictation.phase == .modelRequired || mode == .failed) ? stageSetupWidth : stageIdleWidth
 
+        let cancelWidth = dictation.cancelConfirmation.isArmed ? CancelConfirmation.promptWidth : stageCancelWidth
         let leadInset: Float = showRecordingControls
-            ? Float(Self.stageInset + stageCancelWidth + TellRecordingCapsule.waveGap)
+            ? Float(Self.stageInset + cancelWidth + TellRecordingCapsule.waveGap)
             : 0.0
         let trailInset: Float = if showRecordingControls {
             Float(Self.stageInset + stageDoneWidth + TellRecordingCapsule.waveGap)
@@ -944,11 +966,11 @@ struct TellVerlaufStageBar: View {
             .allowsHitTesting(false)
 
             HStack(spacing: 10) {
-                Button {
+                CancelDictationButton(confirmation: dictation.cancelConfirmation) {
                     withAnimation(HexMotion.stageAnimation(reduceMotion: reduceMotion)) {
-                        dictation.cancelCurrentJob()
+                        dictation.cancelTapped()
                     }
-                } label: {
+                } icon: {
                     Image(systemName: "xmark")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(HexTheme.textMuted)
@@ -957,8 +979,6 @@ struct TellVerlaufStageBar: View {
                         .frame(minWidth: 44, minHeight: stageWellHeight, alignment: .leading)
                         .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Cancel")
                 .hexControlReveal(
                     showRecordingControls,
                     reduceMotion: reduceMotion,
@@ -1154,5 +1174,23 @@ struct TellVerlaufDetailView: View {
                 if fixed != current.text, !companion.correctHistoryText(current, to: fixed) { fixFailed = true }
             }
         }
+    }
+}
+
+/// One row of History's profile menu: the default profile (`id` empty) or a profile from the Mac.
+struct TellProfileChoice: Hashable {
+    let id: String
+    let name: String
+
+    /// The default profile first, named as the keyboard's menu names it, then the Mac's profiles.
+    static func all(_ profiles: [DictationProfile]) -> [TellProfileChoice] {
+        [TellProfileChoice(id: "", name: String(localized: "Default profile"))]
+            + profiles.map { TellProfileChoice(id: $0.id.uuidString, name: $0.name) }
+    }
+
+    /// A selection whose profile the Mac deleted or renamed away shows as the default profile,
+    /// the one dictation then uses (`MobileProfiles.active`), never as an empty menu.
+    static func selected(_ id: String, in choices: [TellProfileChoice]) -> TellProfileChoice {
+        choices.first { $0.id == id } ?? choices[0]
     }
 }

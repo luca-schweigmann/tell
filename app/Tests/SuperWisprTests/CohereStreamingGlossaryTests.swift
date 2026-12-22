@@ -18,6 +18,21 @@ final class CohereStreamingGlossaryTests: XCTestCase {
         }
     }
 
+    func testEmptyCohereChunkIsAllowedOnlyForFileImport() async throws {
+        let stt = LocalSTT()
+        await stt.configure(engine: { CohereConfig(engine: .cohereNano) }, cohere: NoOpCohere())
+        let pcm = StreamingContracts.speech(seconds: 2, pauses: [(0, 0.5)])
+        var profile = DictationProfile(name: "Cohere")
+        profile.sttEngine = .cohere
+        do {
+            _ = try await stt.recognizeProfile(pcm, profile: profile, terms: [])
+            XCTFail("Leeres Live-Diktat wurde als Erfolg behandelt")
+        } catch LocalSTT.STTError.notReady {}
+        let chunk = try await stt.recognizeProfile(pcm, profile: profile, terms: [], fileChunk: true)
+        XCTAssertEqual(chunk.text, "")
+        XCTAssertNil(chunk.gated)
+    }
+
     func testCohereStreamsWithActiveGlossaryWhileParakeetBoostAndRewriteStayWholeClip() async {
         XCTAssertTrue(LocalSTT.allowsStreaming(rewrite: false, boostTerms: ["Nordwind"], engine: .cohereNano))
         XCTAssertTrue(LocalSTT.allowsStreaming(rewrite: false, boostTerms: [], engine: .cohereNano))

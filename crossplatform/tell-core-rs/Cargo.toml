@@ -1,6 +1,6 @@
 [package]
 name = "tell-core"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2021"
 description = "Plattformübergreifender Kern von Tell (Nachbearbeitung, Glossar/Snippets, SafeRecorder, Agent-CLI) für Linux und Windows"
 publish = false
@@ -28,6 +28,7 @@ thiserror = "2"
 fancy-regex = "0.16"
 regex = "1"
 sha2 = "0.10"
+subtle = "2.6"
 sherpa-onnx = { version = "2.0.3", optional = true }
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic"], optional = true }
 rustfft = { version = "6", optional = true }

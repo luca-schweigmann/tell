@@ -99,6 +99,14 @@ impl Pairing {
         Ok(Self { key, relay })
     }
 
+    /// New words on the same relay.
+    pub fn renew(&self) -> Result<Self> {
+        Ok(Self {
+            key: Key(Zeroizing::new(random()?)),
+            relay: self.relay.clone(),
+        })
+    }
+
     pub fn relay(&self) -> &str {
         self.relay
             .as_ref()
@@ -127,6 +135,12 @@ impl Pairing {
 // Kept out of Debug, serde and every transport request.
 pub(super) struct Key(Zeroizing<[u8; 16]>);
 impl Key {
+    /// Vaults next to the main one have their own root, so that peers which
+    /// only know the main vault never meet their records.
+    pub fn side(&self, vault: &str) -> Self {
+        Self(self.derive(vault))
+    }
+
     fn from_phrase(phrase: &str) -> Result<Self> {
         let normalized = Zeroizing::new(
             phrase

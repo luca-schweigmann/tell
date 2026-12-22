@@ -3,7 +3,8 @@ import TellMCP
 import TellMeetings
 
 enum SettingsTarget: Hashable {
-    case permissions, login, sounds, history, sync, updates, support
+    case permissions, login, sounds, history, sync, dictationSync, updates, support
+    case profiles, profileSync, fileTranscription
     case dictationKey, microphone, language, fillers, learn, keepInClipboard
     case shotKey, shotTarget, videoKey, localVideos, localMeetings, muteDictation
     case agents, access(AgentAccess.Area), connect
@@ -11,12 +12,18 @@ enum SettingsTarget: Hashable {
 
     var tab: SettingsTab {
         switch self {
-        case .permissions, .login, .sounds, .history, .sync, .updates, .support: .general
+        case .permissions, .login, .sounds, .history, .sync, .dictationSync, .updates, .support: .general
+        case .profiles, .profileSync, .fileTranscription: .dictation
         case .dictationKey, .microphone, .language, .fillers, .learn, .keepInClipboard: .dictation
         case .shotKey, .shotTarget, .videoKey, .localVideos, .localMeetings, .muteDictation: .capture
         case .agents, .access, .connect: .agents
         case .advanced: .advanced
         }
+    }
+
+    /// Zeile, die nach dem Sprung leuchtet. Der Diktat-Abgleich steht im Sync-Fenster hinter der Sync-Zeile.
+    var anchor: SettingsTarget {
+        self == .dictationSync ? .sync : self
     }
 }
 
@@ -27,6 +34,8 @@ struct SettingsSearchIndex {
         let summary: String
         private let heading: String
         private let terms: String
+        /// Ganze Wörter, damit „CLI“ den Terminal-Befehl vor „Clipboard“ findet
+        private let tokens: Set<String>
 
         init(_ id: SettingsTarget, _ title: String, _ summary: String, _ aliases: String = "") {
             self.id = id
@@ -34,7 +43,10 @@ struct SettingsSearchIndex {
             self.summary = summary
             heading = MeetingSearch.fold(title)
             terms = MeetingSearch.fold([title, aliases, summary, id.tab.title].joined(separator: " "))
+            tokens = Set(CommandSearchIndex.terms(terms))
         }
+
+        func namesWholeWords(_ words: [String]) -> Bool { words.allSatisfy(tokens.contains) }
 
         func score(_ words: [String]) -> Int? {
             guard words.allSatisfy(terms.contains) else { return nil }
@@ -50,9 +62,17 @@ struct SettingsSearchIndex {
         Hit(.login, "Beim Anmelden starten", "Tell automatisch öffnen", "Autostart Anmeldeobjekte Login"),
         Hit(.sounds, "Töne abspielen", "Start und Stopp hören", "Sound Bestätigungstöne Toene"),
         Hit(.history, "Verlauf speichern", "Für Inkognito ausschalten", "Diktate Historie Text Ton löschen"),
-        Hit(.sync, "Mit iPhone und anderen Geräten abgleichen", "Geräte verbinden und verwalten", "Sync synchronisieren Abgleich"),
+        Hit(.sync, "Mit iPhone und anderen Geräten abgleichen", "Geräte verbinden und verwalten", "Sync synchronisieren Abgleich Geräte-Sync Handy Laptop"),
+        Hit(.dictationSync, "Diktate zwischen iPhone und Mac abgleichen", "Text vom Handy für Agents auf dem Mac",
+            "Diktat-Sync Diktatsync Handy Laptop Agents TellSync Relay nur Text teilen synchronisieren"),
         Hit(.updates, "Updates", "Nach neuen Versionen suchen", "Aktualisieren"),
         Hit(.support, "Tell unterstützen", "Kaffee spendieren", "Spenden"),
+        Hit(.profiles, "Diktierprofile", "Erkennung, Wörter und Ziel je App oder Website",
+            "Profil Modus Modi Mode Modes Superwhisper Auto-Switch automatisch wechseln App Website Domain Kurztaste Control Option Ziel Programm einfügen"),
+        Hit(.profileSync, "Diktierprofile mit dem iPhone abgleichen", "Diktierprofile auf allen Geräten gleich",
+            "Profil-Sync Profilsync Modus synchronisieren"),
+        Hit(.fileTranscription, "Audio- und Videodateien transkribieren", "Datei in den Verlauf ziehen",
+            "Datei Dateien MP3 M4A WAV MOV MP4 Aufnahme Import importieren Sprachmemo Podcast neu verarbeiten"),
         Hit(.dictationKey, "Taste zum Diktieren", "Mit Esc die Aufnahme abbrechen", "Hotkey Tastenkürzel Shortcut Escape"),
         Hit(.microphone, "Mikrofon", "Eingang wählen oder testen", "Audio Pegel Mic Bluetooth"),
         Hit(.language, "Sprache", "Diktatsprache für Cohere wählen", "Language Deutsch Englisch"),
@@ -60,7 +80,7 @@ struct SettingsSearchIndex {
         Hit(.learn, "Aus meinen Korrekturen lernen", "Eigene Wörter übernehmen", "Automatisch lernen"),
         Hit(.keepInClipboard, "Diktat in Zwischenablage behalten", "Diktierten Text mit ⌘V noch einmal einfügen", "Clipboard Kopieren Kopie Diktate auch kopieren Raycast"),
         Hit(.shotKey, "Taste für App-Shots", "Fenster mit Kommentar aufnehmen", "Hotkey Screenshot Bildschirmaufnahme Appshot Ziel T3 Code"),
-        Hit(.shotTarget, "App-Shot geht an", "Ziel für Bild und Text wählen", "T3 Code Agent Zwischenablage senden"),
+        Hit(.shotTarget, "App-Shot geht an", "Bild und Text an einen Agent senden oder in die Zwischenablage kopieren", "T3 Code"),
         Hit(.videoKey, "Taste für Videos", "Videoaufnahme starten", "Hotkey Tastenkürzel Clips"),
         Hit(.localVideos, "Neue Videos nur auf diesem Mac", "Videos lokal behalten", "Teilen Schutz Clips"),
         Hit(.localMeetings, "Neue Meetings nur auf diesem Mac", "Meetings lokal behalten", "Teilen Schutz Besprechung"),
@@ -68,7 +88,7 @@ struct SettingsSearchIndex {
         Hit(.agents, "KI-Agents dürfen Tell lesen", "Zugriff für Programme erlauben", "Agent verbinden Codex Claude Cursor API Diktate Meetings Videos Wörter"),
         Hit(.access(.dictations), "Diktate", "Agents den Verlauf lesen lassen"),
         Hit(.access(.meetings), "Meetings", "Zugriff auf Besprechungen erlauben"),
-        Hit(.access(.captures), "App-Shots und Videos", "Zugriff auf Aufnahmen erlauben"),
+        Hit(.access(.captures), "App-Shots und Videos", "Auswählen, welche App-Shots und Videos KI-Agents sehen dürfen"),
         Hit(.access(.words), "Wörter", "Zugriff auf Wörter und Textbausteine erlauben"),
         Hit(.connect, "Agent verbinden", "Befehl kopieren oder direkt verbinden", "Claude Code Cursor Codex API"),
     ] + AdvancedTopic.allCases.map { Hit(.advanced($0), $0.title, $0.summary, $0.searchTerms) }
@@ -76,9 +96,16 @@ struct SettingsSearchIndex {
     static func search(_ query: String) -> [Hit] {
         let words = CommandSearchIndex.terms(query)
         guard !words.isEmpty else { return [] }
-        return entries.compactMap { hit in hit.score(words).map { (hit, $0) } }
-            .sorted { $0.1 > $1.1 }
-            .map(\.0)
+        // Gleichstand: zuerst ganze Wörter, dann die Reihenfolge der Einträge (derselbe Begriff, derselbe erste Treffer)
+        let ranked = entries.enumerated().compactMap { index, hit in
+            hit.score(words).map { (hit: hit, score: $0, whole: hit.namesWholeWords(words), index: index) }
+        }
+        return ranked.sorted { a, b in
+            if a.score != b.score { return a.score > b.score }
+            if a.whole != b.whole { return a.whole }
+            return a.index < b.index
+        }
+        .map(\.hit)
     }
 }
 
@@ -96,7 +123,7 @@ private extension AdvancedTopic {
         case .look:
             "Pille HUD Platz der Aufnahme-Anzeige Position Bildschirm in der Menüleiste zeigen Töne Klang Pfeil ins Textfeld"
         case .developer:
-            "Befehl tell im Terminal CLI MCP-Konfiguration JSON Hermes Antigravity Webhook"
+            "Befehl tell im Terminal CLI MCP-Konfiguration JSON Hermes Antigravity Webhook Webhooks Ereignisse signiert Secret testen lokale HTTP-API HTTP API REST Schnittstelle Server Port Token Tokens Scopes Rechte Bearer Streamable"
         }
     }
 }

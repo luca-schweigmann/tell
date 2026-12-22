@@ -1,27 +1,12 @@
 //! Logik der Anzeige ohne Win32 und ohne Pixel: Anker und Wurf der Pille, Pillen-Stile, die perzeptive Pegelkurve der
-//! Waveform, die Audio-Wahrheit (`AudioWatchdog`), Zeiten der Zustände und die Tastennamen. Alles ist rein und wird auf
-//! jedem System getestet; gezeichnet wird in `hud_render`, angezeigt in `win::ui`. Vorlage ist Tell macOS
+//! Waveform, die Audio-Wahrheit (`AudioWatchdog`), Zeiten der Zustände, die Zustandsmaschine der Pille
+//! (`PillModel`, `PillPresence`) und die Tastennamen. Alles ist rein (bis auf die kleine Datei mit dem gemerkten Bildschirm)
+//! und wird auf jedem System getestet; gezeichnet wird in `hud_render`, angezeigt in `win::ui`. Vorlage ist Tell macOS
 //! (`HUD.swift`, `AudioTruth.swift`, `TellMark.swift`, `DESIGN.md`).
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Rect {
-    pub left: i32,
-    pub top: i32,
-    pub right: i32,
-    pub bottom: i32,
-}
-
-impl Rect {
-    pub fn width(&self) -> i32 {
-        self.right - self.left
-    }
-    pub fn height(&self) -> i32 {
-        self.bottom - self.top
-    }
-    pub fn contains(&self, x: i32, y: i32) -> bool {
-        x >= self.left && x < self.right && y >= self.top && y < self.bottom
-    }
-}
+use crate::hud_render::PillContent;
+use std::sync::{Arc, Mutex};
+pub use tell_desktop::shell::{PillAction, Rect};
 
 // MARK: Signal-Farben (einheitliche Tell-Designsprache)
 
@@ -469,6 +454,60 @@ impl HudFlick {
     }
 }
 
+/// Zieh-Schwelle in px: 4 dp, mindestens die Systemschwelle (`SM_CXDRAG`). Darunter ist Mauszittern ein Klick.
+pub fn drag_threshold(scale: f32, system_px: i32) -> f32 {
+    (4.0 * scale).max(system_px as f32)
+}
+
+/// Wie ein Druck auf die Pille endet
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DragOutcome {
+    /// Über die Schwelle gezogen: andocken und Anker speichern
+    Dock,
+    /// Losgelassen ohne Ziehen: wegklicken, was die Pille zeigt
+    Click,
+    /// Maus verloren ohne Loslassen und ohne Ziehen (Alt+Tab, UAC): still verwerfen
+    Discard,
+}
+
+/// Ein Druck auf die Pille, vom `WM_LBUTTONDOWN` bis zum Ende. Koordinaten in Bildschirm-px.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DragGesture {
+    origin: (i32, i32),
+    threshold: f32,
+    moved: bool,
+}
+
+impl DragGesture {
+    pub fn new(origin: (i32, i32), threshold: f32) -> Self {
+        Self { origin, threshold, moved: false }
+    }
+
+    /// Maus bei `(x, y)`. `true`, sobald (und solange) die Geste als Ziehen gilt; einmal über der Schwelle bleibt es Ziehen.
+    pub fn track(&mut self, x: i32, y: i32) -> bool {
+        if !self.moved {
+            let d = ((x - self.origin.0) as f32).hypot((y - self.origin.1) as f32);
+            self.moved = d >= self.threshold;
+        }
+        self.moved
+    }
+
+    pub fn moved(&self) -> bool {
+        self.moved
+    }
+
+    /// `released`: die Taste wurde losgelassen (`WM_LBUTTONUP` oder physisch oben). `false` bei `WM_CAPTURECHANGED`.
+    pub fn finish(&self, released: bool) -> DragOutcome {
+        if self.moved {
+            DragOutcome::Dock
+        } else if released {
+            DragOutcome::Click
+        } else {
+            DragOutcome::Discard
+        }
+    }
+}
+
 /// Gleitdauer zum Anker: 0,18 s, wächst mit dem Weg (dp), höchstens 0,28 s
 pub fn dock_duration(distance_dp: f32) -> f64 {
     (0.18 + distance_dp as f64 / 9000.0).min(0.28)
@@ -532,6 +571,135 @@ pub enum TrayState {
     Busy,
 }
 
+// MARK: Tray-Menü
+//
+// Aufbau wie das Statusmenü von Tell macOS (`AppController.populateStatusMenu`): graue Statuszeile, Mikrofon ▸, Letztes Diktat
+// einfügen, nicht eingefügte Diktate, Video aufnehmen, Trenner, Tell öffnen …, Einstellungen …, Updates, Beenden. Rein, damit Aufbau und
+// Zuordnung der Befehle überall getestet werden; `win::ui` zeichnet es mit `AppendMenuW`.
+
+/// Handlungen des bisherigen Tray-Menüs (Werte sind die Befehls-IDs; bleiben für bestehende Aufrufer stabil)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuAction {
+    CopyLast = 1,
+    OpenHistory = 2,
+    CatchUp = 3,
+    CheckUpdates = 4,
+    Quit = 5,
+    OpenApp = 6,
+}
+
+impl MenuAction {
+    pub const ALL: [MenuAction; 6] =
+        [MenuAction::CopyLast, MenuAction::OpenHistory, MenuAction::CatchUp, MenuAction::CheckUpdates, MenuAction::Quit, MenuAction::OpenApp];
+}
+
+/// Was ein Punkt im Tray-Menü auslöst
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TrayEvent {
+    Menu(MenuAction),
+    /// Letztes Diktat noch einmal einfügen (Strg+Alt+V)
+    PasteLast,
+    /// Einstellungen öffnen (Strg+,)
+    OpenSettings,
+    /// Mikrofon gewählt: Kennung aus [`TrayMenu::mics`], leer = automatisch
+    PickMic(String),
+    /// Videoaufnahme starten oder stoppen (wie die Video-Taste und `tell://video`)
+    RecordVideo,
+}
+
+impl TrayEvent {
+    /// Für Aufrufer ohne eigenen Tray-Handler: die nächstliegende bisherige Handlung (Mikrofonwahl gibt es dort nicht)
+    pub fn legacy(&self) -> Option<MenuAction> {
+        match self {
+            TrayEvent::Menu(a) => Some(*a),
+            TrayEvent::PasteLast => Some(MenuAction::CopyLast),
+            TrayEvent::OpenSettings => Some(MenuAction::OpenApp),
+            TrayEvent::PickMic(_) | TrayEvent::RecordVideo => None,
+        }
+    }
+}
+
+/// Was nur der Aufrufer weiß (Statuszeile, Mikrofone); alles leer ergibt das Menü aus dem Zustand der Pille
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TrayMenu {
+    /// graue Statuszeile, etwa `Bereit · Studio Display`; leer: aus dem Tray-Zustand
+    pub status: String,
+    /// Mikrofone als (Kennung, Name); leer: kein Untermenü
+    pub mics: Vec<(String, String)>,
+    /// gewählte Kennung, leer = automatisch
+    pub mic: String,
+}
+
+/// Ein Eintrag des Tray-Menüs
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TrayItem {
+    /// grau, nicht wählbar
+    Status(String),
+    Entry { id: usize, label: String, checked: bool },
+    Submenu { label: String, items: Vec<TrayItem> },
+    Separator,
+}
+
+const TRAY_PASTE_LAST: usize = 7;
+const TRAY_OPEN_SETTINGS: usize = 8;
+const TRAY_RECORD_VIDEO: usize = 9;
+/// Mikrofone: `TRAY_MIC` = automatisch, danach je eins
+const TRAY_MIC: usize = 100;
+
+/// Einträge des Tray-Menüs. `full`: es gibt einen Tray-Handler, der Einfügen und Mikrofonwahl kann; sonst bleibt es beim
+/// Kopieren des letzten Diktats.
+/// Wörtlicher Menütext für Win32: `&` würde sonst den nächsten Buchstaben zur Zugriffstaste machen
+pub fn menu_text(text: &str) -> String {
+    text.replace('&', "&&")
+}
+
+pub fn tray_menu(state: TrayState, pending: usize, info: &TrayMenu, full: bool) -> Vec<TrayItem> {
+    let entry = |id: usize, label: &str| TrayItem::Entry { id, label: label.to_string(), checked: false };
+    let status = if !info.status.is_empty() {
+        info.status.clone()
+    } else {
+        match state {
+            TrayState::Idle => "Bereit",
+            TrayState::Recording => "Nimmt auf …",
+            TrayState::Busy => "Wandle um …",
+        }
+        .to_string()
+    };
+    let mut items = vec![TrayItem::Status(status)];
+    if full && !info.mics.is_empty() {
+        let mut mics = vec![TrayItem::Entry { id: TRAY_MIC, label: "Automatisch".into(), checked: info.mic.is_empty() }, TrayItem::Separator];
+        for (i, (id, name)) in info.mics.iter().enumerate() {
+            mics.push(TrayItem::Entry { id: TRAY_MIC + 1 + i, label: name.clone(), checked: *id == info.mic });
+        }
+        items.push(TrayItem::Submenu { label: "Mikrofon".into(), items: mics });
+    }
+    items.push(if full { entry(TRAY_PASTE_LAST, "Letztes Diktat einfügen\tStrg+Alt+V") } else { entry(MenuAction::CopyLast as usize, "Letztes Diktat kopieren") });
+    if pending > 0 {
+        items.push(entry(MenuAction::CatchUp as usize, &format!("Nicht eingefügte Diktate nachholen ({pending})")));
+    }
+    if full {
+        items.push(entry(TRAY_RECORD_VIDEO, "Video aufnehmen"));
+    }
+    items.push(TrayItem::Separator);
+    items.push(entry(MenuAction::OpenApp as usize, "Tell öffnen …"));
+    items.push(entry(TRAY_OPEN_SETTINGS, "Einstellungen …\tStrg+,"));
+    items.push(entry(MenuAction::CheckUpdates as usize, "Nach Updates suchen …"));
+    items.push(entry(MenuAction::Quit as usize, "Tell beenden"));
+    items
+}
+
+/// Befehls-ID aus `TrackPopupMenu` → Ereignis (0 = nichts gewählt)
+pub fn tray_event(id: usize, info: &TrayMenu) -> Option<TrayEvent> {
+    match id {
+        TRAY_PASTE_LAST => Some(TrayEvent::PasteLast),
+        TRAY_OPEN_SETTINGS => Some(TrayEvent::OpenSettings),
+        TRAY_RECORD_VIDEO => Some(TrayEvent::RecordVideo),
+        TRAY_MIC => Some(TrayEvent::PickMic(String::new())),
+        n if n > TRAY_MIC => info.mics.get(n - TRAY_MIC - 1).map(|(id, _)| TrayEvent::PickMic(id.clone())),
+        n => MenuAction::ALL.into_iter().find(|a| *a as usize == n).map(TrayEvent::Menu),
+    }
+}
+
 /// Tastenkombination so, wie sie auf einer deutschen Tastatur steht (für Tooltip und Starthinweis)
 pub fn chord_label(tokens: &[String]) -> String {
     let name = |t: &str| -> String {
@@ -554,6 +722,495 @@ pub fn chord_label(tokens: &[String]) -> String {
         }
     };
     tokens.iter().map(|t| name(t)).collect::<Vec<_>>().join(" + ")
+}
+
+// MARK: Zustandsmaschine der Pille
+//
+// Was die Pille zeigt (`PillModel`, von jedem Thread geändert) und ob sie auf dem Bildschirm steht (`PillPresence`, nur im
+// UI-Thread), ohne Win32 und mit Zeit in Sekunden. `win::ui` ruft genau diese Übergänge auf; `tests/pill_stuck_mbt.rs`
+// prüft sie mit Zufallsfolgen gegen die Zusage: ohne Aufnahme und ohne gehaltene Maustaste ist die Pille spätestens nach
+// `PILL_HIDE_DEADLINE` verschwunden und ihr Takt steht.
+
+/// Ruhige Bestätigung oder Hinweis mit Handlungsbedarf (Warndreieck)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoticeKind {
+    Info,
+    Warning,
+}
+
+/// Ablage für einen Handler des UI-Threads. Der Handler darf Fenster öffnen, und dabei pumpt Win32 neue Nachrichten
+/// (WebView2: `wait_for_async_operation`), die denselben Handler wieder aufrufen. Darum läuft er nie unter der Sperre.
+pub struct HandlerSlot<F: ?Sized>(Mutex<Option<Arc<F>>>);
+
+impl<F: ?Sized> HandlerSlot<F> {
+    pub const fn new() -> Self {
+        Self(Mutex::new(None))
+    }
+
+    pub fn set(&self, handler: Arc<F>) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(handler);
+    }
+
+    pub fn is_set(&self) -> bool {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+    }
+
+    /// Ruft `run` mit dem Handler auf; die Sperre ist dann schon frei. `false` ohne Handler.
+    pub fn call(&self, run: impl FnOnce(&F)) -> bool {
+        let handler = self.0.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        handler.map(|h| run(&h)).is_some()
+    }
+}
+
+impl<F: ?Sized> Default for HandlerSlot<F> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Notice {
+    pub text: String,
+    pub kind: NoticeKind,
+    pub until: f64,
+    pub action: Option<PillAction>,
+}
+
+/// Hinweise stehen 3 bis 8 s, je nach Länge
+pub const NOTICE_MIN: f64 = 3.0;
+pub const NOTICE_MAX: f64 = 8.0;
+/// Ein Hinweis läuft nicht ab, solange die Maus über der Pille steht; danach steht er noch so lange (Tell macOS: 0,9 s)
+pub const HOVER_GRACE: f64 = 0.9;
+/// Vorschau aus den Einstellungen
+pub const PREVIEW_SECONDS: f64 = 6.0;
+/// Längste Zeit mit „Wandle um …“ in der Pille. Liegt über der Geduld der Erkennung (`session::PATIENCE`, 120 s), damit ein
+/// normaler langer Lauf sichtbar bleibt. Danach übernimmt das Tray-Symbol; die Erkennung selbst läuft unverändert weiter.
+pub const PROCESSING_PILL_MAX: f64 = 150.0;
+pub const PROCESSING_MOVED_ON: &str = "Tell wandelt im Hintergrund weiter. Der Text kommt, sobald er fertig ist.";
+/// Bild-Takt der Pille
+pub const PILL_FRAME: f64 = 1.0 / 30.0;
+/// Spätestens so lange nach dem letzten Ereignis ist die Pille ohne Aufnahme und ohne gehaltene Maustaste verschwunden und
+/// ihr Takt aus, auch wenn eine Verarbeitung hängt: Verarbeitung bis zur Grenze, dann der Hinweis, dann das Ausblenden.
+pub const PILL_HIDE_DEADLINE: f64 = PROCESSING_PILL_MAX + NOTICE_MAX + POP_OUT + 4.0 * PILL_FRAME;
+
+pub fn notice_seconds(text: &str) -> f64 {
+    (2.5 + text.chars().count() as f64 * 0.05).clamp(NOTICE_MIN, NOTICE_MAX)
+}
+
+/// Inhalt der Pille. Zeiten sind Sekunden auf einer gemeinsamen monotonen Uhr.
+#[derive(Debug, Clone, Default)]
+pub struct PillModel {
+    recording: bool,
+    cancel_until: Option<f64>,
+    /// laufende Live-Zustellungen (je ein `BusyGuard`)
+    busy: usize,
+    /// laufende stille Nachhol-Läufe (je ein Recovery-Guard; nur das Tray zeigt sie)
+    recovering: usize,
+    notice: Option<Notice>,
+    rec_start: Option<f64>,
+    levels: HudLevels,
+    watchdog: Option<AudioWatchdog>,
+    live_since: Option<f64>,
+    busy_since: Option<f64>,
+    /// Verarbeitung aus der Pille genommen (Klick oder `PROCESSING_PILL_MAX`), bis der letzte Guard fällt
+    busy_hidden: bool,
+    /// Treffer (`Eingefügt`/`Gesendet`) seit
+    hit: Option<(String, f64)>,
+    preview_until: Option<f64>,
+    /// Maus über der Kapsel (hält den Hinweis an)
+    hovered: bool,
+    /// Freihändig eingerastete Aufnahme (Schloss am Signet)
+    latched: bool,
+}
+
+impl PillModel {
+    pub fn recording(&self) -> bool {
+        self.recording
+    }
+
+    /// Läuft eine Zustellung oder ein Nachhol-Lauf? (Tray und `/api/status`)
+    pub fn is_busy(&self) -> bool {
+        self.busy > 0 || self.recovering > 0
+    }
+
+    pub fn busy_count(&self) -> usize {
+        self.busy
+    }
+
+    pub fn recovering_count(&self) -> usize {
+        self.recovering
+    }
+
+    pub fn notice(&self) -> Option<&Notice> {
+        self.notice.as_ref()
+    }
+
+    pub fn levels(&self) -> Vec<f32> {
+        self.levels.levels()
+    }
+
+    pub fn tray_state(&self) -> TrayState {
+        if self.recording {
+            TrayState::Recording
+        } else if self.is_busy() {
+            TrayState::Busy
+        } else {
+            TrayState::Idle
+        }
+    }
+
+    pub fn set_recording(&mut self, on: bool, now: f64) {
+        if on && !self.recording {
+            self.rec_start = Some(now);
+            self.levels = HudLevels::default();
+            self.watchdog = Some(AudioWatchdog::new(now));
+            self.live_since = None;
+            self.hit = None;
+            self.notice = None;
+        }
+        if on != self.recording {
+            self.latched = false;
+        }
+        if !on {
+            self.rec_start = None;
+            self.watchdog = None;
+            self.live_since = None;
+        }
+        self.cancel_until = None;
+        self.recording = on;
+    }
+
+    /// Aufnahme rastet freihändig ein (Schloss) oder wieder aus; ohne laufende Aufnahme gibt es nichts einzurasten
+    pub fn set_latched(&mut self, on: bool) {
+        self.latched = on && self.recording;
+    }
+
+    /// Maus über der Kapsel oder nicht mehr. Solange sie dort steht, läuft der Hinweis nicht ab; beim Verlassen steht er noch
+    /// mindestens `HOVER_GRACE`.
+    pub fn set_hover(&mut self, on: bool, now: f64) {
+        if self.hovered && !on {
+            if let Some(n) = self.notice.as_mut() {
+                n.until = n.until.max(now + HOVER_GRACE);
+            }
+        }
+        self.hovered = on;
+    }
+
+    /// Esc-Bestätigung: „Nochmal Esc zum Verwerfen“ für `left` Sekunden, nur während einer Aufnahme
+    pub fn arm_cancel(&mut self, left: f64, now: f64) {
+        if self.recording {
+            self.cancel_until = Some(now + left);
+        }
+    }
+
+    /// Pegel eines Audioblocks (RMS 0…1, Spitzenwert als Int16-Betrag)
+    pub fn push_audio(&mut self, rms: f32, peak: i16, now: f64) {
+        if !self.recording {
+            return;
+        }
+        self.levels.push(level_from_rms(rms), now);
+        if let Some(w) = self.watchdog.as_mut() {
+            w.frame(now, peak);
+            if w.state() == AudioState::Live && self.live_since.is_none() {
+                self.live_since = Some(now);
+            }
+        }
+    }
+
+    pub fn busy_begin(&mut self, now: f64) {
+        if self.busy == 0 {
+            self.busy_since = Some(now);
+            self.busy_hidden = false;
+        }
+        self.busy += 1;
+    }
+
+    pub fn busy_end(&mut self) {
+        self.busy = self.busy.saturating_sub(1);
+        if self.busy == 0 {
+            self.busy_since = None;
+            self.busy_hidden = false;
+        }
+    }
+
+    pub fn recover_begin(&mut self) {
+        self.recovering += 1;
+    }
+
+    pub fn recover_end(&mut self) {
+        self.recovering = self.recovering.saturating_sub(1);
+    }
+
+    /// Treffer: der Pfeil fliegt in den Apfel, daneben `label`
+    pub fn delivered(&mut self, label: &str, now: f64) {
+        self.hit = Some((label.to_string(), now));
+        self.notice = None;
+    }
+
+    pub fn notify(&mut self, text: &str, kind: NoticeKind, now: f64) {
+        self.notice = Some(Notice { text: text.to_string(), kind, until: now + notice_seconds(text), action: None });
+    }
+
+    /// Hinweis mit Handlung, sichtbar für `ttl` Sekunden, höchstens `NOTICE_MAX` (unendlich oder NaN: gar nicht). Wie
+    /// [`notify`](Self::notify) verdrängt er den vorigen Hinweis.
+    pub fn notify_action(&mut self, text: &str, kind: NoticeKind, action: PillAction, ttl: f64, now: f64) {
+        let ttl = if ttl.is_finite() { ttl.clamp(0.0, NOTICE_MAX) } else { 0.0 };
+        self.notice = Some(Notice { text: text.to_string(), kind, until: now + ttl, action: Some(action) });
+    }
+
+    /// Handlung des Hinweises, den die Pille zur Zeit `now` zeigt (Aufnahme und Treffer verdecken ihn)
+    pub fn action(&self, now: f64) -> Option<&PillAction> {
+        if self.recording || self.hit.is_some() {
+            return None;
+        }
+        self.notice.as_ref().filter(|n| self.hovered || now < n.until).and_then(|n| n.action.as_ref())
+    }
+
+    /// Klick auf den Knopf des Hinweises: liefert die Handlung, die gerade zu sehen ist, und schließt den Hinweis
+    pub fn take_action(&mut self, now: f64) -> Option<PillAction> {
+        let action = self.action(now).cloned()?;
+        self.notice = None;
+        Some(action)
+    }
+
+    /// Loslassen nach einem Druck auf den Knopf der Handlung `pressed`: löst nur aus, wenn die Pille noch genau diese
+    /// Handlung zeigt. Hat inzwischen ein anderer Hinweis den gedrückten verdrängt, passiert nichts.
+    pub fn take_pressed_action(&mut self, pressed: &str, now: f64) -> Option<PillAction> {
+        if self.action(now).map(|a| a.id.as_str()) != Some(pressed) {
+            return None;
+        }
+        self.take_action(now)
+    }
+
+    pub fn preview(&mut self, now: f64) {
+        self.preview_until = Some(now + PREVIEW_SECONDS);
+    }
+
+    /// Klick auf die Pille ohne Ziehen: Hinweis, Treffer, Vorschau und Verarbeitung verschwinden sofort. Eine Aufnahme bleibt
+    /// (dafür gibt es das `×`). `true`, wenn etwas weggeklickt wurde.
+    pub fn dismiss(&mut self) -> bool {
+        if self.recording {
+            return false;
+        }
+        let shown = self.hit.is_some() || self.notice.is_some() || self.preview_until.is_some() || (self.busy_since.is_some() && !self.busy_hidden);
+        self.hit = None;
+        self.notice = None;
+        self.preview_until = None;
+        if self.busy_since.is_some() {
+            self.busy_hidden = true;
+        }
+        shown
+    }
+
+    /// Muss der Takt laufen, obwohl die Pille gerade nichts zeigt? Nur, wenn eine Verarbeitung gleich sichtbar wird.
+    pub fn needs_clock(&self) -> bool {
+        self.busy_since.is_some() && !self.busy_hidden
+    }
+
+    /// Inhalt zur Zeit `now` (None = Pille ausblenden). Räumt Abgelaufenes weg.
+    pub fn desired(&mut self, now: f64) -> Option<PillContent> {
+        if let Some(w) = self.watchdog.as_mut() {
+            w.tick(now);
+        }
+        if let Some(since) = self.busy_since.filter(|_| !self.busy_hidden && !self.recording) {
+            if now - since >= PROCESSING_PILL_MAX {
+                self.busy_hidden = true;
+                // Ein stehender Hinweis (etwa „Passwortfeld: nicht gespeichert“) oder Treffer hat Vorrang
+                if self.notice.is_none() && self.hit.is_none() {
+                    self.notify(PROCESSING_MOVED_ON, NoticeKind::Info, now);
+                }
+            }
+        }
+        if !self.hovered && self.notice.as_ref().is_some_and(|n| now >= n.until) {
+            self.notice = None;
+        }
+        if self.hit.as_ref().is_some_and(|(_, t)| now - t >= HIT_HOLD) {
+            self.hit = None;
+        }
+        if self.preview_until.is_some_and(|t| now >= t) {
+            self.preview_until = None;
+        }
+        if self.recording {
+            let audio = self.watchdog.as_ref().map(|w| w.state()).unwrap_or(AudioState::Waiting);
+            return Some(PillContent::Recording {
+                cancel_hint: self.cancel_until.is_some_and(|until| now <= until),
+                elapsed: self.rec_start.map(|t| (now - t).max(0.0)).unwrap_or(0.0),
+                audio,
+                fly: self.live_since.map(|t| (now - t).max(0.0)),
+                locked: self.latched,
+            });
+        }
+        if let Some((label, t)) = &self.hit {
+            return Some(PillContent::Hit { label: label.clone(), t: (now - t).max(0.0) });
+        }
+        if let Some(n) = &self.notice {
+            return Some(match (&n.action, n.kind) {
+                (Some(action), glyph) => PillContent::Action { glyph, text: n.text.clone(), action: action.clone() },
+                (None, NoticeKind::Info) => PillContent::Info { text: n.text.clone() },
+                (None, NoticeKind::Warning) => PillContent::Warning { text: n.text.clone() },
+            });
+        }
+        if let Some(since) = self.busy_since.filter(|_| !self.busy_hidden) {
+            // Verarbeitung erst nach 250 ms (schnelle Diktate springen direkt auf den Treffer), das Wort erst nach 1 s
+            let t = now - since - PROCESSING_GATE;
+            if t >= 0.0 {
+                let label = (t >= PROCESSING_LABEL_DELAY).then(|| "Wandle um …".to_string());
+                return Some(PillContent::Processing { sheen: (t / 0.7).min(1.0) as f32, label });
+            }
+        }
+        if self.preview_until.is_some() {
+            return Some(PillContent::Preview);
+        }
+        None
+    }
+}
+
+/// Was der UI-Thread mit dem Fenster der Pille tun soll
+#[derive(Debug, Clone, PartialEq)]
+pub enum PillStep {
+    /// Pille ist (jetzt) unsichtbar. `clock`: Takt weiterlaufen lassen, sonst `KillTimer`. `hide`: gerade ausgeblendet,
+    /// also `SW_HIDE`, Klicks durchlassen, Kapsel vergessen.
+    Hidden { clock: bool, hide: bool },
+    /// Ein Bild zeichnen. `alpha` 0…1, `slide` Anteil des Auftauch-Versatzes (0 = Ruhelage), `appeared`: erstes Bild nach
+    /// dem Auftauchen (Bildschirm und Skalierung neu bestimmen).
+    Draw { content: PillContent, alpha: f32, slide: f32, popping: bool, appeared: bool },
+}
+
+impl PillStep {
+    /// Läuft danach der Bild-Takt?
+    pub fn clock(&self) -> bool {
+        match self {
+            PillStep::Hidden { clock, .. } => *clock,
+            PillStep::Draw { .. } => true,
+        }
+    }
+}
+
+/// Sichtbarkeit, Auf-/Abtauchen und Ziehen der Pille (nur UI-Thread). `D` trägt die Daten des laufenden Ziehens.
+#[derive(Debug, Clone)]
+pub struct PillPresence<D = ()> {
+    shown: bool,
+    /// Auftauchen (true) oder Verschwinden (false) seit
+    pop: Option<(f64, bool)>,
+    last: Option<PillContent>,
+    drag: Option<D>,
+    reduced_motion: bool,
+}
+
+impl<D> Default for PillPresence<D> {
+    fn default() -> Self {
+        Self { shown: false, pop: None, last: None, drag: None, reduced_motion: false }
+    }
+}
+
+impl<D> PillPresence<D> {
+    pub fn shown(&self) -> bool {
+        self.shown
+    }
+
+    /// Ist das Auf- oder Abtauchen noch im Gang?
+    pub fn popping(&self) -> bool {
+        self.pop.is_some()
+    }
+
+    pub fn reduced_motion(&self) -> bool {
+        self.reduced_motion
+    }
+
+    pub fn dragging(&self) -> bool {
+        self.drag.is_some()
+    }
+
+    pub fn drag_mut(&mut self) -> Option<&mut D> {
+        self.drag.as_mut()
+    }
+
+    /// Ziehen beginnt nur auf einer sichtbaren Pille
+    pub fn begin_drag(&mut self, drag: D) -> bool {
+        if !self.shown {
+            return false;
+        }
+        self.drag = Some(drag);
+        true
+    }
+
+    pub fn take_drag(&mut self) -> Option<D> {
+        self.drag.take()
+    }
+
+    /// Die Maustaste ist physisch oben, aber kein `WM_LBUTTONUP`/`WM_CAPTURECHANGED` kam an (Sperrbildschirm, UAC, Touch):
+    /// das Ziehen gilt als beendet. Sonst hielte ein verlorenes Loslassen die Pille für immer fest.
+    pub fn drag_orphaned(&self, button_down: bool) -> bool {
+        self.drag.is_some() && !button_down
+    }
+
+    /// Ein Takt: Inhalt `content` zur Zeit `now`. `clock` ist `PillModel::needs_clock`; `reduced_motion` fragt das System
+    /// nur beim Auftauchen.
+    pub fn step(&mut self, content: Option<PillContent>, now: f64, clock: bool, reduced_motion: impl FnOnce() -> bool) -> PillStep {
+        let mut appeared = false;
+        match (&content, self.shown) {
+            (Some(_), false) => {
+                self.shown = true;
+                self.reduced_motion = reduced_motion();
+                self.pop = Some((now, true));
+                appeared = true;
+            }
+            (Some(_), true) if matches!(self.pop, Some((_, false))) => self.pop = Some((now, true)),
+            (None, true) if !matches!(self.pop, Some((_, false))) && self.drag.is_none() => self.pop = Some((now, false)),
+            _ => {}
+        }
+        if content.is_some() {
+            self.last = content;
+        }
+        if !self.shown {
+            return PillStep::Hidden { clock, hide: false };
+        }
+        let (mut alpha, mut slide, mut popping) = (1.0f32, 0.0f32, false);
+        if let Some((t0, appearing)) = self.pop {
+            let d = if self.reduced_motion { REDUCED_FADE } else if appearing { POP_IN } else { POP_OUT };
+            let f = ((now - t0) / d).clamp(0.0, 1.0);
+            let e = ease_out_cubic(f) as f32;
+            (alpha, slide) = if appearing { (e, 1.0 - e) } else { (1.0 - e, e) };
+            popping = f < 1.0;
+            if !popping {
+                self.pop = None;
+                if !appearing {
+                    self.shown = false;
+                    self.last = None;
+                    return PillStep::Hidden { clock, hide: true };
+                }
+            }
+        }
+        match self.last.clone() {
+            Some(content) => PillStep::Draw { content, alpha, slide, popping, appeared },
+            None => {
+                // Kann nicht vorkommen (sichtbar heißt: es gab Inhalt); sicherheitshalber sofort ausblenden
+                self.shown = false;
+                self.pop = None;
+                PillStep::Hidden { clock, hide: true }
+            }
+        }
+    }
+}
+
+// MARK: Gemerkter Bildschirm der Pille
+
+/// Datei mit `hud-screen`, dem Gerätenamen des Bildschirms, auf den die Pille zuletzt gezogen wurde (`MONITORINFOEXW::szDevice`,
+/// etwa `\\.\DISPLAY2`). Eigene Datei: `config.json` nimmt nur bekannte Schlüssel an, und `windows-shell.json` schreibt der Server.
+pub fn hud_screen_path(home: &std::path::Path) -> std::path::PathBuf {
+    tell_core::home::Paths::new(home).config().with_file_name("windows-hud.json")
+}
+
+/// Gemerkter Bildschirm (fehlt die Datei, ist sie kaputt oder leer: keiner, die Pille folgt der Maus)
+pub fn read_hud_screen(home: &std::path::Path) -> Option<String> {
+    let bytes = std::fs::read(hud_screen_path(home)).ok()?;
+    let v: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    v["hud-screen"].as_str().filter(|d| !d.is_empty()).map(str::to_string)
+}
+
+pub fn write_hud_screen(home: &std::path::Path, device: &str) -> std::io::Result<()> {
+    let bytes = serde_json::to_vec(&serde_json::json!({ "hud-screen": device }))?;
+    tell_core::fsutil::write_atomic(&hud_screen_path(home), &bytes)
 }
 
 #[cfg(test)]
@@ -735,5 +1392,181 @@ mod tests {
         assert_eq!(chord_label(&t("ctrl+shift+space")), "Strg + Umschalt + Leertaste");
         assert_eq!(chord_label(&t("f9")), "F9");
         assert_eq!(chord_label(&t("ctrl+mouse4")), "Strg + Maustaste 4 (Zurück)");
+    }
+
+    #[test]
+    fn action_notice_shows_until_its_ttl_and_hides_behind_recording_and_hits() {
+        let undo = PillAction { id: "undo".into(), label: "Rückgängig".into() };
+        let mut m = PillModel::default();
+        m.notify_action("Eingefügt in Notepad", NoticeKind::Info, undo.clone(), 4.0, 10.0);
+        assert_eq!(m.action(10.0), Some(&undo));
+        assert_eq!(
+            m.desired(13.9),
+            Some(PillContent::Action { glyph: NoticeKind::Info, text: "Eingefügt in Notepad".into(), action: undo.clone() })
+        );
+        assert_eq!(m.action(14.0), None, "abgelaufen");
+        assert_eq!(m.desired(14.0), None);
+
+        // Ein gewöhnlicher Hinweis trägt keine Handlung; ein neuer Hinweis verdrängt die Handlung
+        m.notify_action("Passwortfeld", NoticeKind::Warning, undo.clone(), 4.0, 20.0);
+        assert!(matches!(m.desired(20.5), Some(PillContent::Action { glyph: NoticeKind::Warning, .. })));
+        m.notify("Rückgängig gemacht", NoticeKind::Info, 21.0);
+        assert_eq!(m.action(21.0), None);
+        assert!(matches!(m.desired(21.0), Some(PillContent::Info { .. })));
+
+        // Aufnahme und Treffer verdecken die Handlung, Wegklicken räumt sie ab
+        m.notify_action("x", NoticeKind::Info, undo.clone(), 4.0, 30.0);
+        m.set_recording(true, 30.5);
+        assert_eq!(m.action(30.5), None);
+        m.set_recording(false, 31.0);
+        m.notify_action("x", NoticeKind::Info, undo.clone(), 4.0, 31.0);
+        m.delivered("Eingefügt", 31.2);
+        assert_eq!(m.action(31.2), None);
+        m.notify_action("x", NoticeKind::Info, undo, 4.0, 40.0);
+        assert!(m.dismiss());
+        assert_eq!(m.action(40.0), None);
+    }
+
+    /// Ein Handler öffnet ein Fenster, WebView2 pumpt Nachrichten, und ein Klick darin ruft denselben Handler wieder auf
+    #[test]
+    fn a_handler_may_reenter_its_own_slot_without_deadlock() {
+        type Slot = HandlerSlot<dyn Fn(&str) + Send + Sync>;
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let slot: Arc<Slot> = Arc::default();
+            assert!(!slot.is_set() && !slot.call(|h| h("ohne Handler")));
+            let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+            let (inner, log) = (slot.clone(), seen.clone());
+            slot.set(Arc::new(move |id: &str| {
+                log.lock().unwrap().push(id.to_string());
+                if id == "außen" {
+                    assert!(inner.is_set());
+                    assert!(inner.call(|h| h("innen")));
+                }
+            }));
+            assert!(slot.call(|h| h("außen")));
+            let seen = seen.lock().unwrap().clone();
+            done.send(seen).unwrap();
+        });
+        let seen = finished.recv_timeout(std::time::Duration::from_secs(5)).expect("Handler blockiert sich selbst");
+        assert_eq!(seen, ["außen", "innen"]);
+    }
+
+    #[test]
+    fn menu_text_escapes_ampersands_literally() {
+        assert_eq!(menu_text("Mikrofon (Realtek High Definition Audio & USB)"), "Mikrofon (Realtek High Definition Audio && USB)");
+        assert_eq!(menu_text("A&&B"), "A&&&&B");
+        assert_eq!(menu_text("ohne"), "ohne");
+    }
+
+    #[test]
+    fn action_ttl_is_clamped_to_notice_max_and_non_finite_means_gone() {
+        let undo = PillAction { id: "undo".into(), label: "Rückgängig".into() };
+        for (ttl, until) in [(999.0, NOTICE_MAX), (f64::INFINITY, 0.0), (f64::NAN, 0.0), (f64::NEG_INFINITY, 0.0), (-3.0, 0.0), (4.0, 4.0)] {
+            let mut m = PillModel::default();
+            m.notify_action("x", NoticeKind::Info, undo.clone(), ttl, 100.0);
+            assert_eq!(m.notice().map(|n| n.until), Some(100.0 + until), "ttl {ttl}");
+            assert_eq!(m.desired(100.0 + NOTICE_MAX), None, "ttl {ttl}: spätestens nach NOTICE_MAX weg");
+        }
+    }
+
+    #[test]
+    fn hover_holds_the_notice_and_leaving_gives_a_short_grace() {
+        let undo = PillAction { id: "undo".into(), label: "Rückgängig".into() };
+        let mut m = PillModel::default();
+        m.notify_action("Eingefügt", NoticeKind::Info, undo.clone(), 2.0, 0.0);
+        m.set_hover(true, 1.0);
+        assert!(m.desired(30.0).is_some(), "Maus über der Pille: Hinweis steht");
+        assert_eq!(m.action(30.0), Some(&undo));
+        m.set_hover(false, 30.0);
+        assert!(m.desired(30.0 + HOVER_GRACE - 0.01).is_some(), "kurze Nachfrist");
+        assert_eq!(m.desired(30.0 + HOVER_GRACE), None);
+        // Verlassen vor dem Ablauf verkürzt nichts
+        m.notify_action("x", NoticeKind::Info, undo.clone(), 6.0, 40.0);
+        m.set_hover(true, 40.5);
+        m.set_hover(false, 41.0);
+        assert_eq!(m.notice().map(|n| n.until), Some(46.0));
+        // Klick auf den Knopf: Handlung einmal, Hinweis weg
+        assert_eq!(m.take_action(41.0), Some(undo));
+        assert_eq!(m.take_action(41.0), None);
+        assert_eq!(m.desired(41.0), None);
+    }
+
+    #[test]
+    fn latch_shows_the_lock_only_during_its_own_recording() {
+        let mut m = PillModel::default();
+        m.set_latched(true);
+        m.set_recording(true, 0.0);
+        assert!(matches!(m.desired(0.1), Some(PillContent::Recording { locked: false, .. })), "ohne Aufnahme rastet nichts ein");
+        m.set_latched(true);
+        assert!(matches!(m.desired(0.2), Some(PillContent::Recording { locked: true, .. })));
+        m.set_recording(true, 0.3);
+        assert!(matches!(m.desired(0.3), Some(PillContent::Recording { locked: true, .. })), "erneutes Melden ändert nichts");
+        m.set_recording(false, 1.0);
+        m.set_recording(true, 2.0);
+        assert!(matches!(m.desired(2.1), Some(PillContent::Recording { locked: false, .. })), "nächste Aufnahme beginnt offen");
+    }
+
+    #[test]
+    fn tray_menu_follows_the_mac_order_and_maps_every_id_back() {
+        fn ids(items: &[TrayItem], out: &mut Vec<(usize, String)>) {
+            for it in items {
+                match it {
+                    TrayItem::Entry { id, label, .. } => out.push((*id, label.clone())),
+                    TrayItem::Submenu { items, .. } => ids(items, out),
+                    _ => {}
+                }
+            }
+        }
+        let info = TrayMenu { status: "Bereit · Studio Display".into(), mics: vec![("a".into(), "USB".into()), ("b".into(), "Headset".into())], mic: "b".into() };
+        let full = tray_menu(TrayState::Idle, 2, &info, true);
+        assert_eq!(full[0], TrayItem::Status("Bereit · Studio Display".into()));
+        let TrayItem::Submenu { label, items } = &full[1] else { panic!("{:?}", full[1]) };
+        assert_eq!(label, "Mikrofon");
+        assert!(matches!(&items[0], TrayItem::Entry { label, checked: false, .. } if label == "Automatisch"));
+        assert!(matches!(&items[3], TrayItem::Entry { label, checked: true, .. } if label == "Headset"));
+        let labels: Vec<String> = full[2..].iter().map(|i| match i { TrayItem::Entry { label, .. } => label.clone(), TrayItem::Separator => "—".into(), other => format!("{other:?}") }).collect();
+        assert_eq!(labels, ["Letztes Diktat einfügen\tStrg+Alt+V", "Nicht eingefügte Diktate nachholen (2)", "Video aufnehmen", "—", "Tell öffnen …", "Einstellungen …\tStrg+,", "Nach Updates suchen …", "Tell beenden"]);
+        let mut all = Vec::new();
+        ids(&full, &mut all);
+        let events: Vec<TrayEvent> = all.iter().map(|(id, l)| tray_event(*id, &info).unwrap_or_else(|| panic!("{l} ohne Ereignis"))).collect();
+        assert_eq!(events[..3], [TrayEvent::PickMic(String::new()), TrayEvent::PickMic("a".into()), TrayEvent::PickMic("b".into())]);
+        assert!(events.contains(&TrayEvent::PasteLast) && events.contains(&TrayEvent::OpenSettings) && events.contains(&TrayEvent::Menu(MenuAction::Quit)));
+        assert!(events.contains(&TrayEvent::RecordVideo), "Video aufnehmen aus dem Tray");
+        let mut unique = all.iter().map(|(id, _)| *id).collect::<Vec<_>>();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), all.len(), "jede ID einmal");
+        assert_eq!(tray_event(0, &info), None);
+        assert_eq!(tray_event(TRAY_MIC + 9, &info), None, "verschwundenes Mikrofon");
+
+        // Ohne Tray-Handler: kein Mikrofon-Untermenü, Kopieren statt Einfügen, nichts nachzuholen → kein Eintrag
+        let legacy = tray_menu(TrayState::Recording, 0, &TrayMenu::default(), false);
+        assert_eq!(legacy[0], TrayItem::Status("Nimmt auf …".into()));
+        assert!(!legacy.iter().any(|i| matches!(i, TrayItem::Submenu { .. })));
+        let mut all = Vec::new();
+        ids(&legacy, &mut all);
+        for (id, label) in &all {
+            let e = tray_event(*id, &TrayMenu::default()).unwrap();
+            assert!(e.legacy().is_some(), "{label}: bisherige Aufrufer bekommen eine Handlung");
+        }
+        assert!(all.iter().any(|(id, l)| *id == MenuAction::CopyLast as usize && l == "Letztes Diktat kopieren"));
+        assert!(!all.iter().any(|(id, _)| *id == MenuAction::CatchUp as usize));
+        assert_eq!(TrayEvent::OpenSettings.legacy(), Some(MenuAction::OpenApp));
+        assert_eq!(TrayEvent::PickMic("a".into()).legacy(), None);
+        assert!(!all.iter().any(|(id, _)| *id == TRAY_RECORD_VIDEO), "ohne Tray-Handler kein Video-Eintrag");
+    }
+
+    #[test]
+    fn hud_screen_is_remembered_in_its_own_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert_eq!(read_hud_screen(tmp.path()), None);
+        write_hud_screen(tmp.path(), r"\\.\DISPLAY2").unwrap();
+        assert_eq!(read_hud_screen(tmp.path()).as_deref(), Some(r"\\.\DISPLAY2"));
+        write_hud_screen(tmp.path(), "").unwrap();
+        assert_eq!(read_hud_screen(tmp.path()), None, "leer heißt: der Maus folgen");
+        std::fs::write(hud_screen_path(tmp.path()), "kaputt").unwrap();
+        assert_eq!(read_hud_screen(tmp.path()), None);
+        assert_ne!(hud_screen_path(tmp.path()), tell_core::home::Paths::new(tmp.path()).config());
     }
 }

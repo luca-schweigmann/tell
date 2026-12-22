@@ -25,8 +25,8 @@ final class ArrowShot {
     private var landing: TimeInterval = 0
     private var generation = 0
 
-    private init() {
-        panel = NSPanel(contentRect: .zero, styleMask: [.nonactivatingPanel, .borderless], backing: .buffered, defer: false)
+    static func makePanel() -> NSPanel {
+        let panel = NSPanel(contentRect: .zero, styleMask: [.nonactivatingPanel, .borderless], backing: .buffered, defer: false)
         panel.level = .statusBar
         panel.isOpaque = false
         panel.backgroundColor = .clear
@@ -37,6 +37,11 @@ final class ArrowShot {
         panel.isReleasedWhenClosed = false
         panel.animationBehavior = .none
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+        return panel
+    }
+
+    private init() {
+        panel = Self.makePanel()
         let view = NSView()
         view.wantsLayer = true
         view.layer?.addSublayer(canvas)
@@ -340,7 +345,7 @@ enum CaretLocator {
 
     /// Schreibmarke in Bildschirmkoordinaten (Ursprung oben links, Breite 0), nil = keine verlässliche Stelle
     static func locate(pid: pid_t) -> CGRect? {
-        let app = AXUIElementCreateApplication(pid)
+        guard let app = ContextCapture.externalApplication(pid) else { return nil }
         AXUIElementSetMessagingTimeout(app, timeout)
         guard let raw = copy(app, kAXFocusedUIElementAttribute), CFGetTypeID(raw) == AXUIElementGetTypeID() else { return nil }
         let element = raw as! AXUIElement

@@ -260,7 +260,7 @@ final class LiveDictationPreviewHost {
         preview.palette = keyboard.palette
         preview.onFinish = { [weak keyboard] in
             keyboard?.typingLog?.ui("dictation_stop", [TypingLogField("from", .string("live_preview"))])
-            keyboard?.model.onStopTap?()
+            keyboard?.model.stopTapped()
         }
         keyboard.insertSubview(preview, aboveSubview: keyboard.plane)
         self.preview = preview

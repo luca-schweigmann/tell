@@ -2,6 +2,7 @@ import AVFAudio
 import Foundation
 import os
 import TellShared
+import TellMeetings
 import XCTest
 @testable import Tell
 
@@ -122,6 +123,36 @@ final class MeetingRecordingTests: XCTestCase {
         XCTAssertEqual(manifest.segments.map(\.sampleCount), Array(repeating: chunkSamples, count: 240))
         XCTAssertEqual(manifest.segments.last?.offsetSeconds ?? -1, 7_170, accuracy: 0.001, "1:59:30")
         XCTAssertEqual(manifest.state, .completed)
+    }
+
+    func testRecoveryKeepsLongestMatchingJournalAfterInterruptedRotation() throws {
+        for count in [0, 100, 300, 450] {
+            let dir = try makeTempDir()
+            let chunk = WavWriter.data(samples: numbered(0..<1000), sampleRate: 1000, channels: 1)
+            try chunk.write(to: dir.appendingPathComponent("chunk-001.wav"))
+            // Two journals survived a rotation. The second one may have been truncated.
+            try numbered(0..<1300).withUnsafeBytes { try Data($0).write(to: dir.appendingPathComponent("segment-001.pcm.partial")) }
+            try numbered(1000..<(1000 + count)).withUnsafeBytes { try Data($0).write(to: dir.appendingPathComponent("segment-002.pcm.partial")) }
+            for _ in 0..<2 {
+                let recovered = try TellAudioSpool.recover(in: dir, sampleRate: 1000)
+                XCTAssertFalse(recovered.hadReadError)
+                XCTAssertEqual(try audio(of: recovered.chunkURLs), numbered(0..<max(1300, 1000 + count)))
+            }
+        }
+    }
+
+    func testConflictingRotationJournalsStayPartialAcrossRecovery() throws {
+        let dir = try makeTempDir()
+        let chunk = WavWriter.data(samples: numbered(0..<1000), sampleRate: 1000, channels: 1)
+        try chunk.write(to: dir.appendingPathComponent("chunk-001.wav"))
+        try numbered(0..<1300).withUnsafeBytes { try Data($0).write(to: dir.appendingPathComponent("segment-001.pcm.partial")) }
+        try numbered(2000..<2300).withUnsafeBytes { try Data($0).write(to: dir.appendingPathComponent("segment-002.pcm.partial")) }
+        for _ in 0..<2 {
+            let recovered = try TellAudioSpool.recover(in: dir, sampleRate: 1000)
+            XCTAssertTrue(recovered.hadReadError)
+            XCTAssertEqual(partials(in: dir).count, 2)
+            XCTAssertEqual(try audio(of: recovered.chunkURLs), numbered(0..<1000))
+        }
     }
 
     func testKillAtEveryRotationStepRecoversEverySampleExactlyOnce() throws {
@@ -296,9 +327,12 @@ final class MeetingRecordingTests: XCTestCase {
         let recorder = makeRecorder(dir: dir, companion: companion, activity: activity)
         recorder.startMeeting()
         let meetingID = try XCTUnwrap(recorder.activeMeetingID)
-        recorder.prefill = TellMeetingPrefill(
+        var prefill = TellMeetingPrefill(
             id: "evt-q4", title: "Quartalsplanung", people: ["Anna"], start: Date().addingTimeInterval(-60), end: Date().addingTimeInterval(3_600)
         )
+        prefill.recurringSeriesId = "q4"
+        prefill.attendees = [Attendee(name: "Anna", email: "anna@example.org", company: "Studio", role: "Host")]
+        recorder.prefill = prefill
         recorder.ingestSamplesForTesting([Int16](repeating: 3, count: 16_000 * 2))
 
         // `meetings-standard.json` cannot be written.
@@ -321,6 +355,10 @@ final class MeetingRecordingTests: XCTestCase {
         let recovered = try XCTUnwrap(relaunched.meetings.first { $0.id == meetingID })
         XCTAssertEqual(recovered.title, "Quartalsplanung")
         XCTAssertEqual(recovered.people, ["Anna"])
+        XCTAssertEqual(recovered.attendees, prefill.attendees)
+        XCTAssertEqual(recovered.calendarEventId, "evt-q4")
+        XCTAssertEqual(recovered.recurringSeriesId, "q4")
+        XCTAssertEqual(recovered.calendarEventTitle, "Quartalsplanung")
         XCTAssertEqual(recovered.audioChunkCount, 1)
         XCTAssertFalse(recovered.isLocalOnly, "a cleanly finalized Standard recording stays Standard")
     }

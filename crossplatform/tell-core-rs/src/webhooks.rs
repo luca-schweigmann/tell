@@ -33,7 +33,7 @@ pub const SECRETS_DIR: &str = "webhook-secrets";
 pub const SCHEMA: &str = "tell.event.v1";
 pub const USER_AGENT: &str = "Tell-Webhooks/1";
 /// Ereignisse, die ein Endpunkt abonnieren kann (`webhook.test` ist nie abonnierbar)
-pub const EVENTS: [&str; 5] = ["dictation.created", "meeting.started", "meeting.completed", "transcript.ready", "clip.created"];
+pub const EVENTS: [&str; 6] = ["dictation.created", "meeting.started", "meeting.completed", "meeting.failed", "transcript.ready", "clip.created"];
 pub const MIN_SECRET_BYTES: usize = 16;
 pub const TIMEOUT: Duration = Duration::from_secs(10);
 /// Wartezeit nach Fehlversuch 1 bis 4 in Sekunden
@@ -117,7 +117,7 @@ impl UrlError {
     }
 }
 
-/// Gesperrter Bereich nach der Sperrliste des Contracts (für Remote-Ziele); `None`: erlaubt. IPv4 in IPv6 (`::ffff:a.b.c.d`)
+/// Gesperrter Bereich nach der Sperrliste des Contracts (für Remote-Ziele); `None`: erlaubt. IPv4 in IPv6 (mapped, kompatibel, NAT64, 6to4)
 /// gilt als die eingebettete IPv4-Adresse.
 pub fn blocked_range(ip: IpAddr) -> Option<&'static str> {
     match ip {
@@ -129,6 +129,12 @@ pub fn blocked_range(ip: IpAddr) -> Option<&'static str> {
             let s = v6.segments();
             if v6.is_unspecified() {
                 Some("::")
+            } else if v6.is_loopback() {
+                Some("::1 Loopback")
+            } else if s[..6] == [0; 6] || s[..6] == [0x0064, 0xff9b, 0, 0, 0, 0] {
+                blocked_v4(Ipv4Addr::from((u32::from(s[6]) << 16) | u32::from(s[7])))
+            } else if s[0] == 0x2002 {
+                blocked_v4(Ipv4Addr::from((u32::from(s[1]) << 16) | u32::from(s[2])))
             } else if s[0] & 0xffc0 == 0xfe80 {
                 Some("fe80::/10 Link-Local")
             } else if s[0] & 0xff00 == 0xff00 {
@@ -220,7 +226,7 @@ pub fn parse_url(raw: &str) -> Result<Target, UrlError> {
     } else {
         return Err(UrlError::Malformed);
     };
-    let loopback = bare == "localhost" || ip == Some(IpAddr::V4(Ipv4Addr::LOCALHOST)) || ip == Some(IpAddr::V6(Ipv6Addr::LOCALHOST));
+    let loopback = bare == "localhost" || ip == Some(IpAddr::V4(Ipv4Addr::LOCALHOST)) || host == "[::1]";
     if !https && !loopback {
         return Err(UrlError::Scheme);
     }
@@ -320,6 +326,8 @@ fn valid_ref(r: &str) -> bool {
 }
 
 /// Secret des Endpunkts aus `<home>/webhook-secrets/<secret_ref>`. Kein Pfad aus der Konfiguration: nur ein bereinigter Name.
+/// Unter Windows liegt das Secret versiegelt (DPAPI, [`crate::connections::sealer`]); ein altes Klartext-Secret wird beim
+/// ersten Lesen versiegelt zurückgeschrieben.
 pub fn load_secret(home: &Path, secret_ref: &str) -> Result<Vec<u8>, SecretError> {
     if !valid_ref(secret_ref) {
         return Err(SecretError::Missing("ungültiger Name".into()));
@@ -333,7 +341,10 @@ pub fn load_secret(home: &Path, secret_ref: &str) -> Result<Vec<u8>, SecretError
             return Err(SecretError::Permissions);
         }
     }
-    let mut bytes = std::fs::read(&path).map_err(|_| SecretError::Missing(secret_ref.into()))?;
+    let mut bytes = crate::connections::read_secret(crate::connections::sealer(), &path)
+        .ok()
+        .flatten()
+        .ok_or_else(|| SecretError::Missing(secret_ref.into()))?;
     while bytes.last().is_some_and(|b| matches!(b, b'\n' | b'\r')) {
         bytes.pop();
     }
@@ -341,6 +352,109 @@ pub fn load_secret(home: &Path, secret_ref: &str) -> Result<Vec<u8>, SecretError
         return Err(SecretError::TooShort);
     }
     Ok(bytes)
+}
+
+// MARK: Verwaltung (Einstellungen › Agents)
+
+/// Anzeige-Namen der abonnierbaren Ereignisse: `meeting.completed` ist „Meeting beendet“, `transcript.ready` ist
+/// „Meeting transkribiert“ (Namen laut `contract/events-v1.md`).
+pub const EVENT_LABELS: [(&str, &str); 6] = [
+    ("meeting.started", "Meeting gestartet"),
+    ("meeting.completed", "Meeting beendet"),
+    ("transcript.ready", "Meeting transkribiert"),
+    ("meeting.failed", "Meeting fehlgeschlagen"),
+    ("dictation.created", "Neues Diktat"),
+    ("clip.created", "Neuer Clip"),
+];
+
+fn raw_config(home: &Path) -> Result<Value, String> {
+    match std::fs::read(home.join(CONFIG_FILE)) {
+        Ok(bytes) => serde_json::from_slice::<Value>(&bytes)
+            .ok()
+            .filter(|v| v.is_object() && v["schema"].as_i64() == Some(1) && v["endpoints"].is_array())
+            .ok_or_else(|| "webhooks.json ist beschädigt und bleibt unverändert.".to_string()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(json!({"schema": 1, "endpoints": []})),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+fn save_config(home: &Path, v: &Value) -> Result<(), String> {
+    fsutil::write_atomic(&home.join(CONFIG_FILE), &serde_json::to_vec_pretty(v).map_err(|e| e.to_string())?).map_err(|e| e.to_string())
+}
+
+/// Endpunkte für die Oberfläche: nie das Secret, nur ob es lesbar ist
+pub fn endpoints_json(home: &Path) -> Vec<Value> {
+    Config::load(home)
+        .map(|c| {
+            c.endpoints
+                .iter()
+                .map(|e| json!({"id": e.id, "url": e.url, "events": e.events, "enabled": e.enabled,
+                    "secretOk": load_secret(home, &e.secret_ref).is_ok(), "urlOk": parse_url(&e.url).is_ok()}))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Endpunkt anlegen. `secret` (32 Zufallsbytes) und `id` kommen vom Aufrufer. Rückgabe: Eintrag und Signatur-Secret
+/// (`whsec_…`), das genau einmal angezeigt wird.
+pub fn add_endpoint(home: &Path, url: &str, events: &[String], id: &str, secret: [u8; 32]) -> Result<(Value, String), String> {
+    let url = url.trim();
+    parse_url(url).map_err(|e| format!("Adresse abgelehnt: {e}"))?;
+    if events.is_empty() || events.iter().any(|e| !EVENTS.contains(&e.as_str())) {
+        return Err("Mindestens ein bekanntes Ereignis auswählen.".into());
+    }
+    if id.is_empty() || id.len() > 64 || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        return Err("Ungültige ID.".into());
+    }
+    let mut cfg = raw_config(home)?;
+    let list = cfg["endpoints"].as_array_mut().ok_or("webhooks.json ist beschädigt.")?;
+    if list.len() >= 16 {
+        return Err("Höchstens 16 Webhooks.".into());
+    }
+    if list.iter().any(|e| e["id"] == id) {
+        return Err("ID schon vergeben.".into());
+    }
+    let secret_ref = format!("tell.webhook.{id}");
+    let secret_text = format!("whsec_{}", hex(&secret));
+    let secret_path = home.join(SECRETS_DIR).join(&secret_ref);
+    crate::connections::write_secret(crate::connections::sealer(), &secret_path, secret_text.as_bytes()).map_err(|e| e.to_string())?;
+    let mut events: Vec<String> = events.to_vec();
+    events.sort();
+    events.dedup();
+    let entry = json!({"id": id, "url": url, "events": events, "payload_mode": "id_only", "enabled": true, "secret_ref": secret_ref});
+    list.push(entry.clone());
+    if let Err(e) = save_config(home, &cfg) {
+        // Kein Endpunkt ohne Eintrag: das eben geschriebene Secret nicht als Waise liegen lassen
+        let _ = std::fs::remove_file(&secret_path);
+        return Err(e);
+    }
+    Ok((entry, secret_text))
+}
+
+pub fn set_endpoint_enabled(home: &Path, id: &str, enabled: bool) -> Result<(), String> {
+    let mut cfg = raw_config(home)?;
+    let ep = cfg["endpoints"]
+        .as_array_mut()
+        .and_then(|l| l.iter_mut().find(|e| e["id"] == id))
+        .ok_or("Webhook nicht gefunden.")?;
+    ep["enabled"] = json!(enabled);
+    save_config(home, &cfg)
+}
+
+/// Endpunkt und sein Secret entfernen; offene Zustellungen brechen beim nächsten Versuch ab (kein Endpunkt, kein Secret)
+pub fn remove_endpoint(home: &Path, id: &str) -> Result<(), String> {
+    let mut cfg = raw_config(home)?;
+    let list = cfg["endpoints"].as_array_mut().ok_or("webhooks.json ist beschädigt.")?;
+    let pos = list.iter().position(|e| e["id"] == id).ok_or("Webhook nicht gefunden.")?;
+    let removed = list.remove(pos);
+    save_config(home, &cfg)?;
+    if let Some(r) = removed["secret_ref"].as_str().filter(|r| valid_ref(r)) {
+        match std::fs::remove_file(home.join(SECRETS_DIR).join(r)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.to_string()),
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 // MARK: Ereignis
@@ -480,12 +594,29 @@ fn headers_for(event: &str, delivery: &str, timestamp: u64, signature: String) -
     ]
 }
 
+const REVOKED: &str = "Freigabe zurückgenommen";
+
+fn permits_attempt(home: &Path, event: &str, body: &str) -> bool {
+    let Ok(data) = serde_json::from_str::<Value>(body) else { return false };
+    if data["event"] != event { return false; }
+    match event {
+        "meeting.started" | "meeting.completed" | "transcript.ready" | "meeting.failed" =>
+            data["data"] == json!({"resource":"meeting"}) && data["payload_mode"] == "id_only"
+                && data["resource_id"].as_str().is_some_and(|id| crate::meeting::permits_delivery(home, id)),
+        "dictation.created" => data["data"]["resource"] == "dictation" && Access::load(home).dictations,
+        "webhook.test" => data["data"]["resource"] == "test",
+        _ => false,
+    }
+}
+
 /// Ein Versuch: URL prüfen, auflösen, signieren, senden. `Err` enthält nie Inhalte und nie die URL.
-fn attempt(transport: &dyn Transport, url: &str, secret: &[u8], event: &str, delivery: &str, body: &str) -> Result<u16, String> {
+fn attempt(home: &Path, transport: &dyn Transport, url: &str, secret: &[u8], event: &str, delivery: &str, body: &str) -> Result<u16, String> {
     let target = parse_url(url).map_err(|e| format!("URL abgelehnt ({})", e.code()))?;
     let addrs = resolve(&target).map_err(|e| format!("URL abgelehnt ({})", e.code()))?;
     let ts = now_secs();
     let headers = headers_for(event, delivery, ts, signature(secret, ts, body.as_bytes()));
+    // DNS may block long enough for a permission change. Check again at the transport boundary.
+    if !permits_attempt(home, event, body) { return Err(REVOKED.into()); }
     transport.post(&target, &addrs, &headers, body.as_bytes())
 }
 
@@ -503,8 +634,8 @@ fn with_outbox<R>(home: &Path, create: bool, f: impl FnOnce(&mut Vec<Value>) -> 
     let _guard = OUTBOX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let path = outbox_path(home);
     let mut rows: Vec<Value> = match std::fs::read(&path) {
-        Ok(b) => serde_json::from_slice::<Value>(&b).ok().and_then(|v| v["deliveries"].as_array().cloned()).unwrap_or_default(),
-        Err(_) if create => vec![],
+        Ok(b) => serde_json::from_slice::<Value>(&b).ok()?["deliveries"].as_array()?.clone(),
+        Err(e) if create && e.kind() == std::io::ErrorKind::NotFound => vec![],
         Err(_) => return None,
     };
     let before = Value::Array(rows.clone());
@@ -513,7 +644,7 @@ fn with_outbox<R>(home: &Path, create: bool, f: impl FnOnce(&mut Vec<Value>) -> 
         let finished = rows.iter().filter(|r| r["status"] != "pending").count();
         let mut drop_n = finished.saturating_sub(KEEP_FINISHED);
         rows.retain(|r| r["status"] == "pending" || { let keep = drop_n == 0; drop_n = drop_n.saturating_sub(1); keep });
-        let _ = fsutil::write_atomic(&path, serde_json::to_vec_pretty(&json!({"schema": 1, "deliveries": rows})).unwrap_or_default().as_slice());
+        fsutil::write_atomic(&path, &serde_json::to_vec_pretty(&json!({"schema": 1, "deliveries": rows})).ok()?).ok()?;
     }
     Some(out)
 }
@@ -542,17 +673,22 @@ fn run_delivery(home: &Path, id: &str, transport: &dyn Transport, waits: &[u64])
                 }
             });
         };
+        let next = row["next_at"].as_u64().unwrap_or_default();
+        if next > now_secs() {
+            std::thread::sleep(Duration::from_secs(next.saturating_sub(now_secs()).min(120)));
+            continue;
+        }
+        let body = row["body"].as_str().unwrap_or("");
+        if !permits_attempt(home, &event, body) { return cancel(REVOKED); }
         // Der Mensch kann zwischen den Versuchen alles zurücknehmen: Endpunkt, Freigabe, Secret
         let endpoint = Config::load(home).and_then(|c| c.endpoints.into_iter().find(|e| e.id == endpoint_id && e.enabled && e.events.contains(&event)));
         let Some(endpoint) = endpoint else { return cancel("Endpunkt entfernt oder ausgeschaltet") };
-        if event == "dictation.created" && !Access::load(home).dictations {
-            return cancel("Freigabe für Diktate zurückgenommen");
-        }
         let secret = match load_secret(home, &endpoint.secret_ref) {
             Ok(s) => s,
             Err(e) => return cancel(&e.to_string()),
         };
-        let result = attempt(transport, &endpoint.url, &secret, &event, id, row["body"].as_str().unwrap_or(""));
+        let result = attempt(home, transport, &endpoint.url, &secret, &event, id, body);
+        if matches!(&result, Err(reason) if reason == REVOKED) { return cancel(REVOKED); }
         let attempts = row["attempts"].as_u64().unwrap_or(0) as u32 + 1;
         let delivered = matches!(result, Ok(200..=299));
         let wait = (!delivered && attempts < MAX_ATTEMPTS).then(|| waits.get(attempts as usize - 1).copied().unwrap_or(120));
@@ -603,6 +739,44 @@ pub fn resume_with(home: &Path, transport: Arc<dyn Transport>, waits: Vec<u64>) 
     for id in open {
         spawn_delivery(home.to_path_buf(), id, transport.clone(), waits.clone());
     }
+}
+
+#[derive(Clone, Copy)]
+pub enum MeetingEvent {
+    Started,
+    Completed,
+    Ready,
+    Failed,
+}
+
+pub fn meeting_event(home: &Path, id: &str, event: MeetingEvent) {
+    for delivery in enqueue_meeting(home, id, event) {
+        spawn_delivery(home.to_owned(), delivery, Arc::new(SystemTransport), RETRY_WAITS.to_vec());
+    }
+}
+
+fn enqueue_meeting(home: &Path, id: &str, event: MeetingEvent) -> Vec<String> {
+    let name = match event {
+        MeetingEvent::Started => "meeting.started",
+        MeetingEvent::Completed => "meeting.completed",
+        MeetingEvent::Ready => "transcript.ready",
+        MeetingEvent::Failed => "meeting.failed",
+    };
+    let Some(config) = Config::load(home) else { return vec![] };
+    if !crate::meeting::permits_delivery(home, id) {
+        return vec![];
+    }
+    let event_id = fsutil::uuid_v4();
+    let body = envelope(&config.source_device, name, &event_id, id, "meeting", None);
+    config.active_for(name).into_iter().filter_map(|ep| {
+        load_secret(home, &ep.secret_ref).ok()?;
+        let delivery = fsutil::uuid_v4();
+        let entry = json!({"delivery_id": delivery, "endpoint_id": ep.id, "event_id": event_id,
+            "event": name, "status": "pending", "attempts": 0, "http_code": null,
+            "last_error": null, "created_at": now_secs(), "next_at": now_secs(), "body": body});
+        with_outbox(home, true, |rows| rows.push(entry))?;
+        Some(delivery)
+    }).collect()
 }
 
 // MARK: Diktat
@@ -712,7 +886,7 @@ pub fn send_test(home: &Path, url_or_id: &str, transport: &dyn Transport) -> Res
     let (delivery, event_id) = (fsutil::uuid_v4(), fsutil::uuid_v4());
     let body = envelope(&cfg.source_device, "webhook.test", &event_id, &ep.id, "test", None);
     let started = Instant::now();
-    let code = attempt(transport, &ep.url, &secret, "webhook.test", &delivery, &body).map_err(TestError::Send)?;
+    let code = attempt(home, transport, &ep.url, &secret, "webhook.test", &delivery, &body).map_err(TestError::Send)?;
     Ok(TestResult { endpoint_id: ep.id.clone(), http_code: code, delivered: (200..300).contains(&code), millis: started.elapsed().as_millis() })
 }
 
@@ -735,12 +909,19 @@ mod tests {
 
     #[test]
     fn ssrf_table() {
-        for ok in ["https://hooks.example.org/tell", "http://127.0.0.1:8080/x", "http://[::1]:9/x", "http://localhost/x", "https://10.0.0.5/x", "https://100.64.0.1/x", "https://192.168.1.2:8443/x"] {
+        assert!(blocked_range(IpAddr::V6(Ipv6Addr::LOCALHOST)).is_some());
+        for ok in [
+            "https://hooks.example.org/tell", "http://127.0.0.1:8080/x", "http://[::1]:9/x", "http://localhost/x",
+            "https://10.0.0.5/x", "https://100.64.0.1/x", "https://192.168.1.2:8443/x",
+            "https://[::8.8.8.8]/", "https://[64:ff9b::808:808]/", "https://[2002:808:808::]/",
+        ] {
             assert!(parse_url(ok).is_ok(), "{ok}");
         }
         for bad in [
             "http://example.com", "ftp://x.org", "https://user:pw@example.com", "https://2130706433/", "https://0x7f.1/", "https://0177.0.0.1/", "https://127.0.0.2/",
             "https://169.254.169.254/latest", "https://100.100.100.200/", "https://0.0.0.0/", "https://224.0.0.1/", "https://240.0.0.1/", "https://[::]/", "https://[fe80::1]/",
+            "https://[0:0:0:0:0:0:0:1]/", "https://[::127.0.0.1]/", "https://[::169.254.169.254]/",
+            "https://[64:ff9b::a9fe:a9fe]/", "https://[2002:7f00:1::]/",
             "https://[ff02::1]/", "https://[fd00:ec2::254]/", "https://[::ffff:127.0.0.1]/", "https://[::ffff:169.254.169.254]/", "http://10.0.0.5/", "https://exa mple.com", "",
         ] {
             assert!(parse_url(bad).is_err(), "{bad}");
@@ -781,6 +962,106 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         log(home)
+    }
+
+    #[test]
+    fn loopback_lock_after_first_post_cancels_retry_without_a_second_connection() {
+        use std::{io::{BufRead, BufReader}, net::TcpListener};
+        let tmp = setup(false, "0123456789abcdef");
+        let home = tmp.path();
+        let receiver = TcpListener::bind("127.0.0.1:0").unwrap();
+        receiver.set_nonblocking(true).unwrap();
+        let url = format!("http://{}/events", receiver.local_addr().unwrap());
+        std::fs::write(home.join(CONFIG_FILE), json!({"schema":1,"endpoints":[{
+            "id":"a","url":url,"events":["meeting.started"],"payload_mode":"id_only",
+            "enabled":true,"secret_ref":"tell.webhook.ep-1"
+        }]}).to_string()).unwrap();
+        let dir = home.join("data/meetings");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("fixture.json");
+        std::fs::write(&file, br#"{"id":"fixture","privacy":"standard"}"#).unwrap();
+        let job = enqueue_meeting(home, "fixture", MeetingEvent::Started).pop().unwrap();
+        std::thread::scope(|scope| {
+            let sender = scope.spawn(|| run_delivery(home, &job, &SystemTransport, &[0; 4]));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut socket = loop {
+                match receiver.accept() {
+                    Ok((socket, _)) => break socket,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+                        std::thread::sleep(Duration::from_millis(5)),
+                    Err(e) => panic!("missing first request: {e}"),
+                }
+            };
+            // Windows vererbt den Non-Blocking-Modus des Listeners: ohne Umschalten bricht das Lesen mit `WouldBlock` ab
+            socket.set_nonblocking(false).unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut request = BufReader::new(&socket);
+            let headers = request.by_ref().lines().map(Result::unwrap).take_while(|line| !line.is_empty()).collect::<Vec<_>>();
+            let header = |key: &str| headers.iter().find_map(|s| s.strip_prefix(key)).unwrap();
+            let mut body = vec![0; header("Content-Length: ").parse().unwrap()];
+            request.read_exact(&mut body).unwrap();
+            assert_eq!(header("X-Tell-Signature-256: "), signature(b"0123456789abcdef", header("X-Tell-Timestamp: ").parse().unwrap(), &body));
+            std::fs::write(&file, br#"{"id":"fixture","privacy":"local"}"#).unwrap();
+            socket.write_all(b"HTTP/1.1 503 Busy\r\nContent-Length: 0\r\n\r\n").unwrap();
+            sender.join().unwrap();
+        });
+        assert_eq!(receiver.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        let rows = log(home);
+        assert_eq!(rows[0]["attempts"], 1);
+        assert_eq!(rows[0]["status"], "cancelled");
+        assert!(!std::fs::read_to_string(outbox_path(home)).unwrap().contains("fixture"));
+    }
+
+    #[test]
+    fn meeting_policy_model_blocks_every_locked_trace_before_io_and_resume() {
+        let events = [MeetingEvent::Started, MeetingEvent::Completed, MeetingEvent::Ready, MeetingEvent::Failed];
+        for (privacy, profile, permitted) in [
+            ("standard", None, true), ("standard", Some("privat"), true), ("standard", Some("genai"), true),
+            ("local", None, false), ("point", None, false), ("kunde", None, false),
+            ("standard", Some("point"), false), ("standard", Some("kunde"), false),
+            ("standard", Some("local"), false), ("standard", Some("future"), false), ("", None, false),
+        ] {
+            let tmp = setup(false, "0123456789abcdef");
+            let home = tmp.path();
+            let dir = home.join("data/meetings");
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("fixture.json");
+            std::fs::write(home.join(CONFIG_FILE), json!({"schema":1,"endpoints":[{
+                "id":"a","url":"http://127.0.0.1:9/hook","events":EVENTS,"payload_mode":"inline",
+                "enabled":true,"secret_ref":"tell.webhook.ep-1"
+            }]}).to_string()).unwrap();
+            let write = |privacy: &str, profile: Option<&str>| std::fs::write(&path, json!({
+                "id":"fixture","privacy":privacy,"sync_profile":profile,"title":"NEVER SEND"
+            }).to_string()).unwrap();
+            let transport = Recorder(Mutex::new(vec![]), Mutex::new(vec![503, 204]));
+            write(privacy, profile);
+            for event in events {
+                let jobs = enqueue_meeting(home, "fixture", event);
+                assert_eq!(jobs.len(), usize::from(permitted), "{privacy}/{profile:?}");
+                for job in jobs { run_delivery(home, &job, &transport, &[0]); }
+            }
+            if permitted {
+                let calls = transport.0.lock().unwrap();
+                assert_eq!(calls.len(), 5);
+                assert_eq!(calls[0].1, calls[1].1);
+                for (headers, body) in calls.iter() {
+                    let header = |name| headers.iter().find(|(k,_)| k == name).unwrap().1.clone();
+                    assert_eq!(header("X-Tell-Signature-256"), signature(b"0123456789abcdef", header("X-Tell-Timestamp").parse().unwrap(), body));
+                    assert!(!String::from_utf8_lossy(body).contains("NEVER SEND"));
+                }
+                assert!(log(home).iter().all(|r| r["status"] == "delivered" && r["body"].is_null()));
+            } else {
+                assert!(!outbox_path(home).exists());
+                // Crash between enqueue and dispatch. The authoritative profile now denies every retry.
+                write("standard", None);
+                let job = enqueue_meeting(home, "fixture", MeetingEvent::Ready).pop().unwrap();
+                write(privacy, profile);
+                run_delivery(home, &job, &transport, &[0]);
+                assert!(transport.0.lock().unwrap().is_empty(), "zero HTTP calls, including headers");
+                assert_eq!(log(home)[0]["status"], "cancelled");
+                assert_eq!(log(home)[0]["attempts"], 0);
+            }
+        }
     }
 
     #[test]
@@ -830,4 +1111,53 @@ mod tests {
             assert!(!outbox_path(home.path()).exists(), "{name}: Outbox angelegt");
         }
     }
+
+    #[test]
+    fn endpoints_are_added_toggled_and_removed_with_their_secret() {
+        let home = tempfile::tempdir().unwrap();
+        let events = vec!["transcript.ready".to_string(), "meeting.started".to_string()];
+        assert!(add_endpoint(home.path(), "ftp://x", &events, "a", [1; 32]).is_err());
+        assert!(add_endpoint(home.path(), "https://example.org/hook", &["root".into()], "a", [1; 32]).is_err());
+        let (entry, secret) = add_endpoint(home.path(), "https://example.org/hook", &events, "a", [1; 32]).unwrap();
+        assert_eq!(entry["payload_mode"], "id_only");
+        assert!(secret.starts_with("whsec_"));
+        let listed = endpoints_json(home.path());
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0]["secretOk"], true);
+        assert!(!serde_json::to_string(&listed).unwrap().contains(&secret));
+        assert_eq!(load_secret(home.path(), "tell.webhook.a").unwrap(), secret.as_bytes());
+        assert!(add_endpoint(home.path(), "https://example.org/hook", &events, "a", [1; 32]).is_err());
+
+        set_endpoint_enabled(home.path(), "a", false).unwrap();
+        assert!(Config::load(home.path()).unwrap().active_for("transcript.ready").is_empty());
+        set_endpoint_enabled(home.path(), "a", true).unwrap();
+        assert_eq!(Config::load(home.path()).unwrap().active_for("transcript.ready").len(), 1);
+
+        remove_endpoint(home.path(), "a").unwrap();
+        assert!(endpoints_json(home.path()).is_empty());
+        assert!(!home.path().join(SECRETS_DIR).join("tell.webhook.a").exists());
+        assert!(remove_endpoint(home.path(), "a").is_err());
+
+        std::fs::write(home.path().join(CONFIG_FILE), "{kaputt").unwrap();
+        assert!(add_endpoint(home.path(), "https://example.org/hook", &events, "b", [1; 32]).is_err());
+        assert_eq!(std::fs::read_to_string(home.path().join(CONFIG_FILE)).unwrap(), "{kaputt");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_save_leaves_no_orphaned_secret() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let events = vec!["meeting.started".to_string()];
+        add_endpoint(home.path(), "https://example.org/hook", &events, "a", [1; 32]).unwrap();
+        // Secrets-Ordner bleibt beschreibbar, `webhooks.json` lässt sich nicht mehr ersetzen
+        std::fs::set_permissions(home.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+        let result = add_endpoint(home.path(), "https://example.org/other", &events, "b", [2; 32]);
+        std::fs::set_permissions(home.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(result.is_err());
+        assert!(!home.path().join(SECRETS_DIR).join("tell.webhook.b").exists(), "Secret ohne Endpunkt liegt noch da");
+        assert!(home.path().join(SECRETS_DIR).join("tell.webhook.a").exists());
+        assert_eq!(endpoints_json(home.path()).len(), 1);
+    }
+
 }

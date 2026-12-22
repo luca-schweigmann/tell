@@ -1,11 +1,19 @@
 <#
 .SYNOPSIS
   Legt Parakeet Ultra (INT8 für sherpa-onnx) als <Destination>\parakeet-tdt-0.6b-v3-int8 ab, erzeugt von build-ultra-int8.py.
-  Für den Build-Rechner und die E2E-Prüfung; Nutzer bekommen das Modell im Paket mitgeliefert.
+  Für den Build-Rechner, die E2E-Prüfung und das Offline-Paket (package*.ps1 -BundleModel). Store-MSIX und Setup kommen
+  ohne Modell aus: Tell lädt es beim ersten Start (src/model_download.rs) und prüft jede Datei gegen ein Manifest.
+  -ManifestOut schreibt dieses Manifest (Name, Dateien, Größe, SHA-256; ohne test_wavs). Es gehört fest in tell.exe
+  (include_str!), damit ein Download-Server keine anderen Dateien unterschieben kann; die Dateien selbst liegen dann
+  unter <Basis-URL>/<Datei> (Hosting = Veröffentlichung, nur mit Lucas Go).
   Der Ordner heißt weiter wie das Vorgängermodell: Er ist der Standard von `model` im gemeinsamen Kern, Linux nutzt ihn auch.
 #>
 [CmdletBinding()]
-param([Parameter(Mandatory)] [string] $Destination)
+param(
+    [Parameter(Mandatory)] [string] $Destination,
+    # Pfad für model-manifest.json (leer = keins schreiben)
+    [string] $ManifestOut
+)
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
@@ -36,5 +44,14 @@ foreach ($file in $clips.Keys) {
     $hash = (Get-FileHash "$path.neu" -Algorithm SHA256).Hash.ToLowerInvariant()
     if ($hash -ne $clips[$file]) { throw "$file hat einen unerwarteten SHA-256: $hash" }
     Move-Item -Force "$path.neu" $path
+}
+if ($ManifestOut) {
+    $files = Get-ChildItem $target -File | Sort-Object Name | ForEach-Object {
+        [ordered]@{ path = $_.Name; size = $_.Length; sha256 = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant() }
+    }
+    $manifest = [ordered]@{ name = (Split-Path $target -Leaf); files = @($files) }
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent ([IO.Path]::GetFullPath($ManifestOut))) | Out-Null
+    [IO.File]::WriteAllText([IO.Path]::GetFullPath($ManifestOut), ($manifest | ConvertTo-Json -Depth 4), (New-Object Text.UTF8Encoding($false)))
+    Write-Host "Manifest: $ManifestOut ($(@($files).Count) Dateien, $([Math]::Round((@($files) | Measure-Object -Property size -Sum).Sum / 1MB)) MB)"
 }
 Write-Host "Modell bereit: $target"

@@ -147,8 +147,8 @@ enum DeepAppContext {
 
     // MARK: - Einstieg
 
-    static func capture(app: FrontApp?, ctx: DictationContext, axApp: AXUIElement? = nil) -> DeepAppSnapshot? {
-        guard !ctx.secure else { return nil }
+    static func capture(app: FrontApp?, ctx: DictationContext) -> DeepAppSnapshot? {
+        guard app?.pid != getpid(), !ctx.secure else { return nil }
         let bundle = app?.bundleID ?? ctx.bundleID
         guard !T3Bridge.isT3App(bundle) else { return nil }
         let deadline = Deadline(seconds: totalBudget)
@@ -156,11 +156,11 @@ enum DeepAppContext {
 
         let snap: DeepAppSnapshot?
         if isTerminalBundle(id) {
-            snap = captureTerminal(app: app, ctx: ctx, axApp: axApp, deadline: deadline)
+            snap = captureTerminal(app: app, ctx: ctx, deadline: deadline)
         } else if let port = localPort(fullURL: ctx.fullURL, domain: ctx.domain) {
             snap = captureLocalhost(port: port, deadline: deadline)
         } else if id == "com.apple.finder" {
-            snap = captureFinder(ctx: ctx, axApp: axApp, deadline: deadline)
+            snap = captureFinder(ctx: ctx, axApp: app.flatMap { ContextCapture.externalApplication($0.pid) }, deadline: deadline)
         } else {
             snap = captureDocument(bundleID: id, ctx: ctx, deadline: deadline)
         }
@@ -412,10 +412,10 @@ enum DeepAppContext {
         return (best.0, best.1, best.2 > 0)
     }
 
-    private static func captureTerminal(app: FrontApp?, ctx: DictationContext, axApp: AXUIElement?, deadline: Deadline) -> DeepAppSnapshot? {
+    private static func captureTerminal(app: FrontApp?, ctx: DictationContext, deadline: Deadline) -> DeepAppSnapshot? {
         // AX zuerst: kostet wenig und darf nie hinter langsamen Unterprozessen verhungern.
         var rawText: String?
-        switch focusedTerminalText(app: app, axApp: axApp) {
+        switch focusedTerminalText(app: app) {
         case .secure: return nil
         case .text(let t): rawText = t
         case .none: break
@@ -492,14 +492,10 @@ enum DeepAppContext {
 
     private enum AXText { case secure, text(String), none }
 
-    private static func focusedTerminalText(app: FrontApp?, axApp: AXUIElement?) -> AXText {
-        guard AXIsProcessTrusted() else { return .none }
-        let root: AXUIElement
-        if let axApp { root = axApp }
-        else if let pid = app?.pid, pid > 1 { root = AXUIElementCreateApplication(pid) }
-        else { return .none }
+    private static func focusedTerminalText(app: FrontApp?) -> AXText {
+        guard AXIsProcessTrusted(), let pid = app?.pid, pid > 1,
+              let root = ContextCapture.externalApplication(pid) else { return .none }
         AXUIElementSetMessagingTimeout(root, 0.04)
-        // `axApp` darf App-Element oder bereits das fokussierte Element sein.
         let element = axElement(root, kAXFocusedUIElementAttribute) ?? root
         if ContextCapture.isSecure(element) { return .secure }
         AXUIElementSetMessagingTimeout(element, 0.05)

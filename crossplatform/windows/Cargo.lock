@@ -2202,7 +2202,7 @@ dependencies = [
 
 [[package]]
 name = "tell-core"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "base64 0.22.1",
  "clap",
@@ -2218,6 +2218,7 @@ dependencies = [
  "sha2 0.10.9",
  "sherpa-onnx",
  "signal-hook",
+ "subtle",
  "tar",
  "thiserror",
  "tokenizers",
@@ -2227,10 +2228,9 @@ dependencies = [
 ]
 
 [[package]]
-name = "tell-win"
-version = "0.5.1"
+name = "tell-desktop"
+version = "0.6.0"
 dependencies = [
- "ab_glyph",
  "aes-gcm",
  "base64 0.22.1",
  "chrono",
@@ -2246,6 +2246,22 @@ dependencies = [
  "thiserror",
  "tiny-skia",
  "unicode-normalization",
+ "url",
+]
+
+[[package]]
+name = "tell-win"
+version = "0.6.0"
+dependencies = [
+ "ab_glyph",
+ "png",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tell-core",
+ "tell-desktop",
+ "tempfile",
+ "tiny-skia",
  "url",
  "velopack",
  "wasapi",

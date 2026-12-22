@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import Security
 import TellClips
 import TellCore
 import TellMeetings
@@ -62,9 +63,10 @@ public enum MCPLauncher {
         return options
     }
 
-    public static func makeConfig(from options: Options, home: URL = TellHome.url) -> MCPServer.Config {
-        let archive = options.dir.map { MeetingArchive(dir: URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath, isDirectory: true)) }
-            ?? MeetingArchive(dir: home.appendingPathComponent("data/meetings"))
+    public static func makeConfig(from options: Options, home: URL = TellHome.url,
+                                  keys: any JournalKeyStore = KeychainJournalKey(allowInteraction: false)) -> MCPServer.Config {
+        let archive = options.dir.map { MeetingArchive(dir: URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath, isDirectory: true), keys: keys) }
+            ?? MeetingArchive(dir: home.appendingPathComponent("data/meetings"), keys: keys)
         // langlebiger Prozess: unveränderte `.sealed`-Dateien werden nur einmal entschlüsselt (nur im Speicher)
         let index = MeetingIndex(archive: archive)
         let privacy = AgentPrivacyStore(home: home)
@@ -73,8 +75,8 @@ public enum MCPLauncher {
         let agents = AgentAccessStore(home: home)
         let shares = options.shares.map { AgentShareStore(url: URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath)) }
             ?? AgentShareStore(url: home.appendingPathComponent("data/meetings/agent-shares.json"))
-        let clips = options.clips.map { ClipStore(root: URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath, isDirectory: true), keys: KeychainJournalKey()) }
-            ?? ClipStore(root: home.appendingPathComponent("Clips"), keys: KeychainJournalKey())
+        let clips = options.clips.map { ClipStore(root: URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath, isDirectory: true), keys: keys) }
+            ?? ClipStore(root: home.appendingPathComponent("Clips"), keys: keys)
         let logURL = options.validationLog.map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath) }
             ?? home.appendingPathComponent("mcp-validation.jsonl")
         var config = MCPServer.Config(includeProtected: options.includeProtected,
@@ -105,6 +107,19 @@ public enum MCPLauncher {
     }
 
     public static func run(_ args: [String]) async {
+        #if os(macOS)
+        // Der klassische macOS-Login-Schlüsselbund steuert Dialoge auch pro Prozess.
+        // Nur im eigenständigen Server abschalten, nie beim Erstellen einer Config in der App.
+        SecKeychainSetUserInteractionAllowed(false)
+        if args.first == "token" || args.first == "serve" {
+            do { try await LocalAPICommand.run(args) }
+            catch {
+                FileHandle.standardError.write(Data(("tell-mcp: HTTP-Aufruf fehlgeschlagen. Port, Token-ID und Zugriffsrechte prüfen.\n" + LocalAPICommand.help + "\n").utf8))
+                exit(2)
+            }
+            return
+        }
+        #endif
         let options: Options
         do {
             options = try parse(args)
@@ -113,6 +128,9 @@ public enum MCPLauncher {
             exit(2)
         }
         if options.showHelp {
+            #if os(macOS)
+            print(LocalAPICommand.help)
+            #endif
             print("Nutzung: tell-mcp [--dir <journal>] [--glossary <glossary.json>] [--shares <agent-shares.json>] [--clips <clips-ordner>] [--validation-log <datei>]  (MCP über stdio, nur freigegebene Einträge)")
             return
         }

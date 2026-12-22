@@ -49,6 +49,18 @@ final class LocalMeetingPrivacyTests: XCTestCase {
         )
     }
 
+    func testClipboardRechecksLockEvenForAnAlreadyOpenMenu() throws {
+        let first = makeCompanion()
+        let standard = meeting(id: "clipboard", label: nil)
+        first.addMeeting(standard)
+        let turn = try XCTUnwrap(standard.transcript.first)
+        XCTAssertEqual(first.clipboardText(meetingID: standard.id, turn: turn), turn.text)
+        XCTAssertTrue(first.lockMeeting(id: standard.id, label: "POINT"))
+        XCTAssertNil(first.clipboardText(meetingID: standard.id, turn: turn))
+        XCTAssertNil(makeCompanion().clipboardText(meetingID: standard.id, turn: turn))
+        XCTAssertNil(first.clipboardText(meetingID: "missing", turn: turn))
+    }
+
     // MARK: - Local summary
 
     func testSummaryWorksForStandardAndLokalWithoutAnyNetworkRequest() async throws {

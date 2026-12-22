@@ -115,6 +115,15 @@ public final class WebhookOutbox: @unchecked Sendable {
 
     // MARK: Lesen (legt nie eine Datenbank an)
 
+    public func nextAttempt() -> Date? {
+        withDB(create: false) { db -> Date? in
+            guard let st = Self.prepare(db, "select min(next_attempt_at) from deliveries where status = 'pending'") else { return nil }
+            defer { sqlite3_finalize(st) }
+            guard sqlite3_step(st) == SQLITE_ROW, sqlite3_column_type(st, 0) != SQLITE_NULL else { return nil }
+            return Date(timeIntervalSince1970: sqlite3_column_double(st, 0))
+        } ?? nil
+    }
+
     public func due(at now: Date = Date(), limit: Int = 50) -> [Due] {
         withDB(create: false) { db in
             let sql = "select \(Self.columns), body from deliveries where status = 'pending' and next_attempt_at <= ? and body is not null "

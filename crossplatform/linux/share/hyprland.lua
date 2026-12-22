@@ -1,7 +1,7 @@
 -- Tell für Hyprland. Einbinden mit einer Zeile am Ende von ~/.config/hypr/hyprland.lua:
 --   dofile(os.getenv("HOME") .. "/.local/share/tell/current/share/hyprland.lua")
 
--- Taste halten, sprechen, loslassen. Andere Taste: vor dem dofile `tell_key = "F9"` setzen.
+-- Taste halten oder antippen, sprechen, loslassen oder nochmal antippen. Andere Taste: vor dem dofile `tell_key = "F9"` setzen.
 local key = tell_key or "Control_R"
 local tell = os.getenv("HOME") .. "/.local/bin/tell trigger fire primary "
 

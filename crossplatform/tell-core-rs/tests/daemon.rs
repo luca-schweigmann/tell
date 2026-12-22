@@ -9,13 +9,14 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 use tell_core::asr::{transcribe_long, AsrEngine, AsrError, MockAsr};
 use tell_core::daemon::{request, request_json, Daemon, DaemonError, End, Engine, Services, Started, StopCapture, Stopper};
-use tell_core::platform::{HotkeyEvent, InjectError, TextInjector, TriggerId};
+use tell_core::platform::{CmdOutput, HotkeyBackend, HotkeyEvent, InjectError, ScriptedRunner, TextInjector, TriggerId};
 use tell_core::recorder::{RecordingStore, SessionState};
 
 #[derive(Clone, Default)]
 struct Screen {
     pasted: Arc<Mutex<Vec<String>>>,
     hints: Arc<Mutex<Vec<String>>>,
+    escape_backend: Option<(HotkeyBackend, Arc<ScriptedRunner>)>,
     refuse: bool,
 }
 
@@ -71,6 +72,9 @@ fn run_in(dir: tempfile::TempDir, pcm: Vec<i16>, pre_roll: u64, screen: Screen, 
     })
     .unwrap();
     let (keys, events) = std::sync::mpsc::channel();
+    if let Some((backend, runner)) = &screen.escape_backend {
+        d.set_escape_backend(backend.clone(), runner.clone());
+    }
     d.follow(events);
     let stopper = d.stopper();
     Run { dir, socket, screen, stopper, thread: std::thread::spawn(move || d.run()), keys }
@@ -464,11 +468,12 @@ fn a_hotkey_that_became_a_combination_discards_the_recording() {
     eventually("Aufnahme läuft", || r.ask("status")["state"] == "recording");
     r.keys.send(HotkeyEvent { trigger: TriggerId::Primary, pressed: false, cancelled: true }).unwrap();
     eventually("Aufnahme verworfen", || r.ask("status")["state"] == "idle");
-    std::thread::sleep(Duration::from_millis(200));
+    // Idle is published before the microphone stops and the recorder discards its file.
+    eventually("keine Datei bleibt liegen", || {
+        std::fs::read_dir(r.dir.path().join("recordings")).unwrap().next().is_none()
+    });
     assert!(r.screen.pasted.lock().unwrap().is_empty());
     assert!(r.pending().is_empty());
-    let left = std::fs::read_dir(r.dir.path().join("recordings")).unwrap().count();
-    assert_eq!(left, 0, "keine Datei bleibt liegen");
     r.end().unwrap();
 }
 
@@ -969,4 +974,106 @@ fn insert_last_inserts_the_latest_saved_text_even_from_a_failed_dictation() {
     let q = request_json(&r.socket, &serde_json::json!({"cmd": "recover", "queued": true})).unwrap();
     assert_eq!((q["ok"].as_bool(), q["queued"].as_bool()), (Some(true), Some(true)), "{q}");
     r.end().unwrap();
+}
+
+fn escape(r: &Run, id: u64, down: bool) {
+    let reply = request_json(&r.socket, &serde_json::json!({"cmd":"escape", "recording_id":id, "down":down})).unwrap();
+    assert_eq!(reply["ok"], true);
+}
+
+#[test]
+fn short_escape_cancels_only_its_own_recording() {
+    let r = run(seconds(1), Screen::default(), PATIENT, || Ok(Arc::new(MockAsr::text("Hallo"))));
+    let first = r.ask("start")["recording_id"].as_u64().unwrap();
+    escape(&r, first, true);
+    assert_eq!(r.ask("status")["state"], "idle");
+    assert!(r.screen.pasted.lock().unwrap().is_empty());
+    assert_eq!(r.ask("start")["state"], "recording");
+    escape(&r, first, false);
+    escape(&r, first, true);
+    let status = r.ask("status");
+    assert!(status["cancel_hint_seconds"].is_null());
+    assert_eq!(status["state"], "recording");
+    assert_eq!(r.ask("stop")["text"], "Hallo");
+    assert!(matches!(r.end(), Ok(End::Stopped)));
+}
+
+#[test]
+#[ignore = "Echtzeitprüfung des Daemon-Protokolls über 33 Sekunden"]
+fn armed_escape_keeps_capture_and_normal_delivery_alive() {
+    let r = run(seconds(32), Screen::default(), PATIENT, || Ok(Arc::new(MockAsr::text("Hallo"))));
+    let first = r.ask("start")["recording_id"].as_u64().unwrap();
+    std::thread::sleep(Duration::from_secs(30));
+    escape(&r, first, true);
+    let armed = r.ask("status");
+    assert_eq!(armed["state"], "recording");
+    assert!(armed["cancel_hint_seconds"].as_f64().unwrap() > 0.0);
+    escape(&r, first, true);
+    std::thread::sleep(Duration::from_millis(2550));
+    let expired = r.ask("status");
+    assert!(expired["cancel_hint_seconds"].is_null());
+    assert!(expired["seconds"].as_f64().unwrap() > armed["seconds"].as_f64().unwrap());
+    escape(&r, first, false);
+    escape(&r, first, true);
+    assert!(r.ask("status")["cancel_hint_seconds"].as_f64().is_some());
+    let result = r.ask("stop");
+    assert_eq!(result["seconds"], 32.0);
+    assert_eq!(result["text"], "Hallo");
+    assert_eq!(*r.screen.pasted.lock().unwrap(), ["Hallo"]);
+    assert!(r.ask("status")["cancel_hint_seconds"].is_null());
+    let second = r.ask("start")["recording_id"].as_u64().unwrap();
+    assert!(r.ask("status")["cancel_hint_seconds"].is_null());
+    escape(&r, second, true);
+    assert_eq!(r.ask("status")["state"], "idle");
+    assert!(matches!(r.end(), Ok(End::Stopped)));
+}
+
+#[test]
+#[ignore = "30 Sekunden Echtzeit, nur ohne DISPLAY oder unter isoliertem Xvfb"]
+fn armed_escape_notifies_only_x11() {
+    use HotkeyBackend::*;
+    let runs = [X11, Hyprland, WaylandPortal, Windows, Unsupported].map(|backend| {
+        let runner = Arc::new(ScriptedRunner::new(&["notify-send", "hyprctl"], |_| Ok(CmdOutput::ok("ok"))));
+        let screen = Screen { escape_backend: Some((backend.clone(), runner.clone())), ..Default::default() };
+        let r = run(seconds(1), screen, PATIENT, || Ok(Arc::new(MockAsr::text("Hallo"))));
+        let id = r.ask("start")["recording_id"].as_u64().unwrap();
+        (backend, Arc::strong_count(&runner), runner, r, id)
+    });
+    std::thread::sleep(Duration::from_secs(30));
+    for (_, _, runner, r, id) in &runs {
+        assert!(!runner.calls().iter().any(|c| c.program == "notify-send"));
+        escape(r, *id, true);
+        assert!(r.ask("status")["cancel_hint_seconds"].as_f64().unwrap() > 0.0);
+    }
+    for (backend, before, runner, r, _) in runs {
+        eventually("Benachrichtigung beendet", || Arc::strong_count(&runner) == before);
+        r.end().unwrap();
+        let calls: Vec<_> = runner.calls().into_iter().filter(|c| c.program == "notify-send").collect();
+        if backend == X11 {
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].args, ["--app-name=Tell", "--expire-time=2500", "Tell", "Nochmal Esc zum Abbrechen"]);
+            assert_eq!((calls[0].capture, calls[0].timeout), (false, Duration::from_millis(2500)));
+        } else {
+            assert!(calls.is_empty(), "{backend:?}: {calls:?}");
+        }
+    }
+}
+
+#[test]
+fn escape_rescues_audio_above_three_seconds_even_without_speech() {
+    for samples in [48_000, 48_001, 480_000] {
+        let r = run(vec![0; samples], Screen::default(), PATIENT, || Ok(Arc::new(MockAsr::text("Hallo"))));
+        let id = r.ask("start")["recording_id"].as_u64().unwrap();
+        escape(&r, id, true);
+        assert_eq!(r.ask("status")["state"], "idle");
+        let store = RecordingStore::new(r.dir.path().join("recordings"));
+        let pending = store.recover().unwrap();
+        assert_eq!(pending.len(), usize::from(samples > 48_000));
+        if let Some(p) = pending.first() {
+            assert_eq!(store.open(p).unwrap().samples, samples as u64);
+            assert!(!p.auto_recover());
+        }
+        assert!(r.screen.pasted.lock().unwrap().is_empty());
+        r.end().unwrap();
+    }
 }

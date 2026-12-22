@@ -65,6 +65,38 @@
         }
       }
     },
+    "Tap again": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nochmal tippen"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tap again"
+          }
+        }
+      }
+    },
+    "Tap again to cancel dictation": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nochmal tippen, um das Diktat abzubrechen"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tap again to cancel dictation"
+          }
+        }
+      }
+    },
     "Tap a word in History. Tell learns how you spell it.": {
       "localizations": {
         "de": {
@@ -5788,6 +5820,70 @@
           "stringUnit": {
             "state": "translated",
             "value": "Ready · %lld min"
+          }
+        }
+      }
+    },
+    "Couldn’t sync dictation profiles.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Profile konnten nicht abgeglichen werden."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn’t sync dictation profiles."
+          }
+        }
+      }
+    },
+    "Default profile": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Standardprofil"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Default profile"
+          }
+        }
+      }
+    },
+    "Dictation profile": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Diktierprofil"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Dictation profile"
+          }
+        }
+      }
+    },
+    "Sync dictation profiles": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Diktierprofile abgleichen"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sync dictation profiles"
           }
         }
       }
@@ -14303,6 +14399,886 @@
           "stringUnit": {
             "state": "translated",
             "value": "Try again"
+          }
+        }
+      }
+    },
+    "Agents": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Agents"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Agents"
+          }
+        }
+      }
+    },
+    "Agent webhook": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Agent-Webhook"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Agent webhook"
+          }
+        }
+      }
+    },
+    "Allow private network or tailnet": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Privates Netz oder Tailnet erlauben"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Allow private network or tailnet"
+          }
+        }
+      }
+    },
+    "Copied keys clear from the clipboard after 2 minutes.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kopierte Schlüssel verschwinden nach 2 Minuten aus der Zwischenablage."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Copied keys clear from the clipboard after 2 minutes."
+          }
+        }
+      }
+    },
+    "Copy key": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Schlüssel kopieren"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Copy key"
+          }
+        }
+      }
+    },
+    "Couldn’t change profile sync.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Profilabgleich konnte nicht geändert werden."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn’t change profile sync."
+          }
+        }
+      }
+    },
+    "Couldn’t load dictation profiles.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Diktierprofile konnten nicht geladen werden."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn’t load dictation profiles."
+          }
+        }
+      }
+    },
+    "Couldn’t save the change.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Änderung konnte nicht gespeichert werden."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn’t save the change."
+          }
+        }
+      }
+    },
+    "Create a new key?": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Neuen Schlüssel erstellen?"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Create a new key?"
+          }
+        }
+      }
+    },
+    "Create new key…": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Neuen Schlüssel erstellen …"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Create new key…"
+          }
+        }
+      }
+    },
+    "Dictation saved only on this iPhone.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Diktat nur auf diesem iPhone gespeichert."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Dictation saved only on this iPhone."
+          }
+        }
+      }
+    },
+    "Enter a full HTTPS address, such as https://example.com/tell.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bitte eine vollständige HTTPS-Adresse eintragen, etwa https://example.com/tell."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Enter a full HTTPS address, such as https://example.com/tell."
+          }
+        }
+      }
+    },
+    "Enter the address that should receive your dictations.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bitte die Adresse eintragen, die deine Diktate empfangen soll."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Enter the address that should receive your dictations."
+          }
+        }
+      }
+    },
+    "Everything only on this iPhone": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Alles nur auf diesem iPhone"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Everything only on this iPhone"
+          }
+        }
+      }
+    },
+    "Hide key": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Schlüssel ausblenden"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hide key"
+          }
+        }
+      }
+    },
+    "Incognito": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Inkognito"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Incognito"
+          }
+        }
+      }
+    },
+    "Last event delivered %@.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Letztes Ereignis %@ zugestellt."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Last event delivered %@."
+          }
+        }
+      }
+    },
+    "Last event held back for privacy (%@).": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Letztes Ereignis aus Datenschutzgründen zurückgehalten (%@)."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Last event held back for privacy (%@)."
+          }
+        }
+      }
+    },
+    "Last event stopped after several failed attempts (%@).": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Letztes Ereignis nach mehreren Fehlversuchen gestoppt (%@)."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Last event stopped after several failed attempts (%@)."
+          }
+        }
+      }
+    },
+    "Last event waiting to be sent again (%@).": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Letztes Ereignis wartet auf einen neuen Versuch (%@)."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Last event waiting to be sent again (%@)."
+          }
+        }
+      }
+    },
+    "New app dictations as text, end-to-end encrypted. No audio, keyboard dictations or password fields.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Neue Diktate aus der App als Text, Ende-zu-Ende verschlüsselt. Ohne Audio, Tastatur-Diktate und Passwortfelder."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "New app dictations as text, end-to-end encrypted. No audio, keyboard dictations or password fields."
+          }
+        }
+      }
+    },
+    "New key": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Neuer Schlüssel"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "New key"
+          }
+        }
+      }
+    },
+    "No sync, no shared dictations, no webhook.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kein Abgleich, keine geteilten Diktate, kein Webhook."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No sync, no shared dictations, no webhook."
+          }
+        }
+      }
+    },
+    "Off · %@": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Aus · %@"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Off · %@"
+          }
+        }
+      }
+    },
+    "On · %@": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "An · %@"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "On · %@"
+          }
+        }
+      }
+    },
+    "Only for addresses you run yourself.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nur für Adressen, die du selbst betreibst."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Only for addresses you run yourself."
+          }
+        }
+      }
+    },
+    "Only HTTPS addresses are allowed.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nur HTTPS-Adressen sind erlaubt."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Only HTTPS addresses are allowed."
+          }
+        }
+      }
+    },
+    "Optional, for your own agents": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Optional, für deine eigenen Agents"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Optional, for your own agents"
+          }
+        }
+      }
+    },
+    "Pair your Mac above first.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Koppel zuerst oben deinen Mac."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pair your Mac above first."
+          }
+        }
+      }
+    },
+    "Paused while “Everything only on this iPhone” or Incognito is on.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pausiert, solange „Alles nur auf diesem iPhone“ oder Inkognito an ist."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Paused while “Everything only on this iPhone” or Incognito is on."
+          }
+        }
+      }
+    },
+    "Remove webhook": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Webhook entfernen"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Remove webhook"
+          }
+        }
+      }
+    },
+    "Remove webhook?": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Webhook entfernen?"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Remove webhook?"
+          }
+        }
+      }
+    },
+    "Save and create key": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Speichern und Schlüssel erstellen"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Save and create key"
+          }
+        }
+      }
+    },
+    "Save new address…": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Neue Adresse speichern …"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Save new address…"
+          }
+        }
+      }
+    },
+    "Sending test…": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Test wird gesendet …"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sending test…"
+          }
+        }
+      }
+    },
+    "Sends new app dictations and standard meetings with transcript to your HTTPS address. Local, POINT and client meetings stay on this iPhone.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sendet neue App-Diktate und Standard-Meetings mit Transkript an deine HTTPS-Adresse. Lokale, POINT- und Kunden-Meetings bleiben auf diesem iPhone."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sends new app dictations and standard meetings with transcript to your HTTPS address. Local, POINT and client meetings stay on this iPhone."
+          }
+        }
+      }
+    },
+    "Send test": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Test senden"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Send test"
+          }
+        }
+      }
+    },
+    "Send to this address": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "An diese Adresse senden"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Send to this address"
+          }
+        }
+      }
+    },
+    "Share dictations with your Mac": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Diktate mit deinem Mac teilen"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Share dictations with your Mac"
+          }
+        }
+      }
+    },
+    "Show key": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Schlüssel anzeigen"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Show key"
+          }
+        }
+      }
+    },
+    "Signing key for the X-Tell-Signature-256 header": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Signaturschlüssel für den Header X-Tell-Signature-256"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Signing key for the X-Tell-Signature-256 header"
+          }
+        }
+      }
+    },
+    "Sync and the webhook pause while it’s on.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Abgleich und Webhook pausieren, solange es an ist."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sync and the webhook pause while it’s on."
+          }
+        }
+      }
+    },
+    "Sync is paused: everything stays on this iPhone.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Abgleich pausiert: Alles bleibt auf diesem iPhone."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sync is paused: everything stays on this iPhone."
+          }
+        }
+      }
+    },
+    "Tell stops sending to this address and deletes its key from this iPhone.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tell sendet nicht mehr an diese Adresse und löscht ihren Schlüssel von diesem iPhone."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tell stops sending to this address and deletes its key from this iPhone."
+          }
+        }
+      }
+    },
+    "Test arrived.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Test angekommen."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Test arrived."
+          }
+        }
+      }
+    },
+    "Test failed: the address answered with HTTP %lld.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Test fehlgeschlagen: Die Adresse hat mit HTTP %lld geantwortet."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Test failed: the address answered with HTTP %lld."
+          }
+        }
+      }
+    },
+    "Test failed: the address couldn’t be reached.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Test fehlgeschlagen: Die Adresse ist nicht erreichbar."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Test failed: the address couldn’t be reached."
+          }
+        }
+      }
+    },
+    "Test not sent: everything stays on this iPhone right now.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Test nicht gesendet: Gerade bleibt alles auf diesem iPhone."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Test not sent: everything stays on this iPhone right now."
+          }
+        }
+      }
+    },
+    "The current key stops working right away. Enter the new key where the webhook arrives.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Der bisherige Schlüssel gilt sofort nicht mehr. Trag den neuen dort ein, wo der Webhook ankommt."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The current key stops working right away. Enter the new key where the webhook arrives."
+          }
+        }
+      }
+    },
+    "The keychain is locked. Unlock your iPhone and try again.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Der Schlüsselbund ist gesperrt. Entsperr dein iPhone und versuch es noch einmal."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The keychain is locked. Unlock your iPhone and try again."
+          }
+        }
+      }
+    },
+    "This address is in a private network. Turn on “Allow private network or tailnet” to use it.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Diese Adresse liegt in einem privaten Netz. Schalte dafür „Privates Netz oder Tailnet erlauben“ ein."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This address is in a private network. Turn on “Allow private network or tailnet” to use it."
+          }
+        }
+      }
+    },
+    "Turn on sending to test the address.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Schalte das Senden ein, um die Adresse zu testen."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Turn on sending to test the address."
+          }
+        }
+      }
+    },
+    "Webhook address": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Webhook-Adresse"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Webhook address"
+          }
+        }
+      }
+    },
+    "Webhook removed. Its key couldn’t be deleted from the keychain.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Webhook entfernt. Sein Schlüssel ließ sich nicht aus dem Schlüsselbund löschen."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Webhook removed. Its key couldn’t be deleted from the keychain."
+          }
+        }
+      }
+    },
+    "Your Mac’s profiles appear in History and in the keyboard.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Die Profile deines Macs erscheinen im Verlauf und in der Tastatur."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Your Mac’s profiles appear in History and in the keyboard."
           }
         }
       }

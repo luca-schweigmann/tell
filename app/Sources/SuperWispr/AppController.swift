@@ -42,6 +42,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var spool: RecordingSpool?
     private let store = DictationStore.shared
     private struct Session {
+        var candidates: [DictationProfile] = []
+        var overrideID: UUID?
+        var profile: DictationProfile?
+        var hotkeyID: UUID?
         var mode: Mode
         var app: String?
         var ctx: DictationContext
@@ -88,8 +92,6 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var hasPendingDictation: Bool { pendingDictations > 0 }
     /// Nur Ziel-Paste + Cursor-Anpassung sind seriell geordnet; die Tickets werden in Loslass-Reihenfolge vergeben.
     private let pasteGate = DeliveryGate()
-    /// Gerettete Diktate, die während einer neueren Aufnahme fertig wurden und noch nicht sichtbar waren.
-    private var waitingRescueIDs: [UUID] = []
     /// Ein späteres Ergebnis darf nur das HUD steuern, solange keine neue Aufnahme läuft und keine spätere Sitzung begonnen hat.
     nonisolated static func isCurrentSession(id: Int, recordingActive: Bool, sessionCounter: Int) -> Bool {
         !recordingActive && (id == 0 || sessionCounter == id)
@@ -164,6 +166,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         state.onOpenMain = { [weak self] in self?.openMainWindow() }
         state.onOpenSettings = { [weak self] in self?.openSettingsWindow() }
         state.onMicTest = { [weak self] in self?.toggleMicTest() }
+        state.onStopMicTest = { [weak self] in
+            guard let self, self.micTestTask != nil, self.state.firstSentence.phase != .listening else { return }
+            self.endMicTest(then: self.capture.stopEngineWhenIdle)
+        }
         state.firstSentence.startMeter = { [weak self] in
             guard let self, !self.recordingActive, !self.capture.isRecording, self.micTestTask == nil,
                   AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else { return nil }
@@ -173,7 +179,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         state.firstSentence.stopMeter = { [weak self] id in
             guard let self, self.micTestTask != nil, !self.recordingActive, self.capture.recordingGeneration == id else { return }
-            self.endMicTest(warm: false)
+            self.endMicTest(then: self.stopEngineIfIdle)
         }
         state.onWarmModel = { [weak self] in
             guard let self, !self.state.sttReady else { return }
@@ -223,11 +229,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         state.onQuit = { NSApp.terminate(nil) }
         state.onRelaunch = { [weak self] in self?.relaunchApp() }
         state.onRepaste = { [weak self] in self?.repasteLast() }
-        rescueBuffer.onChange = { [weak self] in
-            guard let self else { return }
-            self.state.updateRescue(from: self.rescueBuffer)
+        state.bindRescue(rescueBuffer) { [weak self] id in
+            guard let self, case .rescued(_, let shown, _) = self.hud.model.phase, shown == id else { return }
+            self.hud.hide()
         }
-        state.updateRescue(from: rescueBuffer)
         state.onRescueInsert = { [weak self] id in self?.insertRescuedFromHistory(id) }
         state.onRescueCopy = { [weak self] id in self?.copyRescuedFromHistory(id) }
         state.repasteTitle = { [weak self] in
@@ -315,18 +320,21 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             DispatchQueue.main.async { MainActor.assumeIsolated { self?.applyPreRoll() } }
         }
         applyPreRoll()
-        let cleanup = Task.detached(priority: .utility) { () -> [URL] in
-            let rescued = RecordingStore.recoverOrphans() + RecordingStore.recoverOrphans(in: DeviceHistory.directory)
+        let cleanup = Task.detached(priority: .utility) {
+            _ = RecordingStore.recoverOrphans()
+            _ = RecordingStore.recoverOrphans(in: DeviceHistory.directory)
             RecordingStore.prune()
-            return rescued
         }
         Task { @MainActor [weak self] in
-            let rescued = await cleanup.value
+            await cleanup.value
             self?.refreshRecordings()
-            if !rescued.isEmpty {
-                self?.hud.show(.info("Aufnahme von vorhin gesichert, im Menü umwandeln"), hideAfter: 5)
-            }
         }
+        MacProfiles.shared.start = { [weak self] id in
+            guard let self else { return }
+            if !recordingActive { beginRecording(hotkey: id) }
+            else if session?.hotkeyID == id { finishRecording(sendEnter: false) }
+        }
+        MacProfiles.shared.reload()
         repaste.register { [weak self] in MainActor.assumeIsolated { self?.repasteLast() } }
         state.onDownloadCohere = { [weak self] in self?.downloadCohere() }
         state.onCancelCohereDownload = { [weak self] in self?.cohereDownload?.cancel() }
@@ -553,6 +561,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func applyCLIChange() {
+        state.historyRevision += 1
         // Auslöser → Hotkey-Tap, Mikrofon und AirPods-Schutz → Umschalten, Vorpuffer, Menüleiste: die bestehenden
         // Combine-Beobachter feuern (dieselben wie bei einer Änderung in den Einstellungen)
         settings.reloadFromDefaults()
@@ -886,11 +895,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if state.firstSentence.phase == .listening {
             state.firstSentence.finish(ready: state.sttReady)
         } else {
-            endMicTest(warm: true)
+            endMicTest(then: afterCapture)
         }
     }
 
-    private func endMicTest(warm: Bool) {
+    private func endMicTest(then finish: () -> Void) {
         micTestTask?.cancel()
         micTestTask = nil
         state.micMeter.testing = false
@@ -898,7 +907,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard !recordingActive else { return }   // ein Diktat hat übernommen: nichts anfassen
         _ = capture.cancel()
         capture.onMeter = nil
-        if warm { afterCapture() } else { stopEngineIfIdle() }
+        finish()
     }
 
     private func showPermissionsWindow() {
@@ -934,25 +943,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         }
         monitor.onTapDisabled = { [weak self] in self?.tickPermissions() }
-        startHotkeyIfPossible()
-    }
-
-    /// Aktiver Tap (Auslöser verschlucken) braucht Bedienungshilfen; sonst nur Mitlesen (Eingabeüberwachung).
-    private func startHotkeyIfPossible() {
-        let wantActive = AXIsProcessTrusted()
-        if monitor.mode != (wantActive ? .active : .listenOnly) {
-            if !monitor.start(active: wantActive), wantActive { _ = monitor.start(active: false) }
-        }
-        state.hotkeyActive = monitor.isRunning
-        state.tapActive = monitor.mode == .active
-        state.accessibility = Paster.accessibilityTrusted
+        tickPermissions()
     }
 
     private func tickPermissions() {
-        let wantActive = AXIsProcessTrusted()
-        if !monitor.isRunning || (wantActive && monitor.mode != .active) || (!wantActive && monitor.mode == .active) {
-            if !recordingActive { startHotkeyIfPossible() }
-        }
+        if !recordingActive { monitor.startHotkeyIfPossible() }
         // nur bei echter Änderung schreiben: jeder @Published-Write lässt SwiftUI neu rechnen
         if state.hotkeyActive != monitor.isRunning { state.hotkeyActive = monitor.isRunning }
         if state.tapActive != (monitor.mode == .active) { state.tapActive = monitor.mode == .active }
@@ -1108,7 +1103,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         settings.incognitoMode || (s.privateStart && !settings.isExcluded(s.app))
     }
 
-    private func beginRecording(t3: Bool = false) {
+    private func beginRecording(t3: Bool = false, hotkey: UUID? = nil) {
+        HistoryAudio.shared.stop()
         if t3, state.deviceSync.deviceOnly {
             hud.show(.info("App-Shots sind im Geräteschutz aus"), hideAfter: 1.6)
             return
@@ -1198,6 +1194,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let id = sessionCounter
         if !t3 { permissions.beginTestField(id) }
         var s = makeSession(ctx: base, element: nil, t3: t3)
+        if !t3 {
+            s.candidates = MacProfiles.shared.profiles
+            s.overrideID = hotkey ?? MacProfiles.shared.selected
+            s.hotkeyID = hotkey
+            resolveProfile(&s)
+        }
         s.id = id
         s.followsPending = hasPendingDictation
         s.captureGeneration = capture.recordingGeneration
@@ -1207,7 +1209,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // Die Bundle-ID aus `FrontApp` zählt schon oben als Ausschluss (Passwort-Manager).
         s.excludedStart = excludedStart
         let fieldCheck: Task<Bool, Never>? = expectSpool ? Task.detached(priority: .userInitiated) {
-            ContextCapture.secureNow(pid: front?.pid, bundleID: front?.bundleID)
+            await ContextCapture.secureNow(pid: front?.pid, bundleID: front?.bundleID)
         } : nil
         s.fieldCheckTask = fieldCheck
         let appShotBlocked = s.excludedStart
@@ -1247,18 +1249,19 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // ausgeschlossene Apps (Passwort-Manager): kein Bildschirm-/Feldtext, nur Passwortfeld-Prüfung
         let deep = settings.contextEnabled && Paster.accessibilityTrusted && !s.excludedStart
         let task = Task.detached(priority: .userInitiated) { () -> (DictationContext, AXRef?) in
-            var (ctx, ref) = deep ? ContextCapture.captureWithElement(app: front) : (base, nil)
+            var (ctx, ref) = deep ? await ContextCapture.captureWithElement(app: front) : (base, nil)
             if ctx.bundleID == nil { ctx.bundleID = base.bundleID }
             if !deep {
-                ctx.secure = ContextCapture.secureNow(pid: front?.pid, bundleID: front?.bundleID)
-            } else if !ctx.secure, ContextCapture.secureNow(pid: front?.pid, bundleID: front?.bundleID) {
+                ctx.secure = await ContextCapture.secureNow(pid: front?.pid, bundleID: front?.bundleID)
+            } else if !ctx.secure, await ContextCapture.secureNow(pid: front?.pid, bundleID: front?.bundleID) {
                 ctx = DictationContext(bundleID: ctx.bundleID); ctx.secure = true; ref = nil
             }
             return (ctx, ref)
         }
         s.ctxTask = task
         // 3) lange Diktate: ab 8 s Stücke an Sprechpausen schon während des Sprechens erkennen
-        if StreamingASR.enabled, let gen = capture.recordingGeneration {
+        let usesDefault = s.profile == nil && !(deep && s.candidates.contains { !$0.domains.isEmpty })
+        if usesDefault, StreamingASR.enabled, let gen = capture.recordingGeneration {
             let cap = capture
             let stream = StreamingASR(read: { cap.snapshotSamples(from: $0, generation: gen) },
                                       ready: { await LocalSTT.shared.streamingReady },
@@ -1274,7 +1277,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             s.stream = stream
         }
         // 4) Vor-Erkennung am Sprechende: bei Parakeet ab 250 ms Stille, bei Cohere Metal 4 engeres Stille-Fenster
-        if SpeculativeASR.enabled, !t3, let gen = capture.recordingGeneration {
+        if usesDefault, SpeculativeASR.enabled, !t3, let gen = capture.recordingGeneration {
             let cap = capture
             let specProfile = SpeculationProfile.forBackend(state.cohereBackend)
             let spec = SpeculativeASR(read: { cap.snapshotSamples(from: $0, generation: gen) },
@@ -1351,8 +1354,21 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     /// Gelesenen Kontext in die Sitzung übernehmen und Vorarbeit anstoßen (Boost-Sitzung).
+    private func resolveProfile(_ s: inout Session) {
+        s.profile = DictationProfile.resolve(s.candidates, override: s.overrideID, domain: s.ctx.domain, bundleID: s.app)
+        guard let profile = s.profile else { return }
+        s.rewrite = false
+        if !profile.vocabularySet.isEmpty {
+            s.boostTerms = !s.ctx.secure && LocalSTT.ctcModelAvailable() ? profile.vocabularySet : []
+        }
+    }
+
     private func applyContext(_ r: (DictationContext, AXRef?), to s: Session) -> Session {
         var n = makeSession(ctx: r.0, element: r.1?.element, t3: s.t3)
+        n.candidates = s.candidates
+        n.overrideID = s.overrideID
+        n.hotkeyID = s.hotkeyID
+        resolveProfile(&n)
         n.timings = s.timings
         n.followsPending = s.followsPending
         n.id = s.id; n.ctxTask = s.ctxTask; n.stream = s.stream; n.speculation = s.speculation; n.ctxApplied = true
@@ -1757,7 +1773,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 NSLog("SuperWispr: Streaming %d Stücke, Rest %.1f s in %.0f ms", st.chunks, st.tailSeconds, st.tailMs)
             }
             let final = s
-            var pipeline = await makePipeline()
+            var pipeline = await makePipeline(profile: final.profile)
+            if let profile = final.profile {
+                pipeline.dictationProfile = profile
+                pipeline.saveSnippet = nil
+            }
             let gate = pasteGate
             pipeline.waitForPasteTurn = { await gate.wait(ticket) }
             pipeline.finishPasteTurn = { gate.release(ticket) }
@@ -1865,7 +1885,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         s.deviceOnly = s.deviceOnly || state.deviceSync.deviceOnly || DeviceHistory.protected(recording)
         let req = DictationRequest(mode: s.mode, app: s.app, ctx: s.ctx, terms: s.terms, rawMode: s.rawMode,
                                    rewrite: s.rewrite, boostTerms: s.boostTerms, sendEnter: sendEnter, recording: recording,
-                                   expressiveVoice: settings.expressiveVoice && !ModeTable.isTerminal(s.app),
+                                   expressiveVoice: s.profile?.formatting != false && settings.expressiveVoice && !ModeTable.isTerminal(s.app),
                                    incognito: privateAtStart(s), clock: clock, timings: s.timings, appAtKeyUp: appAtKeyUp,
                                    keepRecording: keepRecording, voiceEditTarget: s.voiceEditTarget,
                                    requiresVoiceEditTarget: s.rewrite)
@@ -1876,12 +1896,27 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             pipeline.saveSnippet = nil
             DictationDelivery(settings, deviceOnly: true).wire(&pipeline, rescues: rescueBuffer)
         }
-        // Jede Rettung im Puffer vormerken: überholt ein schnelles Folgediktat die Anzeige, bleibt der Hinweis sichtbar.
-        let deliverRescue = pipeline.rescue
-        pipeline.rescue = { [weak self] text, isPrivate, reason in
-            deliverRescue(text, isPrivate, reason)
-            guard let self, let item = self.rescueBuffer.current() else { return }
-            self.noteWaitingRescue(id: item.id)
+        if let profile = s.profile, profile.delivery != .pasteAndCopy {
+            let locked = s.deviceOnly
+            pipeline.deviceOnly = locked
+            pipeline.profileDelivery = { [weak self] text, id in
+                guard let self, let app = FrontApp.current()?.bundleID,
+                      !settings.incognitoMode, settings.protectionListsReadable,
+                      !settings.isExcluded(app), !settings.isExcluded(req.app), !settings.isExcluded(req.appAtKeyUp),
+                      !ContextCapture.secureNow() else { return false }
+                let deviceOnly = locked || state.deviceSync.deviceOnly || AgentPrivacyStore().load().deviceOnly
+                guard profile.delivery.permitted(privateContext: false, deviceOnly: deviceOnly) else { return false }
+                switch profile.delivery {
+                case .clipboardOnly: return DictationDelivery(settings, deviceOnly: deviceOnly).copy(text, false)
+                case .webhookEvent:
+                    guard let id else { return false }
+                    return WebhookService.shared.queueProfileDictation(id: id)
+                case .localCommand:
+                    guard let hook = LocalHook.configured(for: profile) else { return false }
+                    do { try hook.launch(text); return true } catch { return false }
+                case .pasteAndCopy: return false
+                }
+            }
         }
         pipeline.returnTarget = returnTarget
         pipeline.followsPending = s.followsPending && settings.contextEnabled && s.element != nil && !s.excludedStart
@@ -1922,11 +1957,15 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var delivery: DictationDelivery { DictationDelivery(settings, deviceOnly: state.deviceSync.deviceOnly) }
 
     /// Echte Abhängigkeiten der Pipeline: Neural Engine (falls geladen), Einfügen per Cmd-V, Textspeicher, Verlauf.
-    private func makePipeline() async -> DictationPipeline {
-        let ready = await LocalSTT.shared.isReady
+    private func makePipeline(profile: DictationProfile? = nil) async -> DictationPipeline {
+        let localReady = await LocalSTT.shared.isReady
+        let ready = localReady || profile?.sttEngine == .appleSpeech || profile?.sttEngine == .parakeet
         let delivery = delivery
         let local: DictationPipeline.LocalTranscribe = { pcm, terms in
-            try await LocalSTT.shared.transcribe(samples: LocalSTT.floats(pcm), boostTerms: terms,
+            if let profile {
+                return try await LocalSTT.shared.recognizeProfile(pcm, profile: profile, terms: terms)
+            }
+            return try await LocalSTT.shared.transcribe(samples: LocalSTT.floats(pcm), boostTerms: terms,
                                                  gate: SpeechGate.enabled ? .postOnly : .off)   // Pegel prüft die Pipeline
         }
         let enter: @MainActor () -> Void = { Paster.sendReturn() }
@@ -1999,12 +2038,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if let reason = out.guardFallbackReason { NSLog("Tell: lokale Politur zurück auf Stufe 0 (%@)", reason) }
         switch out.kind {
         case .rescued(let reason):
-            if current {
-                showRescued(reason)
-                if let item = rescueBuffer.current() { waitingRescueIDs.removeAll { $0 == item.id } }
-            } else if !recordingActive {
-                showWaitingRescue()
-            }
+            showRescued(reason, current: current)
             if let r = req.recording, out.privacy == nil { RecordingStore.markDone(r) }   // Text steht im Verlauf und im Puffer
             return
         case .snippetSaved(let trigger, let id):
@@ -2021,7 +2055,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         default: break
         }
-        if case .sttFailed = out.kind, !state.sttReady, out.privacy == nil, out.recordingKept, let rec = req.recording {
+        if case .routed = out.kind, let recording = req.recording { RecordingStore.markDone(recording) }
+        if case .sttFailed = out.kind, s.profile == nil, !state.sttReady, out.privacy == nil, out.recordingKept, let rec = req.recording {
             pendingWhileLoading.enqueue(url: rec, app: req.app, mode: req.mode.rawValue)
             if current { hud.show(.message("Sprachmodell lädt noch. Aufnahme gesichert, wird automatisch nachgeholt."), hideAfter: 4) }
         } else if !current {
@@ -2034,9 +2069,6 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         } else {
             hud.show(out.sent ? .sent(ms: ms) : .done(ms: ms), hideAfter: HUDController.successHold)
         }
-        if current, !waitingRescueIDs.isEmpty {
-            showWaitingRescue()
-        }
         // D-007: nach dem Voice-Edit bleibt der neue Text markiert, damit „noch kürzer“ direkt weiterarbeitet
         if current, req.rewrite, out.kind == .pasted(.pasted), !out.sent, !out.text.isEmpty {
             let text = out.text, app = out.insertedApp ?? req.app
@@ -2048,7 +2080,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         }
         // Webhooks: nur gespeicherte, nicht private Diktate; ohne `webhooks.json` ist das ein Dateitest (WebhookService)
-        if !s.deviceOnly, out.privacy == nil, let id = out.id { WebhookService.shared.emitDictation(id: id) }
+        if !s.deviceOnly, !state.deviceSync.deviceOnly, !settings.incognitoMode, out.privacy == nil, let id = out.id {
+            if s.profile == nil { WebhookService.shared.emitDictation(id: id) }
+            state.deviceSync.shareDictation(id: id)
+        }
         guard case .pasted(let result) = out.kind else { return }
         var trace = LatencyLog.Trace(
             audio_s: LatencyLog.Trace.round1(audioSeconds), after_keyup_ms: ms, stt_ms: Int(out.sttMs.rounded()),
@@ -2107,39 +2142,14 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// Vorheriger Stand eines per Stimme überschriebenen Snippets (für `Rückgängig`)
     private var snippetUndo: Snippet?
 
-    private func showRescued(_ reason: RescueReason) {
-        guard let item = rescueBuffer.current(), item.reason == reason, !recordingActive else { return }
-        waitingRescueIDs.removeAll { $0 == item.id }
-        hud.show(.rescued(reason, id: item.id, privateUntil: item.privateUntil), hideAfter: 8)
+    static func rescuePhase(_ reason: RescueReason, current: Bool, in buffer: RescueBuffer) -> HUDPhase? {
+        guard current, let item = buffer.current(), item.reason == reason else { return nil }
+        return .rescued(reason, id: item.id, privateUntil: item.privateUntil)
     }
 
-    private func noteWaitingRescue(id: UUID) {
-        if !waitingRescueIDs.contains(id) { waitingRescueIDs.append(id) }
-    }
-
-    /// Kompaktes Banner, wenn ein schnelles Folgediktat ein noch unbestätigtes/gerettetes Diktat überholt hat:
-    /// „1 Diktat wartet · Einfügen“. Der Knopf holt genau das gemerkte Diktat.
-    nonisolated static func waitingRescueNotice(count: Int) -> String { "\(count) Diktat wartet · Einfügen" }
-    nonisolated static func waitingRescueParts(count: Int) -> (label: String, action: String) {
-        ("\(count) Diktat wartet", "Einfügen")
-    }
-
-    private func showWaitingRescue() {
-        waitingRescueIDs = waitingRescueIDs.filter { rescueBuffer.item(id: $0) != nil }
-        guard let target = waitingRescueIDs.last else { return }
-        let parts = Self.waitingRescueParts(count: waitingRescueIDs.count)
-        hud.model.onAction = { [weak self] in
-            guard let self else { return }
-            self.hud.model.onAction = nil
-            self.waitingRescueIDs.removeAll { $0 == target }
-            guard let item = self.rescueBuffer.item(id: target) else { return }
-            if item.reason.copyOnly {
-                self.handleRecovery(self.rescueBuffer.copySaved(id: target, copy: self.delivery.copy))
-            } else {
-                self.insertRescued(item)
-            }
-        }
-        hud.show(.decided(label: parts.label, action: parts.action), hideAfter: 6)
+    private func showRescued(_ reason: RescueReason, current: Bool = true) {
+        guard let phase = Self.rescuePhase(reason, current: current && !recordingActive, in: rescueBuffer) else { return }
+        hud.show(phase, hideAfter: 8)
     }
 
     private func recoverDictation(buttonID: UUID? = nil) {
@@ -2161,12 +2171,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// Karte im Verlauf: Einfügen bzw. Kopieren des gewählten Puffer-Eintrags (auch nach einem Wechsel des Kurzbefehls)
     private func insertRescuedFromHistory(_ id: UUID) {
-        guard let item = rescueBuffer.item(id: id), !item.reason.copyOnly else { return }
+        guard let item = rescueBuffer.insertableCard(id: id) else { return }
         insertRescued(item)
     }
 
     private func copyRescuedFromHistory(_ id: UUID) {
-        handleRecovery(rescueBuffer.copySaved(id: id, copy: delivery.copy))
+        handleRecovery(rescueBuffer.copyCard(id: id, copy: delivery.copy))
     }
 
     private func insertRescued(_ item: RescueBuffer.Item) {
@@ -2434,7 +2444,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 showIfCurrent(.message("T3 nicht erreichbar, Text in Zwischenablage"), hideAfter: 4)
             }
         case .rescued(let reason):
-            if current() { showRescued(reason) }
+            showRescued(reason, current: current())
         case .nothingRecognized:
             showIfCurrent(.message(out.hudMessage ?? "Nichts erkannt"), hideAfter: 2.5)
         default:
@@ -2727,7 +2737,6 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard state.sttReady, !settings.incognitoMode else { return }
         let items = pendingWhileLoading.takeEligible()
         guard !items.isEmpty else { return }
-        var recoveredCount = 0
         let glossary = LocalGlossaryStore.shared.load()
         for item in items {
             guard !settings.incognitoMode, !settings.isExcluded(item.app) else { continue }
@@ -2760,16 +2769,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             RecordingStore.markDone(item.url)
             DictationDelivery(settings, deviceOnly: locked)
                 .rescue(polished, isPrivate: false, reason: .modelWasLoading, queuedAt: item.queuedAt, in: rescueBuffer)
-            recoveredCount += 1
         }
         RecordingStore.prune()
         refreshRecordings()
-        guard recoveredCount > 0, !recordingActive else { return }
-        if rescueBuffer.current()?.reason == .modelWasLoading {
-            showRescued(.modelWasLoading)
-        } else if !hud.isVisible {
-            hud.show(.info("\(recoveredCount) im Tell-Menü nachgeholt"), hideAfter: 3)
-        }
     }
 
     /// Einstellungen › Sprache: bevorzugtes Cohere-Modell (Metal 4 ab macOS 26, sonst CoreML) laden und aktivieren

@@ -63,6 +63,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
             if !closesAfterFullScreen { closesAfterFullScreen = true; sender.toggleFullScreen(nil) }
             return false
         }
+        HistoryAudio.shared.stop()
         sender.orderOut(nil)
         DockPresence.shared.closed(sender)
         return false

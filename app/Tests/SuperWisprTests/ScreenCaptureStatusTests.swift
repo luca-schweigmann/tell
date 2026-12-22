@@ -2,6 +2,28 @@ import XCTest
 @testable import SuperWispr
 
 final class ScreenCaptureStatusTests: XCTestCase {
+    func testHotkeyNeverRequestsInputMonitoring() {
+        for (ax, listen, expected) in [(false, false, TriggerMonitor.TapMode.off), (false, true, .listenOnly),
+                                       (true, false, .active), (true, true, .active)] {
+            XCTAssertEqual(TriggerMonitor.desiredTapMode(accessibility: ax, listenEventAccess: listen), expected)
+            var starts: [Bool] = []
+            var stops = 0
+            func tick(_ current: TriggerMonitor.TapMode) {
+                TriggerMonitor.reconcileTap(current: current, accessibility: ax, listenEventAccess: listen,
+                                            start: { starts.append($0); return false }, stop: { stops += 1 })
+            }
+            tick(.off)
+            tick(expected)
+            XCTAssertEqual(starts, ax ? (listen ? [true, false] : [true]) : (listen ? [false] : []))
+            XCTAssertEqual(stops, 0)
+            if expected == .off {
+                tick(.listenOnly)
+                XCTAssertEqual(stops, 1)
+                XCTAssertTrue(starts.isEmpty)
+            }
+        }
+    }
+
     func testEveryPermissionStateNamesTheNextStep() {
         func status(_ granted: Bool, launch: Bool = false, requested: Bool = false) -> ScreenCaptureStatus {
             .init(granted: granted, grantedAtLaunch: launch, requested: requested)

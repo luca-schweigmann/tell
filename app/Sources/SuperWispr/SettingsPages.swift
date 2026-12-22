@@ -8,7 +8,6 @@ struct GeneralPage: View {
     @ObservedObject var state: AppState
     @ObservedObject var settings: Settings
     @ObservedObject var sync: DeviceSync
-    @State private var screen = ScreenCaptureAccess.status
 
     /// Nur was wirklich fehlt; nil = alles erlaubt, dann gibt es keine Zeile
     static func missing(mic: Bool?, keyboard: Bool, screen: ScreenCaptureStatus, needsScreen: Bool) -> String? {
@@ -18,7 +17,7 @@ struct GeneralPage: View {
     }
 
     private var missing: String? {
-        Self.missing(mic: state.micAuthorized, keyboard: state.hotkeyActive && state.accessibility, screen: state.previewScreenCapture ?? screen,
+        Self.missing(mic: state.micAuthorized, keyboard: state.hotkeyActive && state.accessibility, screen: state.previewScreenCapture ?? state.settingsSurface.screen ?? .allowed,
                      needsScreen: settings.triggers.t3Quick != nil && settings.t3ScreenshotDefault)
     }
 
@@ -36,7 +35,7 @@ struct GeneralPage: View {
                     TellDivider()
                 }
                 VStack(spacing: 0) {
-                    LaunchAtLoginRow()
+                    LaunchAtLoginRow(surface: state.settingsSurface)
                 }
                 .settingsTarget(.login)
                 TellDivider()
@@ -66,15 +65,6 @@ struct GeneralPage: View {
                 .settingsTarget(.support)
             }
         }
-        .task {
-            while !Task.isCancelled {
-                screen = ScreenCaptureAccess.status
-                try? await Task.sleep(for: .seconds(1))
-            }
-        }
-        .sheet(isPresented: $state.deviceSyncPresented) {
-            DeviceSyncSheet(sync: state.deviceSync) { state.deviceSyncPresented = false }
-        }
     }
 }
 
@@ -83,7 +73,7 @@ struct GeneralPage: View {
 struct DictationPage: View {
     @ObservedObject var state: AppState
     @ObservedObject var settings: Settings
-    @State private var testsMic = false
+    let editing: ProfileEditing
 
     /// Wie die Taste funktioniert, in einem Satz
     static func hint(_ mode: ActivationMode) -> String {
@@ -110,6 +100,7 @@ struct DictationPage: View {
 
     var body: some View {
         TellPage(title: SettingsTab.dictation.title) {
+            ProfileSettings(sync: state.deviceSync, editing: editing)
             TellSection(title: nil) {
                 if let recognitionProblem {
                     TellRow(title: "Spracherkennung", subtitle: recognitionProblem, subtitleColor: DS.warning) { EmptyView() }
@@ -124,7 +115,7 @@ struct DictationPage: View {
                 TellRow(title: "Mikrofon", subtitle: micSubtitle,
                         subtitleColor: state.inputFellBack ? DS.warning : DS.detail, namedControl: true) { microphone }
                     .settingsTarget(.microphone)
-                if testsMic {
+                if state.settingsSurface.testsMic {
                     TellDivider()
                     MicLevelRow(meter: state.micMeter, bluetooth: selectedIsBluetooth) { state.onMicTest() }
                 }
@@ -156,6 +147,7 @@ struct DictationPage: View {
                     .settingsTarget(.keepInClipboard)
             }
         }
+        .onDisappear { state.dismissMicTest() }
     }
 
     private var microphone: some View {
@@ -167,7 +159,7 @@ struct DictationPage: View {
             }
             .pickerStyle(.inline).labelsHidden()
             Divider()
-            Button("Mikrofon testen …") { testsMic = true; state.onMicTest() }
+            Button("Mikrofon testen …") { state.settingsSurface.testsMic = true; state.onMicTest() }
         }
         .frame(maxWidth: 250)
         .fixedSize()
@@ -238,9 +230,7 @@ struct CapturePage: View {
     @ObservedObject var state: AppState
     @ObservedObject var settings: Settings
 
-    private var target: Binding<AppShotTarget> {
-        Binding(get: { .current(settings, t3Installed: state.t3Installed) }, set: { $0.apply(settings) })
-    }
+    private var installed: Bool? { state.previewT3Installed ?? state.settingsSurface.t3Installed }
 
     var body: some View {
         TellPage(title: SettingsTab.capture.title) {
@@ -254,10 +244,17 @@ struct CapturePage: View {
                     if settings.t3ScreenshotDefault { ScreenCaptureAccessRows(state: state) }
                     TellDivider()
                     TellRow(title: "App-Shot geht an", subtitle: targetNote, namedControl: true) {
-                        Picker("App-Shot geht an", selection: target) {
-                            ForEach(AppShotTarget.choices(t3Installed: state.t3Installed)) { Text($0.title).tag($0) }
+                        if let installed {
+                            Picker("App-Shot geht an", selection: Binding(
+                                get: { AppShotTarget.current(settings, t3Installed: installed) },
+                                set: { $0.apply(settings) }
+                            )) {
+                                ForEach(AppShotTarget.choices(t3Installed: installed)) { Text($0.title).tag($0) }
+                            }
+                            .labelsHidden().fixedSize()
+                        } else {
+                            ProgressView().controlSize(.small)
                         }
-                        .labelsHidden().fixedSize()
                     }
                     .settingsTarget(.shotTarget)
                 }
@@ -287,7 +284,7 @@ struct CapturePage: View {
     }
 
     private var targetNote: String? {
-        guard target.wrappedValue == .lastAgent else { return nil }
+        guard let installed, AppShotTarget.current(settings, t3Installed: installed) == .lastAgent else { return nil }
         if state.deviceSync.deviceOnly { return "Geht in die Zwischenablage, weil alles auf diesem Mac bleibt." }
         return state.lastCodingAgent.map { "Gerade: \($0)" }
     }
@@ -356,7 +353,9 @@ struct AgentsPage: View {
                 }
             }
         }
-        .onAppear { agents.refresh() }
-        .task { await agents.scanClients() }
+        .task {
+            await agents.refreshForDisplay()
+            if !Task.isCancelled { await agents.scanClients() }
+        }
     }
 }

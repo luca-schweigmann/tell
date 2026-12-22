@@ -27,7 +27,7 @@ let package = Package(
     targets: [
         .target(name: "TellCore", path: "Sources/TellCore"),
         .target(name: "TellMeetings", dependencies: ["TellCore"], path: "Sources/TellMeetings"),
-        .target(name: "TellMCP", dependencies: ["TellMeetings", "TellCore", "TellClips"], path: "Sources/TellMCP"),
+        .target(name: "TellMCP", dependencies: ["TellMeetings", "TellCore", "TellClips", "TellSync"], path: "Sources/TellMCP"),
         .target(name: "TellSync", dependencies: ["TellCore"], path: "Sources/TellSync"),
         .target(name: "TellClips", dependencies: ["TellCore"], path: "Sources/TellClips"),
         .executableTarget(name: "tell-clips", dependencies: ["TellClips", "TellCore"], path: "Sources/tell-clips"),
@@ -37,7 +37,7 @@ let package = Package(
         .executableTarget(name: "tell-text", dependencies: ["TellCore"], path: "Sources/tell-text"),
         .testTarget(name: "TellCoreTests", dependencies: ["TellCore"], path: "Tests/TellCoreTests", exclude: ["Fixtures"]),
         .testTarget(name: "TellMeetingsTests", dependencies: ["TellMeetings", "TellCore"], path: "Tests/TellMeetingsTests"),
-        .testTarget(name: "TellMCPTests", dependencies: ["TellMCP", "TellMeetings", "TellCore", "TellClips"], path: "Tests/TellMCPTests"),
+        .testTarget(name: "TellMCPTests", dependencies: ["TellMCP", "TellMeetings", "TellCore", "TellClips", "TellSync"], path: "Tests/TellMCPTests"),
         // TellMeetings nur für den opt-in Live-Relay-E2E (Meeting-Modell, echte lokale Synthese)
         .testTarget(name: "TellSyncTests", dependencies: ["TellSync", "TellMeetings", "TellCore"], path: "Tests/TellSyncTests"),
         .testTarget(name: "TellClipsTests", dependencies: ["TellClips", "TellCore"], path: "Tests/TellClipsTests"),

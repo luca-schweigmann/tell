@@ -54,6 +54,10 @@ struct MeetingsPane: View {
             case .document: MeetingDocumentView(state: state, meetings: meetings)
             }
         }
+        .onAppear { if meetings.isFinished { meetings.refreshWriteback() } }
+        .onReceive(DistributedNotificationCenter.default().publisher(for: .init("app.usetell.Tell.meetingsChanged"))) { _ in
+            meetings.refreshWriteback()
+        }
         .animation(DS.Motion.respecting(DS.Motion.gentle), value: meetings.screen)
     }
 }
@@ -63,6 +67,25 @@ struct MeetingsPane: View {
 struct MeetingListView: View {
     @ObservedObject var meetings: MeetingsController
     @ObservedObject var calendar: LocalCalendarMonitor
+    @State private var folder: String?
+    @State private var tag: String?
+    static let resetFilter = "Filter zurücksetzen"
+    static let filterEmptyTitle = "Kein Meeting passt"
+    static let filterEmptyHint = "Kein Meeting hat diesen Ordner und diesen Tag zugleich."
+
+    private var filtered: [Meeting] {
+        meetings.archive.filter { m in
+            (folder.map { m.folders.contains($0) } ?? true) && (tag.map { m.tags.contains($0) } ?? true)
+        }
+    }
+
+    private func filterMenu(_ label: String, values: [String], selection: Binding<String?>) -> some View {
+        Picker(label, selection: selection) {
+            Text("Alle").tag(String?.none)
+            ForEach(Set(values).sorted(), id: \.self) { value in Text(value).tag(Optional(value)) }
+        }
+        .fixedSize()
+    }
 
     @ViewBuilder private var calendarButton: some View {
         let button = Button { Task { await calendar.requestAccess() } } label: {
@@ -98,7 +121,7 @@ struct MeetingListView: View {
             if !searching && meetings.archive.isEmpty && meetings.suggestion == nil {
                 MeetingsEmptyState()
             } else {
-                ScrollView {
+                TellScrollView {
                     VStack(alignment: .leading, spacing: 18) {
                         if let s = meetings.suggestion {
                             CallSuggestionCard(suggestion: s, start: meetings.startFromSuggestion, dismiss: meetings.dismissSuggestion)
@@ -108,10 +131,33 @@ struct MeetingListView: View {
                         } else if meetings.archive.isEmpty {
                             MeetingsEmptyState()
                         } else {
-                            MeetingListSection(title: "Letzte Meetings") {
-                                ForEach(Array(meetings.archive.enumerated()), id: \.element.id) { i, m in
-                                    if i > 0 { TellDivider() }
-                                    MeetingRow(meeting: m, open: { meetings.open(m) }, delete: { meetings.delete(m) })
+                            if meetings.archive.contains(where: { !$0.folders.isEmpty || !$0.tags.isEmpty }) {
+                                HStack(spacing: DS.Clip.section) {
+                                    filterMenu("Ordner", values: meetings.archive.flatMap(\.folders), selection: $folder)
+                                    filterMenu("Tags", values: meetings.archive.flatMap(\.tags), selection: $tag)
+                                    if folder != nil || tag != nil {
+                                        Button(Self.resetFilter) { folder = nil; tag = nil }
+                                            .buttonStyle(MeetingQuietButtonStyle())
+                                    }
+                                }
+                                .padding(.leading, DS.rowInset)
+                            }
+                            if filtered.isEmpty {
+                                VStack(spacing: DS.Clip.tight) {
+                                    Text(Self.filterEmptyTitle).font(.system(size: 14, weight: .semibold))
+                                    Text(Self.filterEmptyHint)
+                                        .font(.system(size: 12.5)).foregroundStyle(DS.detail)
+                                        .multilineTextAlignment(.center)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                                .frame(maxWidth: .infinity)
+                                .padding(.top, 50)
+                            } else {
+                                MeetingListSection(title: "Letzte Meetings") {
+                                    ForEach(Array(filtered.enumerated()), id: \.element.id) { i, m in
+                                        if i > 0 { TellDivider() }
+                                        MeetingRow(meeting: m, open: { meetings.open(m) }, delete: { meetings.delete(m) })
+                                    }
                                 }
                             }
                         }
@@ -124,7 +170,13 @@ struct MeetingListView: View {
                 }
             }
         }
-        .task { meetings.reloadArchive() }
+        .task { meetings.refreshWriteback() }
+        .onChange(of: meetings.archive.flatMap(\.folders)) { _, values in
+            if let folder, !values.contains(folder) { self.folder = nil }
+        }
+        .onChange(of: meetings.archive.flatMap(\.tags)) { _, values in
+            if let tag, !values.contains(tag) { self.tag = nil }
+        }
     }
 }
 

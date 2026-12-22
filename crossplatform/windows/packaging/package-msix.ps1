@@ -1,9 +1,20 @@
 # Build an unsigned Store-upload MSIX. Partner Center supplies Store identity and signs
 # accepted packages; this script never purchases or creates a signing certificate.
+#
+# Lean by default: Tell-win-x64.msix carries tell.exe and its icons only (~15-25 MB). The ~450 MB speech model is
+# downloaded on first start (src/model_download.rs: SHA-256 per file, atomic install into <data>\models). A hard size
+# gate fails the build above -MaxSizeMB. -BundleModel -ModelDir <dir> builds Tell-win-x64-offline.msix with the model
+# for offline special cases; it never replaces the Store file name.
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string] $Exe,
+    # Only used with -BundleModel; without it the model is ignored (with a warning) and the package stays lean
     [string] $ModelDir,
+    [switch] $BundleModel,
+    # Size gate for the lean Store package in MB (Store target ~15-25 MB)
+    [int] $MaxSizeMB = 50,
+    # Package without model even though tell.exe has no first-run download (only for packaging tests)
+    [switch] $SkipDownloaderCheck,
     [string] $OutDir = (Join-Path $PSScriptRoot '..\dist'),
     [string] $Version,
     [string] $IdentityName = 'Tell',
@@ -23,6 +34,16 @@ if ($Version -notmatch '^\d+\.\d+\.\d+$') { throw "Expected a three-part version
 $parts = $Version.Split('.')
 $storeVersion = "$([int]$parts[0] + 1).$($parts[1]).$($parts[2]).0"
 if (-not (Test-Path $Exe -PathType Leaf)) { throw "tell.exe not found: $Exe" }
+if ($BundleModel -and -not $ModelDir) { throw '-BundleModel needs -ModelDir' }
+if ($ModelDir -and -not $BundleModel) {
+    Write-Warning "-ModelDir ignored: the Store package stays lean and Tell loads the model on first start. Use -BundleModel for an offline package."
+    $ModelDir = $null
+}
+# A lean package of a tell.exe without the first-run download would never get a speech model
+$marker = 'tell-first-run-model-download/v1'
+if (-not $BundleModel -and -not $SkipDownloaderCheck -and -not [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes((Resolve-Path $Exe).Path)).Contains($marker)) {
+    throw "tell.exe has no first-run model download ('$marker' missing). Wire src/model_download.rs or build with -BundleModel."
+}
 $makeappx = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\makeappx.exe" -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1
 if (-not $makeappx) { throw 'Windows SDK makeappx.exe missing' }
 $makepri = Join-Path $makeappx.DirectoryName 'makepri.exe'
@@ -78,10 +99,23 @@ try {
         New-Item -ItemType Directory -Force -Path $target | Out-Null
         Get-ChildItem $ModelDir -File | Copy-Item -Destination $target
     }
-    $package = Join-Path $OutDir 'Tell-win-x64.msix'
+    $packageName = if ($BundleModel) { 'Tell-win-x64-offline.msix' } else { 'Tell-win-x64.msix' }
+    $package = Join-Path $OutDir $packageName
     & $makeappx.FullName pack /d $stage /p $package /o
     if ($LASTEXITCODE -ne 0) { throw "makeappx failed ($LASTEXITCODE)" }
+    $sizeBytes = (Get-Item $package).Length
+    $sizeMB = [Math]::Round($sizeBytes / 1MB, 1)
+    if (-not $BundleModel) {
+        # Size gate and content check: no model, no ONNX file may slip into the Store package. Entry names are normalised to
+        # `/` first, so a `models\` entry cannot slip past; the size is compared in exact bytes, not rounded MB.
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $zip = [IO.Compression.ZipFile]::OpenRead($package)
+        try { $heavy = @($zip.Entries | Where-Object { $_.FullName.Replace('\', '/') -match '(^|/)models/' -or $_.FullName -like '*.onnx' } | ForEach-Object FullName) } finally { $zip.Dispose() }
+        if ($heavy) { Remove-Item $package; throw "Store package contains model files: $($heavy -join ', ')" }
+        $maxBytes = [int64]$MaxSizeMB * 1MB
+        if ($sizeBytes -gt $maxBytes) { Remove-Item $package; throw "Size gate: $packageName is $sizeBytes bytes ($sizeMB MB), allowed $maxBytes bytes ($MaxSizeMB MB)" }
+    }
     $hash = (Get-FileHash $package -Algorithm SHA256).Hash.ToLowerInvariant()
-    Add-Content -Path (Join-Path $OutDir 'SHA256SUMS.txt') -Value "$hash  Tell-win-x64.msix"
-    Write-Host "Unsigned package: $package. Set Partner Center IdentityName/Publisher for submission."
+    Add-Content -Path (Join-Path $OutDir 'SHA256SUMS.txt') -Value "$hash  $packageName"
+    Write-Host "Unsigned package: $package ($sizeMB MB$(if (-not $BundleModel) { ", gate $MaxSizeMB MB" })). Set Partner Center IdentityName/Publisher for submission."
 } finally { Remove-Item -Recurse -Force $stage }

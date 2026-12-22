@@ -24,6 +24,7 @@ public struct AgentShare: Codable, Sendable, Hashable {
 
     /// Beendet, weil der ganze Bereich ausging, nicht weil dieses Meeting ausgenommen wurde
     public var endedWithArea: Bool?
+    public var revokedByDeletion: Bool?
 
     public var isActive: Bool { revokedAt == nil }
     /// Ausdrücklich ausgenommen: bleibt auch bei eingeschaltetem Bereich unsichtbar
@@ -89,7 +90,10 @@ public final class AgentShareStore: @unchecked Sendable {
         let data: Data
         do { data = try Data(contentsOf: url) } catch where GranolaBundleExporter.isMissing(error) { return [:] }
         let f = try MeetingArchive.decoder.decode(File.self, from: data)
-        return Dictionary(f.shares.map { ($0.meetingID, $0) }, uniquingKeysWith: { _, b in b })
+        guard f.schema == 1, Set(f.shares.map(\.meetingID)).count == f.shares.count else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        return Dictionary(uniqueKeysWithValues: f.shares.map { ($0.meetingID, $0) })
     }
 
     /// Lesen für Abfragen: unlesbar = nichts freigegeben (fail-closed)
@@ -111,7 +115,9 @@ public final class AgentShareStore: @unchecked Sendable {
 
     public func all() -> [AgentShare] { lock.withLock { visible().values.sorted { $0.sharedAt < $1.sharedAt } } }
 
-    /// Alle Einträge je Meeting-ID, unlesbar = keine
+    /// Ein konsistenter Stand für den ganzen Abruf. Eine defekte Sperrliste ist ein Fehler.
+    public func checkedRecords() throws -> [String: AgentShare] { try lock.withLock { try read() } }
+
     public func records() -> [String: AgentShare] { lock.withLock { visible() } }
     /// Bei pauschaler Freigabe ist eine unlesbare Ausschlussliste kein leerer Altbestand.
     public func isNotExcluded(_ meetingID: String) throws -> Bool {
@@ -148,7 +154,12 @@ public final class AgentShareStore: @unchecked Sendable {
             guard var all = try? read() else { return .failure(.saveFailed) }
             let fp = Self.fingerprint(m)
             var s = all[m.id] ?? AgentShare(meetingID: m.id, sharedAt: now, revokedAt: nil, revision: 1, fingerprint: fp)
-            if s.revokedAt != nil { s.sharedAt = now; s.revokedAt = nil; s.endedWithArea = nil }
+            if s.revokedAt != nil {
+                s.sharedAt = now
+                s.revokedAt = nil
+                s.endedWithArea = nil
+                s.revokedByDeletion = nil
+            }
             if s.fingerprint != fp { s.revision += 1; s.fingerprint = fp }
             all[m.id] = s
             return write(all) ? .success(s) : .failure(.saveFailed)
@@ -157,13 +168,14 @@ public final class AgentShareStore: @unchecked Sendable {
 
     /// Sofort-Widerruf. true = ab jetzt liefert jeder Abruf `access_revoked`.
     @discardableResult
-    public func revoke(_ meetingID: String, at now: Date = Date()) -> Bool {
+    public func revoke(_ meetingID: String, at now: Date = Date(), deletion: Bool = false) -> Bool {
         exclusive {
             // unlesbar ist nicht „nie freigegeben“: Misserfolg, `MeetingCleanup` behält die Aufgabe
             guard var all = try? read() else { return false }
             guard var s = all[meetingID] else { return true }
             guard s.revokedAt == nil else { return true }
             s.revokedAt = now
+            s.revokedByDeletion = deletion ? true : nil
             all[meetingID] = s
             return write(all)
         } ?? false
@@ -175,6 +187,7 @@ public final class AgentShareStore: @unchecked Sendable {
         exclusive {
             guard var all = try? read() else { return false }
             var s = all[m.id] ?? AgentShare(meetingID: m.id, sharedAt: now, revokedAt: nil, revision: 1, fingerprint: Self.fingerprint(m))
+            s.revokedByDeletion = nil
             if !s.isExcluded { s.revokedAt = now; s.endedWithArea = nil }
             all[m.id] = s
             return write(all)

@@ -246,7 +246,7 @@ actor LocalSTT {
     }
 
     /// Cohere-Durchgang; nil = Parakeet übernimmt (kein Modell, Ladefehler, Frist, Fehler, leer)
-    private func cohereOutput(_ samples: [Float], _ config: CohereConfig, timestamps: Bool) async -> Output? {
+    private func cohereOutput(_ samples: [Float], _ config: CohereConfig, timestamps: Bool, fileChunk: Bool) async -> Output? {
         guard !samples.isEmpty else { return nil }
         do {
             let r = try await cohere.recognize(samples, config: config,
@@ -255,7 +255,7 @@ actor LocalSTT {
             let text = r.text.trimmingCharacters(in: .whitespacesAndNewlines)
             if text.isEmpty {
                 // Echte Sprache ohne Text: Fehler → Parakeet übernimmt. Reine Stille (z. B. Warmup): ruhig leer zurück.
-                if SpeechGate.pre(samples) == nil { throw CohereSTT.Failure.empty }
+                if !fileChunk, SpeechGate.pre(samples) == nil { throw CohereSTT.Failure.empty }
                 cohereFallback = nil
                 var out = Output(text: "", ms: r.ms)
                 out.engine = r.backend.statusName
@@ -405,21 +405,22 @@ actor LocalSTT {
     /// `timestamps`: Wortzeiten ausdrücklich anfordern (Streaming langer Diktate, Meetings). Normale kurze Diktate
     /// brauchen nur Text; Cohere überspringt dann die Word-Alignment-Köpfe.
     func transcribe(samples: [Float], boostTerms: [String] = [], gate: Gate = SpeechGate.enabled ? .full : .off,
-                    timestamps: Bool = false) async throws -> Output {
+                    timestamps: Bool = false, configuration: CohereConfig? = nil, fileChunk: Bool = false) async throws -> Output {
         jobs += 1
         defer { endJob() }
-        let config = engineConfig()
+        let config = configuration ?? engineConfig()
         let useCohere = config.engine == .cohereNano
         if !useCohere, parakeet == nil { throw STTError.notReady }
         if gate == .full, let reason = SpeechGate.pre(samples) {
             var o = Output(text: "", ms: 0); o.gated = reason; return o
         }
-        if useCohere, var out = await cohereOutput(samples, config, timestamps: timestamps) {
+        if useCohere, var out = await cohereOutput(samples, config, timestamps: timestamps, fileChunk: fileChunk) {
             // Vokabel-Boosting rechnet mit Parakeets Wortzeiten, bei Cohere greift nur das Wörterbuch danach
             Self.streamTimings?.noteStreamEngine(out.engine)
             if !boostTerms.isEmpty { out.boostSkipped = "Cohere" }
             return out
         }
+        if useCohere, configuration != nil { throw STTError.notReady }
         // Cohere-First-Start: Parakeet erst bei echtem Cohere-Rückfall lokal nachladen (kein Netz, kein verlorenes Diktat)
         // Nach einem Update übersetzt die Neural Engine bis zu 24 s: dann erkennt schon die CPU, der Rest lädt daneben.
         if useCohere, asr == nil {

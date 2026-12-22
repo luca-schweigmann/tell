@@ -12,8 +12,17 @@ final class RepasteHotkey {
         Self.handler = action
         if !installed {
             var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
-            InstallEventHandler(GetApplicationEventTarget(), { _, _, _ in
-                DispatchQueue.main.async { RepasteHotkey.handler?() }
+            InstallEventHandler(GetApplicationEventTarget(), { _, event, _ in
+                var id = EventHotKeyID()
+                guard GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID),
+                                        nil, MemoryLayout<EventHotKeyID>.size, nil, &id) == noErr else {
+                    return OSStatus(eventNotHandledErr)
+                }
+                if id.signature == MacProfiles.signature {
+                    DispatchQueue.main.async { [serial = id.id] in MacProfiles.shared.press(serial) }
+                } else if id.signature == 0x53575250 {
+                    DispatchQueue.main.async { RepasteHotkey.handler?() }
+                } else { return OSStatus(eventNotHandledErr) }
                 return noErr
             }, 1, &spec, nil, nil)
             installed = true

@@ -196,3 +196,46 @@ pub fn learn_strength(heard: &str, fixed: &str) -> Option<bool> {
     }
     None
 }
+
+/// Auto-Lernen nach dem Einfügen: das Feld beim Einfügen (`baseline`, enthält `inserted`) gegen das Feld jetzt. Liefert,
+/// was der Nutzer aus dem Diktat gemacht hat, wenn er es *korrigiert* hat: Text davor und dahinter unverändert, das Diktat
+/// selbst geändert, aber nicht gelöscht oder völlig neu geschrieben. Sonst `None` (nichts zu lernen).
+pub fn edited_dictation(baseline: &str, inserted: &str, current: &str) -> Option<String> {
+    let inserted = inserted.trim();
+    if inserted.is_empty() || baseline == current {
+        return None;
+    }
+    let pos = baseline.rfind(inserted)?;
+    let (before, after) = (&baseline[..pos], &baseline[pos + inserted.len()..]);
+    if current.len() < before.len() + after.len() || !current.starts_with(before) || !current.ends_with(after) {
+        return None;
+    }
+    let middle = current[before.len()..current.len() - after.len()].trim();
+    if middle.is_empty() || middle == inserted {
+        return None;
+    }
+    let (old, new) = (words(inserted).len(), words(middle).len());
+    if new == 0 || new * 2 < old || new > old * 2 + 2 {
+        return None; // weitgehend gelöscht oder umgeschrieben: keine Korrektur
+    }
+    let changed = changed_words(inserted, middle).len();
+    (changed * 2 <= new.max(1) + 1).then(|| middle.to_string())
+}
+
+#[cfg(test)]
+mod edit_tests {
+    use super::*;
+
+    #[test]
+    fn only_real_corrections_inside_the_dictation_count() {
+        let base = "Hallo Team, wir nutzen super base für das Backend. Gruß";
+        let ins = "wir nutzen super base für das Backend.";
+        let fixed = "Hallo Team, wir nutzen Supabase für das Backend. Gruß";
+        assert_eq!(edited_dictation(base, ins, fixed).as_deref(), Some("wir nutzen Supabase für das Backend."));
+        assert_eq!(edited_dictation(base, ins, base), None, "nichts geändert");
+        assert_eq!(edited_dictation(base, ins, "Hallo Team,  Gruß"), None, "gelöscht");
+        assert_eq!(edited_dictation(base, ins, "Anders: wir nutzen Supabase für das Backend. Gruß"), None, "Text davor geändert");
+        assert_eq!(edited_dictation(base, ins, "Hallo Team, komplett neu geschrieben ohne jeden Bezug hier. Gruß"), None, "umgeschrieben");
+        assert_eq!(edited_dictation(base, "fehlt", fixed), None);
+    }
+}

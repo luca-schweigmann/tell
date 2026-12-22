@@ -30,7 +30,7 @@ public struct SyncBase: Codable, Sendable, Hashable {
 
 public struct SyncRecord: Codable, Sendable, Hashable {
     public enum Kind: String, Codable, Sendable, CaseIterable {
-        case meetingNote, glossaryTerm, glossaryAlias, snippet, document
+        case meetingNote, glossaryTerm, glossaryAlias, snippet, document, dictation
         /// Standard-Meeting ohne Notizen (Titel, Start, Profil, Transkript, Metadaten); Notizen laufen als `meetingNote`
         case meeting
         /// Text wird bei parallelem Bearbeiten absatzweise zusammengeführt statt per LWW ersetzt
@@ -214,9 +214,11 @@ extension SyncRecord {
 
     var admission: Admission {
         guard SyncReplica.isSyncable(profile) else { return .violation }
-        guard let payload else { return .accepted }
+        guard let payload else { return key.kind == .dictation ? .violation : .accepted }
         let dec = JSONDecoder()
         switch key.kind {
+        case .dictation:
+            return dictation != nil ? .accepted : .violation
         case .meetingNote:
             guard let profile else { return .violation }
             guard let note = try? dec.decode(SyncMeetingNote.self, from: payload) else { return .unreadable }
@@ -466,7 +468,7 @@ public struct SyncReplica: Codable, Sendable {
     @discardableResult
     public mutating func put(_ kind: SyncRecord.Kind, _ id: String, _ payload: Data?, profile: MeetingPrivacyProfile? = nil,
                              now: Double = Date().timeIntervalSince1970) throws -> SyncRecord {
-        guard Self.isSyncable(profile) else { throw Refusal.protectedProfile }
+        guard kind != .dictation, Self.isSyncable(profile) else { throw Refusal.protectedProfile }
         guard clock < UInt64.max - 1 else { throw Refusal.clockExhausted }
         let next = clock + 1
         let key = SyncRecord.Key(kind: kind, id: id)
@@ -506,7 +508,7 @@ public struct SyncReplica: Codable, Sendable {
     /// Fremde Einträge einmischen. Rückgabe: Zahl geänderter Einträge.
     @discardableResult
     public mutating func merge(_ incoming: [SyncRecord]) -> Int {
-        guard incoming.allSatisfy({ $0.isSyncable && $0.version.counter < UInt64.max - 1 }) else { return 0 }
+        guard incoming.allSatisfy({ $0.key.kind != .dictation && $0.isSyncable && $0.version.counter < UInt64.max - 1 }) else { return 0 }
         return mergeValidated(incoming)
     }
 
@@ -537,7 +539,7 @@ public struct SyncReplica: Codable, Sendable {
     @discardableResult
     public mutating func apply(_ b: ChangeBundle) -> Int {
         guard !appliedBundles.contains(b.id),
-              b.records.allSatisfy({ $0.isSyncable && $0.version.counter < UInt64.max - 1 }) else { return 0 }
+              b.records.allSatisfy({ $0.key.kind != .dictation && $0.isSyncable && $0.version.counter < UInt64.max - 1 }) else { return 0 }
         appliedBundles.insert(b.id)
         return mergeValidated(b.records)
     }

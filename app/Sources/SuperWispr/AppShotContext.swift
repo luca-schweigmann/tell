@@ -28,8 +28,10 @@ struct AppShotFacts: Sendable {
         guard !DeepAppContext.redactionNeedles(from: secrets).isEmpty else { return }
         ContextCapture.redactBlurred(&ctx, secrets: secrets)
         // Zeilenweise und im Ganzen: ein Name kann über zwei Textknoten laufen
-        let whole = DeepAppContext.redact(strings: secrets, in: text.joined(separator: "\n")) ?? ""
-        text = whole.components(separatedBy: "\n")
+        if !text.isEmpty {
+            let whole = DeepAppContext.redact(strings: secrets, in: text.joined(separator: "\n")) ?? ""
+            text = whole.components(separatedBy: "\n")
+        }
         media = media.map { DeepAppContext.redact(strings: secrets, in: $0) ?? $0 }
         ocr = ocr.map { var l = $0; l.text = DeepAppContext.redact(strings: secrets, in: l.text) ?? l.text; return l }
     }
@@ -96,29 +98,30 @@ struct AppShotFacts: Sendable {
 enum AppShotContext {
     static let budgetMs: Double = 1_900
 
-    /// Passwortfeld, ausgeschlossene App oder keine Antwort: nil. Der Aufrufer lässt dann auch das Bild weg, wenn `secure`.
-    static func read(app: FrontApp?, mouse: CGPoint?, bounds: CGRect?, isDark: Bool) async -> AppShotFacts {
-        let empty = AppShotFacts(ctx: DictationContext(bundleID: app?.bundleID, appName: app?.name), dark: isDark,
+    /// Bei Tell selbst darf ohne abgeschlossene Passwortprüfung auch das Bild nicht mit.
+    static func read(app: FrontApp?, mouse: CGPoint?, bounds: CGRect?, isDark: Bool, windowID: CGWindowID? = nil) async -> AppShotFacts {
+        var empty = AppShotFacts(ctx: DictationContext(bundleID: app?.bundleID, appName: app?.name), dark: isDark,
                                  missing: ["Bedienungshilfen antworten nicht"])
-        guard case .done(let f) = await LocalSTT.withBudget(ms: budgetMs, { await collect(app: app, mouse: mouse, bounds: bounds, isDark: isDark) })
+        empty.ctx.secure = app?.pid == getpid()
+        guard case .done(let f) = await LocalSTT.withBudget(ms: budgetMs, { await collect(app: app, mouse: mouse, bounds: bounds, isDark: isDark, windowID: windowID) })
         else { return empty }
         return f
     }
 
-    private static func collect(app: FrontApp?, mouse: CGPoint?, bounds: CGRect?, isDark: Bool) async -> AppShotFacts {
+    private static func collect(app: FrontApp?, mouse: CGPoint?, bounds: CGRect?, isDark: Bool, windowID: CGWindowID?) async -> AppShotFacts {
         let t3 = T3Bridge.isT3App(app?.bundleID)
-        var (ctx, _) = ContextCapture.captureWithElement(app: app, appShot: true)
+        var (ctx, _) = await ContextCapture.captureWithElement(app: app, appShot: true, windowID: windowID)
         var f = AppShotFacts(ctx: ctx, windowSize: bounds?.size, dark: isDark)
         guard !ctx.secure else { return f }
         if let url = app?.bundleURL, let b = Bundle(url: url) { f.appVersion = b.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String }
-        guard AXIsProcessTrusted() else {
+        guard app?.pid == getpid() || AXIsProcessTrusted() else {
             f.missing.append("Fenstertext und Elemente (Bedienungshilfen nicht erlaubt)")
             return f
         }
-        async let walked = Task.detached(priority: .userInitiated) { app.map { AppShotAX.walk(pid: $0.pid, visible: bounds, wantsText: !t3) } }.value
+        async let walked = AppShotAX.walk(pid: app?.pid, visible: bounds, wantsText: !t3, windowID: windowID)
         let seen = ctx
         async let deep = Task.detached(priority: .userInitiated) {
-            DeepAppContext.capture(app: app, ctx: seen, axApp: app.map { AXUIElementCreateApplication($0.pid) })
+            DeepAppContext.capture(app: app, ctx: seen)
         }.value
         if AsideBridge.isAsideBundle(ctx.bundleID) {
             let d = AsideBridge.captureActiveTab(timeout: 1.5)
@@ -127,16 +130,21 @@ enum AppShotContext {
         }
         ctx.deepContext = await deep
         let w = await walked
-        if let mouse { ctx.mouseTarget = ContextCapture.captureMouseTarget(cgPoint: mouse, referenceBounds: bounds) }
-        if let w {
-            if ctx.fullURL == nil, !t3 { ctx.fullURL = w.url }
-            if (ctx.windowTitle ?? "").isEmpty || t3 { ctx.windowTitle = w.pageTitle ?? ctx.windowTitle }
-            f.scrollPercent = w.scroll; f.media = w.media; f.text = w.text; f.textClipped = w.clipped
-            if w.secure { ctx = DictationContext(bundleID: ctx.bundleID, appName: ctx.appName); ctx.secure = true }
+        if let mouse, let pid = await ContextCapture.windowOwnerPID(at: mouse), pid == app?.pid {
+            ctx.mouseTarget = await ContextCapture.captureMouseTarget(cgPoint: mouse, referenceBounds: bounds, pid: pid, windowID: windowID)
         }
+        if ctx.fullURL == nil, !t3 { ctx.fullURL = w.url }
+        if (ctx.windowTitle ?? "").isEmpty || t3 { ctx.windowTitle = w.pageTitle ?? ctx.windowTitle }
+        f.scrollPercent = w.scroll; f.media = w.media; f.text = w.text; f.textClipped = w.clipped
+        if w.secure { ctx = DictationContext(bundleID: ctx.bundleID, appName: ctx.appName); ctx.secure = true }
         // Der eigene Chat steht schon im Thread. Er ginge sonst mit jeder Nachricht noch einmal mit.
         if t3 { ctx.before = nil; ctx.after = nil; ctx.fullURL = nil; ctx.domain = nil }
         ctx.screenSnippet = nil   // ersetzt durch `text`
+        if app?.pid == getpid() {
+            ctx.windowTitle = ctx.windowTitle.map(DeepAppContext.scrubSecrets)
+            ctx.before = ctx.before.map(DeepAppContext.scrubSecrets)
+            ctx.after = ctx.after.map(DeepAppContext.scrubSecrets)
+        }
         ctx.selectedText = ctx.selectedText.map(DeepAppContext.scrubSecrets)
         f.ctx = ctx
         return f
@@ -161,9 +169,24 @@ enum AppShotAX {
     private static let keys = [kAXRoleAttribute, kAXSubroleAttribute, kAXValueAttribute, kAXTitleAttribute, kAXDescriptionAttribute,
                                kAXPositionAttribute, kAXSizeAttribute, kAXChildrenAttribute, kAXValueDescriptionAttribute]
 
-    static func walk(pid: pid_t, visible: CGRect?, wantsText: Bool) -> Walk {
+    static func walk(pid: pid_t?, visible: CGRect?, wantsText: Bool, windowID: CGWindowID? = nil) async -> Walk {
+        guard let pid else { return Walk() }
+        var out: Walk
+        if pid == getpid() {
+            out = await ContextCapture.OwnWindows.walk(visible: visible, wantsText: wantsText, windowID: windowID)
+            out.pageTitle = out.pageTitle.map(DeepAppContext.scrubSecrets)
+        } else {
+            out = walkExternal(pid: pid, visible: visible, wantsText: wantsText)
+        }
+        out.text = DeepAppContext.scrubSecrets(out.text.joined(separator: "\n")).components(separatedBy: "\n")
+        if out.url != nil { out.text = AsideBridge.scrub(out.text.joined(separator: "\n")).components(separatedBy: "\n") }
+        out.text.removeAll { $0.trimmingCharacters(in: .whitespaces).isEmpty }
+        return out
+    }
+
+    private static func walkExternal(pid: pid_t, visible: CGRect?, wantsText: Bool) -> Walk {
         var out = Walk()
-        let app = AXUIElementCreateApplication(pid)
+        guard let app = ContextCapture.externalApplication(pid) else { return out }
         AXUIElementSetMessagingTimeout(app, 0.05)
         guard let window = element(app, kAXFocusedWindowAttribute) ?? element(app, kAXMainWindowAttribute) else { return out }
         let end = Date().addingTimeInterval(budget)
@@ -213,9 +236,6 @@ enum AppShotAX {
             }
             if let kids = v[7] as? [AXUIElement] { stack.append(contentsOf: kids.prefix(600).reversed()) }
         }
-        out.text = DeepAppContext.scrubSecrets(out.text.joined(separator: "\n")).components(separatedBy: "\n")
-        if out.url != nil { out.text = AsideBridge.scrub(out.text.joined(separator: "\n")).components(separatedBy: "\n") }
-        out.text.removeAll { $0.trimmingCharacters(in: .whitespaces).isEmpty }
         return out
     }
 

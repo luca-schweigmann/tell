@@ -1,6 +1,13 @@
+# Ein gemeinsames Lockfile mit dem OS-neutralen Server-Crate. `default-members`: `cargo test` und `cargo check` hier prüfen
+# beide Crates, auch im Gate und im Release-Workflow.
+[workspace]
+members = ["../tell-desktop"]
+default-members = [".", "../tell-desktop"]
+resolver = "2"
+
 [package]
 name = "tell-win"
-version = "0.5.1"
+version = "0.6.0"
 edition = "2021"
 description = "Tell für Windows 10/11 (x64): Tray, Pille, Hotkey, WASAPI, SendInput und Velopack-Updates auf dem Rust-Kern tell-core-rs"
 publish = false
@@ -23,22 +30,19 @@ cohere-onnx = ["tell-core/cohere-onnx"]
 # Nur für Prüfbauten (package-smoke, zero-admin-e2e): erlaubt `TELL_UPDATE_URL` und `win-update --feed`. Release-Fassungen
 # laden ausschließlich von der festen Adresse.
 test-update-feed = []
+# Nur für Prüfbauten und Browser-E2E (`examples/model-ui-e2e.rs`, `tests/win_integration.rs`): erlaubt
+# `TELL_MODEL_MANIFEST_URL`, `http://` und ein Manifest ohne SHA-256-Pin. Release-Fassungen laden ausschließlich gepinnt
+# über `https://` von der festen Adresse.
+test-model-feed = ["tell-desktop/test-model-feed"]
 
 [dependencies]
 tell-core = { path = "../tell-core-rs" }
+# App-Server, Sitzung, Meetings, Clips, Sync und MCP: gemeinsam mit Linux
+tell-desktop = { path = "../tell-desktop" }
 serde_json = "1"
 serde = { version = "1", features = ["derive"] }
-thiserror = "2"
-aes-gcm = "0.10"
-hkdf = "0.12"
-sha2 = "0.10"
-base64 = "0.22"
-getrandom = "0.4"
-qrcode = { version = "0.14", default-features = false }
 png = "0.17"
-unicode-normalization = "0.1"
 url = "2"
-chrono = { version = "0.4", default-features = false, features = ["clock"] }
 # Pille und Tray-Signet: reines Rust, keine C-Abhängigkeit (baut mit +crt-static und offscreen auf macOS/Linux)
 tiny-skia = { version = "0.11.4", default-features = false, features = ["std", "simd"] }
 ab_glyph = "0.2.32"
@@ -61,6 +65,8 @@ windows = { version = "0.62", features = [
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_Variant",
+    # UI Automation (`IUIAutomation`, `IsPassword` des fokussierten Elements); die COM-Schnittstellen gibt es nur hier
+    "Win32_UI_Accessibility",
     "Win32_UI_Shell_PropertiesSystem",
 ] }
 windows-sys = { version = "0.61", features = [
@@ -76,6 +82,8 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_SystemInformation",
     "Win32_Security",
     "Win32_Security_Authorization",
+    # DPAPI (`CryptProtectData`/`CryptUnprotectData`) für Schlüssel, die nur dieses Windows-Konto lesen darf
+    "Win32_Security_Cryptography",
     "Win32_Storage_FileSystem",
     "Win32_System_Console",
     "Win32_System_DataExchange",
@@ -83,6 +91,8 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Memory",
     "Win32_System_Ole",
     "Win32_System_Threading",
+    # Fokus- und Ereignis-Hooks (`SetWinEventHook`) und UIA-Hilfsfunktionen
+    "Win32_UI_Accessibility",
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
@@ -92,7 +102,12 @@ windows-sys = { version = "0.61", features = [
 [target.'cfg(all(windows, target_env = "msvc"))'.dependencies]
 webview2-com = "0.39.1"
 
+[[example]]
+name = "model-ui-e2e"
+required-features = ["test-model-feed"]
+
 [dev-dependencies]
+sha2 = "0.10"
 tempfile = "3"
 
 [profile.release]

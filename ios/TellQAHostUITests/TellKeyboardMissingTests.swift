@@ -61,7 +61,17 @@ final class TellKeyboardMissingTests: XCTestCase {
         host.launchArguments = ["--qa-note", "--qa-full-access", report]
         host.launch()
         host.textViews["qa-note"].firstMatch.qaWait(10, "The note")
+        let state = host.descendants(matching: .any)["qa-keyboard"].firstMatch
+        let needsList = report == "on" && state.label.hasPrefix("list: unknown")
         host.terminate()
+        if needsList {
+            // A fresh simulator publishes AppleKeyboards only after the first change.
+            settings.launch()
+            openKeyboards()
+            turn(on: true)
+            turn(on: false)
+            settings.terminate()
+        }
     }
 
     /// The way the notice names: Apps › Tell › Keyboards. iOS should open Tell's page by itself;

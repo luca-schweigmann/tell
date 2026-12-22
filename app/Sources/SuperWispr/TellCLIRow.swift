@@ -16,7 +16,7 @@ struct TellCLIRow: View {
 
     static func subtitle(_ s: CLIInstaller.State) -> String {
         switch s {
-        case .installed: return "Liegt in ~/.local/bin. Es gilt, was unter KI-Agents an ist."
+        case .installed: return "Liegt in ~/.local/bin. Es gelten die unter „KI-Agents“ freigegebenen Bereiche."
         case .missing: return "Für Skripte und KI-Agents."
         case .blocked: return "Unter ~/.local/bin/tell liegt schon ein anderer Befehl."
         }

@@ -1,4 +1,6 @@
 import AppKit
+import SwiftUI
+import ServiceManagement
 import TellMCP
 import TellCore
 import XCTest
@@ -10,6 +12,265 @@ final class SettingsSurfaceTests: XCTestCase {
     private final class Sheet: NSWindow {
         weak var owner: NSWindow?
         override var sheetParent: NSWindow? { owner }
+    }
+
+    func testTransientControlsResetWhenLeavingCachedPages() throws {
+        _ = NSApplication.shared
+        let suite = "test.settings.lifecycle.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let state = AppState(settings: Settings(defaults: defaults))
+        state.agents = .sample(.open)
+        state.previewScreenCapture = .allowed
+        state.settingsTab = .advanced
+        let surface = state.settingsSurface
+        let controller = SettingsWindowController(state: state)
+        controller.windowFrameAutosaveName = ""
+        let window = try XCTUnwrap(controller.window)
+        defer { window.close() }
+        let host = try XCTUnwrap(window.contentViewController as? NSHostingController<SettingsRootView>)
+        func layout() {
+            for _ in 0..<3 {
+                _ = RunLoop.main.run(mode: .default, before: .distantPast)
+                host.view.superview?.layoutSubtreeIfNeeded()
+            }
+        }
+        layout()
+        surface.topic = .keys
+        layout()
+        XCTAssertEqual(surface.topic, .keys)
+        host.rootView.select(.general)
+        layout()
+        XCTAssertNil(surface.topic)
+
+        host.rootView.select(.advanced)
+        layout()
+        surface.topic = .look
+        controller.search.query = "profil"
+        layout()
+        XCTAssertNil(surface.topic)
+        surface.topic = .capture
+        controller.prepareToShow(tab: .dictation)
+        XCTAssertNil(surface.topic)
+        layout()
+
+        var stops = 0
+        state.onStopMicTest = { [weak state] in stops += 1; state?.micMeter.testing = false }
+        surface.testsMic = true
+        state.micMeter.testing = true
+        layout()
+        host.rootView.select(.capture)
+        layout()
+        XCTAssertFalse(surface.testsMic)
+        XCTAssertEqual(stops, 1)
+
+        host.rootView.select(.dictation)
+        layout()
+        surface.testsMic = true
+        state.micMeter.testing = true
+        var cancellations = 0
+        var delivery: ((Trigger) -> Void)?
+        state.onRecordTrigger = { callback in
+            if let callback { delivery = callback } else { cancellations += 1 }
+        }
+        var assigned = false
+        _ = state.recordSettingsTrigger { _ in assigned = true }
+        XCTAssertNotNil(surface.recordingTrigger)
+        XCTAssertFalse(controller.windowShouldClose(window))
+        XCTAssertFalse(surface.testsMic)
+        XCTAssertEqual(stops, 2)
+        XCTAssertNil(surface.recordingTrigger)
+        XCTAssertEqual(cancellations, 1)
+        controller.prepareToShow(tab: nil)
+        layout()
+        XCTAssertFalse(surface.testsMic)
+        XCTAssertNil(surface.recordingTrigger)
+        try XCTUnwrap(delivery)(state.settings.triggers.primary.trigger)
+        XCTAssertFalse(assigned, "Vor dem Schließen eingereihte Eingabe")
+        _ = state.recordSettingsTrigger { _ in assigned = true }
+        try XCTUnwrap(delivery)(state.settings.triggers.primary.trigger)
+        XCTAssertTrue(assigned)
+        XCTAssertNil(surface.recordingTrigger)
+
+        host.rootView.select(.advanced)
+        layout()
+        surface.topic = .privacy
+        state.micMeter.testing = true // Pegel gehört nicht den Einstellungen
+        XCTAssertFalse(controller.windowShouldClose(window))
+        XCTAssertNil(surface.topic)
+        XCTAssertEqual(stops, 2)
+    }
+
+    func testOpeningPreloadsBothStatusesAndRefocusingOnlyRefreshesLogin() async throws {
+        _ = NSApplication.shared
+        let state = SettingsRenderer.sampleState()
+        let surface = state.settingsSurface
+        let controller = SettingsWindowController(state: state)
+        controller.windowFrameAutosaveName = ""
+        let window = try XCTUnwrap(controller.window)
+        defer { window.close() }
+        controller.prepareToShow(tab: .advanced)
+        let login = try XCTUnwrap(surface.loginRefresh)
+        let t3 = try XCTUnwrap(surface.t3Refresh)
+        await login.value
+        await t3.value
+        let expected = await Task.detached { (SMAppService.mainApp.status, T3Bridge.isT3Installed) }.value
+        XCTAssertEqual(surface.login, expected.0)
+        XCTAssertEqual(surface.t3Installed, expected.1)
+        controller.windowDidBecomeKey(Notification(name: NSWindow.didBecomeKeyNotification, object: window))
+        let resumed = try XCTUnwrap(surface.loginRefresh)
+        XCTAssertNotEqual(login, resumed)
+        XCTAssertEqual(t3, surface.t3Refresh)
+        await resumed.value
+        controller.prepareToShow(tab: .capture)
+        XCTAssertNotEqual(resumed, surface.loginRefresh)
+        XCTAssertNotEqual(t3, surface.t3Refresh)
+    }
+
+    func testProfileEditorSheetHeight() {
+        for (available, expected): (CGFloat, CGFloat) in [(480, 420), (540, 480), (600, 520), (840, 520)] {
+            let height = ProfileEditor.sheetHeight(availableHeight: available)
+            XCTAssertEqual(height, expected)
+            XCTAssertGreaterThanOrEqual(height, 420)
+            XCTAssertLessThanOrEqual(height, available - 60)
+        }
+    }
+
+    func testProfileEditorFitsSettingsWindow() throws {
+        _ = NSApplication.shared
+        // SwiftUI erzeugt erst damit den vollständigen Bedienungshilfen-Baum.
+        let enhanced = NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface")
+        let old = NSApp.accessibilityAttributeValue(enhanced) as? Bool ?? false
+        NSApp.accessibilitySetValue(true, forAttribute: enhanced)
+        defer { NSApp.accessibilitySetValue(old, forAttribute: enhanced) }
+
+        for display in [NSSize(width: 960, height: 600), NSSize(width: 1344, height: 840)] {
+            let visible = NSSize(width: display.width, height: display.height - 40)
+            var standard = SettingsWindowController.size
+            standard.height = min(standard.height, visible.height)
+            for size in [SettingsWindowController.minSize, standard] {
+                for dark in [false, true] {
+                    let state = SettingsRenderer.sampleState()
+                    state.settingsTab = .dictation
+                    let window = SettingsRenderer.settingsWindow(state: state, size: size, dark: dark)
+                    window.isReleasedWhenClosed = false
+                    defer { window.close() }
+                    RunLoop.main.run(until: Date().addingTimeInterval(0.15))
+                    window.contentView?.layoutSubtreeIfNeeded()
+                    XCTAssertEqual(window.frame.size, size)
+                    let screen = NSRect(origin: window.frame.origin, size: visible)
+                    for existing in [false, true] {
+                        try checkProfileEditor(in: window, screen: screen, existing: existing)
+                    }
+                }
+            }
+        }
+    }
+
+    private func checkProfileEditor(in window: NSWindow, screen: NSRect, existing: Bool) throws {
+        let profile = DictationProfile(name: "Beispiel")
+        let previous = MacProfiles.shared.profiles
+        MacProfiles.shared.profiles = existing ? [profile] : []
+        defer { MacProfiles.shared.profiles = previous }
+        let editor = ProfileEditor(profile: profile, hook: "", availableHeight: min(window.frame.height, screen.height)) {}
+        let host = NSHostingView(rootView: editor)
+        let size = host.fittingSize
+        let area = window.convertToScreen(window.contentLayoutRect)
+        // Ohne sichtbares Fenster die ideale Sheet-Größe direkt unter der echten Toolbar anlegen.
+        let frame = NSRect(x: area.midX - size.width / 2, y: area.maxY - size.height, width: size.width, height: size.height)
+        let sheet = Sheet(contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
+        sheet.isReleasedWhenClosed = false
+        sheet.owner = window
+        sheet.appearance = window.appearance
+        sheet.contentView = host
+        defer { sheet.close() }
+
+        func elements(_ ax: AnyObject) -> [AnyObject] {
+            [ax] + (ax.accessibilityChildren?() ?? []).flatMap { elements($0 as AnyObject) }
+        }
+        var nodes: [AnyObject] = []
+        for _ in 0..<10 {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            host.layoutSubtreeIfNeeded()
+            nodes = elements(host)
+            if nodes.contains(where: { $0.accessibilityRole?() == .textField }) { break }
+        }
+        XCTAssertTrue(screen.contains(sheet.frame))
+        XCTAssertTrue(area.contains(sheet.frame))
+        XCTAssertEqual(host.bounds.size, size)
+        let scroll = try XCTUnwrap(nodes.first { $0.accessibilityRole?() == .scrollArea }?.accessibilityFrame?())
+        let name = try XCTUnwrap(nodes.first { node in
+            let value: Any? = node.accessibilityValue?()
+            return node.accessibilityRole?() == .textField && value as? String == profile.name
+        })
+        func check(_ node: AnyObject, within bounds: NSRect) throws {
+            let rect = try XCTUnwrap(node.accessibilityFrame?())
+            XCTAssertTrue(node.isAccessibilityEnabled?() == true)
+            XCTAssertFalse(rect.isEmpty)
+            XCTAssertTrue(bounds.contains(rect))
+            let hit = host.accessibilityHitTest(NSPoint(x: rect.midX, y: rect.midY))
+            XCTAssertTrue(hit as AnyObject? === node)
+        }
+        try check(name, within: scroll)
+        XCTAssertTrue(sheet.frame.contains(scroll))
+        var footer = sheet.frame
+        footer.size.height = scroll.minY - footer.minY
+        for title in existing ? ["Löschen …", "Abbrechen", "Sichern"] : ["Abbrechen", "Anlegen"] {
+            let button = try XCTUnwrap(nodes.first { $0.accessibilityRole?() == .button && $0.accessibilityLabel?() == title }, title)
+            try check(button, within: footer)
+        }
+    }
+
+    func testSettingsScrollStaysBelowToolbar() throws {
+        _ = NSApplication.shared
+        func scrollViews(_ view: NSView) -> [NSScrollView] {
+            if let scroll = view as? NSScrollView { return [scroll] }
+            return view.subviews.flatMap { scrollViews($0) }
+        }
+        for appearance in [NSAppearance.Name.aqua, .darkAqua] {
+            let state = SettingsRenderer.sampleState()
+            state.settingsTab = .general
+            let controller = SettingsWindowController(state: state)
+            let window = try XCTUnwrap(controller.window)
+            defer { window.close() }
+            controller.windowFrameAutosaveName = ""
+            window.appearance = NSAppearance(named: appearance)
+            window.setContentSize(SettingsWindowController.minSize)
+            let host = try XCTUnwrap(window.contentView)
+            func layout() {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.15))
+                host.layoutSubtreeIfNeeded()
+            }
+            layout()
+
+            let root = SettingsRootView(state: state, settings: state.settings, search: controller.search)
+            controller.search.query = "zwischenablage"
+            layout()
+            root.open(try XCTUnwrap(root.matches.first))
+            layout()
+            XCTAssertEqual(state.settingsTab, .dictation)
+            XCTAssertEqual(window.frame.size, SettingsWindowController.minSize)
+            let scroll = try XCTUnwrap(scrollViews(host).max { $0.bounds.width < $1.bounds.width })
+            let clip = scroll.contentView
+            let doc = try XCTUnwrap(scroll.documentView)
+            XCTAssertGreaterThan(clip.bounds.minY, 0)
+            XCTAssertEqual(window.contentLayoutRect.maxY - clip.convert(clip.bounds, to: nil).maxY, 20, accuracy: 1)
+            XCTAssertGreaterThan(doc.bounds.height, clip.bounds.height)
+            let bottom = doc.bounds.height - clip.bounds.height
+            for y in [bottom / 2, bottom, 0] {
+                clip.scroll(to: NSPoint(x: 0, y: y))
+                scroll.reflectScrolledClipView(clip)
+                layout()
+                let item = try XCTUnwrap(window.toolbar?.visibleItems?.first { $0.itemIdentifier.rawValue == "tell.settings.newProfile" })
+                let button = try XCTUnwrap(item.view)
+                XCTAssertTrue(item.isEnabled)
+                XCTAssertFalse(button.isHiddenOrHasHiddenAncestor)
+                XCTAssertNotNil(button.hitTest(NSPoint(x: button.frame.midX, y: button.frame.midY)))
+                XCTAssertEqual(clip.bounds.minY, y, accuracy: 1)
+                XCTAssertLessThanOrEqual(clip.convert(clip.bounds, to: nil).maxY, window.contentLayoutRect.maxY + 1)
+            }
+            XCTAssertLessThanOrEqual(doc.convert(doc.bounds, to: nil).maxY, window.contentLayoutRect.maxY + 1)
+        }
     }
 
     func testFindRefocusesSettingsButLeavesSheetsAndGlobalSearchAlone() throws {

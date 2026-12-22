@@ -21,7 +21,7 @@ struct MeetingDetector: Sendable, Equatable {
             var value: CFTypeRef?
             return AXUIElementCopyAttributeValue(element, key as CFString, &value) == .success ? value : nil
         }
-        let app = AXUIElementCreateApplication(pid)
+        guard let app = ContextCapture.externalApplication(pid) else { return nil }
         AXUIElementSetMessagingTimeout(app, 0.08)
         guard let raw = read(app, kAXFocusedWindowAttribute), CFGetTypeID(raw) == AXUIElementGetTypeID() else { return nil }
         let window = raw as! AXUIElement

@@ -75,11 +75,10 @@ public final class ClipWriter {
         writer.shouldOptimizeForNetworkUse = true
         var spec: [String: Any] = [kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder as String: true]
         if requireHardware { spec[kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder as String] = true }
-        let video: [String: Any] = [
+        var video: [String: Any] = [
             AVVideoCodecKey: AVVideoCodecType.h264,
             AVVideoWidthKey: width,
             AVVideoHeightKey: height,
-            AVVideoEncoderSpecificationKey: spec,
             AVVideoColorPropertiesKey: [
                 AVVideoColorPrimariesKey: AVVideoColorPrimaries_ITU_R_709_2,
                 AVVideoTransferFunctionKey: AVVideoTransferFunction_ITU_R_709_2,
@@ -93,6 +92,9 @@ public final class ClipWriter {
                 AVVideoAllowFrameReorderingKey: false,
             ],
         ]
+        #if os(macOS)
+        video[AVVideoEncoderSpecificationKey] = spec
+        #endif
         guard writer.canApply(outputSettings: video, forMediaType: .video) else { throw WriterError.cannotStart("Videoformat") }
         let videoInput = AVAssetWriterInput(mediaType: .video, outputSettings: video)
         // immer Echtzeit-Eingänge: kein Interleaving-Stau zwischen Bild und Ton; offline warten wir nur auf den Encoder

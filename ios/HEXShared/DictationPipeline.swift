@@ -1,4 +1,5 @@
 import Foundation
+import TellShared
 
 /// Settings › Dictation › Lowercase, in the shared App Group. Off by default.
 nonisolated struct DictationLowercaseSettings {
@@ -134,6 +135,7 @@ nonisolated struct GreeklishSettings {
 /// Lowercase and French spacing are string rules with no model, so in-keyboard dictation needs
 /// no more memory to run them.
 nonisolated struct DictationPipeline: Sendable {
+    var profile: DictationProfile?
     var style: DictationStyle
     /// The dictation language (BCP 47).
     var language: String
@@ -172,6 +174,7 @@ nonisolated struct DictationPipeline: Sendable {
     /// Snapshot of processing preferences captured once when a dictation starts, shared by
     /// `DictationController` and `KeyboardLocalDictation` so neither path re-reads defaults mid-flight.
     struct Preferences: Equatable, Sendable {
+        var profile: DictationProfile?
         var style: DictationStyle
         var vocabulary: [String] = []
         var corrections: [DictationCorrection] = []
@@ -217,9 +220,11 @@ nonisolated struct DictationPipeline: Sendable {
             let isTestHost = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
             let resolvedGlossary = tellGlossary ?? (isTestHost ? TellGlossary() : TellGlossaryStore().load())
             let resolvedSnippets = tellSnippets ?? (isTestHost ? [] : TellSnippetStore().load().snippets)
+            let profile = MobileProfiles().active
+            let custom = profile?.vocabularySet ?? []
             return Preferences(
-                style: style,
-                vocabulary: vocabulary.activeTerms,
+                profile: profile, style: style,
+                vocabulary: custom.isEmpty ? vocabulary.activeTerms : [],
                 corrections: corrections,
                 replacements: replacements.activeCorrections,
                 lowercase: lowercase.isEnabled,
@@ -230,8 +235,8 @@ nonisolated struct DictationPipeline: Sendable {
                 greeklish: greeklish.isEnabled,
                 endsWithPeriod: period.isEnabled,
                 removesFillers: cleanup.isEnabled,
-                tellGlossaryTerms: resolvedGlossary.terms,
-                tellGlossaryAliases: resolvedGlossary.aliases,
+                tellGlossaryTerms: custom.isEmpty ? resolvedGlossary.terms : custom,
+                tellGlossaryAliases: custom.isEmpty ? resolvedGlossary.aliases : [:],
                 tellSnippets: resolvedSnippets,
                 usesTellPostprocess: usesTellPostprocess
             )
@@ -303,6 +308,7 @@ nonisolated struct DictationPipeline: Sendable {
             tellSnippets: preferences.tellSnippets,
             usesTellPostprocess: preferences.usesTellPostprocess
         )
+        profile = preferences.profile
     }
 
     /// Each step's text, for Record typing logs.
@@ -335,6 +341,11 @@ nonisolated struct DictationPipeline: Sendable {
         cleanupOverride: ((String) async -> String?)? = nil,
         refine: ((String) async -> String)? = nil
     ) async -> Stages {
+        if let profile {
+            let text = profile.process(spoken, terms: tellGlossaryTerms, aliases: tellGlossaryAliases)
+            return Stages(heard: spoken, fixed: spoken, spelled: spoken, tagged: text, cleaned: text,
+                          translated: nil, formatted: text)
+        }
         let translation = DictationTranslationSettings()
         let romanizesHindi = hinglish && HinglishSettings.isHindi(language)
         let romanizesGreek = greeklish && GreeklishSettings.isGreek(language)

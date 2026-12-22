@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Dev/QA helper, not shipped in tell.exe.
-// Serves ui/index.html with a realistic in-memory mock of the Tell Windows REST API (0.3.0, Wave 1–3).
+// Serves the assembled UI (ui/template.html + modules, see ui/assemble.mjs) with a realistic in-memory mock of the Tell Windows REST API (0.3.0, Wave 1–3).
 //
 //   node crossplatform/windows/ui/mock-preview.mjs [--port 4517]
 //
@@ -23,6 +23,7 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomBytes } from "node:crypto";
+import { assembleUi } from "./assemble.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const portArg = process.argv.indexOf("--port");
@@ -153,8 +154,10 @@ function baseState() {
   const now = Date.now();
   return {
     offline: false,
-    status: { ok: true, version: "0.3.0", platform: "windows", mode: "installed", engineReady: true, recording: false, busy: false, pending: 0, hotkey: "rightalt", mic: "mic-usb", autostart: true, syncEnabled: true, meetingActive: false, update: { state: "uptodate", version: "0.3.0" } },
-    config: { hotkey: "rightalt", mic: "mic-usb", avoidBluetooth: true, style: "auto", preRollMs: 300, autostart: true, onboardingDone: true, hudAnchor: "topCenter", pillStyle: "compact", theme: "system" },
+    profiles: [],
+    clipSettings: { excluded: [], videoKey: "", videoMode: "screen", deliverToAgent: true, t3Thread: "" },
+    status: { ok: true, version: "0.3.0", platform: "windows", mode: "installed", engineReady: true, engineName: "Parakeet", recording: false, busy: false, pending: 0, hotkey: "rightalt", mic: "mic-usb", autostart: true, syncEnabled: true, meetingActive: false, update: { state: "uptodate", version: "0.3.0" } },
+    config: { meetingPrivacy: "standard", hotkey: "rightalt", mic: "mic-usb", avoidBluetooth: true, style: "auto", preRollMs: 300, autostart: true, onboardingDone: true, hudAnchor: "topCenter", pillStyle: "compact", theme: "system" },
     mics: [
       { id: "mic-usb", name: "Shure MV7 (USB)", bluetooth: false, isDefault: false },
       { id: "mic-int", name: "Mikrofonarray (Realtek Audio)", bluetooth: false, isDefault: true },
@@ -195,7 +198,7 @@ function baseState() {
     recording: null,
     shares: {},
     worker: { configured: true, host: "clips.example.com" },
-    mcp: { dictationsShared: false, sharedMeetings: ["m1"], sharedClips: [], mcpCommand: "C:\\Users\\du\\AppData\\Local\\Tell\\current\\tell.exe" },
+    mcp: { dictationsShared: false, sharedMeetings: ["m1"], sharedClips: [], mcpCommand: '"C:\\Program Files\\Tell\\tell.exe" mcp' },
     glossary: [
       { term: "GraphQL", aliases: ["graph ql", "graf kuel"] },
       { term: "Velopack", aliases: ["velo pack"] },
@@ -207,7 +210,7 @@ function baseState() {
       { trigger: "Kalender-Link", text: "https://cal.example.com/30min" },
       { trigger: "Signatur", text: "Viele Grüße\nDein Team" },
     ],
-    sync: { ok: true, enabled: true, phase: "idle", relayUrl: "https://relay.usetell.app", lastSync: ago(2 * MIN), lastSummary: "5 Wörter, 3 Snippets, 2 Meetings", pairingUri: "tell-sync://pair?k=Qm9va2VkLWtleS1mb3ItcHJldmlldw&r=relay.usetell.app", qrSvg: qrSvg(42), hasRecoveryKey: true },
+    sync: { ok: true, enabled: true, phase: "idle", relayUrl: "https://relay.usetell.app", lastSync: ago(2 * MIN), lastSummary: "5 Wörter, 3 Snippets, 2 Meetings", hasRecoveryKey: true },
     feedback: [],
     glossaryPosts: [],
     hudPreviews: 0,
@@ -217,11 +220,24 @@ function baseState() {
 
 let S = baseState();
 let onboardingEngineTimer = null;
-const SYNC_OFF = () => ({ ok: true, enabled: false, phase: "off", relayUrl: "https://relay.usetell.app", lastSync: null, lastSummary: null, pairingUri: null, qrSvg: null, hasRecoveryKey: false });
+const SYNC_OFF = () => ({ ok: true, enabled: false, phase: "off", relayUrl: "https://relay.usetell.app", lastSync: null, lastSummary: null, hasRecoveryKey: false });
 function scenario(name) {
   clearTimeout(onboardingEngineTimer);
   S = baseState();
   if (name === "onboarding") { S.config.onboardingDone = false; S.status.engineReady = false; onboardingEngineTimer = setTimeout(() => (S.status.engineReady = true), 6000); S.sync = SYNC_OFF(); S.status.syncEnabled = false; S.glossary = []; S.detectedCall = null; }
+  if (name === "linux" || name === "linux-fresh") {
+    Object.assign(S.status, { platform: "linux", daemon: true, hotkey_ok: true, engineName: null, syncEnabled: false, autostart: false });
+    S.mcp = { dictationsShared: false, sharedMeetings: [], mcpCommand: "tell mcp" };
+    S.config.mic = ""; S.config.autostart = false; S.mics = []; S.sync = SYNC_OFF();
+    if (name === "linux-fresh") {
+      Object.assign(S.status, { daemon: false, engineReady: false });
+      S.history = []; S.glossary = []; S.snippets = [];
+    }
+  }
+  if (name.startsWith("privacy-")) {
+    S.clips[0].privacy = S.meetings[0].privacy = name.slice("privacy-".length);
+  }
+  if (name === "nomic") { S.mics = []; S.config.mic = null; S.config.onboardingDone = false; }
   if (name === "recording") {
     S.detectedCall = null;
     startMeeting({ privacy: "standard", title: "Abstimmung Release 0.3.0" }); S.active.startedAt = epochAgo(4 * MIN + 12_000);
@@ -380,17 +396,28 @@ function search(q) {
 }
 
 const HOTKEY_RE = /^((ctrl|shift|alt|win)\+)*(rightalt|rightctrl|rightshift|capslock|pause|space|insert|home|end|pageup|pagedown|scrolllock|mouse[345]|f([1-9]|1[0-9]|2[0-4])|[a-z0-9])$/;
-const ENUMS = { hudAnchor: ["topLeft", "topCenter", "topRight", "bottomLeft", "bottomCenter", "bottomRight"], pillStyle: ["compact", "sculpted", "ambient"], theme: ["system", "light", "dark"] };
+const ENUMS = { meetingPrivacy: ["standard", "local"], style: ["auto", "light", "raw"], hudAnchor: ["topLeft", "topCenter", "topRight", "bottomLeft", "bottomCenter", "bottomRight"], pillStyle: ["compact", "sculpted", "ambient"], theme: ["system", "light", "dark"] };
 
+const hits = {};
+// /__mock/hold: status requests wait with the state of their arrival until /__mock/release
+let holding = false, held = [];
 async function handleApi(req, res, url) {
   const p = url.pathname, m = req.method;
   const tokenOk = req.headers["x-tell-token"] === TOKEN || (m === "GET" && url.searchParams.get("token") === TOKEN && (/^\/api\/clips\/[^/]+\/(image|video)$/.test(p) || /^\/api\/icons\//.test(p)));
   if (!tokenOk) return json(res, 401, { ok: false, error: "Nicht erlaubt." });
   if (S.offline) return json(res, 503, { ok: false, error: "Tell antwortet gerade nicht." });
+  if (S.stall && p === "/api/status") return; // /__mock/stall: the request never answers
+  hits[p] = (hits[p] || 0) + 1;
   const body = m !== "GET" ? await readBody(req) : {};
   let mm;
 
-  if (p === "/api/status" && m === "GET") return json(res, 200, { ...S.status, onboardingDone: S.config.onboardingDone, syncEnabled: S.sync.enabled, meetingActive: !!S.active, hotkey: S.config.hotkey });
+  if (p === "/api/status" && m === "GET" && holding) {
+    // /__mock/hold: answer later with the state of now (a stale, slow status request)
+    const snapshot = { ...S.status, onboardingDone: S.config.onboardingDone, syncEnabled: S.sync.enabled, syncPhase: S.sync.phase, meetingActive: !!S.active, detectedCall: S.active ? null : S.detectedCall, hotkey: S.config.hotkey };
+    held.push({ res, snapshot });
+    return;
+  }
+  if (p === "/api/status" && m === "GET") return json(res, 200, { ...S.status, onboardingDone: S.config.onboardingDone, syncEnabled: S.sync.enabled, syncPhase: S.sync.phase, meetingActive: !!S.active, detectedCall: S.active ? null : S.detectedCall, hotkey: S.config.hotkey });
   if (p === "/api/history" && m === "GET") {
     const q = (url.searchParams.get("q") || "").toLowerCase();
     return json(res, 200, { ok: true, items: S.history.filter(h => !q || h.text.toLowerCase().includes(q)) });
@@ -410,6 +437,9 @@ async function handleApi(req, res, url) {
     h.text = text; return json(res, 200, { ok: true, id: h.id, text });
   }
   if ((mm = p.match(/^\/api\/history\/([^/]+)$/)) && m === "DELETE") { S.history = S.history.filter(h => h.id !== decodeURIComponent(mm[1])); return json(res, 200, { ok: true }); }
+
+  // Verlauf fragt danach, solange die Maus auf einem Eintrag steht oder einer offen ist
+  if (p === "/api/rescue" && m === "GET") return json(res, 200, { ok: true, rescue: null });
 
   if (p === "/api/search" && m === "GET") return json(res, 200, { ok: true, ...search(url.searchParams.get("q") || "") });
   if ((mm = p.match(/^\/api\/icons\/([^/]+)$/)) && m === "GET") {
@@ -496,6 +526,34 @@ async function handleApi(req, res, url) {
     }
   }
 
+  // Überblick wie `mcp::overview`; Anlegen, Sperren und Verbinden prüft `tests/ui_agents_sync_e2e.mjs` am echten Server
+  if (p === "/api/agents" && m === "GET") return json(res, 200, {
+    ok: true, locked: false, port: 47821, fixedPort: true, apiUrl: "http://127.0.0.1:47821/v1", mcpUrl: "http://127.0.0.1:47821/mcp",
+    tokens: [{ id: "t1", name: "Claude Code", prefix: "tell_4f9c…", scopes: ["read:meetings", "mcp"] }],
+    scopes: [["read:meetings", "Freigegebene Meetings lesen"], ["read:dictations", "Diktatverlauf lesen"], ["mcp", "MCP über HTTP"]].map(([id, label]) => ({ id, label })),
+    webhooks: [{ id: "wh-1", url: "https://hooks.example.com/tell", events: ["meeting.completed"], enabled: true, secretOk: true }],
+    events: [["meeting.started", "Meeting gestartet"], ["meeting.completed", "Meeting beendet"], ["transcript.ready", "Meeting transkribiert"], ["dictation.created", "Neues Diktat"]].map(([id, label]) => ({ id, label })),
+    clients: [["claude", "Claude Code", "command"], ["codex", "Codex", "command"], ["cursor", "Cursor", "file"], ["t3", "T3 Code", "snippet"]].map(([id, label, kind]) => ({ id, label, kind, available: true })),
+    cli: { installed: true, onPath: true },
+  });
+
+  // Antwortform wie extensions/clips.rs::settings_json und server.rs (/api/profiles)
+  if (p === "/api/clips/settings" && ["GET", "POST"].includes(m)) {
+    if (m === "POST") Object.assign(S.clipSettings, body);
+    return json(res, 200, { ok: true, settings: S.clipSettings, lockedApps: ["1password.exe", "bitwarden.exe", "keepass.exe", "keepassxc.exe"] });
+  }
+  if (p === "/api/profiles" && m === "GET") return json(res, 200, { ok: true, items: S.profiles });
+  if (p === "/api/profiles" && m === "POST") {
+    if (!body.name) return json(res, 400, { ok: false, error: "Ungültiges Profil." });
+    const profile = { ...body, id: body.id || `profile-${Date.now()}` };
+    S.profiles = [...S.profiles.filter(x => x.id !== profile.id), profile];
+    return json(res, 200, { ok: true, profile });
+  }
+  if (p === "/api/profiles" && m === "DELETE") {
+    if (!S.profiles.some(x => x.id === body.id)) return json(res, 404, { ok: false, error: "Profil nicht gefunden." });
+    S.profiles = S.profiles.filter(x => x.id !== body.id);
+    return json(res, 200, { ok: true });
+  }
   if (p === "/api/clips" && m === "GET") return json(res, 200, { ok: true, items: S.clips.map(clipOut), recoverable: S.recoverable });
   if ((p === "/api/clips/capture" || p === "/api/clips") && m === "POST") {
     await delay(500);
@@ -600,6 +658,7 @@ async function handleApi(req, res, url) {
     if (!/^tell-sync:\/\//.test(v) && v.split(/\s+/).length !== 12) return json(res, 400, { ok: false, error: "Der Kopplungs-Link ist ungültig." });
     S.sync = { ...baseState().sync, lastSync: iso(Date.now()), lastSummary: "Gekoppelt, alles abgeglichen" }; S.status.syncEnabled = true; return json(res, 200, { ok: true });
   }
+  if (p === "/api/sync/pairing" && m === "POST") return S.sync.enabled ? json(res, 200, { ok: true, pairingUri: "tell-sync://pair?k=Qm9va2VkLWtleS1mb3ItcHJldmlldw&r=relay.usetell.app", qrSvg: qrSvg(42) }) : json(res, 400, { ok: false, error: "Geräte-Sync ist nicht eingerichtet." });
   if (p === "/api/sync/now" && m === "POST") { S.sync.phase = "syncing"; await delay(900); S.sync.phase = "idle"; S.sync.lastSync = iso(Date.now()); return json(res, 200, { ok: true }); }
   if (p === "/api/sync/disable" && m === "POST") { S.sync = SYNC_OFF(); S.status.syncEnabled = false; return json(res, 200, { ok: true }); }
 
@@ -607,7 +666,7 @@ async function handleApi(req, res, url) {
     if (m === "GET") return json(res, 200, { ...S.config });
     if (m === "POST") {
       // wie server.rs: erst alles prüfen, dann schreiben; unbekannte Schlüssel → 400
-      const allowed = ["hotkey", "mic", "avoidBluetooth", "style", "preRollMs", "autostart", "onboardingDone", "hudAnchor", "pillStyle", "theme", "autoLearn"];
+      const allowed = ["hotkey", "mic", "meetingPrivacy", "avoidBluetooth", "style", "preRollMs", "autostart", "onboardingDone", "hudAnchor", "pillStyle", "theme", "autoLearn"];
       for (const [k, v] of Object.entries(body)) {
         if (k === "ok") continue;
         if (!allowed.includes(k)) return json(res, 400, { ok: false, error: `Unknown or invalid setting: ${k}` });
@@ -649,6 +708,9 @@ async function handleApi(req, res, url) {
 // Simulated dictation: /__mock/dictate exercises the onboarding keycap.
 async function simulateDictation() {
   S.status.recording = true; await delay(1800); S.status.recording = false; S.status.busy = true; await delay(500); S.status.busy = false;
+  saveDictation();
+}
+function saveDictation() {
   const last = S.glossaryPosts.at(-1);
   S.history.unshift({ id: "rec-" + Date.now().toString(36), timestamp: Date.now(), app: "Tell", iconKey: null, text: last?.term ? `Hallo, ich bin ${last.term}.` : "Das ist mein erstes Diktat mit Tell.", rawText: last?.term ? `hallo ich bin ${(last.aliases?.[0] || last.term).toLowerCase()}` : "das ist mein erstes diktat mit tell", durationSec: 1.8, status: "done" });
 }
@@ -660,6 +722,29 @@ const server = createServer(async (req, res) => {
     if (url.pathname.startsWith("/api/")) return await handleApi(req, res, url);
     if (url.pathname === "/__mock") { scenario(url.searchParams.get("scenario") || "default"); return json(res, 200, { ok: true }); }
     if (url.pathname === "/__mock/dictate") { simulateDictation(); return json(res, 200, { ok: true }); }
+    if (url.pathname === "/__mock/recording") {
+      S.status.recording = url.searchParams.get("active") === "1";
+      if (!S.status.recording && url.searchParams.has("complete")) saveDictation();
+      return json(res, 200, { ok: true });
+    }
+    // Stuck-state controls for tests/ui_unstuck_e2e.mjs
+    if (url.pathname === "/__mock/hits") return json(res, 200, { ok: true, n: hits[url.searchParams.get("path")] || 0 });
+    if (url.pathname === "/__mock/hold") { holding = url.searchParams.get("on") !== "0"; return json(res, 200, { ok: true, held: held.length }); }
+    if (url.pathname === "/__mock/release") {
+      // ok: the stale snapshots arrive now; fail: their connections break
+      const q = held, fail = url.searchParams.get("mode") === "fail";
+      held = [];
+      for (const h of q) { if (fail) h.res.destroy(); else if (!h.res.destroyed) json(h.res, 200, h.snapshot); }
+      return json(res, 200, { ok: true, released: q.length });
+    }
+    if (url.pathname === "/__mock/stall") { S.stall = url.searchParams.get("on") === "1"; return json(res, 200, { ok: true }); }
+    if (url.pathname === "/__mock/busy") { S.status.busy = url.searchParams.get("active") === "1"; return json(res, 200, { ok: true }); }
+    if (url.pathname === "/__mock/pending") { S.status.pending = Number(url.searchParams.get("n") || 0); return json(res, 200, { ok: true }); }
+    if (url.pathname === "/__mock/call") {
+      const title = url.searchParams.get("title");
+      S.detectedCall = title ? { appName: "Zoom", windowTitle: title, provider: "zoom", iconKey: "zoom" } : null;
+      return json(res, 200, { ok: true });
+    }
     if (url.pathname === "/__mock/engine") {
       clearTimeout(onboardingEngineTimer);
       S.status.engineReady = url.searchParams.get("ready") === "1";
@@ -671,10 +756,11 @@ const server = createServer(async (req, res) => {
       const eng = url.searchParams.get("engine");
       if (eng === "loading" || eng === "ready") { clearTimeout(onboardingEngineTimer); S.status.engineReady = eng === "ready"; }
       if (url.searchParams.has("theme")) S.config.theme = ENUMS.theme.includes(url.searchParams.get("theme")) ? url.searchParams.get("theme") : "system";
-      const html = readFileSync(join(here, "index.html"), "utf8").replace("__TELL_TOKEN__", TOKEN);
+      const html = assembleUi().replace("__TELL_TOKEN__", TOKEN);
       res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", "Content-Security-Policy": CSP });
       return res.end(html);
     }
+    if (url.pathname === "/favicon.ico") { res.writeHead(204); return res.end(); }
     res.writeHead(404); res.end();
   } catch (e) { json(res, 500, { ok: false, error: String(e) }); }
 });

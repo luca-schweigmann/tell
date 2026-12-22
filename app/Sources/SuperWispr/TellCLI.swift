@@ -8,7 +8,8 @@ import TellMCP
 /// ab), liest und schreibt dieselben UserDefaults und Dateien wie die App und meldet jede Änderung per
 /// `DistributedNotificationCenter`, damit die laufende App sofort neu lädt (ohne Neustart, ohne `defaults write`).
 ///
-/// Nur der gemeinsame Agent-Kern liest freigegebene Inhalte. Keine Audio-/Bilddaten, kein Netz.
+/// Nur der gemeinsame Agent-Kern liest vorhandene freigegebene Inhalte. Der explizite lokale Dateiimport
+/// verarbeitet die übergebene Tonspur und legt einen neuen Verlaufseintrag an.
 /// Sie kennt Einstellungen, Auslöser, Mikrofonwahl, Wörterbuch und Snippets. Diktatverlauf über `tell history` und `tell search`,
 /// ausschließlich lesend, nur mit dem Opt-in aus Tell und mit denselben Filtern wie `tell_search_dictations` (`AgentDictations`).
 enum TellCLI {
@@ -19,7 +20,7 @@ enum TellCLI {
         let suite = ProcessInfo.processInfo.environment["TELL_DEFAULTS_SUITE"] ?? ""
         return Notification.Name(suite.isEmpty ? name : "\(name).\(suite)")
     }
-    static let commands = ["status", "doctor", "config", "trigger", "mic", "dictionary", "snippet", "search", "history", "help", "version"]
+    static let commands = ["status", "doctor", "config", "trigger", "mic", "dictionary", "snippet", "search", "history", "transcribe", "help", "version"]
     /// lokaler Build (`build-app.sh`) und öffentlicher Build (`package-dmg.sh`)
     static let knownBundleIDs = ["de.lucaschweigmann.superwispr", "app.usetell.Tell"]
     /// Diktier-Apps, die denselben Auslöser oder das Mikrofon belegen könnten (nur Namen, nie Inhalte)
@@ -114,6 +115,38 @@ enum TellCLI {
         }
     }
 
+    @MainActor
+    static func transcribe(_ args: [String], env: Env) async -> Int32 {
+        do {
+            let p = try parse(args)
+            guard p.words.count == 2, p.words.first == "transcribe",
+                  p.options.keys.allSatisfy({ $0 == "--profile" }) else {
+                throw Failure(code: "usage", message: "tell transcribe <pfad> [--profile <name>] [--json]")
+            }
+            guard !env.defaults.bool(forKey: "incognitoMode") else { throw FileTranscription.Failure.privateMode }
+            var profile: DictationProfile?
+            if let name = p.options["--profile"] {
+                let matches = try MacProfiles.shared.store.profiles().filter { $0.name.caseInsensitiveCompare(name) == .orderedSame }
+                guard matches.count == 1 else { throw Failure(code: "profile", message: "Profil fehlt oder ist nicht eindeutig.") }
+                profile = matches[0]
+            }
+            let config = CohereConfig.current(env.defaults)
+            await LocalSTT.shared.configure(engine: { config })
+            let result = try await FileTranscription.run(URL(fileURLWithPath: p.words[1]), profile: profile,
+                incognito: { env.defaults.bool(forKey: "incognitoMode") })
+            env.stdout(p.json ? jsonString(["ok": true, "id": result.id, "text": result.text, "source": result.source])
+                              : result.text)
+            env.notify(["history"])
+            return 0
+        } catch {
+            let failure = error as? Failure ?? Failure(code: "transcription", message: error.localizedDescription, exit: 1)
+            if args.contains("--json") {
+                env.stdout(jsonString(["ok": false, "error": ["code": failure.code, "message": failure.message]]))
+            } else { env.stderr("tell: \(failure.message)") }
+            return failure.exit
+        }
+    }
+
     // MARK: Argumente
 
     struct Parsed {
@@ -123,7 +156,7 @@ enum TellCLI {
         var options: [String: String] = [:]
     }
 
-    static let valueOptions: Set<String> = ["--mode", "--alias", "--type", "--app", "--query", "--since", "--until", "--limit"]
+    static let valueOptions: Set<String> = ["--profile", "--mode", "--alias", "--type", "--app", "--query", "--since", "--until", "--limit"]
 
     static func parse(_ argv: [String]) throws -> Parsed {
         var p = Parsed()
@@ -1058,6 +1091,7 @@ enum TellCLI {
         "dictionary": "tell dictionary list [--json]\ntell dictionary add <term> [--alias <gehört>] [--json]\ntell dictionary remove <term> [--json]\ntell dictionary remove --alias <gehört> [--json]",
         "snippet": "tell snippet list [--json]\ntell snippet add <auslöser> <text> [--json]\ntell snippet remove <auslöser> [--json]",
         "search": "tell search [--type dictation|appshot|meeting|note|clip] [--app <bundle-id>] [--query <text>] [--since <iso|24h>] [--until <iso|7d>] [--limit <1..50>] [--json]\n  Nur freigegebene Texte. Treffer mit stabiler id und at_unix in Sekunden. Zeitfilter gelten für die Fundstelle.",
+        "transcribe": "tell transcribe <pfad> [--profile <name>] [--json]\n  Audio oder Video lokal transkribieren und im Verlauf speichern.",
         "history": "tell history [--app <bundle-id>] [--query <text>] [--since <iso|24h|7d>] [--until <iso|24h|7d>] [--limit <1..50>] [--json]\n  Eigene Diktate lesen, neueste zuerst, nur lesend. Nur mit Opt-in in Tell unter Einstellungen › KI-Agents › Diktate, sonst enabled=false und Exit 0.\n  Geschützte Apps, Kunde und eigene Lokal-Labels fehlen immer. Zeit: ISO 8601 oder relativ (30m, 24h, 7d, 2w); ein Datum ohne Uhrzeit gilt in UTC.",
         "version": "tell version [--json]",
     ]
@@ -1069,7 +1103,7 @@ enum TellCLI {
             }
             return Output(json: ["command": topic, "usage": t.components(separatedBy: "\n")], text: t)
         }
-        let order = ["status", "doctor", "config", "trigger", "mic", "dictionary", "snippet", "search", "history", "version"]
+        let order = ["status", "doctor", "config", "trigger", "mic", "dictionary", "snippet", "search", "history", "transcribe", "version"]
         let text = """
         tell: Tell vom Terminal aus prüfen und live einstellen (für Agents und Menschen)
 

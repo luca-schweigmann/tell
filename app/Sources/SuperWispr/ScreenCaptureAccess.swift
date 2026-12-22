@@ -14,7 +14,14 @@ enum ScreenCaptureAccess {
 
     private static var requested = false
     /// Stand beim Start: macOS lässt die Bildschirmaufnahme erst nach einem Neustart der App greifen.
-    static let grantedAtLaunch = granted
+    nonisolated static let grantedAtLaunch = CGPreflightScreenCaptureAccess()
+
+    static func readStatus() async -> ScreenCaptureStatus {
+        let (current, initial) = await Task.detached(priority: .utility) {
+            (CGPreflightScreenCaptureAccess(), grantedAtLaunch)
+        }.value
+        return ScreenCaptureStatus(granted: current, grantedAtLaunch: initial, requested: requested)
+    }
 
     static var status: ScreenCaptureStatus { .init(granted: granted, grantedAtLaunch: grantedAtLaunch, requested: requested) }
 
@@ -183,26 +190,16 @@ enum ScreenCaptureStatus: String, CaseIterable, Sendable {
 /// Einstellungen › App-Shots: eine Zeile, ein Knopf, solange die Bildschirmaufnahme nicht greift (1-s-Takt, live).
 struct ScreenCaptureAccessRows: View {
     @ObservedObject var state: AppState
-    @State private var live = ScreenCaptureAccess.status
 
     var body: some View {
-        let status = state.previewScreenCapture ?? live
-        Group {
-            if status != .allowed {
-                TellDivider()
-                TellRow(title: status.title, subtitle: status.hint,
-                        subtitleColor: status == .needsRelaunch ? DS.detail : DS.warning) {
-                    Button(status.action) {
-                        if status == .needsRelaunch { state.onRelaunch() } else { ScreenCaptureAccess.requestAndOpenSettings() }
-                    }
-                    .buttonStyle(TellSecondaryButtonStyle())
+        if let status = state.previewScreenCapture ?? state.settingsSurface.screen, status != .allowed {
+            TellDivider()
+            TellRow(title: status.title, subtitle: status.hint,
+                    subtitleColor: status == .needsRelaunch ? DS.detail : DS.warning) {
+                Button(status.action) {
+                    if status == .needsRelaunch { state.onRelaunch() } else { ScreenCaptureAccess.requestAndOpenSettings() }
                 }
-            }
-        }
-        .task {
-            while !Task.isCancelled {
-                live = ScreenCaptureAccess.status
-                try? await Task.sleep(for: .seconds(1))
+                .buttonStyle(TellSecondaryButtonStyle())
             }
         }
     }

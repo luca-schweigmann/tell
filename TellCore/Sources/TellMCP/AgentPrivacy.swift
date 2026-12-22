@@ -7,6 +7,7 @@ import TellMeetings
 /// Ein Freigabebeleg öffnet nur die lokale Leseschnittstelle und ändert nie das Profil.
 public struct AgentPrivacy: Codable, Sendable, Equatable {
     public var deviceOnly = false
+    public var syncDictations: Bool?
     public var recognition: String { "on_device" }
     public var sync: String { deviceOnly ? "disabled" : "optional_e2ee" }
     public var agentAccess: String { deviceOnly ? "disabled" : "by_permission" }

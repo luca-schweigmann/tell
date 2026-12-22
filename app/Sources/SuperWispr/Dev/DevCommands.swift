@@ -134,7 +134,7 @@ enum DevCommands {
                 var last = DictationContext()
                 for _ in 0..<5 {
                     let t = Date()
-                    last = ContextCapture.captureWithElement(app: front).0
+                    last = ContextCapture.capture()
                     runs.append(Date().timeIntervalSince(t) * 1000)
                 }
                 print("App: \(front?.bundleID ?? "?"), Bedienungshilfen: \(AXIsProcessTrusted() ? "ja" : "nein"), secure: \(last.secure)")

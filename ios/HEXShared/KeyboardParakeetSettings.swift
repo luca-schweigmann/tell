@@ -65,7 +65,10 @@ nonisolated struct KeyboardParakeetSettings {
     /// Apple `SpeechAnalyzer` (0 MB download, ~111 ms, 0 Jetsam risk). Enabled only when the user
     /// explicitly turns on "Präzise · Denglisch" on a ≥ 8 GB iPhone.
     var isEnabled: Bool {
-        get { defaults?.object(forKey: Self.enabledKey) as? Bool ?? false }
+        get {
+            if let choice = MobileProfiles(defaults).active?.sttEngine, choice != .standard { return choice == .parakeet }
+            return defaults?.object(forKey: Self.enabledKey) as? Bool ?? false
+        }
         nonmutating set {
             if newValue != isEnabled {
                 defaults?.set(UUID().uuidString, forKey: Self.keyboardResetKey)

@@ -86,8 +86,14 @@ struct NetworkInventoryTests {
     ///   Eingereiht wird ausschließlich mit einem `WebhookPermit` (für POINT/Kunde nicht konstruierbar), das Ziel prüft
     ///   `WebhookTargetValidator` (https, SSRF-Sperrliste, DNS), `URLSession` folgt keinen Weiterleitungen. Ohne aktiven Endpunkt
     ///   kein Netzaufruf (`WebhookEngineTests`).
+    /// - `PinnedWebhook.swift` (TellMCP): iOS-HTTPS nur zur geprüften IP mit TLS für den Zielnamen.
+    ///   Der Dispatcher prüft die Freigabe nach dem Verbindungsaufbau erneut. Keine Weiterleitungen.
+    /// - `LocalAPIServer.swift` (TellMCP): eingehendes HTTP nur nach CLI-Start, standardmäßig IPv4-Loopback.
+    ///   LocalAPI prüft Host, Origin, Token, Scopes und Freigaben vor der Antwort (LocalAPITests).
     static let allowed: Set<String> = [
+        "TellCore/Sources/TellMCP/LocalAPIServer.swift",
         "TellCore/Sources/TellMCP/WebhookDispatcher.swift",
+        "TellCore/Sources/TellMCP/PinnedWebhook.swift",
         "TellCore/Sources/TellSync/BonjourSyncTransport.swift",
         "TellCore/Sources/TellClips/ClipUploader.swift",
         "TellCore/Sources/TellClips/ClipStreamUpload.swift",

@@ -47,7 +47,14 @@ public struct MeetingCleanup: Sendable {
         public var exportFolder: String?
     }
 
+    public struct Deletion: Sendable, Equatable {
+        public let id: String
+        public let date: Date
+        fileprivate init(id: String, date: Date) { self.id = id; self.date = date }
+    }
+
     public struct Outcome: Sendable, Equatable {
+        public fileprivate(set) var deletion: Deletion?
         /// gescheiterte Schritte (als Aufgabe gemerkt)
         public var failed: [Step] = []
         /// bewusst aufgeschoben (Audio während der laufenden Aufnahme), ebenfalls als Aufgabe gemerkt
@@ -66,8 +73,11 @@ public struct MeetingCleanup: Sendable {
     /// `<home>/data/meetings/audio`, darunter `<profil>/<id>/{mic,system}`
     public let audioRoot: URL
     public let pendingURL: URL
+    private let wholeArea: @Sendable () -> Bool
 
-    public init(archive: MeetingArchive, database: MeetingDatabase, shares: AgentShareStore, audioRoot: URL, pendingURL: URL? = nil) {
+    public init(archive: MeetingArchive, database: MeetingDatabase, shares: AgentShareStore, audioRoot: URL, pendingURL: URL? = nil,
+                wholeArea: @escaping @Sendable () -> Bool = { false }) {
+        self.wholeArea = wholeArea
         self.archive = archive
         self.database = database
         self.shares = shares
@@ -81,17 +91,37 @@ public struct MeetingCleanup: Sendable {
         return audioRoot.appendingPathComponent(profile.rawValue, isDirectory: true).appendingPathComponent(meetingID, isDirectory: true)
     }
 
+    /// Nach dem Journal-Commit den neuesten Stand unter der Datenbanksperre lesen.
+    /// Ein Agent darf beim Spiegeln niemals eine geschützte Kopie entfernen.
+    public func mirrorStandard(_ id: String, permitted: (Meeting) throws -> Bool) throws {
+        let db = try database.database(.standard)
+        try db.transaction {
+            guard let current = archive.exportableMeeting(id), current.endedAt != nil,
+                  try !heldFromMirroring().contains(id), try !database.hasProtectedCopy(id),
+                  try permitted(current) else { throw CocoaError(.fileWriteNoPermission) }
+            _ = try db.saveMeeting(MeetingDatabase.record(current), updated: Date().timeIntervalSince1970)
+        }
+    }
+
     // MARK: Löschen
 
     /// Überall weg: Freigabe, beide Datenbanken (Text genullt), Journal, Audio unter jedem Profil, Export-Bundle.
     @discardableResult
     public func delete(_ id: String, exportFolder: URL?, now: Date = Date()) -> Outcome {
         var o = Outcome()
+        let visible = (try? database.hasProtectedCopy(id)) == false && (try? shares.isNotExcluded(id)) == true
         for step in Step.allCases where !run(step, kind: .delete, id: id, meeting: nil, profile: nil, exportFolder: exportFolder, now: now, into: &o) {
             o.failed.append(step)
         }
         remember(Task(kind: .delete, meetingID: id, steps: o.failed, profile: nil, exportFolder: exportFolder?.path), outcome: &o)
+        if !visible || !o.ok || !permitsDeletion(id) { o.deletion = nil }
         return o
+    }
+
+    private func permitsDeletion(_ id: String) -> Bool {
+        guard let records = try? shares.checkedRecords() else { return false }
+        guard let share = records[id] else { return wholeArea() }
+        return share.isExcluded && share.revokedByDeletion == true
     }
 
     // MARK: Nachträglich schützen
@@ -298,7 +328,7 @@ public struct MeetingCleanup: Sendable {
             return false   // läuft nur über `applySyncDelete` (Schutzprüfung zuerst)
         case (_, .share):
             if kind == .protect, let meeting, AgentShareStore.canShare(meeting) { return true }
-            return shares.revoke(id, at: now)
+            return shares.revoke(id, at: now, deletion: kind == .delete)
         case (.delete, .database):
             do { if try database.delete(id) { o.standardChanged = true } } catch { return false }
             return true
@@ -314,7 +344,9 @@ public struct MeetingCleanup: Sendable {
                 return true
             } catch { return false }
         case (.delete, .journal):
-            return (try? archive.remove(id)) != nil
+            guard let visible = try? archive.removeCheckingProfile(id) else { return false }
+            if visible { o.deletion = Deletion(id: id, date: now) }
+            return true
         case (.protect, .journal):
             // erledigt nur bei bestätigtem Ziel-Profil oder nachweislich fehlendem Journal (ENOENT); Lesefehler: offen
             guard let meeting else {

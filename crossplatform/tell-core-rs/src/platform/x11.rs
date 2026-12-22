@@ -13,7 +13,7 @@ use super::hotkey::{HotkeyEvent, TriggerId};
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 use x11rb::connection::Connection;
-use x11rb::protocol::xproto::{Allow, ConnectionExt, GrabMode, ModMask, Window};
+use x11rb::protocol::xproto::{Allow, AtomEnum, ConnectionExt, GrabMode, ModMask, Window};
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
 
@@ -140,12 +140,13 @@ enum Hold {
     Released,
     /// niemand hört mehr zu
     ReceiverGone,
-    /// `QueryKeymap` scheiterte; das Loslassen wurde noch gemeldet, damit keine Aufnahme hängen bleibt
+    /// `QueryKeymap` scheiterte; `X11Hotkey::run` beendet danach die Verbindung, und `Daemon::follow` schließt eine laufende Aufnahme
     Failed(String),
 }
 
 /// Verfolgt eine gedrückte Taste bis zum Loslassen. Scheitert die Abfrage der Tastatur mitten im Halten (X-Server weg, Verbindung
-/// abgerissen), meldet sie trotzdem das Loslassen: sonst nähme das Mikrofon für immer weiter auf, und die Aufnahme bliebe offen.
+/// abgerissen), sendet sie kein normales Loslassen: sonst rastete `auto` innerhalb von 300 ms ein. Stattdessen bricht `run`
+/// die Verbindung ab, und `Daemon::follow` beendet die Aufnahme sauber.
 fn track_hold(
     keycodes: &[u8],
     modifier_only: bool,
@@ -155,22 +156,16 @@ fn track_hold(
     cancel_window: Duration,
 ) -> Hold {
     let mut cancelled = false;
-    let fail = |e: String, cancelled: bool| {
-        if !cancelled {
-            send(false, false);
-        }
-        Hold::Failed(e)
-    };
     let at_press = match query() {
         Ok(k) => k,
-        Err(e) => return fail(e, false),
+        Err(e) => return Hold::Failed(e),
     };
     let since = Instant::now();
     loop {
         std::thread::sleep(poll);
         let now = match query() {
             Ok(k) => k,
-            Err(e) => return fail(e, cancelled),
+            Err(e) => return Hold::Failed(e),
         };
         if !keycodes.iter().any(|k| is_down(&now, *k)) {
             break;
@@ -188,6 +183,67 @@ fn track_hold(
     Hold::Released
 }
 
+/// Ein eigener passiver Griff für die Lebensdauer der Aufnahme. Bei einem bereits aktiven
+/// Tastaturgriff (z. B. F9) erhält dessen Verbindung die Ereignisse. QueryKeymap sieht beide Fälle
+/// und meldet auch bei synthetischen X11-Repeat-Releases nur physische Zustandswechsel.
+pub(crate) struct EscapeGrab {
+    stop: std::sync::mpsc::Sender<()>,
+    conn: std::sync::Arc<RustConnection>,
+    root: Window,
+}
+
+impl EscapeGrab {
+    pub fn bind(on_edge: impl Fn(crate::escape::Escape) + Send + 'static) -> Result<Self, String> {
+        use crate::escape::Escape;
+        use std::sync::mpsc::{channel, RecvTimeoutError};
+        let X11Hotkey { conn, root, .. } = X11Hotkey::connect()?;
+        let (min, max) = (conn.setup().min_keycode, conn.setup().max_keycode);
+        let x = |e: &dyn std::fmt::Display| format!("X11: {e}");
+        let map = conn.get_keyboard_mapping(min, max - min + 1).map_err(|e| x(&e))?.reply().map_err(|e| x(&e))?;
+        let codes = keycodes_for(&keysyms_for("esc"), &map.keysyms, map.keysyms_per_keycode as usize, min);
+        if codes.is_empty() {
+            return Err("Keine Esc-Taste".into());
+        }
+        for &code in &codes {
+            conn.grab_key(false, root, ModMask::ANY, code, GrabMode::ASYNC, GrabMode::ASYNC)
+                .map_err(|e| x(&e))?.check().map_err(|e| x(&e))?;
+        }
+        let connection = std::sync::Arc::new(conn);
+        let conn = connection.clone();
+        let query = move || -> Result<bool, String> {
+            let keys = conn.query_keymap().map_err(|e| x(&e))?.reply().map_err(|e| x(&e))?.keys;
+            // Auch ein kompletter Tipp zwischen zwei Abfragen zählt. Ein Repeat kann nur
+            // das Loslassen um eine Abfrage verzögern, nie selbst ein Up erzeugen.
+            let mut down = codes.iter().any(|k| is_down(&keys, *k));
+            while let Some(event) = conn.poll_for_event().map_err(|e| x(&e))? {
+                down |= matches!(event, Event::KeyPress(p) if codes.contains(&p.detail));
+            }
+            Ok(down)
+        };
+        let mut held = query()?;
+        let (stop, rx) = channel();
+        std::thread::spawn(move || {
+            while let Err(RecvTimeoutError::Timeout) = rx.recv_timeout(Duration::from_millis(8)) {
+                let Ok(down) = query() else { break };
+                if down != held {
+                    held = down;
+                    on_edge(if down { Escape::Down } else { Escape::Up });
+                }
+            }
+        });
+        Ok(Self { stop, conn: connection, root })
+    }
+
+    pub fn stop(&self) {
+        let _ = self.stop.send(());
+        // Der nächste Start darf nicht auf den Ausstieg des Poll-Threads angewiesen sein.
+        // Auf dieser eigenen Verbindung wurde ausschließlich Esc gegriffen.
+        if let Ok(cookie) = self.conn.ungrab_key(0u8, self.root, ModMask::ANY) {
+            let _ = cookie.check();
+        }
+    }
+}
+
 struct Grab {
     trigger: TriggerId,
     keycodes: Vec<u8>,
@@ -200,6 +256,26 @@ fn replay_pending_press(grabs: &[Grab], detail: u8) -> bool {
     !grabs.iter().any(|g| !g.modifier_only && g.keycodes.contains(&detail))
 }
 
+/// Klasse aus `WM_CLASS` (`Instanz\0Klasse\0`), sonst die Instanz
+fn class_of(wm_class: &[u8]) -> Option<String> {
+    let mut parts = wm_class.split(|b| *b == 0).map(|p| String::from_utf8_lossy(p).trim().to_string());
+    let instance = parts.next().unwrap_or_default();
+    parts.next().filter(|c| !c.is_empty()).or(Some(instance)).filter(|c| !c.is_empty())
+}
+
+/// Programm des aktiven Fensters (`_NET_ACTIVE_WINDOW`, `WM_CLASS`). `None`, wenn der Fenstermanager keins meldet.
+pub fn active_app() -> Option<String> {
+    active_app_on(None)
+}
+
+fn active_app_on(display: Option<&str>) -> Option<String> {
+    let X11Hotkey { conn, root, .. } = X11Hotkey::connect_to(display).ok()?;
+    let active = conn.intern_atom(true, b"_NET_ACTIVE_WINDOW").ok()?.reply().ok()?.atom;
+    let window = conn.get_property(false, root, active, AtomEnum::WINDOW, 0, 1).ok()?.reply().ok()?.value32()?.next().filter(|w| *w != 0)?;
+    let class = conn.get_property(false, window, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 256).ok()?.reply().ok()?.value;
+    class_of(&class)
+}
+
 pub struct X11Hotkey {
     conn: RustConnection,
     root: Window,
@@ -209,7 +285,11 @@ pub struct X11Hotkey {
 impl X11Hotkey {
     /// Verbindung zum X-Server aus `DISPLAY`
     pub fn connect() -> Result<Self, String> {
-        let (conn, screen) = x11rb::connect(None).map_err(|e| format!("X-Server nicht erreichbar: {e}"))?;
+        Self::connect_to(None)
+    }
+
+    fn connect_to(display: Option<&str>) -> Result<Self, String> {
+        let (conn, screen) = x11rb::connect(display).map_err(|e| format!("X-Server nicht erreichbar: {e}"))?;
         let root = conn.setup().roots.get(screen).ok_or("kein Bildschirm")?.root;
         Ok(Self { conn, root, grabs: Vec::new() })
     }
@@ -278,6 +358,80 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "nur unter isoliertem Xvfb ohne Anwendungsfenster"]
+    fn escape_grab_reports_one_down_per_physical_press() {
+        use crate::escape::Escape;
+        use std::process::Command;
+        // Xvfb setzt die Sitzung zurück, sobald der letzte Client die Verbindung trennt.
+        let _desktop = X11Hotkey::connect().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let grab = EscapeGrab::bind(move |edge| tx.send(edge).unwrap()).unwrap();
+        let key = |action| assert!(Command::new("xdotool").args([action, "Escape"]).status().unwrap().success());
+        let next = || rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        key("keydown");
+        assert_eq!(next(), Escape::Down);
+        std::thread::sleep(Duration::from_millis(900));
+        key("keyup");
+        assert_eq!(next(), Escape::Up);
+        key("key");
+        assert_eq!(next(), Escape::Down);
+        assert_eq!(next(), Escape::Up);
+        grab.stop();
+        EscapeGrab::bind(|_| {}).unwrap().stop();
+    }
+
+    #[test]
+    fn window_class_wins_over_the_instance() {
+        assert_eq!(class_of(b"Navigator\0firefox\0").as_deref(), Some("firefox"));
+        assert_eq!(class_of(b"xterm\0\0").as_deref(), Some("xterm"));
+        assert_eq!(class_of(b"xterm").as_deref(), Some("xterm"));
+        assert_eq!((class_of(b""), class_of(b"\0\0")), (None, None));
+    }
+
+    #[test]
+    fn active_app_reads_the_focused_window_from_the_server() {
+        use std::io::{BufRead, BufReader};
+        use std::process::{Child, Command, Stdio};
+        use x11rb::protocol::xproto::{CreateWindowAux, PropMode, WindowClass};
+        use x11rb::wrapper::ConnectionExt as _;
+
+        struct Server(Child);
+        impl Drop for Server {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        let mut child = match Command::new("Xvfb")
+            .args(["-displayfd", "1", "-nolisten", "tcp", "-screen", "0", "64x64x24"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(e) => panic!("Xvfb startet nicht: {e}"),
+        };
+        let mut num = String::new();
+        BufReader::new(child.stdout.take().unwrap()).read_line(&mut num).unwrap();
+        let _server = Server(child);
+        let display = format!(":{}", num.trim());
+
+        let X11Hotkey { conn, root, .. } = X11Hotkey::connect_to(Some(&display)).unwrap();
+        let active = conn.intern_atom(false, b"_NET_ACTIVE_WINDOW").unwrap().reply().unwrap().atom;
+        assert_eq!(active_app_on(Some(&display)), None, "kein aktives Fenster gemeldet");
+        let window = conn.generate_id().unwrap();
+        conn.create_window(0, window, root, 0, 0, 10, 10, 0, WindowClass::INPUT_ONLY, 0, &CreateWindowAux::new()).unwrap().check().unwrap();
+        conn.change_property32(PropMode::REPLACE, root, active, AtomEnum::WINDOW, &[window]).unwrap().check().unwrap();
+        assert_eq!(active_app_on(Some(&display)), None, "Fenster ohne Klasse");
+        conn.change_property8(PropMode::REPLACE, window, AtomEnum::WM_CLASS, AtomEnum::STRING, b"keepassxc\0KeePassXC\0").unwrap().check().unwrap();
+        assert_eq!(active_app_on(Some(&display)).as_deref(), Some("KeePassXC"));
+        conn.change_property32(PropMode::REPLACE, root, active, AtomEnum::WINDOW, &[0]).unwrap().check().unwrap();
+        assert_eq!(active_app_on(Some(&display)), None);
+    }
+
+    #[test]
     fn plans_for_keys_and_lone_modifiers() {
         let p = grab_plan(&Chord::parse("ctrl+alt+space").unwrap()).unwrap();
         assert_eq!(p, GrabPlan { keysyms: vec![0x20], mods: (1 << 2) | (1 << 3), modifier_only: false });
@@ -341,12 +495,12 @@ mod tests {
         };
         let end = track_hold(&[108], true, &mut query, &send, Duration::from_millis(1), Duration::from_millis(500));
         assert_eq!(end, Hold::Failed("X11: Verbindung abgerissen".into()));
-        assert_eq!(*events.borrow(), [(false, false)], "genau ein Loslassen, damit die Aufnahme abschließt");
+        assert!(events.borrow().is_empty(), "kein falsches Antippen senden; der Kanalabbruch beendet die Aufnahme");
         // schon vor der ersten Abfrage kaputt
         events.borrow_mut().clear();
         let mut broken = || Err::<[u8; 32], _>("weg".to_string());
         assert_eq!(track_hold(&[108], false, &mut broken, &send, Duration::from_millis(1), Duration::ZERO), Hold::Failed("weg".into()));
-        assert_eq!(*events.borrow(), [(false, false)]);
+        assert!(events.borrow().is_empty());
         // normales Loslassen
         events.borrow_mut().clear();
         let mut n = 0;

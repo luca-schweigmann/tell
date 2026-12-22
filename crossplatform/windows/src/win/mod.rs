@@ -16,13 +16,17 @@ pub mod os;
 pub mod powerwatch;
 pub mod selftest;
 pub mod ui;
+pub mod uia;
+pub mod media_decode;
 pub mod update;
 pub mod winhttp;
 pub mod video_clip;
 
+use crate::calls::{meeting_hint::MeetingHint, CallHint, HintNotice, HintStart};
 use crate::hud::chord_label;
 use crate::insert::{InsertOs, SafeInjector, Target, PASSWORD_FIELD_NOTICE};
 use crate::paths::{self, Layout, Mode};
+use crate::server::InsertVia;
 use crate::session::{self, latest_text, RecordingBinding, Released, Session};
 use std::io::Write;
 use std::path::Path;
@@ -34,7 +38,8 @@ use std::time::Duration;
 use tell_core::asr::{stuck_decoders, AsrEngine, AsrError, DecodeGate, Early, Gated, SharedEngine, Watchdog};
 use tell_core::config::Config;
 use tell_core::home::Paths;
-use tell_core::platform::windows::{vk_for, WindowsHotkey};
+use tell_core::activation::{Action, ActivationEngine, Binding, CancelKind, Phase, TickClock};
+use tell_core::platform::windows::{activation_input, vk_for, WindowsHotkey, WindowsHotkeyEvent};
 use tell_core::platform::{Chord, GlobalHotkey, TriggerId};
 use tell_core::recorder::{Recording, RecordingStore};
 use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, LocalFree, ERROR_ALREADY_EXISTS, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE};
@@ -192,10 +197,25 @@ const RESTART_WAIT: &str = "TELL_RESTART_WAIT";
 type LiveIds = Arc<Mutex<std::collections::HashSet<String>>>;
 
 enum Job {
-    Deliver { rec: Recording, target: Target, early: Option<JoinHandle<Early>>, clipboard_seq: Option<u32> },
+    Deliver {
+        rec: Recording,
+        target: Target,
+        early: Option<JoinHandle<Early>>,
+        clipboard_seq: Option<u32>,
+        /// Beim Start angestoßene Fokus-Prüfung (UIA), falls sie beim Loslassen noch nicht beantwortet war
+        guard: Option<Receiver<Option<session::UiaField>>>,
+        /// Beim Start angestoßene Bildschirm-Texte des Zielfensters
+        screen: Option<Receiver<Vec<String>>>,
+        _busy: ui::BusyGuard,
+    },
+    /// Hochgeladene Audiodatei erkennen und in den Verlauf legen
+    TranscribeFile { path: std::path::PathBuf, name: String },
     CatchUp { exclude: Vec<String> },
     /// Eine beim Start aus `recover()` gemerkte alte Aufnahme, still im Hintergrund zu erkennen (nie einfügen).
     Recover(String),
+    Aborted(String),
+    /// Der Erststart-Download hat das Modell installiert: Erkennung jetzt laden, ohne Neustart
+    ModelInstalled,
 }
 
 /// Kurzes Zeitbudget für das Warmup: ein hängender Graph darf den Start nie blockieren.
@@ -223,6 +243,8 @@ fn warmup_engine(engine: &SharedEngine, gate: &DecodeGate, home: &Path) -> bool 
     }
 }
 
+const MODEL_MISSING_NOTICE: &str = "Das Sprachmodell lädt nicht. Aufnahmen werden gesichert und lassen sich später nachholen.";
+
 /// Erkennung und Einfügen, ein Diktat nach dem anderen. Das Modell wird beim Start geladen und aufgewärmt, damit das erste
 /// Diktat nicht wartet; fehlt es, bleibt jede Aufnahme gesichert und lässt sich später nachholen. Jede Erkennung hat eine
 /// Zeitgrenze: hängt sie, bleibt die Aufnahme offen, das Modell wird neu geladen und das nächste Diktat läuft normal.
@@ -234,6 +256,8 @@ fn delivery_thread(
     recovered_ids: Vec<String>,
     startup_pending_ids: Vec<String>,
     live_ids: LiveIds,
+    rescue: Arc<crate::rescue::RescueStore>,
+    model_downloading: bool,
 ) {
     let paths = Paths::new(&layout.home);
     let store = RecordingStore::new(paths.recordings());
@@ -276,7 +300,10 @@ fn delivery_thread(
         Ok(e) => log(&layout.home, &format!("Modell bereit in {load_ms} ms ({})", e.name())),
         Err(e) => {
             log(&layout.home, &format!("Modell: {e}"));
-            ui::notify("Das Sprachmodell lädt nicht. Aufnahmen werden gesichert und lassen sich später nachholen.", true);
+            // Beim ersten Start lädt es gerade herunter; das Ende des Downloads meldet sich selbst (`model_setup`)
+            if !model_downloading {
+                ui::notify(MODEL_MISSING_NOTICE, true);
+            }
         }
     }
     let mut recovery: std::collections::VecDeque<String> = recovered_ids.into_iter().collect();
@@ -303,6 +330,41 @@ fn delivery_thread(
                 }
             }
         };
+        if let Job::Aborted(id) = job {
+            known_pending.insert(id);
+            ui::set_pending(known_pending.len());
+            continue;
+        }
+        if let Job::ModelInstalled = job {
+            if engine.is_err() && !RESTART.load(Ordering::SeqCst) {
+                let t = std::time::Instant::now();
+                // Der alte Fehler („kein Modell“) gilt nicht mehr, sonst zeigte die Oberfläche bis zum Ende des Ladens „fehlt“
+                slot.lock().unwrap_or_else(|e| e.into_inner()).error = None;
+                engine = load_engine(&layout, &Config::load(&paths.config()));
+                // Wie beim Start: erst aufwärmen, dann veröffentlichen, damit das erste Diktat nicht die erste Inferenz bezahlt
+                if let Ok(e) = &engine {
+                    if warmup_engine(e, &gate, &layout.home) {
+                        if stuck_decoders() > 0 {
+                            log(&layout.home, "Warmup nach Download hing, Tell startet neu");
+                            RESTART.store(true, Ordering::SeqCst);
+                        }
+                        engine = Err("Warmup der Erkennung hing".into());
+                    }
+                }
+                publish(&engine, Some(t.elapsed().as_millis() as u64));
+                match &engine {
+                    Ok(e) => {
+                        log(&layout.home, &format!("Modell nach Download bereit ({})", e.name()));
+                        ui::notify("Das Sprachmodell ist bereit. Du kannst jetzt diktieren.", false);
+                    }
+                    Err(e) => {
+                        log(&layout.home, &format!("Modell nach Download: {e}"));
+                        ui::notify(MODEL_MISSING_NOTICE, true);
+                    }
+                }
+            }
+            continue;
+        }
         if let Job::CatchUp { exclude } = &mut job {
             for id in live_ids.lock().unwrap_or_else(|e| e.into_inner()).iter() {
                 if !exclude.contains(id) {
@@ -316,7 +378,7 @@ fn delivery_thread(
         } else {
             None
         };
-        let _busy = ui::BusyGuard::new();
+        let _recovery = live_job_id.is_none().then(ui::BusyGuard::recovery);
         if engine.is_err() && !RESTART.load(Ordering::SeqCst) {
             let t = std::time::Instant::now();
             engine = load_engine(&layout, &Config::load(&paths.config()));
@@ -326,7 +388,7 @@ fn delivery_thread(
             Ok(e) => e.clone(),
             Err(e) => Arc::new(MissingEngine(e.clone())),
         };
-        let Some(hung) = guarded_delivery_job(job, &store, &layout, asr, &gate, &injector, &mut known_pending) else {
+        let Some(hung) = guarded_delivery_job(job, &store, &layout, asr, &gate, &injector, &mut known_pending, &rescue) else {
             if let Some(id) = &live_job_id {
                 live_ids.lock().unwrap_or_else(|e| e.into_inner()).remove(id);
             }
@@ -364,8 +426,9 @@ fn guarded_delivery_job(
     gate: &Arc<DecodeGate>,
     injector: &SafeInjector<os::WinOs>,
     known_pending: &mut std::collections::HashSet<String>,
+    rescue: &crate::rescue::RescueStore,
 ) -> Option<bool> {
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| process_delivery_job(job, store, layout, asr, gate, injector, known_pending))) {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| process_delivery_job(job, store, layout, asr, gate, injector, known_pending, rescue))) {
         Ok(hung) => Some(hung),
         Err(payload) => {
             let reason = payload.downcast_ref::<&str>().copied().or_else(|| payload.downcast_ref::<String>().map(String::as_str)).unwrap_or("Panic");
@@ -375,6 +438,7 @@ fn guarded_delivery_job(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn process_delivery_job(
     job: Job,
     store: &RecordingStore,
@@ -383,26 +447,54 @@ fn process_delivery_job(
     gate: &Arc<DecodeGate>,
     injector: &SafeInjector<os::WinOs>,
     known_pending: &mut std::collections::HashSet<String>,
+    rescue: &crate::rescue::RescueStore,
 ) -> bool {
     match job {
-        Job::Deliver { rec, target, early, clipboard_seq } => {
+        Job::Deliver { rec, target, early, clipboard_seq, guard, screen, _busy } => {
+            // Fokus-Prüfung vom Start noch offen (sehr kurzes Diktat): jetzt abwarten, fail-closed
+            if let Some(rx) = guard {
+                let uia = rx.recv_timeout(uia::FOCUS_TIMEOUT).ok().flatten().map(session::UiaProbe::Field).unwrap_or(session::UiaProbe::Failed);
+                let probe = session::FieldProbe { secure_desktop: Some(false), excluded: false, win32_password: false, uia };
+                if let Some(lock) = session::secure_lock(&probe) {
+                    drop(early);
+                    session::forget_recording(store.dir(), &rec.id);
+                    known_pending.remove(&rec.id);
+                    ui::warn(lock.notice(), true);
+                    return false;
+                }
+            }
             // EXE-Pfad früh (vor der Erkennung) festhalten; die Metadatendatei wird erst nach der zeitkritischen
             // Zustellung geschrieben.
             let target_exe = if injector.is_password_target(target) { None } else { capture_target_exe(target) };
+            let terms = os::collect_screen_terms(screen, Duration::from_millis(150));
+            let ctx = session::DictationContext::for_app(&layout.home, target_exe.as_deref(), terms);
             if let Some(seq) = clipboard_seq {
                 injector.remember_clipboard_sequence(seq);
             } else {
                 injector.clear_clipboard_sequence();
             }
-            let (report, hung) = session::deliver_guarded(store, &layout.home, &rec, asr, early, session::PATIENCE, gate, injector, target);
+            let (report, hung) =
+                session::deliver_guarded_with(store, &layout.home, &rec, asr, early, session::PATIENCE, gate, injector, target, &ctx);
             if rec.done_path().exists() && !rec.wav.exists() {
                 known_pending.remove(&rec.id);
             }
             let late_password = report.notice.as_deref() == Some(crate::insert::LATE_PASSWORD_FIELD_NOTICE);
-            if !late_password {
-                if let Some(exe) = &target_exe {
-                    write_target_meta(store, &rec.id, exe);
+            // Inkognito: Verlauf ist schon gelöscht, keine Metadaten neu anlegen
+            if !late_password && !ctx.incognito {
+                write_target_meta(store, &rec.id, target_exe.as_deref(), report.literal.as_deref(), ctx.profile.as_deref());
+            }
+            // Inkognito nie auf die Rettungskarte (zusätzlich zu `deliver_with`, das die Ursache schon löscht)
+            if !ctx.incognito {
+                session::offer_rescue(rescue, &report, &rec.id, target, ctx.incognito);
+            }
+            // Angekommen: kurz beobachten, ob der Nutzer im Feld korrigiert, und daraus lernen
+            if report.notice.is_none() && !ctx.incognito && !late_password {
+                if let Some(text) = &report.text {
+                    spawn_learn_watch(layout.home.clone(), rec.id.clone(), text.clone(), target);
                 }
+            } else {
+                // Jedes neue Diktat beendet einen laufenden Beobachter des vorigen
+                LEARN_GENERATION.fetch_add(1, Ordering::SeqCst);
             }
             match (&report.notice, &report.text) {
                 (Some(n), _) => {
@@ -415,7 +507,7 @@ fn process_delivery_job(
             }
             // Icon erst nach dem Einfügen holen: das Diktat wartet nie auf GDI
             if let Some(exe) = target_exe {
-                let _ = crate::app_icons::AppIconCache::new(&layout.home).icon_for_exe(&exe);
+                let _ = crate::app_icons::icon_for_exe(&crate::app_icons::AppIconCache::new(&layout.home), &exe);
             }
             hung
         }
@@ -455,11 +547,33 @@ fn process_delivery_job(
             if done > 0 && !newest_on_clipboard {
                 log(&layout.home, "Nachholen: Zwischenablage nicht erreichbar");
             }
-            ui::notify(&notice, true);
+            ui::notify_tray(notice);
             dog.hung()
         }
+        Job::TranscribeFile { path, name } => {
+            // Die Upload-Kopie verschwindet in jedem Fall, auch wenn Erkennung oder Dekodierung in Panik geraten
+            let upload = session::TempFile::new(path);
+            let dog = Arc::new(Watchdog::new(asr, session::PATIENCE.max(Duration::from_secs(600))));
+            let guarded = Gated::new(&*dog, gate);
+            let result =
+                media_decode::decode(upload.path()).and_then(|samples| session::transcribe_samples(store, &layout.home, &samples, &guarded, &name));
+            drop(upload);
+            match result {
+                Ok((id, _)) => {
+                    log(&layout.home, &format!("Datei transkribiert: {id}"));
+                    ui::notify("Datei transkribiert – im Verlauf", false);
+                }
+                Err(e) => {
+                    log(&layout.home, &format!("Datei-Transkription: {e}"));
+                    ui::notify("Datei nicht transkribiert", true);
+                }
+            }
+            dog.hung()
+        }
+        Job::Aborted(_) => unreachable!("Abbrüche werden vor der Erkennung gezählt"),
+        Job::ModelInstalled => unreachable!("Modell-Neuladen läuft vor der Erkennung"),
         Job::Recover(id) => {
-            let Some(p) = store.pending().into_iter().find(|p| p.id == id && !p.quarantined && p.state == tell_core::recorder::SessionState::Recorded) else {
+            let Some(p) = store.pending().into_iter().find(|p| p.id == id && p.auto_recover()) else {
                 return false;
             };
             let Ok(rec) = store.open(&p) else { return false };
@@ -490,9 +604,222 @@ fn capture_target_exe(target: Target) -> Option<String> {
 
 /// Ziel-App eines Diktats nach der zeitkritischen Zustellung neben der Aufnahme ablegen (`<id>.meta.json`), für
 /// Verlauf, Strg+K und App-Icon. Schlägt es fehl, geht nur die App-Angabe verloren, nie das Diktat.
-fn write_target_meta(store: &RecordingStore, id: &str, exe: &str) {
-    let meta = serde_json::json!({"app": app_name(exe), "exe": exe});
+fn write_target_meta(store: &RecordingStore, id: &str, exe: Option<&str>, literal: Option<&str>, profile: Option<&str>) {
+    if exe.is_none() && literal.is_none() && profile.is_none() {
+        return;
+    }
+    let mut meta = serde_json::json!({});
+    if let Some(exe) = exe {
+        meta["app"] = serde_json::json!(app_name(exe));
+        meta["exe"] = serde_json::json!(exe);
+    }
+    if let Some(l) = literal {
+        meta["literal"] = serde_json::json!(l);
+    }
+    if let Some(p) = profile {
+        meta["profile"] = serde_json::json!(p);
+    }
     let _ = tell_core::fsutil::write_atomic(&store.dir().join(format!("{id}.meta.json")), meta.to_string().as_bytes());
+}
+
+/// Generation des Lern-Beobachters: nur der jüngste läuft, jeder ältere endet bei seinem nächsten Blick
+static LEARN_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Nach dem Einfügen das Feld beobachten (UIA, alle 400 ms, höchstens `LEARN_WINDOW_MS`): korrigiert der Nutzer und hält
+/// inne, wird gelernt und „Gelernt: X → Y“ gezeigt (Rückgängig in der Pille und im Verlauf). Jeder Blick prüft die Einstellungen frisch
+/// (Auto-Lernen aus oder Inkognito an beendet sofort), dazu Sicheren Desktop, ausgeschlossene Apps und Passwortfelder, und
+/// liest den Feldtext in einem UIA-Zug nur aus einem Eingabefeld des Zielprozesses. Ein neues Diktat beendet den alten
+/// Beobachter.
+fn spawn_learn_watch(home: std::path::PathBuf, id: String, inserted: String, target: Target) {
+    let generation = LEARN_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+    let learning = |cfg: &Config| cfg.bool("auto-learn") && !cfg.bool("incognito");
+    if !learning(&Config::load(&Paths::new(&home).config())) {
+        return;
+    }
+    let Target::Window(window) = target else { return };
+    let mut pid = 0u32;
+    // SAFETY: reine Abfrage des Fenster-Prozesses.
+    unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(window as _, &mut pid) };
+    if pid == 0 {
+        return;
+    }
+    let _ = std::thread::Builder::new().name("tell-learn-watch".into()).spawn(move || {
+        let mut watch = session::LearnWatch::new(&inserted, crate::rescue::now_ms());
+        loop {
+            std::thread::sleep(Duration::from_millis(400));
+            if LEARN_GENERATION.load(Ordering::SeqCst) != generation {
+                return; // ein neueres Diktat beobachtet jetzt
+            }
+            let cfg = Config::load(&Paths::new(&home).config());
+            if !learning(&cfg) {
+                return;
+            }
+            let field = if os::is_secure_context(&cfg) { None } else { uia::focused_text_in(Some(pid), Duration::from_millis(300)) };
+            match watch.observe(field.as_deref(), crate::rescue::now_ms()) {
+                session::WatchStep::Watch => continue,
+                session::WatchStep::Done(None) => return,
+                session::WatchStep::Done(Some(corrected)) => {
+                    if LEARN_GENERATION.load(Ordering::SeqCst) != generation {
+                        return;
+                    }
+                    let store = RecordingStore::new(Paths::new(&home).recordings());
+                    let raw = store.dictation_text(Some(&id)).map(|(_, raw, _)| raw).filter(|r| !r.trim().is_empty()).unwrap_or_else(|| inserted.clone());
+                    let learned = session::learn_from_correction(&home, &raw, &inserted, &corrected);
+                    if let Some(label) = session::learned_label(&learned.pairs) {
+                        log(&home, &format!("Auto-Lernen: {} Paar(e)", learned.pairs.len()));
+                        match learned.undo_action() {
+                            Some(undo) => ui::notify_action(&label, false, undo, Duration::from_secs_f64(crate::hud::NOTICE_MAX)),
+                            None => ui::notify(&label, false),
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+    });
+}
+
+/// Text in `target` (sonst das aktive Fenster) einfügen: Rettungskarte und Strg+Alt+V. Nie in Passwortfelder,
+/// ausgeschlossene Apps oder Tell selbst.
+fn insert_into(home: &Path, text: &str, target: Option<isize>) -> Result<(), crate::server::RpcError> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, IsWindow, SetForegroundWindow};
+    let refuse = |m: &str| Err(crate::server::RpcError(409, m.to_string()));
+    let cfg = Config::load(&Paths::new(home).config());
+    // SAFETY: reine Fensterabfragen; `SetForegroundWindow` darf Tell, solange sein Fenster vorn ist (Klick im Verlauf).
+    let window = unsafe {
+        match target.filter(|w| IsWindow(*w as _) != 0) {
+            Some(w) => {
+                if GetForegroundWindow() as isize != w {
+                    SetForegroundWindow(w as _);
+                    for _ in 0..25 {
+                        if GetForegroundWindow() as isize == w {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                }
+                GetForegroundWindow() as isize
+            }
+            None => GetForegroundWindow() as isize,
+        }
+    };
+    if window == 0 || target.is_some_and(|w| w != window) {
+        return refuse("Zielfenster nicht erreichbar – Kopieren nutzen");
+    }
+    let mut pid = 0u32;
+    // SAFETY: Abfrage des Fenster-Prozesses.
+    unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(window as _, &mut pid) };
+    if pid == std::process::id() {
+        return refuse("Kein Zielfenster – Kopieren nutzen");
+    }
+    if let Some(lock) = os::secure_context_reason(Some(window), &cfg) {
+        return refuse(lock.notice());
+    }
+    let injector = SafeInjector::new(os::WinOs, cfg.bool("restore-clipboard"));
+    injector.arm(Target::Window(window));
+    use tell_core::platform::TextInjector as _;
+    injector.insert(text).map_err(|e| crate::server::RpcError(409, e.to_string()))?;
+    match injector.take_outcome() {
+        Some(crate::insert::Outcome::Typed | crate::insert::Outcome::Pasted) => Ok(()),
+        Some(other) => refuse(other.notice().unwrap_or("Nicht eingefügt")),
+        None => refuse("Nicht eingefügt"),
+    }
+}
+
+/// Globales Strg+Alt+V: Rettungskarte (sonst letztes Diktat) ins aktive Fenster
+fn paste_hotkey_thread(home: std::path::PathBuf, rescue: Arc<crate::rescue::RescueStore>) {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetMessageW, MSG, WM_HOTKEY};
+    const PASTE_ID: i32 = 0x7E11;
+    // SAFETY: Hotkey an die Nachrichtenschlange dieses Threads; er lebt bis Prozessende.
+    if unsafe { RegisterHotKey(std::ptr::null_mut(), PASTE_ID, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, u32::from(b'V')) } == 0 {
+        log(&home, "Strg+Alt+V ist schon belegt");
+        return;
+    }
+    // SAFETY: `msg` ist ein gültiger Puffer; GetMessageW blockiert nur diesen Thread.
+    let mut msg: MSG = unsafe { std::mem::zeroed() };
+    while unsafe { GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) } > 0 {
+        if msg.message != WM_HOTKEY || msg.wParam as i32 != PASTE_ID {
+            continue;
+        }
+        // Ziel ist das gerade aktive Fenster, nie das ursprüngliche der Karte
+        paste_last(&home, &rescue, InsertVia::GlobalHotkey, None);
+    }
+}
+
+/// Rettungskarte (sonst letztes Diktat) einfügen wie Strg+Alt+V: ins aktive Fenster oder, aus dem Tray, in `window`
+fn paste_last(home: &Path, rescue: &crate::rescue::RescueStore, via: InsertVia, window: Option<isize>) {
+    let recordings = Paths::new(home).recordings();
+    match crate::server::insert_last(rescue, &recordings, via, &|text, _| insert_into(home, text, window)) {
+        Ok(_) => ui::delivered("Eingefügt"),
+        Err(e) => ui::warn(&e.1, true),
+    }
+}
+
+/// Das Fenster, in dem man vor dem Klick ins Tray gearbeitet hat: das oberste sichtbare App-Fenster (Z-Reihenfolge wie
+/// Alt+Tab). Tray-Menü und Taskleiste nehmen selbst kurz den Vordergrund; Desktop und minimierte Fenster zählen nicht.
+fn app_window_before_tray() -> Option<isize> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetClassNameW, IsIconic};
+    crate::coding_agent::z_order().into_iter().map(|(h, _)| h).find(|&h| {
+        let mut class = [0u16; 64];
+        // SAFETY: reine Abfragen; der Puffer fasst 64 Zeichen.
+        let (iconic, n) = unsafe { (IsIconic(h as _) != 0, GetClassNameW(h as _, class.as_mut_ptr(), class.len() as i32).max(0) as usize) };
+        !iconic && !matches!(String::from_utf16_lossy(&class[..n]).as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd")
+    })
+}
+
+/// Punkte des Tray-Menüs (UI-Thread: alles, was wartet oder Geräte fragt, läuft in einem eigenen Thread)
+fn on_tray(event: ui::TrayEvent, layout: &Layout, jobs: &Sender<Job>, rescue: &Arc<crate::rescue::RescueStore>) {
+    match event {
+        ui::TrayEvent::Menu(action) => on_menu(action, layout, jobs),
+        ui::TrayEvent::PasteLast => {
+            let (home, rescue) = (layout.home.clone(), rescue.clone());
+            std::thread::spawn(move || {
+                // Menü erst ganz zu, dann das Fenster davor zurück nach vorn
+                std::thread::sleep(Duration::from_millis(120));
+                match app_window_before_tray() {
+                    Some(window) => paste_last(&home, &rescue, InsertVia::Tray, Some(window)),
+                    None => ui::warn("Kein Zielfenster – Kopieren nutzen", true),
+                }
+            });
+        }
+        ui::TrayEvent::OpenSettings => ui::open_app_at("#/einstellungen/allgemein"),
+        ui::TrayEvent::PickMic(id) => {
+            let home = layout.home.clone();
+            std::thread::spawn(move || {
+                let mut cfg = Config::load(&Paths::new(&home).config());
+                if let Err(e) = cfg.set("mic", &id) {
+                    log(&home, &format!("Mikrofon {id}: {e}"));
+                }
+                refresh_tray_menu(&home);
+            });
+        }
+        ui::TrayEvent::RecordVideo => {
+            std::thread::spawn(video_clip::toggle);
+        }
+    }
+}
+
+/// Mikrofone und gewähltes Mikrofon für das Tray-Menü (wirkt beim nächsten Öffnen)
+fn refresh_tray_menu(home: &Path) {
+    let mic = Config::load(&Paths::new(home).config()).string("mic");
+    let mics = audio::list_mics().unwrap_or_default().into_iter().map(|m| (m.id, m.name)).collect();
+    ui::set_tray_menu(ui::TrayMenu { status: String::new(), mics, mic });
+}
+
+/// Knopf eines Hinweises in der Pille (UI-Thread)
+fn on_pill_action(home: &Path, id: &str) {
+    match id {
+        id if session::is_undo_learned_action(id) => {
+            let (home, id) = (home.to_path_buf(), id.to_string());
+            std::thread::spawn(move || {
+                let undone = session::undo_last_learned_if(&home, &id);
+                ui::notify(if undone.is_empty() { "Nichts mehr zurückzunehmen." } else { "Rückgängig gemacht" }, false);
+            });
+        }
+        crate::coding_agent::OPEN_ACTION => ui::open_app_at("#/clips"),
+        other => log(home, &format!("Unbekannte Pillen-Handlung {other}")),
+    }
 }
 
 /// Leiser Call-Hinweis: im Leerlauf alle 10 s, bei offenem Call/Kandidaten alle 3 s die vorgefilterten Hauptfenster
@@ -557,13 +884,6 @@ fn still_held(chord: Option<&Chord>, vks: &[u16]) -> bool {
     keys && mouse
 }
 
-fn queue(jobs: &Sender<Job>, job: Job) {
-    ui::busy_started();
-    if jobs.send(job).is_err() {
-        ui::busy_finished();
-    }
-}
-
 /// Neuer Prozess, der auf das Ende dieses wartet; danach endet dieser (siehe `main`)
 fn restart(home: &Path) {
     let spawned = std::env::current_exe().and_then(|exe| std::process::Command::new(exe).env(RESTART_WAIT, std::process::id().to_string()).spawn());
@@ -574,7 +894,7 @@ fn restart(home: &Path) {
         }
         Err(e) => {
             log(home, &format!("Neustart nicht möglich: {e}"));
-            ui::notify("Die Erkennung hing und Tell kann nicht selbst neu starten. Beende Tell und starte es neu; deine Aufnahmen sind gesichert.", true);
+            ui::notify("Erkennung hängt – Tell neu starten", true);
         }
     }
 }
@@ -600,7 +920,7 @@ fn hotkey_thread(layout: Layout, jobs: Sender<Job>, slot: EngineSlot, gate: Arc<
     // Tray-Modus: der ungenutzte zweite Hotkey-Kanal bleibt geschlossen.
     let mut hotkey = WindowsHotkey::tray();
     let mut chords: Vec<(TriggerId, Chord)> = Vec::new();
-    for (id, key) in [(TriggerId::Primary, "trigger.primary"), (TriggerId::Secondary, "trigger.secondary")] {
+    for (id, key) in [(TriggerId::Primary, "trigger.primary"), (TriggerId::Secondary, "trigger.secondary"), (TriggerId::Appshot, "trigger.appshot")] {
         let value = config.string(key);
         if value.is_empty() {
             continue;
@@ -609,7 +929,7 @@ fn hotkey_thread(layout: Layout, jobs: Sender<Job>, slot: EngineSlot, gate: Arc<
             Ok(c) => chords.push((id, c)),
             Err(e) => {
                 log(&layout.home, &format!("Taste {value}: {e}"));
-                ui::notify(&format!("Die Diktat-Taste „{value}“ lässt sich nicht einrichten. Wähle in den Einstellungen eine andere Taste."), true);
+                ui::notify(&format!("Taste „{value}“ belegt"), true);
             }
         }
     }
@@ -620,22 +940,30 @@ fn hotkey_thread(layout: Layout, jobs: Sender<Job>, slot: EngineSlot, gate: Arc<
         (c.string("mic"), c.bool("avoid-bluetooth-mic"), c.int("pre-roll"))
     });
     let source: session::EngineSource = Arc::new(move || slot_engine(&slot));
+    // App-Shot: dieselbe Erkennung und dasselbe Tor für die Sprachnotiz zum Bild
+    let (appshot_engine, appshot_gate) = (source.clone(), gate.clone());
+    // Laufende Sprachnotiz zum App-Shot: Bindung und Sitzungsmarke vom Start (verspätete Notizen erreichen nie ein anderes Bild)
+    let mut appshot_voice: Option<(RecordingBinding, u64)> = None;
     let mut session = Session::new(RecordingStore::new(paths.recordings()), audio::WasapiMic::new(prefs)).with_early(source, gate);
-    let mut held: Vec<u16> = Vec::new();
-    let mut held_chord: Option<Chord> = None;
+    // Wie die Taste startet und stoppt (auto/toggle/hold); die Sitzung folgt nur den Aktionen der Maschine.
+    let mut activation = ActivationEngine::new(config.activation_mode());
+    let mut clock = TickClock::default();
     let mut active: Option<(RecordingBinding, Target)> = None;
+    // UIA-Fokusprüfung der laufenden Aufnahme (asynchron, fail-closed) und die angestoßenen Bildschirm-Texte
+    let mut pending_probe: Option<(RecordingBinding, Receiver<Option<session::UiaField>>, std::time::Instant)> = None;
+    let mut pending_screen: Option<Receiver<Vec<String>>> = None;
     let active_shared: Arc<Mutex<Option<RecordingBinding>>> = Arc::new(Mutex::new(None));
     let cancel_pending: Arc<Mutex<Option<RecordingBinding>>> = Arc::new(Mutex::new(None));
-    let mut pressed_at_ms: Option<u32> = None;
-    let mut pressed_instant: Option<std::time::Instant> = None;
     let mut ticks = 0u32;
+    // Schloss an der Pille: steht, solange die Maschine freihändig eingerastet ist (Auto nach kurzem Tippen, Umschalten)
+    let mut latched_shown = false;
     let config_path = paths.config();
     let config_stamp = |p: &Path| std::fs::metadata(p).ok().map(|m| (m.modified().ok(), m.len()));
     let mut last_config_stamp = config_stamp(&config_path);
     {
         let active_shared = active_shared.clone();
         let cancel_pending = cancel_pending.clone();
-        ui::set_cancel_handler(Box::new(move || {
+        ui::set_cancel_handler(Arc::new(move || {
             // Das × der Pille ist an genau die laufende `RecordingBinding` gebunden, nie ein globales Flag.
             let current = *active_shared.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(binding) = current {
@@ -647,34 +975,36 @@ fn hotkey_thread(layout: Layout, jobs: Sender<Job>, slot: EngineSlot, gate: Arc<
     let release = |session: &mut Session<audio::WasapiMic>,
                    active: &mut Option<(RecordingBinding, Target)>,
                    active_shared: &Arc<Mutex<Option<RecordingBinding>>>,
-                   held: Option<Duration>| {
+                   held: Option<Duration>,
+                   guard: Option<Receiver<Option<session::UiaField>>>,
+                   screen: Option<Receiver<Vec<String>>>| {
         let Some((binding, target)) = active.take() else { return };
         *active_shared.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        let released = session.release_bound_at(binding, held);
+        WindowsHotkey::end_recording(binding.recording_id);
         ui::set_recording(false);
+        let released = session.release_bound_at(binding, held);
+        if let Released::ReadyWithWarning(_, warning) = &released {
+            ui::notify(warning, true);
+        }
         match released {
             Released::Idle | Released::TooShort => {}
             Released::NoAudio => {
                 log(&layout.home, session::NO_AUDIO_NOTICE);
                 ui::notify(session::NO_AUDIO_NOTICE, true);
             }
-            Released::Ready(rec) => {
+            Released::Ready(rec) | Released::ReadyWithWarning(rec, _) => {
                 // Clipboard-Sequenznummer beim Loslassen merken: eine Nutzer-Kopie während der Erkennung bleibt unberührt.
                 let clipboard_seq = os::clipboard_sequence();
                 live_ids.lock().unwrap_or_else(|e| e.into_inner()).insert(rec.id.clone());
-                queue(
-                    &jobs,
-                    Job::Deliver { rec, target, early: session.take_early(), clipboard_seq: Some(clipboard_seq) },
-                );
-            }
-            Released::ReadyWithWarning(rec, warning) => {
-                ui::notify(&warning, true);
-                let clipboard_seq = os::clipboard_sequence();
-                live_ids.lock().unwrap_or_else(|e| e.into_inner()).insert(rec.id.clone());
-                queue(
-                    &jobs,
-                    Job::Deliver { rec, target, early: session.take_early(), clipboard_seq: Some(clipboard_seq) },
-                );
+                let _ = jobs.send(Job::Deliver {
+                    rec,
+                    target,
+                    early: session.take_early(),
+                    clipboard_seq: Some(clipboard_seq),
+                    guard,
+                    screen,
+                    _busy: ui::BusyGuard::new(),
+                });
             }
             Released::Failed(e) => {
                 log(&layout.home, &e);
@@ -682,159 +1012,293 @@ fn hotkey_thread(layout: Layout, jobs: Sender<Job>, slot: EngineSlot, gate: Arc<
                     // Verworfene Leer-Aufnahme: keine Wiederherstellung versprechen.
                     ui::notify(&e, true);
                 } else {
-                    ui::notify("Die Aufnahme konnte nicht abgeschlossen werden. Sie ist gesichert und wird beim nächsten Start gerettet.", true);
+                    ui::notify("Aufnahme gesichert – Rettung beim Start", true);
                 }
             }
         }
     };
 
+    // Sprachnotiz beenden: Hook-Bindung und Pille immer freigeben; `deliver` erkennt und hängt sie an den App-Shot an,
+    // sonst wird sie verworfen (Overlay schon zu)
+    let end_appshot_voice = |session: &mut Session<audio::WasapiMic>, slot: &mut Option<(RecordingBinding, u64)>, deliver: bool| {
+        let Some((binding, token)) = slot.take() else { return };
+        WindowsHotkey::end_recording(binding.recording_id);
+        ui::set_recording(false);
+        if !deliver {
+            session.cancel_bound(binding);
+            return;
+        }
+        if let Released::Ready(rec) | Released::ReadyWithWarning(rec, _) = session.release_bound_at(binding, None) {
+            let (engine, gate, home, dir) = (appshot_engine.clone(), appshot_gate.clone(), layout.home.clone(), paths.recordings());
+            std::thread::spawn(move || {
+                let Some(asr) = engine() else {
+                    ui::notify("Die Erkennung lädt noch. Die Notiz ist im Verlauf gesichert.", false);
+                    return;
+                };
+                let dog = Watchdog::new(asr, session::PATIENCE);
+                let injector = SafeInjector::new(os::WinOs, false);
+                let report = session::deliver(&RecordingStore::new(dir), &home, &rec, &Gated::new(&dog, &gate), &injector, Target::StoreOnlyNoClipboard);
+                if let Some(text) = report.text {
+                    crate::appshot::voice(&home, token, text);
+                }
+            });
+        }
+    };
+
     loop {
+        let mut actions: Vec<Action> = Vec::new();
+        let mut press: Option<WindowsHotkeyEvent> = None;
+        let mut tick = false;
         if let Some(binding) = cancel_pending.lock().unwrap_or_else(|e| e.into_inner()).take() {
             if active.is_some_and(|(b, _)| b == binding) {
-                session.cancel_bound(binding);
-                active = None;
-                *active_shared.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                pressed_at_ms = None;
-                pressed_instant = None;
-                held.clear();
-                held_chord = None;
-                ui::set_recording(false);
+                // × der Pille: Maschine zurück auf Ruhe, sonst stoppte das spätere Loslassen eine Zombie-Aufnahme
+                let _ = activation.abort();
+                actions.push(Action::Cancel { binding: Binding { trigger: binding.trigger_id, id: binding.recording_id }, kind: CancelKind::External });
             }
         }
         match events.recv_timeout(Duration::from_millis(100)) {
-            Ok(ev) if ev.trigger == TriggerId::Appshot => {}
-            Ok(ev) if ev.pressed => {
-                let binding = RecordingBinding::new(ev.trigger, ev.recording_id);
-                if session.is_recording() {
-                    continue;
-                }
-                if RESTART.load(Ordering::SeqCst) {
-                    ui::notify("Tell startet gerade neu. Gleich wieder bereit.", false);
-                    continue;
-                }
-                // Das Vordergrundfenster wurde direkt im Hook beim Drücken erfasst (nicht erst hier oder beim Loslassen).
-                let target = ev.foreground.map(Target::Window).unwrap_or(Target::None);
-                if let Target::Window(hwnd) = target {
-                    if os::WinOs.is_password_field(hwnd) {
-                        active = None;
-                        ui::warn(PASSWORD_FIELD_NOTICE, true);
-                        continue;
+            Ok(ev) if ev.trigger == TriggerId::Appshot => {
+                let token = if ev.pressed { crate::appshot::voice_token() } else { None };
+                if let Some(token) = token {
+                    // Overlay offen: die App-Shot-Taste ist Sprechtaste für die Notiz zum Bild
+                    let binding = RecordingBinding::new(ev.trigger, ev.recording_id);
+                    if active.is_none() && appshot_voice.is_none() && !session.is_recording() && session.press_bound(binding).is_ok() {
+                        appshot_voice = Some((binding, token));
+                        ui::set_recording(true);
+                    } else {
+                        WindowsHotkey::end_recording(ev.recording_id);
                     }
-                }
-                // Pille reagiert sofort auf „Taste erkannt“; die Wellenform beginnt erst mit echtem Audio.
-                ui::set_recording(true);
-                match session.press_bound(binding) {
-                    Ok(()) => {
-                        active = Some((binding, target));
-                        *active_shared.lock().unwrap_or_else(|e| e.into_inner()) = Some(binding);
-                        pressed_at_ms = Some(ev.time_ms);
-                        pressed_instant = Some(std::time::Instant::now());
-                        held_chord = chords.iter().find(|(id, _)| *id == ev.trigger).map(|(_, c)| c.clone());
-                        held = held_chord.as_ref().map(held_vks).unwrap_or_default();
+                } else if ev.pressed {
+                    if active.is_none() && appshot_voice.is_none() {
+                        crate::appshot::press(&layout.home, ev.foreground);
                     }
-                    Err(e) => {
-                        active = None;
-                        ui::set_recording(false);
-                        log(&layout.home, &e);
-                        ui::notify("Die Aufnahme lässt sich nicht starten. Prüfe den freien Speicherplatz oder den Mikrofonzugriff und versuche es noch einmal.", true);
-                    }
+                    WindowsHotkey::end_recording(ev.recording_id);
+                } else if appshot_voice.is_some_and(|(b, _)| b.recording_id == ev.recording_id) {
+                    end_appshot_voice(&mut session, &mut appshot_voice, true);
                 }
             }
-            // AltGr+Q und ähnliche Tastenkombinationen: nur der Abbruch genau der laufenden Bindung verwirft sie.
-            Ok(ev) if ev.cancelled => {
-                let binding = RecordingBinding::new(ev.trigger, ev.recording_id);
-                if active.is_some_and(|(b, _)| b == binding) {
-                    session.cancel_bound(binding);
-                    active = None;
-                    *active_shared.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                    pressed_at_ms = None;
-                    pressed_instant = None;
-                    held.clear();
-                    held_chord = None;
-                    ui::set_recording(false);
+            Ok(ev) if ev.arm_cancel => {
+                if active.is_some_and(|(b, _)| b == RecordingBinding::new(ev.trigger, ev.recording_id)) {
+                    // Die Warteschlange darf das Bestätigungsfenster nicht verlängern.
+                    let now = unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount() };
+                    let age = ev.age_at(now);
+                    if let Some(left) = tell_core::escape::WINDOW.checked_sub(age) {
+                        ui::arm_cancel(left);
+                    }
                 }
             }
             Ok(ev) => {
                 // Verspätetes Loslassen eines älteren Drucks (andere Kennung) lässt die nächste Aufnahme unberührt.
-                let binding = RecordingBinding::new(ev.trigger, ev.recording_id);
-                if active.is_some_and(|(b, _)| b == binding) {
-                    let held = pressed_at_ms.map(|start| Duration::from_millis(ev.time_ms.wrapping_sub(start) as u64));
-                    pressed_at_ms = None;
-                    pressed_instant = None;
-                    release(&mut session, &mut active, &active_shared, held);
+                if let Some(input) = activation_input(&ev, clock.at(ev.time_ms)) {
+                    actions.extend(activation.handle(input));
+                }
+                if ev.pressed {
+                    press = Some(ev);
                 }
             }
-            // Loslassen verpasst (UAC-Abfrage, Sperrbildschirm): der physische Tastenzustand entscheidet.
             Err(RecvTimeoutError::Timeout) => {
                 ticks = ticks.wrapping_add(1);
-                if !ticks.is_multiple_of(5) {
-                    continue; // alle 500 ms: Tastenzustand und geänderte Diktat-Tasten prüfen
+                // alle 500 ms: verpasstes Loslassen (UAC-Abfrage, Admin-Fenster, Sperrbildschirm) und geänderte Einstellungen
+                tick = ticks.is_multiple_of(5);
+                if tick {
+                    // Erst den Hook entklemmen (sonst bliebe der nächste echte Druck stumm), dann die Maschine selbst.
+                    WindowsHotkey::reconcile(input_desktop_is_ours());
+                    let now = clock.at(unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount() });
+                    let held = |t: TriggerId| chords.iter().find(|(id, _)| *id == t).is_some_and(|(_, c)| still_held(Some(c), &held_vks(c)));
+                    actions.extend(activation.reconcile(now, &held));
+                    // Sprachnotiz: Overlay inzwischen zu ⇒ verwerfen; Loslassen verpasst ⇒ wie Loslassen behandeln
+                    if appshot_voice.is_some() {
+                        if !crate::appshot::is_open() {
+                            end_appshot_voice(&mut session, &mut appshot_voice, false);
+                        } else if !held(TriggerId::Appshot) {
+                            end_appshot_voice(&mut session, &mut appshot_voice, true);
+                        }
+                    }
                 }
-                if session.is_recording() && held_chord.is_some() && !still_held(held_chord.as_ref(), &held) {
-                    let held_duration = pressed_instant.map(|t| t.elapsed());
-                    pressed_at_ms = None;
-                    pressed_instant = None;
-                    release(&mut session, &mut active, &active_shared, held_duration);
+            }
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+
+        // Antwort der UIA-Fokusprüfung: Passwortfeld oder keine Antwort (fail-closed) verwirft die laufende Aufnahme
+        if let Some((binding, rx, since)) = &pending_probe {
+            let answer = match rx.try_recv() {
+                Ok(field) => Some(field.map(session::UiaProbe::Field).unwrap_or(session::UiaProbe::Failed)),
+                Err(std::sync::mpsc::TryRecvError::Empty) if since.elapsed() < uia::FOCUS_TIMEOUT => None,
+                Err(_) => Some(session::UiaProbe::Failed),
+            };
+            if let Some(uia) = answer {
+                let binding = *binding;
+                pending_probe = None;
+                let probe = session::FieldProbe { secure_desktop: Some(false), excluded: false, win32_password: false, uia };
+                if let Some(lock) = session::secure_lock(&probe) {
+                    if active.is_some_and(|(b, _)| b == binding) {
+                        let _ = activation.abort();
+                        session.cancel_bound(binding);
+                        WindowsHotkey::end_recording(binding.recording_id);
+                        active = None;
+                        pending_screen = None;
+                        *active_shared.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                        ui::set_recording(false);
+                        ui::warn(lock.notice(), true);
+                    }
                 }
-                if !session.is_recording() {
-                    let stamp = config_stamp(&config_path);
-                    if stamp != last_config_stamp {
-                        last_config_stamp = stamp;
-                        let cfg = Config::load(&config_path);
-                        let keys = [(TriggerId::Primary, "trigger.primary"), (TriggerId::Secondary, "trigger.secondary")];
-                        let desired: Vec<(TriggerId, Option<Chord>)> = keys
-                            .iter()
-                            .map(|(id, key)| {
-                                let raw = cfg.string(key);
-                                if raw.trim().is_empty() {
-                                    (*id, None)
-                                } else {
-                                    match Chord::parse(&raw) {
-                                        Ok(c) => (*id, Some(c)),
-                                        Err(e) => {
-                                            log(&layout.home, &format!("Taste {raw}: {e}"));
-                                            (*id, None)
-                                        }
-                                    }
-                                }
-                            })
-                            .collect();
-                        for (id, want) in desired {
-                            let current = chords.iter().find(|(tid, _)| *tid == id).map(|(_, c)| c.clone());
-                            if current == want {
-                                continue;
+            }
+        }
+
+        let mut started = false;
+        for action in actions {
+            match action {
+                Action::Start(b) => {
+                    let binding = RecordingBinding::new(b.trigger, b.id);
+                    let Some(ev) = press.as_ref().filter(|e| e.recording_id == b.id) else {
+                        let _ = activation.abort();
+                        continue;
+                    };
+                    if session.is_recording() {
+                        let _ = activation.abort();
+                        continue;
+                    }
+                    if RESTART.load(Ordering::SeqCst) {
+                        let _ = activation.abort();
+                        ui::notify("Tell startet gerade neu. Gleich wieder bereit.", false);
+                        continue;
+                    }
+                    // Das Vordergrundfenster wurde direkt im Hook beim Drücken erfasst (nicht erst hier oder beim Loslassen).
+                    let target = ev.foreground.map(Target::Window).unwrap_or(Target::None);
+                    // Schnelle Sperren (Sicherer Desktop, ausgeschlossene App, Win32-Passwortfeld); UIA antwortet asynchron
+                    let live_config = Config::load(&config_path);
+                    let window = if let Target::Window(w) = target { Some(w) } else { None };
+                    if let Some(lock) = session::secure_lock(&os::quick_probe(window, &live_config)) {
+                        let _ = activation.abort();
+                        ui::warn(lock.notice(), true);
+                        continue;
+                    }
+                    // Pille reagiert sofort auf „Taste erkannt“; die Wellenform beginnt erst mit echtem Audio.
+                    ui::set_recording(true);
+                    match session.press_bound(binding) {
+                        Ok(()) => {
+                            // Der Hook eilt voraus: hat er Esc beim Startdruck noch der vorigen Aufnahme gelassen (schnelles
+                            // Stopp→Start), bindet erst das hier Esc an diese Aufnahme.
+                            WindowsHotkey::bind_escape(ev);
+                            active = Some((binding, target));
+                            *active_shared.lock().unwrap_or_else(|e| e.into_inner()) = Some(binding);
+                            started = true;
+                            pending_probe = Some((binding, uia::focus_async(), std::time::Instant::now()));
+                            pending_screen = os::screen_terms_async(window, &live_config);
+                        }
+                        Err(e) => {
+                            let _ = activation.abort();
+                            ui::set_recording(false);
+                            log(&layout.home, &e);
+                            ui::notify("Aufnahme startet nicht – Mikrofon prüfen", true);
+                        }
+                    }
+                }
+                Action::Stop { binding: b, held_ms } => {
+                    if active.is_some_and(|(a, _)| a == RecordingBinding::new(b.trigger, b.id)) {
+                        let guard = pending_probe.take().filter(|(p, _, _)| *p == RecordingBinding::new(b.trigger, b.id)).map(|(_, rx, _)| rx);
+                        release(&mut session, &mut active, &active_shared, Some(Duration::from_millis(held_ms)), guard, pending_screen.take());
+                    }
+                }
+                Action::Cancel { binding: b, kind } => {
+                    let binding = RecordingBinding::new(b.trigger, b.id);
+                    let Some((_, target)) = active.filter(|(a, _)| *a == binding) else { continue };
+                    if kind == CancelKind::Escape {
+                        let protected = os::WinOs.password_at_target_or_foreground(target);
+                        match session.escape_bound(binding, protected) {
+                            Ok(Some(rec)) => { let _ = jobs.send(Job::Aborted(rec.id)); }
+                            Ok(None) if protected => ui::warn(PASSWORD_FIELD_NOTICE, true),
+                            Ok(None) => {}
+                            Err(e) => {
+                                log(&layout.home, &e);
+                                ui::warn("Aufnahme nicht abgeschlossen. Tell versucht beim nächsten Start, sie zu retten.", true);
                             }
-                            match want {
-                                Some(c) => {
-                                    if hotkey.register(id, &c).is_ok() {
-                                        chords.retain(|(tid, _)| *tid != id);
-                                        chords.push((id, c.clone()));
-                                        if id == TriggerId::Primary {
-                                            ui::set_hotkey_label(&chord_label(c.tokens()));
-                                        }
-                                    } else {
-                                        log(&layout.home, &format!("Taste {c} lässt sich nicht registrieren"));
-                                    }
+                        }
+                    } else {
+                        session.cancel_bound(binding);
+                    }
+                    WindowsHotkey::end_recording(binding.recording_id);
+                    active = None;
+                    pending_probe = None;
+                    pending_screen = None;
+                    *active_shared.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    ui::set_recording(false);
+                }
+            }
+        }
+        let latched = active.is_some() && matches!(activation.phase(), Phase::Latched { .. });
+        if latched != latched_shown {
+            latched_shown = latched;
+            ui::set_latched(latched);
+        }
+        // Esc bindet der Hook schon beim Drücken. Ein Druck, der keine Aufnahme gestartet hat (Stopp-Tipp, Wiederholung,
+        // gescheiterter Start), gibt Esc sofort wieder frei; die laufende Aufnahme hat eine andere Kennung.
+        if let Some(ev) = press.filter(|_| !started) {
+            if !active.is_some_and(|(b, _)| b.recording_id == ev.recording_id) {
+                WindowsHotkey::end_recording(ev.recording_id);
+            }
+        }
+
+        if !tick {
+            continue;
+        }
+        if !session.is_recording() && !activation.is_recording() {
+            let stamp = config_stamp(&config_path);
+            if stamp != last_config_stamp {
+                last_config_stamp = stamp;
+                let cfg = Config::load(&config_path);
+                activation.set_mode(cfg.activation_mode());
+                let keys = [(TriggerId::Primary, "trigger.primary"), (TriggerId::Secondary, "trigger.secondary"), (TriggerId::Appshot, "trigger.appshot")];
+                let desired: Vec<(TriggerId, Option<Chord>)> = keys
+                    .iter()
+                    .map(|(id, key)| {
+                        let raw = cfg.string(key);
+                        if raw.trim().is_empty() {
+                            (*id, None)
+                        } else {
+                            match Chord::parse(&raw) {
+                                Ok(c) => (*id, Some(c)),
+                                Err(e) => {
+                                    log(&layout.home, &format!("Taste {raw}: {e}"));
+                                    (*id, None)
                                 }
-                                None => {
-                                    if let Some(old) = current {
-                                        let _ = hotkey.unregister(id, &old);
-                                    }
-                                    chords.retain(|(tid, _)| *tid != id);
-                                    if id == TriggerId::Primary {
-                                        ui::set_hotkey_label("");
-                                    }
+                            }
+                        }
+                    })
+                    .collect();
+                for (id, want) in desired {
+                    let current = chords.iter().find(|(tid, _)| *tid == id).map(|(_, c)| c.clone());
+                    if current == want {
+                        continue;
+                    }
+                    match want {
+                        Some(c) => {
+                            if hotkey.register(id, &c).is_ok() {
+                                chords.retain(|(tid, _)| *tid != id);
+                                chords.push((id, c.clone()));
+                                if id == TriggerId::Primary {
+                                    ui::set_hotkey_label(&chord_label(c.tokens()));
                                 }
+                            } else {
+                                log(&layout.home, &format!("Taste {c} lässt sich nicht registrieren"));
+                            }
+                        }
+                        None => {
+                            if let Some(old) = current {
+                                let _ = hotkey.unregister(id, &old);
+                            }
+                            chords.retain(|(tid, _)| *tid != id);
+                            if id == TriggerId::Primary {
+                                ui::set_hotkey_label("");
                             }
                         }
                     }
                 }
-                if RESTART.load(Ordering::SeqCst) && !session.is_recording() {
-                    restart(&layout.home);
-                    return;
-                }
             }
-            Err(RecvTimeoutError::Disconnected) => break,
+        }
+        if RESTART.load(Ordering::SeqCst) && !session.is_recording() {
+            restart(&layout.home);
+            return;
         }
     }
 }
@@ -887,13 +1351,13 @@ fn on_menu(action: ui::MenuAction, layout: &Layout, jobs: &Sender<Job>) {
             None => ui::notify("Im Verlauf steht noch kein Diktat.", false),
         },
         ui::MenuAction::OpenHistory => {
-            let _ = std::fs::create_dir_all(&recordings);
-            // SAFETY: nullterminierte Zeichenketten; öffnet den Ordner im Explorer.
-            unsafe {
-                ShellExecuteW(std::ptr::null_mut(), wide("open").as_ptr(), wide(&recordings.display().to_string()).as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL);
-            }
+            // Tell-Fenster auf dem Verlauf statt des Aufnahme-Ordners im Explorer
+            crate::server::request_page("verlauf");
+            ui::open_app();
         }
-        ui::MenuAction::CatchUp => queue(jobs, Job::CatchUp { exclude: Vec::new() }),
+        ui::MenuAction::CatchUp => {
+            let _ = jobs.send(Job::CatchUp { exclude: Vec::new() });
+        }
         ui::MenuAction::CheckUpdates => {
             let home = layout.home.clone();
             let started = update_job().start(move |reporter| {
@@ -967,7 +1431,13 @@ fn already_running(home: &Path) -> bool {
 
 /// Der RPC-Kern der App samt Erweiterungen (Meetings, Sync, Clips) mit der echten Windows-Plattform. Tray-App und
 /// `win-rpc-probe` bauen ihn gleich auf; zurück kommt zusätzlich die Meeting-Erweiterung für den Call-Hinweis.
-fn build_app(layout: &Layout, jobs: &Sender<Job>, slot: &EngineSlot, live_ids: &LiveIds) -> (crate::server::App, Arc<crate::extensions::MeetingsExtension>) {
+fn build_app(
+    layout: &Layout,
+    jobs: &Sender<Job>,
+    slot: &EngineSlot,
+    live_ids: &LiveIds,
+    rescue: &Arc<crate::rescue::RescueStore>,
+) -> (crate::server::App, Arc<crate::extensions::MeetingsExtension>, Arc<crate::model_setup::ModelSetup>) {
     let platform = Arc::new(RpcPlatform { layout: layout.clone(), jobs: jobs.clone(), slot: slot.clone(), live_ids: live_ids.clone() });
     let meetings = Arc::new(crate::extensions::MeetingsExtension::new(&layout.home, Arc::new(WinMeetingLauncher { slot: slot.clone() })));
     let extensions = crate::server::Extensions {
@@ -975,13 +1445,45 @@ fn build_app(layout: &Layout, jobs: &Sender<Job>, slot: &EngineSlot, live_ids: &
         sync: Some(Arc::new(crate::extensions::SyncExtension::new(&layout.home, Arc::new(WinSyncRunner)))),
         clips: Some(Arc::new(crate::extensions::ClipsExtension::new(&layout.home, Arc::new(WinClipRuntime { slot: slot.clone() })))),
     };
-    (crate::server::App::new(&layout.home, platform, extensions), meetings)
+    let model = model_setup(layout, jobs);
+    (crate::server::App::new(&layout.home, platform, extensions).with_model_setup(model.clone()).with_rescue(rescue.clone()), meetings, model)
+}
+
+/// Erststart-Download über WinHTTP. Liegt das Modell schon vollständig vor (Offline-Paket neben `tell.exe`, früherer
+/// Download), zeigt `model-dir` auf einen eigenen Ordner oder ist `asr-engine` Cohere mit vollständigem Modell (dann wird
+/// Parakeet nicht gebraucht), steht der Zustand sofort auf `ready`. Nach einem Download lädt der Zustell-Thread die
+/// Erkennung neu (`Job::ModelInstalled`).
+fn model_setup(layout: &Layout, jobs: &Sender<Job>) -> Arc<crate::model_setup::ModelSetup> {
+    use crate::model_setup::RunEnd;
+    let config = Config::load(&Paths::new(&layout.home).config());
+    let spec = selftest::engine_spec(layout, &config);
+    let cohere_ready = spec.wants_cohere() && tell_core::asr::COHERE_BUILT && tell_core::asr::cohere_complete(&spec.cohere_dir);
+    let installed = !config.string("model-dir").is_empty() || cohere_ready || tell_core::asr::model_complete(&spec.parakeet_dir);
+    let jobs = jobs.clone();
+    crate::model_setup::ModelSetup::new(
+        crate::model_setup::ModelSetupOptions {
+            transport: Arc::new(winhttp::WinHttpModelTransport),
+            manifest_url: crate::model_setup::manifest_url(&|k| std::env::var(k).ok()),
+            models_root: layout.home.join("models"),
+            model_name: config.string("model"),
+            installed,
+            retry: crate::model_download::RetryPolicy::default(),
+            expected_manifest_sha256: crate::model_setup::RELEASE_MANIFEST_SHA256.map(Into::into),
+        },
+        move |end| match end {
+            RunEnd::Ready => {
+                let _ = jobs.send(Job::ModelInstalled);
+            }
+            RunEnd::Failed => ui::notify(MODEL_MISSING_NOTICE, true),
+            RunEnd::Cancelled => {}
+        },
+    )
 }
 
 /// `tell.exe win-rpc-probe <Portdatei> [--load-model] [--max-seconds N]`: der echte RPC-Server der App (`Server::start`, echte
 /// `RpcPlatform`, dieselben Erweiterungen) ohne Tray, Pille, Hotkey und Mikrofon, für die headless E2E-Prüfung auf dem
-/// Windows-Runner. Bindet nur `127.0.0.1` (freier Port) und schreibt `{"url","pid"}` atomar in die Portdatei; das
-/// Sitzungs-Token steht wie in der App nur im ausgelieferten HTML von `GET /`, nie in einer Datei. Mit `--load-model` lädt
+/// Windows-Runner. Bindet nur `127.0.0.1` (freier Port) und schreibt `{"url","pid","uiPath"}` atomar in die private
+/// Portdatei. Der Pfad authentifiziert die Oberfläche und darf nicht ins Log. Mit `--load-model` lädt
 /// die Probe das Sprachmodell wie die App (für eine ehrliche Ruhe-Messung). Aufträge der Wiederherstellung werden hier
 /// nicht abgearbeitet. Endet nach `--max-seconds` (Standard 1800) oder wenn der Prozess beendet wird.
 fn rpc_probe(args: &[String], layout: &Layout) -> i32 {
@@ -1002,7 +1504,7 @@ fn rpc_probe(args: &[String], layout: &Layout) -> i32 {
     std::thread::spawn(move || job_rx.into_iter().for_each(drop));
     let slot: EngineSlot = Arc::default();
     let live_ids: LiveIds = Arc::default();
-    let (app, _meetings) = build_app(layout, &jobs, &slot, &live_ids);
+    let (app, _meetings, _model) = build_app(layout, &jobs, &slot, &live_ids, &Arc::default());
     let server = match crate::server::Server::start(app) {
         Ok(s) => s,
         Err(e) => return fail(format!("Server startet nicht: {e}")),
@@ -1031,7 +1533,7 @@ fn rpc_probe(args: &[String], layout: &Layout) -> i32 {
     if let Some(dir) = portfile.parent().filter(|d| !d.as_os_str().is_empty()) {
         let _ = std::fs::create_dir_all(dir);
     }
-    let info = serde_json::json!({"url": server.url, "pid": std::process::id()});
+    let info = serde_json::json!({"url": server.url, "uiPath": server.ui_path, "pid": std::process::id()});
     if let Err(e) = tell_core::fsutil::write_atomic(&portfile, info.to_string().as_bytes()) {
         return fail(format!("Portdatei nicht schreibbar: {e}"));
     }
@@ -1076,14 +1578,23 @@ pub fn main() -> i32 {
             }
         }
     }
-    if args.len() > 1 {
+    // `tell://video`: Videoaufnahme starten oder stoppen. Läuft Tell schon, übernimmt die laufende Instanz die Anfrage.
+    let video_link = args.len() == 2 && crate::clips::is_video_link(&args[1]);
+    if video_link {
+        let _ = std::fs::create_dir_all(&layout.home);
+        let _ = std::fs::write(crate::clips::video_request_path(&layout.home), b"");
+    }
+    if args.len() > 1 && !video_link {
         return cli(&args, &layout);
     }
 
     let restarted = std::env::var_os(RESTART_WAIT).is_some();
     wait_for_previous();
     if already_running(&layout.home) {
-        ui::activate_existing(&instance_id(&layout.home));
+        // Bei `tell://video` nimmt die laufende Instanz die Anfrage-Marke auf; ihr Fenster bleibt, wo es ist.
+        if !video_link {
+            ui::activate_existing(&instance_id(&layout.home));
+        }
         return 0;
     }
     let paths = Paths::new(&layout.home);
@@ -1099,16 +1610,23 @@ pub fn main() -> i32 {
     let config = Config::load(&paths.config());
     // offene Webhook-Zustellungen nach einem Neustart weiterführen (ohne Outbox ein einziger Dateizugriff)
     tell_core::webhooks::resume(&layout.home);
+    if crate::meetings::MeetingStore::new(&layout.home).recover_interrupted().is_err() {
+        log(&layout.home, "Meeting-Wiederherstellung unvollständig");
+    }
     let recovered_sessions = RecordingStore::new(paths.recordings()).recover().unwrap_or_default();
-    let pending = recovered_sessions.len();
     let startup_pending_ids: Vec<String> = recovered_sessions.iter().map(|p| p.id.clone()).collect();
     let recovered_ids: Vec<String> = recovered_sessions
         .iter()
-        .filter(|p| !p.quarantined && p.state == tell_core::recorder::SessionState::Recorded)
+        .filter(|p| p.auto_recover())
         .map(|p| p.id.clone())
         .collect();
     let key = Chord::parse(&config.string("trigger.primary")).map(|c| chord_label(c.tokens())).unwrap_or_default();
 
+    // Uploads eines früheren Laufs (Absturz, Abbruch) wegräumen, bevor der Server neue annimmt
+    let stale_imports = session::clean_imports(&layout.home);
+    if stale_imports > 0 {
+        log(&layout.home, &format!("{stale_imports} liegengebliebene Datei-Uploads entfernt"));
+    }
     let (jobs, job_rx) = channel();
     let slot: EngineSlot = Arc::default();
     let delivery_slot = slot.clone();
@@ -1117,7 +1635,11 @@ pub fn main() -> i32 {
     let live_ids: LiveIds = Arc::default();
     let delivery_live_ids = live_ids.clone();
     let hotkey_live_ids = live_ids.clone();
-    let (app, call_meetings) = build_app(&layout, &jobs, &slot, &live_ids);
+    let rescue: Arc<crate::rescue::RescueStore> = Arc::new(crate::rescue::RescueStore::new());
+    let delivery_rescue = rescue.clone();
+    let (app, call_meetings, model) = build_app(&layout, &jobs, &slot, &live_ids, &rescue);
+    // Video-Taste und `tell://video`
+    video_clip::spawn_trigger(layout.home.clone());
     // Aus dem Store öffnet jeder Start von Hand das Fenster, sonst sähe man nach dem Klick im Startmenü nur die Pille. Der
     // Windows-Autostart und der Neustart nach hängender Erkennung bleiben still.
     let open_on_start = !app.onboarding_done() || (!restarted && autostart::store_package() && !autostart::started_by_windows());
@@ -1128,32 +1650,49 @@ pub fn main() -> i32 {
     let menu_jobs = jobs.clone();
     let menu_layout = layout.clone();
     let start_layout = layout.clone();
+    // Tray wie Tell macOS (Einfügen, Einstellungen, Mikrofon, Video) und Knöpfe in der Pille
+    {
+        let (tray_layout, tray_jobs, tray_rescue) = (layout.clone(), jobs.clone(), rescue.clone());
+        ui::set_tray_handler(Arc::new(move |event| on_tray(event, &tray_layout, &tray_jobs, &tray_rescue)));
+        let pill_home = layout.home.clone();
+        ui::set_pill_action_handler(Arc::new(move |id| on_pill_action(&pill_home, id)));
+        let mic_home = layout.home.clone();
+        let _ = std::thread::Builder::new().name("tell-tray-mics".into()).spawn(move || loop {
+            refresh_tray_menu(&mic_home);
+            std::thread::sleep(Duration::from_secs(10));
+        });
+    }
     ui::run(
         instance_id(&layout.home),
-        server.url,
+        format!("{}{}", server.url, server.ui_path.trim_end_matches('/')),
         layout.home.clone(),
         open_on_start,
         format!("Tell: {key} halten und sprechen"),
         config.string("hud-anchor"),
-        Box::new(move |action| on_menu(action, &menu_layout, &menu_jobs)),
+        Arc::new(move |action| on_menu(action, &menu_layout, &menu_jobs)),
         move || {
-            ui::set_pending(pending);
-            let mut text = if pending > 0 {
-                format!("Tell läuft. {pending} Diktate sind noch offen (Infobereich → Offene Diktate nachholen).")
-            } else {
-                format!("Tell läuft. {key} halten und sprechen.")
-            };
+            ui::set_pending(startup_pending_ids.len());
             if conflicts > 0 {
-                text.push_str(&format!(" Beim Umzug lagen {conflicts} Dateien doppelt vor; die älteren liegen im Datenordner."));
+                ui::notify(&format!("Beim Umzug lagen {conflicts} Dateien doppelt vor; die älteren liegen im Datenordner."), false);
+            } else if let Some(text) = session::startup_notice(&key, &recovered_sessions) {
+                ui::notify(&text, false);
             }
-            ui::notify(&text, false);
             let l = start_layout.clone();
+            let model_downloading = !model.is_installed();
             std::thread::spawn(move || {
-                delivery_thread(job_rx, l, delivery_slot, delivery_gate, recovered_ids, startup_pending_ids, delivery_live_ids);
+                delivery_thread(job_rx, l, delivery_slot, delivery_gate, recovered_ids, startup_pending_ids, delivery_live_ids, delivery_rescue, model_downloading);
             });
+            let home = start_layout.home.clone();
+            let _ = std::thread::Builder::new().name("tell-paste-hotkey".into()).spawn(move || paste_hotkey_thread(home, rescue));
+            uia::warm_up();
             let l = start_layout.clone();
             std::thread::spawn(move || hotkey_thread(l, jobs, slot, gate, hotkey_live_ids));
             let _ = std::thread::Builder::new().name("tell-call-watch".into()).spawn(move || call_watch_thread(call_meetings));
+            // Erster Start ohne Modell (schlankes Paket): im Hintergrund laden, die Oberfläche zeigt den Fortschritt
+            if model_downloading {
+                log(&start_layout.home, "Sprachmodell fehlt, Download startet");
+                model.start();
+            }
             if start_layout.mode == Mode::Installed {
                 let home = start_layout.home.clone();
                 std::thread::spawn(move || update_thread(home));
@@ -1176,6 +1715,9 @@ struct RpcPlatform {
     live_ids: LiveIds,
 }
 impl crate::server::Platform for RpcPlatform {
+    fn add_cli_to_path(&self, dir: &Path) -> std::io::Result<bool> {
+        autostart::add_user_path(dir)
+    }
     fn status(&self) -> serde_json::Value {
         let mut value = ui::rpc_status();
         let (ready, loaded, engine_name, model_error, load_ms) = {
@@ -1212,12 +1754,22 @@ impl crate::server::Platform for RpcPlatform {
             .map(|_| ())
             .map_err(crate::server::RpcError::failed)
     }
+    fn insert_text(&self, text: &str, target: Option<isize>) -> Result<(), crate::server::RpcError> {
+        insert_into(&self.layout.home, text, target)
+    }
+    fn transcribe_file(&self, path: &Path, name: &str) -> crate::server::RpcResult {
+        if slot_engine(&self.slot).is_none() {
+            return Err(crate::server::RpcError(503, "Sprachmodell noch nicht bereit".into()));
+        }
+        self.jobs
+            .send(Job::TranscribeFile { path: path.to_path_buf(), name: name.to_string() })
+            .map_err(|_| crate::server::RpcError(503, "Tell startet gerade neu".into()))?;
+        Ok(serde_json::json!({"ok":true,"queued":true}))
+    }
     fn recover(&self) -> Result<(), crate::server::RpcError> {
-        ui::busy_started();
         // Laufende/eingereihte Live-IDs werden vom manuellen Catch-up ausgeschlossen.
         let exclude: Vec<String> = self.live_ids.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned().collect();
         self.jobs.send(Job::CatchUp { exclude }).map_err(|_| {
-            ui::busy_finished();
             crate::server::RpcError::failed("Wiederherstellung ist gerade nicht verfügbar.")
         })
     }
@@ -1352,8 +1904,11 @@ struct WinMeetingLauncher {
 impl crate::extensions::MeetingLauncher for WinMeetingLauncher {
     fn start(
         &self,
-        session: crate::meetings::MeetingSession,
+        mut session: crate::meetings::MeetingSession,
     ) -> Result<Box<dyn crate::extensions::ActiveMeetingHandle>, String> {
+        // Live-Transkript: die Sitzung holt sich die geladene Erkennung selbst.
+        let slot = self.slot.clone();
+        session.set_engine_provider(Arc::new(move || slot_engine(&slot)));
         let id = session.meeting().id.clone();
         let title = session.meeting().title.clone();
         let started = session.meeting().started;
@@ -1367,6 +1922,9 @@ impl crate::extensions::MeetingLauncher for WinMeetingLauncher {
             capture,
             slot: self.slot.clone(),
         }))
+    }
+    fn call_hint(&self, start: HintStart, notice: HintNotice) -> Option<Box<dyn CallHint>> {
+        MeetingHint::spawn(start, notice).map(|hint| Box::new(hint) as Box<dyn CallHint>)
     }
 }
 
@@ -1382,6 +1940,11 @@ impl crate::extensions::SyncRunner for WinSyncRunner {
             crate::sync::RelayClient::new(pairing, crate::sync::WinHttp).map_err(|e| e.to_string())?;
         crate::sync::sync_once(home, &relay).map_err(|e| e.to_string())
     }
+    fn clear_vault(&self, pairing: &crate::sync::SyncPairing) -> Result<usize, String> {
+        crate::sync::RelayClient::new(pairing, crate::sync::WinHttp)
+            .and_then(|relay| relay.clear_all())
+            .map_err(|e| e.to_string())
+    }
 }
 
 struct WinClipRuntime {
@@ -1389,20 +1952,48 @@ struct WinClipRuntime {
 }
 
 impl crate::extensions::ClipRuntime for WinClipRuntime {
-    fn capture(&self, mode: &str) -> Result<(String, Vec<u8>), String> {
-        let target = if mode == "window" {
-            crate::capture::CaptureTarget::ForegroundWindow
-        } else {
-            crate::capture::CaptureTarget::PrimaryScreen
+    fn shot_target(&self, mode: &str) -> Result<crate::extensions::ShotTarget, String> {
+        use crate::extensions::ShotTarget;
+        match mode {
+            // Das Fenster wird hier einmal festgelegt; geprüft und aufgenommen wird genau dieses
+            "window" => {
+                let h = unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow() } as isize;
+                (h != 0).then_some(ShotTarget::Window(h)).ok_or_else(|| "Kein Fenster vorne.".into())
+            }
+            "region" => crate::appshot::overlay::pick_region().map(|(x, y, w, h)| ShotTarget::Region(x, y, w, h)).ok_or_else(|| "Kein Bereich gewählt.".into()),
+            _ => Ok(ShotTarget::Screen),
+        }
+    }
+    fn shot_contexts(&self, target: &crate::extensions::ShotTarget) -> Vec<crate::appshot::ShotContext> {
+        let front = crate::appshot::foreground_context();
+        match target {
+            crate::extensions::ShotTarget::Window(h) => vec![crate::appshot::context(*h), front],
+            _ => vec![front],
+        }
+    }
+    fn capture(&self, target: &crate::extensions::ShotTarget) -> Result<(String, Vec<u8>), String> {
+        use crate::capture::CaptureTarget;
+        let target = match *target {
+            crate::extensions::ShotTarget::Window(h) => CaptureTarget::Window(h as _),
+            crate::extensions::ShotTarget::Region(x, y, w, h) => CaptureTarget::Region { x, y, w, h },
+            crate::extensions::ShotTarget::Screen => CaptureTarget::PrimaryScreen,
         };
         let shot = crate::capture::capture(target).map_err(|e| e.to_string())?;
         let png = shot.png().map_err(|e| e.to_string())?;
-        Ok((shot.window_title, png))
+        Ok((shot.window_title.clone(), png))
     }
-    fn copy_clip(&self, markdown: &str, _png_path: &Path) -> Result<(), String> {
-        os::WinOs
-            .write_clipboard(markdown, false, None)
-            .map(|_| ())
+    fn copy_clip(&self, markdown: &str, png_path: &Path) -> Result<(), String> {
+        // Bild und Markdown in einer Sitzung: ein Bild-Composer nimmt das Bild, ein Textfeld den Text
+        let png = std::fs::read(png_path).map_err(|e| format!("Bild nicht lesbar: {e}"))?;
+        let (w, h, rgba) = crate::clips::decode_png(&png).map_err(|e| format!("Bild nicht lesbar: {e}"))?;
+        let bgra = crate::appshot::Raster::new(w, h, rgba).ok_or("Bild nicht lesbar")?.to_bgra();
+        crate::capture::copy_image_and_text(w, h, &bgra, markdown).map_err(|e| e.to_string())
+    }
+    fn pick_region(&self) -> Option<(i32, i32, i32, i32)> {
+        crate::appshot::overlay::pick_region()
+    }
+    fn export_video(&self, src: &Path, dst: &Path, trim: Option<(f64, f64)>) -> Result<(), String> {
+        video_clip::export(src, dst, trim)
     }
     fn start_video(
         &self,

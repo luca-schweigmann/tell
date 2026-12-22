@@ -464,20 +464,8 @@ final class AppShotDrawOverlay {
         hiddenForCapture = initiallyHidden
         activeFrameBounds = frameBounds
         isActive = true
-        let belowHUD = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue - 1)
         for screen in headless ? [] : NSScreen.screens {
-            let p = DrawCanvasPanel(contentRect: screen.frame,
-                                    styleMask: [.borderless, .nonactivatingPanel],
-                                    backing: .buffered, defer: false)
-            p.level = belowHUD
-            p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
-            p.backgroundColor = Self.hitCatcherColor
-            p.isOpaque = false
-            p.hasShadow = false
-            p.ignoresMouseEvents = false
-            p.hidesOnDeactivate = false
-            p.canHide = false
-            p.isReleasedWhenClosed = false
+            let p = DrawCanvasPanel(frame: screen.frame)
             let view = DrawCanvasView(frame: NSRect(origin: .zero, size: screen.frame.size), owner: self, screenFrame: screen.frame)
             p.contentView = view
             p.setFrame(screen.frame, display: false)
@@ -663,7 +651,20 @@ final class AppShotDrawOverlay {
     }
 }
 
-private final class DrawCanvasPanel: NSPanel {
+final class DrawCanvasPanel: NSPanel {
+    convenience init(frame: NSRect) {
+        self.init(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue - 1)
+        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+        backgroundColor = AppShotDrawOverlay.hitCatcherColor
+        isOpaque = false
+        hasShadow = false
+        ignoresMouseEvents = false
+        hidesOnDeactivate = false
+        canHide = false
+        isReleasedWhenClosed = false
+    }
+
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
 }

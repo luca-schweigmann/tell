@@ -28,13 +28,16 @@ struct HEXMobileApp: App {
         SettingsSnapshotFixture.applyDefaults()
         TellBuild13Fixture.applyIfPresent(to: TellCompanionStore.shared)
         HexInbox.sweep()
+        DictationController.shared.sharingAtStart = { MobileSharing.read(TellCompanionStore.shared.agents.file) }
+        TellCompanionStore.shared.agents.resume()
         DictationController.shared.onDictationRecorded = { text, source, language, duration, entryID in
             return TellCompanionStore.shared.recordDictation(
                 id: entryID,
                 text: text,
                 source: source,
                 language: language,
-                durationSeconds: duration
+                durationSeconds: duration,
+                shareable: DictationController.shared.canShareCurrent
             )
         }
         // Wire TellMeetingRecorder synchronously so Lock-Screen StartMeetingIntent (Move 37 + Direct Move)
@@ -144,6 +147,7 @@ struct HEXMobileApp: App {
                         openedFromKeyboard = false
                         dictation.appMovedToBackground()
                     } else if phase == .active {
+                        companion.agents.resume()
                         // Ready audio before the history and meeting directory scans.
                         dictation.endStaleLiveActivities()
                         dictation.appBecameActive()

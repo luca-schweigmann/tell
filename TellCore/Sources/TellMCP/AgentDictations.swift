@@ -42,6 +42,10 @@ public enum AgentDictations {
         return r
     }
 
+    static func isPrivateMode(_ mode: String?) -> Bool {
+        ["incognito", "inkognito", "password", "passwordfield", "secure", "private"].contains(mode?.lowercased() ?? "")
+    }
+
     /// Geschützte Diktate: aus ausgeschlossenen Apps oder mit Kunde bzw. eigenem Lokal-Label in Rohtext, Text oder Korrektur.
     /// Eine Stelle für Agent-Verlauf (`search`) und Webhooks (`WebhookPermit`), damit beide nie auseinanderlaufen.
     struct ProtectionFilter: Sendable {
@@ -55,7 +59,7 @@ public enum AgentDictations {
         }
 
         func blocks(_ row: DictationHistory.Row) -> Bool {
-            blocks(app: row.app, variants: [row.raw, row.text, row.corrected])
+            AgentDictations.isPrivateMode(row.mode) || blocks(app: row.app, variants: [row.raw, row.text, row.corrected])
         }
 
         func blocks(app: String?, variants: [String?]) -> Bool {
@@ -83,6 +87,7 @@ public enum AgentDictations {
         let iso = ISO8601DateFormatter()
         var out: [[String: Any]] = []
         func consider(_ item: Candidate) {
+            if isPrivateMode(item.mode) { return }
             let id = AgentPrivacy.historyID(item.id, item.ts)
             let kind = gate.privacy.appShots[item.id] == item.ts || item.mode == "appshot" ? "appshot" : "dictation"
             guard item.ts.isFinite, range.contains(item.ts), gate.history(id, appShot: kind == "appshot"),

@@ -1,6 +1,6 @@
 //! One app-private PCM stream per meeting. The file length is the capture clock,
 //! including after a process death between two metadata writes.
-use super::{durable_write, now, AsrEngine, Capture, Result, Tell};
+use super::{durable_write, now, AsrEngine, Capture, Job, Result, Step, Tell};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use tell_core::{
     asr::{transcribe_long, MIN_DECODE_SAMPLES},
     fsutil::{ensure_private_dir, uuid_v4},
+    history::iso_utc,
     wav,
 };
 
@@ -82,6 +83,39 @@ pub enum Command {
     MeetingDelete {
         id: String,
     },
+    MeetingNotes {
+        id: String,
+    },
+    MeetingSetNotes {
+        id: String,
+        text: String,
+    },
+    MeetingSetParticipants {
+        id: String,
+        names: Vec<String>,
+    },
+    MeetingAddTask {
+        id: String,
+        text: String,
+    },
+    MeetingAddDecision {
+        id: String,
+        text: String,
+    },
+    MeetingEditItem {
+        id: String,
+        item: String,
+        text: String,
+    },
+    MeetingCheckTask {
+        id: String,
+        item: String,
+        done: bool,
+    },
+    MeetingRemoveItem {
+        id: String,
+        item: String,
+    },
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
@@ -135,6 +169,15 @@ impl Meeting {
         self.local_only || self.privacy_profile.is_local()
     }
 
+    /// Recorded here, finished, and in a profile that may leave the device.
+    fn shareable(&self) -> bool {
+        !self.protected()
+            && self.status == Status::Complete
+            && self.consent.is_some()
+            && self.imported_meta.is_none()
+            && !self.segments.is_empty()
+    }
+
     fn summary(&self) -> Value {
         json!({
             "id":self.id, "title":self.title, "started":self.started,
@@ -152,6 +195,124 @@ impl Meeting {
         detail["partial_text"] = json!(self.partial_text);
         detail
     }
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+struct Task {
+    id: String,
+    text: String,
+    done: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+struct Decision {
+    id: String,
+    text: String,
+}
+
+/// What people write around a meeting. It has its own file because a running
+/// recording, a transcription and a received sync version each rewrite the
+/// metadata as a whole. The sync never reads it, so it stays on this device.
+#[derive(Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields, default)]
+struct Notes {
+    text: String,
+    /// None shows the attendees that came with a synced meeting.
+    participants: Option<Vec<String>>,
+    tasks: Vec<Task>,
+    decisions: Vec<Decision>,
+}
+
+const MAX_NOTES: usize = 512_000;
+const MAX_ITEMS: usize = 1_000;
+
+fn item_text(text: &str) -> Result<String> {
+    let text = text.trim();
+    if text.is_empty() || text.len() > MAX_NOTES {
+        return Err("request");
+    }
+    Ok(text.into())
+}
+
+impl Notes {
+    fn edit(&mut self, item: &str, new: String) -> Result<()> {
+        let tasks = self.tasks.iter_mut().map(|t| (&t.id, &mut t.text));
+        let decisions = self.decisions.iter_mut().map(|d| (&d.id, &mut d.text));
+        let (_, text) = tasks
+            .chain(decisions)
+            .find(|(id, _)| *id == item)
+            .ok_or("changed")?;
+        *text = new;
+        Ok(())
+    }
+
+    fn check(&mut self, item: &str, done: bool) -> Result<()> {
+        let task = self.tasks.iter_mut().find(|t| t.id == item);
+        task.ok_or("changed")?.done = done;
+        Ok(())
+    }
+
+    fn remove(&mut self, item: &str) {
+        self.tasks.retain(|t| t.id != item);
+        self.decisions.retain(|d| d.id != item);
+    }
+
+    fn valid(&self) -> bool {
+        self.text.len() <= MAX_NOTES
+            && self.tasks.len() <= MAX_ITEMS
+            && self.decisions.len() <= MAX_ITEMS
+            && self
+                .participants
+                .as_ref()
+                .is_none_or(|p| p.len() <= MAX_ITEMS)
+    }
+}
+
+/// A person's name without any address: "Anna <anna@example.org>" is "Anna",
+/// a bare address is nobody.
+fn compact_name(raw: &str) -> Option<String> {
+    let mut plain = String::new();
+    let mut inside = false;
+    for c in raw.chars() {
+        match c {
+            '<' => inside = true,
+            '>' => {
+                inside = false;
+                plain.push(' ');
+            }
+            _ if !inside => plain.push(c),
+            _ => {}
+        }
+    }
+    let name = plain
+        .split_whitespace()
+        .filter(|word| !word.contains('@'))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let name = name.trim_matches(|c: char| c.is_whitespace() || "\"',;:".contains(c));
+    (!name.is_empty()).then(|| name.to_owned())
+}
+
+/// The people and notes a synced meeting brought along, read-only.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Imported {
+    attendees: Vec<ImportedPerson>,
+    notes: Vec<ImportedNote>,
+}
+
+#[derive(Deserialize)]
+struct ImportedPerson {
+    #[serde(default)]
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct ImportedNote {
+    #[serde(default)]
+    text: String,
 }
 
 pub(super) fn valid_id(id: &str) -> bool {
@@ -172,6 +333,37 @@ pub(super) fn valid_id(id: &str) -> bool {
         up.as_bytes(),
         [b'C', b'O', b'M', b'0'..=b'9'] | [b'L', b'P', b'T', b'0'..=b'9']
     )
+}
+
+/// What an agent may read about a meeting: the end of it and its transcript.
+pub(super) struct Shared {
+    pub completed: Value,
+    pub transcript: Value,
+}
+
+/// `None` unless the meeting is a finished standard meeting right now. Reads
+/// the profile and the separate lock file every time.
+pub(super) fn shared(home: &Path, id: &str) -> Option<Shared> {
+    let m = Store::new(home).read(id).ok()??;
+    if !m.shareable() {
+        return None;
+    }
+    let ms = |t: f64| (t * 1000.).round() as i64;
+    let segments: Vec<_> = m
+        .segments
+        .iter()
+        .map(|s| {
+            json!({"id":format!("s{:03}", s.index + 1), "start_ms":ms(s.start),
+                "end_ms":ms(s.end), "channel":"room", "text":s.text})
+        })
+        .collect();
+    Some(Shared {
+        completed: json!({
+            "title":m.title, "started_at":iso_utc(m.started),
+            "ended_at":iso_utc(m.started + m.duration_sec), "segment_count":segments.len()
+        }),
+        transcript: json!({"title":m.title, "segments":segments}),
+    })
 }
 
 pub(super) struct Store(PathBuf);
@@ -232,7 +424,10 @@ impl Store {
             }
             meeting.duration_sec = seconds(current);
             match file.try_lock() {
-                Ok(()) => meeting.status = Status::Interrupted,
+                Ok(()) => {
+                    let _ = file.unlock();
+                    meeting.status = Status::Interrupted;
+                }
                 Err(TryLockError::WouldBlock) => {}
                 Err(_) => return Err("storage"),
             }
@@ -275,6 +470,52 @@ impl Store {
         Ok(inventory)
     }
 
+    fn notes(&self, id: &str) -> Result<Notes> {
+        match fs::read(self.path(id, "notes")?) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| "storage"),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Notes::default()),
+            Err(_) => Err("storage"),
+        }
+    }
+
+    fn show_notes(&self, id: &str) -> Result<Value> {
+        let m = self.get(id)?;
+        let notes = self.notes(id)?;
+        // Another device's extra data must not keep a readable meeting closed.
+        let imported: Imported = m
+            .imported_meta
+            .and_then(|meta| serde_json::from_str(&meta).ok())
+            .unwrap_or_default();
+        let participants = notes.participants.unwrap_or_else(|| {
+            let people = imported.attendees.iter();
+            people.filter_map(|p| compact_name(&p.name)).collect()
+        });
+        let synced: Vec<_> = imported
+            .notes
+            .into_iter()
+            .map(|n| n.text)
+            .filter(|text| !text.trim().is_empty())
+            .collect();
+        Ok(json!({
+            "id":id, "text":notes.text, "participants":participants,
+            "tasks":notes.tasks, "decisions":notes.decisions, "synced_notes":synced
+        }))
+    }
+
+    fn edit_notes(&self, id: &str, edit: impl FnOnce(&mut Notes) -> Result<()>) -> Result<Value> {
+        self.get(id)?;
+        let mut notes = self.notes(id)?;
+        edit(&mut notes)?;
+        if !notes.valid() {
+            return Err("request");
+        }
+        durable_write(
+            &self.path(id, "notes")?,
+            &serde_json::to_vec(&notes).map_err(|_| "storage")?,
+        )?;
+        self.show_notes(id)
+    }
+
     fn audio(&self, id: &str, create: bool) -> Result<File> {
         let mut options = OpenOptions::new();
         #[cfg(unix)]
@@ -288,6 +529,20 @@ impl Store {
             .create_new(create)
             .open(self.path(id, "pcm")?)
             .map_err(|_| "storage")
+    }
+
+    /// Fails while a recorder or transcription owns the audio. Synced meetings
+    /// have none.
+    fn exclusive(&self, id: &str) -> Result<Option<AudioLock>> {
+        if !self.path(id, "pcm")?.try_exists().map_err(|_| "storage")? {
+            return Ok(None);
+        }
+        let file = self.audio(id, false)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(AudioLock(file))),
+            Err(TryLockError::WouldBlock) => Err("busy"),
+            Err(_) => Err("storage"),
+        }
     }
 
     fn start(
@@ -320,6 +575,7 @@ impl Store {
         };
         let file = self.audio(&m.id, true)?;
         file.try_lock().map_err(|_| "busy")?;
+        let file = AudioLock(file);
         file.sync_all().map_err(|_| "storage")?;
         self.save(&m)?;
         Ok(Session {
@@ -338,6 +594,7 @@ impl Store {
         }
         let file = self.audio(id, false)?;
         file.try_lock().map_err(|_| "busy")?;
+        let file = AudioLock(file);
         let samples = samples(&file)?;
         if meeting.decoded_samples > samples
             || samples < (meeting.duration_sec * RATE as f64).round() as u64
@@ -365,14 +622,18 @@ impl Store {
         m.partial_text = None;
         m.imported_meta = None;
         self.save(&m)?;
+        self.remove(&m.id, "notes")?;
         if remove_audio {
-            match fs::remove_file(self.path(&m.id, "pcm")?) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(_) => return Err("storage"),
-            }
+            self.remove(&m.id, "pcm")?;
         }
         Ok(())
+    }
+
+    fn remove(&self, id: &str, extension: &str) -> Result<()> {
+        match fs::remove_file(self.path(id, extension)?) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err("storage"),
+            _ => Ok(()),
+        }
     }
 }
 
@@ -409,10 +670,34 @@ fn quiet(samples: &[f32]) -> bool {
     })
 }
 
+/// Releases `flock` explicitly on drop so a concurrently forked child process
+/// (e.g. parallel test spawning a subprocess before `execve`) cannot keep the
+/// PCM file locked after `close(fd)`.
+struct AudioLock(File);
+
+impl std::ops::Deref for AudioLock {
+    type Target = File;
+    fn deref(&self) -> &File {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for AudioLock {
+    fn deref_mut(&mut self) -> &mut File {
+        &mut self.0
+    }
+}
+
+impl Drop for AudioLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 pub(super) struct Session {
     store: Store,
     meeting: Meeting,
-    file: File,
+    file: AudioLock,
     samples: u64,
     scratch: Vec<u8>,
 }
@@ -465,7 +750,7 @@ impl Session {
         Ok(())
     }
 
-    fn transcribe(&mut self, engine: &dyn AsrEngine) -> Result<Value> {
+    pub fn transcribe(&mut self, engine: &dyn AsrEngine) -> Result<Value> {
         let m = &mut self.meeting;
         while m.decoded_samples < self.samples {
             let start = m.decoded_samples;
@@ -528,14 +813,28 @@ impl Session {
 }
 
 impl Tell {
-    pub(super) fn meeting<'a>(
-        &mut self,
-        command: Command,
-        engine: impl FnOnce(&Path) -> Result<&'a dyn AsrEngine>,
-    ) -> Result<Value> {
+    pub(super) fn meeting(&mut self, command: Command) -> Result<Step> {
         use Command::*;
         let store = Store::new(&self.home);
-        match command {
+        let response = match command {
+            MeetingTranscribe { id } => {
+                if self.active.is_some() {
+                    return Err("busy");
+                }
+                let m = store.get(&id)?;
+                if m.status == Status::Complete {
+                    return Ok(Step::Done(m.detail()));
+                }
+                let mut session = store.acquire(&id)?;
+                session.set_status(Status::Stopped)?;
+                if session.samples < MIN_DECODE_SAMPLES as u64 {
+                    return Err("empty");
+                }
+                return Ok(Step::Transcribe(Job::Meeting(
+                    Box::new(session),
+                    self.home.clone(),
+                )));
+            }
             MeetingList {} => {
                 let meetings = store
                     .inventory()?
@@ -592,27 +891,54 @@ impl Tell {
                     _ => Err("session"),
                 }
             }
-            MeetingTranscribe { id } => {
-                if self.active.is_some() {
-                    return Err("busy");
-                }
-                let m = store.get(&id)?;
-                if m.status == Status::Complete {
-                    return Ok(m.detail());
-                }
-                let mut session = store.acquire(&id)?;
-                session.set_status(Status::Stopped)?;
-                if session.samples < MIN_DECODE_SAMPLES as u64 {
-                    return Err("empty");
-                }
-                session.transcribe(engine(&self.home.join("parakeet"))?)
-            }
             MeetingDelete { id } => {
                 let m = store.read(&id)?.ok_or("meeting")?;
+                // The next saved section would bring a deleted meeting back.
+                let _audio = store.exclusive(&id)?;
                 store.forget(m, true)?;
                 Ok(json!({}))
             }
-        }
+            MeetingNotes { id } => store.show_notes(&id),
+            MeetingSetNotes { id, text } => store.edit_notes(&id, |n| {
+                n.text = text;
+                Ok(())
+            }),
+            MeetingSetParticipants { id, names } => store.edit_notes(&id, |n| {
+                n.participants = Some(names.iter().filter_map(|p| compact_name(p)).collect());
+                Ok(())
+            }),
+            MeetingAddTask { id, text } => {
+                let text = item_text(&text)?;
+                store.edit_notes(&id, |n| {
+                    n.tasks.push(Task {
+                        id: uuid_v4(),
+                        text,
+                        done: false,
+                    });
+                    Ok(())
+                })
+            }
+            MeetingAddDecision { id, text } => {
+                let text = item_text(&text)?;
+                store.edit_notes(&id, |n| {
+                    n.decisions.push(Decision {
+                        id: uuid_v4(),
+                        text,
+                    });
+                    Ok(())
+                })
+            }
+            MeetingEditItem { id, item, text } => {
+                let text = item_text(&text)?;
+                store.edit_notes(&id, |n| n.edit(&item, text))
+            }
+            MeetingCheckTask { id, item, done } => store.edit_notes(&id, |n| n.check(&item, done)),
+            MeetingRemoveItem { id, item } => store.edit_notes(&id, |n| {
+                n.remove(&item);
+                Ok(())
+            }),
+        };
+        response.map(Step::Done)
     }
 
     fn take_meeting(&mut self, session: Session) -> Value {

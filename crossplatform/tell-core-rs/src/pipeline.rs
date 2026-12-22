@@ -1,7 +1,8 @@
 //! Nachbearbeitung wie in Tell macOS zusammengesetzt: `LocalPostprocess` (Aliase → Füllwörter → Schleifen → Kontext →
 //! Snapping) und danach die Snippet-Ersetzung auf dem fertigen Text (`DictationPipeline.swift`: erst Form, dann Auslöser →
-//! Text). Die Form je Ziel-App (Kontext-Chamäleon) und die Cursor-Anpassung gibt es auf Linux/Windows noch nicht.
+//! Text). Dazu Selbstkorrektur, Profil-Füllwörter und die Form je Ziel-App (Kontext-Chamäleon) über `FinishOptions`.
 
+use crate::context::{self, StyleProfile};
 use crate::glossary::GlossaryData;
 use crate::postprocess;
 use crate::snippets::{self, Hit, Snippet};
@@ -41,6 +42,8 @@ pub struct Finished {
     pub snapped: Vec<String>,
     pub loops: usize,
     pub snippet_hits: Vec<Hit>,
+    /// Text vor der Snippet-Ersetzung, nur wenn ein Snippet griff (für „Wörtlich“ im Verlauf)
+    pub literal: Option<String>,
 }
 
 pub fn finish(raw: &str, glossary: &GlossaryData, snippets: &[Snippet], screen_terms: &[String], fill: &dyn Fn(&str) -> String) -> Finished {
@@ -55,19 +58,39 @@ pub fn finish_with_style(
     fill: &dyn Fn(&str) -> String,
     style: PostprocessStyle,
 ) -> Finished {
-    match style {
-        PostprocessStyle::Raw => Finished { text: raw.trim().to_string(), snapped: Vec::new(), loops: 0, snippet_hits: Vec::new() },
+    finish_with(raw, glossary, snippets, screen_terms, fill, &FinishOptions { style, ..FinishOptions::default() })
+}
+
+/// Wie ein Diktat nachbearbeitet wird: Stil, Selbstkorrektur, Füllwörter des Profils und Form der Ziel-App
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FinishOptions {
+    pub style: PostprocessStyle,
+    /// „X, äh nein, Y“ auflösen (nur `Auto`)
+    pub self_correction: bool,
+    /// Form der Ziel-App (nicht bei `Raw`)
+    pub form: StyleProfile,
+    /// zusätzliche Füllwörter des Profils (nur `Auto`)
+    pub fillers: Vec<String>,
+}
+
+pub fn finish_with(raw: &str, glossary: &GlossaryData, snippets: &[Snippet], screen_terms: &[String], fill: &dyn Fn(&str) -> String, o: &FinishOptions) -> Finished {
+    let (text, snapped, loops) = match o.style {
+        PostprocessStyle::Raw => return Finished { text: raw.trim().to_string(), snapped: Vec::new(), loops: 0, snippet_hits: Vec::new(), literal: None },
         PostprocessStyle::Light => {
             let r = postprocess::run_light(raw, &glossary.terms, &glossary.aliases, screen_terms);
-            let e = snippets::expand(&r.text, snippets, fill);
-            Finished { text: e.text, snapped: r.snapped, loops: 0, snippet_hits: e.hits }
+            (r.text, r.snapped, 0)
         }
         PostprocessStyle::Auto => {
-            let r = postprocess::run(raw, &glossary.terms, &glossary.aliases, screen_terms);
-            let e = snippets::expand(&r.text, snippets, fill);
-            Finished { text: e.text, snapped: r.snapped, loops: r.loops, snippet_hits: e.hits }
+            let corrected = if o.self_correction { postprocess::self_correct(raw, &glossary.terms) } else { None };
+            let r = postprocess::run(corrected.as_deref().unwrap_or(raw), &glossary.terms, &glossary.aliases, screen_terms);
+            (postprocess::strip_words(&r.text, &o.fillers), r.snapped, r.loops)
         }
-    }
+    };
+    // Erst die Form, dann Auslöser → Text (`DictationPipeline.swift`): ein Snippet-Text bleibt, wie er ist
+    let formed = context::chameleon(&text, o.form);
+    let e = snippets::expand(&formed, snippets, fill);
+    let literal = (!e.hits.is_empty()).then_some(formed);
+    Finished { text: e.text, snapped, loops, snippet_hits: e.hits, literal }
 }
 
 #[cfg(test)]
@@ -95,5 +118,23 @@ mod tests {
 
         let verbatim = finish_with_style(raw, &glossary, &[], &[], &fill, PostprocessStyle::Raw);
         assert_eq!(verbatim.text, raw.trim(), "raw liefert Rohtext unverändert");
+    }
+
+    #[test]
+    fn options_add_self_correction_profile_fillers_and_app_form() {
+        let glossary = GlossaryData::default();
+        let fill = |s: &str| s.to_string();
+        let o = FinishOptions { style: PostprocessStyle::Auto, self_correction: true, form: StyleProfile::Chat, fillers: vec!["halt".into()] };
+        let f = finish_with("Wir treffen uns halt um 14 Uhr, äh nein, um 15 Uhr.", &glossary, &[], &[], &fill, &o);
+        assert_eq!(f.text, "Wir treffen uns um 15 Uhr");
+        let off = FinishOptions { self_correction: false, form: StyleProfile::Standard, ..o.clone() };
+        let f = finish_with("Um 14 Uhr, nein, um 15 Uhr.", &glossary, &[], &[], &fill, &off);
+        assert!(f.text.contains("14 Uhr"), "ohne Selbstkorrektur bleibt alles stehen: {}", f.text);
+        let raw = FinishOptions { style: PostprocessStyle::Raw, ..o };
+        assert_eq!(finish_with(" halt so. ", &glossary, &[], &[], &fill, &raw).text, "halt so.");
+        let sig = crate::snippets::Snippet { deleted: false, device: "d".into(), id: "s".into(), rev: 1, text: "Viele Grüße, Luca".into(), trigger: "meine Signatur".into(), updated: 1.0 };
+        let f = finish_with("Danke, meine Signatur", &glossary, &[sig], &[], &fill, &FinishOptions::default());
+        assert_eq!(f.text, "Danke, Viele Grüße, Luca");
+        assert_eq!(f.literal.as_deref(), Some("Danke, meine Signatur"), "„Wörtlich“ kennt den gesprochenen Text");
     }
 }

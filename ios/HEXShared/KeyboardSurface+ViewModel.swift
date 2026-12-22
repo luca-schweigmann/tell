@@ -459,6 +459,23 @@ final class KeyboardViewModel: ObservableObject {
     var onHexKeyAbandon: (() -> Void)?
     var onStopTap: (() -> Void)?
     var onCancelTap: (() -> Void)?
+    let cancelConfirmation = CancelConfirmation()
+
+    @discardableResult
+    func cancelTapped(now: TimeInterval = Date().timeIntervalSince1970) -> Bool {
+        if currentSnapshot.state == .recording, let start = currentSnapshot.recordingStartedAt,
+           !cancelConfirmation.shouldCancel(startedAt: start, now: now) {
+            return false
+        }
+        onCancelTap?()
+        return true
+    }
+
+    func stopTapped() {
+        cancelConfirmation.reset()
+        onStopTap?()
+    }
+
     /// Seconds left while the keyboard keeps the microphone open after a dictation
     /// (`KeyboardMicHold`), nil when it doesn't.
     @Published private(set) var micHoldSecondsLeft: Int?
@@ -647,6 +664,10 @@ final class KeyboardViewModel: ObservableObject {
         // A failure Hex wrote a while ago is over too (`KeyboardSnapshot.hasStaleMessage`).
         let newSnapshot = newSnapshot.droppingOrphanedJob(at: now).droppingStaleMessage(at: now)
         currentTimestamp = now
+        if newSnapshot.jobID != currentSnapshot.jobID
+            || newSnapshot.recordingStartedAt != currentSnapshot.recordingStartedAt {
+            cancelConfirmation.reset()
+        }
         currentSnapshot = newSnapshot
         liveLoudnessDB = newSnapshot.state == .recording ? newSnapshot.effectiveLoudnessDB : -62.0
 
@@ -719,6 +740,7 @@ final class KeyboardViewModel: ObservableObject {
     ) {
         let nextWarm = newFullAccess && snap.isAvailable(at: now)
         let nextStage = computeStagePhase(snapshot: snap, now: now, hasFullAccess: newFullAccess)
+        if nextStage != .recording { cancelConfirmation.reset() }
         let trimmedMsg = snap.message?.trimmingCharacters(in: .whitespacesAndNewlines)
         let nextMessage = (trimmedMsg?.isEmpty == false) ? trimmedMsg : nil
 

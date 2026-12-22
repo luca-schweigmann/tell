@@ -122,6 +122,7 @@ final class DictationController {
     private var lastKeyboardCommandID: String?
     private var lastHandledLaunchJobID: String?
     private(set) var modelState: ModelState = .required
+    let cancelConfirmation = CancelConfirmation()
     private(set) var capture: Capture = .idle
     private(set) var warmSession: Session = .cold
     /// „Tell bereit halten“ was started from Control Center / Action Button (`AudioRecordingIntent`):
@@ -223,6 +224,9 @@ final class DictationController {
     /// Returns whether the text is saved on disk; until it is, the recording stays. The last
     /// argument is the recording's Verlauf entry ID (`DictationRecordings.historyEntryID`): the
     /// same on the first save and on every retry, so a retry never makes a second entry.
+    @ObservationIgnored var sharingAtStart: (() -> MobileSharing)?
+    @ObservationIgnored private var initialSharing: MobileSharing?
+    @ObservationIgnored private(set) var canShareCurrent = false
     @ObservationIgnored var onDictationRecorded: (@MainActor (String, TellHistoryEntry.Source, String, TimeInterval, String) -> Bool)?
     /// Hooks bridging Warm Session & audio interruptions to `TellMeetingRecorder` (Move 37 pre-roll).
     @ObservationIgnored var onWarmSessionChanged: (@MainActor (Bool, Date?) -> Void)?
@@ -435,6 +439,7 @@ final class DictationController {
             turbo.cancel()
             pauseTurbo = nil
         }
+        cancelConfirmation.reset()
         capture = newCapture
         didTransitionPhase(from: oldPhase)
     }
@@ -602,10 +607,14 @@ final class DictationController {
 
     /// Picks up a language the keyboard switched to in the App Group: a pick in its language
     /// switch, or, on Automatic, the keyboard's own language switched on the space bar.
+    private var lastProfileID: UUID?
     func followDictationLanguageSetting() {
+        let profileID = MobileProfiles().active?.id
+        let changedProfile = profileID != lastProfileID
+        lastProfileID = profileID
         let stored = languageSettings.dictationLanguage
         let following = languageSettings.keyboardDictationLanguage()
-        guard stored != dictationLanguage || following != followedKeyboardLanguage else { return }
+        guard changedProfile || stored != dictationLanguage || following != followedKeyboardLanguage else { return }
         applyDictationLanguage(stored)
     }
 
@@ -674,6 +683,12 @@ final class DictationController {
         case .modelRequired, .preparingModel, .requestingPermission, .transcribing:
             break
         }
+    }
+
+    func cancelTapped() {
+        guard let session = capture.activeSession,
+              cancelConfirmation.shouldCancel(startedAt: session.startedAt, now: now()) else { return }
+        cancelCurrentJob()
     }
 
     /// Cancels the dictation on purpose (the keyboard's or the Action Button's cancel, an
@@ -1153,6 +1168,7 @@ final class DictationController {
             // be recovered.
             let captureURL: URL
             do {
+                initialSharing = sharingAtStart?()
                 captureURL = try recordings.makeURL(generation: captureGeneration)
                 do {
                     try recordings.begin(captureURL, startedAt: now(), keyboardJobID: keyboardJobID)
@@ -1437,6 +1453,8 @@ final class DictationController {
                         ? .recover : .settle
                 } else {
                     // The recording goes only once its text is saved in Verlauf.
+                    self.canShareCurrent = self.initialSharing?.locked == false && self.initialSharing == self.sharingAtStart?()
+                    defer { self.canShareCurrent = false }
                     let saved = self.onDictationRecorded?(
                         formatted,
                         keyboardJobID == nil ? .app : .keyboard,

@@ -10,7 +10,7 @@ fn main() {
     let out = std::path::PathBuf::from(std::env::args().nth(1).unwrap_or_else(|| "store".into()));
     let scene = PillScene {
         style: PillStyle::Compact,
-        content: PillContent::Recording { elapsed: 3.4, audio: AudioState::Live, fly: None },
+        content: PillContent::Recording { cancel_hint: false, elapsed: 3.4, audio: AudioState::Live, fly: None, locked: false },
         levels: sample_levels(),
         hovering: false,
     };

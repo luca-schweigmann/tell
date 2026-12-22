@@ -146,7 +146,7 @@ struct FrontApp: Sendable {
     }
 }
 
-/// AX-Element über Thread-Grenzen (AX-Aufrufe sind thread-sicher; das Element wird nur gelesen).
+/// Nur für Elemente fremder Prozesse. Eigene AppKit-Objekte bleiben auf dem MainActor.
 struct AXRef: @unchecked Sendable { let element: AXUIElement }
 
 /// Nur Accessibility-Lesen, kein UI: läuft auch abseits des Main-Threads (Diktat-Start zeigt die Pille vorher).
@@ -320,14 +320,23 @@ enum ContextCapture {
     @MainActor static func capture() -> DictationContext { captureWithElement().0 }
 
     @MainActor static func captureWithElement() -> (DictationContext, AXUIElement?) {
-        let (ctx, ref) = captureWithElement(app: FrontApp.current())
+        let app = FrontApp.current()
+        if app?.pid == getpid() { return (OwnWindows.capture(app: app), nil) }
+        let (ctx, ref) = captureExternal(app: app, deep: true, appShot: false)
         return (ctx, ref?.element)
     }
 
     /// Kontext + fokussiertes Element (fuer den AutoLearnWatcher). Element ist nil bei secure/ohne Fokus.
     /// `deep`: zusätzlich Fenstertitel und sichtbare Texte, auch bei leerem Eingabefeld.
     /// `appShot`: größeres AX-Budget (bis 6000 Zeichen, volle URL, Dateipfad/Repo) für T3-App-Shots.
-    static func captureWithElement(app: FrontApp?, deep: Bool = true, appShot: Bool = false) -> (DictationContext, AXRef?) {
+    static func captureWithElement(app: FrontApp?, deep: Bool = true, appShot: Bool = false, windowID: CGWindowID? = nil) async -> (DictationContext, AXRef?) {
+        let target: FrontApp?
+        if let app { target = app } else { target = await FrontApp.current() }
+        if target?.pid == getpid() { return (await OwnWindows.capture(app: target, windowID: windowID), nil) }
+        return captureExternal(app: target, deep: deep, appShot: appShot)
+    }
+
+    private static func captureExternal(app: FrontApp?, deep: Bool, appShot: Bool) -> (DictationContext, AXRef?) {
         var ctx = DictationContext(bundleID: app?.bundleID, appName: app?.name)
         guard AXIsProcessTrusted() else { return (ctx, nil) }
 
@@ -354,24 +363,276 @@ enum ContextCapture {
         return (ctx, AXRef(element: element))
     }
 
-    /// Frontmost normales Fenster (Layer 0) einer App für `screencapture -l <windowID>` samt globalen CG-Bounds.
-    static func frontWindowInfo(pid: pid_t?) -> (id: CGWindowID, bounds: CGRect)? {
-        guard let pid else { return nil }
+    /// Nur echte App-Fenster. Auch ein Panel auf Ebene 0 darf weder Foto noch AX-Ziel werden.
+    @MainActor static var ownWindowIDs: Set<CGWindowID> {
+        Set((NSApp?.windows ?? []).compactMap { w in
+            guard !(w is NSPanel), w.level == .normal, w.sharingType != .none,
+                  w.isVisible, !w.isMiniaturized, w.windowNumber > 0 else { return nil }
+            return CGWindowID(w.windowNumber)
+        })
+    }
+
+    /// Ein Treffer auf der gesamten Anwendung landet im Zeichenpanel. AppKit kann das
+    /// vorderste zugelassene Fenster direkt befragen, ohne das Panel auszublenden.
+    @MainActor enum OwnWindows {
+        private static func ordered() -> [NSWindow] {
+            let allowed = ownWindowIDs
+            return (NSWindow.windowNumbers(options: []) ?? []).compactMap { number in
+                guard allowed.contains(number.uint32Value) else { return nil }
+                return NSApp.window(withWindowNumber: number.intValue)
+            }
+        }
+
+        private static var focusedWindow: NSWindow? {
+            NSApp?.keyWindow ?? NSApp?.mainWindow ?? ordered().first
+        }
+
+        // Auch der gemeinsame Feldeditor eines NSSecureTextField ist nur ein NSTextView.
+        private static func protected(_ node: AnyObject) -> Bool {
+            if node is NSSecureTextField || node is NSSecureTextFieldCell ||
+                (node as? NSControl)?.cell.map(protected) == true ||
+                isSecure(role: node.accessibilityRole?()?.rawValue, subrole: node.accessibilitySubrole?()?.rawValue) {
+                return true
+            }
+            let secure = NSAccessibility.Attribute(rawValue: "AXSecure")
+            guard node.accessibilityAttributeNames?().contains(secure) == true else { return false }
+            return node.accessibilityAttributeValue?(secure) as? Bool != false
+        }
+
+        private static func targetWindow(_ id: CGWindowID?) -> NSWindow? {
+            guard let id else { return focusedWindow }
+            guard ownWindowIDs.contains(id) else { return nil }
+            return NSApp.window(withWindowNumber: Int(id))
+        }
+
+        private static func shotWindows(windowID: CGWindowID?, area: CGRect? = nil) -> [NSWindow] {
+            if let windowID {
+                guard let window = targetWindow(windowID) else { return [] }
+                return [window]
+            }
+            return ordered().filter { area?.intersects($0.frame) ?? true }
+        }
+
+        static func secureFocus(windowID: CGWindowID? = nil) -> Bool {
+            if isSecureInputBlockingTarget(pid: getpid()) { return true }
+            guard let window = targetWindow(windowID) else { return windowID != nil }
+            return protectedFocus(in: window)
+        }
+
+        private static func protectedFocus(in window: NSWindow) -> Bool {
+            guard let responder = window.firstResponder else { return false }
+            if protected(responder) { return true }
+            if let editor = responder as? NSTextView, let delegate = editor.delegate, protected(delegate) { return true }
+            var view = (responder as? NSView)?.superview
+            while let parent = view {
+                if protected(parent) { return true }
+                view = parent.superview
+            }
+            return false
+        }
+
+        static func capture(app: FrontApp?, windowID: CGWindowID? = nil) -> DictationContext {
+            var ctx = DictationContext(bundleID: app?.bundleID, appName: app?.name)
+            ctx.secure = secureFocus(windowID: windowID)
+            guard !ctx.secure, let window = targetWindow(windowID), window.windowNumber > 0,
+                  ownWindowIDs.contains(CGWindowID(window.windowNumber)) else { return ctx }
+            ctx.windowTitle = window.title
+            guard let editor = window.firstResponder as? NSTextView else { return ctx }
+            let text = editor.string as NSString, range = editor.selectedRange()
+            guard range.location <= text.length, range.length <= text.length - range.location else { return ctx }
+            ctx.singleLineField = editor.isFieldEditor
+            if range.length > 0, range.length <= selectionMax {
+                ctx.selectedText = text.substring(with: range)
+                ctx.selectionEditable = editor.isEditable
+            }
+            ctx.before = slice(text, max(0, range.location - beforeMax), range.location)
+            ctx.after = slice(text, NSMaxRange(range), min(text.length, NSMaxRange(range) + afterMax))
+            return ctx
+        }
+
+        // SwiftUI baut die Accessibility-Knoten erst auf Nachfrage auf. Nur das von
+        // NSApplication angebotene Attribut verwenden, keine systemweite AX-Abfrage.
+        private static func enableAccessibility() {
+            let enhanced = NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface")
+            guard let app = NSApp, app.accessibilityAttributeNames().contains(enhanced),
+                  app.accessibilityIsAttributeSettable(enhanced),
+                  app.accessibilityAttributeValue(enhanced) as? Bool != true else { return }
+            app.accessibilitySetValue(true, forAttribute: enhanced)
+        }
+
+        // Die Passwortprüfung aller AppKit-Views ist unabhängig vom Textbudget.
+        // SwiftUI-SecureField hat ein natives Eingabefeld im Hosting-View.
+        private static func containsProtectedView(_ root: NSView) -> Bool {
+            var stack = [root]
+            while let view = stack.popLast() {
+                if protected(view) { return true }
+                stack.append(contentsOf: view.subviews)
+            }
+            return false
+        }
+
+        static func walk(visible: CGRect?, wantsText: Bool, windowID: CGWindowID? = nil) async -> AppShotAX.Walk {
+            let height = NSScreen.screens.first?.frame.height ?? 0
+            let area = visible.map { CGRect(x: $0.minX, y: height - $0.maxY, width: $0.width, height: $0.height) }
+            let windows = shotWindows(windowID: windowID, area: area)
+            guard let first = windows.first, !isSecureInputBlockingTarget(pid: getpid()) else { return .init(secure: true) }
+            enableAccessibility()
+            let roots = windows.compactMap(\.contentView)
+            guard roots.count == windows.count else { return .init(secure: true) }
+            for (window, root) in zip(windows, roots) {
+                if protectedFocus(in: window) || containsProtectedView(root) { return .init(secure: true) }
+            }
+
+            var result = AppShotAX.Walk(pageTitle: first.title)
+            var seen = Set<String>()
+            var remaining = AppShotAX.maxChars
+            let limit = 2_000
+            for (window, root) in zip(windows, roots) {
+                let clip = area?.intersection(window.frame) ?? window.frame
+                var stack: [AnyObject] = [root], visited = Set<ObjectIdentifier>()
+                var budget: Duration = .milliseconds(100)
+                var start = ContinuousClock.now
+                while let node = stack.popLast() {
+                    if Task.isCancelled { return .init(secure: true) }
+                    let elapsed = start.duration(to: .now)
+                    guard visited.count < limit, elapsed < budget else { result.clipped = true; break }
+                    if elapsed >= .milliseconds(4) {
+                        budget -= elapsed
+                        await Task.yield()
+                        start = .now
+                        // Während der Pause kann sich auch ein anderes erfasstes Fenster ändern.
+                        let allowed = ownWindowIDs
+                        guard !Task.isCancelled, !isSecureInputBlockingTarget(pid: getpid()) else { return .init(secure: true) }
+                        for (target, content) in zip(windows, roots) {
+                            guard target.contentView === content, target.windowNumber > 0,
+                                  allowed.contains(CGWindowID(target.windowNumber)), !protectedFocus(in: target) else {
+                                return .init(secure: true)
+                            }
+                        }
+                    }
+                    guard visited.insert(ObjectIdentifier(node)).inserted else { continue }
+                    if protected(node) { return .init(secure: true) }
+                    if let children = node.accessibilityChildren?() {
+                        let room = limit - stack.count
+                        if children.count > room { result.clipped = true }
+                        for child in children.prefix(room).reversed() { stack.append(child as AnyObject) }
+                    }
+                    guard wantsText, remaining > 0, let frame = node.accessibilityFrame?(), frame.intersects(clip),
+                          node.accessibilityRole?() != nil else { continue }
+                    let value: Any? = node.accessibilityValue?()
+                    for raw in [node.accessibilityTitle?(), node.accessibilityLabel?(), value as? String] {
+                        guard let raw, !raw.isEmpty else { continue }
+                        let text = String(raw.prefix(remaining)).trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !text.isEmpty, seen.insert(text).inserted {
+                            result.text.append(text)
+                            remaining -= text.count
+                            if remaining == 0 { result.clipped = true; break }
+                        }
+                    }
+                }
+            }
+            return result
+        }
+
+        private struct Hit {
+            let role: String
+            let texts: [String]
+            let value: String?
+            let identifier: String?
+        }
+
+        private static func hit(at point: CGPoint, in windows: [NSWindow]) -> Hit? {
+            let p = NSPoint(x: point.x, y: (NSScreen.screens.first?.frame.height ?? 0) - point.y)
+            guard let window = windows.first(where: { $0.frame.contains(p) }),
+                  let element = window.accessibilityHitTest(p) as? NSObject,
+                  element !== window else { return nil }
+
+            // SwiftUI-Knoten implementieren die AX-Selektoren auch ohne NSAccessibilityProtocol.
+            // Vor jedem Textzugriff die ganze Kette bis genau zu diesem Fenster prüfen.
+            var ax: AnyObject = element
+            // AppKit trifft in einer SwiftUI-ScrollView mitunter nur den Container.
+            // Sein Kind am selben Bildschirm-Punkt muss dieselbe Elternprüfung bestehen.
+            if ax.accessibilityRole?() == .scrollArea, let children = ax.accessibilityChildren?(),
+               let child = children.prefix(128).first(where: { ($0 as AnyObject).accessibilityFrame?().contains(p) == true }) {
+                ax = child as AnyObject
+            }
+            var node = ax
+            for _ in 0..<32 {
+                if node === window { break }
+                guard !protected(node), let role = node.accessibilityRole?()?.rawValue, !role.isEmpty,
+                      let parent = node.accessibilityParent?() as? NSObject else { return nil }
+                node = parent
+            }
+            guard node === window, let role = ax.accessibilityRole?()?.rawValue else { return nil }
+            let raw: Any? = ax.accessibilityValue?()
+            let value = (raw as? String) ?? (raw as? NSNumber)?.stringValue
+            let texts = [ax.accessibilityTitle?(), value, ax.accessibilityLabel?()].compactMap { $0 }
+            return Hit(role: role, texts: texts, value: value, identifier: ax.accessibilityIdentifier?())
+        }
+
+        static func captureMouseTarget(_ target: MouseTarget, windowID: CGWindowID? = nil) -> MouseTarget? {
+            guard !isSecureInputBlockingTarget(pid: getpid()),
+                  let hit = hit(at: target.cgPoint, in: shotWindows(windowID: windowID)) else { return nil }
+            var result = target
+            result.role = hit.role
+            if let text = hit.texts.map({ normalizeWhitespace($0) }).first(where: { $0.count >= 2 }) {
+                result.label = DeepAppContext.scrubSecrets(String(text.prefix(120)))
+            }
+            if let value = hit.value, !value.isEmpty, value != result.label {
+                result.value = DeepAppContext.scrubSecrets(String(value.prefix(300)))
+            }
+            if let id = hit.identifier, !id.isEmpty, !id.hasPrefix("_NS:") { result.selector = id }
+            return result
+        }
+
+        static func captureTextsInRects(_ rects: [CGRect], maxPerRect: Int) -> [String] {
+            guard !isSecureInputBlockingTarget(pid: getpid()) else { return [] }
+            let deadline = ContinuousClock.now + .milliseconds(40)
+            enableAccessibility()
+            let windows = ordered()
+            var texts: [String] = [], seen = Set<String>()
+            for rect in rects {
+                for p in blurSamplePoints(rect, maxCount: maxPerRect) {
+                    guard ContinuousClock.now < deadline else { return [] }
+                    guard let hit = hit(at: p, in: windows) else { continue }
+                    for text in hit.texts {
+                        for variant in blurTextVariants(String(text.suffix(blurMaxValue))) where seen.insert(variant).inserted {
+                            texts.append(variant)
+                        }
+                    }
+                }
+            }
+            return ContinuousClock.now < deadline ? texts : []
+        }
+    }
+
+    private static func onScreenWindows() -> [[String: Any]] {
         let opts: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
-        guard let list = CGWindowListCopyWindowInfo(opts, kCGNullWindowID) as? [[String: Any]] else { return nil }
-        for w in list {
-            guard (w[kCGWindowOwnerPID as String] as? pid_t) == pid,
-                  (w[kCGWindowLayer as String] as? Int) == 0,
-                  let b = w[kCGWindowBounds as String] as? [String: CGFloat],
-                  let x = b["X"], let y = b["Y"], let width = b["Width"], let height = b["Height"],
-                  width >= 80, height >= 80,
-                  let num = w[kCGWindowNumber as String] as? UInt32 else { continue }
-            return (CGWindowID(num), CGRect(x: x, y: y, width: width, height: height))
+        return CGWindowListCopyWindowInfo(opts, kCGNullWindowID) as? [[String: Any]] ?? []
+    }
+
+    private static func regularWindow(_ w: [String: Any], ownWindows: Set<CGWindowID>) -> (pid: pid_t, id: CGWindowID, bounds: CGRect)? {
+        guard (w[kCGWindowLayer as String] as? Int) == 0,
+              let pid = w[kCGWindowOwnerPID as String] as? pid_t,
+              let id = w[kCGWindowNumber as String] as? CGWindowID,
+              pid != getpid() || ownWindows.contains(id),
+              let b = w[kCGWindowBounds as String] as? [String: CGFloat],
+              let x = b["X"], let y = b["Y"], let width = b["Width"], let height = b["Height"] else { return nil }
+        return (pid, id, CGRect(x: x, y: y, width: width, height: height))
+    }
+
+    @MainActor static func frontWindowInfo(pid: pid_t?) -> (id: CGWindowID, bounds: CGRect)? {
+        guard let pid else { return nil }
+        let own = ownWindowIDs
+        for row in onScreenWindows() {
+            guard let w = regularWindow(row, ownWindows: own), w.pid == pid,
+                  w.bounds.width >= 80, w.bounds.height >= 80 else { continue }
+            return (w.id, w.bounds)
         }
         return nil
     }
 
-    static func frontWindowID(pid: pid_t?) -> CGWindowID? { frontWindowInfo(pid: pid)?.id }
+    @MainActor static func frontWindowID(pid: pid_t?) -> CGWindowID? { frontWindowInfo(pid: pid)?.id }
 
     /// Konvertiert `NSEvent.mouseLocation` (unten links am Hauptbildschirm) in globale CoreGraphics-Koordinaten (oben links).
     @MainActor static func currentMouseCGPoint() -> CGPoint {
@@ -382,33 +643,25 @@ enum ContextCapture {
 
     /// Liest das UI-Element unter der Maus (`AXUIElementCopyElementAtPosition`) plus relative Position im Bezugsrahmen.
     /// Zielt direkt auf das echte Fenster unter `cgPoint` (ohne Tell-eigene Overlays/Pille) und nie auf Passwortfelder.
-    static func captureMouseTarget(cgPoint: CGPoint, referenceBounds: CGRect?, pid: pid_t? = nil) -> MouseTarget? {
-        guard AXIsProcessTrusted() else { return nil }
+    static func captureMouseTarget(cgPoint: CGPoint, referenceBounds: CGRect?, pid targetPID: pid_t, windowID: CGWindowID? = nil) async -> MouseTarget? {
         var relX: Int?
         var relY: Int?
         if let r = referenceBounds, r.width > 0, r.height > 0, r.contains(cgPoint) {
             relX = max(0, min(100, Int(((cgPoint.x - r.minX) / r.width * 100).rounded())))
             relY = max(0, min(100, Int(((cgPoint.y - r.minY) / r.height * 100).rounded())))
         }
-        let ownPID = getpid()
-        let targetPID = (pid != nil && pid != ownPID) ? pid : windowOwnerPID(at: cgPoint)
-        guard !isSecureInputBlockingTarget(pid: targetPID) else { return nil }
+        if targetPID == getpid() {
+            return await OwnWindows.captureMouseTarget(MouseTarget(cgPoint: cgPoint, relX: relX, relY: relY), windowID: windowID)
+        }
+        guard AXIsProcessTrusted(), !isSecureInputBlockingTarget(pid: targetPID) else { return nil }
         var hit: AXUIElement?
-        if let targetPID {
-            let appEl = AXUIElementCreateApplication(targetPID)
-            AXUIElementSetMessagingTimeout(appEl, timeout)
-            _ = AXUIElementCopyElementAtPosition(appEl, Float(cgPoint.x), Float(cgPoint.y), &hit)
-        }
-        if hit == nil {
-            let system = AXUIElementCreateSystemWide()
-            AXUIElementSetMessagingTimeout(system, timeout)
-            _ = AXUIElementCopyElementAtPosition(system, Float(cgPoint.x), Float(cgPoint.y), &hit)
-        }
+        guard let appEl = externalApplication(targetPID) else { return nil }
+        AXUIElementSetMessagingTimeout(appEl, timeout)
+        _ = AXUIElementCopyElementAtPosition(appEl, Float(cgPoint.x), Float(cgPoint.y), &hit)
         guard let el = hit else {
             return MouseTarget(cgPoint: cgPoint, relX: relX, relY: relY)
         }
-        var hitPID: pid_t = 0
-        if AXUIElementGetPid(el, &hitPID) == .success, hitPID == ownPID {
+        guard matchesProcess(el, pid: targetPID) else {
             return MouseTarget(cgPoint: cgPoint, relX: relX, relY: relY)
         }
         guard let attributes = field(el), !attributes.secure else { return nil }
@@ -465,30 +718,31 @@ enum ContextCapture {
         return out
     }
 
-    /// Fenster, das an diesem Punkt vorne liegt (ohne eigene Fenster): so trifft der AX-Hit-Test auch dann die App
-    /// darunter, wenn das Zeichen-Overlay noch offen ist.
-    static func windowOwnerPID(at point: CGPoint) -> pid_t? {
-        let opts: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
-        guard let list = CGWindowListCopyWindowInfo(opts, kCGNullWindowID) as? [[String: Any]] else { return nil }
-        for w in list {
-            guard (w[kCGWindowLayer as String] as? Int) == 0,
-                  let pid = w[kCGWindowOwnerPID as String] as? pid_t, pid != getpid(),
-                  let b = w[kCGWindowBounds as String] as? [String: CGFloat],
-                  let x = b["X"], let y = b["Y"], let width = b["Width"], let height = b["Height"],
-                  CGRect(x: x, y: y, width: width, height: height).contains(point) else { continue }
-            return pid
+    static func windowOwnerPID(at point: CGPoint) async -> pid_t? {
+        let own = await ownWindowIDs
+        return windowOwnerPID(at: point, in: onScreenWindows(), ownWindows: own)
+    }
+
+    static func windowOwnerPID(at point: CGPoint, in list: [[String: Any]], ownWindows: Set<CGWindowID>) -> pid_t? {
+        for row in list {
+            if let w = regularWindow(row, ownWindows: ownWindows), w.bounds.contains(point) { return w.pid }
         }
         return nil
+    }
+
+    private static func matchesProcess(_ element: AXUIElement, pid: pid_t) -> Bool {
+        var owner: pid_t = 0
+        return pid != getpid() && AXUIElementGetPid(element, &owner) == .success && owner == pid
     }
 
     /// Alle sichtbaren Texte unter den Rechtecken (nur lesend, abseits des Main-Threads aufrufen): 3×3-Hit-Test je
     /// Rechteck, von dort begrenzt in die Kinder, die das Rechteck berühren. Passwortfelder werden nie gelesen.
     /// `pid`: nur in dieser App testen (nötig, solange ein eigenes Fenster darüber liegt).
-    static func captureTextsInRects(_ rects: [CGRect], maxPerRect: Int = 9, pid: pid_t? = nil) -> [String] {
-        guard AXIsProcessTrusted(), !rects.isEmpty else { return [] }
-        let targetPID = pid ?? rects.first.flatMap { windowOwnerPID(at: CGPoint(x: $0.midX, y: $0.midY)) }
-        guard !isSecureInputBlockingTarget(pid: targetPID) else { return [] }
-        let root = pid.map(AXUIElementCreateApplication) ?? AXUIElementCreateSystemWide()
+    static func captureTextsInRects(_ rects: [CGRect], maxPerRect: Int = 9, pid: pid_t) async -> [String] {
+        guard !rects.isEmpty else { return [] }
+        if pid == getpid() { return await OwnWindows.captureTextsInRects(rects, maxPerRect: maxPerRect) }
+        guard !isSecureInputBlockingTarget(pid: pid) else { return [] }
+        guard AXIsProcessTrusted(), let root = externalApplication(pid) else { return [] }
         AXUIElementSetMessagingTimeout(root, timeout)
         let deadline = DispatchTime.now().uptimeNanoseconds + UInt64(blurBudget * 1_000_000_000)
         func expired() -> Bool { DispatchTime.now().uptimeNanoseconds >= deadline }
@@ -502,7 +756,7 @@ enum ContextCapture {
             for point in blurSamplePoints(rect, maxCount: maxPerRect) where !expired() {
                 var hit: AXUIElement?
                 guard AXUIElementCopyElementAtPosition(root, Float(point.x), Float(point.y), &hit) == .success, let el = hit,
-                      !queue.contains(where: { CFEqual($0, el) }) else { continue }
+                      matchesProcess(el, pid: pid), !queue.contains(where: { CFEqual($0, el) }) else { continue }
                 queue.append(el)
             }
             while head < queue.count, head < blurMaxNodes, !expired() {
@@ -637,7 +891,20 @@ enum ContextCapture {
         return secureNow(pid: app?.processIdentifier, bundleID: app?.bundleIdentifier)
     }
 
-    static func secureNow(pid: pid_t?, bundleID: String? = nil) -> Bool {
+    static func secureNow(pid: pid_t?, bundleID: String? = nil, windowID: CGWindowID? = nil) async -> Bool {
+        let front = pid == nil ? await FrontApp.current() : nil
+        let target = pid ?? front?.pid
+        if target == getpid() { return await OwnWindows.secureFocus(windowID: windowID) }
+        return secureExternal(pid: target, bundleID: bundleID ?? front?.bundleID)
+    }
+
+    @MainActor static func secureNow(pid: pid_t?, bundleID: String? = nil) -> Bool {
+        let target = pid ?? NSWorkspace.shared.frontmostApplication?.processIdentifier
+        if target == getpid() { return OwnWindows.secureFocus() }
+        return secureExternal(pid: target, bundleID: bundleID)
+    }
+
+    private static func secureExternal(pid: pid_t?, bundleID: String?) -> Bool {
         let resolvedBundle = bundleID ?? pid.flatMap { NSRunningApplication(processIdentifier: $0)?.bundleIdentifier }
         if let pid, let resolvedBundle, AXIsProcessTrusted() {
             enableAccessibilityIfNeeded(FrontApp(pid: pid, bundleID: resolvedBundle, name: nil, bundleURL: nil))
@@ -702,24 +969,25 @@ enum ContextCapture {
 
     // MARK: Fokus
 
+    // HIServices ruft für die eigene PID AppKit synchron auf dem aufrufenden Thread auf.
+    // Auch systemweiter Fokus und Hit-Test könnten nach einem App-Wechsel in Tell landen.
+    static func externalApplication(_ pid: pid_t) -> AXUIElement? {
+        guard pid > 0, pid != getpid() else { return nil }
+        return AXUIElementCreateApplication(pid)
+    }
+
     private static func focusedElement(pid: pid_t?) -> AXUIElement? {
-        let system = AXUIElementCreateSystemWide()
-        AXUIElementSetMessagingTimeout(system, timeout)
-        if let el = copyElement(system, kAXFocusedUIElementAttribute) {
-            if let pid {
-                var elPID: pid_t = 0
-                if AXUIElementGetPid(el, &elPID) == .success, elPID != pid, !isSecure(el) {
-                    let appEl = AXUIElementCreateApplication(pid)
-                    AXUIElementSetMessagingTimeout(appEl, timeout)
-                    if let appFocused = copyElement(appEl, kAXFocusedUIElementAttribute) { return appFocused }
-                }
-            }
-            return el
-        }
-        guard let pid else { return nil }
-        let appEl = AXUIElementCreateApplication(pid)
+        guard let pid, let appEl = externalApplication(pid) else { return nil }
         AXUIElementSetMessagingTimeout(appEl, timeout)
-        return copyElement(appEl, kAXFocusedUIElementAttribute)
+        guard let element = copyElement(appEl, kAXFocusedUIElementAttribute) else { return nil }
+        var owner: pid_t = 0
+        guard AXUIElementGetPid(element, &owner) == .success else { return nil }
+        return acceptsFocusedOwner(owner, hostPID: pid) ? element : nil
+    }
+
+    static func acceptsFocusedOwner(_ owner: pid_t, hostPID: pid_t) -> Bool {
+        // ViewBridge und ExtensionKit können den Fokus in einem Hilfsprozess halten.
+        hostPID > 0 && hostPID != getpid() && owner > 0 && owner != getpid()
     }
 
     /// Chromium/Electron bauen den AX-Baum erst nach diesem Flag auf. Einmal pro pid.
@@ -727,7 +995,7 @@ enum ContextCapture {
         let pid = app.pid
         let fresh = pidLock.withLock { enabledPids.insert(pid).inserted }
         guard fresh, isChromiumBased(app) else { return }
-        let el = AXUIElementCreateApplication(pid)
+        guard let el = externalApplication(pid) else { return }
         AXUIElementSetMessagingTimeout(el, timeout)
         let set = AXUIElementSetAttributeValue(el, "AXManualAccessibility" as CFString, kCFBooleanTrue)
         if set != .success {
@@ -838,8 +1106,7 @@ enum ContextCapture {
             return now >= deadline ? 0 : Float(deadline - now) / 1_000_000_000
         }
         var window = copyElement(element, kAXWindowAttribute)
-        if window == nil, let pid {
-            let appEl = AXUIElementCreateApplication(pid)
+        if window == nil, let pid, let appEl = externalApplication(pid) {
             AXUIElementSetMessagingTimeout(appEl, min(timeout, max(0.002, remaining())))
             window = copyElement(appEl, kAXFocusedWindowAttribute)
         }
@@ -869,7 +1136,7 @@ enum ContextCapture {
             let now = DispatchTime.now().uptimeNanoseconds
             return now >= deadline ? 0 : Float(deadline - now) / 1_000_000_000
         }
-        let appEl = AXUIElementCreateApplication(pid)
+        guard let appEl = externalApplication(pid) else { return }
         AXUIElementSetMessagingTimeout(appEl, min(timeout, max(0.005, remaining())))
         guard let window = copyElement(appEl, kAXFocusedWindowAttribute) else { return }
         readWindowMetadata(window, remaining: remaining, into: &ctx)

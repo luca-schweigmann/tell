@@ -192,6 +192,7 @@ final class MeetingsController: ObservableObject {
     private var stopSummary: Task<Void, Never>?
     static let stopSaveNotice = "Meeting nicht gesichert. Bitte erneut sichern."
     private var pendingTranscript: String?
+    var emitDeletion: (MeetingCleanup.Deletion) -> Void = { WebhookService.shared.emit(.deleted($0)) }
     var emitMeeting: (Meeting, WebhookEvent) -> Void = { WebhookService.shared.emitMeeting($0, event: $1) }
     /// „Enhance“: Apples On-Device-Modell, ohne Modell der deterministische Rückfall (Selftest: `ExtractiveEnricher`)
     var enricher: any NoteEnricher = FoundationModelsEnricher()
@@ -309,11 +310,13 @@ final class MeetingsController: ObservableObject {
 
     /// Löschen und nachträgliches Schützen über alle Ablagen, mit dauerhafter Nacharbeit (`MeetingCleanup`)
     var cleanup: MeetingCleanup {
-        MeetingCleanup(archive: archiveStore, database: meetingDatabase, shares: agentShares, audioRoot: Self.audioRoot)
+        MeetingCleanup(archive: archiveStore, database: meetingDatabase, shares: agentShares, audioRoot: Self.audioRoot,
+                       wholeArea: { AgentGate.load().agents.meetings == .on })
     }
 
     /// Übersicht ohne Meetings, deren Löschen noch nachgeholt wird (sie gelten als gelöscht)
     func reloadArchive() {
+        writebackRefresh?.cancel()
         exportAllowed = nil
         let gone = cleanup.pendingDeletes()
         archive = archiveStore.load().filter { !gone.contains($0.id) }
@@ -384,6 +387,10 @@ final class MeetingsController: ObservableObject {
         let held = (try? c.heldFromMirroring()) ?? Set(upserted)
         for id in upserted where id != busy && MeetingID.isSafe(id) && !held.contains(id) {
             guard let m = try? meetingDatabase.meeting(id), journalWriter.saveNow(m, archive: archiveStore) else { continue }
+            if m.endedAt != nil {
+                emitMeeting(m, .meetingCompleted)
+                if m.resultNotice?.phase == .ready { emitMeeting(m, .transcriptReady) }
+            }
             if meeting?.id == id, screen == .document, !finishing { open(m) }
         }
         reloadArchive()
@@ -472,6 +479,7 @@ final class MeetingsController: ObservableObject {
         if retranscribingMeetingID != m.id { cancelRetranscribe() }
         keepDraft()
         meeting = m
+        meeting?.markMetadataSaved()
         clearSummary()
         focusedSegment = nil
         followUp = nil
@@ -507,7 +515,7 @@ final class MeetingsController: ObservableObject {
         if let m = meeting, isFinished {
             if saveFailed || dirtySince != nil || inFlightSince != nil {
                 guard commit() else { holdUnsaved(Self.leaveUnsavedNotice); return }
-            } else if journalWriter.saveNow(m, archive: archiveStore) { mirror(m) }
+            } else if let saved = archiveStore.meeting(m.id) { mirror(saved) }
         }
         sweepExpiredVideos()
         reloadArchive()
@@ -550,6 +558,7 @@ final class MeetingsController: ObservableObject {
         // ein laufender Hintergrund-Write ist danach fertig, jeder spätere für diese ID verworfen (nie wiederbelebt)
         journalWriter.fence(m.id)
         let o = journalWriter.exclusive { cleanup.delete(m.id, exportFolder: knownExportFolder) }
+        if let proof = o.deletion { emitDeletion(proof) }
         if o.standardChanged { onSyncableChange() }
         reloadArchive()
         guard o.ok else {
@@ -597,10 +606,48 @@ final class MeetingsController: ObservableObject {
     /// Teilnehmer aus dem Kalender (Empfänger des Follow-ups)
     func setAttendees(_ a: [Attendee], calendarTitle: String? = nil) {
         guard var m = meeting else { return }
-        m.attendees = [m.owner] + a.filter { $0.name != m.owner.name }
+        m.attendees = [m.owner] + a.filter { $0 != m.owner }
         if let calendarTitle { m.calendarEventTitle = calendarTitle }
         meeting = m
         if isRecording || isFinished { markDirty() }
+    }
+
+    private var writebackRefresh: Task<Void, Never>?
+
+    func refreshWriteback() {
+        writebackRefresh?.cancel()
+        let cleanup = cleanup
+        writebackRefresh = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+            let ticket = self?.journalTicket
+            let loaded = await Task.detached(priority: .utility) {
+                let gone = cleanup.pendingDeletes()
+                return cleanup.archive.load().filter { !gone.contains($0.id) }
+            }.value
+            guard !Task.isCancelled, let self else { return }
+            guard ticket == journalTicket else {
+                refreshWriteback()
+                return
+            }
+            exportAllowed = nil
+            archive = loaded
+            guard isFinished, var current = meeting,
+                  let saved = loaded.first(where: { $0.id == current.id }),
+                  current.profile == saved.profile, saved.agentRevision != nil,
+                  current.agentRevision != saved.agentRevision else { return }
+            current.adoptWriteback(from: saved)
+            meeting = current
+        }
+    }
+
+    func setOrganization(folders: String, tags: String) {
+        guard isFinished, var m = meeting else { return }
+        m.folders = folders.components(separatedBy: ",")
+        m.tags = tags.components(separatedBy: ",")
+        guard m.folders != meeting?.folders || m.tags != meeting?.tags else { return }
+        meeting = m
+        markDirty()
+        if commit() { emitMeeting(m, .meetingUpdated) }
     }
 
     func setTitle(_ t: String) {
@@ -862,7 +909,10 @@ final class MeetingsController: ObservableObject {
             }
         }
         if draft?.meeting.id == meeting?.id { draft = nil }
-        if let started = meeting { emitMeeting(started, .meetingStarted) }
+        if let started = meeting {
+            emitMeeting(started, .meetingCreated)
+            emitMeeting(started, .meetingStarted)
+        }
         return true
     }
 
@@ -875,7 +925,9 @@ final class MeetingsController: ObservableObject {
         newMeeting()
         if let event {
             meeting?.title = event.title
-            setAttendees(event.attendees.map { Attendee(name: $0) }, calendarTitle: event.title)
+            setAttendees(event.participants, calendarTitle: event.title)
+            meeting?.calendarEventId = event.id
+            meeting?.recurringSeriesId = event.recurringSeriesId
         }
         mode = .memoryOnlyTranscript
         start()
@@ -951,8 +1003,10 @@ final class MeetingsController: ObservableObject {
         guard isRecording, var m = meeting else { return }
         let meetingID = m.id
         let generation = recognitionGeneration
+        let activity = archiveStore.processingLease(meetingID)
+        defer { activity?.finish() }
         finishing = true
-        processingStage = "Schritt 1 von 2 · Audio sichern"
+        processingStage = "Schritt 1 von 2: Audio sichern"
         defer { processingStage = nil }
         session.userStopped()
         let running = pump
@@ -964,7 +1018,7 @@ final class MeetingsController: ObservableObject {
         await finishVideo(reason: nil)
         guard generation == recognitionGeneration else { return }
         guard meeting?.id == meetingID else { finishing = false; return }
-        processingStage = "Schritt 2 von 2 · Transkript ergänzen"
+        processingStage = "Schritt 2 von 2: Transkript ergänzen"
         await finishRecognition(after: running, limit: drainLimit ?? stopRecognitionLimit, meetingID: meetingID, generation: generation)
         guard generation == recognitionGeneration else { return }
         guard meeting?.id == meetingID else { finishing = false; return }
@@ -1198,6 +1252,11 @@ final class MeetingsController: ObservableObject {
         journalTicket += 1
         let ok = journalWriter.saveNow(m, archive: archiveStore)
         if ok {
+            if isFinished, let saved = archiveStore.meeting(m.id) {
+                m.adoptWriteback(from: saved)
+                m.markMetadataSaved()
+                meeting = m
+            }
             savedThrough = max(savedThrough ?? 0, through)
             dirtySince = nil
             inFlightSince = nil
@@ -1789,6 +1848,8 @@ final class MeetingsController: ObservableObject {
             return nil
         }
         problem = nil
+        let activity = archiveStore.processingLease(m.id)
+        defer { activity?.finish() }
         retranscribingMeetingID = m.id
         retranscribeProgress = 0
         let task = Task { [weak self] () -> Int? in await self?.runRetranscribe(m) }

@@ -379,6 +379,50 @@ extension PageHeader where Subtitle == Text? {
     }
 }
 
+struct TellScrollEdges: Equatable {
+    var top: CGFloat = 0
+    var bottom: CGFloat = 0
+
+    nonisolated init(viewport: CGRect = .zero, height: CGFloat = 0) {
+        top = min(18, max(0, viewport.minY))
+        bottom = min(18, max(0, height - viewport.maxY))
+    }
+}
+
+/// Die Maske lässt den jeweiligen Fensterhintergrund durchscheinen.
+struct TellScrollFade: ViewModifier {
+    let edges: TellScrollEdges
+
+    func body(content: Content) -> some View {
+        content.mask {
+            VStack(spacing: 0) {
+                LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: .bottom)
+                    .frame(height: edges.top)
+                Color.black
+                LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom)
+                    .frame(height: edges.bottom)
+            }
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+        }
+    }
+}
+
+struct TellScrollView<Content: View>: View {
+    @ViewBuilder var content: Content
+    @State private var edges = TellScrollEdges()
+
+    var body: some View {
+        ScrollView {
+            content.onGeometryChange(for: TellScrollEdges.self) { geometry in
+                guard let viewport = geometry.bounds(of: .scrollView(axis: .vertical)) else { return TellScrollEdges() }
+                return TellScrollEdges(viewport: viewport, height: geometry.size.height)
+            } action: { edges = $0 }
+        }
+        .modifier(TellScrollFade(edges: edges))
+    }
+}
+
 /// Seite einer Einstellung: fester Kopf, darunter ruhig scrollende Abschnitte (max. 640 pt breit, mittig).
 struct TellPage<Content: View>: View {
     let title: String
@@ -393,14 +437,16 @@ struct TellPage<Content: View>: View {
             if !inSettingsWindow {
                 PageHeader(title: title, subtitle: subtitle) { EmptyView() }
             }
-            ScrollView {
+            TellScrollView {
                 VStack(alignment: .leading, spacing: 18) { content }
                     .frame(maxWidth: DS.contentMaxWidth, alignment: .leading)
                     .padding(.horizontal, DS.pageHorizontal)
-                    .padding(.top, inSettingsWindow ? 20 : 2)
+                    .padding(.top, inSettingsWindow ? 0 : 2)
                     .padding(.bottom, 20)
                     .frame(maxWidth: .infinity)
             }
+            // Abstand außen halten, damit macOS die Scrollfläche nicht unter die gläserne Toolbar verlängert.
+            .padding(.top, inSettingsWindow ? 20 : 0)
         }
     }
 }
@@ -490,10 +536,26 @@ enum ExcludedApps {
     static let known = ["com.1password.1password": "1Password", "com.apple.passwords": "Passwörter",
                         "com.bitwarden.desktop": "Bitwarden", "org.keepassxc.keepassxc": "KeePassXC"]
 
+    @Observable fileprivate final class Names {
+        var values: [String: String] = [:]
+    }
+    private static let names = Names()
+
     static func name(for bundleID: String) -> String {
-        if let n = known[bundleID.lowercased()] { return n }
-        if NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) != nil, let n = AppNames.name(for: bundleID) { return n }
-        return bundleID
+        known[bundleID.lowercased()] ?? AppNames.systemNames[bundleID.lowercased()] ?? names.values[bundleID] ?? bundleID
+    }
+
+    static func resolve(_ ids: [String]) async {
+        let missing = Set(ids.filter { known[$0.lowercased()] == nil && AppNames.systemNames[$0.lowercased()] == nil && names.values[$0] == nil })
+        guard !missing.isEmpty else { return }
+        let resolved = await Task.detached(priority: .utility) {
+            Dictionary(uniqueKeysWithValues: missing.map { id in
+                let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id)
+                let name = url.map { FileManager.default.displayName(atPath: $0.path).replacingOccurrences(of: ".app", with: "") }
+                return (id, name ?? id)
+            })
+        }.value
+        names.values.merge(resolved) { _, new in new }
     }
 
     /// Neue Bundle-IDs anhängen, ohne Dopplungen (Groß/Klein egal), leere fallen weg.
@@ -506,11 +568,12 @@ enum ExcludedApps {
     }
 
     /// Bundle-IDs der gewählten Programme (nur auf Klick, nie im Selftest)
-    static func pick() -> [String] {
+    static func pick(title: String = "App ausnehmen", prompt: String = "Ausnehmen",
+                     message: String = "Diktate in diesen Apps werden nicht gespeichert.") -> [String] {
         let panel = NSOpenPanel()
-        panel.title = "App ausnehmen"
-        panel.prompt = "Ausnehmen"
-        panel.message = "Diktate in diesen Apps werden nicht gespeichert."
+        panel.title = title
+        panel.prompt = prompt
+        panel.message = message
         panel.allowedContentTypes = [.application]
         panel.allowsMultipleSelection = true
         panel.canChooseDirectories = false
@@ -534,15 +597,15 @@ struct DeviceSyncRow: View {
 
     private var subtitle: String? {
         if failed || sync.deviceOnly { return sync.statusLine }
-        if sync.isEnabled { return DeviceSync.lastSyncedText(sync.lastSync) }
+        if sync.pairedForDisplay { return DeviceSync.lastSyncedText(sync.lastSync) }
         return nil
     }
 
     var body: some View {
         TellRow(title: Self.title, subtitle: subtitle, subtitleColor: failed ? DS.warning : DS.detail) {
-            Button(sync.isEnabled ? "Verwalten …" : "Einrichten …", action: onManage)
+            Button(sync.pairedForDisplay ? "Verwalten …" : "Einrichten …", action: onManage)
                 .buttonStyle(TellSecondaryButtonStyle())
-                .accessibilityLabel("\(Self.title) \(sync.isEnabled ? "verwalten" : "einrichten")")
+                .accessibilityLabel("\(Self.title) \(sync.pairedForDisplay ? "verwalten" : "einrichten")")
         }
     }
 }
@@ -574,6 +637,7 @@ struct ExcludedAppsSection: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(DS.rowInset)
         }
+        .task(id: settings.excludedApps) { await ExcludedApps.resolve(settings.excludedApps) }
     }
 }
 
@@ -972,14 +1036,15 @@ struct IconButton: View {
 
 /// „Beim Anmelden starten“ über SMAppService (Status live, Fehler klar).
 struct LaunchAtLoginRow: View {
-    @State private var status: SMAppService.Status = SMAppService.mainApp.status
+    let surface: SettingsSurface
+    private var status: SMAppService.Status? { surface.login }
     @State private var error: String?
 
     var body: some View {
         ToggleRow(title: "Beim Anmelden starten",
                   subtitle: status == .requiresApproval ? "Wartet auf Freigabe in den Anmeldeobjekten." : error,
                   isOn: Binding(get: { status == .enabled || status == .requiresApproval }, set: set))
-        .onAppear { status = SMAppService.mainApp.status }
+        .disabled(status == nil)
         if status == .requiresApproval {
             TellDivider()
             TellRow(title: "Anmeldeobjekte") {
@@ -996,7 +1061,7 @@ struct LaunchAtLoginRow: View {
         } catch {
             self.error = "Ging nicht: \(error.localizedDescription)"
         }
-        status = SMAppService.mainApp.status
+        surface.refreshLogin()
     }
 }
 

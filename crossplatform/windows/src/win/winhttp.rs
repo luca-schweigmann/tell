@@ -178,3 +178,150 @@ unsafe fn query_number(request: &Handle, which: u32) -> Option<u32> {
     let ok = unsafe { WinHttpQueryHeaders(request.0, which | WINHTTP_QUERY_FLAG_NUMBER, null(), (&mut value as *mut u32).cast(), &mut len, null_mut()) };
     (ok != 0).then_some(value)
 }
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Sprachmodell beim ersten Start: `model_download::Transport` über WinHTTP
+
+/// Zeitgrenze je Verbindungsaufbau, Senden und Empfangsschritt beim Modell-Download
+const MODEL_TIMEOUT_MS: i32 = 20_000;
+
+/// Lädt Modelldateien über WinHTTP: Windows-Proxy (automatische Erkennung, PAC, NTLM/Kerberos-Anmeldung am Proxy),
+/// Windows-Zertifikatsspeicher, `Range` für die Fortsetzung. Der Körper streamt Stück für Stück aus WinHTTP und liegt
+/// nie ganz im Speicher. Release-Builds laden nur über `https`; `http` gibt es nur in Prüfbauten (`test-model-feed`).
+/// Weiterleitungen nie von `https` auf `http`.
+pub struct WinHttpModelTransport;
+
+/// Die drei WinHTTP-Handles einer laufenden Antwort; `request` zuerst schließen
+struct ModelBody {
+    request: Handle,
+    _connection: Handle,
+    _session: Handle,
+}
+
+// SAFETY: WinHTTP-Handles im synchronen Modus dürfen von einem anderen Thread benutzt werden; `ModelBody` gehört immer
+// genau einem Leser.
+unsafe impl Send for ModelBody {}
+
+impl std::io::Read for ModelBody {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let want = buf.len().min(CHUNK) as u32;
+        let mut read = 0u32;
+        // SAFETY: `buf` lebt über den Aufruf und fasst `want` Bytes; `read` wird vom Aufruf gesetzt.
+        if unsafe { WinHttpReadData(self.request.0, buf.as_mut_ptr().cast(), want, &mut read) } == 0 {
+            let code = std::io::Error::last_os_error().raw_os_error().unwrap_or(0) as u32;
+            let kind = if code == ERROR_WINHTTP_TIMEOUT { std::io::ErrorKind::TimedOut } else { std::io::ErrorKind::ConnectionAborted };
+            return Err(std::io::Error::new(kind, crate::model_download::winhttp_fail_reason(code).message()));
+        }
+        Ok(read as usize)
+    }
+}
+
+/// `FailReason` zum letzten WinHTTP-Fehler des Threads (sofort nach dem fehlgeschlagenen Aufruf lesen)
+fn model_error() -> crate::model_download::FailReason {
+    crate::model_download::winhttp_fail_reason(std::io::Error::last_os_error().raw_os_error().unwrap_or(0) as u32)
+}
+
+fn model_handle(p: *mut c_void) -> Result<Handle, crate::model_download::FailReason> {
+    if p.is_null() {
+        Err(model_error())
+    } else {
+        Ok(Handle(p))
+    }
+}
+
+/// Größter Textwert eines Antwortkopfs, den [`query_text`] nachlädt (in Bytes)
+const MAX_HEADER_TEXT_BYTES: u32 = 16 * 1024;
+
+/// Textwert eines Antwortkopfs (z. B. `Content-Range`); `None`, wenn er fehlt oder größer als 16 KiB ist
+unsafe fn query_text(request: &Handle, which: u32) -> Option<String> {
+    let mut buf = vec![0u16; 256];
+    loop {
+        let mut len = (buf.len() * 2) as u32;
+        // SAFETY: `buf` und `len` leben über den Aufruf; `len` nennt die Puffergröße in Bytes.
+        let ok = unsafe { WinHttpQueryHeaders(request.0, which, null(), buf.as_mut_ptr().cast(), &mut len, null_mut()) };
+        if ok != 0 {
+            let text = &buf[..(len as usize / 2).min(buf.len())];
+            let end = text.iter().rposition(|&c| c != 0).map_or(0, |i| i + 1);
+            return Some(String::from_utf16_lossy(&text[..end]));
+        }
+        // Zu kleiner Puffer: WinHTTP nennt in `len` die nötige Größe in Bytes (mit Nullzeichen)
+        let code = std::io::Error::last_os_error().raw_os_error().unwrap_or(0) as u32;
+        if code != windows_sys::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER || len > MAX_HEADER_TEXT_BYTES || (len as usize) <= buf.len() * 2 {
+            return None;
+        }
+        buf = vec![0u16; (len as usize).div_ceil(2) + 1];
+    }
+}
+
+impl crate::model_download::Transport for WinHttpModelTransport {
+    fn get(&self, url: &str, offset: u64) -> Result<crate::model_download::Response, crate::model_download::FailReason> {
+        use crate::model_download::{content_range_start, FailReason, Response};
+        let u = url::Url::parse(url).map_err(|e| FailReason::Unsupported(format!("{url}: {e}")))?;
+        let secure = match u.scheme() {
+            "https" => true,
+            "http" if cfg!(any(test, feature = "test-model-feed")) => false,
+            other => return Err(FailReason::Unsupported(format!("{other}:// (nur https)"))),
+        };
+        // WinHttpConnect erwartet IPv6-Adressen ohne die eckigen Klammern der URL
+        let host = u.host_str().map(|h| h.trim_start_matches('[').trim_end_matches(']')).filter(|h| !h.is_empty());
+        let host = host.ok_or_else(|| FailReason::Unsupported("Adresse ohne Host".into()))?.to_string();
+        let port = u.port_or_known_default().unwrap_or(if secure { 443 } else { 80 });
+        let path = match u.query() {
+            Some(q) => format!("{}?{q}", u.path()),
+            None => u.path().to_string(),
+        };
+        // SAFETY: alle Zeiger zeigen auf lebende, nullterminierte Puffer; Handles schließen sich beim Verlassen selbst.
+        unsafe {
+            let session = model_handle(WinHttpOpen(wide("Tell Model Downloader").as_ptr(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, null(), null(), 0))?;
+            if WinHttpSetTimeouts(session.0, MODEL_TIMEOUT_MS, MODEL_TIMEOUT_MS, MODEL_TIMEOUT_MS, MODEL_TIMEOUT_MS) == 0 {
+                return Err(model_error());
+            }
+            let connection = model_handle(WinHttpConnect(session.0, wide(&host).as_ptr(), port, 0))?;
+            let flags = if secure { WINHTTP_FLAG_SECURE } else { 0 };
+            let request = model_handle(WinHttpOpenRequest(connection.0, wide("GET").as_ptr(), wide(&path).as_ptr(), null(), null(), null(), flags))?;
+            let policy = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
+            if WinHttpSetOption(request.0, WINHTTP_OPTION_REDIRECT_POLICY, (&policy as *const u32).cast(), 4) == 0 {
+                return Err(model_error());
+            }
+            // Nullterminiert wie alle anderen Puffer; die Länge zählt das Nullzeichen nicht mit
+            let headers: Option<Vec<u16>> = (offset > 0).then(|| wide(&format!("Range: bytes={offset}-\r\n")));
+            let (headers_ptr, headers_len) = match &headers {
+                Some(h) => (h.as_ptr(), (h.len() - 1) as u32),
+                None => (null(), 0),
+            };
+            let mut proxy_login_tried = false;
+            let status = loop {
+                if WinHttpSendRequest(request.0, headers_ptr, headers_len, null(), 0, 0, 0) == 0 || WinHttpReceiveResponse(request.0, null_mut()) == 0 {
+                    return Err(model_error());
+                }
+                let status = query_number(&request, WINHTTP_QUERY_STATUS_CODE).unwrap_or(0);
+                // Firmen-Proxy mit Windows-Anmeldung (NTLM/Kerberos): einmal mit den Anmeldedaten des Benutzers wiederholen
+                if status == 407 && !proxy_login_tried {
+                    proxy_login_tried = true;
+                    let (mut supported, mut first, mut target) = (0u32, 0u32, 0u32);
+                    if WinHttpQueryAuthSchemes(request.0, &mut supported, &mut first, &mut target) != 0 {
+                        let scheme = [WINHTTP_AUTH_SCHEME_NEGOTIATE, WINHTTP_AUTH_SCHEME_NTLM].into_iter().find(|s| supported & s != 0);
+                        if let Some(scheme) = scheme {
+                            if WinHttpSetCredentials(request.0, WINHTTP_AUTH_TARGET_PROXY, scheme, null(), null(), null_mut()) != 0 {
+                                continue;
+                            }
+                        }
+                    }
+                }
+                break status;
+            };
+            let status = u16::try_from(status).unwrap_or(0);
+            if status != 200 && status != 206 {
+                return Err(FailReason::Http(status));
+            }
+            // Als Text gelesen: `WINHTTP_QUERY_FLAG_NUMBER` fasst nur 32 Bit
+            let length = query_text(&request, WINHTTP_QUERY_CONTENT_LENGTH).and_then(|v| v.trim().parse::<u64>().ok());
+            let range_start = query_text(&request, WINHTTP_QUERY_CONTENT_RANGE).as_deref().and_then(content_range_start);
+            let body = ModelBody { request, _connection: connection, _session: session };
+            Ok(Response { status, length, range_start, body: Box::new(body) })
+        }
+    }
+}

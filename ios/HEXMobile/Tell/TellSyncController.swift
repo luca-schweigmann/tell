@@ -24,6 +24,25 @@ final class TellSyncController {
 
     private static let locksUnreadable = "Abgleich pausiert: Tell kann die gespeicherten Meetings gerade nicht vollständig lesen. Es wird nichts gelöscht."
 
+    private(set) var profiles: [DictationProfile] = []
+    private(set) var syncProfiles = false
+    func reloadProfiles() {
+        let source = ProfileStore(directory: store.dir)
+        do {
+            profiles = try source.profiles()
+            syncProfiles = source.enabled
+            let mobile = MobileProfiles(store.dir == Self.defaultDirectory ? TellAppGroup.sharedGroupDefaults : defaults)
+            try mobile.publish(profiles)
+        } catch { errorMessage = String(localized: "Couldn’t load dictation profiles.") }
+    }
+
+    func setProfileSync(_ enabled: Bool) {
+        do {
+            try ProfileStore(directory: store.dir).enable(enabled)
+            reloadProfiles()
+        } catch { errorMessage = String(localized: "Couldn’t change profile sync.") }
+    }
+
     let store: TellSyncStore
     private let defaults: UserDefaults
 
@@ -104,7 +123,8 @@ final class TellSyncController {
             deviceID = "iPhone-\(UUID().uuidString.prefix(8))"
             defaults.set(deviceID, forKey: Key.deviceID)
         }
-        self.store = TellSyncStore(dir: directory, device: deviceID)
+        let sharingFile = directory.appendingPathComponent("sharing.json")
+        self.store = TellSyncStore(dir: directory, device: deviceID, deviceOnly: { MobileSharing.read(sharingFile).locked })
         self.relayEnabled = defaults.object(forKey: Key.relayEnabled) as? Bool ?? true
         self.relayURLString = defaults.string(forKey: Key.relayURL) ?? Self.defaultRelayURLString
         self.bonjourEnabled = defaults.object(forKey: Key.bonjourEnabled) as? Bool ?? true
@@ -112,6 +132,7 @@ final class TellSyncController {
         self.lastSyncAt = ts > 0 ? Date(timeIntervalSince1970: ts) : nil
         refreshKeyState()
         _ = try? reloadVaultWipes()
+        reloadProfiles()
     }
 
     static var defaultDirectory: URL {
@@ -425,6 +446,8 @@ final class TellSyncController {
             }
             do {
                 _ = try await SyncReplicator.wipe(TellRelayTransport(baseURL: url, key: key, client: httpClient))
+                _ = try await SyncReplicator.wipe(TellRelayTransport(baseURL: url, key: key.dictationKey, client: httpClient))
+                _ = try await SyncReplicator.wipe(TellRelayTransport(baseURL: url, key: key.profileKey, client: httpClient))
                 // A job that stays because this write failed only wipes an empty vault once more.
                 try? updateVaultWipes { $0.removeAll { $0.id == job.id } }
             } catch {
@@ -491,7 +514,9 @@ final class TellSyncController {
         relayEnabled = false
 
         do {
-            let deleted = try await SyncReplicator.wipe(TellRelayTransport(baseURL: url, key: key, client: httpClient))
+            var deleted = try await SyncReplicator.wipe(TellRelayTransport(baseURL: url, key: key, client: httpClient))
+            deleted += try await SyncReplicator.wipe(TellRelayTransport(baseURL: url, key: key.dictationKey, client: httpClient))
+            deleted += try await SyncReplicator.wipe(TellRelayTransport(baseURL: url, key: key.profileKey, client: httpClient))
             // `TellSyncStore` keeps the relay's cursor and known names in `remotes/relay.json`; without it the
             // next relay round lists from zero and pushes the whole local mirror again.
             try? FileManager.default.removeItem(at: Self.relayStateURL(in: store.dir))
@@ -580,7 +605,7 @@ final class TellSyncController {
         httpClient: any SyncHTTPClient = URLSessionHTTPClient(),
         discoverSeconds: TimeInterval = 1.5
     ) async {
-        guard !isSyncing else { return }
+        guard !isSyncing, store.transferAllowed else { return }
         guard let key = store.key() else {
             errorMessage = "Geräte-Sync ist nicht eingerichtet."
             return
@@ -628,6 +653,24 @@ final class TellSyncController {
                     let copied = try await store.replicate(with: relay, id: "relay")
                     pushedTotal += copied.pushed
                     pulledTotal += copied.pulled
+                    do {
+                        let profiles = ProfileStore(directory: store.dir)
+                        try await profiles.transfer(store: store, pairedKey: key,
+                            remote: TellRelayTransport(baseURL: url, key: key.profileKey, client: httpClient))
+                        reloadProfiles()
+                    } catch {
+                        errors.append(String(localized: "Couldn’t sync dictation profiles."))
+                    }
+                    let file = companion.agents.file
+                    let sync = DictationSync(store: store, pairedKey: key, syncDictations: {
+                        let settings = MobileSharing.read(file)
+                        return settings.syncDictations && !settings.locked
+                    })
+                    let history = companion.historyStore
+                    let dictations = TellRelayTransport(baseURL: url, key: sync.key, client: httpClient)
+                    pushedTotal += try await sync.push(to: dictations) { value in
+                        MobileAgents.match(value.id.uuidString, history: history)?.text == value.text
+                    }
                     anyTransportSucceeded = true
                 } catch {
                     errors.append("Tell Relay nicht erreichbar")
@@ -635,7 +678,7 @@ final class TellSyncController {
             }
 
             // 3. Bonjour LAN peer sync (`_tell-sync._tcp`, zero server).
-            if bonjourEnabled {
+            if bonjourEnabled && store.transferAllowed {
                 anyTransportRan = true
                 let bonjour = BonjourSyncTransport(key: key, mirror: store.blobs)
                 let results = await bonjour.syncWithPeers(discoverSeconds: discoverSeconds)
@@ -720,7 +763,7 @@ final class TellSyncController {
         var syncableMeetings: [SyncMeeting] = []
         var syncableNotes: [SyncMeetingNote] = []
         for stored in meetings {
-            guard !stored.isLocalOnly else { continue }
+            guard !stored.isLocalOnly, stored.localLabel == nil, SyncReplica.isSyncable(stored.syncProfile) else { continue }
             // Adopted first: a meeting stored before Build 22 gets the Mac's profile from the replica, so a `genai`
             // meeting never goes back as `privat`.
             let meeting = TellMeetingSync.adoptingBase(stored, from: base)
@@ -734,7 +777,7 @@ final class TellSyncController {
                     started: TellMeetingSync.started(for: meeting),
                     profile: profile,
                     segments: TellMeetingSync.segments(for: meeting),
-                    meta: meeting.syncMeta
+                    meta: meeting.syncMeta ?? meeting.agentMeeting.flatMap { MeetingDatabase.record($0).meta }
                 )
             )
             syncableNotes += TellMeetingSync.notes(for: meeting, profile: profile)

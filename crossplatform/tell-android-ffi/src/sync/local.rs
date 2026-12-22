@@ -5,7 +5,7 @@ use super::{
     },
 };
 use crate::{
-    durable_write,
+    durable_write, library_lock,
     meetings::{Status, Store},
     Result,
 };
@@ -144,9 +144,33 @@ impl Local {
         k.meeting_id().is_some_and(|id| self.blocked.contains(id))
     }
 
+    /// The last word before the first byte of these records leaves: every
+    /// meeting in there is still a finished standard meeting without a lock, and
+    /// still what was packed. Reads the library again, and refuses if it cannot.
+    pub fn releases(home: &Path, records: &[Record]) -> bool {
+        let Ok(_lock) = library_lock(home) else {
+            return false;
+        };
+        let Ok(local) = Self::read(home) else {
+            return false;
+        };
+        records.iter().all(|r| {
+            let Some(id) = r.key.meeting_id() else {
+                return true;
+            };
+            let Some(packed) = &r.payload else {
+                return !local.blocks(&r.key);
+            };
+            !local.blocks(&r.key)
+                && !local.deleted.contains(id)
+                && (r.key.kind != Kind::Meeting
+                    || local.entries.get(&r.key).map(|m| &m.data) == Some(packed))
+        })
+    }
+
     pub fn deletion(&self, k: &RecordKey) -> Result<bool> {
         match k.kind {
-            Kind::Document => Ok(false),
+            Kind::Document | Kind::Dictation => Ok(false),
             Kind::MeetingNote => Ok(k.meeting_id().is_some_and(|id| self.deleted.contains(id))),
             Kind::Meeting if self.deleted.contains(&k.id) => Ok(true),
             Kind::Snippet
@@ -247,7 +271,7 @@ impl Local {
                         store.forget(old, false)?;
                     }
                 }
-                Kind::MeetingNote | Kind::Document => {}
+                Kind::MeetingNote | Kind::Document | Kind::Dictation => {}
             }
         }
         if words_dirty {

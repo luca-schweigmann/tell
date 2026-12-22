@@ -310,6 +310,7 @@ pub struct Call {
     pub program: String,
     pub args: Vec<String>,
     pub stdin: Option<String>,
+    pub capture: bool,
     /// Zeitgrenze, mit der der Aufruf lief
     pub timeout: Duration,
     /// Bytebudget für stdout, mit dem der Aufruf lief
@@ -374,6 +375,7 @@ impl CommandRunner for ScriptedRunner {
             program: program.to_string(),
             args: args.iter().map(|a| a.to_string()).collect(),
             stdin: opts.stdin.as_ref().map(|b| String::from_utf8_lossy(b).to_string()),
+            capture: opts.capture,
             timeout: opts.timeout,
             max_output: opts.max_output,
             env: opts.env.clone(),
@@ -394,7 +396,7 @@ impl CommandRunner for ScriptedRunner {
         let serve = self.formats.as_ref().ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "keine Formate"))?;
         let mimes: Vec<String> = formats.iter().map(|(m, _)| m.clone()).collect();
         let stdin = expect.map(|e| String::from_utf8_lossy(e).to_string());
-        self.calls.lock().unwrap().push(Call { program: "tell".into(), args: [vec!["clipboard-serve".to_string()], mimes].concat(), stdin, timeout: Duration::ZERO, max_output: None, env: vec![] });
+        self.calls.lock().unwrap().push(Call { program: "tell".into(), args: [vec!["clipboard-serve".to_string()], mimes].concat(), stdin, capture: false, timeout: Duration::ZERO, max_output: None, env: vec![] });
         serve(formats, expect)
     }
 
@@ -408,6 +410,7 @@ impl CommandRunner for ScriptedRunner {
             program: program.to_string(),
             args: args.iter().map(|a| a.to_string()).collect(),
             stdin: Some(String::from_utf8_lossy(stdin).to_string()),
+            capture: false,
             timeout: Duration::ZERO,
             max_output: None,
             env: vec![],

@@ -479,9 +479,142 @@ pub fn run_light(text: &str, terms: &[String], aliases: &BTreeMap<String, String
     PostprocessResult { text: t, snapped: s.snapped, loops: 0 }
 }
 
+// MARK: Selbstkorrektur
+
+const SC_PREPS: &str = r"am|um|im|ab|bis|für|von|vom|zum|zur|nach|vor|in|an|seit|gegen|ca\.|etwa";
+/// Marker zwischen X und Y: Komma/Leerzeichen, optional „äh“, dann nein/nee/ich meine/… und optional „warte“
+const SC_MARKER: &str = r"(?:\s*,\s*|\s+)(?:(?:äh|ähm),?\s+)?(?:nein|nee|ach nee|ach ne|oder nein|sorry|quatsch|korrektur|warte|ich meine)(?:,?\s+(?:warte|ich meine))?\s*[,:]?\s+";
+const SC_UNITS: &str = "%|Prozent|€|Euro|Minuten|Stunden|Tage|Wochen|Monate|Jahre|km|kg|Leute|Personen|Stück|Seiten|Punkte";
+
+fn correction_markers() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| {
+        Regex::new(r"(?i)\b(nein|nee|warte|sorry|pardon|korrektur|quatsch|vergiss|ach ne|ach nee|oder besser|oder lieber|oder nein|kommando zurück|wobei nein|ich meine)\b")
+            .expect("Korrektur-Marker")
+    })
+}
+
+/// Enthält der Text einen gesprochenen Korrektur-Marker („nein“, „ich meine“, „warte“ …)?
+pub fn has_self_correction(text: &str) -> bool {
+    correction_markers().is_match(text).unwrap_or(false)
+}
+
+fn sc_rule(a: &str, b: &str) -> Regex {
+    let p = format!(
+        r"(?i)(?<![\p{{L}}\p{{N}}])(?<p1>(?:{SC_PREPS})\s+)?(?<a>{a})(?<m>{SC_MARKER})(?<p2>(?:{SC_PREPS})\s+)?(?<b>{b})(?![\p{{L}}\p{{N}}])"
+    );
+    Regex::new(&p).expect("Selbstkorrektur-Muster")
+}
+
+fn sc_rules() -> &'static [(&'static str, Regex)] {
+    static R: OnceLock<Vec<(&'static str, Regex)>> = OnceLock::new();
+    R.get_or_init(|| {
+        let zahl = format!(r"\d+(?:[.,]\d+)?(?:\s?(?<u>{SC_UNITS}))?");
+        let types: [(&'static str, String); 6] = [
+            ("uhrzeit", r"\d{1,2}(?:[:.]\d{2})?\s?Uhr(?:\s\d{1,2}(?![\d:.]))?|\d{1,2}:\d{2}".to_string()),
+            ("wochentag", r"(?:Montag|Dienstag|Mittwoch|Donnerstag|Freitag|Samstag|Sonntag)(?:abend|morgen|mittag|nachmittag|vormittag)?".to_string()),
+            ("tag", "heute|morgen|übermorgen|gestern|vorgestern".to_string()),
+            ("monat", "Januar|Februar|März|April|Mai|Juni|Juli|August|September|Oktober|November|Dezember".to_string()),
+            ("quartal", "Q[1-4]".to_string()),
+            ("zahl", zahl),
+        ];
+        types.into_iter().map(|(n, p)| (n, sc_rule(&p.replace("(?<u>", "(?<ua>"), &p.replace("(?<u>", "(?<ub>")))).collect()
+    })
+}
+
+/// Erster eindeutiger Treffer „X, nein Y“ (gleicher Typ, bei Zahlen gleiche Einheit) über alle Regeln: (Bereich, Ersatz)
+fn sc_first_match(text: &str, rules: &[(&str, &Regex)]) -> Option<(std::ops::Range<usize>, String)> {
+    let mut best: Option<(std::ops::Range<usize>, String)> = None;
+    for (name, rx) in rules {
+        for caps in rx.captures_iter(text).flatten() {
+            if *name == "zahl" {
+                let unit = |g: &str| caps.name(g).map(|m| m.as_str().to_lowercase()).unwrap_or_default();
+                if unit("ua") != unit("ub") {
+                    continue;
+                }
+            }
+            let whole = caps.get(0).expect("Gruppe 0");
+            let prep = caps.name("p2").or_else(|| caps.name("p1")).map(|m| m.as_str()).unwrap_or("");
+            let rep = format!("{prep}{}", caps.name("b").map(|m| m.as_str()).unwrap_or(""));
+            if best.as_ref().is_none_or(|(r, _)| whole.start() < r.start) {
+                best = Some((whole.range(), rep));
+            }
+            break;
+        }
+    }
+    best
+}
+
+/// Gesprochene Selbstkorrektur „um 14 Uhr, äh nein, um 15 Uhr“ → „um 15 Uhr“ (Port von `SelfCorrectionRule.swift`).
+/// Nur eindeutige Fälle: X direkt vor dem Marker, Y direkt dahinter, beide vom selben Typ (Uhrzeit, Wochentag, Tag, Monat,
+/// Quartal, Zahl mit gleicher Einheit, Glossar-Name), danach kein weiterer Marker. Sonst `None`: der Text bleibt wörtlich.
+pub fn self_correct(raw: &str, names: &[String]) -> Option<String> {
+    if !has_self_correction(raw) {
+        return None;
+    }
+    let mut alts: Vec<&String> = names.iter().filter(|n| n.chars().count() >= 3).collect();
+    alts.sort_by_key(|n| std::cmp::Reverse(n.chars().count()));
+    let name_rule = (!alts.is_empty()).then(|| {
+        let alt = alts.iter().map(|n| fancy_regex::escape(n).into_owned()).collect::<Vec<_>>().join("|");
+        sc_rule(&alt, &alt)
+    });
+    let mut rules: Vec<(&str, &Regex)> = sc_rules().iter().map(|(n, r)| (*n, r)).collect();
+    if let Some(r) = &name_rule {
+        rules.push(("name", r));
+    }
+    let mut text = raw.to_string();
+    let mut changed = false;
+    for _ in 0..4 {
+        let Some((range, rep)) = sc_first_match(&text, &rules) else { break };
+        text.replace_range(range, &rep);
+        changed = true;
+    }
+    (changed && !has_self_correction(&text)).then_some(text)
+}
+
+/// Eigene Füllwörter eines Diktierprofils („halt“, „quasi“) als ganze Wörter entfernen, samt direkt folgendem Komma
+pub fn strip_words(text: &str, words: &[String]) -> String {
+    let alt: Vec<String> = words.iter().map(|w| w.trim()).filter(|w| !w.is_empty()).map(|w| fancy_regex::escape(w).into_owned()).collect();
+    if alt.is_empty() {
+        return text.to_string();
+    }
+    let Ok(re) = Regex::new(&format!(r"(?i)(?<![\p{{L}}\p{{N}}_-])(?:{})(?![\p{{L}}\p{{N}}_-])[ \t]*,?", alt.join("|"))) else {
+        return text.to_string();
+    };
+    let out = trim_leading_punctuation(&tidy_spaces(re.replace_all(text, "").trim()));
+    // Fiel das erste Wort eines großgeschriebenen Satzanfangs weg, beginnt der Rest groß
+    let mut chars = out.chars();
+    match (text.trim_start().chars().next(), chars.next()) {
+        (Some(a), Some(b)) if is_upper(a) && is_lower(b) => b.to_uppercase().chain(chars).collect(),
+        _ => out,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn self_correction_resolves_typed_spoken_fixes() {
+        let n: Vec<String> = vec!["Mauritz".into(), "Jana".into()];
+        assert_eq!(self_correct("Treffen um 14 Uhr, äh nein, um 15 Uhr.", &n).as_deref(), Some("Treffen um 15 Uhr."));
+        assert_eq!(self_correct("Wir landen am Montag, ich meine Dienstag in Berlin", &n).as_deref(), Some("Wir landen am Dienstag in Berlin"));
+        assert_eq!(self_correct("Ziel für Q3, nein Q4", &n).as_deref(), Some("Ziel für Q4"));
+        assert_eq!(self_correct("Schick es an Jana, nein warte, an Mauritz", &n).as_deref(), Some("Schick es an Mauritz"));
+        // Zahl mit anderer Einheit: nicht eindeutig
+        assert_eq!(self_correct("Es sind 5 km, nein 7 kg", &n), None);
+        // „nein“ als Inhalt bleibt
+        assert_eq!(self_correct("Er hat nein gesagt", &n), None);
+        assert_eq!(self_correct("Alles klar", &n), None);
+    }
+
+    #[test]
+    fn profile_fillers_are_removed_as_whole_words() {
+        let w: Vec<String> = vec!["halt".into(), "quasi".into()];
+        assert_eq!(strip_words("Das ist halt, quasi fertig. Haltestelle bleibt.", &w), "Das ist fertig. Haltestelle bleibt.");
+        assert_eq!(strip_words("Halt so geht das.", &w), "So geht das.");
+        assert_eq!(strip_words("unverändert", &[]), "unverändert");
+    }
 
     fn none() -> BTreeMap<String, String> {
         BTreeMap::new()

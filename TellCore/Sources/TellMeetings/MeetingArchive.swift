@@ -46,6 +46,76 @@ public struct MeetingArchive: Sendable {
     /// Atomar, dauerhaft und verschlüsselt. true = gesichert. Ohne Schlüssel wird nichts geschrieben (nie Klartext).
     @discardableResult
     public func save(_ m: Meeting) -> Bool {
+        guard MeetingID.isSafe(m.id), prepareDirectory() else { return false }
+        return (try? withWriterLock {
+            var merged = m
+            if m.endedAt != nil, let saved = try? authoritativeMeeting(m.id) {
+                merged.adoptWriteback(from: saved)
+            }
+            return saveLocked(merged)
+        }) ?? false
+    }
+
+    /// Check the authoritative journal under the writer lock before importing a remote version.
+    public func saveSynced(_ m: Meeting) throws {
+        guard MeetingID.isSafe(m.id), AgentShareStore.canShare(m), prepareDirectory() else {
+            throw CocoaError(.fileWriteNoPermission)
+        }
+        try withWriterLock {
+            if let current = try authoritativeMeeting(m.id) {
+                guard current.id == m.id, AgentShareStore.canShare(current),
+                      current.profile.strictness <= m.profile.strictness else { throw CocoaError(.fileWriteNoPermission) }
+            }
+            guard saveLocked(m) else { throw CocoaError(.fileWriteUnknown) }
+        }
+    }
+
+    // App saves, deletes and external read-modify-write operations share one stable lock.
+    private func withWriterLock<T>(_ body: () throws -> T) throws -> T {
+        let fd = open(dir.appendingPathComponent(".journal.lock").path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0o600)
+        guard fd >= 0 else { throw CocoaError(.fileWriteNoPermission) }
+        defer { close(fd) }
+        try Self.acquireWriterLock(fd)
+        return try body()
+    }
+
+    static func acquireWriterLock(_ fd: Int32, lock: (Int32, Int32) -> Int32 = { flock($0, $1) }) throws {
+        while lock(fd, LOCK_EX) != 0 {
+            guard errno == EINTR else { throw CocoaError(.fileWriteUnknown) }
+        }
+    }
+
+    /// Only a fresh journal may be edited. A corrupt journal is never treated as an empty import slot.
+    public func editStandard(_ id: String, change: (Meeting?) throws -> Meeting?) throws -> Meeting? {
+        guard MeetingID.isSafe(id), prepareDirectory() else { throw CocoaError(.fileWriteNoPermission) }
+        return try withWriterLock {
+            let current = try authoritativeMeeting(id)
+            if let current, current.id != id || !AgentShareStore.canShare(current) {
+                throw CocoaError(.fileWriteNoPermission)
+            }
+            guard var next = try change(current) else { return current }
+            guard next.id == id, next.profile == (current?.profile ?? .privat) else {
+                throw CocoaError(.fileWriteNoPermission)
+            }
+            if next.details == nil { next.details = .init() }
+            next.details?.revision = UUID()
+            guard saveLocked(next) else { throw CocoaError(.fileWriteUnknown) }
+            return next
+        }
+    }
+
+    public func appendHighlight(_ marker: TimelineMarker, to id: String, authorize: (Meeting) throws -> Void) throws -> Bool {
+        try withWriterLock {
+            guard var current = exportableMeeting(id) else { return false }
+            try authorize(current)
+            guard !current.markers.contains(marker) else { return true }
+            current.markers.append(marker)
+            guard saveLocked(current) else { throw CocoaError(.fileWriteUnknown) }
+            return true
+        }
+    }
+
+    private func saveLocked(_ m: Meeting) -> Bool {
         guard MeetingID.isSafe(m.id), let plain = try? Self.encoder.encode(m), let data = try? cipher.seal(plain, id: m.id),
               prepareDirectory() else { return false }
         let fm = FileManager.default
@@ -88,7 +158,8 @@ public struct MeetingArchive: Sendable {
             let f: URL
             do { f = try Self.exists(url(id)) ? url(id) : legacyURL(id) } catch { bad.append(url(id).lastPathComponent); continue }
             // eine ID, die einen Pfad bilden könnte, kommt nie weiter (Audio-Ordner, Export, Löschen)
-            guard let m = read(f), MeetingID.isSafe(m.id) else { bad.append(f.lastPathComponent); continue }
+            guard var m = read(f), MeetingID.isSafe(m.id) else { bad.append(f.lastPathComponent); continue }
+            m.markMetadataSaved()
             meetings.append(m)
         }
         return (meetings.sorted { $0.startedAt > $1.startedAt }, bad.sorted())
@@ -119,7 +190,8 @@ public struct MeetingArchive: Sendable {
     func authoritativeMeeting(_ id: String) throws -> Meeting? {
         guard MeetingID.isSafe(id) else { return nil }
         for u in [url(id), legacyURL(id)] where try Self.exists(u) {
-            guard let m = read(u) else { throw CocoaError(.fileReadCorruptFile, userInfo: [NSFilePathErrorKey: u.path]) }
+            guard var m = read(u) else { throw CocoaError(.fileReadCorruptFile, userInfo: [NSFilePathErrorKey: u.path]) }
+            m.markMetadataSaved()
             return m
         }
         return nil
@@ -133,10 +205,24 @@ public struct MeetingArchive: Sendable {
     public func delete(_ id: String) { try? remove(id) }
 
     /// Journal (verschlüsselt und alter Klartext) entfernen. Wirft, wenn eine vorhandene Datei bleibt.
+    public func isAbsent(_ id: String) -> Bool {
+        do { return try MeetingID.isSafe(id) && authoritativeMeeting(id) == nil }
+        catch { return false }
+    }
+
     public func remove(_ id: String) throws {
+        _ = try removeCheckingProfile(id)
+    }
+
+    func removeCheckingProfile(_ id: String) throws -> Bool {
         guard MeetingID.isSafe(id) else { throw CocoaError(.fileNoSuchFile) }
         let fm = FileManager.default
-        for u in [url(id), legacyURL(id)] where fm.fileExists(atPath: u.path) { try fm.removeItem(at: u) }
+        guard try Self.exists(dir) else { return false }
+        return try withWriterLock {
+            let visible = exportableMeeting(id) != nil
+            for u in [url(id), legacyURL(id)] where fm.fileExists(atPath: u.path) { try fm.removeItem(at: u) }
+            return visible
+        }
     }
 
     /// Klartext-Journale aus Phase 2 einmalig verschlüsseln. Rückgabe: Anzahl umgestellter Meetings. Nur wenn das

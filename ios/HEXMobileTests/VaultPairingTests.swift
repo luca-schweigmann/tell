@@ -6,6 +6,48 @@ import XCTest
 
 @MainActor
 final class VaultPairingTests: DeviceStoreTestCase {
+    func testMobileProfilesEncryptedRoundTripAndSelection() async throws {
+        let dir = try makeTempDir()
+        let key = SyncKey.random()
+        let mac = TellSyncStore(dir: dir.appendingPathComponent("mac"), device: "mac")
+        let defaults = try makeDefaults()
+        let phone = TellSyncController(directory: dir.appendingPathComponent("phone"), defaults: defaults)
+        try mac.enable(key: key)
+        try phone.store.enable(key: key)
+        let source = ProfileStore(directory: mac.dir)
+        let receiver = ProfileStore(directory: phone.store.dir)
+        let remote = FolderSyncTransport(dir: dir.appendingPathComponent("transport"))
+        var profile = DictationProfile(name: "Schreiben")
+        profile.language = "de"
+        profile.sttEngine = .appleSpeech
+        profile.delivery = .localCommand
+        profile.vocabularySet = ["Testbegriff"]
+        try source.save(profile)
+        try source.enable(true)
+        try await source.transfer(store: mac, pairedKey: key, remote: remote)
+        try await receiver.transfer(store: phone.store, pairedKey: key, remote: remote)
+        XCTAssertTrue(try receiver.profiles().isEmpty)
+        phone.setProfileSync(true)
+        try await receiver.transfer(store: phone.store, pairedKey: key, remote: remote)
+        phone.reloadProfiles()
+        XCTAssertEqual(phone.profiles, [profile])
+        let settings = MobileProfiles(defaults)
+        settings.select(profile.id)
+        XCTAssertEqual(settings.active, profile)
+        XCTAssertEqual(LanguageSettings(defaults: defaults).dictationLanguage, "de")
+        XCTAssertFalse(CohereNanoSettings(defaults: defaults).isEnabled)
+        let data = try JSONEncoder().encode(settings.active)
+        let fields = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        XCTAssertNil(fields["path"])
+        XCTAssertNil(fields["command"])
+        try receiver.delete(profile.id)
+        try await receiver.transfer(store: phone.store, pairedKey: key, remote: remote)
+        try await source.transfer(store: mac, pairedKey: key, remote: remote)
+        phone.reloadProfiles()
+        XCTAssertNil(settings.active)
+        XCTAssertTrue(try source.profiles().isEmpty)
+    }
+
     func testDeepLinkAndQRNeverPairUntilConfirmedAndCancelKeepsVaultAndRelay() throws {
         let dir = try makeTempDir()
         let mac = try makeSync(in: dir.appendingPathComponent("mac"))
@@ -130,7 +172,8 @@ final class VaultPairingTests: DeviceStoreTestCase {
         sync.bonjourEnabled = false
         sync.setupNewVault()
         sync.relayURLString = "https://old-relay.test"
-        let oldVault = try XCTUnwrap(sync.store.key()?.vaultID)
+        let oldKey = try XCTUnwrap(sync.store.key())
+        let oldVault = oldKey.vaultID
         let relay = RecordingRelay()
         await sync.rotateKey(httpClient: DeleteFailingHTTPClient(relay: relay))
         XCTAssertTrue(sync.hasUnwipedOldVault)
@@ -147,7 +190,13 @@ final class VaultPairingTests: DeviceStoreTestCase {
         XCTAssertFalse(relaunched.hasUnwipedOldVault)
         XCTAssertGreaterThan(relay.requestCount, 0)
         XCTAssertEqual(Set(relay.hosts), ["old-relay.test"], "never the relay URL set later")
-        XCTAssertTrue(relay.paths.allSatisfy { $0.contains("/vault/\(oldVault)/") }, "only the old vault")
+        let touched = Set(relay.paths.compactMap { path -> String? in
+            let parts = path.split(separator: "/")
+            guard parts.count >= 3, parts[1] == "vault" else { return nil }
+            return String(parts[2])
+        })
+        XCTAssertEqual(touched, [oldVault, oldKey.dictationKey.vaultID, oldKey.profileKey.vaultID], "only the three original vaults")
+        XCTAssertTrue(relay.paths.allSatisfy { path in touched.contains { path.contains("/vault/\($0)/") } })
         XCTAssertFalse(TellSyncController(directory: syncDir, defaults: defaults).hasUnwipedOldVault, "done for good")
     }
 

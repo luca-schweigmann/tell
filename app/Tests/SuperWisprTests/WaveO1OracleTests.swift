@@ -318,11 +318,7 @@ final class WaveO1OracleTests: XCTestCase {
         XCTAssertFalse(HUDController.shouldResetRecordingStart(sessionID: nil, previousSessionID: 1, wasRecording: true))
     }
 
-    func testWaitingRescueBannerAndSessionBindings() {
-        XCTAssertEqual(AppController.waitingRescueNotice(count: 1), "1 Diktat wartet · Einfügen")
-        XCTAssertEqual(AppController.waitingRescueNotice(count: 2), "2 Diktat wartet · Einfügen")
-        XCTAssertEqual(AppController.waitingRescueParts(count: 1).label, "1 Diktat wartet")
-        XCTAssertEqual(AppController.waitingRescueParts(count: 1).action, "Einfügen")
+    func testSessionBindings() {
         XCTAssertTrue(AppController.autoLearnSessionIsCurrent(scheduled: 4, current: 4))
         XCTAssertFalse(AppController.autoLearnSessionIsCurrent(scheduled: 4, current: 5))
         XCTAssertEqual(AppState.micChoiceLabel(automatic: true, active: "MacBook Pro-Mikrofon"),

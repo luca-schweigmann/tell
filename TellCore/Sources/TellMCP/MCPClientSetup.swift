@@ -82,3 +82,15 @@ extension MCPClient {
         }.joined(separator: " ")
     }
 }
+
+#if os(macOS)
+extension MCPClientSetup {
+    public static func httpEndpoint(address: String = "127.0.0.1", port: UInt16) -> String {
+        LocalAPIServer.origin("\(address):\(port)") + "/mcp"
+    }
+
+    public static func httpSetup(port: UInt16) -> String {
+        "codex mcp add tell --url \(httpEndpoint(port: port)) --bearer-token-env-var TELL_TOKEN"
+    }
+}
+#endif

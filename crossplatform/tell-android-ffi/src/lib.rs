@@ -3,22 +3,26 @@
 #[cfg(target_os = "android")]
 mod android;
 pub mod meetings;
+pub mod profiles;
+pub mod runtime;
 pub mod sync;
 #[cfg(test)]
 mod tests;
 
+use profiles::{Lessons, Private, PrivateSlot, Settings, Voice};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
+use sync::outbox;
 use tell_core::asr::AsrEngine;
 use tell_core::fsutil::{ensure_private_dir, write_atomic};
 use tell_core::glossary::{heard_key, valid_term, GlossaryStore, MAX_TERMS};
 use tell_core::history;
-use tell_core::pipeline::{finish_with_style, PostprocessStyle};
-use tell_core::recorder::{DeliverError, RecordingStore, SafeRecorder};
-use tell_core::snippets::{self, AddResult, PlaceholderValues, SnippetStore};
+use tell_core::recorder::{DeliverError, Recording, RecordingStore, SafeRecorder};
+use tell_core::snippets::{self, AddResult, SnippetStore};
 
 type Result<T> = std::result::Result<T, &'static str>;
 
@@ -87,19 +91,92 @@ pub enum Request {
     },
     #[serde(untagged)]
     Meeting(meetings::Command),
+    #[serde(untagged)]
+    Profile(profiles::Command),
+}
+
+impl Request {
+    fn transcribes(&self) -> bool {
+        matches!(
+            self,
+            Request::Decode { .. } | Request::Meeting(meetings::Command::MeetingTranscribe { .. })
+        )
+    }
+}
+
+enum Step {
+    Done(Value),
+    Transcribe(Job),
+}
+
+/// Everything one recognition needs, detached from `Tell` so that the library
+/// and recorder stay usable while it runs.
+enum Job {
+    Dictation {
+        recordings: Arc<RecordingStore>,
+        recording: Recording,
+        home: PathBuf,
+        voice: Voice,
+    },
+    Private {
+        slot: PrivateSlot,
+        id: String,
+        home: PathBuf,
+        clean: bool,
+    },
+    Meeting(Box<meetings::Session>, PathBuf),
+}
+
+impl Job {
+    fn run(self, engine: &dyn AsrEngine) -> Result<Value> {
+        let (recordings, recording, home, voice) = match self {
+            Job::Meeting(mut session, home) => {
+                let done = session.transcribe(engine)?;
+                outbox::meeting(&home, session.id());
+                return Ok(done);
+            }
+            Job::Private {
+                slot,
+                id,
+                home,
+                clean,
+            } => return profiles::transcribe_private(&slot, &id, &home, clean, engine),
+            Job::Dictation {
+                recordings,
+                recording,
+                home,
+                voice,
+            } => (recordings, recording, home, voice),
+        };
+        let post = |raw: &str| voice.finish(raw, &home);
+        let text = recordings
+            .transcribe_only(&recording, engine, &post)
+            .map_err(|error| match error {
+                DeliverError::NothingRecognized { .. } => "empty",
+                DeliverError::Asr { .. } | DeliverError::Stuck { .. } => "asr",
+                _ => "storage",
+            })?;
+        recordings.mark_done(&recording).map_err(|_| "storage")?;
+        Voice::thaw(recordings.dir(), &recording.id);
+        outbox::dictation(&home, &recording.id);
+        Ok(json!({"id": recording.id, "text": text}))
+    }
 }
 
 enum Capture {
     Dictation(SafeRecorder),
+    Private(Private),
     Meeting(Box<meetings::Session>),
 }
 
 pub struct Tell {
     home: PathBuf,
-    recordings: RecordingStore,
+    recordings: Arc<RecordingStore>,
     glossary: GlossaryStore,
     snippets: SnippetStore,
     active: Option<Capture>,
+    private: PrivateSlot,
+    lessons: Lessons,
 }
 
 fn now() -> f64 {
@@ -118,10 +195,12 @@ impl Tell {
         recordings.recover().map_err(|_| "storage")?;
         Ok(Self {
             home: home.to_owned(),
-            recordings,
+            recordings: Arc::new(recordings),
             glossary: GlossaryStore::at_home(home),
             snippets: SnippetStore::at_home(home),
             active: None,
+            private: PrivateSlot::default(),
+            lessons: Lessons::default(),
         })
     }
 
@@ -130,6 +209,7 @@ impl Tell {
             Some(Capture::Dictation(rec)) if rec.id() == id => {
                 rec.write_block(samples).map_err(|_| "storage")
             }
+            Some(Capture::Private(clip)) if clip.id == id => clip.append(samples),
             Some(Capture::Meeting(session)) if session.id() == id => session.append(samples),
             _ => Err("session"),
         }
@@ -140,14 +220,24 @@ impl Tell {
         request: Request,
         engine: impl FnOnce(&Path) -> Result<&'a dyn AsrEngine>,
     ) -> Result<Value> {
+        match self.prepare(request)? {
+            Step::Done(value) => Ok(value),
+            Step::Transcribe(job) => job.run(engine(&self.home.join("parakeet"))?),
+        }
+    }
+
+    /// Runs a request, except for the recognition itself.
+    fn prepare(&mut self, request: Request) -> Result<Step> {
         let _library = match &request {
             Request::Begin {} | Request::Seal { .. } | Request::Decode { .. } => None,
             _ => Some(library_lock(&self.home)?),
         };
         match request {
-            Request::Meeting(command) => return self.meeting(command, engine),
-            Request::Library {} => return self.library(),
+            Request::Meeting(command) => return self.meeting(command),
+            Request::Profile(command) => return self.profile(command),
+            Request::Library {} => return self.library().map(Step::Done),
             Request::AddWord { word } => {
+                self.lessons.keep_term(&word);
                 if !self.glossary.add_term(&word) {
                     return Err("word");
                 }
@@ -179,12 +269,37 @@ impl Tell {
                 if self.active.is_some() {
                     return Err("busy");
                 }
+                let settings = Settings::load(&self.home);
+                let private = settings.incognito;
+                // From here on, changing or switching profiles no longer reaches this dictation.
+                let voice = settings.voice(&self.home);
+                if private {
+                    profiles::lock(&self.private).take();
+                    let clip = Private::new(voice);
+                    let response = json!({"id": clip.id, "private": true});
+                    self.active = Some(Capture::Private(clip));
+                    return Ok(Step::Done(response));
+                }
                 let recorder = self.recordings.start(16_000).map_err(|_| "storage")?;
+                if let Err(error) = voice.freeze(self.recordings.dir(), recorder.id()) {
+                    recorder.discard();
+                    return Err(error);
+                }
                 let response = json!({"id": recorder.id()});
                 self.active = Some(Capture::Dictation(recorder));
-                return Ok(response);
+                return Ok(Step::Done(response));
             }
             Request::Seal { id, interrupted } => {
+                if let Some(Capture::Private(clip)) = self
+                    .active
+                    .take_if(|active| matches!(active, Capture::Private(clip) if clip.id == id))
+                {
+                    if clip.is_empty() {
+                        return Err("empty");
+                    }
+                    *profiles::lock(&self.private) = Some(clip);
+                    return Ok(Step::Done(json!({"id": id, "private": true})));
+                }
                 let Some(Capture::Dictation(mut recorder)) = self
                     .active
                     .take_if(|active| matches!(active, Capture::Dictation(rec) if rec.id() == id))
@@ -193,17 +308,33 @@ impl Tell {
                 };
                 if recorder.samples() == 0 {
                     recorder.discard();
+                    Voice::thaw(self.recordings.dir(), &id);
                     return Err("empty");
                 }
                 if interrupted {
                     recorder.mark_partial();
                 }
                 let rec = recorder.finish().map_err(|_| "storage")?;
-                return Ok(json!({"id": rec.id}));
+                return Ok(Step::Done(json!({"id": rec.id})));
             }
             Request::Decode { id, clean } => {
                 if self.active.is_some() {
                     return Err("busy");
+                }
+                let private = profiles::lock(&self.private)
+                    .as_ref()
+                    .is_some_and(|clip| clip.id == id);
+                if private {
+                    return Ok(Step::Transcribe(Job::Private {
+                        slot: self.private.clone(),
+                        id,
+                        home: self.home.clone(),
+                        clean,
+                    }));
+                }
+                // The text would end up in the history.
+                if profiles::incognito(&self.home) {
+                    return Err("private");
                 }
                 let pending = self
                     .recordings
@@ -212,45 +343,23 @@ impl Tell {
                     .find(|p| p.id == id)
                     .ok_or("session")?;
                 let recording = self.recordings.open(&pending).map_err(|_| "storage")?;
-                let engine = engine(&self.home.join("parakeet"))?;
-                let glossary = self.glossary.load();
-                let snippets = self.snippets.active();
-                let style = if clean {
-                    PostprocessStyle::Auto
-                } else {
-                    PostprocessStyle::Light
-                };
-                let values = PlaceholderValues::now();
-                let post = |raw: &str| {
-                    finish_with_style(
-                        raw,
-                        &glossary,
-                        &snippets,
-                        &[],
-                        &|s| snippets::fill_placeholders(s, &values),
-                        style,
-                    )
-                    .text
-                };
-                let text = self
-                    .recordings
-                    .transcribe_only(&recording, engine, &post)
-                    .map_err(|error| match error {
-                        DeliverError::NothingRecognized { .. } => "empty",
-                        DeliverError::Asr { .. } | DeliverError::Stuck { .. } => "asr",
-                        _ => "storage",
-                    })?;
-                self.recordings
-                    .mark_done(&recording)
-                    .map_err(|_| "storage")?;
-                return Ok(json!({"id": id, "text": text}));
+                let mut voice = Voice::frozen(self.recordings.dir(), &id, &self.home);
+                voice.fillers_off &= clean;
+                return Ok(Step::Transcribe(Job::Dictation {
+                    recordings: self.recordings.clone(),
+                    recording,
+                    home: self.home.clone(),
+                    voice,
+                }));
             }
         }
-        Ok(json!({}))
+        Ok(Step::Done(json!({})))
     }
 
     fn library(&self) -> Result<Value> {
         let dir = self.recordings.dir();
+        // Before the texts: a recording finishing right now shows up at least once.
+        let mut pending = self.recordings.pending();
         let mut ids = Vec::new();
         for entry in fs::read_dir(dir).map_err(|_| "storage")? {
             let name = entry.map_err(|_| "storage")?.file_name();
@@ -269,12 +378,15 @@ impl Tell {
             .filter_map(|id| history::read_row(dir, id, None))
             .map(|row| json!({"id": row.id, "text": row.text}))
             .collect();
-        let pending: Vec<_> = self
-            .recordings
-            .pending()
-            .iter()
-            .filter(|p| p.text.is_none())
-            .map(|p| json!({"id": p.id, "seconds": p.seconds}))
+        pending.retain(|p| p.text.is_none() && !ids.contains(&p.id));
+        let private = profiles::lock(&self.private).as_ref().map(Private::pending);
+        let pending: Vec<_> = private
+            .into_iter()
+            .chain(
+                pending
+                    .iter()
+                    .map(|p| json!({"id": p.id, "seconds": p.seconds})),
+            )
             .collect();
         let glossary = self.glossary.load();
         let snippets: Vec<_> = self
@@ -288,7 +400,16 @@ impl Tell {
         )
     }
 
-    fn correct(&self, id: &str, offset: usize, original: &str, replacement: &str) -> Result<()> {
+    fn correct(
+        &mut self,
+        id: &str,
+        offset: usize,
+        original: &str,
+        replacement: &str,
+    ) -> Result<()> {
+        if profiles::incognito(&self.home) {
+            return Err("private");
+        }
         let heard = heard_key(original);
         if !valid_id(id)
             || !valid_term(&heard)
@@ -315,17 +436,19 @@ impl Tell {
         let mut updated = row.text.clone();
         updated.replace_range(target.range, replacement);
         let path = dir.join(format!("{id}.txt"));
-        write_atomic(&path, updated.as_bytes()).map_err(|_| "storage")?;
-        let saved = if heard == replacement {
-            known || self.glossary.add_term(replacement)
-        } else {
-            self.glossary.set_alias(original, replacement)
-        };
-        if !saved {
-            write_atomic(&path, row.text.as_bytes()).map_err(|_| "storage")?;
-            return Err("storage");
-        }
-        Ok(())
+        self.teach(|glossary| {
+            write_atomic(&path, updated.as_bytes()).map_err(|_| "storage")?;
+            let saved = if heard == replacement {
+                known || glossary.add_term(replacement)
+            } else {
+                glossary.set_alias(original, replacement)
+            };
+            if !saved {
+                write_atomic(&path, row.text.as_bytes()).map_err(|_| "storage")?;
+                return Err("storage");
+            }
+            Ok(vec![(original.into(), replacement.into())])
+        })
     }
 }
 

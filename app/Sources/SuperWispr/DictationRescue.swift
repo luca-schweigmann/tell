@@ -162,8 +162,10 @@ final class RescueBuffer {
     }
 
     private func prune(_ now: Date) {
+        let count = items.count
         items.removeAll { $0.isPrivate && now.timeIntervalSince($0.at) >= Self.privateLifetime }
         if case .saved(let id) = shortcut, !items.contains(where: { $0.id == id }) { shortcut = .unavailable }
+        if items.count != count { changed() }
     }
 
     func current(now: Date = Date()) -> Item? {
@@ -201,6 +203,27 @@ final class RescueBuffer {
         prune(now)
         guard let item = items.first(where: { $0.id == id }) else { return .unavailable }
         return copy(item.text, item.isPrivate) ? .copied(isPrivate: item.isPrivate) : .copyFailed
+    }
+
+    /// Nur die sichtbare Karte darf handeln. Alte Klicks nach einem Wechsel sind wirkungslos.
+    func insertableCard(id: UUID, now: Date = Date()) -> Item? {
+        guard let item = latest(now: now), item.id == id, !item.reason.copyOnly else { return nil }
+        return item
+    }
+
+    func copyCard(id: UUID, now: Date = Date(), copy: (String, Bool) -> Bool) -> Action {
+        guard latest(now: now)?.id == id else { return .unavailable }
+        let result = copySaved(id: id, now: now, copy: copy)
+        // Die private Zwischenablage läuft nach 30 s ab. Die einzige Rettung bleibt bis zum × oder Ablauf.
+        if result == .copied(isPrivate: false) { remove(id) }
+        return result
+    }
+
+    /// Anders als „Steht schon da“ in der Pille verwirft das × auch private Einträge ausdrücklich.
+    func discardCard(id: UUID) -> Bool {
+        guard latest()?.id == id else { return false }
+        remove(id)
+        return true
     }
 
     func recover(buttonID: UUID?, copy: (String, Bool) -> Bool) -> Action {

@@ -126,7 +126,7 @@ public struct AgentAccessStore: Sendable {
         func subscribed(_ events: [WebhookEvent]) -> Bool { live.contains { e in events.contains(where: e.subscribes(to:)) } }
         return .inherited(access: access ?? MCPAccessSettings(), privacy: policy ?? AgentPrivacy(),
                           sharedMeetings: shared?.shares.contains(where: \.isActive) ?? false,
-                          meetingEvents: subscribed([.meetingStarted, .meetingCompleted, .meetingFailed, .transcriptReady]),
+                          meetingEvents: subscribed([.meetingCreated, .meetingUpdated, .meetingDeleted, .meetingStarted, .meetingCompleted, .meetingFailed, .transcriptReady]),
                           clipEvents: subscribed([.clipCreated]), connected: connected())
     }
 
@@ -191,7 +191,7 @@ public struct AgentGate: Sendable, Equatable {
 
     /// Ist im Bereich überhaupt etwas lesbar?
     public func isOpen(_ area: AgentAccess.Area) -> Bool {
-        guard agents.enabled, !privacy.deviceOnly, agents[area] != .off else { return false }
+        guard lists.valid, agents.enabled, !privacy.deviceOnly, agents[area] != .off else { return false }
         switch area {
         case .dictations: return lists.dictations
         case .captures, .meetings, .words: return true

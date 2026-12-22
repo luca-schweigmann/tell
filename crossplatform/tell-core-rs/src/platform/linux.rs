@@ -7,11 +7,95 @@ use super::injector::{backup, Backup, InjectError, KeyBackend, PasteChord, Resto
 use super::runner::{CmdOutput, CommandRunner, RunOptions};
 use crate::preroll::{samples_for, Ring};
 use std::io::{self, Read};
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+
+// Nur eigene Bindungen entfernen. Unbind("Escape") würde auch fremde Kürzel löschen.
+const UNBIND_ESCAPE: &str = r#"
+if tell_esc then
+    for _, bind in ipairs(tell_esc) do bind:unbind() end
+    tell_esc = nil
+end
+"#;
+
+fn hypr_eval(runner: &dyn CommandRunner, lua: &str) -> bool {
+    let opts = RunOptions { timeout: Duration::from_millis(500), ..Default::default() };
+    runner.run("hyprctl", &["eval", lua], &opts).is_ok_and(|r| r.success() && r.stdout_str().trim() == "ok")
+}
+
+/// Diese Binärdatei als Shell-Befehl, auch im AppImage. Nach einem Update kann ihre Datei weg sein; dann gilt `tell` im PATH.
+fn tell_command(exe: Option<PathBuf>) -> String {
+    exe.filter(|p| p.is_file())
+        .and_then(|p| p.to_str().map(|p| format!("'{}'", p.replace('\'', r"'\''"))))
+        .unwrap_or_else(|| "tell".into())
+}
+
+fn lua_string(s: &str) -> String {
+    format!("\"{}\"", s.replace('\\', r"\\").replace('"', "\\\"").replace('\n', r"\n").replace('\r', r"\r"))
+}
+
+pub(crate) enum EscapeBinding {
+    Hyprland(Arc<dyn CommandRunner>),
+    #[cfg(target_os = "linux")]
+    X11(super::x11::EscapeGrab),
+}
+
+impl EscapeBinding {
+    // Auch nach einem harten Dienst-Neustart darf Esc nicht an Tell gebunden bleiben.
+    pub fn clear_hyprland(runner: &dyn CommandRunner) {
+        if !hypr_eval(runner, UNBIND_ESCAPE) {
+            eprintln!("tell: Esc-Bindung unter Hyprland konnte nicht gelöst werden");
+        }
+    }
+
+    pub fn bind(
+        backend: &super::HotkeyBackend,
+        runner: &Arc<dyn CommandRunner>,
+        seq: u64,
+        _on_edge: impl Fn(crate::escape::Escape) + Send + 'static,
+    ) -> Option<Self> {
+        match backend {
+            super::HotkeyBackend::Hyprland => {
+                let cmd = lua_string(&format!("{} trigger escape {seq} ", tell_command(std::env::current_exe().ok())));
+                let script = format!(r#"{UNBIND_ESCAPE}
+local cmd = {cmd}
+tell_esc = {{}}
+tell_esc[1] = hl.bind("Escape", hl.dsp.exec_cmd(cmd .. "press"), {{ ignore_mods = true }})
+tell_esc[2] = hl.bind("Escape", hl.dsp.exec_cmd(cmd .. "release"), {{ ignore_mods = true, release = true }})
+"#);
+                let binding = Self::Hyprland(runner.clone());
+                if hypr_eval(&**runner, &script) {
+                    return Some(binding);
+                }
+                eprintln!("tell: Esc unter Hyprland nicht verfügbar");
+                None
+            }
+            #[cfg(target_os = "linux")]
+            super::HotkeyBackend::X11 => match super::x11::EscapeGrab::bind(_on_edge) {
+                Ok(grab) => Some(Self::X11(grab)),
+                Err(e) => {
+                    eprintln!("tell: Esc unter X11 nicht verfügbar: {e}");
+                    None
+                }
+            },
+            _ => None,
+        }
+    }
+}
+
+impl Drop for EscapeBinding {
+    fn drop(&mut self) {
+        match self {
+            Self::Hyprland(runner) => Self::clear_hyprland(&**runner),
+            #[cfg(target_os = "linux")]
+            Self::X11(grab) => grab.stop(),
+        }
+    }
+}
 
 // MARK: Aufnahme
 
@@ -194,6 +278,8 @@ struct Shared {
     state: Mutex<WarmState>,
     /// weckt den Timer-Thread (neue Frist, Ende)
     wake: Condvar,
+    /// schließt eine warme Aufnahme auch im Leerlauf, sobald der Bildschirm gesperrt wird
+    screen_locked: std::sync::OnceLock<Box<dyn Fn() -> bool + Send + Sync>>,
 }
 
 #[derive(Default)]
@@ -280,7 +366,7 @@ impl WarmMic {
         settings: impl Fn() -> MicSettings + Send + Sync + 'static,
         warm_for: Duration,
     ) -> Self {
-        let shared = Arc::new(Shared { state: Mutex::default(), wake: Condvar::new() });
+        let shared = Arc::new(Shared { state: Mutex::default(), wake: Condvar::new(), screen_locked: std::sync::OnceLock::new() });
         let timer = shared.clone();
         std::thread::Builder::new().name("tell-mic-timer".into()).spawn(move || Self::timer(&timer)).expect("Timer-Thread des Mikrofons");
         Self { shared, probe: Box::new(probe), settings: Box::new(settings), fingerprint: None, warm_for }
@@ -290,6 +376,24 @@ impl WarmMic {
     pub fn with_fingerprint(mut self, f: impl Fn() -> Option<String> + Send + Sync + 'static) -> Self {
         self.fingerprint = Some(Box::new(f));
         self
+    }
+
+    /// Sperrabfrage für den Leerlauf-Vorpuffer: sperrt der Bildschirm, bleibt das physische Mikrofon nicht warm offen.
+    pub fn with_screen_locked(self, f: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        let _ = self.shared.screen_locked.set(Box::new(f));
+        self
+    }
+
+    /// Schließt ein warm gehaltenes Mikrofon sofort (z. B. bei Bildschirmsperre), ohne eine aktive Aufnahme zu unterbrechen.
+    pub fn close_warm(&self) {
+        let mut st = self.lock();
+        if st.close_at.is_none() {
+            return;
+        }
+        st.close_at = None;
+        let Some(r) = st.running.take() else { return };
+        drop(st);
+        let _ = r.capture.stop();
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, WarmState> {
@@ -478,9 +582,11 @@ impl WarmMic {
             match st.close_at {
                 None => st = shared.wake.wait(st).unwrap(),
                 Some((at, generation)) => {
+                    let locked = shared.screen_locked.get().is_some_and(|f| f());
                     let now = Instant::now();
-                    if now < at {
-                        st = shared.wake.wait_timeout(st, at - now).unwrap().0;
+                    if !locked && now < at {
+                        let wait = if shared.screen_locked.get().is_some() { (at - now).min(Duration::from_secs(1)) } else { at - now };
+                        st = shared.wake.wait_timeout(st, wait).unwrap().0;
                         continue;
                     }
                     st.close_at = None;
@@ -536,6 +642,49 @@ const TERMINALS: [&str; 12] = [
     "org.gnome.terminal", "gnome-terminal-server", "org.gnome.ptyxis", "xfce4-terminal", "terminator",
 ];
 
+pub fn is_terminal(class: &str) -> bool {
+    TERMINALS.contains(&class.to_lowercase().as_str())
+}
+
+/// So lange darf eine Abfrage beim Tastendruck dauern; danach gilt die Antwort als unbekannt
+const PROBE: Duration = Duration::from_millis(500);
+
+fn probe(runner: &dyn CommandRunner, program: &str, args: &[&str]) -> Option<CmdOutput> {
+    runner.run(program, args, &RunOptions { timeout: PROBE, ..Default::default() }).ok().filter(CmdOutput::success)
+}
+
+/// Programm im Vordergrund, wie der Desktop es nennt (Fensterklasse oder App-ID). `None`: nicht feststellbar, etwa unter
+/// GNOME und KDE mit Wayland, die es keinem Programm sagen.
+pub fn active_app(backend: &super::HotkeyBackend, runner: &dyn CommandRunner) -> Option<String> {
+    let app = match backend {
+        super::HotkeyBackend::Hyprland => parse_active_window(&probe(runner, "hyprctl", &["activewindow", "-j"])?.stdout)?.class,
+        #[cfg(target_os = "linux")]
+        super::HotkeyBackend::X11 => super::x11::active_app()?,
+        _ if runner.exists("swaymsg") => focused_sway_app(&serde_json::from_slice(&probe(runner, "swaymsg", &["-t", "get_tree", "-r"])?.stdout).ok()?)?,
+        _ => return None,
+    };
+    Some(app.trim().to_string()).filter(|a| !a.is_empty())
+}
+
+fn focused_sway_app(node: &serde_json::Value) -> Option<String> {
+    if node["focused"] == true {
+        return node["app_id"].as_str().or_else(|| node["window_properties"]["class"].as_str()).map(str::to_string);
+    }
+    ["nodes", "floating_nodes"].iter().filter_map(|k| node[k].as_array()).flatten().find_map(focused_sway_app)
+}
+
+/// Ist der Bildschirm gesperrt? Unbekannt zählt als nein, die Zeitgrenze der Aufnahme gilt trotzdem.
+pub fn screen_locked(backend: &super::HotkeyBackend, runner: &dyn CommandRunner) -> bool {
+    if *backend == super::HotkeyBackend::Hyprland {
+        if let Some(out) = probe(runner, "hyprctl", &["locked", "-j"]) {
+            if let Some(locked) = serde_json::from_slice::<serde_json::Value>(&out.stdout).ok().and_then(|v| v["locked"].as_bool()) {
+                return locked;
+            }
+        }
+    }
+    probe(runner, "loginctl", &["show-session", "auto", "--property=LockedHint", "--value"]).is_some_and(|o| o.stdout_str().trim() == "yes")
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ActiveWindow {
     class: String,
@@ -545,12 +694,12 @@ struct ActiveWindow {
 
 fn parse_active_window(stdout: &[u8]) -> Option<ActiveWindow> {
     let window: serde_json::Value = serde_json::from_slice(stdout).ok()?;
-    let class = window["class"].as_str().unwrap_or_default().to_lowercase();
+    let class = window["class"].as_str().unwrap_or_default().trim().to_string();
     let id = window["address"]
         .as_str()
         .filter(|s| !s.is_empty())
         .map(str::to_string)
-        .or_else(|| (!class.is_empty()).then(|| format!("class:{class}")))?;
+        .or_else(|| (!class.is_empty()).then(|| format!("class:{}", class.to_lowercase())))?;
     Some(ActiveWindow { class, id })
 }
 
@@ -630,7 +779,7 @@ impl WaylandInjector {
             return Err(InjectError::Unsupported("Zum Einfügen fehlt das Paket wl-clipboard. Dein Text ist gesichert und im Verlauf kopierbar.".into()));
         }
         let active = self.active_window();
-        let chord = if active.as_ref().is_some_and(|w| TERMINALS.contains(&w.class.as_str())) {
+        let chord = if active.as_ref().is_some_and(|w| is_terminal(&w.class)) {
             PasteChord::CtrlShiftV
         } else {
             self.paste_chord
@@ -700,6 +849,60 @@ mod tests {
     use crate::platform::injector::TYPE_CHUNK_CHARS;
     use crate::platform::runner::ScriptedRunner;
     use std::sync::Mutex;
+
+    #[test]
+    fn hyprland_scopes_both_escape_edges_to_the_recording() {
+        let runner = Arc::new(ScriptedRunner::new(&["hyprctl"], |_| Ok(CmdOutput::ok("ok"))));
+        let commands: Arc<dyn CommandRunner> = runner.clone();
+        let binding = EscapeBinding::bind(&crate::platform::HotkeyBackend::Hyprland, &commands, 42, |_| {}).unwrap();
+        let bind = &runner.lines()[0];
+        assert!(bind.contains("trigger escape 42 ") && bind.contains("press") && bind.contains("release = true"));
+        assert!(!bind.contains("non_consuming") && !bind.contains("repeating"));
+        drop(binding);
+        let lines = runner.lines();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[1].contains("bind:unbind()") && !lines[1].contains("hl.unbind"));
+    }
+
+    #[test]
+    fn escape_runs_this_binary_even_from_odd_paths() {
+        let runner = Arc::new(ScriptedRunner::new(&["hyprctl"], |_| Ok(CmdOutput::ok("ok"))));
+        let commands: Arc<dyn CommandRunner> = runner.clone();
+        drop(EscapeBinding::bind(&crate::platform::HotkeyBackend::Hyprland, &commands, 7, |_| {}));
+        let exe = std::env::current_exe().unwrap();
+        assert!(runner.lines()[0].contains(&format!("'{}' trigger escape 7 ", exe.display())), "{}", runner.lines()[0]);
+        assert!(!runner.lines()[0].contains(".local/bin"));
+
+        // Pfad mit Leerzeichen, Anführungszeichen, `$` und `\`: die Shell bekommt genau diese Datei
+        let dir = tempfile::tempdir().unwrap();
+        let odd = dir.path().join("a b'c\"$HOME\\d");
+        std::fs::write(&odd, "").unwrap();
+        let out = std::process::Command::new("sh").arg("-c").arg(format!("printf %s {}", tell_command(Some(odd.clone())))).output().unwrap();
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), odd.to_str().unwrap());
+        assert_eq!(lua_string("a\\b\"c\nd"), r#""a\\b\"c\nd""#);
+        assert_eq!(tell_command(Some(dir.path().join("tell (deleted)"))), "tell");
+        assert_eq!(tell_command(None), "tell");
+    }
+
+    #[test]
+    fn foreground_app_and_lock_state_per_desktop() {
+        use crate::platform::HotkeyBackend::{Hyprland, WaylandPortal};
+        let runner = |tools: &[&str], reply: &'static str| ScriptedRunner::new(tools, move |_| Ok(CmdOutput::ok(reply)));
+        let hypr = |reply| active_app(&Hyprland, &runner(&["hyprctl"], reply));
+        assert_eq!(hypr(r#"{"address":"0x1","class":"org.keepassxc.KeePassXC"}"#).as_deref(), Some("org.keepassxc.KeePassXC"));
+        assert_eq!((hypr("{}"), hypr(r#"{"address":"0x1","class":" "}"#), hypr("kaputt")), (None, None, None));
+
+        let tree = r#"{"focused":false,"nodes":[{"nodes":[{"app_id":"foot","focused":false}],"floating_nodes":[{"app_id":null,"window_properties":{"class":"Slack"},"focused":true}]}]}"#;
+        assert_eq!(active_app(&WaylandPortal, &runner(&["swaymsg"], tree)).as_deref(), Some("Slack"));
+        assert_eq!(active_app(&WaylandPortal, &runner(&["swaymsg"], r#"{"nodes":[{"focused":true}]}"#)), None);
+        assert_eq!(active_app(&WaylandPortal, &runner(&[], tree)), None, "ohne sway sagt es niemand");
+
+        assert!(screen_locked(&Hyprland, &runner(&["hyprctl"], r#"{"locked": true}"#)));
+        assert!(!screen_locked(&Hyprland, &runner(&["hyprctl"], r#"{"locked": false}"#)));
+        assert!(screen_locked(&WaylandPortal, &runner(&["loginctl"], "yes\n")));
+        assert!(!screen_locked(&WaylandPortal, &runner(&["loginctl"], "no\n")));
+        assert!(!screen_locked(&WaylandPortal, &runner(&["loginctl"], "")));
+    }
 
     fn desktop(tools: &[&str], class: &'static str, broken: &'static [&'static str]) -> Arc<ScriptedRunner> {
         with_clipboard(&Clipboard::new(TEXT, "alt"), tools, class, broken)

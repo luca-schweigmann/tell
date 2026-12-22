@@ -227,7 +227,7 @@ public enum SyncReplicator {
 
     enum Pull { case pulled, privacyBlocked, rejected, tooLarge, quarantined, unavailable, failed }
 
-    enum PullVerdict {
+    package enum PullVerdict {
         case accepted(ChangeBundle)
         case privacyBlocked(safeRecords: [SyncRecord], device: String)
         case rejected
@@ -260,13 +260,71 @@ public enum SyncReplicator {
         }
     }
 
+    private static func downloadFailure(_ error: Error) -> Pull {
+        if isTransient(error) { return .failed }
+        if (error as? SyncTransportError) == .tooLarge || (error as? FolderSyncTransport.Failure) == .tooLarge {
+            return .tooLarge
+        }
+        return isGone(error) || error is SyncEnvelope.Failure ? .rejected : .unavailable
+    }
+
+    /// Read-only consumers have no mirror. Persist retry names before advancing past them.
+    package struct ImportPage {
+        private let remote: any SyncTransport
+        private let cursorURL: URL
+        private let cursor: String?
+        private let last: String?
+        private let previous: Set<String>
+        package let names: [String]
+        package var quarantine = Set<String>()
+
+        package init(from remote: any SyncTransport, cursorURL: URL, reset: Bool = false) async throws {
+            self.remote = remote
+            self.cursorURL = cursorURL
+            cursor = remote.durableCursor && !reset ? try? String(contentsOf: cursorURL, encoding: .utf8) : nil
+            let page = try await remote.listAll(after: cursor)
+            last = page.lastCursor
+            let listed = page.items.map(\.name)
+            let file = cursorURL.appendingPathExtension("retry")
+            if remote.durableCursor, FileManager.default.fileExists(atPath: file.path) {
+                previous = try JSONDecoder().decode(Set<String>.self, from: Data(contentsOf: file))
+            } else {
+                previous = []
+            }
+            names = listed + previous.subtracting(listed).sorted()
+        }
+
+        package mutating func download(_ name: String) async throws -> Data? {
+            do {
+                let data = try await remote.download(name)
+                return data.count <= SyncBlobName.maxBytes ? data : nil
+            } catch {
+                if error is CancellationError { throw error }
+                let failure = downloadFailure(error)
+                if failure == .failed { throw error }
+                if failure == .unavailable { quarantine.insert(name) }
+                return nil
+            }
+        }
+
+        package func commit() throws {
+            guard remote.durableCursor, quarantine != previous || last != cursor else { return }
+            try FileManager.default.createDirectory(at: cursorURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            if quarantine != previous {
+                try JSONEncoder().encode(quarantine).write(to: cursorURL.appendingPathExtension("retry"), options: .atomic)
+            }
+            if let last, last != cursor { try Data(last.utf8).write(to: cursorURL, options: .atomic) }
+        }
+    }
+
     /// Prüft einen geladenen Blob einmalig: echt und lesbar → annehmen; durch `privacyLocks` gesperrt → nicht spiegeln
     /// und zur Remote-Löschung vormerken (sichere Reste separat bewahren); unbekanntes Schema → Quarantäne; fremd,
     /// manipuliert oder geschütztes Profil → ablehnen.
-    static func inspectPull(_ data: Data, key: SyncKey, privacyLocks: PrivacyLocks) -> PullVerdict {
+    package static func inspectPull(_ data: Data, key: SyncKey, privacyLocks: PrivacyLocks) -> PullVerdict {
         guard data.count <= SyncBlobName.maxBytes else { return .tooLarge }
         guard let plain = try? SyncEnvelope.openPayload(data, key: key) else { return .rejected }
         guard let bundle = try? JSONDecoder().decode(ChangeBundle.self, from: plain) else { return .quarantined }
+        guard !bundle.records.contains(where: { $0.key.kind == .dictation }) else { return .rejected }
         let admissions = bundle.records.map(\.admission)
         if admissions.contains(.violation) { return .rejected }
         if !privacyLocks.isEmpty, bundle.records.contains(where: { privacyLocks.blocks($0) }) {
@@ -308,12 +366,7 @@ public enum SyncReplicator {
             let d: Data
             do { d = try await remote.download(name) } catch {
                 if error is CancellationError { throw error }
-                if isTransient(error) { return .failed }
-                let tooBig = (error as? SyncTransportError) == .tooLarge || (error as? FolderSyncTransport.Failure) == .tooLarge
-                if tooBig { return .tooLarge }
-                // Nur ein belegt verschwundener Blob ist endgültig weg; jeder andere Fehler (423, 4xx, Lesefehler) bleibt in
-                // der Quarantäne und wird jede Runde erneut versucht – der Cursor ist schon an ihm vorbei.
-                return isGone(error) ? .rejected : .unavailable
+                return downloadFailure(error)
             }
             switch inspectPull(d, key: key, privacyLocks: privacyLocks) {
             case .accepted(let bundle):

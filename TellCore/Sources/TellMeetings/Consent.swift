@@ -88,9 +88,11 @@ public struct CalendarEventCandidate: Sendable, Equatable {
     public var start: Date
     public var isAllDay: Bool
     /// Teilnehmer ohne den Besitzer des Geräts
-    public var attendees: [String]
+    public var participants: [Attendee]
+    public var recurringSeriesId: String?
+    public var attendees: [String] { participants.map(\.name) }
     public init(id: String, title: String, start: Date, isAllDay: Bool = false, attendees: [String] = []) {
-        self.id = id; self.title = title; self.start = start; self.isAllDay = isAllDay; self.attendees = attendees
+        self.id = id; self.title = title; self.start = start; self.isAllDay = isAllDay; self.participants = attendees.map { Attendee(name: $0) }
     }
 }
 

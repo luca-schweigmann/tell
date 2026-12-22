@@ -15,7 +15,7 @@ ICON = os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "share", 
 BARS, BAR, GAP, TALL = 12, 2.0, 1.75, 15
 PROCESSING_GATE = 0.25
 SIGNAL_THRESHOLD = 0.04
-# Einheitliche Tell-Designsprache: Signal-Vermilion für Stimme/Pegel, Platin in Ruhe
+# Einheitliche Tell-Designsprache: Signal-Vermilion nur während der Aufnahme (Stimme/Pegel), sonst Platin
 SIGNAL = (1.0, 0.322, 0.196)  # #FF5232
 ACTION = (0.839, 0.227, 0.141)  # #D63A24
 INK = (0.91, 0.92, 0.95)
@@ -45,9 +45,23 @@ def bar_color(level):
     return (*SIGNAL, min(1.0, 0.58 + 0.42 * level))
 
 
+def dot_color(active):
+    """Umwandeln ist keine Aufnahme: der wandernde Punkt ist nur heller, nie Vermilion (DESIGN.md)."""
+    return (*INK, 0.95 if active else 0.32)
+
+
 def process_phase(held):
     """Drei sanfte Punkte, einer je knapp 0,3 s hell; ruhige, deduplizierte Redraws."""
     return int(max(0.0, held) * 3) % 3
+
+
+def pill_text(state, held, now, cancel_until):
+    if state == "recording":
+        timer = f"{int(held) // 60}:{int(held) % 60:02d}" if held >= 5 else ""
+        if cancel_until is not None and now <= cancel_until:
+            return f"Nochmal Esc zum Abbrechen  {timer}".rstrip()
+        return timer
+    return "Wandle um …" if waiting_for(held, state) else ""
 
 
 def _self_test():
@@ -64,7 +78,14 @@ def _self_test():
     assert bar_color(0.0)[2] == INK[2] and bar_color(0.0)[3] < 0.5
     hot = bar_color(0.9)
     assert hot[:3] == SIGNAL and hot[3] > 0.8
+    assert dot_color(True)[:3] == dot_color(False)[:3] == INK and dot_color(True)[3] > dot_color(False)[3]
     assert process_phase(0.0) == 0 and process_phase(0.34) == 1 and process_phase(0.67) == 2
+    assert pill_text("recording", 30, 50, 52.5) == "Nochmal Esc zum Abbrechen  0:30"
+    assert pill_text("recording", 32.5, 52.5, 52.5) == "Nochmal Esc zum Abbrechen  0:32"
+    assert pill_text("recording", 32.501, 52.501, 52.5) == "0:32"
+    assert pill_text("transcribing", 1, 51, 52.5) == "Wandle um …"
+    assert pill_text("idle", 1, 51, 52.5) == ""
+    assert pill_text("recording", 0, 51, None) == ""
     print("tell-pill self-test ok")
 
 
@@ -106,6 +127,7 @@ class Pill(Gtk.Application):
         Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
 
         self.state, self.since = "idle", 0
+        self.cancel_until = None
         self.levels = deque([0.0] * BARS, BARS)
         # nur echte Änderungen lösen Resize/Redraw aus, nicht jedes Pegel-Update
         self._layout, self._draw_key, self._waiting, self._phase = None, None, False, 0
@@ -135,14 +157,16 @@ class Pill(Gtk.Application):
                     s.connect(SOCKET)
                     s.sendall(b'{"cmd":"watch"}\n')
                     for line in s.makefile():
-                        GLib.idle_add(self.show, json.loads(line))
+                        GLib.idle_add(self.show, json.loads(line), time.monotonic())
             except OSError:
                 pass
             GLib.idle_add(self.show, {"state": "idle"})
             time.sleep(1)
 
-    def show(self, now):
+    def show(self, now, received=None):
         state = now["state"]
+        left = now.get("cancel_hint_seconds")
+        self.cancel_until = received + left if left is not None else None
         if state != self.state:
             self.state, self.since = state, time.monotonic()
             self.levels.extend([0.0] * BARS)
@@ -152,14 +176,11 @@ class Pill(Gtk.Application):
         self.tick(None)
 
     def tick(self, since):
-        held = time.monotonic() - self.since
+        now = time.monotonic()
+        held = now - self.since
         waiting = waiting_for(held, self.state)
         window_visible = self.state != "idle"
-        text = ""
-        if self.state == "recording" and held >= 5:
-            text = f"{int(held) // 60}:{int(held) % 60:02d}"
-        elif waiting:
-            text = "Wandle um …"
+        text = pill_text(self.state, held, now, self.cancel_until)
         label_visible = bool(text)
         layout = (window_visible, label_visible, text)
         if layout != self._layout:
@@ -183,13 +204,13 @@ class Pill(Gtk.Application):
 
     def draw(self, _area, cr, _width, height):
         if self._waiting:
-            # sanfter Verarbeitungs-Indikator: drei ruhige Punkte, der aktuelle in Signal-Vermilion
+            # sanfter Verarbeitungs-Indikator: drei ruhige Punkte, der aktuelle heller
             phase = self._phase
             step = (BAR + GAP) * 4
             for i in range(3):
                 x = (BARS * (BAR + GAP) - step * 2) / 2 + i * step
                 r = 2.0
-                cr.set_source_rgba(*(SIGNAL if i == phase else INK), 0.95 if i == phase else 0.32)
+                cr.set_source_rgba(*dot_color(i == phase))
                 cr.arc(x, height / 2, r, 0, 2 * math.pi)
                 cr.fill()
             return

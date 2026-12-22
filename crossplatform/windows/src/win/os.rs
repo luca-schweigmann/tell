@@ -1,11 +1,12 @@
 //! Echtes Windows hinter `InsertOs`: Vordergrundfenster, Integritätsstufen, Zwischenablage, `SendInput`.
 
 use super::wide;
+use crate::session::{secure_lock, FieldProbe, Lock, UiaProbe};
 use crate::insert::{plain_text_only_marked, uipi_blocks, ClipboardContent, ClipboardToken, InsertOs, WindowId};
 use std::cell::Cell;
 use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 use std::time::Duration;
-use tell_core::platform::windows::WindowsInjector;
+use tell_core::platform::windows::{send_keys, KeyStep, WindowsInjector, MODIFIER_VKS, PASTE_STEPS};
 use tell_core::platform::TextInjector;
 use windows_sys::Win32::Foundation::{CloseHandle, GlobalFree, HANDLE, HGLOBAL, HWND};
 use windows_sys::Win32::Security::{GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TokenIntegrityLevel, TOKEN_MANDATORY_LABEL, TOKEN_QUERY};
@@ -16,7 +17,7 @@ use windows_sys::Win32::System::DataExchange::{
 use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE};
 use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION};
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VK_CONTROL, VK_V};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DispatchMessageW, GetClassNameW, GetForegroundWindow, GetGUIThreadInfo, GetWindowLongPtrW, GetWindowThreadProcessId,
     PeekMessageW, SendMessageTimeoutW, ES_PASSWORD, GUITHREADINFO, GWL_STYLE, HWND_MESSAGE, MSG, PM_REMOVE, SMTO_ABORTIFHUNG, SMTO_BLOCK,
@@ -337,10 +338,6 @@ fn replace(text: Option<&str>, transient: bool, only: Only) -> Result<Option<Cli
     Ok(Some(ClipboardToken { mark, sequence }))
 }
 
-fn key(vk: u16, flags: u32) -> INPUT {
-    INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: vk, wScan: 0, dwFlags: flags, time: 0, dwExtraInfo: 0 } } }
-}
-
 /// Edit-Control-Nachricht für das Passwortzeichen (`EM_GETPASSWORDCHAR`)
 const EM_GETPASSWORDCHAR: u32 = 0x00D2;
 
@@ -377,6 +374,79 @@ fn password_control(hwnd: HWND) -> bool {
         );
         ok != 0 && result != 0
     }
+}
+
+// MARK: Sicherer Kontext (Passwortfelder, ausgeschlossene Apps, Sicherer Desktop)
+
+/// `Some(true)`, wenn die Eingabe auf einem anderen als dem normalen Desktop liegt (UAC-Abfrage, Anmeldung, Sperrbildschirm);
+/// `None`, wenn sich das nicht feststellen lässt
+pub fn secure_desktop() -> Option<bool> {
+    use windows_sys::Win32::System::StationsAndDesktops::{CloseDesktop, GetUserObjectInformationW, OpenInputDesktop, DESKTOP_READOBJECTS, UOI_NAME};
+    // SAFETY: Handle wird nur gelesen und sofort geschlossen; der Puffer hat die übergebene Größe.
+    unsafe {
+        let desk = OpenInputDesktop(0, 0, DESKTOP_READOBJECTS);
+        if desk.is_null() {
+            // Auf den Winlogon-Desktop kommt ein normaler Prozess nicht: genau das ist der sichere Desktop
+            return Some(true);
+        }
+        let mut name = [0u16; 64];
+        let mut needed = 0u32;
+        let ok = GetUserObjectInformationW(desk, UOI_NAME, name.as_mut_ptr().cast(), (name.len() * 2) as u32, &mut needed);
+        CloseDesktop(desk);
+        if ok == 0 {
+            return None;
+        }
+        let len = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+        Some(!String::from_utf16_lossy(&name[..len]).eq_ignore_ascii_case("Default"))
+    }
+}
+
+/// Alles außer UIA (schnell, Win32): für den Hotkey-Thread, der die UIA-Antwort asynchron nachholt
+pub fn quick_probe(target: Option<WindowId>, cfg: &tell_core::config::Config) -> FieldProbe {
+    let window = target.or_else(|| WinOs.foreground());
+    FieldProbe {
+        secure_desktop: secure_desktop(),
+        // Programm nicht lesbar, aber Ausschlussliste aktiv: fail-closed gesperrt (auch keine Bildschirm-Begriffe)
+        excluded: window.is_some_and(|w| tell_core::config::profiles::is_excluded_window(cfg, window_exe(w).as_deref())),
+        win32_password: window.is_some_and(|w| WinOs.is_password_field(w)),
+        uia: UiaProbe::NotAsked,
+    }
+}
+
+/// Grund, warum gerade nicht diktiert oder eingefügt werden darf (fail-closed). Wartet höchstens `uia::FOCUS_TIMEOUT`.
+pub fn secure_context_reason(target: Option<WindowId>, cfg: &tell_core::config::Config) -> Option<Lock> {
+    let mut probe = quick_probe(target, cfg);
+    if let Some(lock) = secure_lock(&probe) {
+        return Some(lock);
+    }
+    probe.uia = super::uia::focused(super::uia::FOCUS_TIMEOUT).map(UiaProbe::Field).unwrap_or(UiaProbe::Failed);
+    secure_lock(&probe)
+}
+
+/// Passwortfeld, ausgeschlossene App, Sicherer Desktop oder nicht prüfbar: dann kein Diktat, kein Einfügen, kein Lernen
+pub fn is_secure_context(cfg: &tell_core::config::Config) -> bool {
+    secure_context_reason(None, cfg).is_some()
+}
+
+/// Bildschirm-Begriffe im Hintergrund anstoßen; `None` bei Passwortfeldern, ausgeschlossenen Apps und Sicherem Desktop
+pub fn screen_terms_async(target: Option<WindowId>, cfg: &tell_core::config::Config) -> Option<std::sync::mpsc::Receiver<Vec<String>>> {
+    let window = target.or_else(|| WinOs.foreground())?;
+    if secure_lock(&quick_probe(Some(window), cfg)).is_some() {
+        return None;
+    }
+    Some(super::uia::screen_texts_async(window))
+}
+
+/// Begriffe aus angestoßenen Bildschirm-Texten (Produktnamen, Namen, Fachwörter); leer, wenn UIA nicht rechtzeitig antwortet
+pub fn collect_screen_terms(rx: Option<std::sync::mpsc::Receiver<Vec<String>>>, timeout: Duration) -> Vec<String> {
+    let texts = rx.and_then(|rx| rx.recv_timeout(timeout).ok()).unwrap_or_default();
+    tell_core::context::terms_from_screen_text(&texts)
+}
+
+/// Begriffe aus dem Fenster `target` für die Nachbearbeitung. Leer bei Passwortfeldern, ausgeschlossenen Apps und wenn
+/// UIA nicht antwortet.
+pub fn read_screen_terms(target: Option<WindowId>, cfg: &tell_core::config::Config) -> Vec<String> {
+    collect_screen_terms(screen_terms_async(target, cfg), Duration::from_millis(400))
 }
 
 /// Aktuelle Windows-Sequenznummer der Zwischenablage, ohne die Zwischenablage zu öffnen (schnell, release-tauglich)
@@ -465,10 +535,15 @@ impl InsertOs for WinOs {
     }
 
     fn send_paste(&self) -> Result<(), String> {
-        let inputs = [key(VK_CONTROL, 0), key(VK_V, 0), key(VK_V, KEYEVENTF_KEYUP), key(VK_CONTROL, KEYEVENTF_KEYUP)];
-        // SAFETY: `inputs` ist ein gültiger Puffer aus vier INPUT-Strukturen.
-        let sent = unsafe { SendInput(inputs.len() as u32, inputs.as_ptr(), std::mem::size_of::<INPUT>() as i32) };
-        (sent as usize == inputs.len()).then_some(()).ok_or_else(|| "SendInput hat Strg+V nicht angenommen.".to_string())
+        send_keys(&PASTE_STEPS)
+    }
+
+    fn held_modifiers(&self) -> Vec<u16> {
+        MODIFIER_VKS.into_iter().filter(|&vk| Self::keys_down(&[vk])).collect()
+    }
+
+    fn send_keys(&self, steps: &[KeyStep]) -> Result<(), String> {
+        send_keys(steps)
     }
 
     fn sleep(&self, d: Duration) {

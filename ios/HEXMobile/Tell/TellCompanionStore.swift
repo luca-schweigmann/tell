@@ -18,6 +18,7 @@ final class TellCompanionStore {
     let glossaryStore: TellGlossaryStore
     let snippetStore: TellSnippetStore
     let sync: TellSyncController
+    let agents: MobileAgents
 
     private(set) var searchRevision = 0
 
@@ -97,13 +98,16 @@ final class TellCompanionStore {
         glossaryStore: TellGlossaryStore = TellGlossaryStore(),
         snippetStore: TellSnippetStore = TellSnippetStore(),
         sync: TellSyncController? = nil,
+        agents: MobileAgents? = nil,
         makeSummarizer: (() -> TellMeetingSummarizer)? = nil
     ) {
         self.historyStore = historyStore
         self.meetingStore = meetingStore
         self.glossaryStore = glossaryStore
         self.snippetStore = snippetStore
-        self.sync = sync ?? TellSyncController()
+        let controller = sync ?? TellSyncController()
+        self.sync = controller
+        self.agents = agents ?? MobileAgents(sync: controller.store, history: historyStore, meetings: meetingStore)
         let isTesting = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
         self.makeSummarizer = makeSummarizer ?? {
             isTesting ? TellMeetingSummarizer(enricher: ExtractiveEnricher()) : TellMeetingSummarizer()
@@ -148,6 +152,13 @@ final class TellCompanionStore {
 
     func meeting(id: String) -> TellMeeting? {
         meetingLookup[id] ?? meetings.first { $0.id == id }
+    }
+
+    /// A menu can outlive its transcript row. Resolve both the lock and the text again on tap.
+    func clipboardText(meetingID: String, turn: TellTranscriptTurn) -> String? {
+        guard let locks = try? meetingStore.loadLockedIDs(), locks[meetingID] == nil,
+              let current = meeting(id: meetingID), !current.isLocalOnly else { return nil }
+        return current.transcript.first { $0.id == turn.id && $0.text == turn.text }?.text
     }
 
     func reloadAll() {
@@ -199,6 +210,7 @@ final class TellCompanionStore {
         source: TellHistoryEntry.Source,
         language: String? = nil,
         durationSeconds: TimeInterval? = nil,
+        shareable: Bool = false,
         createdAt: Date = Date()
     ) -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -217,6 +229,10 @@ final class TellCompanionStore {
         }
         do {
             history = try historyStore.appendDurably(entry)
+            if shareable, source == .app {
+                agents.dictation(entry)
+                if agents.settings.syncDictations { noteLocalChange() }
+            }
             return true
         } catch {
             if !history.contains(where: { $0.id == id }) { history.insert(entry, at: 0) }
@@ -360,6 +376,7 @@ final class TellCompanionStore {
         }
         meetings.sort { $0.start > $1.start }
         try persistMeetingsThrowing()
+        if !isSnapshotFixture { agents.completed(meeting) }
     }
 
     /// Records a running meeting's `Lokal` lock in the durable registry before the UI shows it
@@ -567,29 +584,9 @@ final class TellCompanionStore {
     /// step could not be saved.
     @discardableResult
     func releaseRecoveredLock(id: String) -> Bool {
-        releaseLock(id: id, recovered: true)
-    }
-
-    func canReleaseLocalRecording(_ meeting: TellMeeting) -> Bool {
-        guard meeting.isLocalOnly, meeting.localLabel == "Lokal", meeting.syncProfile == nil,
-              let registry = refreshLockRegistry(), registry[meeting.id] == "Lokal",
-              removedOnMacIDsReadable, !removedOnMacIDs.contains(meeting.id),
-              (try? meetingStore.loadLockMarkers())?[meeting.id]?.origin == .localRecording else { return false }
-        if meeting.audioDirectoryName != nil {
-            guard let folder = audioFolder(of: meeting), let manifest = TellAudioSpool.readManifest(in: folder),
-                  manifest.meetingID == meeting.id, manifest.isLocalOnly, manifest.localLabel == "Lokal" else { return false }
-        }
-        return true
-    }
-
-    func releaseLocalRecording(id: String) -> Bool {
-        releaseLock(id: id, recovered: false)
-    }
-
-    private func releaseLock(id: String, recovered: Bool) -> Bool {
         guard !isSnapshotFixture,
               let idx = meetings.firstIndex(where: { $0.id == id }),
-              (recovered ? canReleaseRecoveredLock(meetings[idx]) : canReleaseLocalRecording(meetings[idx])),
+              canReleaseRecoveredLock(meetings[idx]),
               localMeetings == .loaded, pendingLocalMeetings == .loaded else { return false }
         let previous = meetings
         let folder = audioFolder(of: meetings[idx])
@@ -598,8 +595,7 @@ final class TellCompanionStore {
         func restoreLock() {
             if let folder, let previousManifest { try? TellAudioSpool.writeManifest(previousManifest, in: folder) }
             // Restore the original kind of lock if a later archive write failed.
-            if recovered { try? meetingStore.recordRecoveredLock(meetingID: id, label: label) }
-            else { try? meetingStore.recordLocalRecording(id: id) }
+            try? meetingStore.recordRecoveredLock(meetingID: id, label: label)
             meetings = previous
             try? persistMeetingsThrowing()
         }
@@ -727,16 +723,23 @@ final class TellCompanionStore {
             replaceTranscript(at: idx, with: merged)
         }
         let wasPending = meetings[idx].needsTranscription
+        let previousMeta = meetings[idx].syncMeta
         if completed {
             meetings[idx].needsTranscription = false
+            // Only local transcription changes completion metadata. Preserve imported Mac records byte for byte.
+            if wasPending, let m = meetings[idx].agentMeeting {
+                meetings[idx].syncMeta = MeetingDatabase.record(m).meta
+            }
         }
         do {
             try persistMeetingsThrowing()
+            if completed, !isSnapshotFixture { agents.completed(meetings[idx]) }
             return true
         } catch {
             // Not on disk: the meeting still needs its transcription, also in memory.
             if completed, let current = meetings.firstIndex(where: { $0.id == id }) {
                 meetings[current].needsTranscription = wasPending
+                meetings[current].syncMeta = previousMeta
             }
             return false
         }

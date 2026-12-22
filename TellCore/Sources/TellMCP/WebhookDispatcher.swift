@@ -9,6 +9,12 @@ public struct WebhookRequest: Sendable, Equatable {
     public var url: URL
     public var headers: [String: String]
     public var body: Data
+    var pinnedAddress: String?
+    var stillAllowed: (@Sendable () -> Bool)?
+
+    public static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.url == rhs.url && lhs.headers == rhs.headers && lhs.body == rhs.body && lhs.pinnedAddress == rhs.pinnedAddress
+    }
 }
 
 public struct WebhookResponse: Sendable, Equatable {
@@ -19,6 +25,7 @@ public struct WebhookResponse: Sendable, Equatable {
 public enum WebhookTransportError: Error, Sendable, Equatable {
     case timeout
     case blockedTarget
+    case revoked
     case network
 }
 
@@ -55,6 +62,12 @@ public struct URLSessionWebhookTransport: WebhookHTTPTransport {
     public func send(_ request: WebhookRequest) async throws -> WebhookResponse {
         // zweite Absicherung neben dem Dispatcher: auch ein direkter Aufruf sendet nie an ein verbotenes Ziel
         guard case .success = WebhookTargetValidator.validate(request.url.absoluteString) else { throw WebhookTransportError.blockedTarget }
+        if let address = request.pinnedAddress {
+            return try await PinnedWebhook.send(request, address: address)
+        }
+        #if os(iOS)
+        throw WebhookTransportError.blockedTarget
+        #else
         var r = URLRequest(url: request.url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: Self.timeout)
         r.httpMethod = "POST"
         r.httpBody = request.body
@@ -71,6 +84,7 @@ public struct URLSessionWebhookTransport: WebhookHTTPTransport {
         } catch {
             throw WebhookTransportError.network
         }
+        #endif
     }
 }
 
@@ -133,14 +147,38 @@ public final class WebhookDispatcher: Sendable {
     public let outbox: WebhookOutbox
     private let busy = Busy()
     private let meetings: MeetingCleanup
+    public struct MobilePolicy: Sendable {
+        let privateNetwork: @Sendable () -> Bool
+        let permits: @Sendable (WebhookPermit.Resource, String, WebhookEvent, WebhookJSON?) -> Bool
+
+        public init(privateNetwork: @escaping @Sendable () -> Bool,
+                    permits: @escaping @Sendable (WebhookPermit.Resource, String, WebhookEvent, WebhookJSON?) -> Bool) {
+            self.privateNetwork = privateNetwork
+            self.permits = permits
+        }
+    }
+    private let history: DictationHistory?
+    private let mobile: MobilePolicy?
 
     // Ein alter Outbox-Eintrag ist kein Freigabebeleg. Auch während des Profilwechsels
     // und bei unlesbarem Journal oder Sperrstatus bleibt der Inhalt auf dem Gerät.
     private func allowsMeeting(_ id: String, event: WebhookEvent) -> Bool {
+        if let mobile { return mobile.permits(.meeting, id, event, nil) }
         do {
-            guard MeetingID.isSafe(id), try meetings.shares.isNotExcluded(id),
-                  try !meetings.heldFromMirroring().contains(id), try !meetings.database.hasProtectedCopy(id),
-                  let m = meetings.archive.exportableMeeting(id), m.id == id else { return false }
+            guard MeetingID.isSafe(id), try !meetings.heldFromMirroring().contains(id),
+                  try !meetings.database.hasProtectedCopy(id) else { return false }
+            let share = try meetings.shares.checkedRecords()[id]
+            let gate = gate()
+            if event == .meetingDeleted {
+                guard gate.isOpen(.meetings),
+                      (share == nil && gate.agents.meetings == .on) || (share?.isExcluded == true && share?.revokedByDeletion == true),
+                      meetings.archive.isAbsent(id), try meetings.database.meeting(id) == nil else { return false }
+                return true
+            }
+            guard share?.isExcluded != true, let m = meetings.archive.exportableMeeting(id) else { return false }
+            if event == .meetingCreated || event == .meetingUpdated {
+                guard gate.meeting(m, share) else { return false }
+            }
             return WebhookPermit.meetingTime(m, event: event) != nil
         } catch { return false }
     }
@@ -167,8 +205,12 @@ public final class WebhookDispatcher: Sendable {
                 privacy: @escaping @Sendable () -> AgentPrivacy = { AgentPrivacyStore().load() },
                 archive: MeetingArchive = MeetingArchive(),
                 agents: (@Sendable () -> AgentAccess)? = nil,
+                history: DictationHistory? = nil,
+                mobile: MobilePolicy? = nil,
                 resolver: @escaping WebhookHostResolver = systemWebhookResolve,
                 now: @escaping @Sendable () -> Date = { Date() }) {
+        self.history = history
+        self.mobile = mobile
         meetings = MeetingCleanup(archive: archive, database: MeetingDatabase(directory: archive.dir.deletingLastPathComponent()),
                                   shares: AgentShareStore(url: archive.dir.appendingPathComponent("agent-shares.json")),
                                   audioRoot: archive.dir.appendingPathComponent("audio"))
@@ -186,22 +228,31 @@ public final class WebhookDispatcher: Sendable {
     public func emit(_ permit: WebhookPermit) -> Int {
         let cfg = config()
         // Die Sperrliste hat das Permit schon belegt, `deliverDue` prüft sie vor dem Senden noch einmal
-        let gate = AgentGate(agents: agents?(), privacy: privacy(), lists: MCPAccessSettings(dictations: true))
+        let gate = mobile == nil && permit.resource != .meeting ? AgentGate(agents: agents?(), privacy: privacy(), lists: MCPAccessSettings(dictations: true)) : gate()
         guard gate.event(permit.resource, id: permit.resourceID, key: permit.privacyKey) else { return 0 }
         let targets = cfg.activeEndpoints(secrets: secrets).filter { $0.subscribes(to: permit.event) }
         guard !targets.isEmpty else { return 0 }
         let meeting = permit.resource == .meeting
         guard !meeting || allowsMeeting(permit.resourceID, event: permit.event) else { return 0 }
-        let eventID = meeting ? Self.stableID([cfg.sourceDevice, permit.event.rawValue, permit.resourceID]) : UUID().uuidString.lowercased()
+        let stable = (meeting && permit.event != .meetingUpdated && permit.event != .meetingDeleted) || (mobile != nil && permit.resource == .dictation)
+        let eventID = stable ? Self.stableID([cfg.sourceDevice, permit.event.rawValue, permit.privacyKey ?? permit.resourceID])
+                             : UUID().uuidString.lowercased()
         var queued = 0
         for ep in targets {
-            var data: [String: WebhookJSON] = ep.payloadMode == .inline ? permit.inline : [:]
+            if let mobile {
+                guard WebhookTargetValidator.mobileTarget(ep.url, privateNetwork: mobile.privateNetwork()) != nil,
+                      mobile.permits(permit.resource, permit.resourceID, permit.event, permit.inline["text"]) else { continue }
+            }
+            let mode = permit.event.requiresIDOnly ? WebhookPayloadMode.idOnly : ep.payloadMode
+            var data: [String: WebhookJSON] = mode == .inline ? permit.inline : [:]
             data["resource"] = .string(permit.resource.rawValue)
             let envelope = WebhookEnvelope(eventID: eventID, event: permit.event, occurredAt: permit.occurredAt.formatted(.iso8601),
-                                           sourceDevice: cfg.sourceDevice, resourceID: permit.resourceID, payloadMode: ep.payloadMode,
+                                           sourceDevice: cfg.sourceDevice, resourceID: permit.resourceID, payloadMode: mode,
                                            data: data)
             guard let body = try? envelope.body() else { continue }
-            let deliveryID = meeting ? Self.stableID([eventID, ep.id]) : UUID().uuidString.lowercased()
+            let deliveryID = stable ? Self.stableID([eventID, ep.id]) : UUID().uuidString.lowercased()
+            if meeting && (!self.gate().event(.meeting, id: permit.resourceID, key: nil)
+                           || !allowsMeeting(permit.resourceID, event: permit.event)) { continue }
             if outbox.enqueue(id: deliveryID, endpointID: ep.id, event: permit.event.rawValue,
                               resource: permit.resource.rawValue, eventID: eventID, body: body,
                               privacyKey: permit.privacyKey, at: now()) { queued += 1 }
@@ -218,6 +269,12 @@ public final class WebhookDispatcher: Sendable {
         var summary = WebhookRunSummary()
         guard busy.acquire() else { return summary }
         defer { busy.release() }
+        // The desktop app and a headless reader may share this outbox.
+        guard outbox.exists else { return summary }
+        let fd = open(outbox.url.path + ".lock", O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0o600)
+        guard fd >= 0 else { return summary }
+        defer { close(fd) }
+        guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { return summary }
         let cfg = config()
         let gate = gate()
         // Im Modus „Nur auf diesem Gerät“ bleiben ausstehende Zustellungen zurückgestellt ohne Fehlversuch.
@@ -233,6 +290,7 @@ public final class WebhookDispatcher: Sendable {
             guard let envelope = try? JSONDecoder().decode(WebhookEnvelope.self, from: due.body),
                   envelope.event == event, envelope.data["resource"] == .string(e.resource),
                   let resource = WebhookPermit.Resource(rawValue: e.resource),
+                  !event.requiresIDOnly || (resource == .meeting && envelope.payloadMode == .idOnly && envelope.data.count == 1),
                   gate.event(resource, id: envelope.resourceID, key: e.privacyKey),
                   resource != .meeting || allowsMeeting(envelope.resourceID, event: event) else {
                 outbox.cancel(id: e.id, reason: "access_revoked", at: now()); summary.cancelled += 1; continue
@@ -242,7 +300,7 @@ public final class WebhookDispatcher: Sendable {
         let results = await withTaskGroup(of: (String, WebhookDeliveryResult).self) { group in
             for (due, ep, event, meetingID) in work {
                 group.addTask {
-                    let result = await self.attempt(ep, deliveryID: due.entry.id, event: event, body: due.body, meetingID: meetingID)
+                    let result = await self.attempt(ep, deliveryID: due.entry.id, event: event, body: due.body, meetingID: meetingID, privacyKey: due.entry.privacyKey)
                     return (due.entry.id, result)
                 }
             }
@@ -282,33 +340,69 @@ public final class WebhookDispatcher: Sendable {
     }
 
     /// Ein Sendeversuch: Ziel prüfen, DNS gegen die Sperrliste prüfen, Secret holen (fail-closed), signieren, senden
-    func attempt(_ ep: WebhookEndpoint, deliveryID: String, event: WebhookEvent, body: Data, meetingID: String? = nil) async -> WebhookDeliveryResult {
+    func attempt(_ ep: WebhookEndpoint, deliveryID: String, event: WebhookEvent, body: Data, meetingID: String? = nil, privacyKey: String? = nil) async -> WebhookDeliveryResult {
         func fail(_ code: String, _ http: Int? = nil) -> WebhookDeliveryResult { WebhookDeliveryResult(ok: false, httpCode: http, error: code) }
+        func meetingAllowed() -> Bool {
+            guard let id = meetingID else { return true }
+            return config().endpoints.contains(ep) && gate().event(.meeting, id: id, key: nil)
+                && allowsMeeting(id, event: event)
+        }
         guard !privacy().deviceOnly else { return fail("device_only") }
+        guard meetingAllowed() else { return fail("meeting_locked") }
         guard case .success(let target) = WebhookTargetValidator.validate(ep.url) else { return fail("target_rejected") }
         guard let secret = secrets.usableSecret(for: ep.secretRef) else { return fail("secret_missing") }
-        if target.needsResolution {
+        let privateNetwork = mobile?.privateNetwork() ?? false
+        var pinned: String?
+        if mobile != nil {
+            guard WebhookTargetValidator.mobileTarget(ep.url, privateNetwork: privateNetwork) != nil else { return fail("target_blocked") }
+            let addresses = target.needsResolution ? resolver(target.host) : [target.host]
+            guard let address = addresses.first else { return fail("dns_failed") }
+            guard addresses.allSatisfy({ WebhookTargetValidator.mobileAddress($0, privateNetwork: privateNetwork) })
+            else { return fail("target_blocked") }
+            pinned = address
+        } else if target.needsResolution {
             let addresses = resolver(target.host)
             if addresses.isEmpty { return fail("dns_failed") }
             if addresses.contains(where: WebhookTargetValidator.isBlocked) { return fail("target_blocked") }
         }
-        if let id = meetingID {
-            guard gate().event(.meeting, id: id, key: nil), allowsMeeting(id, event: event) else { return fail("meeting_locked") }
-        }
+        guard meetingAllowed() else { return fail("meeting_locked") }
         let ts = Int(now().timeIntervalSince1970)
-        let request = WebhookRequest(url: target.url, headers: [
+        var request = WebhookRequest(url: target.url, headers: [
             "Content-Type": "application/json; charset=utf-8", "User-Agent": "Tell-Webhooks/1",
             "X-Tell-Event": event.rawValue, "X-Tell-Delivery": deliveryID, "X-Tell-Timestamp": String(ts),
             "X-Tell-Signature-256": WebhookSigner.signature(secret: secret, timestamp: ts, body: body),
         ], body: body)
         do {
             guard !privacy().deviceOnly else { return fail("device_only") }
+            if let history, event == .dictationCreated {
+                guard let envelope = try? JSONDecoder().decode(WebhookEnvelope.self, from: body),
+                      let id = Int(envelope.resourceID), let row = history.row(id: id),
+                      let permit = WebhookPermit.dictation(row, access: access()), permit.privacyKey == privacyKey,
+                      gate().event(.dictation, id: envelope.resourceID, key: privacyKey) else { return fail("access_revoked") }
+            }
+            if let mobile {
+                let allowed: @Sendable () -> Bool = { [weak self] in
+                    guard let self, !self.privacy().deviceOnly, self.config().endpoints.contains(ep),
+                          mobile.privateNetwork() == privateNetwork else { return false }
+                    if event == .test { return true }
+                    guard let envelope = try? JSONDecoder().decode(WebhookEnvelope.self, from: body),
+                          case .string(let name) = envelope.data["resource"], let resource = WebhookPermit.Resource(rawValue: name)
+                    else { return false }
+                    return self.gate().event(resource, id: envelope.resourceID, key: privacyKey)
+                        && mobile.permits(resource, envelope.resourceID, event, envelope.data["text"])
+                }
+                guard allowed() else { return fail("access_revoked") }
+                request.stillAllowed = allowed
+            }
+            request.pinnedAddress = pinned
             let code = try await transport.send(request).statusCode
             switch code {
             case 200..<300: return WebhookDeliveryResult(ok: true, httpCode: code)
             case 300..<400: return fail("redirect_blocked", code)
             default: return fail("http_\(code)", code)
             }
+        } catch WebhookTransportError.revoked {
+            return fail("access_revoked")
         } catch WebhookTransportError.timeout {
             return fail("timeout")
         } catch WebhookTransportError.blockedTarget {

@@ -362,6 +362,8 @@ public final class TellSyncStore: @unchecked Sendable {
 
     // MARK: Schlüssel
 
+    public var transferAllowed: Bool { !deviceOnly() }
+
     public var isEnabled: Bool { key() != nil }
 
     /// 16-Byte-Wurzel (12 Wörter). Alte 32-Byte-Schlüssel (iCloud-Passphrase, vor D-017) gelten als aus.
@@ -539,7 +541,8 @@ public final class TellSyncStore: @unchecked Sendable {
             let retired = ((try? fm.contentsOfDirectory(atPath: dir.path)) ?? [])
                 .filter { $0.hasPrefix(Self.retiredPrefix) || $0.hasPrefix(Self.rotatingPrefix) }
                 .map { dir.appendingPathComponent($0, isDirectory: true) }
-            for u in [keyURL, replicaURL, blobs.dir, remotesDir] + retired { try? fm.removeItem(at: u) }
+            for u in [keyURL, replicaURL, blobs.dir, remotesDir, dir.appendingPathComponent("dictations"),
+                      dir.appendingPathComponent("bridge")] + retired { try? fm.removeItem(at: u) }
             pendingCursors = [:]
         }
     }

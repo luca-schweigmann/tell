@@ -128,7 +128,10 @@ nonisolated struct CohereNanoSettings: @unchecked Sendable {
     }
 
     var isEnabled: Bool {
-        get { defaults?.object(forKey: Self.enabledKey) as? Bool ?? false }
+        get {
+            if let choice = MobileProfiles(defaults).active?.sttEngine, choice != .standard { return choice == .cohere }
+            return defaults?.object(forKey: Self.enabledKey) as? Bool ?? false
+        }
         nonmutating set {
             if newValue != isEnabled {
                 defaults?.set(UUID().uuidString, forKey: Self.keyboardResetKey)
@@ -144,7 +147,10 @@ nonisolated struct CohereNanoSettings: @unchecked Sendable {
 
     /// nil: Cohere detects the language itself.
     var language: CohereLanguage? {
-        get { defaults?.string(forKey: Self.languageKey).flatMap(CohereLanguage.init(rawValue:)) }
+        get {
+            if let profile = MobileProfiles(defaults).active { return CohereLanguage(rawValue: profile.language) }
+            return defaults?.string(forKey: Self.languageKey).flatMap(CohereLanguage.init(rawValue:))
+        }
         nonmutating set { defaults?.set(newValue?.rawValue, forKey: Self.languageKey) }
     }
 

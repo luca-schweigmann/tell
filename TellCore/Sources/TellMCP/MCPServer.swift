@@ -15,7 +15,7 @@ import TellMeetings
 /// Das alte Startflag bleibt syntaktisch gültig. Es kann kein lokales Profil öffnen.
 public final class MCPServer: @unchecked Sendable {
     public static let name = "tell-mcp"
-    public static let version = "1.0.0"
+    public static let version = "1.1.0"
     /// Neueste zuerst; der Server antwortet mit der Version des Clients, wenn er sie kennt
     public static let protocolVersions = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
 
@@ -308,8 +308,9 @@ public final class MCPServer: @unchecked Sendable {
     func visibleMeetings() -> [Meeting] {
         let gate = gate()
         guard gate.isOpen(.meetings) else { return [] }
-        let shares = config.shares.records()
-        return config.meetings().filter { (try? config.shares.isNotExcluded($0.id)) == true && gate.meeting($0, shares[$0.id]) }
+        let candidates = config.meetings()
+        guard let shares = try? config.shares.checkedRecords() else { return [] }
+        return candidates.filter { gate.meeting($0, shares[$0.id]) }
     }
 
     /// Ist der ganze Bereich an, bekommt ein Meeting beim ersten Lesen seine Revision, sonst nur mit Einzelfreigabe

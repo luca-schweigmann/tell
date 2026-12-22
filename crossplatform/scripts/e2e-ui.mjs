@@ -4,6 +4,10 @@
 // die gerenderten Nutzerflows in Dark & Light Mode und prüft Geometrie, Kontrast und Funktion.
 //
 //   node crossplatform/scripts/e2e-ui.mjs
+//   --proof-dir DIR     Kontaktbögen, beide Fenstergrößen und Farben
+//   --motion-out MP4    30-fps-Film aus Chrome mit Mikrofon-Testsignal
+//   --linux-bin PATH    separates E2E mit echtem tell ui und leerem Testprofil
+//   --state-only oder --layouts-only für kurze gezielte Wiederholungen
 //
 // Exit 0 = alle Checks grün, Exit 1 = mindestens ein Check rot.
 
@@ -12,6 +16,7 @@ import { mkdtempSync, readFileSync, rmSync, existsSync, writeFileSync, mkdirSync
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { assembleUi } from "../windows/ui/assemble.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = join(here, "..");
@@ -25,6 +30,15 @@ if (proofIdx >= 0 && (!PROOF_OUT || PROOF_OUT.startsWith("--"))) {
   process.exit(2);
 }
 
+const proofDirIdx = process.argv.indexOf("--proof-dir");
+const PROOF_DIR = proofDirIdx >= 0 ? process.argv[proofDirIdx + 1] : null;
+if (proofDirIdx >= 0 && (!PROOF_DIR || PROOF_DIR.startsWith("--"))) throw new Error("--proof-dir braucht ein Verzeichnis.");
+const binaryIdx = process.argv.indexOf("--linux-bin");
+const LINUX_BIN = binaryIdx >= 0 ? process.argv[binaryIdx + 1] : null;
+if (binaryIdx >= 0 && !existsSync(LINUX_BIN)) throw new Error("--linux-bin braucht eine lokale tell-Binärdatei.");
+const motionIdx = process.argv.indexOf("--motion-out");
+const MOTION_OUT = motionIdx >= 0 ? process.argv[motionIdx + 1] : null;
+if (motionIdx >= 0 && !MOTION_OUT?.endsWith(".mp4")) throw new Error("--motion-out braucht einen MP4-Pfad.");
 const started = Date.now();
 const checks = [];
 let failed = 0;
@@ -142,7 +156,11 @@ async function writeProofSheet(cdp, shots, outPath) {
       entries.push({ label: `${themeLabel} · ${caption}`, data });
     }
   }
-  const cols = 4, tileW = 560, tileH = Math.round(tileW * VIEWPORT.height / VIEWPORT.width);
+  await writeSheet(cdp, entries, outPath, { cols: 4, tileW: 560, aspect: VIEWPORT.height / VIEWPORT.width, title: "Tell · Windows/Linux UI · Hell + Dunkel" });
+}
+
+async function writeSheet(cdp, entries, outPath, { cols, tileW, aspect, title }) {
+  const tileH = Math.round(tileW * aspect);
   const gap = 20, pad = 28, labelH = 30, headerH = 44;
   const rows = Math.ceil(entries.length / cols);
   const width = pad * 2 + cols * tileW + (cols - 1) * gap;
@@ -156,7 +174,7 @@ async function writeProofSheet(cdp, shots, outPath) {
     .grid{display:grid;grid-template-columns:repeat(${cols}, ${tileW}px);column-gap:${gap}px;row-gap:${gap}px}
     .cap{height:${labelH}px;display:flex;align-items:center;font-size:14px;font-weight:600;color:#c9ced8;white-space:nowrap}
     img{display:block;width:${tileW}px;height:${tileH}px;border-radius:10px;box-shadow:0 0 0 1px rgba(255,255,255,.12)}
-  </style></head><body><div class="page"><h1>Tell · Windows/Linux UI · Hell + Dunkel</h1><div class="grid">${cells}</div></div></body></html>`;
+  </style></head><body><div class="page"><h1>${title}</h1><div class="grid">${cells}</div></div></body></html>`;
   const { targetId } = await cdp.send("Target.createTarget", { url: "about:blank" });
   let proofSession = null;
   try {
@@ -174,7 +192,6 @@ async function writeProofSheet(cdp, shots, outPath) {
     }, proofSession);
     if (loaded.exceptionDetails) throw new Error(loaded.exceptionDetails.text || "Beweis-Screenshots laden fehlgeschlagen");
     if (loaded.result?.value !== true) throw new Error("Mindestens ein Beweis-Screenshot ist leer.");
-    await sleep(250);
     const shot = await cdp.send("Page.captureScreenshot", { format: "png", fromSurface: true }, proofSession);
     const out = resolve(outPath);
     mkdirSync(dirname(out), { recursive: true });
@@ -186,13 +203,640 @@ async function writeProofSheet(cdp, shots, outPath) {
   }
 }
 
+// Run in the browser. Body-only checks miss clipping inside a scroll container.
+function surfaceAudit() {
+  const root = document.querySelector("dialog[open], .cmdk-panel") || document.querySelector(".ob") || document.body;
+  const parse = color => {
+    const n = color.match(/[\d.]+/g)?.map(Number);
+    return n?.length >= 3 ? [n[0], n[1], n[2], n[3] ?? 1] : [0, 0, 0, 0];
+  };
+  const over = (fg, bg) => bg.slice(0, 3).map((v, i) => fg[i] * fg[3] + v * (1 - fg[3]));
+  const lum = rgb => rgb.slice(0, 3).reduce((sum, channel, i) => {
+    const c = channel / 255;
+    return sum + [0.2126, 0.7152, 0.0722][i] * (c <= .04045 ? c / 12.92 : ((c + .055) / 1.055) ** 2.4);
+  }, 0);
+  const clipped = [], faint = [], ratios = [], backgrounds = new Map();
+  const ctx = document.createElement("canvas").getContext("2d");
+  function background(el) {
+    if (!el) return [255, 255, 255];
+    if (backgrounds.has(el)) return backgrounds.get(el);
+    const cs = getComputedStyle(el);
+    let bg = over(parse(cs.backgroundColor), background(el.parentElement));
+    // Tiny gradients draw the dropdown arrow outside the text area.
+    if (cs.backgroundImage.startsWith("linear-gradient(") && cs.backgroundSize === "auto") {
+      // Test the weaker stop, including each panel’s translucent tint.
+      const stops = cs.backgroundImage.match(/rgba?\([^)]+\)/g);
+      if (stops) bg = stops.map(stop => over(parse(stop), bg)).sort((a, b) => Math.abs(lum(a) - lum(parse(cs.color))) - Math.abs(lum(b) - lum(parse(cs.color))))[0];
+    }
+    backgrounds.set(el, bg);
+    return bg;
+  }
+  for (const el of [root, ...root.querySelectorAll("*")]) {
+    if (!(el instanceof HTMLElement) || el.closest(".sr, .acc:not(.open), [hidden], [inert]") || !el.offsetWidth || !el.offsetHeight) continue;
+    const cs = getComputedStyle(el);
+    if (!el.checkVisibility({ opacityProperty: true, visibilityProperty: true })) continue;
+    const rect = el.getBoundingClientRect();
+    const name = el.localName + (el.classList.length ? "." + [...el.classList].join(".") : "");
+    const outside = rect.left < -1 || rect.right > innerWidth + 1;
+    const overflow = !el.matches("input,textarea,select") && el.clientWidth && el.scrollWidth > el.clientWidth + 2;
+    if (el.matches("input:placeholder-shown") && el.placeholder) {
+      ctx.font = cs.font;
+      if (ctx.measureText(el.placeholder).width + parseFloat(cs.paddingLeft) + parseFloat(cs.paddingRight) > el.clientWidth + 1)
+        clipped.push(`${name} Hinweis: ${el.placeholder}`);
+    }
+    if (el.matches("select") && el.selectedOptions.length) {
+      ctx.font = cs.font;
+      const label = el.selectedOptions[0].textContent;
+      if (ctx.measureText(label).width + parseFloat(cs.paddingLeft) + parseFloat(cs.paddingRight) > el.clientWidth + 1)
+        clipped.push(`${name} Auswahl: ${label}`);
+    }
+    if (outside || overflow) clipped.push(`${name} (${Math.round(rect.left)}…${Math.round(rect.right)}, ${el.scrollWidth}/${el.clientWidth})`);
+    if (el.matches(":disabled, option") || !([...el.childNodes].some(n => n.nodeType === Node.TEXT_NODE && n.data.trim()) || el.matches("input, textarea, select"))) continue;
+    const bg = background(el);
+    const color = el.matches(":placeholder-shown") ? getComputedStyle(el, "::placeholder").color : cs.color;
+    const [a, b] = [lum(over(parse(color), bg)), lum(bg)].sort((x, y) => x - y);
+    const ratio = (b + .05) / (a + .05);
+    ratios.push(ratio);
+    if (ratio < 4.5) faint.push(`${name} ${color} / ${bg.map(Math.round)} = ${ratio.toFixed(2)}`);
+  }
+  const pos = selector => {
+    const rect = root.querySelector(selector)?.getBoundingClientRect();
+    return rect && [rect.x, rect.y, rect.width, rect.height];
+  };
+  return { clipped: clipped.slice(0, 6), faint: faint.slice(0, 6), count: ratios.length,
+    min: Number(Math.min(...ratios).toFixed(2)), header: pos(".head"), tabs: pos(".set-tabs"), action: pos(".ob-foot .primary") };
+}
+
+function glassAudit() {
+  const canvas = document.querySelector(".ob canvas, .support canvas") || document.querySelector(".first-use canvas");
+  if (!canvas) return null;
+  const { width, height } = canvas, ctx = canvas.getContext("2d");
+  const px = ctx.getImageData(0, 0, width, height).data;
+  let red = 0, bright = 0, shade = 0, edge = 0;
+  for (let i = 0; i < px.length; i += 4) {
+    if (px[i+3] < 180) continue;
+    if (px[i] > 170 && px[i+1] < 100) red++;
+    if (px[i] > 210 && px[i+1] > 110) bright++;
+    if (px[i] < 150 && px[i+1] < 80) shade++;
+    const x = (i / 4) % width, y = Math.floor(i / 4 / width);
+    if (x === 0 || y === 0 || x === width - 1 || y === height - 1) edge++;
+  }
+  return { width, height, red, bright, shade, edge, scale: width / canvas.clientWidth, dpr: devicePixelRatio };
+}
+
+// Default: the „Tell unterstützen“ row in Einstellungen › Allgemein (first support link in the view).
+async function openWebviewSupport(evaluate, has, supportLink = '#view a[href="https://usetell.app/support#unterstuetzen"]') {
+  await has(supportLink);
+  // Model the Windows host, which cancels popups. Prevent navigation even
+  // if the fallback breaks. No browser, clipboard or payment site is opened.
+  const linkState = await evaluate(`(() => {
+    Object.defineProperty(window.chrome, "webview", { value: {}, configurable: true });
+    const link = document.querySelector('${supportLink}');
+    let intercepted = false;
+    link.addEventListener("click", e => {
+      intercepted = e.defaultPrevented;
+      e.preventDefault();
+    }, { once: true });
+    link.click();
+    delete window.chrome.webview;
+    const field = document.querySelector("dialog[open] [readonly]");
+    return { intercepted, correct: field?.value === link.href, focused: field && document.activeElement === field };
+  })()`);
+  check("WebView2 · Supportadresse auswählbar trotz gesperrter Popups",
+    linkState.intercepted && linkState.correct && linkState.focused);
+}
+
+// The same DOM, state and interaction paths as the functional suite. Only
+// contact sheets request screenshots. Layout/contrast run on every invocation.
+async function inspectLayouts({ cdp, session, navigate, evaluate, waitFor, auditSurface, auditGlass, base }) {
+  const shot = async () => (await cdp.send("Page.captureScreenshot", { format: "png", fromSurface: true }, session)).data;
+  const motion = reduce => cdp.send("Emulation.setEmulatedMedia", {
+    features: [{ name: "prefers-reduced-motion", value: reduce ? "reduce" : "no-preference" }],
+  }, session);
+  const next = async selector => evaluate(`document.querySelector(${JSON.stringify(selector)}).click()`);
+  const has = (selector, desc = selector) => waitFor(`!!document.querySelector(${JSON.stringify(selector)})`, { desc });
+  const themes = ["light", "dark"];
+  for (const [width, height] of [[960, 680], [1280, 860], [402, 874]]) {
+    const phone = width === 402;
+    await cdp.send("Emulation.setDeviceMetricsOverride", {
+      width, height, deviceScaleFactor: phone ? 2 : 1, mobile: phone
+    }, session);
+    const groups = new Map();
+    for (const theme of themes) {
+      const prefix = `${width}×${height} ${theme}`;
+      const inspect = async (group, caption, selector) => {
+        await has(selector, `${prefix} ${caption}`);
+        await evaluate("new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))");
+        const layout = await auditSurface(`${prefix} ${caption}`);
+        if (PROOF_DIR) {
+          if (!groups.has(group)) groups.set(group, new Map());
+          const views = groups.get(group);
+          if (!views.has(caption)) views.set(caption, []);
+          views.get(caption).push({ label: `${caption} · ${theme === "light" ? "Hell" : "Dunkel"}`, data: await shot() });
+        }
+        return layout;
+      };
+      await motion(true);
+      await navigate(`${base}/?mock=linux-fresh&theme=${theme}`);
+      await has(".first-use .reopen");
+      await waitFor(`(${glassAudit})()?.red > 100`);
+      await inspect("linux", "Erster Start", ".first-use");
+      await auditGlass(`${prefix} Erster Start`, "Glasapfel");
+      if (phone) {
+        const still = await evaluate(`(async () => {
+          const canvas = document.querySelector(".first-use canvas");
+          const a = canvas.toDataURL();
+          await new Promise(resolve => setTimeout(resolve, 120));
+          return a === canvas.toDataURL();
+        })()`);
+        check(`${prefix} Bewegung reduzieren: identische Pixel`, still);
+      }
+      check(`${prefix} Linux: Dienst aus, kein falsches Bereit`, await evaluate(`document.querySelector(".first-use h2")?.textContent === "Tell-Dienst ist aus"`));
+      await next(".first-use .reopen");
+      await has(".ob");
+      await next(".ob-foot .primary");
+      await inspect("linux", "Tastenwahl", ".keycap");
+      await next(".ob-skip");
+      await next('#nav [data-id="woerter"]');
+      await inspect("linux", "Noch keine Wörter", ".word-list .empty");
+      await next('#navFoot [data-id="einstellungen"]');
+      await next('.set-tabs [data-v="diktieren"]');
+      await inspect("linux", "Einstellungen", ".hotkey-btn");
+      check(`${prefix} Linux: nur verfügbare Funktionen`, await evaluate(`!document.querySelector('[data-id="meetings"],[data-id="clips"],[data-v="aufnehmen"],.meter-inline')`));
+      await next('[data-v="agents"]');
+      await inspect("linux", "KI-Agents", ".grant [role=switch]");
+      await navigate(`${base}/?mock=linux&theme=${theme}`);
+      await inspect("linux", "Diktate", ".hit-word");
+      if (phone) continue;
+
+      await navigate(`${base}/?mock=onboarding&engine=ready&theme=${theme}`);
+      const positions = [];
+      const onboarding = async (id, name) => {
+        await has(`.ob-panel[data-step="${id}"]`);
+        if (id !== 1) {
+          await waitFor(`(${glassAudit})()?.red > 100`, { desc: `${prefix} ${name} · Glas` });
+          await auditGlass(`${prefix} ${name}`, id === 2 ? "Sprachwelle" : "Glasapfel");
+        }
+        positions.push((await inspect("onboard", name, ".ob-foot .primary")).action);
+        const overflow = await evaluate(`[...document.querySelectorAll(".ob-panel,.ob-content,.ob-foot")].map(el => el.scrollHeight - el.clientHeight)`);
+        check(`${prefix} ${name}: kein vertikaler Anschnitt`, overflow.every(n => n <= 1), overflow.join(", "));
+      };
+      await onboarding(0, "Willkommen");
+      await next(".ob-foot .primary");
+      await onboarding(1, "Einrichtung");
+      for (const [i, title] of ["Mikrofon", "Sprache und Modell", "Datenschutz"].entries()) {
+        await next(`.setup-row:nth-child(${i+1})`);
+        if (i === 0) await has(".wave[aria-valuenow]");
+        await inspect("options", title, "dialog.setup-panel[open]");
+        await next("dialog.setup-panel[open] .primary");
+        await waitFor('!document.querySelector("dialog.setup-panel")');
+      }
+      await next(".ob-foot .primary");
+      await motion(false);
+      await fetch(`${base}/__mock/recording?active=1`);
+      await waitFor(`document.querySelector(".ob-try") && document.querySelector(".ob .down") && document.querySelector(".ob .silk")?.level > 0`);
+      await sleep(235);
+      await onboarding(2, "Sprechen");
+      await fetch(`${base}/__mock/recording?active=0`);
+      await motion(true);
+      await next(".ob-add");
+      await inspect("options", "Namen merken", ".ob-word");
+      await evaluate("document.querySelector('dialog[open]').close()");
+      await next(".ob-foot .primary");
+      await onboarding(3, "Bereit");
+      check(`${prefix} Einrichtung: Aktion bleibt stehen`, positions.every(p => JSON.stringify(p) === JSON.stringify(positions[0])), JSON.stringify(positions));
+
+      await navigate(`${base}/?mock=default&theme=${theme}`);
+      await inspect("app", "Verlauf", ".hit-word");
+      await next(".hit-word");
+      await inspect("extras", "Korrektur", "dialog.corr-dialog");
+      await evaluate("document.querySelector('dialog[open]').close()");
+      await next('#nav [data-id="meetings"]');
+      await inspect("app", "Meetings", ".m-row");
+      await next(".m-row");
+      await inspect("extras", "Meetingnotizen", ".mt-bar .tabs");
+      await next('#nav [data-id="clips"]');
+      await inspect("extras", "Videos", ".clip");
+      await next('#nav [data-id="woerter"]');
+      await inspect("app", "Wörterbuch", ".w-row");
+      await next('[data-v="snippets"]');
+      await inspect("extras", "Textbausteine", ".add.snip");
+      await next('#navFoot [data-id="einstellungen"]');
+      await next('.set-tabs [data-v="diktieren"]');
+      const general = await inspect("app", "Einstellungen", ".hotkey-btn");
+      await next(".hotkey-btn");
+      await inspect("settings", "Taste auswählen", "dialog.setup-panel .caps");
+      await next("dialog.setup-panel .primary");
+      await next('[data-v="aufnehmen"]');
+      const pill = await inspect("settings", "Aufnehmen", ".anchor-wrap");
+      await next('[data-v="agents"]');
+      const privacy = await inspect("settings", "KI-Agents", ".grant [role=switch]:enabled");
+      await next(".agent-card .disclose");
+      await inspect("settings", "Agenten-Konfiguration", ".agent-card .acc.open");
+      await next(".agent-card .disclose");
+      check(`${prefix} Einstellungen: stabile Reiter`, [pill, privacy].every(p => JSON.stringify(p.tabs) === JSON.stringify(general.tabs)));
+      await evaluate(`[...document.querySelectorAll("button")].find(b => b.textContent === "Agents verwalten").click()`);
+      await inspect("settings", "Agents & Webhooks", ".hooks .row.hook");
+      await next(".back");
+      await has(".grant [role=switch]");
+      await next('.set-tabs [data-v="allgemein"]');
+      await has("button.reopen");
+      await evaluate(`[...document.querySelectorAll("button")].find(b => b.textContent === "Verwalten").click()`);
+      await inspect("app", "Geräte-Sync", ".status-card");
+      await next('#navFoot [data-id="einstellungen"]');
+      await next('.set-tabs [data-v="allgemein"]');
+      await inspect("settings", "Allgemein · Tell unterstützen", '#view .row a[href="https://usetell.app/support#unterstuetzen"]');
+      await openWebviewSupport(evaluate, has);
+      await next("dialog[open] .dlg-f .primary");
+      await evaluate(`location.hash = "#/einstellungen/unterstuetzen"`);
+      await inspect("app", "Tell unterstützen", ".support canvas");
+      await auditGlass(`${prefix} Unterstützung`, "Glasapfel");
+      await openWebviewSupport(evaluate, has, '.support a[href="https://usetell.app/support#unterstuetzen"]');
+      await inspect("settings", "Link im Windows-App-Fenster", "dialog[open] [readonly]");
+    }
+    for (const [name, views] of groups) {
+      const entries = [...views.values()].flat();
+      await writeSheet(cdp, entries, join(PROOF_DIR, `${name}-${width}.png`), {
+        cols: phone ? 4 : 2,
+        tileW: phone ? 306 : width === 960 && ["app", "onboard"].includes(name) ? width : 600,
+        aspect: height / width,
+        title: `Tell   /   ${name === "linux" ? "Linux" : "Windows & Linux"}     ·     ${width} × ${height}`,
+      });
+    }
+  }
+  await motion(false);
+}
+
+// Finite state oracles, independent of the page's JS and the server handlers.
+// Navigate using rendered controls. Observe both the affordances and saved state.
+async function checkStateModels({ base, navigate, clickSelector, clickText, evaluate, waitFor, pressKey, typeText, auditSurface }) {
+  const state = async () => (await fetch(`${base}/__mock/state`)).json();
+  const open = async (scenario, route = "") => navigate(`${base}/?mock=${scenario}&theme=light&engine=ready#/${route}`);
+  const has = selector => waitFor(`!!document.querySelector(${JSON.stringify(selector)})`);
+  const key = (key, code, vk) => pressKey(key, { code, vk });
+  const steps = {
+    start: { weiter: "taste", später: "app" },
+    taste: { zurück: "start", weiter: "probe", später: "app" },
+    probe: { zurück: "taste", weiter: "ende", später: "app" },
+    ende: { zurück: "probe", weiter: "app" },
+    app: { üben: "probe" },
+  };
+  const names = { start: "Sprich einfach.", taste: "Deine Taste", probe: "Dein erstes Diktat", ende: "Alles bereit" };
+  const actions = { weiter: ".ob-foot .primary", zurück: ".ob-back", später: ".ob-skip", üben: ".practice" };
+  let at = "start";
+  async function step(event) {
+    const to = steps[at][event];
+    if (!to) throw new Error(`Ungültiges Modellereignis ${at} / ${event}`);
+    await clickSelector(actions[event]);
+    if (to === "app") await waitFor('!document.querySelector(".ob")');
+    else await waitFor(`document.querySelector("#obT")?.textContent === ${JSON.stringify(names[to])}`);
+    const actual = await evaluate(`({
+      modal: !!document.querySelector(".ob"), inert: document.querySelector(".app").inert,
+      focus: !!document.querySelector(".ob")?.contains(document.activeElement),
+      back: !!document.querySelector(".ob-back:not([hidden])"),
+      later: !!document.querySelector(".ob-skip:not([hidden])")
+    })`);
+    const app = to === "app";
+    check(`MBT Einrichtung ${at} → ${event} → ${to} · Fokus und Aktionen`,
+      actual.modal !== app && actual.inert !== app && actual.focus !== app &&
+      actual.back === !!steps[to].zurück && actual.later === !!steps[to].später);
+    at = to;
+  }
+  await open("onboarding");
+  await step("weiter");
+  await clickSelector('[data-key="rightctrl"]');
+  await has('.keycaps:not([aria-busy]) [data-key="rightctrl"][aria-checked=true]');
+  await step("zurück");
+  await step("weiter");
+  check("MBT Einrichtung · Taste nach Rückkehr erhalten", (await state()).config.hotkey === "rightctrl" &&
+    await evaluate('document.querySelector(".keycap[aria-checked=true]").dataset.key === "rightctrl"'));
+  for (const [i, field, value] of [[0, "mic", "mic-int"], [1, "style", "light"], [2, "meetingPrivacy", "local"]]) {
+    await clickSelector(".setup-row", { index: i });
+    await has("dialog[open] select");
+    await evaluate('document.querySelector("dialog[open] select").focus()');
+    await key("ArrowDown", "ArrowDown", 40);
+    await clickSelector("dialog[open] .primary");
+    check(`MBT Einrichtung · ${field} gespeichert`, (await state()).config[field] === value);
+  }
+  await step("weiter");
+  await clickSelector(".ob-add");
+  await has(".ob-word input");
+  await typeText("Mira");
+  await clickSelector("dialog[open] .primary");
+  await waitFor('!document.querySelector("dialog[open]") && document.querySelector(".ob-add")?.textContent === "Mira"');
+  await step("zurück");
+  await step("weiter");
+  check("MBT Probe · Wörterbuch bleibt erhalten", (await state()).glossaryPosts.at(-1)?.term === "Mira");
+  // No insertion supplied. The UI must find the real new history row, offer it
+  // explicitly, and clear the success marker on subsequent manual edits.
+  await fetch(`${base}/__mock/dictate`);
+  for (const [phase, marker, success] of [
+    ["zuhören", ".ob kbd.down", false],
+    ["umwandeln", ".ob-try .ob-ok", false],
+    ["gesichert", ".ob-try .restore:not([hidden])", false],
+    ["übernommen", ".ob-ok.yes", true],
+    ["bearbeitet", ".ob-ok:not(.yes)", false],
+  ]) {
+    if (phase === "übernommen") await clickSelector(".ob-try .restore");
+    if (phase === "bearbeitet") await typeText("!");
+    await has(marker);
+    if (phase === "umwandeln") await waitFor('document.querySelector(".ob-ok").textContent.includes("schreibe")');
+    const actual = await evaluate('({ yes: !!document.querySelector(".ob-ok.yes"), text: document.querySelector(".ob-try textarea").value })');
+    check(`MBT Probe · ${phase}`, actual.yes === success && (!success || actual.text === "Hallo, ich bin Mira."));
+  }
+  await step("weiter");
+  await step("zurück");
+  check("MBT Probe · eigener Text bleibt erhalten", await evaluate('document.querySelector(".ob-try textarea").value.includes("Mira")'));
+  await step("weiter");
+  await step("weiter");
+  check("MBT Einrichtung · Abschluss genau einmal gespeichert", (await state()).configPosts.filter(p => p.onboardingDone).length === 1);
+  await step("üben");
+  await step("später");
+  check("MBT Einrichtung · Üben schreibt keinen zweiten Abschluss", (await state()).configPosts.filter(p => p.onboardingDone).length === 1);
+
+  await open("default", "sync");
+  const pair = '[aria-controls="addDevicePanel"]';
+  await has(pair);
+  let codeVisible = false;
+  for (const action of ["öffnen", "schließen", "öffnen", "verlassen", "zurückkehren"]) {
+    if (action === "verlassen") await clickSelector(".back");
+    else if (action === "zurückkehren") {
+      await waitFor('[...document.querySelectorAll("#view button")].some(b => b.textContent.includes("Verwalten"))');
+      await clickText("#view button", "Verwalten");
+    }
+    else await clickSelector(pair);
+    codeVisible = action === "öffnen";
+    // Der Code kommt erst auf Klick vom Server
+    if (action === "öffnen" || action === "schließen") await waitFor(`document.querySelector('${pair}').getAttribute("aria-expanded") === "${codeVisible}"`, { desc: `Kopplung ${action}` });
+    await has(action === "verlassen" ? ".set-tabs [data-v=allgemein][aria-selected=true]" : pair);
+    const qr = await evaluate(`({
+      open: document.querySelector('${pair}')?.getAttribute("aria-expanded") === "true",
+      qr: !!document.querySelector("#addDevicePanel .qr svg"), copy: !!document.querySelector("#addDevicePanel button")
+    })`);
+    check(`MBT Sync · ${action} · Kopplungsdaten nur nach Anforderung`,
+      [qr.open, qr.qr, qr.copy].every(value => value === codeVisible), JSON.stringify(qr));
+  }
+
+  for (const privacy of ["standard", "local", "confidential", "point", "kunde", "unbekannt"]) {
+    const allowed = privacy === "standard";
+    await open(`privacy-${privacy}`, "meetings/m1");
+    await has(".share-card [role=switch]");
+    const meeting = await evaluate(`({
+      available: !document.querySelector(".share-card [role=switch]").disabled,
+      unlock: !!document.querySelector(".share-card .btn")
+    })`);
+    check(`MBT Meeting · ${privacy} · Agent und Sync`, meeting.available === allowed && !meeting.unlock);
+    await evaluate('location.hash = "#/clips/c1"');
+    await has(".player");
+    const clip = await evaluate(`({
+      available: !!document.querySelector(".row.stack button:enabled"),
+      locked: !!document.querySelector(".row.stack .lock-note"),
+      profile: document.querySelector('[aria-label="Profil"] [aria-pressed=true]')?.dataset.v,
+      editable: !!document.querySelector('[aria-label="Profil"] button:enabled'),
+    })`);
+    check(`MBT Video · ${privacy} · Upload nur im Standardprofil`,
+      clip.available === allowed && clip.locked !== allowed && (clip.profile === "standard") === allowed &&
+      clip.editable === ["standard", "local", "confidential"].includes(privacy));
+  }
+
+  await open("default", "einstellungen/agents");
+  const grant = ".grant [role=switch]:enabled";
+  await has(grant);
+  await clickSelector(".agent-card .disclose");
+  const exe = await evaluate('JSON.parse(document.querySelector(".agent-card pre").textContent).mcpServers.tell');
+  check("Windows · MCP mit Leerzeichen im Pfad und genau einem Argument",
+    exe.command === "C:\\Program Files\\Tell\\tell.exe" && JSON.stringify(exe.args) === '["mcp"]');
+  await clickSelector(".agent-card .disclose");
+  for (const allow of [true, false]) {
+    await clickSelector(grant);
+    await has(grant + `[aria-checked=${allow}]`);
+    await clickText("#view button", "Agents verwalten");
+    await has(".hooks .row.hook");
+    check(`MBT Freigabe · Agents und Webhooks ${allow ? "an" : "aus"}`,
+      (await state()).mcp.dictationsShared === allow);
+    if (!allow) break;
+    await clickSelector(".back");
+    await has(grant + `[aria-checked=${allow}]`);
+  }
+  check("Agents · Token nur als Präfix, neue Token ohne Diktatrecht", await evaluate('document.querySelector(".tokens .token .mono").textContent === "tell_4f9c…" && !document.querySelector(".tokens input[value=\\"read:dictations\\"]").checked'));
+  check("Webhooks · Zustellung über kopierbaren Statusbefehl", await evaluate('[...document.querySelectorAll(".hooks code")].some(c => c.textContent === "tell webhook status")'));
+  await clickSelector('.hooks input[aria-label="Webhook-Adresse"]');
+  await typeText("https://hooks.example.com/" + "lang/".repeat(30));
+  await auditSurface("Webhooks mit langer Adresse");
+  await open("default", "einstellungen/diktieren");
+  await clickSelector(".hotkey-btn");
+  await clickSelector("dialog .cap:last-child");
+  await has(".cap.listening");
+  await key("Escape", "Escape", 27);
+  check("Eigene Taste · Escape verwirft ohne Konfigurationsänderung", !(await state()).configPosts.length &&
+    await evaluate('!!document.querySelector("dialog[open] .cap[data-k=rightalt][aria-checked=true]")'));
+  await clickSelector("dialog .cap:last-child");
+  await has(".cap.listening");
+  await key("F9", "F9", 120);
+  await has('dialog .caps:not([aria-busy]) .cap:last-child[aria-checked=true]');
+  await clickSelector("dialog .primary");
+  check("Eigene Taste · F9 gespeichert und angezeigt", (await state()).config.hotkey === "f9" &&
+    await evaluate('document.querySelector(".hotkey-btn").textContent === "F9"'));
+  await clickSelector('.set-tabs [data-v="allgemein"]');
+  await clickSelector("button.reopen");
+  await clickSelector(".ob-foot .primary");
+  await has('.keycap[data-key=f9][aria-checked=true]');
+  await clickSelector(".ob-skip");
+  await waitFor('document.activeElement?.matches("button.reopen")');
+  pass("Eigene Taste · in Einrichtung übernommen, Fokus kehrt zurück");
+
+  await open("default", "einstellungen/allgemein");
+  await openWebviewSupport(evaluate, has);
+  await auditSurface("WebView2 · Unterstützen");
+  await open("nomic", "");
+  at = "start";
+  await step("weiter");
+  await clickSelector(".setup-row");
+  await has("dialog .mic-retry:not([hidden])");
+  check("Einrichtung · kein Mikrofon, Zugriff und erneute Prüfung verfügbar", await evaluate('document.querySelectorAll(".mic-retry button:enabled").length === 2'));
+  await auditSurface("Kein Mikrofon");
+}
+
+// Advance Chrome's animation callbacks one frame at a time. This keeps the
+// artwork on a 30 Hz timeline even if PNG encoding takes longer than 33 ms.
+// The microphone, recording status and history all use the preview API.
+function installFrameClock() {
+  let seq = 0, instant = 0;
+  Object.defineProperty(performance, "now", { value: () => instant });
+  const pending = new Map();
+  window.requestAnimationFrame = fn => { pending.set(++seq, fn); return seq; };
+  window.cancelAnimationFrame = id => pending.delete(id);
+  window.tickPreview = t => {
+    instant = t;
+    const queue = [...pending.values()];
+    pending.clear();
+    for (const fn of queue) fn(t);
+  };
+}
+
+async function motionProof({ cdp, session, navigate, evaluate, waitFor, clickSelector, typeText, base }) {
+  const width = 1280, height = 800, fps = 30;
+  await cdp.send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: false }, session);
+  await cdp.send("Page.addScriptToEvaluateOnNewDocument", { source: `(${installFrameClock})()` }, session);
+  await navigate(`${base}/?mock=onboarding&engine=ready&theme=dark`);
+  await waitFor(`(${glassAudit})()?.red > 100`);
+  mkdirSync(dirname(resolve(MOTION_OUT)), { recursive: true });
+  const encoder = spawn("/usr/bin/ffmpeg", ["-v", "error", "-f", "image2pipe", "-framerate", String(fps),
+    "-i", "pipe:0", "-an", "-c:v", "libx264", "-threads", "2", "-crf", "16", "-pix_fmt", "yuv420p",
+    "-movflags", "+faststart", "-y", resolve(MOTION_OUT)], { stdio: ["pipe", "ignore", "pipe"] });
+  let messages = "", frame = 0;
+  encoder.stderr.on("data", chunk => { messages += chunk; });
+  encoder.stdin.on("error", err => { messages += err.message; });
+  const done = new Promise(resolve => {
+    encoder.on("error", err => { messages += err.message; resolve(1); });
+    encoder.on("close", resolve);
+  });
+  const frames = async count => {
+    for (let k = 0; k < count; k++) {
+      await evaluate(`tickPreview(${5000 + frame++ * 1000 / fps})`);
+      const shot = await cdp.send("Page.captureScreenshot", { format: "png", fromSurface: true }, session);
+      await new Promise((resolve, reject) => {
+        encoder.stdin.write(Buffer.from(shot.data, "base64"), err => err ? reject(err) : resolve());
+      });
+    }
+  };
+  try {
+    await frames(84);
+    await clickSelector(".ob-foot .primary");
+    await waitFor('!!document.querySelector(".keycap")');
+    await frames(38);
+    await clickSelector(".ob-foot .primary");
+    await waitFor('!!document.querySelector(".ob-try textarea")');
+    await fetch(`${base}/__mock/recording?active=1`);
+    await waitFor('document.querySelector(".ob kbd.down") && document.querySelector(".ob .silk")?.level > 0');
+    await frames(78);
+    await fetch(`${base}/__mock/recording?active=0&complete=1`);
+    await waitFor('!document.querySelector(".ob kbd.down")');
+    await typeText("Das ist mein erstes Diktat mit Tell.");
+    await waitFor('!!document.querySelector(".ob-ok.yes")');
+    await frames(34);
+  } finally {
+    encoder.stdin.end();
+    if (await done !== 0) throw new Error(`FFmpeg: ${messages.slice(0, 400)}`);
+  }
+  chmodSync(resolve(MOTION_OUT), 0o644);
+  pass("Beweisfilm aus Chrome", `${frame} Bilder, ${frame / fps} s, ${fps} fps`);
+}
+
+// Optional integration run. Use the actual embedded document, CSP, routes,
+// validators and persistent stores, in a fresh home with no user's daemon.
+function launchTell(binary, profile) {
+  const home = join(profile, "tell");
+  mkdirSync(home, { mode: 0o700 });
+  const env = { PATH: process.env.PATH, HOME: home, TELL_HOME: home, XDG_RUNTIME_DIR: home };
+  return new Promise((resolve, reject) => {
+    const proc = spawn(binary, ["ui", "--no-open", "--port", "0", "--json"], { env, stdio: ["ignore", "pipe", "ignore"] });
+    const timer = setTimeout(() => { proc.kill(); reject(new Error("tell ui antwortet nicht")); }, 10000);
+    proc.once("error", err => { clearTimeout(timer); reject(err); });
+    proc.once("exit", () => { clearTimeout(timer); reject(new Error("tell ui wurde vorzeitig beendet")); });
+    // The local capability URL must never appear in logs or in process args.
+    let output = "";
+    proc.stdout.on("data", chunk => {
+      output += chunk;
+      let info;
+      try { info = JSON.parse(output); } catch { return; }
+      clearTimeout(timer);
+      if (info.ok && new URL(info.url).origin === `http://127.0.0.1:${info.port}`) {
+        resolve({ proc, port: info.port, url: info.url });
+      } else {
+        proc.kill();
+        reject(new Error("Ungültige Antwort von tell ui"));
+      }
+    });
+  });
+}
+
+async function linuxJourney({ url, cdp, session, navigate, clickSelector, clickText, typeText, waitFor, evaluate, auditSurface }) {
+  const shots = [];
+  const has = selector => waitFor(`!!document.querySelector(${JSON.stringify(selector)})`);
+  const shot = async (label, selector) => {
+    await has(selector);
+    await auditSurface("Linux · " + label);
+    if (PROOF_DIR) shots.push({ label, data: (await cdp.send("Page.captureScreenshot", { format: "png" }, session)).data });
+  };
+  const enter = async (selector, text) => { await clickSelector(selector); await typeText(text); };
+  await navigate(url);
+  await has(".first-use .reopen");
+  await waitFor(`(${glassAudit})()?.red > 100`);
+  await shot("Erster Start", ".first-use");
+  await clickSelector(".first-use .reopen");
+  await clickSelector(".ob-foot .primary");
+  await clickSelector('.keycap[data-key="rightctrl"]');
+  await has('.keycaps:not([aria-busy]) [data-key="rightctrl"][aria-checked=true]');
+  await shot("Taste ändern", ".setup-row");
+  await clickSelector(".ob-skip");
+  await clickSelector('a[data-id="woerter"]');
+  await enter('.add input[aria-label="Begriff"]', "Morgenstern");
+  await enter(".add input + input", "Morgen Stern");
+  await clickSelector(".add .primary");
+  await shot("Wörterbuch", '.w-item[data-key="Morgenstern"] .alias-chip');
+  await clickSelector('[data-v="snippets"]');
+  await enter('.add input[aria-label="Auslöser"]', "Testgruß");
+  await enter('.add input[aria-label="Text"]', "Bis morgen!");
+  await clickSelector(".add .primary");
+  await shot("Textbausteine", '.w-item[data-key="Testgruß"]');
+  await clickSelector('a[data-id="einstellungen"]');
+  await clickSelector('.set-tabs [data-v="allgemein"]');
+  await has("button.reopen");
+  const mode = await evaluate('document.documentElement.dataset.theme === "light" ? "dark" : "light"');
+  await clickSelector(`[data-v="${mode}"]`);
+  await waitFor(`document.documentElement.dataset.theme === "${mode}"`);
+  await shot("Darstellung", "button.reopen");
+  await evaluate(`location.hash = "#/einstellungen/unterstuetzen"`);
+  await waitFor(`(${glassAudit})()?.red > 100`);
+  await shot("Unterstützung", '.support a[href="https://usetell.app/support#unterstuetzen"]');
+  await clickSelector(".back");
+  await clickSelector('.set-tabs [data-v="agents"]');
+  const grant = ".grant [role=switch]:enabled";
+  await has(grant);
+  await clickSelector(".agent-card .disclose");
+  const exe = await evaluate('JSON.parse(document.querySelector(".agent-card pre").textContent).mcpServers.tell');
+  check("Linux · kopierbare MCP-Konfiguration hat genau ein Argument",
+    exe.command === "tell" && JSON.stringify(exe.args) === '["mcp"]');
+  // No user data, daemon, or configured destinations in this temporary profile.
+  await has(grant + '[aria-checked=false]');
+  for (const allow of [true, false]) {
+    await clickSelector(grant);
+    await has(grant + `[aria-checked=${allow}]`);
+    await clickText("#view button", "Agents verwalten");
+    await waitFor('document.querySelector("#view .back") && document.querySelector("#view").textContent.includes("Agents & Webhooks")');
+    await clickSelector(".back");
+    await has(grant + `[aria-checked=${allow}]`);
+    pass(`Linux · Freigabe ${allow ? "erteilt" : "zurückgenommen"} und nach „Agents verwalten“ erhalten`);
+  }
+  // An empty document in between guarantees the second visit reads the stores.
+  await cdp.send("Page.navigate", { url: "about:blank" }, session);
+  await waitFor('location.href === "about:blank"');
+  await navigate(url);
+  await has(".first-use");
+  await clickSelector('a[data-id="einstellungen"]');
+  await clickSelector('.set-tabs [data-v="diktieren"]');
+  await has(".hotkey-btn");
+  check("Linux · Taste und Darstellung bleiben nach Neuladen erhalten",
+    await evaluate(`document.querySelector(".hotkey-btn").textContent.includes("Rechte Strg") && document.documentElement.dataset.theme === "${mode}"`));
+  await clickSelector('a[data-id="woerter"]');
+  await has('.w-item[data-key="Morgenstern"] .alias-chip');
+  await clickSelector('[data-v="snippets"]');
+  await has('.w-item[data-key="Testgruß"]');
+  check("Linux · Wörterbuch, Aussprache und Textbaustein bleiben nach Neuladen erhalten",
+    await evaluate('document.querySelector(".w-item").textContent.includes("Bis morgen!")'));
+  if (PROOF_DIR) await writeSheet(cdp, shots, join(PROOF_DIR, "linux-e2e.png"), {
+    cols: 2, tileW: 720, aspect: VIEWPORT.height / VIEWPORT.width, title: "Tell   /   Linux mit lokalem tell ui",
+  });
+}
+
 async function main() {
   const profile = mkdtempSync(join(tmpdir(), "tell-e2e-ui-"));
-  let mock = null, chrome = null, cdp = null;
+  let server = null, chrome = null, cdp = null;
   const errors = [];
   try {
-    mock = await launchMock();
-    const base = `http://127.0.0.1:${mock.port}`;
+    server = LINUX_BIN ? await launchTell(resolve(LINUX_BIN), profile) : await launchMock();
+    const base = `http://127.0.0.1:${server.port}`;
     chrome = await launchChrome(profile);
     cdp = await CDP.connect(chrome.wsUrl);
     const { targetId } = await cdp.send("Target.createTarget", { url: "about:blank" });
@@ -208,8 +852,17 @@ async function main() {
       errors.push(`console.error: ${(p.args || []).map(a => a.value ?? a.description ?? "").join(" ")}`);
     });
     cdp.on("Log.entryAdded", p => {
-      if (p.entry?.level === "error") errors.push(`log.error: ${p.entry.text || p.entry.url || ""}`);
+      if (p.entry?.level !== "error") return;
+      // Die Adresse nennt die Ursache; das Sitzungs-Token darin gehört nicht ins Protokoll
+      const url = (p.entry.url || "").replace(/\b[a-f0-9]{24,}\b/gi, "[geschützt]");
+      errors.push(`log.error: ${p.entry.text || ""} (${url})`);
     });
+    const external = new Set();
+    cdp.on("Network.requestWillBeSent", ({ request }) => {
+      const url = new URL(request.url);
+      if (url.origin !== base && !["about:", "data:"].includes(url.protocol)) external.add(url.origin);
+    });
+    await cdp.send("Network.enable", {}, S);
     await cdp.send("Page.enable", {}, S);
     await cdp.send("Runtime.enable", {}, S);
     await cdp.send("Log.enable", {}, S);
@@ -238,8 +891,11 @@ async function main() {
     };
 
     const navigate = async url => {
+      // Erst entladen: Der Mock tauscht mit ?mock= sofort seinen Zustand. Polls und Bilder der alten Seite dürfen ihn nicht mehr treffen.
+      await cdp.send("Page.navigate", { url: "about:blank" }, S);
+      await waitFor('location.href === "about:blank" && document.readyState === "complete"', { desc: "leere Seite vor dem Laden" });
       await cdp.send("Page.navigate", { url }, S);
-      await waitFor(`document.readyState === "complete" && !!document.querySelector("#view")`, { timeout: 10000, desc: url });
+      await waitFor(`document.readyState === "complete" && !!document.querySelector("#view")`, { timeout: 10000, desc: "Tell-Oberfläche" });
       await evaluate(`document.fonts.ready.then(() => true)`);
       await sleep(80);
     };
@@ -300,6 +956,7 @@ async function main() {
     };
 
     const auditPage = async label => {
+      await auditSurface(label);
       const r = await evaluate(`(() => {
         const links = [...document.querySelectorAll("a[href]")].map(a => ({
           href: a.getAttribute("href") || "",
@@ -322,6 +979,26 @@ async function main() {
       check(`${label}: kein horizontaler Overflow`, !r.overflow, `scrollWidth=${r.sw}, innerWidth=${r.iw}`);
     };
 
+    const auditSurface = async label => {
+      await evaluate(`(async () => {
+        await document.fonts.ready;
+        const root = document.querySelector("dialog[open], .cmdk-panel") || document.querySelector(".ob") || document.body;
+        // Don't read opacity, bounds or text during the dialog's entrance transition.
+        await new Promise(resolve => requestAnimationFrame(resolve));
+        const active = root.getAnimations({subtree:true}).filter(a => a.effect.getComputedTiming().endTime <= 350);
+        await Promise.allSettled(active.map(a => a.finished));
+      })()`);
+      const a = await evaluate(`(${surfaceAudit})()`);
+      check(`${label}: keine horizontal abgeschnittenen Inhalte`, !a.clipped.length, a.clipped.join(", "));
+      check(`${label}: Textkontrast ≥ 4,5:1`, a.count > 0 && !a.faint.length,
+        a.faint.length ? a.faint.join(", ") : `${a.count} Texte, min. ${a.min}:1`);
+      return a;
+    };
+    const auditGlass = async (label, kind) => {
+      const c = await evaluate(`(${glassAudit})()`);
+      check(`${label}: ${kind} hochauflösend, mit Licht und Schatten, ohne Anschnitt`,
+        c && Math.abs(c.scale - c.dpr) < .02 && c.red > 100 && c.bright > 5 && c.shade > 5 && !c.edge, JSON.stringify(c));
+    };
     const shots = new Map();
     const capture = async key => {
       if (!PROOF_OUT) return;
@@ -329,6 +1006,38 @@ async function main() {
       const r = await cdp.send("Page.captureScreenshot", { format: "png", fromSurface: true }, S);
       shots.set(key, r.data);
     };
+
+    await cdp.send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] }, S);
+    if (LINUX_BIN) {
+      const expected = assembleUi();
+      const response = await fetch(server.url, { redirect: "error" });
+      check("Linux · eingebettete Oberfläche entspricht dem aktuellen Quelltext", response.ok &&
+        await response.text() === expected.replace("__TELL_TOKEN__", new URL(server.url).searchParams.get("token")));
+      await linuxJourney({ url: server.url, cdp, session: S, navigate, clickSelector, clickText, typeText, waitFor, evaluate, auditSurface });
+      check("0 externe Netzwerkanfragen", !external.size);
+      check("0 Browserfehler", !errors.length, `${errors.length} Fehler`);
+      return;
+    }
+    if (MOTION_OUT) {
+      await cdp.send("Emulation.setEmulatedMedia", { features: [] }, S);
+      await motionProof({ cdp, session: S, navigate, evaluate, waitFor, clickSelector, typeText, base });
+      check("0 externe Netzwerkanfragen", !external.size, [...external].join(", "));
+      check("0 Browserfehler", !errors.length, errors.slice(0, 3).join(", "));
+      return;
+    }
+    if (process.argv.includes("--layouts-only")) {
+      await inspectLayouts({ cdp, session: S, navigate, evaluate, waitFor, auditSurface, auditGlass, base });
+      check("0 externe Netzwerkanfragen", !external.size, [...external].join(", "));
+      check("0 Browserfehler", !errors.length, errors.slice(0, 3).join(", "));
+      return;
+    }
+    await checkStateModels({ base, navigate, clickSelector, clickText, evaluate, waitFor, pressKey, typeText, auditSurface });
+    await cdp.send("Emulation.setEmulatedMedia", { features: [] }, S);
+    if (process.argv.includes("--state-only")) {
+      check("0 externe Netzwerkanfragen", !external.size, [...external].join(", "));
+      check("0 Browserfehler", !errors.length, errors.slice(0, 3).join(", "));
+      return;
+    }
 
     const auditOnboardingStep = async stepLabel => {
       const geo = await evaluate(`(() => {
@@ -383,6 +1092,11 @@ async function main() {
           break;
         }
         const geo = await auditOnboardingStep(stepLabel);
+        await auditSurface(stepLabel);
+        if (i !== 1) {
+          await waitFor(`(${glassAudit})()?.red > 100`, { desc: "Glas gerendert" });
+          await auditGlass(stepLabel, i === 2 ? "Sprachwelle" : "Glasapfel");
+        }
 
         if (i < 3) {
           await capture(`${theme}-ob${i + 1}`);
@@ -574,21 +1288,23 @@ async function main() {
         await auditPage(`Hauptseiten ${theme} / ${heading}`);
       }
 
-      // Einstellungen mit allen drei Reitern
+      // Einstellungen mit allen fünf Reitern (wie Mac 5.11), Allgemein zuletzt für „Verwalten“ (Geräte-Sync)
       await clickSelector(`#navFoot a[data-id="einstellungen"]`);
       try {
-        await waitFor(`location.hash.startsWith("#/einstellungen") && document.querySelector("#view h1")?.textContent === "Einstellungen" && document.querySelectorAll(".seg.tabs button").length === 3`, { desc: `Einstellungen öffnen (${theme})` });
+        await waitFor(`location.hash.startsWith("#/einstellungen") && document.querySelectorAll(".set-tabs [role=tab]").length === 5`, { desc: `Einstellungen öffnen (${theme})` });
         pass(`Hauptseiten ${theme}: Einstellungen gerendert`);
       } catch (e) { fail(`Hauptseiten ${theme}: Einstellungen gerendert`, e.message); }
       const tabs = [
-        ["allgemein", "Allgemein", "Nachbearbeitung"],
-        ["pille", "Aufnahme-Pille", "Aufnahme-Pille"],
-        ["datenschutz", "Datenschutz", "KI-Agents"],
+        ["diktieren", "Diktieren", "Nachbearbeitung"],
+        ["aufnehmen", "Aufnehmen", "Aufnahme-Pille"],
+        ["agents", "KI-Agents", "Geräte & Datenschutz"],
+        ["erweitert", "Erweitert", "Hilfe"],
+        ["allgemein", "Allgemein", "Erscheinungsbild"],
       ];
       for (const [v, label, marker] of tabs) {
         try {
-          await clickSelector(`.seg.tabs button[data-v="${v}"]`);
-          await waitFor(`document.querySelector('.seg.tabs button[data-v="${v}"]')?.getAttribute("aria-selected") === "true" && document.querySelector("#view")?.textContent.includes(${JSON.stringify(marker)}) && document.querySelectorAll(".skel").length === 0`, { desc: `Reiter ${label} (${theme})` });
+          await clickSelector(`.set-tabs [role=tab][data-v="${v}"]`);
+          await waitFor(`document.querySelector('.set-tabs [role=tab][data-v="${v}"]')?.getAttribute("aria-selected") === "true" && document.querySelector("#view")?.textContent.includes(${JSON.stringify(marker)}) && document.querySelectorAll(".skel").length === 0`, { desc: `Reiter ${label} (${theme})` });
           pass(`Hauptseiten ${theme}: Einstellungen / ${label}`);
         } catch (e) { fail(`Hauptseiten ${theme}: Einstellungen / ${label}`, e.message); }
         await auditPage(`Hauptseiten ${theme} / Einstellungen/${v}`);
@@ -597,7 +1313,7 @@ async function main() {
       // Geräte-Sync: echten „Verwalten“-Button klicken, QR aufklappen, SVG-Größe prüfen
       try {
         await clickText("#view button", "Verwalten");
-        await waitFor(`location.hash === "#/sync" && document.querySelector("#view h1")?.textContent === "Geräte-Sync"`, { desc: `Sync-Seite (${theme})` });
+        await waitFor(`location.hash === "#/einstellungen/sync" && document.querySelector("#view h1")?.textContent === "Geräte-Sync"`, { desc: `Sync-Seite (${theme})` });
         await waitFor(`[...document.querySelectorAll("#view button")].some(b => b.textContent.trim() === "Gerät hinzufügen")`, { desc: `Sync geladen (${theme})` });
         await clickText("#view button", "Gerät hinzufügen");
         const qr = await waitFor(`(() => {
@@ -636,23 +1352,30 @@ async function main() {
       await auditPage(`Hauptseiten ${theme} / Suche`);
     }
 
+    await inspectLayouts({ cdp, session: S, navigate, evaluate, waitFor, auditSurface, auditGlass, base });
     if (PROOF_OUT) await writeProofSheet(cdp, shots, PROOF_OUT);
 
+    check("0 externe Netzwerkanfragen", !external.size, [...external].join(", "));
     // Konsolen-/Seitenfehler über den gesamten Lauf
     check("0 console.error / pageerror / log.error", errors.length === 0, errors.length ? errors.slice(0, 6).join(" | ") : "0 Fehler");
   } finally {
+    try { await cdp?.send("Browser.close"); } catch {}
     try { cdp?.close(); } catch {}
+    if (chrome?.proc && chrome.proc.exitCode == null) await Promise.race([
+      new Promise(resolve => chrome.proc.once("exit", resolve)), sleep(1500),
+    ]);
     try { if (chrome?.proc && chrome.proc.exitCode == null) chrome.proc.kill("SIGKILL"); } catch {}
-    try { if (mock?.proc && mock.proc.exitCode == null) mock.proc.kill("SIGKILL"); } catch {}
+    try { if (server?.proc && server.proc.exitCode == null) server.proc.kill(); } catch {}
     await sleep(100);
-    try { rmSync(profile, { recursive: true, force: true }); } catch {}
+    try { rmSync(profile, { recursive: true, force: true, maxRetries: 3 }); } catch {}
   }
 }
 
 try {
   await main();
 } catch (e) {
-  fail("E2E-Lauf abgebrochen", e?.stack || String(e));
+  const error = e?.stack || String(e);
+  fail("E2E-Lauf abgebrochen", LINUX_BIN ? error.replace(/\b[a-f0-9]{64}\b/gi, "[geschützt]") : error);
 } finally {
   const ms = Date.now() - started;
   const passed = checks.filter(c => c.ok).length;

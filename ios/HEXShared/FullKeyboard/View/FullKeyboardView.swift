@@ -1310,13 +1310,14 @@ final class FullKeyboardView: UIView {
         let panel = HexKeyRecordingPanel(loudness: { [weak model] in model?.liveLoudnessDB ?? -62 })
         panel.alpha = 0
         panel.bindClock(model.clock)
+        panel.cancelButton.bind(model.cancelConfirmation)
         panel.onDone = { [weak self] in
             self?.typingLog?.ui("dictation_stop")
-            self?.model.onStopTap?()
+            self?.model.stopTapped()
         }
         panel.onCancel = { [weak self] in
-            self?.typingLog?.ui("dictation_cancel")
-            self?.model.onCancelTap?()
+            guard let self, self.model.cancelTapped() else { return }
+            self.typingLog?.ui("dictation_cancel")
         }
         panel.horizontalInset = engine.layout.horizontalInset
         // Room for the collapse button from the first layout on (`layoutRecordingMinimizeButton`).
@@ -1517,7 +1518,7 @@ final class FullKeyboardView: UIView {
         guard dictatingFromHexKey else { return }
         dictatingFromHexKey = false
         typingLog?.ui("dictation_stop", [TypingLogField("from", .string(source))])
-        model.onStopTap?()
+        model.stopTapped()
     }
 
     // MARK: - Holding the bar

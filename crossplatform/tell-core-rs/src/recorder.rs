@@ -250,7 +250,21 @@ impl SafeRecorder {
         Ok(Recording { id: self.id.clone(), wav: wav_path, samples: self.samples, sample_rate: self.sample_rate })
     }
 
-    /// Verwerfen (z. B. Esc nach < 3 s): Datei löschen
+    /// Abbruch beendet die Zustellung. Längere Aufnahmen bleiben nur zum manuellen Nachholen.
+    pub fn abort(mut self) -> Result<Option<Recording>, RecorderError> {
+        if self.samples == 0 || (self.seconds() <= 3.0 && self.failure.is_none() && !self.partial) {
+            self.discard();
+            return Ok(None);
+        }
+        // Auch wenn das Abschließen scheitert, erkennt recover den Abbruch am Dateinamen.
+        self.id += "-aborted";
+        let part = self.part.with_file_name(format!("{}.wav.part", self.id));
+        fs::rename(&self.part, &part)?;
+        self.part = part;
+        self.finish().map(Some)
+    }
+
+    /// Verwerfen (z. B. Esc nach höchstens 3 s): Datei löschen
     pub fn discard(mut self) {
         let _ = fs::remove_file(&self.part);
         self.file.take();
@@ -342,6 +356,16 @@ pub struct PendingSession {
     pub partial: bool,
     /// die Erkennung hing an ihr: nie automatisch wiederholen
     pub quarantined: bool,
+}
+
+impl PendingSession {
+    pub fn is_aborted(&self) -> bool {
+        self.id.contains("-aborted")
+    }
+
+    pub fn auto_recover(&self) -> bool {
+        self.state == SessionState::Recorded && !self.quarantined && !self.is_aborted()
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -548,13 +572,18 @@ impl RecordingStore {
     /// sie offen und die nächste kommt dran. Hängt die Erkennung (`asr` mit `Watchdog`), kommt die Aufnahme in Quarantäne und das
     /// Nachholen endet: dieselbe Engine rechnet noch, der Rest wartet auf eine frische.
     pub fn catch_up(&self, asr: &dyn AsrEngine, post: &dyn Fn(&str) -> String, mark_done: bool, only: Option<&[String]>) -> Vec<CaughtUp> {
+        self.catch_up_for(asr, &|_, raw| post(raw), mark_done, only)
+    }
+
+    /// Wie `catch_up`, reicht aber zusätzlich die Aufnahme-ID an `post` weiter (für App-Profile aus `<id>.meta.json`).
+    pub fn catch_up_for(&self, asr: &dyn AsrEngine, post: &dyn Fn(&str, &str) -> String, mark_done: bool, only: Option<&[String]>) -> Vec<CaughtUp> {
         let pending = self.recover().unwrap_or_else(|_| self.pending());
         let mut todo: Vec<&PendingSession> = pending.iter().rev().filter(|p| only.is_none_or(|ids| ids.contains(&p.id))).collect();
         todo.sort_by_key(|p| p.quarantined); // stabil: innerhalb beider Gruppen bleibt „älteste zuerst“
         let mut out = Vec::new();
         for p in todo {
             let result = self.open(p).map_err(DeliverError::Io).and_then(|rec| {
-                let text = self.transcribe_only(&rec, asr, post)?;
+                let text = self.transcribe_only(&rec, asr, &|raw| post(&rec.id, raw))?;
                 if mark_done {
                     self.mark_done(&rec)?;
                 }

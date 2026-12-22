@@ -7,6 +7,7 @@ use tell_win::sync as desktop;
 use tempfile::{tempdir, TempDir};
 
 mod interop;
+mod lifecycle;
 mod privacy;
 mod texts;
 mod transport;
@@ -149,6 +150,8 @@ struct Device<'a> {
     vault: &'a Vault,
     hardware_key: tsb1::Key,
     on_request: Option<Box<dyn FnOnce()>>,
+    /// Runs once the connection for an upload stands.
+    on_upload: Option<Box<dyn FnOnce()>>,
     refuse_keys: bool,
 }
 
@@ -172,11 +175,23 @@ impl Platform for Device<'_> {
         url: &Url,
         bearer: &str,
         upload: Option<&[u8]>,
+        permit: Permit,
     ) -> Result<(u16, Vec<u8>)> {
         if let Some(cb) = self.on_request.take() {
             cb();
         }
+        if upload.is_some() {
+            if let Some(cb) = self.on_upload.take() {
+                cb();
+            }
+            if !permit() {
+                return Err("withheld");
+            }
+        }
         self.vault.http(url, bearer, upload)
+    }
+    fn send(&mut self, _: &Outgoing, _: Permit) -> Result<u16> {
+        panic!("every switch is off")
     }
 }
 
@@ -194,6 +209,7 @@ impl<'a> Phone<'a> {
             vault,
             hardware_key: Pairing::create(None).unwrap().key,
             on_request: None,
+            on_upload: None,
             refuse_keys: false,
         };
         Self { dir, tell, device }
@@ -284,4 +300,18 @@ fn term(text: &str, counter: u64) -> Value {
         counter,
         Some(text.as_bytes()),
     )
+}
+
+#[test]
+fn text_only_dictations_decode_but_do_not_accept_extra_fields() {
+    let id = uuid_v4().to_uppercase();
+    let mut d = json!({"id":id,"text":"example","createdAt":42,"sourceDevice":"iPhone"});
+    for valid in [true, false] {
+        let mut r = record("dictation", &id, 1, Some(d.to_string().as_bytes()));
+        r["op"] = json!(id);
+        r["version"]["device"] = json!("iPhone");
+        let mut r: wire::Record = serde_json::from_value(r).unwrap();
+        assert_eq!(r.validate().is_ok(), valid);
+        d["audio"] = json!("forbidden");
+    }
 }

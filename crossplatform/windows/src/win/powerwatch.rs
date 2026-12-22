@@ -34,6 +34,10 @@ fn apply(event: PowerEvent) {
     if closing || idle {
         super::audio::release_idle();
     }
+    // Nach dem Aufwachen (klassisch `PBT_APMRESUME*`, im Modern Standby nur Bildschirm an) gleich abgleichen
+    if matches!(event, PowerEvent::Resume | PowerEvent::ScreenOn) {
+        crate::sync::request_wake();
+    }
 }
 
 /// Anfangszustand lesen und Benachrichtigungen für das Tray-Fenster anmelden (einmal, im UI-Thread)

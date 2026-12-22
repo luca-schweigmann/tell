@@ -1,5 +1,6 @@
 import Foundation
 import TellShared
+import TellMeetings
 
 /// A timestamped timeline marker dropped during an iPhone meeting (user highlight or
 /// automatic call/Siri interruption/resume event). Maps cleanly to `TellMeetings.TimelineMarker`.
@@ -126,6 +127,10 @@ nonisolated struct TellMeeting: Codable, Identifiable, Equatable, Sendable {
     var start: Date
     /// Seconds; `nil` for an upcoming meeting.
     var duration: TimeInterval?
+    var attendees: [Attendee]?
+    var calendarEventTitle: String?
+    var recurringSeriesId: String?
+    var calendarEventId: String?
     var people: [String]
     var openItems: Int
     /// `true` = `Lokal` (locked to this iPhone, never synced). `false` = `Standard`.
@@ -163,6 +168,10 @@ nonisolated struct TellMeeting: Codable, Identifiable, Equatable, Sendable {
     var syncStarted: Double?
 
     enum CodingKeys: String, CodingKey {
+        case attendees
+        case calendarEventTitle
+        case recurringSeriesId
+        case calendarEventId
         case id, title, generatedTitle, start, duration, people, openItems, isLocalOnly, localLabel
         case notes, quotes, transcript, markers, includedPreRollSeconds, audioChunkCount, audioDirectoryName
         case needsTranscription, isPartial, summary
@@ -174,6 +183,10 @@ nonisolated struct TellMeeting: Codable, Identifiable, Equatable, Sendable {
         title: String,
         start: Date,
         duration: TimeInterval? = nil,
+        attendees: [Attendee]? = nil,
+        calendarEventTitle: String? = nil,
+        recurringSeriesId: String? = nil,
+        calendarEventId: String? = nil,
         people: [String] = [],
         openItems: Int = 0,
         isLocalOnly: Bool = false,
@@ -198,6 +211,10 @@ nonisolated struct TellMeeting: Codable, Identifiable, Equatable, Sendable {
         self.title = title
         self.start = start
         self.duration = duration
+        self.attendees = attendees
+        self.calendarEventTitle = calendarEventTitle
+        self.recurringSeriesId = recurringSeriesId
+        self.calendarEventId = calendarEventId
         self.people = people
         self.openItems = openItems
         self.isLocalOnly = isLocalOnly
@@ -226,6 +243,10 @@ nonisolated struct TellMeeting: Codable, Identifiable, Equatable, Sendable {
         title = try c.decode(String.self, forKey: .title)
         start = try c.decode(Date.self, forKey: .start)
         duration = try c.decodeIfPresent(TimeInterval.self, forKey: .duration)
+        attendees = try c.decodeIfPresent([Attendee].self, forKey: .attendees)
+        calendarEventTitle = try c.decodeIfPresent(String.self, forKey: .calendarEventTitle)
+        recurringSeriesId = try c.decodeIfPresent(String.self, forKey: .recurringSeriesId)
+        calendarEventId = try c.decodeIfPresent(String.self, forKey: .calendarEventId)
         people = try c.decodeIfPresent([String].self, forKey: .people) ?? []
         openItems = try c.decodeIfPresent(Int.self, forKey: .openItems) ?? 0
         isLocalOnly = try c.decodeIfPresent(Bool.self, forKey: .isLocalOnly) ?? false

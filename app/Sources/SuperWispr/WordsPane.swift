@@ -398,7 +398,7 @@ struct WordsList<Rows: View>: View {
 
     var body: some View {
         ScrollViewReader { proxy in
-            ScrollView {
+            TellScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) { rows }
                     .frame(maxWidth: DS.contentMaxWidth)
                     .padding(.horizontal, DS.pageHorizontal - 8)

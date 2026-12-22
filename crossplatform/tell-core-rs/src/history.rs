@@ -274,13 +274,17 @@ pub struct Access {
 impl Access {
     /// Fehlt, unlesbar oder kaputt: alles aus (fail-closed). Legt nie etwas an.
     pub fn load(home: &Path) -> Self {
-        // nur ein JSON-Objekt zählt (ein Array wie `[true]` würde sonst als Feldliste gelesen)
-        fs::read(home.join(ACCESS_FILE))
-            .ok()
-            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-            .filter(Value::is_object)
-            .and_then(|v| serde_json::from_value(v).ok())
-            .unwrap_or_default()
+        Self::read(home).unwrap_or_default()
+    }
+
+    /// Wie `load`, aber `None`, wenn die Datei da ist und sich nicht lesen lässt: dann ist unbekannt, welche Apps geschützt sind.
+    pub fn read(home: &Path) -> Option<Self> {
+        match fs::read(home.join(ACCESS_FILE)) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(Self::default()),
+            Err(_) => None,
+            // nur ein JSON-Objekt zählt (ein Array wie `[true]` würde sonst als Feldliste gelesen)
+            Ok(b) => serde_json::from_slice::<Value>(&b).ok().filter(Value::is_object).and_then(|v| serde_json::from_value(v).ok()),
+        }
     }
 
     fn labels(&self) -> Vec<Vec<String>> {
@@ -295,14 +299,28 @@ impl Access {
 
     /// Gehört die App (Anzeigename oder Programm) zu den ausgeschlossenen?
     pub fn is_protected_app(&self, app: Option<&str>, exe: Option<&str>) -> bool {
-        let keys = |raw: &str| {
-            let name = raw.rsplit(['\\', '/']).next().unwrap_or("").trim().to_lowercase();
-            let stem = name.strip_suffix(".exe").unwrap_or(&name).to_string();
-            [raw.trim().to_lowercase(), name, stem]
-        };
-        let protected: Vec<String> = self.protected_apps.iter().flat_map(|a| keys(a)).filter(|k| !k.is_empty()).collect();
-        [app, exe].into_iter().flatten().flat_map(keys).any(|k| !k.is_empty() && protected.contains(&k))
+        let protected: Vec<String> = self.protected_apps.iter().flat_map(|a| app_keys(a)).filter(|k| !k.is_empty()).collect();
+        [app, exe].into_iter().flatten().flat_map(app_names).any(|k| protected.contains(&k))
     }
+}
+
+fn app_keys(raw: &str) -> [String; 3] {
+    let name = raw.rsplit(['\\', '/']).next().unwrap_or("").trim().to_lowercase();
+    let stem = name.strip_suffix(".exe").unwrap_or(&name).to_string();
+    [raw.trim().to_lowercase(), name, stem]
+}
+
+/// Alle Namen, unter denen eine laufende App gemeint sein kann. Linux meldet oft die umgekehrte Domain
+/// (`org.keepassxc.KeePassXC`); wer `KeePassXC` schützt, meint auch die.
+pub fn app_names(raw: &str) -> Vec<String> {
+    let keys = app_keys(raw);
+    let mut names: Vec<String> = Vec::new();
+    for n in keys.iter().map(String::as_str).chain(keys[2].split('.')) {
+        if !n.is_empty() && !names.iter().any(|known| known == n) {
+            names.push(n.to_string());
+        }
+    }
+    names
 }
 
 /// Verlauf für Agents ein- oder ausschalten (`"dictations"` in `mcp-access.json`); andere Felder bleiben erhalten.
@@ -325,6 +343,48 @@ pub struct Row {
     pub raw_text: String,
     pub app: Option<String>,
     pub exe: Option<String>,
+    /// geschützt gespeichert: nie an Agents
+    pub private: bool,
+    /// Meta-Daten sind da, nennen aber keine App: sie ließ sich beim Diktat nicht feststellen
+    pub unknown_app: bool,
+}
+
+/// Was neben dem Text in `<id>.meta.json` steht
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Meta {
+    pub app: Option<String>,
+    pub exe: Option<String>,
+    pub private: bool,
+    /// gibt es überhaupt Meta-Daten? Ältere Diktate haben keine.
+    pub found: bool,
+}
+
+/// Meta-Daten eines Diktats. Eine nach dem Absturz gerettete, abgebrochene oder Teilaufnahme heißt anders als beim Start
+/// (`-teil`, `-aborted`, `-r…`); dann gelten die Daten vom Start. Unlesbar oder `private` nicht `false`: geschützt.
+pub fn read_meta(dir: &Path, id: &str) -> Meta {
+    let at_start = id.match_indices('-').nth(3).filter(|_| id.starts_with("rec-")).map(|(end, _)| &id[..end]);
+    for id in [Some(id), at_start].into_iter().flatten() {
+        let raw = match fs::read(dir.join(format!("{id}.meta.json"))) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            other => other.unwrap_or_default(),
+        };
+        let Some(meta) = serde_json::from_slice::<Value>(&raw).ok().filter(Value::is_object) else {
+            return Meta { private: true, found: true, ..Default::default() };
+        };
+        let field = |k: &str| meta.get(k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        return Meta { app: field("app"), exe: field("exe"), private: meta.get("private").is_some_and(|p| *p != json!(false)), found: true };
+    }
+    Meta::default()
+}
+
+/// Meta-Daten sichern. Geht das bei einem geschützten Diktat nicht (Platte voll), bleibt eine leere Datei: die zählt als geschützt.
+pub fn write_meta(dir: &Path, id: &str, app: Option<&str>, private: bool) -> std::io::Result<()> {
+    let mut meta = json!({"private": private});
+    if let Some(app) = app {
+        meta["app"] = json!(app);
+    }
+    let path = dir.join(format!("{id}.meta.json"));
+    crate::fsutil::write_atomic(&path, meta.to_string().as_bytes()).or_else(|e| if private { fs::write(&path, b"") } else { Err(e) })
 }
 
 fn valid_id(id: &str) -> bool {
@@ -365,9 +425,9 @@ pub fn read_row(dir: &Path, id: &str, ts: Option<f64>) -> Option<Row> {
         return None;
     }
     let raw_text = fs::read_to_string(dir.join(format!("{id}.raw.txt"))).map(|s| s.trim().to_string()).unwrap_or_default();
-    let meta: Value = fs::read(dir.join(format!("{id}.meta.json"))).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-    let field = |k: &str| meta.get(k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
-    Some(Row { id: id.to_string(), ts, text, raw_text, app: field("app"), exe: field("exe") })
+    let Meta { app, exe, private, found } = read_meta(dir, id);
+    let unknown_app = found && app.is_none() && exe.is_none();
+    Some(Row { id: id.to_string(), ts, text, raw_text, app, exe, private, unknown_app })
 }
 
 /// Antwort für `tell history --json` (ohne `ok`): Verlauf aus `recordings` unter der Freigabe in `home`.
@@ -385,7 +445,9 @@ pub fn search(home: &Path, recordings: &Path, query: &str, range: &TimeRange, li
     let mut out: Vec<Value> = vec![];
     for (id, ts) in candidates(recordings, range) {
         let Some(row) = read_row(recordings, &id, ts) else { continue };
-        if access.is_protected_app(row.app.as_deref(), row.exe.as_deref()) || access.mentions_label(&row.text) || access.mentions_label(&row.raw_text) {
+        // Mit geschützten Apps bleibt auch ein Diktat draußen, dessen App sich nicht feststellen ließ: es könnte aus einer davon stammen.
+        let unknown = !access.protected_apps.is_empty() && row.unknown_app;
+        if row.private || unknown || access.is_protected_app(row.app.as_deref(), row.exe.as_deref()) || access.mentions_label(&row.text) || access.mentions_label(&row.raw_text) {
             continue;
         }
         let folded = fold(&row.text);

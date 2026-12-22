@@ -58,14 +58,16 @@ final class AppShotSession {
     @MainActor struct System {
         var now: () -> Double
         var front: @MainActor () -> FrontApp? = { FrontApp.current() }
-        var target: @MainActor (FrontApp?, Bool) -> AppShotPhoto.Target = AppShotSession.target
+        var target: @MainActor (FrontApp?, Bool) -> AppShotPhoto.Target = { AppShotSession.target($0, $1) }
         var mouse: @MainActor () -> CGPoint? = { ContextCapture.currentMouseCGPoint() }
         var isDark: @MainActor () -> Bool = { NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua }
         var photo: @Sendable (AppShotPhoto.Target, [String]) async -> Result<AppShotPhoto, AppShotPhoto.Failure> = { await AppShotPhoto.take($0, excluded: $1) }
-        var secure: @Sendable (FrontApp?) -> Bool = { ContextCapture.secureNow(pid: $0?.pid, bundleID: $0?.bundleID) }
-        var facts: @Sendable (FrontApp?, CGPoint?, CGRect?, Bool) async -> AppShotFacts = { await AppShotContext.read(app: $0, mouse: $1, bounds: $2, isDark: $3) }
-        var element: @Sendable (CGPoint, CGRect, [String]) -> MouseTarget? = AppShotSession.element
-        var textUnder: @Sendable (CGRect, [String]) -> [String] = AppShotSession.textUnder
+        var secure: @Sendable (FrontApp?) async -> Bool = { await ContextCapture.secureNow(pid: $0?.pid, bundleID: $0?.bundleID) }
+        var facts: @Sendable (FrontApp?, CGPoint?, AppShotPhoto.Target?, Bool) async -> AppShotFacts = { app, mouse, target, dark in
+            await AppShotContext.read(app: app, mouse: mouse, bounds: target?.bounds, isDark: dark, windowID: target?.window)
+        }
+        var element: @Sendable (CGPoint, CGRect, [String]) async -> MouseTarget? = AppShotSession.element
+        var textUnder: @Sendable (CGRect, [String]) async -> [String] = AppShotSession.textUnder
     }
 
     @MainActor final class Frame: Identifiable {
@@ -132,7 +134,7 @@ final class AppShotSession {
             let front = system.front()
             overlay.onChanged = { [weak self] _ in self?.drawingChanged() }
             overlay.onBlurCommitted = { [weak self] in self?.readHidden($0) }
-            overlay.begin(frameBounds: withPhoto ? bounds(of: system.target(front, options.wholeDisplay)) : nil, initiallyHidden: !withPhoto, clock: system.now)
+            overlay.begin(frameBounds: withPhoto ? system.target(front, options.wholeDisplay).bounds : nil, initiallyHidden: !withPhoto, clock: system.now)
         }
         if withPhoto, locked == nil { nextPhoto() } else { enterFree(hint: nil) }
     }
@@ -152,7 +154,7 @@ final class AppShotSession {
         current = f
         freeSince = nil
         if options.draw {
-            overlay.activeFrameBounds = bounds(of: system.target(front, options.wholeDisplay))
+            overlay.activeFrameBounds = system.target(front, options.wholeDisplay).bounds
             overlay.present(nil, drawing: f.drawing)
             overlay.setHiddenTemporarily(false)
             if overlay.drawPaused { overlay.drawPaused = false }
@@ -265,26 +267,33 @@ final class AppShotSession {
 
     // MARK: Foto
 
-    private func bounds(of t: AppShotPhoto.Target) -> CGRect? { t.windowBounds ?? t.display }
-
     private func shoot(_ front: FrontApp?) -> Frame {
         let target = system.target(front, options.wholeDisplay), excluded = options.excluded
         let take = system.photo, secure = system.secure
         let task = Task.detached(priority: .userInitiated) { () -> Result<AppShotPhoto, AppShotPhoto.Failure> in
             // Passwortfeld vor UND nach dem Foto prüfen: dazwischen kann der Fokus springen
-            async let before = Task.detached(priority: .userInitiated) { secure(front) }.value
+            if front?.pid == getpid() {
+                guard !(await ContextCapture.OwnWindows.secureFocus(windowID: target.window)) else { return .failure(.secure) }
+                let result = await take(target, excluded)
+                return await ContextCapture.OwnWindows.secureFocus(windowID: target.window) ? .failure(.secure) : result
+            }
+            async let before = secure(front)
             let r = await take(target, excluded)
             guard case .success = r else { return r }
             if await before { return .failure(.secure) }
-            return secure(front) ? .failure(.secure) : r
+            return await secure(front) ? .failure(.secure) : r
         }
         let f = Frame(id: nextID, front: front, mouse: system.mouse(), drawing: AppShotDrawing(numbersAll: true), from: system.now(), photo: task)
         nextID += 1
         frames.append(f)
-        let read = system.facts, rich = options.rich, dark = system.isDark(), area = bounds(of: target)
+        let read = system.facts, rich = options.rich, dark = system.isDark()
         f.facts = Task.detached(priority: .userInitiated) {
-            if rich { return await read(front, f.mouse, area, dark) }
-            return AppShotFacts(ctx: DictationContext(bundleID: front?.bundleID, appName: front?.name), dark: dark)
+            if rich { return await read(front, f.mouse, target, dark) }
+            var ctx = DictationContext(bundleID: front?.bundleID, appName: front?.name)
+            if front?.pid == getpid() {
+                ctx.secure = await ContextCapture.OwnWindows.walk(visible: target.bounds, wantsText: false, windowID: target.window).secure
+            }
+            return AppShotFacts(ctx: ctx, dark: dark)
         }
         Task { [weak self] in self?.arrived(f, await task.value) }
         Task { [weak self] in
@@ -347,7 +356,7 @@ final class AppShotSession {
             let p = s.point
             let found = OSAllocatedUnfairLock<MouseTarget??>(initialState: nil)
             f.targets.append((p, found, Task.detached(priority: .userInitiated) {
-                let t = read(p, area, excluded)
+                let t = await read(p, area, excluded)
                 found.withLock { $0 = .some(t) }
                 return t
             }))
@@ -370,10 +379,13 @@ final class AppShotSession {
         let read = system.textUnder, excluded = options.excluded, photo = f.photoTask
         let reopened = f.visits.count > 1
         hiddenReads.append(Task.detached(priority: .userInitiated) {
-            var texts = reopened ? [] : read(rect, excluded)
-            if case .success(let p) = await photo.value { texts += AppShotOCR.hidden(p, under: [rect]) }
+            let axTexts = reopened ? [] : await read(rect, excluded)
             // Ohne das Element darunter ist Texterkennung allein zu unsicher: dann lieber kein Fenstertext
-            return Hidden(texts: texts, unsure: reopened || DeepAppContext.redactionNeedles(from: texts).isEmpty)
+            let unsure = reopened || DeepAppContext.redactionNeedles(from: axTexts).isEmpty
+            let ocrTexts: [String]
+            if case .success(let p) = await photo.value { ocrTexts = AppShotOCR.hidden(p, under: [rect]) }
+            else { ocrTexts = [] }
+            return Hidden(texts: axTexts + ocrTexts, unsure: unsure)
         })
     }
 
@@ -464,6 +476,12 @@ final class AppShotSession {
             let deadline = Date().addingTimeInterval(0.25)
             for f in frames {
                 guard let photo = f.photo, let facts = f.facts else { continue }
+                // Bei Tell ist die Prüfung des ganzen Fensters Teil der Freigabe. Sie
+                // darf nicht durch die kürzere Textfrist in collect übersprungen werden.
+                if f.front?.pid == getpid(), await facts.value.ctx.secure {
+                    drop(f, "Passwortfeld", "")
+                    continue
+                }
                 prepare(f); readText(f); probe(f)
                 guard let files = f.files?.task, let ocr = f.ocr?.task else { continue }
                 var targets: [Int: MouseTarget] = [:]
@@ -494,23 +512,26 @@ final class AppShotSession {
 
     // MARK: System
 
-    static func target(_ front: FrontApp?, _ wholeDisplay: Bool) -> AppShotPhoto.Target {
+    static func target(_ front: FrontApp?, _ wholeDisplay: Bool,
+                       windowInfo: @MainActor (pid_t?) -> (id: CGWindowID, bounds: CGRect)? = ContextCapture.frontWindowInfo) -> AppShotPhoto.Target {
         let display = T3Bridge.activeDisplayRect()
-        guard !wholeDisplay, let front, front.pid != getpid(), let w = ContextCapture.frontWindowInfo(pid: front.pid) else {
+        guard !wholeDisplay, let front, let w = windowInfo(front.pid) else {
             return .init(window: nil, display: display)
         }
         return .init(window: w.id, display: display, windowBounds: w.bounds)
     }
 
-    nonisolated private static func owner(at p: CGPoint, _ excluded: [String]) -> pid_t? {
-        guard let pid = ContextCapture.windowOwnerPID(at: p),
+    nonisolated private static func owner(at p: CGPoint, _ excluded: [String]) async -> pid_t? {
+        guard let pid = await ContextCapture.windowOwnerPID(at: p),
               !Settings.isExcluded(NSRunningApplication(processIdentifier: pid)?.bundleIdentifier, in: excluded) else { return nil }
         return pid
     }
-    nonisolated static func element(at p: CGPoint, in area: CGRect, excluded: [String]) -> MouseTarget? {
-        owner(at: p, excluded).flatMap { ContextCapture.captureMouseTarget(cgPoint: p, referenceBounds: area, pid: $0) }
+    nonisolated static func element(at p: CGPoint, in area: CGRect, excluded: [String]) async -> MouseTarget? {
+        guard let pid = await owner(at: p, excluded) else { return nil }
+        return await ContextCapture.captureMouseTarget(cgPoint: p, referenceBounds: area, pid: pid)
     }
-    nonisolated static func textUnder(_ rect: CGRect, excluded: [String]) -> [String] {
-        owner(at: CGPoint(x: rect.midX, y: rect.midY), excluded).map { ContextCapture.captureTextsInRects([rect], pid: $0) } ?? []
+    nonisolated static func textUnder(_ rect: CGRect, excluded: [String]) async -> [String] {
+        guard let pid = await owner(at: CGPoint(x: rect.midX, y: rect.midY), excluded) else { return [] }
+        return await ContextCapture.captureTextsInRects([rect], pid: pid)
     }
 }

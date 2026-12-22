@@ -49,13 +49,14 @@ final class TellClickMapTests: XCTestCase {
 
     func test21_InstantStartStaysAsChosen() {
         app = QALab.launchTell(fixture: "settings-start")
-        let before = isOn("Sofortstart")
-        flip("Sofortstart")
+        let label = "Automatisch bereithalten"
+        let before = isOn(label)
+        flip(label)
         reopenSettings()
-        XCTAssertEqual(isOn("Sofortstart"), !before)
-        flip("Sofortstart")
+        XCTAssertEqual(isOn(label), !before)
+        flip(label)
         reopenSettings()
-        XCTAssertEqual(isOn("Sofortstart"), before)
+        XCTAssertEqual(isOn(label), before)
     }
 
     /// Every switch and menu on Erweitert, as someone sees it who changed everything before.
@@ -69,19 +70,21 @@ final class TellClickMapTests: XCTestCase {
         XCTAssertEqual(changed, ["Ähms entfernen", "Zahlen als Ziffern"])
         changed.forEach { flip($0) }
 
-        let before = switches.map(isOn)
-        switches.forEach { flip($0) }
+        var before: [Bool] = []
+        for label in switches {
+            before.append(isOn(label))
+            flip(label)
+        }
         for (menu, choices) in menus { choices.forEach { pick($0, in: menu) } }
         reopen("Erweitert")
         XCTAssertEqual(switches.map(isOn), before.map { !$0 })
         for (menu, choices) in menus { expect(menu, is: choices[choices.count - 1]) }
         changed.forEach { XCTAssertFalse(app.switches[$0].exists, "\($0) is Tell's choice again") }
 
-        // Off, what depends on it is gone.
-        XCTAssertFalse(app.buttons["Gelerntes ansehen"].exists)
-        flip("Mein Tippen lernen")
-        find(app.buttons["Gelerntes ansehen"])
-        app.buttons["Gelerntes ansehen"].tap()
+        XCTAssertFalse(isOn("Mein Tippen lernen"))
+        let learned = app.buttons["typing-learned-open"]
+        XCTAssertTrue(find(learned), "Previously learned data stays accessible with learning off")
+        learned.tap()
         app.navigationBars["Gelerntes"].qaWait(5, "Gelerntes")
     }
 
@@ -203,7 +206,7 @@ final class TellClickMapTests: XCTestCase {
     func test30_HistoryCopiesSharesAndDeletesOnlyAfterAsking() throws {
         app = QALab.launchTell(fixture: "build13-verlauf-light")
         let last = history("Viele Grüße und bis Donnerstag!")
-        last.qaWait(10, "Demo history")
+        XCTAssertTrue(find(last), "Demo history")
         last.swipeLeft()
         // Every row now also has a visible share button. Only the revealed swipe
         // action sits next to Delete. A global firstMatch shared the first dictation.
@@ -228,6 +231,7 @@ final class TellClickMapTests: XCTestCase {
 
         // The whole dictation: copied, then deleted, and only after asking here too.
         let first = history("Wir treffen uns morgen")
+        XCTAssertTrue(find(first))
         first.tap()
         app.navigationBars["Diktat"].qaWait(5, "The whole dictation")
         app.buttons["Kopieren"].firstMatch.tap()

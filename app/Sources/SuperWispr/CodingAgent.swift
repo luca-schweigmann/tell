@@ -184,7 +184,8 @@ enum CodingAgentDelivery {
             activate: {
                 app.activate()
                 // Tell ist eine Hintergrund-App: kooperatives Aktivieren kann abgelehnt werden, AXFrontmost greift trotzdem.
-                AXUIElementSetAttributeValue(AXUIElementCreateApplication(pid), kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+                guard let target = ContextCapture.externalApplication(pid) else { return }
+                AXUIElementSetAttributeValue(target, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
             },
             paste: {
                 // Auch ein App-Wechsel zwischen Prüfung und Event-Dispatch kann das Ereignis nicht umleiten.
@@ -246,13 +247,13 @@ enum ComposerAX {
     }
 
     static func focusedComposer(pid: pid_t) -> Focus? {
-        let app = appElement(pid)
+        guard let app = appElement(pid) else { return nil }
         guard let el = element(app, kAXFocusedUIElementAttribute), isComposer(el) else { return nil }
         return Focus(element: el)
     }
 
     static func focusMainComposer(pid: pid_t) -> Focus? {
-        let app = appElement(pid)
+        guard let app = appElement(pid) else { return nil }
         guard let window = element(app, kAXFocusedWindowAttribute) ?? element(app, kAXMainWindowAttribute) else { return nil }
         let start = Date()
         var queue: [AXUIElement] = [window]
@@ -271,8 +272,8 @@ enum ComposerAX {
         return Focus(element: target)
     }
 
-    private static func appElement(_ pid: pid_t) -> AXUIElement {
-        let app = AXUIElementCreateApplication(pid)
+    private static func appElement(_ pid: pid_t) -> AXUIElement? {
+        guard let app = ContextCapture.externalApplication(pid) else { return nil }
         AXUIElementSetMessagingTimeout(app, timeout)
         // Chromium/Electron bauen den AX-Baum erst mit diesem Flag auf
         _ = AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)

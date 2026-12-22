@@ -12,6 +12,9 @@ struct HistoryItem: Decodable, Sendable, Identifiable, Equatable {
     var corrected: String?
     var stt_ms: Double?
     var polish_ms: Double?
+    var recording: String?
+    var sourceFile: String?
+    var audioURL: URL?
 
     enum CodingKeys: String, CodingKey { case id, ts, app, mode, raw, text, corrected, stt_ms, polish_ms }
 
@@ -24,6 +27,8 @@ struct HistoryItem: Decodable, Sendable, Identifiable, Equatable {
     init(_ r: DictationHistory.Row) {
         self.init(id: r.id, ts: r.ts, app: r.app, mode: r.mode, raw: r.raw, text: r.text, corrected: r.corrected,
                   stt_ms: r.sttMs, polish_ms: r.polishMs)
+        recording = r.recording
+        sourceFile = r.sourceFile
     }
 
     init(from decoder: Decoder) throws {

@@ -20,21 +20,28 @@ public final class InMemoryJournalKey: JournalKeyStore, @unchecked Sendable {
 
 /// Schlüssel im Login-Schlüsselbund des Nutzers (`kSecClassGenericPassword`), nur auf diesem Gerät
 /// (`…ThisDeviceOnly`, nie iCloud-Schlüsselbund, kein Backup-Export). Die CLI und `tell-mcp` lesen denselben Eintrag;
-/// macOS fragt beim ersten Zugriff eines anderen Programms einmal nach („Immer erlauben“).
+/// Nur interaktive Clients dürfen macOS nach der Freigabe fragen.
 public struct KeychainJournalKey: JournalKeyStore {
     public static let defaultService = "de.lucaschweigmann.tell.journal"
     public let service: String
     public let account: String
 
-    public init(service: String = KeychainJournalKey.defaultService, account: String = "meetings-v1") {
+    private let allowInteraction: Bool
+
+    public init(service: String = KeychainJournalKey.defaultService, account: String = "meetings-v1",
+                allowInteraction: Bool = true) {
+        self.allowInteraction = allowInteraction
         self.service = service; self.account = account
     }
 
     private var query: [String: Any] {
-        [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service, kSecAttrAccount as String: account]
+        var attributes: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
+                                         kSecAttrService as String: service, kSecAttrAccount as String: account]
+        if !allowInteraction { attributes[kSecUseAuthenticationUI as String] = kSecUseAuthenticationUIFail }
+        return attributes
     }
 
-    /// Ein Schlüsselbund-Zugriff pro Prozess und Eintrag (das Journal schreibt jede Sekunde)
+    /// Die App schreibt jede Sekunde. Der Server muss eine spätere Sperre auch nach einem erfolgreichen Zugriff sehen.
     private static let cache = KeyCache()
     final class KeyCache: @unchecked Sendable {
         let lock = NSLock()
@@ -43,14 +50,22 @@ public struct KeychainJournalKey: JournalKeyStore {
 
     public func key() -> SymmetricKey? {
         let id = "\(service)|\(account)"
-        if let k = Self.cache.lock.withLock({ Self.cache.keys[id] }) { return k }
+        if allowInteraction, let k = Self.cache.lock.withLock({ Self.cache.keys[id] }) { return k }
         guard let k = loadOrCreate(read: read, add: { SecItemAdd($0 as CFDictionary, nil) }) else { return nil }
-        Self.cache.lock.withLock { Self.cache.keys[id] = k }
+        if allowInteraction { Self.cache.lock.withLock { Self.cache.keys[id] = k } }
         return k
     }
 
-    func loadOrCreate(read: () -> SymmetricKey?, add insert: ([String: Any]) -> OSStatus) -> SymmetricKey? {
-        if let k = read() { return k }
+    func loadOrCreate(read: ([String: Any]) -> (OSStatus, Data?), add insert: ([String: Any]) -> OSStatus) -> SymmetricKey? {
+        var lookup = query
+        lookup[kSecReturnData as String] = true
+        lookup[kSecMatchLimit as String] = kSecMatchLimitOne
+        func existing(_ result: (OSStatus, Data?)) -> SymmetricKey? {
+            guard result.0 == errSecSuccess, let data = result.1, data.count == 32 else { return nil }
+            return SymmetricKey(data: data)
+        }
+        let result = read(lookup)
+        guard result.0 == errSecItemNotFound else { return existing(result) }
         let fresh = SymmetricKey(size: .bits256)
         var add = query
         add[kSecValueData as String] = fresh.withUnsafeBytes { Data($0) }
@@ -58,17 +73,14 @@ public struct KeychainJournalKey: JournalKeyStore {
         add[kSecAttrSynchronizable as String] = false
         add[kSecAttrLabel as String] = "Tell Meetings Journal"
         let status = insert(add)
-        if status == errSecDuplicateItem { return read() }   // anderer Prozess war schneller
+        if status == errSecDuplicateItem { return existing(read(lookup)) }   // anderer Prozess war schneller
         return status == errSecSuccess ? fresh : nil
     }
 
-    private func read() -> SymmetricKey? {
-        var q = query
-        q[kSecReturnData as String] = true
-        q[kSecMatchLimit as String] = kSecMatchLimitOne
+    private func read(_ query: [String: Any]) -> (OSStatus, Data?) {
         var out: CFTypeRef?
-        guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess, let d = out as? Data, d.count == 32 else { return nil }
-        return SymmetricKey(data: d)
+        let status = SecItemCopyMatching(query as CFDictionary, &out)
+        return (status, out as? Data)
     }
 }
 

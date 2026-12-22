@@ -102,10 +102,68 @@ public struct TimelineMarker: Codable, Sendable, Hashable {
 public struct Attendee: Codable, Sendable, Hashable {
     public var name: String
     public var email: String?
-    public init(name: String, email: String? = nil) { self.name = name; self.email = email }
+    public var company: String?
+    public var role: String?
+
+    public init(name: String, email: String? = nil, company: String? = nil, role: String? = nil) {
+        self.name = name
+        self.email = email
+        self.company = company
+        self.role = role
+    }
+
+    public static func calendar(name: String?, url: URL) -> Attendee? {
+        let display = name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let address = url.scheme?.lowercased() == "mailto" ? URLComponents(url: url, resolvingAgainstBaseURL: false)?.path : nil
+        let email = address?.contains("@") == true ? address : (display.contains("@") ? display : nil)
+        guard !display.isEmpty || email != nil else { return nil }
+        return Attendee(name: display.isEmpty ? email ?? "" : display, email: email)
+    }
 }
 
-public struct MeetingResultNotice: Codable, Sendable {
+public struct AgentNote: Codable, Sendable, Equatable, Identifiable {
+    public let id: String
+    public let agentId: String
+    public let ownerTokenId: String?
+    public let templateId: String?
+    public let title: String
+    public let markdown: String
+    public let segmentRefs: [String]
+    public let updatedAt: Date
+
+    public init(id: String, agentId: String, templateId: String?, title: String, markdown: String,
+                segmentRefs: [String], updatedAt: Date, ownerTokenId: String? = nil) {
+        self.ownerTokenId = ownerTokenId
+        self.id = id
+        self.agentId = agentId
+        self.templateId = templateId
+        self.title = title
+        self.markdown = markdown
+        self.segmentRefs = segmentRefs
+        self.updatedAt = updatedAt
+    }
+}
+
+struct MeetingDetails: Codable, Sendable, Equatable {
+    var folders: [String] = []
+    var tags: [String] = []
+    var agentNotes: [AgentNote] = []
+    var externalSourceId: String?
+    var revision: UUID?
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        folders = try values.decodeIfPresent([String].self, forKey: .folders) ?? []
+        tags = try values.decodeIfPresent([String].self, forKey: .tags) ?? []
+        agentNotes = try values.decodeIfPresent([AgentNote].self, forKey: .agentNotes) ?? []
+        externalSourceId = try values.decodeIfPresent(String.self, forKey: .externalSourceId)
+        revision = try values.decodeIfPresent(UUID.self, forKey: .revision)
+    }
+}
+
+public struct MeetingResultNotice: Codable, Sendable, Equatable {
     public enum Phase: String, Codable, Sendable {
         case ready
         case partialRecovery = "partial_recovery"
@@ -141,6 +199,66 @@ public struct Meeting: Codable, Sendable, Identifiable {
     public var owner: Attendee
     public var attendees: [Attendee]
     public var calendarEventTitle: String?
+    public var calendarEventId: String?
+    public var recurringSeriesId: String?
+    var details: MeetingDetails?
+    public var agentRevision: UUID? { details?.revision }
+
+    // Vergleichsstand der geöffneten Fassung. Er gehört weder ins Journal noch in den Sync.
+    private struct Metadata: Sendable {
+        let title: String
+        let attendees: [Attendee]
+        let folders, tags: [String]
+    }
+    private var original: Metadata?
+    private enum CodingKeys: String, CodingKey {
+        case schemaVersion, id, title, startedAt, endedAt, resultNotice, profile, consent, owner, attendees
+        case calendarEventTitle, calendarEventId, recurringSeriesId, details, segments, notes, markers
+        case videoFileName, videoRetentionDays, videoExpiresAt, doneItems
+    }
+
+    public mutating func markMetadataSaved() {
+        original = Metadata(title: title, attendees: attendees, folders: folders, tags: tags)
+    }
+
+    public mutating func adoptWriteback(from saved: Meeting) {
+        guard id == saved.id, saved.profile.canChange(to: profile),
+              saved.agentRevision != nil, agentRevision != saved.agentRevision else { return }
+        if let original {
+            if title == original.title { title = saved.title }
+            if attendees == original.attendees { attendees = saved.attendees }
+            if folders == original.folders { folders = saved.folders }
+            if tags == original.tags { tags = saved.tags }
+        }
+        agentNotes = saved.agentNotes
+        externalSourceId = saved.externalSourceId
+        details?.revision = saved.agentRevision
+        original = saved.original
+    }
+
+    public var externalSourceId: String? {
+        get { details?.externalSourceId }
+        set { if details == nil { details = .init() }; details?.externalSourceId = newValue }
+    }
+    public var folders: [String] {
+        get { details?.folders ?? [] }
+        set { if details == nil { details = .init() }; details?.folders = Self.normalized(newValue) }
+    }
+    public var tags: [String] {
+        get { details?.tags ?? [] }
+        set { if details == nil { details = .init() }; details?.tags = Self.normalized(newValue) }
+    }
+    public var agentNotes: [AgentNote] {
+        get { details?.agentNotes ?? [] }
+        set { if details == nil { details = .init() }; details?.agentNotes = newValue }
+    }
+
+    private static func normalized(_ values: [String]) -> [String] {
+        var seen = Set<String>()
+        return values.map { $0.split(whereSeparator: \.isWhitespace).joined(separator: " ") }
+            .filter { !$0.isEmpty && seen.insert($0.lowercased()).inserted }
+    }
+
     public var segments: [TranscriptSegment]
     public var notes: [MeetingNote]
     public var markers: [TimelineMarker]

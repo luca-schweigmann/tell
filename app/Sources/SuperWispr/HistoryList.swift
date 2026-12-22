@@ -15,6 +15,15 @@ struct HistoryPane: View {
     @State private var loaded = false
     @State private var loadTask: Task<Void, Never>?
     @State private var flash: Int?
+    @State private var dropTargeted = false
+
+    /// Was beim Loslassen passiert. nil = Tell nimmt die Dateien, sonst der Satz, warum nicht.
+    static func dropRefusal(_ urls: [URL], busy: Bool) -> String? {
+        guard !urls.isEmpty else { return FileTranscription.Failure.unsupported.localizedDescription }
+        if busy { return "Eine Datei wird bereits verarbeitet." }
+        let ok = urls.allSatisfy { $0.isFileURL && FileTranscription.extensions.contains($0.pathExtension.lowercased()) }
+        return ok ? nil : FileTranscription.Failure.unsupported.localizedDescription
+    }
 
     /// so viele Diktate lädt die Liste (neueste zuerst)
     static let limit = 400
@@ -33,13 +42,44 @@ struct HistoryPane: View {
                     HistoryMoreMenu(state: state)
                 }
             }
+            if state.previewHistory == nil { HistoryImport(state: state) }
             rescueCard
             banners
-            content
+            content.overlay { if dropTargeted { dropHint } }
             invitation
         }
+        .animation(DS.Motion.respecting(DS.Motion.fade), value: dropTargeted)
+        .dropDestination(for: URL.self) { urls, _ in
+            guard state.previewHistory == nil else { return false }
+            if let refusal = Self.dropRefusal(urls, busy: HistoryAudio.shared.busy) {
+                HistoryAudio.shared.problem = refusal
+                return false
+            }
+            let model = MacProfiles.shared
+            HistoryAudio.shared.transcribe(urls, profile: model.profiles.first { $0.id == model.selected }, state: state)
+            return true
+        } isTargeted: { dropTargeted = $0 && state.previewHistory == nil }
+        .onDisappear { HistoryAudio.shared.stop() }
         .task { reload() }
         .onChange(of: state.historyRevision) { _, _ in reload() }
+    }
+
+    /// Ruhige Fläche beim Ziehen: gestrichelter Rand und ein Satz, was beim Loslassen passiert
+    private var dropHint: some View {
+        let shape = RoundedRectangle(cornerRadius: DS.cardRadius, style: .continuous)
+        return shape.fill(Color.accentColor.opacity(0.06))
+            .overlay(shape.strokeBorder(Color.accentColor.opacity(0.7), style: StrokeStyle(lineWidth: 1.5, dash: [6, 4])))
+            .overlay {
+                Label("Loslassen, um Audio oder Video zu transkribieren", systemImage: "waveform.badge.plus")
+                    .font(DS.Typo.rowTitle)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(DS.popover, in: Capsule())
+            }
+            .padding(.horizontal, DS.History.inset)
+            .allowsHitTesting(false)
+            .transition(.opacity)
+            .accessibilityHidden(true)
     }
 
     @ViewBuilder private var status: some View {
@@ -78,7 +118,16 @@ struct HistoryPane: View {
             let info = RescueCardInfo(item)
             TellCard {
                 VStack(alignment: .leading, spacing: DS.Clip.tight) {
-                    Text(RescueCardInfo.title).font(DS.Typo.rowTitle)
+                    HStack {
+                        Text(RescueCardInfo.title).font(DS.Typo.rowTitle)
+                        Spacer()
+                        IconButton(systemImage: "xmark", label: "Gerettetes Diktat verwerfen", help: "Verwerfen") {
+                            state.onRescueDiscard(item.id)
+                        }
+                        .accessibilityIdentifier("tell.history.discardRescue")
+                        .padding(.vertical, -6)
+                        .padding(.trailing, -6)
+                    }
                     Text(info.text)
                         .font(DS.Typo.pageSubtitle)
                         .lineLimit(3)
@@ -195,7 +244,7 @@ struct HistoryPane: View {
                 .frame(maxHeight: .infinity)
             } else {
                 ScrollViewReader { proxy in
-                    ScrollView {
+                    TellScrollView {
                         LazyVStack(alignment: .leading, spacing: 0) {
                             ForEach(Array(days.enumerated()), id: \.element.id) { index, day in
                                 Text(day.title)
@@ -241,9 +290,10 @@ struct HistoryPane: View {
         loadTask?.cancel()
         loadTask = Task {
             let limit = Self.limit
-            let rows = await Task.detached(priority: .userInitiated) { DeviceHistory.timeline(limit: limit) }.value
+            let rows = await Task.detached(priority: .userInitiated) { HistoryItem.linked(DeviceHistory.timeline(limit: limit)) }.value
             guard !Task.isCancelled else { return }
-            items = rows.map(HistoryItem.init); unavailable = false; loaded = true
+            HistoryAudio.shared.stopIfMissing(from: rows)
+            items = rows; unavailable = false; loaded = true
         }
     }
 }
@@ -262,7 +312,8 @@ struct RescueCardInfo: Equatable {
         if let until = item.privateUntil {
             detail = "Privat bis \(until), nur im Arbeitsspeicher. \(item.reason.detail)."
         } else {
-            detail = "\(item.reason.detail). Bleibt gesichert, bis du es einfügst oder kopierst."
+            let actions = item.reason.copyOnly ? "kopierst oder verwirfst" : "einfügst, kopierst oder verwirfst"
+            detail = "\(item.reason.detail). Bleibt gesichert, bis du es \(actions)."
         }
         canInsert = !item.reason.copyOnly
     }
@@ -384,6 +435,10 @@ struct HistoryRow: View {
                 if canCorrect { Button(correcting ? "Korrektur schließen" : "Korrigieren", action: startCorrecting) }
                 Button("Kopieren", action: copy)
             }
+            // Player und „Neu verarbeiten“ nur am aufgeklappten Eintrag: die dichte Liste bleibt ruhig
+            if disclosure.isOpen, let url = item.audioURL {
+                HistoryAudioControls(item: item, url: url, state: state)
+            }
             if disclosure.isOpen && canCorrect && !correcting {
                 Text("Wort anklicken, um die Schreibweise zu ändern.")
                     .font(DS.Typo.rowSubtitle)
@@ -402,11 +457,26 @@ struct HistoryRow: View {
         .background(RoundedRectangle(cornerRadius: 7, style: .continuous)
             .fill(highlighted ? DS.sidebarSelection : (hover ? DS.rowHover : Color.clear)))
         .contentShape(Rectangle())
-        .onTapGesture { disclosure.tap() }
+        .onTapGesture {
+            if let active = HistoryAudio.shared.active, active != item.id { HistoryAudio.shared.stop() }
+            disclosure.tap()
+            if !disclosure.isOpen, HistoryAudio.shared.active == item.id { HistoryAudio.shared.stop() }
+        }
         .onHover { hover = $0 }
         .contextMenu {
             Button("Kopieren", action: copy)
-            if disclosure.isOpen { Button("Einklappen") { disclosure.close() } }
+            if let url = item.audioURL {
+                Button("Aufnahme abspielen") {
+                    if !disclosure.isOpen { disclosure.tap() }
+                    HistoryAudio.shared.toggle(id: item.id, url: url)
+                }
+            }
+            if disclosure.isOpen {
+                Button("Einklappen") {
+                    disclosure.close()
+                    if HistoryAudio.shared.active == item.id { HistoryAudio.shared.stop() }
+                }
+            }
             if canCorrect { Button("Korrigieren …") { startCorrecting() } }
             if canCorrect, let ts = item.ts, AgentDictationAccess.isEnabled {
                 let key = AgentPrivacy.historyID(item.id, ts)
@@ -696,7 +766,7 @@ enum RecordingsMenu {
 enum AppNames {
     // Finder kann auch bei deutscher Systemsprache den englischen Dateinamen liefern.
     // Deutsche Anzeigenamen aus den InfoPlist-Ressourcen, auch unter macOS 14 und ohne Bundle-I/O.
-    private static let systemNames = [
+    static let systemNames = [
         "com.apple.notes": "Notizen", "com.apple.mobilesms": "Nachrichten",
         "com.apple.reminders": "Erinnerungen", "com.apple.ical": "Kalender",
         "com.apple.addressbook": "Kontakte", "com.apple.preview": "Vorschau",

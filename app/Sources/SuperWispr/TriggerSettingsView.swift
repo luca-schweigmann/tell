@@ -12,9 +12,11 @@ struct TriggerRecorder: View {
     var onRecord: (Trigger) -> String?
     var onClear: (() -> Void)?
 
-    @State private var recording = false
+    @State private var attempt: UUID?
     @State private var arrived: String?
     @State private var rejection: String?
+
+    private var recording: Bool { attempt != nil && state.settingsSurface.recordingTrigger == attempt }
 
     private var note: String? {
         if let rejection { return "\(arrived ?? ""): \(rejection)" }
@@ -38,14 +40,23 @@ struct TriggerRecorder: View {
                 }
             }
         }
-        .onDisappear { if recording { state.onRecordTrigger(nil) } }
+        .onDisappear {
+            if recording { cancel() }
+            arrived = nil
+            rejection = nil
+        }
+    }
+
+    private func cancel() {
+        state.settingsSurface.recordingTrigger = nil
+        state.onRecordTrigger(nil)
     }
 
     private func toggle() {
-        if recording { recording = false; state.onRecordTrigger(nil); return }
-        recording = true; rejection = nil; arrived = nil
-        state.onRecordTrigger { t in
-            recording = false
+        if recording { cancel(); return }
+        rejection = nil
+        arrived = nil
+        attempt = state.recordSettingsTrigger { t in
             arrived = t.title
             rejection = onRecord(t)
         }

@@ -289,7 +289,7 @@ final class HexKeyRecordingPanel: UIView {
 
     let scope: TellVoiceWaveView
     private let well = UIView()
-    private let cancelButton = PanelKeyButton()
+    let cancelButton = CancelKeyButton()
     private let doneButton = PanelKeyButton()
     private let doneSpinner = UIActivityIndicatorView(style: .medium)
     private let elapsed = UILabel()
@@ -494,7 +494,8 @@ final class HexKeyRecordingPanel: UIView {
         well.layer.cornerRadius = height / 2
         // Draw only the signal between the controls. Keep the text and icons at
         // native resolution, and bound the animated backing store on 3× phones.
-        let leading = inset + diameter + TellRecordingCapsule.waveGap
+        let cancelWidth = cancelButton.showsPrompt ? CancelConfirmation.promptWidth : diameter
+        let leading = inset + cancelWidth + TellRecordingCapsule.waveGap
         let accessory = trailingAccessorySize
         let reserved = accessory > 0 ? accessory + Self.accessoryGap : 0
         let trailing = inset + width + reserved + TellRecordingCapsule.waveGap
@@ -503,8 +504,8 @@ final class HexKeyRecordingPanel: UIView {
                      width: accessory, height: accessory)
             : .null
         let room = max(0, surface.width - leading - trailing)
-        let markWidth: CGFloat = room >= 120 ? 26 : 0
-        let clockWidth: CGFloat = room >= 88 ? 54 : 0
+        let markWidth: CGFloat = room >= 120 && !cancelButton.showsPrompt ? 26 : 0
+        let clockWidth: CGFloat = room >= 88 ? 54 : (cancelButton.showsPrompt ? min(room, 44) : 0)
         emblem.isHidden = markWidth == 0
         emblem.frame = CGRect(x: surface.minX + leading, y: bounds.midY - 10, width: 20, height: 20)
         elapsed.frame = CGRect(x: surface.maxX - trailing - clockWidth, y: surface.minY, width: clockWidth, height: height)
@@ -512,7 +513,7 @@ final class HexKeyRecordingPanel: UIView {
         scope.contentScaleFactor = min(2, max(1, traitCollection.displayScale))
 
         // Keep the entire height tappable even during the short scale transition.
-        for (button, w, x) in [(cancelButton, diameter, surface.minX + inset),
+        for (button, w, x) in [(cancelButton, cancelWidth, surface.minX + inset),
                                (doneButton, width, surface.maxX - inset - width)] {
             button.bounds = CGRect(x: 0, y: 0, width: w, height: diameter)
             button.center = CGPoint(x: x + w / 2, y: bounds.midY)
@@ -553,7 +554,7 @@ final class HexKeyRecordingPanel: UIView {
 
 /// A keycap-styled button for the recording panel.
 @MainActor
-final class PanelKeyButton: UIControl {
+class PanelKeyButton: UIControl {
     var palette = FullKeyboardPalette(isDark: false) { didSet { setNeedsDisplay() } }
     var title: String? { didSet { setNeedsDisplay() } }
     var symbol: String? { didSet { setNeedsDisplay() } }
@@ -636,13 +637,50 @@ final class PanelKeyButton: UIControl {
     }
 }
 
+@MainActor
+final class CancelKeyButton: PanelKeyButton {
+    private let prompt = UILabel()
+    var showsPrompt: Bool { prompt.superview != nil }
+
+    func bind(_ confirmation: CancelConfirmation) {
+        let armed = withObservationTracking {
+            confirmation.isArmed
+        } onChange: { [weak self, weak confirmation] in
+            Task { @MainActor in
+                guard let confirmation else { return }
+                self?.bind(confirmation)
+            }
+        }
+        accessibilityLabel = confirmation.accessibilityLabel
+        guard armed != showsPrompt else { return }
+        symbol = armed ? nil : "xmark"
+        if armed {
+            prompt.font = .systemFont(ofSize: 13, weight: .semibold)
+            prompt.text = String(localized: "Tap again")
+            prompt.textAlignment = .center
+            prompt.numberOfLines = 2
+            prompt.isAccessibilityElement = false
+            addSubview(prompt)
+        } else {
+            prompt.removeFromSuperview()
+        }
+        superview?.setNeedsLayout()
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        prompt.frame = bounds
+        prompt.textColor = palette.textBase
+    }
+}
+
 /// Holding the Hex key: dictation styles, then the dictation language when there are choices,
 /// then Translate to <language> (on or off) and the target to translate into.
 /// The language page takes a language off with a long press and Remove, and adds one from More
 /// languages….
 @MainActor
 final class HexStyleMenuView: UIView {
-    enum Page { case styles, languages, moreLanguages, translation }
+    enum Page { case styles, profiles, languages, moreLanguages, translation }
 
     var palette = FullKeyboardPalette(isDark: false) { didSet { rebuild() } }
     var style: DictationStyle = .polished { didSet { if style != oldValue { rebuild() } } }
@@ -674,7 +712,7 @@ final class HexStyleMenuView: UIView {
     private var page: Page = .styles
     private let panel = UIView()
     /// Keep style and history actions at least 44 pt tall, even in landscape.
-    private var scrolls: Bool { page == .styles || page == .moreLanguages }
+    private var scrolls: Bool { page == .styles || page == .profiles || page == .moreLanguages }
     private let scroller = MenuScrollView()
     private var rows: [MenuRow] = []
     private var hoveredIndex: Int?
@@ -780,11 +818,23 @@ final class HexStyleMenuView: UIView {
                     self?.onStyle?(option)
                 })
             }
+            // After the styles, with the language: the panel may show only four whole rows, and
+            // the styles stay where a hold-and-slide expects them.
+            let profiles = MobileProfiles()
+            if !profiles.profiles.isEmpty {
+                let current = profiles.active?.name ?? String(localized: "Default profile")
+                let row = makeRow(title: String(localized: "Dictation profile"), detail: current,
+                                  chevron: true, selected: false, showsTopDivider: true) { [weak self] in
+                    self?.show(page: .profiles)
+                }
+                row.accessibilityIdentifier = "tell.menu.profile"
+                rows.append(row)
+            }
             if !languageChoices.isEmpty || !moreLanguages.isEmpty {
                 let current = (dictationLanguage ?? automaticLanguage).map {
                     DictationLanguageSwitch.nativeName(for: $0, supported: supported)
                 }
-                rows.append(makeRow(title: String(localized: "Language"), detail: current ?? String(localized: "Automatic"), chevron: true, selected: false, showsTopDivider: true) { [weak self] in
+                rows.append(makeRow(title: String(localized: "Language"), detail: current ?? String(localized: "Automatic"), chevron: true, selected: false, showsTopDivider: profiles.profiles.isEmpty) { [weak self] in
                     self?.show(page: .languages)
                 })
             }
@@ -802,6 +852,19 @@ final class HexStyleMenuView: UIView {
                         self?.show(page: .translation)
                     })
                 }
+            }
+        case .profiles:
+            let profiles = MobileProfiles()
+            let active = profiles.active?.id
+            rows.append(makeRow(title: String(localized: "Default profile"), selected: active == nil) { [weak self] in
+                profiles.select(nil)
+                self?.onDismiss?()
+            })
+            for profile in profiles.profiles {
+                rows.append(makeRow(title: profile.name, selected: active == profile.id) { [weak self] in
+                    profiles.select(profile.id)
+                    self?.onDismiss?()
+                })
             }
         case .languages:
             let automatic = automaticLanguage.map {
@@ -1081,6 +1144,14 @@ final class HexStyleMenuView: UIView {
 
         @objc private func redraw() { setNeedsDisplay() }
 
+        /// Below this a shortened detail says nothing („S…“), so the row shows only its title.
+        static let minimumDetailRoom: CGFloat = 36
+
+        /// The width a row's detail may take between its title and its trailing mark.
+        static func detailRoom(trailing: CGFloat, titleWidth: CGFloat) -> CGFloat {
+            max(0, trailing - (12 + titleWidth + 8))
+        }
+
         private var titleFont: UIFont { .systemFont(ofSize: 15.5, weight: isChosen ? .medium : .regular) }
 
         /// Where the title draws, in the row's coordinates.
@@ -1110,7 +1181,17 @@ final class HexStyleMenuView: UIView {
             let ink = isChosen ? palette.selectText : palette.textBase
             let attributes: [NSAttributedString.Key: Any] = [.font: titleFont, .foregroundColor: ink]
             let size = titleFrame.size
-            (title as NSString).draw(at: titleFrame.origin, withAttributes: attributes)
+            let available = bounds.width - 24 - (isChosen || chevron ? 24 : 0)
+            if size.width > available {
+                let style = NSMutableParagraphStyle()
+                style.lineBreakMode = .byTruncatingTail
+                var clipped = attributes
+                clipped[.paragraphStyle] = style
+                (title as NSString).draw(in: CGRect(x: 12, y: titleFrame.minY, width: max(0, available),
+                                                   height: ceil(size.height)), withAttributes: clipped)
+            } else {
+                (title as NSString).draw(at: titleFrame.origin, withAttributes: attributes)
+            }
 
             var trailing = bounds.maxX - 12
             if removeButton != nil { return }
@@ -1130,10 +1211,20 @@ final class HexStyleMenuView: UIView {
                     .foregroundColor: palette.textMuted,
                 ]
                 let detailSize = (detail as NSString).size(withAttributes: detailAttributes)
-                guard trailing - detailSize.width > 12 + size.width + 8 else { return }
+                let room = Self.detailRoom(trailing: trailing, titleWidth: size.width)
+                // „Standardprofil“ beside „Diktierprofil“ is wider than the room on a 224 pt panel:
+                // shorten it with an ellipsis rather than hide which profile is on.
+                guard room >= Self.minimumDetailRoom else { return }
+                let width = min(detailSize.width, room)
+                let style = NSMutableParagraphStyle()
+                style.lineBreakMode = .byTruncatingTail
+                style.alignment = .right
+                var clipped = detailAttributes
+                clipped[.paragraphStyle] = style
                 (detail as NSString).draw(
-                    at: CGPoint(x: trailing - detailSize.width, y: bounds.midY - detailSize.height / 2),
-                    withAttributes: detailAttributes
+                    in: CGRect(x: trailing - width, y: bounds.midY - detailSize.height / 2,
+                               width: width, height: ceil(detailSize.height)),
+                    withAttributes: clipped
                 )
             }
         }

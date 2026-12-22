@@ -1,4 +1,4 @@
-//! `tell ui`: schlanker Loopback-Server für dieselbe Oberfläche wie Tell für Windows (`windows/ui/index.html`): Status,
+//! `tell ui`: schlanker Loopback-Server für dieselbe Oberfläche wie Tell für Windows (`windows/ui/`, zusammengesetzt von `build.rs`): Status,
 //! Verlauf, Wörterbuch, Snippets und Einstellungen. Nur `127.0.0.1`, ein zufälliges Sitzungs-Token je Start, ein Thread je
 //! Verbindung (höchstens `MAX_CONNECTIONS`), keine Dateien von der Platte, kein CORS.
 //!
@@ -26,7 +26,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-const HTML: &str = include_str!("../../windows/ui/index.html");
+const HTML: &str = include_str!(concat!(env!("OUT_DIR"), "/index.html"));
 const MAX_BODY: usize = 128 * 1024;
 const MAX_HEADER: usize = 16 * 1024;
 const MAX_CONNECTIONS: usize = 16;
@@ -236,16 +236,28 @@ fn handle(mut stream: TcpStream, shared: &Shared) -> io::Result<()> {
     }
     let query_token = req.query.split('&').find_map(|p| p.strip_prefix("token="));
     if req.method == "GET" && (req.path == "/" || req.path == "/index.html") {
-        if query_token != Some(shared.token.as_str()) {
+        if !crate::connections::token_matches(&shared.token, query_token) {
             return respond(&mut stream, 401, "application/json", br#"{"error":"Session token required"}"#);
         }
         let page = HTML.replacen("__TELL_TOKEN__", &shared.token, 1);
         return respond(&mut stream, 200, "text/html; charset=utf-8", page.as_bytes());
     }
+    if req.path.starts_with("/v1/") {
+        let presented = h("authorization").and_then(|v| v.strip_prefix("Bearer "));
+        if !crate::connections::authorized(&shared.ctx.home, presented) {
+            return respond(&mut stream, 401, "application/json", br#"{"error":"Bearer token required"}"#);
+        }
+        let target = format!("{}?{}",req.path,req.query);
+        let api = crate::connections::Connections::new(&shared.ctx.home);
+        return match api.api(&req.method,&target,&req.body) {
+            Ok(data) => respond(&mut stream,200,"application/json",&serde_json::to_vec(&data)?),
+            Err(e) => respond(&mut stream,e.0,"application/json",json!({"error":e.1}).to_string().as_bytes()),
+        };
+    }
     if !req.path.starts_with("/api/") {
         return respond(&mut stream, 404, "application/json", br#"{"error":"Unknown route"}"#);
     }
-    if h("x-tell-token") != Some(shared.token.as_str()) {
+    if !crate::connections::token_matches(&shared.token, h("x-tell-token")) {
         return respond(&mut stream, 401, "application/json", br#"{"error":"Session token required"}"#);
     }
     let routed = {
@@ -595,7 +607,10 @@ fn route(shared: &Shared, req: &Request) -> R<Value> {
         }
         ("GET", "/api/mcp/access") => {
             let a = history::Access::load(&ctx.home);
-            Ok(json!({"ok": true, "dictationsShared": a.dictations, "sharedMeetings": [], "mcpCommand": "tell mcp"}))
+            Ok(json!({"ok": true, "dictationsShared": a.dictations, "sharedMeetings": crate::connections::Connections::new(&ctx.home).shared_ids(),
+                "mcpCommand": {"command":"tell","args":["mcp"]},
+                "apiEnabled": crate::connections::api_token(&ctx.home).is_some(),
+                "webhooksEnabled": crate::connections::webhooks_enabled(&ctx.home)}))
         }
         ("POST", "/api/mcp/access") => {
             let obj = body.as_object().ok_or(Fail(400, "Objekt erwartet".into()))?;
@@ -607,7 +622,10 @@ fn route(shared: &Shared, req: &Request) -> R<Value> {
                 }
             }
             let a = history::Access::load(&ctx.home);
-            Ok(json!({"ok": true, "dictationsShared": a.dictations, "sharedMeetings": [], "mcpCommand": "tell mcp"}))
+            Ok(json!({"ok": true, "dictationsShared": a.dictations, "sharedMeetings": crate::connections::Connections::new(&ctx.home).shared_ids(),
+                "mcpCommand": {"command":"tell","args":["mcp"]},
+                "apiEnabled": crate::connections::api_token(&ctx.home).is_some(),
+                "webhooksEnabled": crate::connections::webhooks_enabled(&ctx.home)}))
         }
         ("GET", "/api/mics") => Ok(json!({"ok": true, "mics": []})),
         ("GET", "/api/mic-level") => Ok(json!({"ok": true, "level": 0})),
@@ -725,6 +743,31 @@ pub fn copy_to_clipboard(text: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn api_requires_exact_session_token() {
+        let tmp = tempfile::tempdir().unwrap();
+        let server = UiServer::bind(
+            UiCtx { home: tmp.path().to_owned(), socket: tmp.path().join("no.sock"), version: "test", copy: Box::new(|_| Ok(())) },
+            0,
+        ).unwrap();
+        let status = |header: &str| {
+            let host = &server.shared.authority;
+            let mut client = TcpStream::connect(host).unwrap();
+            write!(client, "GET /api/status HTTP/1.1\r\nHost: {host}\r\n{header}\r\n").unwrap();
+            handle(server.listener.accept().unwrap().0, &server.shared).unwrap();
+            let mut line = String::new();
+            BufReader::new(client).read_line(&mut line).unwrap();
+            line
+        };
+        assert!(status("").starts_with("HTTP/1.1 401"));
+        for index in [0, 32, 63] {
+            let mut bad = server.token.clone();
+            bad.replace_range(index..=index, "x");
+            assert!(status(&format!("X-Tell-Token: {bad}\r\n")).starts_with("HTTP/1.1 401"));
+        }
+        assert!(status(&format!("X-Tell-Token: {}\r\n", server.token)).starts_with("HTTP/1.1 200"));
+    }
 
     #[test]
     fn linux_status_advertises_platform_capabilities() {
@@ -915,8 +958,8 @@ mod tests {
             "Weiteres Gerät koppeln",
             "Gerät hinzufügen",
             "Dein erstes Diktat.",
-            "Drücke deine Diktat-Taste und sprich. Jeder fertige Text bleibt hier griffbereit.",
-            "Dein erstes Meeting.",
+            "${readyHint(st.hotkey, S.config?.activationMode)}. Deine Diktate findest du hier wieder.",
+            "Noch keine Meetings",
             "Nimm ein Gespräch auf und finde später jede wichtige Stelle wieder.",
             "Wie heißt jemand, den du oft erwähnst?",
             "Bring Tell die richtige Schreibweise bei.",
@@ -937,9 +980,11 @@ mod tests {
         }
         assert!(!HTML.contains("Geräte verbunden"));
         assert!(!HTML.contains("Supabase") && !HTML.contains("Figma"));
-        // QR wird erst im Klick-Handler gebaut, nicht beim ersten Zeichnen der Sync-Seite
-        assert!(HTML.contains("function buildQr()"));
-        assert!(HTML.contains("addToggle.onclick = () => {"));
+        // QR und Kopplungs-Link werden erst im Klick-Handler geladen, nie aus dem Status gezeichnet
+        assert!(HTML.contains("addToggle.onclick = async () => {"));
+        assert_eq!(HTML.matches("showQr(").count(), 2, "nur Definition und Klick");
+        assert!(HTML.contains("showQr(await POST(\"/api/sync/pairing\"))"));
+        assert!(!HTML.contains("sy.qrSvg") && !HTML.contains("sy.pairingUri"));
         assert!(HTML.contains("body.replaceChildren(status, el(\"div\", { style: \"height:12px\" }), addCard, advCard);"));
     }
 

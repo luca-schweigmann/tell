@@ -54,6 +54,8 @@ impl InsertOs for AsyncRestoreBenchOs {
         self.0.restore_clipboard(backup, ours)
     }
     fn send_paste(&self) -> Result<(), String> { self.0.send_paste() }
+    fn held_modifiers(&self) -> Vec<u16> { self.0.held_modifiers() }
+    fn send_keys(&self, steps: &[tell_core::platform::windows::KeyStep]) -> Result<(), String> { self.0.send_keys(steps) }
     fn sleep(&self, d: Duration) { std::thread::sleep(d); }
     fn schedule_restore(&self, _backup: ClipboardContent, _ours: ClipboardToken, _delay: Duration) {
         // Entspricht WinOs: übergibt an Hintergrund-Thread und blockiert die Zustellung nicht

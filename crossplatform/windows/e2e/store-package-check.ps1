@@ -2,9 +2,13 @@
 # app and through the `tell.exe` command. Covers what differs from the Setup version (window on every start, start with
 # Windows, updates, clean removal) and ends with the Windows App Certification Kit, the checks the Store runs itself.
 # The package for the upload stays unsigned. Needs Windows PowerShell 5.1 (Add-AppxPackage) and an administrator (certificate).
+# Starts with a hard size gate: the Store package must stay lean (no speech model, at most -MaxSizeMB), else exit 1
+# before anything is installed. The model is downloaded on first start (src/model_download.rs).
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string] $Msix,
+    # Store package limit in MB (target ~15-25 MB; the old package with the model had ~500 MB)
+    [int] $MaxSizeMB = 50,
     [string] $ReportDir = (Join-Path ([IO.Path]::GetTempPath()) 'tell-store-report')
 )
 $ErrorActionPreference = 'Stop'
@@ -51,14 +55,31 @@ function Invoke-Rpc([string] $Method, [string] $Url, [string] $Token, [string] $
     } finally { $client.Dispose() }
 }
 
+# .NET (screenshots) resolves relative paths against its own working directory, not PowerShell's
+$ReportDir = [IO.Path]::GetFullPath([IO.Path]::Combine($PWD.ProviderPath, $ReportDir))
 New-Item -ItemType Directory -Force -Path $ReportDir | Out-Null
 $work = Join-Path ([IO.Path]::GetTempPath()) ('tell-store-' + [guid]::NewGuid())
 New-Item -ItemType Directory -Path $work | Out-Null
 $sdk = (Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\makeappx.exe" | Sort-Object FullName -Descending | Select-Object -First 1).DirectoryName
 
+# Exact bytes: rounded MB would let up to 0.05 MB over the limit pass
+$sizeBytes = (Get-Item $Msix).Length
+$sizeMB = [Math]::Round($sizeBytes / 1MB, 1)
+$maxBytes = [int64]$MaxSizeMB * 1MB
+if ($sizeBytes -gt $maxBytes) {
+    Write-Host "FAIL Store size gate: $(Split-Path $Msix -Leaf) is $sizeBytes bytes ($sizeMB MB), allowed $maxBytes bytes ($MaxSizeMB MB) (speech model bundled? use the lean package)"
+    exit 1
+}
+Write-Host "Store size gate: $sizeBytes bytes ($sizeMB MB, max $MaxSizeMB MB)"
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $zip = [IO.Compression.ZipFile]::OpenRead((Resolve-Path $Msix).Path)
 try {
+    # Normalise `\` to `/`: a `models\` entry name must not get past the check
+    $heavy = @($zip.Entries | Where-Object { $_.FullName.Replace('\', '/') -match '(^|/)models/' -or $_.FullName -like '*.onnx' } | ForEach-Object FullName)
+    if ($heavy) {
+        Write-Host "FAIL Store package carries model files: $($heavy -join ', ')"
+        exit 1
+    }
     $reader = New-Object IO.StreamReader($zip.GetEntry('AppxManifest.xml').Open(), [Text.Encoding]::UTF8)
     [xml] $manifest = $reader.ReadToEnd()
     $reader.Dispose()
@@ -101,8 +122,9 @@ try {
     Start-Process cmd.exe -ArgumentList "/c `"`"$alias`" win-rpc-probe `"$portFile`" --max-seconds 300`"" -WindowStyle Hidden
     $deadline = (Get-Date).AddSeconds(60)
     while (-not (Test-Path $portFile) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 300 }
-    $url = (Get-Content $portFile -Raw | ConvertFrom-Json).url
-    if ((Invoke-Rpc GET "$url/") -notmatch 'name="tell-token" content="([0-9a-f]{64})"') { throw 'No session token' }
+    $info = Get-Content $portFile -Raw | ConvertFrom-Json
+    $url = $info.url
+    if ((Invoke-Rpc GET "$url$($info.uiPath)") -notmatch 'name="tell-token" content="([0-9a-f]{64})"') { throw 'No session token' }
     $token = $Matches[1]
     foreach ($on in $true, $false) {
         $null = Invoke-Rpc POST "$url/api/config" $token (@{ autostart = $on } | ConvertTo-Json -Compress)

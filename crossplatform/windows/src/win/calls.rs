@@ -9,6 +9,11 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+pub use tell_desktop::calls::{CallDetector, CallHint, CallProvider, DetectedCall, HintNotice, HintStart};
+
+/// Schwebende Call-Kapsel über dem Desktop (`src/win/meeting_hint.rs`)
+#[path = "meeting_hint.rs"]
+pub mod meeting_hint;
 use std::time::{Duration, Instant};
 
 /// Abfrage-Intervall, solange ein Call oder ein Meeting-Kandidat offen ist
@@ -47,45 +52,6 @@ impl WindowInfo {
             .unwrap_or("")
             .to_lowercase()
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum CallProvider {
-    Zoom,
-    Teams,
-    GoogleMeet,
-    SlackHuddle,
-    Discord,
-    Webex,
-    Whereby,
-    Jitsi,
-}
-
-impl CallProvider {
-    pub fn display_name(self) -> &'static str {
-        match self {
-            Self::Zoom => "Zoom",
-            Self::Teams => "Microsoft Teams",
-            Self::GoogleMeet => "Google Meet",
-            Self::SlackHuddle => "Slack Huddle",
-            Self::Discord => "Discord",
-            Self::Webex => "Webex",
-            Self::Whereby => "Whereby",
-            Self::Jitsi => "Jitsi Meet",
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DetectedCall {
-    /// Anzeigename der App, in der das Gespräch läuft (`Zoom`, `Google Chrome`, …)
-    pub app_name: String,
-    pub window_title: String,
-    pub provider: CallProvider,
-    /// EXE-Pfad, damit der Hinweis das echte App-Icon zeigen kann
-    #[serde(default)]
-    pub process_path: String,
 }
 
 const BROWSERS: &[(&str, &str)] = &[
@@ -437,6 +403,19 @@ impl CallWatcher {
         } else {
             POLL_IDLE
         }
+    }
+}
+
+impl CallDetector for CallWatcher {
+    type Window = WindowInfo;
+    fn detect(windows: &[WindowInfo]) -> Option<DetectedCall> {
+        detect_call(windows)
+    }
+    fn poll(&mut self, windows: &[WindowInfo]) -> Option<DetectedCall> {
+        CallWatcher::poll(self, windows)
+    }
+    fn reset(&mut self) {
+        *self = Self::new(self.confirm_polls, self.release_polls);
     }
 }
 

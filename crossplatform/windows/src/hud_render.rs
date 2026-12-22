@@ -4,7 +4,7 @@
 //! `DesignTokens.swift`) übernommen. Ausgabe ist eine `Pixmap` mit vormultipliziertem Alpha; `win::ui` reicht sie per
 //! `UpdateLayeredWindow` an Windows weiter, die Tests und der Renderer schreiben PNG.
 
-use crate::hud::{self, AudioState, PillStyle, TrayState};
+use crate::hud::{self, AudioState, NoticeKind, PillAction, PillStyle, TrayState};
 use ab_glyph::{Font, FontVec, GlyphId, PxScale, VariableFont};
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::OnceLock;
@@ -700,8 +700,8 @@ fn composite_alpha(dst: &mut Pixmap, alpha: &[f32], color: Rgb, opacity: f32, dy
 #[derive(Debug, Clone, PartialEq)]
 pub enum PillContent {
     /// Aufnahme: Signet nach Audio-Wahrheit, Waveform (oder orange Störzeile), Timer ab 5 s; `fly` = Sekunden seit dem
-    /// ersten echten Audio (Start-Animation)
-    Recording { elapsed: f64, audio: AudioState, fly: Option<f64> },
+    /// ersten echten Audio (Start-Animation); `locked`: freihändig eingerastet (Schloss am Signet)
+    Recording { cancel_hint: bool, elapsed: f64, audio: AudioState, fly: Option<f64>, locked: bool },
     /// Verarbeitung: Glanzkante über dem Apfel, das Wort erst nach der Verzögerung
     Processing { sheen: f32, label: Option<String> },
     /// Treffer + „Eingefügt“/„Gesendet“ zur Animationszeit `t`
@@ -712,6 +712,9 @@ pub enum PillContent {
     Info { text: String },
     /// Vorschau aus den Einstellungen: Griff, Beispielwelle, „Ziehen zum Andocken“
     Preview,
+    /// Hinweis mit Handlung: Signet bzw. Warndreieck nach `glyph`, die Zeile in Weiß, dahinter `action.label` als Knopf (Kapsel).
+    /// Wie lange er steht, regelt [`hud::PillModel::notify_action`].
+    Action { glyph: NoticeKind, text: String, action: PillAction },
 }
 
 /// Alles, was ein Bild der Pille braucht
@@ -738,9 +741,15 @@ enum Item {
     Triangle,
     MicSlash,
     Grip,
+    /// Knopf einer Handlung (`PillActionButton` in Tell macOS)
+    Button(String),
 }
 
-/// Lage der Kapsel im Bild (Pixel) und wo der Abbrechen-Knopf liegt
+/// Knopf der Handlung: Innenabstand links/rechts und Höhe (dp)
+const BUTTON_PAD: f32 = 9.0;
+const BUTTON_H: f32 = 20.0;
+
+/// Lage der Kapsel im Bild (Pixel), wo der Abbrechen-Knopf und wo der Knopf der Handlung liegt
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PillGeometry {
     pub x: f32,
@@ -748,6 +757,7 @@ pub struct PillGeometry {
     pub w: f32,
     pub h: f32,
     pub cancel: Option<(f32, f32, f32, f32)>,
+    pub action: Option<(f32, f32, f32, f32)>,
 }
 
 const LINE_GAP: f32 = 1.25;
@@ -778,7 +788,7 @@ fn items(scene: &PillScene) -> Vec<(Item, f32)> {
     let sp = s.spacing();
     let glow = hud::glow(&scene.levels);
     match &scene.content {
-        PillContent::Recording { elapsed, audio, fly } => {
+        PillContent::Recording { cancel_hint, elapsed, audio, fly, .. } => {
             let mut v = Vec::new();
             if scene.hovering {
                 v.push((Item::Cancel, sp));
@@ -796,6 +806,9 @@ fn items(scene: &PillScene) -> Vec<(Item, f32)> {
             } else {
                 let lv = if *audio == AudioState::Live { scene.levels.clone() } else { vec![0.0; scene.levels.len()] };
                 v.push((Item::Wave(lv), sp));
+            }
+            if *cancel_hint {
+                v.push((text(tell_core::escape::HINT, WHITE, 0.92), sp));
             }
             if let Some(t) = hud::timer_text(*elapsed) {
                 v.push((Item::Text { lines: vec![t], color: WHITE, alpha: 0.62, tabular: true, size: fs }, sp));
@@ -817,6 +830,14 @@ fn items(scene: &PillScene) -> Vec<(Item, f32)> {
         PillContent::Warning { text: t } => vec![(Item::Triangle, sp), (wrapped(t, 13.0 + sp), sp)],
         PillContent::Info { text: t } => vec![(Item::Mark(MarkSpec::pill(MarkState::Ready), 16.0), sp), (wrapped(t, 16.0 + sp), sp)],
         PillContent::Preview => vec![(Item::Grip, sp), (Item::Wave(scene.levels.clone()), sp), (text("Ziehen zum Andocken", WHITE, 0.85), sp)],
+        PillContent::Action { glyph, text: t, action } => {
+            let (lead, slot) = match glyph {
+                NoticeKind::Warning => (Item::Triangle, 13.0),
+                NoticeKind::Info => (Item::Mark(MarkSpec::pill(MarkState::Ready), 16.0), 16.0),
+            };
+            let button_w = text_width(&action.label, fs, false) + 2.0 * BUTTON_PAD;
+            vec![(lead, sp), (wrapped(t, slot + sp + button_w + sp), sp), (Item::Button(action.label.clone()), sp)]
+        }
     }
 }
 
@@ -835,6 +856,7 @@ fn item_size(item: &Item, style: PillStyle) -> (f32, f32) {
         Item::Triangle => (13.0, 12.0),
         Item::MicSlash => (11.0, 12.0),
         Item::Grip => (11.0, 12.0),
+        Item::Button(label) => ((text_width(label, style.font_size(), false) + 2.0 * BUTTON_PAD).ceil(), BUTTON_H),
     }
 }
 
@@ -926,6 +948,50 @@ fn draw_waveform(pm: &mut Pixmap, levels: &[f32], style: PillStyle, x: f32, cy: 
             pm.fill_path(&path, &solid(col(VERMILION_BRIGHT, peak)), FillRule::Winding, Transform::identity(), None);
         }
     }
+}
+
+/// Knopf der Handlung: Kapsel in Weiß 16 % (unter der Maus 24 %), Beschriftung in Weiß
+fn draw_button(pm: &mut Pixmap, label: &str, x: f32, cy: f32, w: f32, size: f32, hovering: bool, k: f32) {
+    let h = BUTTON_H * k;
+    let shape = capsule(x, cy - h / 2.0, w, h, h / 2.0);
+    pm.fill_path(&shape, &solid(col(WHITE, if hovering { 0.24 } else { 0.16 })), FillRule::Winding, Transform::identity(), None);
+    draw_text(pm, label, x + BUTTON_PAD * k, baseline_for(cy, size * k), size * k, WHITE, 1.0, false);
+}
+
+/// Schloss unten rechts am Signet (`lock.fill` in Tell macOS): eingerastete Aufnahme, Hände frei
+fn draw_lock(pm: &mut Pixmap, cx: f32, cy: f32, k: f32) {
+    if let Some(badge) = PathBuilder::from_circle(cx, cy, 5.0 * k) {
+        pm.fill_path(&badge, &solid(col(PILL_TOP, 1.0)), FillRule::Winding, Transform::identity(), None);
+    }
+    let (bw, bh) = (5.0 * k, 3.6 * k);
+    if let Some(body) = SkRect::from_xywh(cx - bw / 2.0, cy - 0.4 * k, bw, bh) {
+        pm.fill_rect(body, &solid(col(WHITE, 1.0)), Transform::identity(), None);
+    }
+    let r = 1.6 * k;
+    let mut pb = PathBuilder::new();
+    pb.move_to(cx - r, cy - 0.4 * k);
+    pb.line_to(cx - r, cy - 1.6 * k);
+    pb.cubic_to(cx - r, cy - 1.6 * k - 1.33 * r, cx + r, cy - 1.6 * k - 1.33 * r, cx + r, cy - 1.6 * k);
+    pb.line_to(cx + r, cy - 0.4 * k);
+    if let Some(p) = pb.finish() {
+        pm.stroke_path(&p, &solid(col(WHITE, 1.0)), &stroke(1.1 * k, LineCap::Butt), Transform::identity(), None);
+    }
+}
+
+/// Zielrahmen beim Ziehen (`SnapGuidePanel` in Tell macOS): wo die Pille beim Loslassen andockt. Kapsel der Größe `w` × `h`
+/// (Pixel) in Weiß 10 %, dunkler Rand 2 px und weiß gestrichelte Linie darüber.
+pub fn render_dock_guide(w: u32, h: u32, scale: f32) -> Option<Pixmap> {
+    let mut pm = Pixmap::new(w, h)?;
+    let (wf, hf) = (w as f32, h as f32);
+    let k = scale.max(1.0);
+    let fill = capsule(0.0, 0.0, wf, hf, hf / 2.0);
+    pm.fill_path(&fill, &solid(col(WHITE, 0.10)), FillRule::Winding, Transform::identity(), None);
+    let outer = capsule(k, k, wf - 2.0 * k, hf - 2.0 * k, (hf - 2.0 * k) / 2.0);
+    pm.stroke_path(&outer, &solid(col(BLACK, 0.18)), &stroke(2.0 * k, LineCap::Butt), Transform::identity(), None);
+    let inner = capsule(0.5 * k, 0.5 * k, wf - k, hf - k, (hf - k) / 2.0);
+    let dashed = Stroke { dash: tiny_skia::StrokeDash::new(vec![4.0 * k, 3.0 * k], 0.0), ..stroke(k, LineCap::Butt) };
+    pm.stroke_path(&inner, &solid(col(WHITE, 0.55)), &dashed, Transform::identity(), None);
+    Some(pm)
 }
 
 fn draw_cancel(pm: &mut Pixmap, x: f32, cy: f32, k: f32) {
@@ -1207,13 +1273,19 @@ impl HudRenderer {
         let cy = py + ph / 2.0;
         let mut x = px + style.padding() * k;
         let mut cancel = None;
+        let mut action = None;
+        let locked = matches!(scene.content, PillContent::Recording { locked: true, .. }) && !scene.hovering;
         let its = items(scene);
         for (it, gap) in &its {
             let (iw, _) = item_size(it, style);
             match it {
                 Item::Mark(spec, slot) => {
                     let size = 16.0 * k;
-                    draw_mark_with_scratch(pm, x + (slot * k - size) / 2.0, cy - size / 2.0, size, spec, &mut self.scratch);
+                    let mx = x + (slot * k - size) / 2.0;
+                    draw_mark_with_scratch(pm, mx, cy - size / 2.0, size, spec, &mut self.scratch);
+                    if locked {
+                        draw_lock(pm, mx + size, cy + size / 2.0 - 1.5 * k, k);
+                    }
                 }
                 Item::Cancel => {
                     draw_cancel(pm, x, cy, k);
@@ -1231,10 +1303,14 @@ impl HudRenderer {
                 Item::Triangle => draw_triangle(pm, x, cy, k),
                 Item::MicSlash => draw_mic_slash(pm, x, cy, k),
                 Item::Grip => draw_grip(pm, x, cy, k),
+                Item::Button(label) => {
+                    draw_button(pm, label, x, cy, iw * k, style.font_size(), scene.hovering, k);
+                    action = Some((x, cy - BUTTON_H * k / 2.0, iw * k, BUTTON_H * k));
+                }
             }
             x += (iw + gap) * k;
         }
-        (self.canvas.as_ref().expect("Größe"), PillGeometry { x: px, y: py, w: pw, h: ph, cancel })
+        (self.canvas.as_ref().expect("Größe"), PillGeometry { x: px, y: py, w: pw, h: ph, cancel, action })
     }
 
     /// Pille zeichnen und direkt in den wiederverwendeten BGRA-Puffer wandeln (`(pixel, breite, höhe, geometrie)`).
@@ -1310,7 +1386,7 @@ fn background(w: u32, h: u32, light: bool) -> Pixmap {
 pub fn sheet_rows() -> Vec<(&'static str, PillScene)> {
     let rec = |elapsed: f64, audio: AudioState, hovering: bool| PillScene {
         style: PillStyle::Compact,
-        content: PillContent::Recording { elapsed, audio, fly: None },
+        content: PillContent::Recording { cancel_hint: false, elapsed, audio, fly: None, locked: false },
         levels: hud::sample_levels(),
         hovering,
     };
@@ -1381,7 +1457,7 @@ pub fn render_dpi_sheet() -> Pixmap {
     let label = |sheet: &mut Pixmap, text: &str, x: f32, y: f32| {
         draw_text(sheet, text, x * k, baseline_for(y * k, 13.0 * k), 13.0 * k, Rgb(235, 235, 245), 0.7, false);
     };
-    let scene = PillScene { style: PillStyle::Compact, content: PillContent::Recording { elapsed: 12.0, audio: AudioState::Live, fly: None }, levels: hud::sample_levels(), hovering: false };
+    let scene = PillScene { style: PillStyle::Compact, content: PillContent::Recording { cancel_hint: false, elapsed: 12.0, audio: AudioState::Live, fly: None, locked: false }, levels: hud::sample_levels(), hovering: false };
     let (one, _) = render_pill(&scene, 1.0);
     let one = upscale_nearest(&one, 2);
     let (two, _) = render_pill(&scene, 2.0);
@@ -1500,7 +1576,7 @@ mod tests {
     #[test]
     fn pill_is_an_obsidian_capsule_with_soft_shadow_and_transparent_corners() {
         for style in PillStyle::ALL {
-            let scene = PillScene { style, content: PillContent::Recording { elapsed: 12.0, audio: AudioState::Live, fly: None }, levels: hud::sample_levels(), hovering: false };
+            let scene = PillScene { style, content: PillContent::Recording { cancel_hint: false, elapsed: 12.0, audio: AudioState::Live, fly: None, locked: false }, levels: hud::sample_levels(), hovering: false };
             let (pm, g) = render_pill(&scene, 2.0);
             assert!((g.h - style.height() * 2.0).abs() < 2.1, "Höhe {style:?}: {}", g.h);
             // Ecken des Bilds frei, Schatten unter der Kapsel, Glas dunkel
@@ -1520,14 +1596,29 @@ mod tests {
     }
 
     #[test]
+    fn armed_recording_keeps_wave_and_timer_beside_escape_hint() {
+        let scene = PillScene {
+            style: PillStyle::Compact,
+            content: PillContent::Recording { cancel_hint: true, elapsed: 240.0, audio: AudioState::Live, fly: None, locked: false },
+            levels: hud::sample_levels(),
+            hovering: false,
+        };
+        let row = items(&scene);
+        assert!(row.iter().any(|(item, _)| matches!(item, Item::Wave(_))));
+        for label in ["Nochmal Esc zum Abbrechen", "4:00"] {
+            assert!(row.iter().any(|(item, _)| matches!(item, Item::Text { lines, .. } if lines == &[label])));
+        }
+    }
+
+    #[test]
     fn hover_shows_the_cancel_button_and_states_change_the_width() {
-        let base = PillScene { style: PillStyle::Compact, content: PillContent::Recording { elapsed: 2.0, audio: AudioState::Live, fly: None }, levels: hud::sample_levels(), hovering: false };
+        let base = PillScene { style: PillStyle::Compact, content: PillContent::Recording { cancel_hint: false, elapsed: 2.0, audio: AudioState::Live, fly: None, locked: false }, levels: hud::sample_levels(), hovering: false };
         let (_, g) = render_pill(&base, 1.0);
         assert!(g.cancel.is_none());
         let (_, h) = render_pill(&PillScene { hovering: true, ..base.clone() }, 1.0);
         assert!(h.cancel.is_some());
         let (w_rec, _) = pill_size(&base);
-        let (w_timer, _) = pill_size(&PillScene { content: PillContent::Recording { elapsed: 12.0, audio: AudioState::Live, fly: None }, ..base.clone() });
+        let (w_timer, _) = pill_size(&PillScene { content: PillContent::Recording { cancel_hint: false, elapsed: 12.0, audio: AudioState::Live, fly: None, locked: false }, ..base.clone() });
         assert!(w_timer > w_rec, "Timer ab 5 s macht die Pille breiter");
         // lange Hinweise brechen um, statt die Pille endlos breit zu machen
         let long = PillScene { content: PillContent::Info { text: "Tell läuft. AltGr halten und sprechen. ".repeat(6) }, ..base };
@@ -1564,7 +1655,7 @@ mod tests {
         for style in PillStyle::ALL {
             let s1 = PillScene {
                 style,
-                content: PillContent::Recording { elapsed: 2.0, audio: AudioState::Live, fly: None },
+                content: PillContent::Recording { cancel_hint: false, elapsed: 2.0, audio: AudioState::Live, fly: None, locked: false },
                 levels: hud::sample_levels(),
                 hovering: false,
             };
@@ -1587,5 +1678,69 @@ mod tests {
             assert_eq!(renderer.cached_shells(), shells_after_first, "Shell-Cache wiederverwendet");
         }
         assert_eq!(renderer.cached_shells(), PillStyle::ALL.len());
+    }
+
+    #[test]
+    fn action_notice_renders_glyph_text_and_label() {
+        let action = PillAction { id: "undo".into(), label: "Rückgängig".into() };
+        let scene = |content| PillScene { style: PillStyle::Compact, content, levels: hud::sample_levels(), hovering: false };
+        let info = scene(PillContent::Info { text: "Eingefügt".into() });
+        let with_action = scene(PillContent::Action { glyph: NoticeKind::Info, text: "Eingefügt".into(), action: action.clone() });
+        assert!(pill_size(&with_action).0 > pill_size(&info).0, "Handlung macht die Pille breiter");
+        let parts = items(&with_action);
+        assert!(matches!(parts.first(), Some((Item::Mark(..), _))));
+        assert!(matches!(parts.last(), Some((Item::Button(label), _)) if label == "Rückgängig"), "Knopf wie Tell macOS, kein Vermilion");
+        let warning = scene(PillContent::Action { glyph: NoticeKind::Warning, text: "Passwortfeld".into(), action });
+        assert!(matches!(items(&warning).first(), Some((Item::Triangle, _))));
+        // lange Zeilen brechen um, die Handlung bleibt daneben
+        let long = scene(PillContent::Action { glyph: NoticeKind::Info, text: "Tell läuft. AltGr halten und sprechen. ".repeat(6), action: PillAction { id: "x".into(), label: "Öffnen".into() } });
+        let (w, h) = pill_size(&long);
+        assert!(w <= MAX_TEXT_DP + 60.0 && h > 40.0, "{w} × {h}");
+        let (pm, g) = render_pill(&with_action, 2.0);
+        assert!(g.w > 0.0 && g.cancel.is_none() && pm.width() > 0);
+        // Trefferfläche des Knopfs: rechts in der Kapsel, ganz innerhalb, und dort ist wirklich die helle Kapsel gezeichnet
+        let (ax, ay, aw, ah) = g.action.expect("Knopf hat eine Trefferfläche");
+        assert!(ax > g.x + g.w / 2.0 && ax + aw <= g.x + g.w && ay >= g.y && ay + ah <= g.y + g.h, "{:?} in {g:?}", g.action);
+        assert!((ah - BUTTON_H * 2.0).abs() < 0.01 && aw > 40.0);
+        let px = |x: f32, y: f32| pm.pixel(x as u32, y as u32).unwrap();
+        let (inside, outside) = (px(ax + 3.0, ay + ah / 2.0), px(ax - 4.0, ay + ah / 2.0));
+        assert!(inside.red() > outside.red(), "Knopf heller als die Kapsel daneben: {inside:?} / {outside:?}");
+        let (_, plain) = render_pill(&info, 2.0);
+        assert!(plain.action.is_none(), "ohne Handlung kein Knopf");
+    }
+
+    #[test]
+    fn latched_recording_draws_the_lock_and_hover_swaps_it_for_cancel() {
+        let rec = |locked, hovering| PillScene {
+            style: PillStyle::Compact,
+            content: PillContent::Recording { cancel_hint: false, elapsed: 2.0, audio: AudioState::Live, fly: None, locked },
+            levels: hud::sample_levels(),
+            hovering,
+        };
+        let (open, g) = render_pill(&rec(false, false), 2.0);
+        let (locked, gl) = render_pill(&rec(true, false), 2.0);
+        assert_eq!(g, gl, "Schloss ändert die Größe nicht");
+        // Schloss sitzt unten rechts am Signet: dort unterscheiden sich die Bilder, links davon nicht
+        let k = 2.0;
+        let mark_x = g.x + PillStyle::Compact.padding() * k + k;
+        let lock = (mark_x + 16.0 * k, g.y + g.h / 2.0 + 8.0 * k - 1.5 * k);
+        let differs = |x: f32, y: f32| open.pixel(x as u32, y as u32) != locked.pixel(x as u32, y as u32);
+        assert!(differs(lock.0, lock.1 - 1.0 * k), "Schloss gezeichnet");
+        assert!(!differs(g.x + 2.0, g.y + g.h / 2.0), "Rest der Kapsel unverändert");
+        let (hover_open, _) = render_pill(&rec(false, true), 2.0);
+        let (hover_locked, _) = render_pill(&rec(true, true), 2.0);
+        assert_eq!(hover_open.data(), hover_locked.data(), "unter der Maus steht das × statt des Schlosses");
+    }
+
+    #[test]
+    fn dock_guide_is_a_dashed_capsule_with_a_clear_middle() {
+        let pm = render_dock_guide(200, 40, 1.0).expect("Bild");
+        let a = |x: u32, y: u32| pm.pixel(x, y).unwrap().alpha();
+        assert_eq!(a(0, 0), 0, "Ecke außerhalb der Kapsel bleibt durchsichtig");
+        let middle = a(100, 20);
+        assert!(middle > 0 && middle < 60, "Innen nur ein Hauch Weiß: {middle}");
+        let edge: Vec<u8> = (20..180).map(|x| a(x, 0)).collect();
+        assert!(edge.iter().any(|&v| v > 120) && edge.iter().any(|&v| v < 100), "gestrichelte Kante: {edge:?}");
+        assert!(render_dock_guide(0, 40, 1.0).is_none());
     }
 }

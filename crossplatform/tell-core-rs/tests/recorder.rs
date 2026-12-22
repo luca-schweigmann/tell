@@ -597,3 +597,33 @@ fn pruning_is_batched_instead_of_scanning_on_every_delivery() {
     let done = fs::read_dir(dir.path()).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".done.wav")).count();
     assert_eq!(done, tell_core::recorder::KEEP_DONE);
 }
+
+#[test]
+fn abort_discards_empty_partial_recordings() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = tell_core::recorder::RecordingStore::new(dir.path());
+    let mut rec = store.start(16_000).unwrap();
+    rec.mark_partial();
+    assert_eq!(rec.abort().unwrap(), None);
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+
+    let mut rec = store.start(16_000).unwrap();
+    rec.write_block(&[100; 1600]).unwrap();
+    rec.mark_partial();
+    assert_eq!(rec.abort().unwrap().unwrap().samples, 1600);
+}
+
+#[test]
+fn aborted_spool_survives_failed_final_rename_without_automatic_transcription() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = tell_core::recorder::RecordingStore::new(dir.path());
+    let mut rec = store.start(16_000).unwrap();
+    rec.write_block(&vec![111; 480_000]).unwrap();
+    let collision = dir.path().join(format!("{}-aborted.wav", rec.id()));
+    std::fs::create_dir(&collision).unwrap();
+    assert!(rec.abort().is_err());
+    let pending = store.recover().unwrap();
+    assert_eq!(pending.len(), 1);
+    assert!(!pending[0].auto_recover());
+    assert_eq!(store.open(&pending[0]).unwrap().samples, 480_000);
+}

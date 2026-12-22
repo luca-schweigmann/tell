@@ -78,7 +78,7 @@ final class TellAppScenarioTests: XCTestCase {
         for scene in ["build13-verlauf-light", "build13-verlauf-dark", "recording"] {
             let tell = QALab.launchTell(fixture: scene)
             app = tell
-            let labels = scene == "recording" ? ["Abbrechen", "Fertig"] : ["Diktieren"]
+            let labels = scene == "recording" ? ["Diktat abbrechen", "Fertig"] : ["Diktieren"]
             for name in labels {
                 let button = tell.buttons[name].firstMatch.qaWait(8, name)
                 XCTAssertTrue(button.isHittable)
@@ -110,7 +110,7 @@ final class TellAppScenarioTests: XCTestCase {
         XCTAssertTrue(app.searchFields.firstMatch.waitForNonExistence(timeout: 4))
         XCTAssertTrue(app.buttons["Verlauf"].firstMatch.isSelected, "Back on Verlauf after search")
         _ = openSettings(app)
-        for row in ["Stil", "Sprachen", "Tastatur", "Sofortstart", "Geräte", "Hilfe", "Erweitert"] {
+        for row in ["Stil", "Sprachen", "Tastatur", "Automatisch bereithalten", "Geräte", "Hilfe", "Erweitert"] {
             let found = app.descendants(matching: .any)
                 .matching(NSPredicate(format: "label BEGINSWITH %@", row)).firstMatch
             found.qaWait(4, "Settings row \(row)")
@@ -265,10 +265,11 @@ final class TellAppScenarioTests: XCTestCase {
         }
         app.navigationBars["Geräte"].qaWait(10, "Geräte page")
         let delete = app.buttons["sync-relay-delete"]
-        let active = app.staticTexts["Geräte verbunden"]
+        let active = app.staticTexts["sync-status-title"]
         let connected = active.waitForExistence(timeout: 4)
         if QALab.isSimulator {
             XCTAssertTrue(connected, "Fixture vault must be connected")
+            XCTAssertEqual(active.label, "Synchronisiert")
         }
         guard connected else {
             XCTAssertFalse(delete.exists, "Relay delete must not show without a vault")

@@ -9,3 +9,4 @@
 @_exported import TellCore
 @_exported import TellMeetings
 @_exported import TellSync
+@_exported import TellMCP

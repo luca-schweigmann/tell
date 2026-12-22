@@ -105,6 +105,11 @@ struct MeetingDocumentView: View {
                 .frame(width: column)
             MeetingVideoCard(state: state, meetings: meetings)
                 .frame(width: column)
+            if meetings.isFinished, let meeting = meetings.meeting {
+                MeetingDetailsView(meetings: meetings, meeting: meeting)
+                    .frame(width: column)
+                    .id(meeting.id)
+            }
             content
                 .frame(width: column)
                 .frame(maxHeight: .infinity)
@@ -421,7 +426,7 @@ struct MeetingNoticeArea: View {
             case .failedRetryable: "Kein Transkript. Aufnahme prüfen"
             }
             MeetingNoticeLine(icon: notice.phase == .ready ? "checkmark.circle" : "exclamationmark.circle",
-                              text: label + " · " + time.formatted(date: .abbreviated, time: .standard),
+                              text: label + ", " + time.formatted(date: .abbreviated, time: .standard),
                               urgent: notice.phase != .ready, action: "Gelesen", perform: meetings.acknowledgeResult)
         } else if !meetings.isRecording && !meetings.isFinished && !state.sttReady && !state.previewMeetings {
             if state.sttLoading {
@@ -530,5 +535,176 @@ struct MeetingFooter: View {
         .frame(height: MeetingLayout.footerHeight)
         .padding(.bottom, 12)
         .animation(DS.Motion.respecting(.easeOut(duration: 0.18)), value: meetings.lastHeard?.id)
+    }
+}
+
+/// Texte der Meeting-Details, einzeln prüfbar
+enum MeetingDetailsCopy {
+    static let localLock = "Nur auf diesem Mac. Kein Agent liest mit oder schreibt zurück."
+    static let agentNotes = "Agent-Notizen"
+    static let agentNotesHint = "Von deinen Agents. „Meine Notizen“ bleiben unberührt."
+    static let myNotes = "Meine Notizen"
+    static let organizeEmpty = "Ordner und Tags"
+    static let organizeHint = "Mehrere mit Komma trennen. Leer lassen entfernt alle."
+
+    /// Gäste in einer Zeile (`Name (Firma)`), im Tooltip zusätzlich mit E-Mail. nil = keine Gäste, dann keine Zeile.
+    static func attendees(_ guests: [Attendee]) -> (line: String, help: String)? {
+        guard !guests.isEmpty else { return nil }
+        let line = guests.map(attendeeLabel)
+        let help = guests.map { g in
+            attendeeLabel(g) + (g.email.map { $0.isEmpty ? "" : " <\($0)>" } ?? "")
+        }
+        return (line.joined(separator: ", "), help.joined(separator: "\n"))
+    }
+
+    private static func attendeeLabel(_ g: Attendee) -> String {
+        let company = g.company.flatMap { $0.isEmpty ? nil : $0 }
+        if !g.name.isEmpty, let company { return "\(g.name) (\(company))" }
+        return g.name.isEmpty ? (company ?? "") : g.name
+    }
+
+    /// Ordner und #Tags, höchstens drei sichtbar, der Rest als „+N“
+    static func organization(folders: [String], tags: [String]) -> String {
+        let labels = folders + tags.map { "#" + $0 }
+        guard !labels.isEmpty else { return organizeEmpty }
+        return labels.prefix(3).joined(separator: ", ") + (labels.count > 3 ? " +\(labels.count - 3)" : "")
+    }
+
+    /// Tooltip: alle Ordner und Tags ungekürzt
+    static func organizationHelp(folders: [String], tags: [String]) -> String {
+        let labels = folders + tags.map { "#" + $0 }
+        return labels.isEmpty ? "Ordner und Tags vergeben" : labels.joined(separator: ", ")
+    }
+
+    /// Herkunft einer Agent-Notiz: wer, wann
+    static func origin(_ note: AgentNote, now: Date = Date()) -> String {
+        let formatter = RelativeDateTimeFormatter()
+        formatter.locale = Locale(identifier: "de_DE")
+        formatter.unitsStyle = .short
+        return "von \(note.agentId), \(formatter.localizedString(for: note.updatedAt, relativeTo: now))"
+    }
+}
+
+private struct MeetingDetailsView: View {
+    @ObservedObject var meetings: MeetingsController
+    let meeting: Meeting
+    @State private var editing = false
+    @State private var folders = ""
+    @State private var tags = ""
+    @State private var showNotes = true
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: DS.Clip.gap) {
+            HStack(spacing: DS.Clip.gap) {
+                if let guests = MeetingDetailsCopy.attendees(meeting.attendees.filter { $0 != meeting.owner }) {
+                    Label(guests.line, systemImage: "person.2")
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .help(guests.help)
+                }
+                Spacer(minLength: DS.Clip.gap)
+                Button {
+                    folders = meeting.folders.joined(separator: ", ")
+                    tags = meeting.tags.joined(separator: ", ")
+                    editing = true
+                } label: {
+                    Label(MeetingDetailsCopy.organization(folders: meeting.folders, tags: meeting.tags), systemImage: "folder")
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+                .buttonStyle(MeetingQuietButtonStyle())
+                .help(MeetingDetailsCopy.organizationHelp(folders: meeting.folders, tags: meeting.tags))
+                .popover(isPresented: $editing, arrowEdge: .bottom) { organizer }
+            }
+            .font(DS.MeetingText.meta)
+            .foregroundStyle(DS.detail)
+            if meeting.profile.isLocalOnly {
+                Label(MeetingDetailsCopy.localLock, systemImage: "lock.fill")
+                    .font(DS.MeetingText.meta)
+                    .foregroundStyle(DS.detail)
+            } else if !meeting.agentNotes.isEmpty {
+                DisclosureGroup(isExpanded: $showNotes) {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: DS.MeetingDetail.noteGap) {
+                            ForEach(meeting.agentNotes) { note in noteView(note) }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.top, DS.inlineGap)
+                    }
+                    .frame(maxHeight: 180)
+                } label: {
+                    HStack(alignment: .firstTextBaseline, spacing: DS.inlineGap) {
+                        Text(MeetingDetailsCopy.agentNotes).font(DS.Typo.sectionLabel)
+                        Text(MeetingDetailsCopy.agentNotesHint).font(DS.Typo.rowSubtitle).foregroundStyle(DS.detail)
+                            .lineLimit(1)
+                    }
+                }
+                Divider()
+                if meetings.tab == .notes {
+                    Text(MeetingDetailsCopy.myNotes).font(DS.Typo.sectionLabel).foregroundStyle(DS.detail)
+                }
+            }
+        }
+        .padding(.bottom, DS.Clip.gap)
+    }
+
+    private func noteView(_ note: AgentNote) -> some View {
+        VStack(alignment: .leading, spacing: DS.Clip.tight) {
+            HStack(alignment: .firstTextBaseline, spacing: DS.inlineGap) {
+                Text(verbatim: note.title).font(DS.Typo.rowTitle.weight(.semibold))
+                Text(MeetingDetailsCopy.origin(note)).font(DS.Typo.rowSubtitle).foregroundStyle(DS.detail)
+                    .lineLimit(1)
+            }
+            Text(verbatim: note.markdown)
+                .font(DS.Typo.rowTitle)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+            if note.segmentRefs.contains(where: { meeting.segment($0) != nil }) {
+                FlowLayout(spacing: DS.inlineGap) {
+                    ForEach(note.segmentRefs, id: \.self) { ref in
+                        if let segment = meeting.segment(ref) {
+                            Button { meetings.reveal(ref) } label: {
+                                Label(MeetingTime.label(segment.t0), systemImage: "text.quote").monospacedDigit()
+                            }
+                            .buttonStyle(MeetingQuietButtonStyle())
+                            .help("Im Transkript zeigen: „\(segment.text)“")
+                            .accessibilityLabel("Beleg bei \(MeetingTime.label(segment.t0)) im Transkript zeigen")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private var organizer: some View {
+        VStack(alignment: .leading, spacing: DS.MeetingDetail.fieldGap) {
+            Text(MeetingDetailsCopy.organizeEmpty).font(DS.Typo.rowTitle.weight(.semibold))
+            VStack(alignment: .leading, spacing: DS.Clip.tight) {
+                Text("Ordner").font(DS.Typo.rowSubtitle).foregroundStyle(DS.detail)
+                TextField("Ordner", text: $folders, prompt: Text("z. B. Kunden, Team"))
+                    .textFieldStyle(.roundedBorder)
+                    .labelsHidden()
+            }
+            VStack(alignment: .leading, spacing: DS.Clip.tight) {
+                Text("Tags").font(DS.Typo.rowSubtitle).foregroundStyle(DS.detail)
+                TextField("Tags", text: $tags, prompt: Text("z. B. Q1, Angebot"))
+                    .textFieldStyle(.roundedBorder)
+                    .labelsHidden()
+            }
+            Text(MeetingDetailsCopy.organizeHint).font(DS.Typo.rowSubtitle).foregroundStyle(DS.detail)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack {
+                Spacer()
+                Button("Abbrechen") { editing = false }
+                    .keyboardShortcut(.cancelAction)
+                Button("Sichern") {
+                    meetings.setOrganization(folders: folders, tags: tags)
+                    editing = false
+                }
+                .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(DS.MeetingDetail.popoverPadding)
+        .frame(width: 320)
     }
 }

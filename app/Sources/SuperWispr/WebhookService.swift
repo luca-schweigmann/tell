@@ -40,7 +40,11 @@ final class WebhookService: ObservableObject {
     private var tests: [String: (result: WebhookDeliveryResult, at: Date)] = [:]
     private let isPreview: Bool
     private let secrets: WebhookSecretStore
-    private lazy var dispatcher = WebhookDispatcher(secrets: secrets, agents: { AgentAccessStore().load() })
+    private lazy var dispatcher = WebhookDispatcher(secrets: secrets, privacy: {
+        var p = AgentPrivacyStore().load()
+        if UserDefaults.standard.bool(forKey: "incognitoMode") { p.deviceOnly = true }
+        return p
+    }, agents: { AgentAccessStore().load() }, history: .shared)
 
     /// Produktiv: Schlüsselbund. `TELL_WEBHOOK_SECRET_FILE` ersetzt ihn nur zusammen mit `SUPERWISPR_HOME` (isolierter
     /// Headless-E2E-Lauf ohne Schlüsselbund-Dialog), nie im normalen Betrieb.
@@ -69,7 +73,8 @@ final class WebhookService: ObservableObject {
 
     /// Gibt es überhaupt eine Konfiguration? Ein Dateitest, ohne Datei endet jede `emit…` hier.
     private var configured: Bool {
-        !isPreview && FileManager.default.fileExists(atPath: WebhookConfig.defaultURL.path) && !AgentPrivacyStore().load().deviceOnly
+        !isPreview && FileManager.default.fileExists(atPath: WebhookConfig.defaultURL.path)
+            && !AgentPrivacyStore().load().deviceOnly && !UserDefaults.standard.bool(forKey: "incognitoMode")
     }
 
     var outbox: WebhookOutbox { dispatcher.outbox }
@@ -78,6 +83,14 @@ final class WebhookService: ObservableObject {
 
     /// Nach dem Speichern eines Diktats im Verlauf. Ob der Bereich an ist, prüft `AgentGate` im Dispatcher,
     /// nie für ausgeschlossene Apps, Kunde oder Lokal-Etiketten.
+    func queueProfileDictation(id: Int) -> Bool {
+        guard configured, let row = DictationHistory.shared.row(id: id),
+              let permit = WebhookPermit.dictation(row, access: MCPAccessSettings.load()),
+              dispatcher.emit(permit) > 0 else { return false }
+        kick()
+        return true
+    }
+
     func emitDictation(id: Int, history: DictationHistory = .shared) {
         guard configured, let row = history.row(id: id) else { return }
         emit(WebhookPermit.dictation(row, access: MCPAccessSettings.load()))
@@ -92,8 +105,10 @@ final class WebhookService: ObservableObject {
     /// Meeting-Ereignisse (`meeting.started`, `meeting.completed`, `transcript.ready`). POINT und Kunde liefern immer `nil`.
     func emitMeeting(_ meeting: Meeting, event: WebhookEvent) {
         guard configured else { return }
-        // Ist der ganze Bereich an, bleibt ein ausdrücklich ausgenommenes Meeting auch hier draußen
-        if AgentAccessStore().load().meetings == .on, AgentShareStore().record(meeting.id)?.isExcluded == true { return }
+        if event == .meetingCreated || event == .meetingUpdated {
+            guard let records = try? AgentShareStore().checkedRecords(),
+                  AgentGate.load().meeting(meeting, records[meeting.id]) else { return }
+        }
         emit(WebhookPermit.meeting(meeting, event: event))
     }
 
@@ -127,7 +142,7 @@ final class WebhookService: ObservableObject {
             await dispatcher.deliverDue()
             refreshDelivery()
             if again { continue }
-            guard let next = nextAttempt() else { break }
+            guard configured, let next = outbox.nextAttempt() else { break }
             let nap = Task<Void, Never> { try? await Task.sleep(for: .seconds(max(1, next.timeIntervalSinceNow))) }
             sleeper = nap
             await nap.value
@@ -136,12 +151,6 @@ final class WebhookService: ObservableObject {
         } while again
         outbox.prune(olderThan: 7 * 86_400)
         pumping = false
-    }
-
-    private func nextAttempt() -> Date? {
-        guard outbox.count(.pending) > 0 else { return nil }
-        let due = outbox.log(limit: 500).filter { $0.status == .pending }.map(\.nextAttemptAt).min()
-        return due.map { Date(timeIntervalSince1970: $0) }
     }
 
     /// Wartet, bis keine Zustellung mehr läuft oder ansteht (Probe und Tests)

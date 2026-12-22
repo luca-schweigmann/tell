@@ -5,6 +5,10 @@ Einstiegspunkte `meeting` und `sync` akzeptieren jeweils nur ihre Befehlsgruppe.
 Alle Aufrufe sind synchron. Die App führt sie außerhalb des UI-Threads aus und
 übergibt als `home` immer `context.noBackupFilesDir.absolutePath`.
 
+Eine laufende Erkennung blockiert nur weitere Erkennungen und `unloadModel`.
+Bibliothek, Aufnahme und Sync bleiben währenddessen nutzbar. Ein Meeting, das
+gerade transkribiert wird, lässt sich lesen. Löschen und Fortsetzen melden `busy`.
+
 ```kotlin
 external fun call(home: String, command: String): String
 external fun meeting(home: String, command: String): String
@@ -76,11 +80,15 @@ Sperrdatei schützt die ID auch bei beschädigten oder fehlenden Metadaten.
 Das gilt ebenfalls für zugehörige Notizen und Löschmarker. Nur abgeschlossene
 Meetings mit `privat` oder `genai` und `local_only: false` können in den Abgleich
 gelangen. Die App kann auch `privacyProfile` und `localOnly` übergeben.
-Audiodaten, Diktatverlauf und Lernvorschläge bleiben auf dem Gerät.
+Audiodaten und Lernvorschläge bleiben auf dem Gerät, Diktattexte ebenfalls,
+solange weder ihr Abgleich noch der Webhook eingeschaltet ist.
 
 ## TellSync koppeln
 
-- `syncStatus` liefert `{"paired":false}` oder `{"paired":true,"vault":"…","relay":"…"}`.
+- `syncStatus` liefert `{"paired":false}` oder `paired`, `vault`, `relay`, die
+  Schalter `dictations` und `profiles`, `paused` bei Inkognito, `waiting` als Zahl
+  wartender Diktate, `last` mit `at`, `uploaded` und `downloaded` oder `null` sowie
+  `cleanup`, solange ein alter Tresor noch zu leeren ist.
 - `syncCreate` erstellt einen neuen Tresor. Optional wählt `relay` eine eigene
   HTTPS-Basisadresse. `syncQr` gibt den geheimen Kopplungslink als `{"uri":"…"}`
   zurück. Die App zeigt ihn nur auf ausdrücklichen Wunsch an.
@@ -94,11 +102,16 @@ Audiodaten, Diktatverlauf und Lernvorschläge bleiben auf dem Gerät.
 
 ## Änderungen übertragen
 
-Nur `{"op":"syncRun"}` öffnet HTTPS-Verbindungen. Die Host-App benötigt dafür
-`android.permission.INTERNET`. Die Antwort `{"uploaded":1,"downloaded":2}`
+`syncRun`, `syncRotate`, `syncErase`, `syncDeliver` und `syncAgentTest` öffnen
+HTTPS-Verbindungen, sonst kein Befehl. Die Host-App benötigt dafür
+`android.permission.INTERNET`. `{"op":"syncRun"}` gleicht die Bibliothek ab, dazu
+Profile und wartende Diktate, wenn ihr Schalter an ist. Die Antwort `{"uploaded":1,"downloaded":2}`
 zählt Pakete. Die App kann den Aufruf nach einem Netzfehler wiederholen.
 Bis zur Bestätigung bleiben Name und verschlüsselte Bytes eines unveränderten
-Pakets erhalten. Jede Übertragung prüft erneut die lokalen Freigaben.
+Pakets erhalten. Jede Übertragung prüft erneut die lokalen Freigaben. Bei
+stehender Verbindung liest der Kern Profil, Status und `.local`-Datei jedes
+enthaltenen Meetings noch einmal. Ist eines gesperrt oder geändert, geht kein
+Byte des Pakets hinaus, und der Kern packt es neu.
 
 Für Offline-Transport liefert `syncExport` ausstehende Pakete als
 `{"blobs":[{"name":"…","data":"…"}],"oversized":0}`. `data` enthält genau ein
@@ -116,6 +129,51 @@ gilt der Absatz-Merge aus [diff3](../../contract/diff3.md).
 lässt sich mit `{"op":"syncEditText","key":{"kind":"meetingNote","id":"m/main"},"text":"Neu"}`
 bearbeiten. Für Dokumente gilt `kind: "document"`. `syncDeleteText` braucht nur
 `key`. Beide liefern `{}`.
+
+## Diktate, Profile und neue Schlüssel
+
+- `syncOptions` setzt `dictations` und `profiles`, beide ab Werk `false`, und
+  liefert den Status. Ausschalten verwirft wartende Diktate.
+- Profile liegen im Tresor `profiles-v1`. Die höhere `revision` gewinnt, bei
+  Gleichstand die Löschung und dann die größere `operation`. Eine Änderung fasst
+  höchstens 64.000 Byte. Leere Dateien quittieren, was übertragen ist.
+  Empfangene Profile brauchen alle Pflichtfelder aus `DictationProfile` in
+  TellCore und bekannte Werte für `sttEngine` und `delivery`. Andere überspringt
+  Tell ohne Quittung.
+- Diktate gehen als je ein Datensatz mit der Quelle `android` nach
+  `dictations-v1`. Die App holt von dort nichts ab.
+- `syncRotate` holt den alten Tresor zu Ende, wechselt auf neue Wörter und leert
+  die alten Tresore. Misslingt nur das Leeren, wiederholt es `syncRun`.
+- `syncErase` schaltet beide Optionen aus und leert die Tresore dieser Kopplung.
+
+## Webhook
+
+- `syncAgentSave` mit `url` legt eine Adresse mit neuem Schlüssel an, beide
+  Schalter aus. `syncAgentSet` braucht `dictations` und `meetings`.
+  `syncAgentRemove` löscht Adresse und Schlüssel. Alle drei und `syncAgent`
+  liefern `{"set":false}` oder `set`, `url`, `dictations`, `meetings`, `paused`,
+  `waiting` und `last` mit `at`, `status`, `error`.
+- `syncAgentSecret` liefert den Schlüssel als `{"secret":"…"}`. Er liegt nur mit
+  dem Android Keystore verschlüsselt auf dem Gerät.
+- `syncAgentTest` sendet sofort ein Ereignis ohne Inhalt und liefert `ok` und
+  `status`.
+- Umschlag, Signatur und Wiederholungen folgen [Tell Events v1](../../contract/events-v1.md).
+  Eine Weiterleitung gilt als Fehler. Abgelehnte Adressen melden `https`,
+  `private` oder `address`. Tell löst den Namen je Versuch genau einmal auf und
+  bricht ab, sobald eine Adresse privat ist. Die Verbindung geht direkt an eine
+  der geprüften Adressen, ohne Proxy. SNI, Zertifikatsprüfung und `Host` nennen
+  weiter den Namen.
+
+`{"op":"syncDeliver"}` sendet alles Fällige und liefert `{"sent":1,"next":5.0}`.
+`next` nennt die Sekunden bis zum nächsten Aufruf, `null` heißt warten auf ein
+neues Diktat, Meeting oder das Ende von Inkognito.
+
+Die Warteschlange enthält nur Verweise. Schalter, Inkognito, Text und
+Meeting-Profil liest der Kern vor dem Einreihen, vor jedem Versuch und noch
+einmal bei stehender Verbindung. Dann muss auch derselbe Eintrag noch in der
+Warteschlange stehen: Aus- und Einschalten holt nichts Verworfenes zurück.
+Inkognito hält Wartendes ohne Netzverkehr an. Alles andere verwirft es, auch
+`"private": true` in `<id>.meta.json` des Diktats.
 
 ## Fehler und Prüfung
 

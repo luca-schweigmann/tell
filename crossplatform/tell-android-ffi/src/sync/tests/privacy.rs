@@ -138,6 +138,150 @@ fn protection_added_while_download_is_in_flight_blocks_the_prepared_upload() {
     no_traces(&phone.state().to_string(), &[id]);
 }
 
+/// Everything that makes a finished standard meeting private or unfinished.
+const LOCKS: [&str; 7] = [
+    "file",
+    "point",
+    "kunde",
+    "lokal",
+    "local_only",
+    "stopped",
+    "deleted",
+];
+
+fn lock(home: &Path, id: &str, how: &str) {
+    if how == "file" {
+        return fs::write(home.join(format!("data/meetings/{id}.local")), []).unwrap();
+    }
+    let file = home.join(format!("data/meetings/{id}.json"));
+    let mut m: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    match how {
+        "local_only" => m["local_only"] = json!(true),
+        "stopped" => m["status"] = json!("stopped"),
+        "deleted" => {
+            let mut tell = Tell::open(home).unwrap();
+            let delete = json!({"op":"meetingDelete","id":id});
+            let delete = serde_json::from_value(delete).unwrap();
+            tell.request(delete, |_| unreachable!()).unwrap();
+            return;
+        }
+        profile => m["privacy_profile"] = json!(profile),
+    }
+    fs::write(&file, m.to_string()).unwrap();
+}
+
+#[test]
+fn a_lock_set_between_packing_and_the_upload_means_zero_bytes() {
+    for how in LOCKS {
+        let vault = Vault::new();
+        let mut phone = Phone::paired(&vault);
+        let id = phone.record("privat", false, "private-late");
+        let (home, locked) = (phone.home().to_owned(), id.clone());
+        phone.device.on_upload = Some(Box::new(move || lock(&home, &locked, how)));
+        assert_eq!(
+            phone.run().unwrap()["uploaded"],
+            usize::from(how == "deleted"),
+            "{how}"
+        );
+        assert!(
+            phone.device.on_upload.is_none(),
+            "{how}: nothing was packed"
+        );
+        if how == "deleted" {
+            // Only the deletion itself travels, never what it deleted.
+            let server = vault.server();
+            assert_eq!(server.uploads.len(), 1);
+            let b = desktop::SyncEnvelope::open(&server.uploads[0].1, &vault.desktop.key).unwrap();
+            assert!(b.records.iter().all(|r| r.payload.is_none()));
+            continue;
+        }
+        assert!(vault.server().uploads.is_empty(), "{how}");
+        let state = phone.state();
+        assert_eq!(state["outbox"], json!([]), "{how}");
+        no_traces(&state.to_string(), &[id]);
+        assert_eq!(phone.run().unwrap()["uploaded"], 0, "{how}");
+    }
+}
+
+/// Random meetings and locks, most of them set while the upload connects. No
+/// body may hold a meeting that was locked by then, and the others all arrive.
+#[test]
+fn no_upload_ever_holds_a_meeting_that_is_locked_when_the_bytes_leave() {
+    let mut late = 0;
+    for seed in 1..=12u64 {
+        let mut rng = seed * 0x9e37_79b9;
+        let mut dice = |n: usize| {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            (rng % n as u64) as usize
+        };
+        let vault = Vault::new();
+        let mut phone = Phone::paired(&vault);
+        let (mut open, mut locked) = (vec![], vec![]);
+        for step in 0..8 {
+            for n in 0..=dice(2) {
+                let profile = ["Privat", "GenAI", "POINT"][dice(3)];
+                let id = phone.record(profile, false, &format!("{step}-{n}"));
+                if profile == "POINT" {
+                    locked.push(id);
+                } else {
+                    open.push(id);
+                }
+            }
+            if !open.is_empty() && dice(3) > 0 {
+                let id = open.swap_remove(dice(open.len()));
+                // Deleting has its own test: it does send something.
+                let how = LOCKS[dice(LOCKS.len() - 1)];
+                let home = phone.home().to_owned();
+                locked.push(id.clone());
+                if dice(4) == 0 {
+                    lock(&home, &id, how);
+                } else {
+                    phone.device.on_upload = Some(Box::new(move || lock(&home, &id, how)));
+                }
+            }
+            phone.run().unwrap();
+            if let Some(unused) = phone.device.on_upload.take() {
+                // Nothing was left to upload. The lock comes after the run.
+                unused();
+            } else {
+                late += 1;
+            }
+            let uploads = std::mem::take(&mut vault.server().uploads);
+            for (_, blob) in &uploads {
+                let b = desktop::SyncEnvelope::open(blob, &vault.desktop.key).unwrap();
+                for r in b.records {
+                    // Locked earlier, or during this very upload.
+                    let gone = locked.contains(&r.key.id);
+                    assert!(!gone, "seed {seed}, step {step}: a locked meeting left");
+                }
+            }
+        }
+        phone.device.on_upload = None;
+        phone.run().unwrap();
+        let state = phone.state();
+        assert_eq!(state["pending"], json!([]));
+        let arrived: Vec<_> = {
+            let server = vault.server();
+            let blobs = server.blobs.iter();
+            blobs
+                .flat_map(|(_, blob)| {
+                    let b = desktop::SyncEnvelope::open(blob, &vault.desktop.key).unwrap();
+                    b.records.into_iter().map(|r| r.key.id)
+                })
+                .collect()
+        };
+        for id in &open {
+            assert!(
+                arrived.contains(id),
+                "seed {seed}: an open meeting was lost"
+            );
+        }
+    }
+    assert!(late > 30, "only {late} runs: the model tests nothing");
+}
+
 #[test]
 fn colliding_remote_meeting_note_or_tombstone_cannot_touch_a_protected_id() {
     let vault = Vault::new();

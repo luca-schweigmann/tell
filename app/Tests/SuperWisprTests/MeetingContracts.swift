@@ -385,8 +385,10 @@ enum MeetingsContracts {
                                report: (String, Bool, String) -> Void) async {
         let base = wall(), before = captures()
         let c = make()
-        let jour = CalendarEventCandidate(id: "jf@1", title: "Jour fixe Fitness", start: base.addingTimeInterval(45),
+        var jour = CalendarEventCandidate(id: "jf@1", title: "Jour fixe Fitness", start: base.addingTimeInterval(45),
                                           attendees: ["Lena Beispiel", "Sam Beispiel", "Jonas Muster"])
+        jour.participants[0].email = "lena@example.org"
+        jour.recurringSeriesId = "jf"
         let later = CalendarEventCandidate(id: "later@1", title: "Später", start: base.addingTimeInterval(61))
         let allDay = CalendarEventCandidate(id: "frei@1", title: "Urlaub", start: base.addingTimeInterval(30), isAllDay: true)
         c.observe(events: [later, allDay])
@@ -419,9 +421,12 @@ enum MeetingsContracts {
         let started = d.isRecording && captures() == before + 1 && d.meeting?.title == jour.title
             && d.meeting?.attendees.map(\.name) == ["Alex Muster"] + jour.attendees && d.meeting?.calendarEventTitle == jour.title
         await d.stop()
+        let persisted = d.archiveStore.meeting(d.meeting?.id ?? "")
+        let calendarSaved = persisted?.calendarEventId == jour.id && persisted?.recurringSeriesId == "jf"
+            && persisted?.attendees.contains(jour.participants[0]) == true
         d.observe(events: [jour])
         report("Meetings Kalender: „Notizen starten“ übernimmt Titel und Teilnehmer, danach meldet sich derselbe Termin nicht noch einmal",
-               started && d.suggestion == nil && !d.isRecording, "titel=\(d.meeting?.title ?? "-") teilnehmer=\(d.meeting?.attendees.map(\.name) ?? [])")
+               started && calendarSaved && d.suggestion == nil && !d.isRecording, "titel=\(d.meeting?.title ?? "-") teilnehmer=\(d.meeting?.attendees.map(\.name) ?? [])")
 
         // EventKit-Abbild: echte `EKEvent`-Objekte, nie gespeichert (kein Kalenderzugriff, Lucas Kalender bleibt unberührt).
         // Prüft die Umsetzung Termin → Kandidat von `LocalCalendarMonitor` und den Weg bis zum Hinweis; Zugriffsstatus nur gelesen.

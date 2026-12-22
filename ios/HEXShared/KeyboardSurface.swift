@@ -1232,8 +1232,9 @@ struct KeyboardSurfaceView: View {
         let showIdleTrigger = model.stagePhase == .idle || model.stagePhase == .failed
         let spec = idleTriggerSpec
 
+        let cancelWidth = model.cancelConfirmation.isArmed ? CancelConfirmation.promptWidth : Self.cancelWidth
         let leadInset: Float = showSessionControls
-            ? Float(Self.wellInset + Self.cancelWidth + 6)
+            ? Float(Self.wellInset + cancelWidth + 6)
             : 0.0
         let trailInset: Float = if showSessionControls {
             Float(Self.wellInset + Self.doneWidth + 6)
@@ -1260,10 +1261,10 @@ struct KeyboardSurfaceView: View {
 
             // The wave already breathes in .starting. Keep both controls in place as the mic opens.
             HStack(spacing: 8) {
-                Button {
+                CancelDictationButton(confirmation: model.cancelConfirmation) {
                     model.onKeyFeedback?()
-                    model.onCancelTap?()
-                } label: {
+                    model.cancelTapped()
+                } icon: {
                     Image(systemName: "xmark")
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(p.textMuted)
@@ -1272,8 +1273,6 @@ struct KeyboardSurfaceView: View {
                         .frame(minWidth: 44, minHeight: Self.wellHeight, alignment: .leading)
                         .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Cancel dictation")
                 .hexControlReveal(
                     showSessionControls,
                     reduceMotion: reduceMotion,
@@ -1285,7 +1284,7 @@ struct KeyboardSurfaceView: View {
                 Spacer(minLength: 0)
 
                 Button {
-                    model.onStopTap?()
+                    model.stopTapped()
                 } label: {
                     Text("Done")
                         .font(.system(size: 15, weight: .semibold))
@@ -1363,7 +1362,7 @@ struct KeyboardSurfaceView: View {
         pressBegan = false
         if holdTookPress {
             holdTookPress = false
-            model.onStopTap?()
+            model.stopTapped()
         } else {
             model.onHexKeyAbandon?()
         }
@@ -1407,7 +1406,7 @@ struct KeyboardSurfaceView: View {
                 holdTimer = nil
                 pressBegan = false
                 if hold.touchUp() == .release {
-                    model.onStopTap?()
+                    model.stopTapped()
                     // After the button's own touch-up action, which this press must not repeat.
                     DispatchQueue.main.async { holdTookPress = false }
                 }

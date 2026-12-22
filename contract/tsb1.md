@@ -57,3 +57,33 @@ Eimer      L = 4 + len(payload); L ≤ 65 536 → nächste Zweierpotenz ≥ L (m
 
 > Die JSON-Nutzlast ist nicht Teil der Byte-Vektoren (JSON-Serialisierung unterscheidet sich je Sprache). Die Vektoren
 > legen Schlüsselableitung, BIP39, Padding und Verschlüsselung fest; Merge-Verhalten legt `diff3-vectors.json` fest.
+
+## Optionaler Diktat-Tresor
+
+`syncDictations` ist auf jedem Gerät anfangs aus. Ein gekoppeltes Gerät darf bei aktiver Freigabe
+neue Standard-Diktate als Text über das Relay übertragen. Es gibt keinen rückwirkenden Export des Verlaufs.
+Meetings verwenden weiterhin den bisherigen Tresor.
+
+Ältere Swift- und Rust-Decoder lehnen ein ganzes Bündel ab, sobald sie einen unbekannten `kind` lesen.
+Deshalb darf `dictation` ausschließlich in einen getrennten Tresor. Seine Wurzel sind die 16 Bytes aus
+HKDF-SHA256 mit der gekoppelten Wurzel als IKM, Salz `tell-sync/v2` und Info `dictations-v1` in UTF-8.
+Aus dieser Wurzel folgen wie oben Tresor-ID, Authentifizierung und Verschlüsselung. Pairing, TSB1-Hülle
+und Haupttresor bleiben unverändert. Ein alter Client sieht bei der Synchronisation keine Diktat-Blobs.
+Die Trennung ist eine Versionsgrenze. Wer die Kopplungswörter hat, kann beide Schlüssel ableiten.
+
+Jeder Blob enthält genau einen unveränderlichen Eintrag. `key.kind` ist `dictation`, `key.id` die
+UUID in Großbuchstaben. `op` und die Bündel-ID entsprechen dieser UUID. `version.counter` ist 1.
+`profile`, `base` und `ancestry` fehlen. `payload` enthält als Base64 kodiertes UTF-8-JSON mit genau vier Feldern.
+
+```json
+{"id":"91CFDC93-F418-47D5-A78F-F88694EF296C","text":"Termin vereinbaren","createdAt":1797757200,"sourceDevice":"iPhone"}
+```
+
+`createdAt` zählt Unix-Sekunden, `sourceDevice` ist `iPhone` oder `mac`. Der Text umfasst höchstens
+512 000 UTF-8-Bytes. Audio, Rohfassung, Dateipfade, App-IDs und zusätzliche Nutzfelder sind ausgeschlossen.
+Das Relay erhält gepaddete, verschlüsselte Blobs. Zeitpunkt, Größe, Anzahl und Tresor-ID bleiben sichtbar.
+
+Der Mac importiert iPhone-Texte anhand der UUID genau einmal. Die Importquittung bleibt nach lokaler Löschung
+erhalten. Das Abschalten stoppt die Übertragung. Es löscht weder bereits zugestellte Kopien noch Relay-Blobs.
+Schlüsselwechsel und „Vom Relay löschen“ erfassen beide Tresore. Der Diktat-Tresor hat keine Snapshots
+oder geräteübergreifenden Löschmarkierungen.

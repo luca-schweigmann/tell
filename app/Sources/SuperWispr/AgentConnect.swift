@@ -150,6 +150,31 @@ enum AgentConnect {
         return true
     }
 
+    /// Lokale HTTP-API und MCP über HTTP zum Einfügen ins Terminal: Schlüssel nur mit Leserechten, Server nur auf 127.0.0.1.
+    /// Jeder Schritt mit einem deutschen Kommentar, damit niemand die Doku suchen muss.
+    static func httpCommands(helper: String, port: UInt16 = 48671) -> String {
+        let tool = helper.contains { $0 == " " || $0 == "'" || $0 == "\"" || $0 == "$" }
+            ? "'" + helper.replacingOccurrences(of: "'", with: "'\\''") + "'" : helper
+        return """
+        # Tell: lokale HTTP-API und MCP über HTTP, nur auf diesem Mac (127.0.0.1)
+        # 1. Schlüssel nur mit Leserechten für Meetings und Diktate anlegen. Er erscheint nur jetzt.
+        export TELL_TOKEN="$(\(tool) token create --scopes read:meetings,read:dictations,mcp)"
+        # 2. Server starten. Ctrl-C beendet ihn.
+        \(tool) serve --http --port \(port)
+        # 3. Im Agent eintragen: \(MCPClientSetup.httpEndpoint(port: port)) mit dem Header „Authorization: Bearer $TELL_TOKEN“.
+        #    Codex: \(MCPClientSetup.httpSetup(port: port))
+        # Zugang widerrufen: \(tool) token revoke "${TELL_TOKEN%%.*}"
+        """
+    }
+
+    /// „Befehle kopieren“ unter „Für Entwickler“. false = `tell-mcp` fehlt im Build
+    @MainActor
+    static func copyHTTPCommands() -> Bool {
+        guard let helper = helperPath() else { return false }
+        copy(httpCommands(helper: helper))
+        return true
+    }
+
     @MainActor
     private static func copy(_ s: String) {
         let pb = NSPasteboard.general

@@ -26,6 +26,7 @@ impl Platform for Fake {}
 
 struct FakeActive {
     session: Option<MeetingSession>,
+    barrier: Option<Arc<std::sync::Barrier>>,
     id: String,
     started: f64,
     privacy: MeetingPrivacy,
@@ -59,6 +60,10 @@ impl ActiveMeetingHandle for FakeActive {
             .map_err(|e| e.to_string())
     }
     fn stop(mut self: Box<Self>) -> Result<(Meeting, Option<String>), String> {
+        if let Some(b) = self.barrier.take() {
+            b.wait();
+            b.wait();
+        }
         let m = self.session.take().unwrap().finish(None).map_err(|e| e.to_string())?;
         Ok((m, None))
     }
@@ -71,6 +76,7 @@ impl MeetingLauncher for FakeLauncher {
         let (id, started, privacy) = (m.id.clone(), m.started, m.privacy);
         Ok(Box::new(FakeActive {
             session: Some(session),
+            barrier: None,
             id,
             started,
             privacy,
@@ -101,7 +107,7 @@ impl Client {
         let server = Server::start(app).unwrap();
         let authority = server.url.strip_prefix("http://").unwrap().to_string();
         let mut c = Self { authority, token: String::new() };
-        let root = String::from_utf8(c.raw("GET", "/", None, false).body).unwrap();
+        let root = String::from_utf8(c.raw("GET", &server.ui_path, None, false).body).unwrap();
         c.token = root
             .split("name=\"tell-token\" content=\"")
             .nth(1)
@@ -117,7 +123,9 @@ impl Client {
     fn raw(&self, method: &str, path: &str, body: Option<&Value>, auth: bool) -> Reply {
         let mut s = TcpStream::connect(&self.authority).unwrap();
         let body = body.map(|b| b.to_string()).unwrap_or_default();
-        let token = if auth { format!("X-Tell-Token: {}\r\n", self.token) } else { String::new() };
+        let token = if auth && path.starts_with("/v1/") {
+            format!("Authorization: Bearer {}\r\n", "a".repeat(64))
+        } else if auth { format!("X-Tell-Token: {}\r\n", self.token) } else { String::new() };
         write!(
             s,
             "{method} {path} HTTP/1.1\r\nHost: {}\r\n{token}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
@@ -291,7 +299,7 @@ fn word_correction_route_updates_history_text_and_glossary_and_survives_auto_lea
 
 #[test]
 fn shared_ui_copy_and_word_correction_wiring_on_windows() {
-    let html = include_str!("../ui/index.html");
+    let html = include_str!(concat!(env!("OUT_DIR"), "/index.html"));
     for needle in [
         "Wie schreibt man das Wort?",
         "Korrigieren und merken",
@@ -300,7 +308,7 @@ fn shared_ui_copy_and_word_correction_wiring_on_windows() {
         "Weiteres Gerät koppeln",
         "Gerät hinzufügen",
         "Dein erstes Diktat.",
-        "Dein erstes Meeting.",
+        "Noch keine Meetings",
         "Wie heißt jemand, den du oft erwähnst?",
         "Ein Wort für einen ganzen Text.",
         "Was hast du gesagt?",
@@ -314,7 +322,7 @@ fn shared_ui_copy_and_word_correction_wiring_on_windows() {
 
 #[test]
 fn xplat_video_qa_polish_wiring() {
-    let html = include_str!("../ui/index.html");
+    let html = include_str!(concat!(env!("OUT_DIR"), "/index.html"));
 
     // P1: Wortkorrektur-Dialog breit genug, Footer darf umbrechen
     assert!(html.contains(".corr-dialog{width:min(520px,calc(100vw - 40px))}"));
@@ -334,9 +342,12 @@ fn xplat_video_qa_polish_wiring() {
     assert!(html.contains("if (parts.length <= 1)"));
     assert!(html.contains("if (!parts.every(p => wordsInText.has(p))) return;"));
     assert!(html.contains("if (markFixed) markFixedWords(it.text, markFixed);"));
-    assert!(html.contains(".h-text .hit-word.just-fixed{background:rgba(214,58,36,.28);"));
+    // Vermilion bleibt fürs Aufnehmen: die Korrektur pulst in der neutralen Auswahltönung
+    assert!(html.contains(".h-text .hit-word.just-fixed{background:var(--select-bg);"));
     assert!(html.contains("animation:wordFixed .55s var(--ease)"));
-    assert!(html.contains("@keyframes wordFixed{0%{background:rgba(214,58,36,.28);"));
+    assert!(html.contains("@keyframes wordFixed{0%{background:var(--select-bg);"));
+    let red = html.lines().filter(|l| l.contains("hit-word") || l.contains("@keyframes wordFixed")).find(|l| l.contains("rgba(214,58,36") || l.contains("--signal"));
+    assert!(red.is_none(), "Vermilion im Verlauf: {red:?}");
     assert!(html.contains(".voice-band i,.proc-arrow,.h-text .hit-word.just-fixed{animation:none!important}"));
 }
 
@@ -394,7 +405,7 @@ fn meeting_notes_live_and_finished_synthesis_and_todos_over_http() {
     let c = Client::start(app);
 
     // Live: Notiz läuft über die Sitzung (sonst überschriebe sie die Änderung beim Beenden)
-    let started = c.ok("POST", "/api/meetings/start", Some(json!({"privacy": "standard", "title": "Relaunch"})));
+    let started = c.ok("POST", "/api/meetings/start", Some(json!({"privacy": "standard", "mode": "audio", "consent": {"confirmed": true, "by": "verbal"}, "title": "Relaunch"})));
     let live = started["active"]["id"].as_str().unwrap().to_string();
     let m = c.ok("PUT", &format!("/api/meetings/{live}/notes"), Some(json!({"noteId": "n1", "text": "Budget Relaunch", "anchorSec": 55.0})))["meeting"].clone();
     assert_eq!(m["notes"], json!([{"id": "n1", "noteId": "n1", "text": "Budget Relaunch", "anchorSec": 55.0}]));
@@ -486,12 +497,14 @@ fn detected_call_appears_debounced_and_hides_during_meeting() {
     assert_eq!(call["appName"], "Zoom");
     assert_eq!(call["provider"], "zoom");
     assert!(call["windowTitle"].as_str().unwrap().contains("Zoom"));
+    // Auch der Status trägt den Call: die Oberfläche vergisst ein Ausblenden auf jeder Seite, sobald er endet
+    assert_eq!(c.ok("GET", "/api/status", None)["detectedCall"], call);
     // bleibt stehen, solange der Call läuft
     meetings.poll_calls(&mut watcher, &zoom);
     assert_eq!(c.ok("GET", "/api/meetings", None)["detectedCall"]["provider"], "zoom");
 
     // Meeting startet: Hinweis weg, Erkennung ruht
-    c.ok("POST", "/api/meetings/start", Some(json!({"privacy": "standard"})));
+    c.ok("POST", "/api/meetings/start", Some(json!({"privacy": "standard", "mode": "audio", "consent": {"confirmed": true, "by": "verbal"}})));
     assert_eq!(c.ok("GET", "/api/meetings", None)["detectedCall"], Value::Null);
     assert!(meetings.poll_calls(&mut watcher, &zoom).is_none());
     assert_eq!(c.ok("GET", "/api/meetings", None)["detectedCall"], Value::Null);
@@ -503,6 +516,7 @@ fn detected_call_appears_debounced_and_hides_during_meeting() {
     assert!(!c.ok("GET", "/api/meetings", None)["detectedCall"].is_null());
     meetings.poll_calls(&mut watcher, &[]);
     assert_eq!(c.ok("GET", "/api/meetings", None)["detectedCall"], Value::Null);
+    assert_eq!(c.ok("GET", "/api/status", None)["detectedCall"], Value::Null);
 }
 
 #[test]
@@ -571,7 +585,7 @@ fn store_mcp_command_uses_alias_and_mic_settings_and_style_sync_to_config() {
 
 #[test]
 fn wave_r1_onboarding_real_dictation_and_support_card_wiring() {
-    let html = include_str!("../ui/index.html");
+    let html = include_str!(concat!(env!("OUT_DIR"), "/index.html"));
 
     // 1. Onboarding Schritt 3: „Sitzt.“ nur nach echtem Diktat, reines Tippen bekommt den ruhigen Hinweis
     let try_start = html.find("function stepTry(b) {").expect("stepTry fehlt");
@@ -618,4 +632,57 @@ fn wave_r1_onboarding_real_dictation_and_support_card_wiring() {
     let sup_pos = set_fn.find("\"Open Source\"), supportCard").expect("Open-Source-Sektion fehlt");
     assert!(sup_pos > sys_pos, "Support-Karte muss nach „Start und Updates“ stehen");
     assert!(!set_fn.contains("window.open(\"https://usetell.app/support"), "kein Popup im Hintergrund");
+}
+
+#[test]
+fn stop_excludes_restart_and_late_notes() {
+    struct PausingLauncher(Arc<std::sync::Barrier>);
+    impl MeetingLauncher for PausingLauncher {
+        fn start(&self, session: MeetingSession) -> Result<Box<dyn ActiveMeetingHandle>, String> {
+            let m = session.meeting();
+            Ok(Box::new(FakeActive {
+                id: m.id.clone(),
+                started: m.started,
+                privacy: m.privacy,
+                session: Some(session),
+                barrier: Some(self.0.clone()),
+            }))
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    tell_core::fsutil::write_atomic(&tmp.path().join("agent-api.token"), "a".repeat(64).as_bytes()).unwrap();
+    let mut other = Meeting::new(MeetingPrivacy::Standard, 1.);
+    other.finished = true;
+    MeetingStore::new(tmp.path()).save(&other).unwrap();
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let meetings = Arc::new(MeetingsExtension::new(tmp.path(), Arc::new(PausingLauncher(barrier.clone()))));
+    let ext = Extensions { meetings: Some(meetings.clone()), ..Extensions::default() };
+    let client = Client::start(App::new(tmp.path(), Arc::new(Fake), ext));
+    let started = client.ok("POST", "/api/meetings/start", Some(json!({"privacy":"local","mode":"audio","consent":{"confirmed":true,"by":"verbal"}})));
+    let id = started["active"]["id"].as_str().unwrap();
+    std::thread::scope(|scope| {
+        let stopping = scope.spawn(|| client.call("POST", "/api/meetings/stop", None));
+        barrier.wait();
+        let meetings = &meetings;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let client = &client;
+        scope.spawn(move || {
+            let active = meetings.is_active();
+            let list = client.call("GET", "/api/meetings", None);
+            let status = client.call("GET", "/api/status", None);
+            let detail = client.call("GET", &format!("/api/meetings/{}", other.id), None);
+            let api = client.call("GET", "/v1/status", None);
+            let note = client.call("PUT", &format!("/api/meetings/{id}/notes"), Some(json!({"noteId":"n","text":"late","anchorSec":0})));
+            let restart = client.call("POST", "/api/meetings/start", Some(json!({"privacy":"standard"})));
+            tx.send((active, list.status, status.status, detail.status, api.status, note.status, restart.status)).unwrap();
+        });
+        let mutations = rx.recv_timeout(std::time::Duration::from_secs(2));
+        barrier.wait();
+        let stopped = stopping.join().unwrap();
+        assert_eq!(stopped.status, 200);
+        assert_eq!(mutations.unwrap(), (true, 200, 200, 200, 200, 409, 409));
+        assert!(!meetings.is_active());
+        assert_eq!(stopped.json()["meeting"]["notes"], json!([]));
+    });
 }

@@ -8,6 +8,22 @@ import CoreGraphics
 final class TriggerMonitor: @unchecked Sendable {
     enum TapMode: Equatable { case off, listenOnly, active }
 
+    static func desiredTapMode(accessibility: Bool, listenEventAccess: Bool) -> TapMode {
+        accessibility ? .active : (listenEventAccess ? .listenOnly : .off)
+    }
+
+    static func reconcileTap(current: TapMode, accessibility: Bool, listenEventAccess: Bool,
+                             start: (Bool) -> Bool, stop: () -> Void) {
+        let desired = desiredTapMode(accessibility: accessibility, listenEventAccess: listenEventAccess)
+        guard current != desired else { return }
+        switch desired {
+        case .off: stop()
+        case .listenOnly: _ = start(false)
+        case .active:
+            if !start(true), listenEventAccess { _ = start(false) }
+        }
+    }
+
     private let lock = NSLock()
     private var engine = TriggerEngine()
     private var tap: CFMachPort?
@@ -48,9 +64,16 @@ final class TriggerMonitor: @unchecked Sendable {
 
     func forceIdle() { lock.withLock { engine.forceIdle() } }
 
+    func startHotkeyIfPossible() {
+        let trusted = AXIsProcessTrusted()
+        if trusted && mode == .active { return }
+        Self.reconcileTap(current: mode, accessibility: trusted, listenEventAccess: CGPreflightListenEventAccess(),
+                          start: start, stop: stop)
+    }
+
     /// Startet den Tap; `active` = Auslöser verschlucken (braucht Bedienungshilfen). false = keine Berechtigung.
     @discardableResult
-    func start(active: Bool) -> Bool {
+    private func start(active: Bool) -> Bool {
         let want: TapMode = active ? .active : .listenOnly
         if mode == want { return true }
         stop()

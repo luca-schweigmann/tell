@@ -29,7 +29,10 @@ nonisolated struct MultilingualParakeetSettings {
     }
 
     var isEnabled: Bool {
-        get { defaults?.bool(forKey: Self.enabledKey) ?? false }
+        get {
+            if let choice = MobileProfiles(defaults).active?.sttEngine, choice != .standard { return choice == .parakeet }
+            return defaults?.bool(forKey: Self.enabledKey) ?? false
+        }
         nonmutating set { defaults?.set(newValue, forKey: Self.enabledKey) }
     }
 

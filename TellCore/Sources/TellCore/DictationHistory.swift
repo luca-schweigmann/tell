@@ -16,6 +16,8 @@ public final class DictationHistory: @unchecked Sendable {
         public var corrected: String?
         public var sttMs: Double?
         public var polishMs: Double?
+        public var recording: String?
+        public var sourceFile: String?
     }
 
     /// Zeitfenster für `search`: `since` einschließlich, `until` einschließlich oder (Datum ohne Uhrzeit = Tagesende) ausschließlich
@@ -54,17 +56,41 @@ public final class DictationHistory: @unchecked Sendable {
     /// Neue Zeile, gibt die ID zurück (nil = Datenbank nicht nutzbar; das Diktat läuft trotzdem weiter)
     @discardableResult
     public func record(app: String?, mode: String?, raw: String, text: String, sttMs: Double?, polishMs: Double?,
-                       ts: Double = Date().timeIntervalSince1970) -> Int? {
+                       ts: Double = Date().timeIntervalSince1970, recording: String? = nil, sourceFile: String? = nil) -> Int? {
         withDB { db in
-            let sql = "insert into dictations (ts, app, mode, raw, text, stt_ms, polish_ms) values (?,?,?,?,?,?,?)"
+            let sql = "insert into dictations (ts, app, mode, raw, text, stt_ms, polish_ms, recording, source_file) values (?,?,?,?,?,?,?,?,?)"
             guard let st = Self.prepare(db, sql) else { return nil }
             defer { sqlite3_finalize(st) }
             sqlite3_bind_double(st, 1, ts)
             Self.bind(st, 2, app); Self.bind(st, 3, mode); Self.bind(st, 4, raw); Self.bind(st, 5, text)
             Self.bind(st, 6, sttMs); Self.bind(st, 7, polishMs)
+            Self.bind(st, 8, recording); Self.bind(st, 9, sourceFile)
             guard sqlite3_step(st) == SQLITE_DONE else { return nil }
             return Int(sqlite3_last_insert_rowid(db))
         } ?? nil
+    }
+
+    /// Keep the receipt after deletion so a full relay replay cannot resurrect a deleted dictation.
+    public func importText(id: UUID, text: String, source: String, ts: Double) throws -> Int? {
+        let result: Int? = withDB { db in
+            guard sqlite3_exec(db, "create table if not exists sync_receipts (uuid text primary key); begin immediate", nil, nil, nil) == SQLITE_OK else { return nil }
+            defer { if sqlite3_get_autocommit(db) == 0 { sqlite3_exec(db, "rollback", nil, nil, nil) } }
+            guard let receipt = Self.prepare(db, "insert or ignore into sync_receipts values (?)") else { return nil }
+            defer { sqlite3_finalize(receipt) }
+            Self.bind(receipt, 1, id.uuidString)
+            guard sqlite3_step(receipt) == SQLITE_DONE else { return nil }
+            guard sqlite3_changes(db) == 1 else { return 0 }
+            guard let row = Self.prepare(db, "insert into dictations (ts, app, mode, raw, text) values (?, ?, 'sync', ?, ?)") else { return nil }
+            defer { sqlite3_finalize(row) }
+            sqlite3_bind_double(row, 1, ts)
+            Self.bind(row, 2, source)
+            Self.bind(row, 3, text)
+            Self.bind(row, 4, text)
+            guard sqlite3_step(row) == SQLITE_DONE, sqlite3_exec(db, "commit", nil, nil, nil) == SQLITE_OK else { return nil }
+            return Int(sqlite3_last_insert_rowid(db))
+        } ?? nil
+        guard let result else { throw CocoaError(.fileWriteUnknown) }
+        return result == 0 ? nil : result
     }
 
     @discardableResult
@@ -132,7 +158,7 @@ public final class DictationHistory: @unchecked Sendable {
 
     // MARK: SQLite
 
-    private static let columns = "id, ts, app, mode, raw, text, corrected, stt_ms, polish_ms"
+    private static let columns = "id, ts, app, mode, raw, text, corrected, stt_ms, polish_ms, recording, source_file"
     private static let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
     private func withDB<T>(_ body: (OpaquePointer) -> T) -> T? {
@@ -160,6 +186,11 @@ public final class DictationHistory: @unchecked Sendable {
             let create = "create table if not exists dictations (id integer primary key, ts real, app text, mode text, raw text, "
                 + "text text, corrected text, stt_ms real, polish_ms real)"
             guard sqlite3_exec(handle, create, nil, nil, nil) == SQLITE_OK else { sqlite3_close_v2(handle); return nil }
+            for column in ["recording", "source_file"] {
+                if sqlite3_table_column_metadata(handle, nil, "dictations", column, nil, nil, nil, nil, nil) != SQLITE_OK {
+                    sqlite3_exec(handle, "alter table dictations add column \(column) text", nil, nil, nil)
+                }
+            }
             if fresh { for suffix in ["", "-wal", "-shm"] { chmod(path + suffix, 0o600) } }
             db = handle
             openedPath = path
@@ -191,6 +222,6 @@ public final class DictationHistory: @unchecked Sendable {
 
     private static func read(_ st: OpaquePointer) -> Row {
         Row(id: Int(sqlite3_column_int64(st, 0)), ts: double(st, 1) ?? 0, app: text(st, 2), mode: text(st, 3), raw: text(st, 4),
-            text: text(st, 5), corrected: text(st, 6), sttMs: double(st, 7), polishMs: double(st, 8))
+            text: text(st, 5), corrected: text(st, 6), sttMs: double(st, 7), polishMs: double(st, 8), recording: text(st, 9), sourceFile: text(st, 10))
     }
 }

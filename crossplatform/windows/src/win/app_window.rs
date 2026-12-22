@@ -2,7 +2,7 @@
 use super::wide;
 use crate::theme::{self, Theme};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     path::{Path, PathBuf},
     ptr::{null, null_mut},
     sync::OnceLock,
@@ -18,6 +18,8 @@ use windows_sys::Win32::{
 };
 
 #[cfg(target_env = "msvc")]
+use crate::hud::Rect;
+#[cfg(target_env = "msvc")]
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 
 /// Datenordner (für das gespeicherte Theme); gesetzt beim ersten `open`
@@ -25,6 +27,8 @@ static HOME: OnceLock<PathBuf> = OnceLock::new();
 
 thread_local! { static WINDOW: RefCell<HWND> = const { RefCell::new(null_mut()) }; }
 // Hintergrundpinsel der Fensterklasse in der aktuellen Theme-Farbe (wird bei Theme-Wechsel ersetzt und freigegeben)
+// Zuletzt minimiert: nur der Übergang zurück holt den WebView-Fokus, nicht jedes Bild beim Ziehen der Fenstergröße
+thread_local! { static MINIMIZED: Cell<bool> = const { Cell::new(false) }; }
 thread_local! { static BRUSH: RefCell<HBRUSH> = const { RefCell::new(null_mut()) }; }
 #[cfg(target_env = "msvc")]
 thread_local! { static VIEW: RefCell<Option<webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Controller>> = const { RefCell::new(None) }; }
@@ -159,18 +163,53 @@ fn web_background(controller: &webview2_com::Microsoft::Web::WebView2::Win32::IC
     }
 }
 
-pub fn open(url: &str, home: &Path) {
+/// Oberfläche sichtbar oder schlafend: verborgen pausiert die Seite ihre Statusabfragen (`document.hidden`) und holt beim
+/// Zeigen sofort den echten Stand. `focus`: die Seite bekommt die Tastatur, damit Esc und Kürzel sofort wirken (nur beim
+/// Öffnen, Wiederherstellen und `WM_SETFOCUS`, nie in jedem `WM_SIZE`).
+fn web_visible(visible: bool, focus: bool) {
+    #[cfg(target_env = "msvc")]
+    VIEW.with(|v| {
+        if let Some(c) = v.borrow().as_ref() {
+            use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC;
+            // SAFETY: COM-Aufrufe im UI-Thread auf dem Controller dieses Fensters.
+            unsafe {
+                let _ = c.SetIsVisible(visible);
+                if visible && focus {
+                    let _ = c.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+                }
+            }
+        }
+    });
+    #[cfg(not(target_env = "msvc"))]
+    let _ = (visible, focus);
+}
+
+/// Tell-Fenster öffnen (oder nach vorn holen), mit `route` direkt auf einer Seite, etwa `#/einstellungen/allgemein`
+pub fn open(url: &str, home: &Path, route: &str) {
     let _ = HOME.set(home.to_path_buf());
     let existing = WINDOW.with(|w| *w.borrow());
     if !existing.is_null() {
+        #[cfg(target_env = "msvc")]
+        if !route.is_empty() {
+            VIEW.with(|v| {
+                if let Some(web) = v.borrow().as_ref().and_then(|c| unsafe { c.CoreWebView2() }.ok()) {
+                    // SAFETY: COM-Aufruf im UI-Thread auf der WebView dieses Fensters; die Zieladresse lebt bis nach dem Aufruf.
+                    let _ = unsafe { web.Navigate(windows::core::PCWSTR(wide(&format!("{url}/{route}")).as_ptr())) };
+                }
+            });
+        }
+        // SAFETY: eigenes Fenster im UI-Thread. Minimiert wiederherstellen, sonst nur zeigen: SW_RESTORE würde ein
+        // maximiert geschlossenes Fenster verkleinern.
         unsafe {
-            ShowWindow(existing, SW_RESTORE);
+            ShowWindow(existing, if IsIconic(existing) != 0 { SW_RESTORE } else { SW_SHOW });
             SetForegroundWindow(existing);
         }
+        MINIMIZED.with(|m| m.set(false));
+        web_visible(true, true);
         return;
     }
     #[cfg(target_env = "msvc")]
-    if native(url, home).is_ok() {
+    if native(url, home, route).is_ok() {
         return;
     }
     let _ = home;
@@ -180,7 +219,7 @@ pub fn open(url: &str, home: &Path) {
             null_mut(),
             wide("open").as_ptr(),
             wide("msedge.exe").as_ptr(),
-            wide(&format!("--app={url}/")).as_ptr(),
+            wide(&format!("--app={url}/{route}")).as_ptr(),
             null(),
             SW_SHOWNORMAL,
         );
@@ -188,7 +227,7 @@ pub fn open(url: &str, home: &Path) {
             ShellExecuteW(
                 null_mut(),
                 wide("open").as_ptr(),
-                wide(&format!("{url}/")).as_ptr(),
+                wide(&format!("{url}/{route}")).as_ptr(),
                 null(),
                 null(),
                 SW_SHOWNORMAL,
@@ -196,14 +235,77 @@ pub fn open(url: &str, home: &Path) {
         }
     }
 }
+/// Äußere Fenstergröße zu einer Innenfläche in logischen Pixeln auf der DPI des Fensters (Rahmen und Titelleiste kommen dazu)
+#[cfg(target_env = "msvc")]
+unsafe fn outer_size(hwnd: HWND, (w, h): (i32, i32)) -> (i32, i32) {
+    use windows_sys::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
+    let dpi = GetDpiForWindow(hwnd).max(96);
+    let mut r = RECT { left: 0, top: 0, right: theme::scale_px(w, dpi), bottom: theme::scale_px(h, dpi) };
+    AdjustWindowRectExForDpi(&mut r, WS_OVERLAPPEDWINDOW, 0, 0, dpi);
+    (r.right - r.left, r.bottom - r.top)
+}
+
+/// Arbeitsbereich (ohne Taskleiste) des Bildschirms, auf dem das Fenster liegt
+#[cfg(target_env = "msvc")]
+unsafe fn work_area(hwnd: HWND) -> Option<Rect> {
+    use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+    let mut info: MONITORINFO = std::mem::zeroed();
+    info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+    let known = GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info) != 0;
+    let w = info.rcWork;
+    known.then_some(Rect { left: w.left, top: w.top, right: w.right, bottom: w.bottom })
+}
+
 #[cfg(target_env = "msvc")]
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match msg {
+        WM_GETMINMAXINFO => {
+            if l == 0 {
+                return 0;
+            }
+            let info = &mut *(l as *mut MINMAXINFO);
+            let (mut mw, mut mh) = outer_size(hwnd, theme::WINDOW_MIN_CLIENT);
+            // Sonst zöge Windows das Fenster auf kleinen Bildschirmen wieder unter die Taskleiste
+            if let Some(work) = work_area(hwnd) {
+                (mw, mh) = (mw.min(work.width()), mh.min(work.height()));
+            }
+            info.ptMinTrackSize = POINT { x: mw, y: mh };
+            0
+        }
+        WM_DPICHANGED => {
+            // Windows schlägt die neue Größe für den anderen Bildschirm vor
+            if l == 0 {
+                return 0;
+            }
+            let r = &*(l as *const RECT);
+            SetWindowPos(hwnd, null_mut(), r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+            0
+        }
         WM_CLOSE => {
             ShowWindow(hwnd, SW_HIDE);
+            web_visible(false, false);
+            0
+        }
+        WM_SETFOCUS => {
+            if IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 {
+                web_visible(true, true);
+            }
+            0
+        }
+        WM_MOVE => {
+            VIEW.with(|v| {
+                if let Some(c) = v.borrow().as_ref() {
+                    let _ = c.NotifyParentWindowPositionChanged();
+                }
+            });
             0
         }
         WM_SIZE => {
+            if w == SIZE_MINIMIZED as WPARAM {
+                MINIMIZED.with(|m| m.set(true));
+                web_visible(false, false);
+                return 0;
+            }
             VIEW.with(|v| {
                 if let Some(c) = v.borrow().as_ref() {
                     let mut r: RECT = std::mem::zeroed();
@@ -216,13 +318,17 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                     });
                 }
             });
+            let restored = MINIMIZED.with(|m| m.replace(false));
+            if IsWindowVisible(hwnd) != 0 {
+                web_visible(true, restored);
+            }
             0
         }
         _ => DefWindowProcW(hwnd, msg, w, l),
     }
 }
 #[cfg(target_env = "msvc")]
-fn native(url: &str, home: &Path) -> Result<(), Box<dyn std::error::Error>> {
+fn native(url: &str, home: &Path, route: &str) -> Result<(), Box<dyn std::error::Error>> {
     use std::sync::mpsc::channel;
     use webview2_com::{
         CreateCoreWebView2ControllerCompletedHandler,
@@ -255,8 +361,8 @@ fn native(url: &str, home: &Path) -> Result<(), Box<dyn std::error::Error>> {
             WS_OVERLAPPEDWINDOW,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
-            1120,
-            740,
+            theme::WINDOW_CLIENT.0,
+            theme::WINDOW_CLIENT.1,
             null_mut(),
             null_mut(),
             instance,
@@ -266,6 +372,12 @@ fn native(url: &str, home: &Path) -> Result<(), Box<dyn std::error::Error>> {
             return Err(std::io::Error::last_os_error().into());
         }
         WINDOW.with(|w| *w.borrow_mut() = hwnd);
+        // Erst jetzt ist der Bildschirm (und seine DPI) bekannt: 820 × 600 logische Pixel Innenfläche wie Tell macOS
+        let (ow, oh) = outer_size(hwnd, theme::WINDOW_CLIENT);
+        match work_area(hwnd).map(|work| theme::place_window(work, (ow, oh))) {
+            Some(r) => SetWindowPos(hwnd, null_mut(), r.left, r.top, r.width(), r.height(), SWP_NOZORDER | SWP_NOACTIVATE),
+            None => SetWindowPos(hwnd, null_mut(), 0, 0, ow, oh, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE),
+        };
         set_window_icons(hwnd);
         chrome(hwnd, dark);
         let result = (|| -> Result<(), Box<dyn std::error::Error>> {
@@ -307,6 +419,8 @@ fn native(url: &str, home: &Path) -> Result<(), Box<dyn std::error::Error>> {
             let settings = web.Settings()?;
             settings.SetAreDevToolsEnabled(false)?;
             settings.SetAreDefaultContextMenusEnabled(false)?;
+            // Sonst zeigt Edge unten links die Adresse unter dem Mauszeiger, samt Sitzungs-Token
+            settings.SetIsStatusBarEnabled(false)?;
             let allowed = format!("{url}/");
             let mut event = 0i64;
             web.add_NavigationStarting(
@@ -342,7 +456,7 @@ fn native(url: &str, home: &Path) -> Result<(), Box<dyn std::error::Error>> {
                 bottom: r.bottom,
             })?;
             controller.SetIsVisible(true)?;
-            web.Navigate(PCWSTR(wide(&format!("{url}/")).as_ptr()))?;
+            web.Navigate(PCWSTR(wide(&format!("{url}/{route}")).as_ptr()))?;
             VIEW.with(|v| *v.borrow_mut() = Some(controller));
             Ok(())
         })();

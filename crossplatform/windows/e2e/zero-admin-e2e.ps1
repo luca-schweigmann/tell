@@ -20,6 +20,17 @@
   Signatur, `tell history --json` mit Opt-in aus und an sowie Leerlauf-CPU und -RAM. Alle Messwerte stehen in
   e2e-live-report.json. Kein Schritt der Live-Phase sendet Tasten, Klicks oder Einfügen in fremde Apps.
 
+  Schlanke Pakete (Standard, ohne Modell): mit -ModelDir legt der Lauf das Modell so in den Datenordner, wie es der
+  Erststart-Download (src/model_download.rs) ablegt, und prüft die Erkennung von dort. Offline-Pakete (-BundleModel)
+  werden weiter aus dem Paket geprüft.
+
+  Stuck-State und Liveness: über den echten RPC-Server darf nach Diktat und Update-Suche nichts in recording/busy hängen
+  bleiben, jede Statusabfrage antwortet sofort. Auf einem gemeinsamen Desktop startet der Lauf außerdem die echte
+  Tray-App mit einer angefangenen Aufnahme und prüft, dass die Pille nach der Zustellung wieder verschwindet und das
+  Fenster nie hängt.
+
+  -RecordVideo zeichnet den ganzen Lauf mit ffmpeg (gdigrab) als MP4 auf, z. B. für die Video-Abnahme.
+
 .EXAMPLE
   ./zero-admin-e2e.ps1 -SetupExe dist\Tell-win-x64-Setup.exe -PortableZip dist\Tell-win-x64-portable.zip `
       -ModelDir C:\models\parakeet-tdt-0.6b-v3-int8 -UpdateFeed dist-next\updates -UpdateVersion 0.1.1
@@ -43,7 +54,13 @@ param(
     [string] $LiveReportPath,
     # Ordner für die Screenshots der laufenden Oberfläche (Standard: win-e2e-screenshots im eigenen Lauf-Ordner)
     [string] $ScreenshotDir,
-    [switch] $AsCurrentUser
+    [switch] $AsCurrentUser,
+    # Bildschirm des ganzen Laufs als MP4 aufzeichnen (ffmpeg -f gdigrab); Pfad über -VideoPath, sonst im Lauf-Ordner
+    [switch] $RecordVideo,
+    [string] $VideoPath,
+    [string] $FfmpegPath = 'ffmpeg',
+    # Höchstzeit, bis die Pille nach der Zustellung wieder verschwunden sein muss
+    [int] $PillSettleSeconds = 20
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -223,6 +240,94 @@ function Stop-E2ETell {
     }
 }
 
+# Schlanke Pakete bringen kein Modell mit. Legt es in <Datenordner>\models\<Name> ab, genau wie der Erststart-Download
+# (src/model_download.rs) es nach geprüftem SHA-256 tut, samt Markierung .tell-model.json (Manifest der Dateien, an der
+# is_installed eine fertige Installation erkennt); ohne test_wavs. Gibt den Zielordner zurück.
+function Install-ModelLikeFirstRun([string] $DataDir) {
+    Assert ([bool]$ModelDir) 'Install-ModelLikeFirstRun braucht -ModelDir'
+    $name = Split-Path $ModelDir -Leaf
+    $target = Join-Path $DataDir (Join-Path 'models' $name)
+    New-Item -ItemType Directory -Force -Path $target | Out-Null
+    $files = @(Get-ChildItem $ModelDir -File | Where-Object { $_.Name -ne '.tell-model.json' })
+    $files | Copy-Item -Destination $target -Force
+    $manifest = [ordered]@{
+        name  = $name
+        files = @($files | ForEach-Object {
+                [ordered]@{ path = $_.Name; size = [int64]$_.Length; sha256 = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant() }
+            })
+    }
+    # UTF-8 ohne BOM: serde_json liest kein BOM
+    [IO.File]::WriteAllText((Join-Path $target '.tell-model.json'), ($manifest | ConvertTo-Json -Depth 4), (New-Object System.Text.UTF8Encoding $false))
+    if (-not $AsCurrentUser) { icacls $target /grant "${userName}:(OI)(CI)M" /T | Out-Null }
+    Assert (Test-Path (Join-Path $target 'tokens.txt')) "Modell nach $target kopieren fehlgeschlagen"
+    Assert (Test-Path (Join-Path $target '.tell-model.json')) "Markierung .tell-model.json fehlt in $target"
+    $target
+}
+
+# --- Videoaufzeichnung (-RecordVideo): ffmpeg gdigrab, beendet mit „q“, damit die MP4 sauber abgeschlossen wird
+$script:video = $null
+function Start-VideoRecording {
+    $file = if ($VideoPath) { $VideoPath } else { Join-Path $work "zero-admin-e2e-$runId.mp4" }
+    $dir = Split-Path -Parent $file
+    if ($dir) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
+    $ffmpeg = Get-Command $FfmpegPath -ErrorAction SilentlyContinue
+    Assert ($null -ne $ffmpeg) "-RecordVideo braucht ffmpeg ($FfmpegPath nicht gefunden)"
+    $info = New-Object System.Diagnostics.ProcessStartInfo
+    $info.FileName = $ffmpeg.Source
+    $info.Arguments = "-hide_banner -loglevel error -y -f gdigrab -framerate 15 -draw_mouse 1 -i desktop -c:v libx264 -preset ultrafast -pix_fmt yuv420p -movflags +faststart `"$file`""
+    $info.UseShellExecute = $false
+    $info.RedirectStandardInput = $true
+    $info.CreateNoWindow = $true
+    $process = [System.Diagnostics.Process]::Start($info)
+    Start-Sleep -Seconds 2
+    Assert (-not $process.HasExited) "ffmpeg endet sofort (Exit $($process.ExitCode)); gdigrab braucht einen sichtbaren Desktop"
+    $script:video = [pscustomobject]@{ Process = $process; File = $file }
+    Write-Host "Video: $file"
+}
+function Stop-VideoRecording {
+    if (-not $script:video) { return }
+    $process = $script:video.Process
+    # Erst „q“ und Ende der Eingabe: nur so schreibt ffmpeg das moov-Atom und die MP4 ist abspielbar. Hart beendet wird
+    # nur, wenn ffmpeg darauf nicht reagiert; jeder Schritt einzeln, damit ein Fehler beim Schreiben den Rest nicht überspringt.
+    $graceful = $false
+    if (-not $process.HasExited) {
+        try { $process.StandardInput.Write('q'); $process.StandardInput.Flush() } catch { }
+        try { $process.StandardInput.Close() } catch { }
+        $graceful = $process.WaitForExit(30000)
+        if (-not $graceful) { try { $process.Kill() } catch { } ; $null = $process.WaitForExit(5000) }
+    } else { $graceful = $true }
+    $file = $script:video.File
+    $bytes = if (Test-Path $file) { (Get-Item $file).Length } else { 0 }
+    $results.Add([pscustomobject]@{ name = 'video: Aufzeichnung des Laufs'; ok = ($graceful -and $bytes -gt 10000); detail = "$file ($bytes Bytes$(if (-not $graceful) { ', ffmpeg hart beendet: MP4 ohne moov' }))" })
+    Write-Host "Video gespeichert: $file ($bytes Bytes)"
+    $script:video = $null
+}
+
+# --- Fenster der echten Tray-App (Pille), für die Stuck-State-Prüfung
+if (-not ('Tell.Windows' -as [type])) {
+    Add-Type -Namespace Tell -Name Windows -MemberDefinition @'
+private delegate bool EnumProc(System.IntPtr hwnd, System.IntPtr lParam);
+[System.Runtime.InteropServices.DllImport("user32.dll")] private static extern bool EnumWindows(EnumProc callback, System.IntPtr lParam);
+[System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)] private static extern int GetClassNameW(System.IntPtr hwnd, System.Text.StringBuilder name, int max);
+[System.Runtime.InteropServices.DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(System.IntPtr hwnd, out uint pid);
+[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool IsWindowVisible(System.IntPtr hwnd);
+[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool IsHungAppWindow(System.IntPtr hwnd);
+public static System.IntPtr Find(uint processId, string className) {
+    System.IntPtr found = System.IntPtr.Zero;
+    EnumWindows((hwnd, l) => {
+        uint pid;
+        GetWindowThreadProcessId(hwnd, out pid);
+        if (pid != processId) return true;
+        var name = new System.Text.StringBuilder(64);
+        GetClassNameW(hwnd, name, 64);
+        if (name.ToString() == className) { found = hwnd; return false; }
+        return true;
+    }, System.IntPtr.Zero);
+    return found;
+}
+'@
+}
+
 # --- Hilfen der Live-Phase (-ReleaseSetupExe)
 $script:live = [ordered]@{}
 $script:background = New-Object System.Collections.Generic.List[int]   # Hintergrundprozesse dieses Laufs (Probe, Empfänger)
@@ -326,6 +431,30 @@ function Get-ImageStats([string] $Png) {
     } finally { $bmp.Dispose() }
 }
 
+# Wartet, bis die Datei fertig auf der Platte liegt: Größe > 0, seit der letzten Runde gleich, und niemand schreibt noch.
+# Im erhöhten Admin-Kontext endet Edge nach ~0,2 s, das Bild kommt erst Sekunden später: nach dem Ende gelten noch $GraceSec.
+function Wait-FileWritten([string] $File, [scriptblock] $Exited, [int] $TimeoutSec = 90, [int] $GraceSec = 15) {
+    $deadline = (Get-Date).AddSeconds($TimeoutSec)
+    $ended = $false
+    $last = -1
+    while ((Get-Date) -lt $deadline) {
+        if (-not $ended -and (& $Exited)) {
+            $ended = $true
+            $grace = (Get-Date).AddSeconds($GraceSec)
+            if ($grace -lt $deadline) { $deadline = $grace }
+        }
+        $item = Get-Item $File -ErrorAction SilentlyContinue
+        $size = if ($item) { $item.Length } else { 0 }
+        if ($size -gt 0 -and $size -eq $last) {
+            # Öffnen ohne Schreibfreigabe scheitert, solange noch jemand schreibt
+            try { [IO.File]::Open($File, 'Open', 'Read', 'Read').Dispose(); return $true } catch { }
+        }
+        $last = $size
+        Start-Sleep -Milliseconds 250
+    }
+    $false
+}
+
 # Echter Browser (Edge headless) gegen die laufende Oberfläche; Edge steht auf jedem Windows-Runner und jedem Windows 11
 function Save-Screenshot([string] $Url, [string] $File) {
     $edge = @("${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe", "$env:ProgramFiles\Microsoft\Edge\Application\msedge.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
@@ -337,13 +466,7 @@ function Save-Screenshot([string] $Url, [string] $File) {
         '--window-size=1200,820', '--virtual-time-budget=8000', ('--user-data-dir="{0}"' -f $profileDir), ('--screenshot="{0}"' -f $File), $Url)
     $process = Start-Process -FilePath $edge -ArgumentList $edgeArgs -PassThru -WindowStyle Hidden
     $null = $process.Handle
-    $deadline = (Get-Date).AddSeconds(90)
-    while ((Get-Date) -lt $deadline) {
-        if ((Test-Path $File) -and (Get-Item $File).Length -gt 0) { break }
-        if ($process.HasExited -and -not (Test-Path $File)) { break }
-        Start-Sleep -Milliseconds 500
-    }
-    Start-Sleep -Milliseconds 500
+    $null = Wait-FileWritten $File { $process.HasExited }
     # Reste genau dieses Profils beenden, damit der Lauf-Ordner wieder frei wird
     Get-CimInstance Win32_Process -Filter "Name = 'msedge.exe'" -ErrorAction SilentlyContinue |
         Where-Object { $_.CommandLine -and $_.CommandLine.Contains($profileDir) } |
@@ -378,6 +501,7 @@ function Get-HklmSnapshot {
     , @($lines | Sort-Object)
 }
 $hklmBefore = Get-HklmSnapshot
+if ($RecordVideo) { Start-VideoRecording }
 $programFilesBefore = (Get-ChildItem $env:ProgramFiles, ${env:ProgramFiles(x86)} -Directory -Filter 'Tell*' -ErrorAction SilentlyContinue | Measure-Object).Count
 
 try {
@@ -413,11 +537,17 @@ try {
             Assert ($null -ne $source) "keine WAV in $ModelDir\test_wavs"
             $wav = Join-Path $work 'probe.wav'
             Convert-WavTo16k $source.FullName $wav
-            # Das Paket liefert das Modell neben tell.exe mit; doctor findet es dort auch ohne Einstellung.
+            # Offline-Paket: Modell neben tell.exe. Schlankes Paket: Modell im Datenordner wie nach dem Erststart-Download.
+            # doctor findet es an beiden Orten ohne Einstellung.
             $bundled = Join-Path $portable (Join-Path 'current\models' (Split-Path $ModelDir -Leaf))
-            Assert (Test-Path (Join-Path $bundled 'tokens.txt')) "Modell fehlt im Paket ($bundled)"
+            $where = '*\current\models\*'
+            if (-not (Test-Path (Join-Path $bundled 'tokens.txt'))) {
+                Assert (-not (Test-Path (Join-Path $portable 'current\models'))) 'halbes Modell im schlanken Paket'
+                $bundled = Install-ModelLikeFirstRun (Join-Path $portable 'TellData')
+                $where = '*\TellData\models\*'
+            }
             $d = Invoke-TellJson $portableExe @('doctor', '--json')
-            Assert ($d.model.present -and $d.model.dir -like '*\current\models\*') "doctor findet das mitgelieferte Modell nicht: $($d.model | ConvertTo-Json -Compress)"
+            Assert ($d.model.present -and $d.model.dir -like $where) "doctor findet das Modell nicht ($where): $($d.model | ConvertTo-Json -Compress)"
             Invoke-Tell $portableExe @('config', 'set', 'model-dir', $bundled, '--json') | Out-Null
             $t = Invoke-TellJson $portableExe @('transcribe', $wav, '--json')
             Assert ($t.ok -and $t.text.Trim().Length -gt 0) "kein Text: $($t | ConvertTo-Json -Compress)"
@@ -489,13 +619,16 @@ try {
     # --- 3. Update im Benutzerbereich
     if ($UpdateFeed -and $UpdateVersion) {
         Step "update: $UpdateVersion laden und beim nächsten Start einspielen" {
-            $feed = (Resolve-Path $UpdateFeed).Path
-            if (-not $AsCurrentUser) { icacls $feed /grant "${userName}:(OI)(CI)RX" /T | Out-Null }
+            # Kopie im Arbeitsordner: das .nupkg aus dem Bau hat geschützte Rechte, icacls /T erreicht es nicht
+            $feed = Join-Path $work 'feed'
+            Copy-Item $UpdateFeed $feed -Recurse
             # Nur Prüfbauten nehmen eine Quelle an, und nur für genau diesen Aufruf; Release-Fassungen lehnen --feed ab.
             $u = Invoke-TellJson $installedExe @('win-update', '--feed', $feed)
             $locked = ($u.PSObject.Properties.Name -contains 'error') -and $u.error.code -eq 'feed_locked'
             Assert (-not $locked) 'Diese Fassung ist ein Release-Bau und lehnt --feed ab. Für den Update-Schritt Setup und Feed aus einem Prüfbau bauen (--features sherpa,test-update-feed).' 
-            Assert ($u.state -eq 'downloaded' -and $u.version -eq $UpdateVersion) "win-update: $($u | ConvertTo-Json -Compress)"
+            # Ein Prüfbau hängt seinen Hinweis an: „0.6.1 (interner Prüfbau, unsigniert)“
+            $found = ("$(Get-Prop $u 'version')" -split ' ')[0]
+            Assert ((Get-Prop $u 'state') -eq 'downloaded' -and $found -eq $UpdateVersion) "win-update: $($u | ConvertTo-Json -Compress)"
             # Der nächste Start spielt das Paket ein und startet neu; während Update.exe tauscht, liefert tell.exe ggf. leer.
             $deadline = (Get-Date).AddSeconds(120)
             $package = ''
@@ -568,6 +701,16 @@ try {
                 (Get-Check $s 'package').detail
             }
 
+            if ($ModelDir) {
+                Step 'live: Sprachmodell bereitstellen (Offline-Paket: im Paket; schlank: wie nach dem Erststart-Download)' {
+                    $inPackage = Join-Path $localAppData (Join-Path 'Tell\current\models' (Split-Path $ModelDir -Leaf))
+                    if (Test-Path (Join-Path $inPackage 'tokens.txt')) { return "im Paket: $inPackage" }
+                    $null = Invoke-TellJson $installedExe @('status', '--json')   # legt den Datenordner an
+                    $target = Install-ModelLikeFirstRun $tellHome
+                    $script:live['model_source'] = 'first-run-layout'
+                    "schlankes Paket, Modell in $target"
+                }
+            }
             Step "live: win-update gegen den echten Feed $liveFeed (WinHTTP, Windows-Zertifikatsspeicher, Weiterleitungen)" {
                 $sw = [System.Diagnostics.Stopwatch]::StartNew()
                 $r = Invoke-Tell $installedExe @('win-update') @{} 1200
@@ -709,10 +852,10 @@ try {
                 $out = if (Test-Path $probeOut) { Get-Content $probeOut -Raw } else { '' }
                 Assert (Test-Path $portFile) "win-rpc-probe schreibt keine Portdatei. Ausgabe: $out"
                 $info = Get-Content $portFile -Raw | ConvertFrom-Json
-                $root = Invoke-Rpc $info.url 'GET' '/'
+                $root = Invoke-Rpc $info.url 'GET' $info.uiPath
                 $token = if ($root.Text -match 'name="tell-token" content="([0-9a-f]{64})"') { $Matches[1] } else { '' }
-                Assert ($token.Length -eq 64) 'GET / liefert kein Sitzungs-Token'
-                $script:probe = [pscustomobject]@{ Url = $info.url; ProcessId = [int]$info.pid; Token = $token }
+                Assert ($token.Length -eq 64) 'Sitzungs-Token fehlt im Fenster'
+                $script:probe = [pscustomobject]@{ Url = $info.url; UiPath = $info.uiPath; ProcessId = [int]$info.pid; Token = $token }
                 $started = Get-Date
                 $deadline = $started.AddSeconds(240)
                 $loaded = $false
@@ -729,7 +872,7 @@ try {
             Step 'live: RPC GET / (Oberfläche), Token-Schutz und Origin-Sperre' {
                 Assert ($null -ne $script:probe) 'Probe läuft nicht'
                 $url = $script:probe.Url; $token = $script:probe.Token
-                $root = Invoke-Rpc $url 'GET' '/'
+                $root = Invoke-Rpc $url 'GET' $script:probe.UiPath
                 Assert ($root.Status -eq 200 -and $root.ContentType -like 'text/html*' -and $root.Text.Length -gt 50000) "GET /: HTTP $($root.Status) $($root.ContentType) $($root.Text.Length) Bytes"
                 Assert ($root.Text -notmatch '__TELL_TOKEN__') 'Platzhalter für das Token blieb im HTML stehen'
                 $none = Invoke-Rpc $url 'GET' '/api/status'
@@ -787,6 +930,30 @@ try {
                 }
                 "POST $($post.Ms) ms, mic-level $($mic.Ms) ms (HTTP $($mic.Status)), status $($stat.Ms) ms ($during), Ende $($final.state) nach $seconds s"
             }
+            Step 'live: Liveness und kein hängender Zustand (20 Statusabfragen, nichts bleibt in recording/busy)' {
+                Assert ($null -ne $script:probe) 'Probe läuft nicht'
+                $url = $script:probe.Url; $token = $script:probe.Token
+                $times = New-Object System.Collections.Generic.List[double]
+                $last = $null
+                for ($i = 0; $i -lt 20; $i++) {
+                    $st = Invoke-Rpc $url 'GET' '/api/status' $token
+                    Assert ($st.Status -eq 200) "GET /api/status #${i}: HTTP $($st.Status)"
+                    $times.Add($st.Ms)
+                    $last = $st.Json
+                    Start-Sleep -Milliseconds 400
+                }
+                $max = ($times | Measure-Object -Maximum).Maximum
+                Assert ($max -lt 1000) "GET /api/status brauchte bis zu $max ms"
+                foreach ($flag in 'recording', 'busy', 'meetingActive') {
+                    Assert ((Get-Prop $last $flag) -ne $true) "$flag hängt auf true: $($last | ConvertTo-Json -Compress -Depth 3)"
+                }
+                $pending = Get-Prop $last 'pending'
+                Assert ($null -eq $pending -or $pending -eq 0) "offene Diktate bleiben liegen: pending=$pending"
+                $updateState = Get-Prop (Get-Prop $last 'update') 'state'
+                Assert (@('checking', 'downloading') -notcontains $updateState) "Update-Zustand hängt in $updateState"
+                $script:live['liveness'] = [ordered]@{ status_calls = $times.Count; max_ms = $max; recording = (Get-Prop $last 'recording'); busy = (Get-Prop $last 'busy'); pending = $pending; update_state = $updateState }
+                "20 Abfragen, max $max ms, recording/busy/meetingActive aus, pending $pending, Update $updateState"
+            }
             if ($script:dictation) {
                 Step 'live: RPC GET /api/history zeigt das echte Diktat' {
                     $h = Invoke-Rpc $script:probe.Url 'GET' '/api/history' $script:probe.Token
@@ -809,7 +976,7 @@ try {
                     Assert ($set.Status -eq 200 -and (Get-Prop $set.Json 'theme') -eq $theme) "Theme $theme nicht gesetzt: HTTP $($set.Status) $($set.Text)"
                     foreach ($page in 'einstellungen', 'verlauf') {
                         $file = Join-Path $dir ("tell-windows-{0}-{1}.png" -f $page, $theme)
-                        Save-Screenshot "$url/#/$page" $file
+                        Save-Screenshot "$url$($script:probe.UiPath)#/$page" $file
                         $stats = Get-ImageStats $file
                         Assert ($stats.Width -ge 1000 -and $stats.Height -ge 700) "$file ist nur $($stats.Width)x$($stats.Height)"
                         Assert ($stats.StdDev -gt 4) "$file ist eine einfarbige Fläche (Streuung $($stats.StdDev))"
@@ -823,6 +990,67 @@ try {
                 }
                 $script:live['screenshots'] = $shots.ToArray()
                 "$($shots.Count) Screenshots in $dir"
+            }
+            if ($ModelDir) {
+                Step 'live: Stuck-State der echten Tray-App (angefangene Aufnahme wird zugestellt, Pille verschwindet, Fenster hängt nie)' {
+                    Stop-Background   # Probe beenden: jetzt läuft die echte App mit Pille und Tray
+                    Stop-E2ETell
+                    $source = Get-ChildItem (Join-Path $ModelDir 'test_wavs') -Filter '*.wav' | Select-Object -First 1
+                    Assert ($null -ne $source) "keine WAV in $ModelDir\test_wavs"
+                    $recordings = Join-Path $tellHome 'data\recordings'
+                    New-Item -ItemType Directory -Force $recordings | Out-Null
+                    # Wie nach einem Absturz mitten im Diktat: der nächste Start rettet und erkennt die Aufnahme, ohne einzufügen
+                    $id = 'rec-{0}-{1}' -f (Get-Date).ToUniversalTime().ToString('yyyyMMdd-HHmmss'), [guid]::NewGuid().ToString('N').Substring(0, 8)
+                    Convert-WavTo16k $source.FullName (Join-Path $recordings "$id.wav.part")
+                    $txt = Join-Path $recordings "$id.txt"
+                    $before = Get-Date
+                    $params = New-TellLaunch $installedExe @() @{} (Join-Path $work 'tray-out.txt')
+                    $wrapper = Start-Process @params
+                    $script:background.Add($wrapper.Id)
+                    $tray = $null
+                    $deadline = (Get-Date).AddSeconds(30)
+                    while (-not $tray -and (Get-Date) -lt $deadline) {
+                        Start-Sleep -Milliseconds 300
+                        $tray = Get-CimInstance Win32_Process -Filter "Name = 'tell.exe'" -ErrorAction SilentlyContinue |
+                            Where-Object { $_.ExecutablePath -eq $installedExe -and $_.CreationDate -ge $before.AddSeconds(-2) } | Select-Object -First 1
+                    }
+                    Assert ($null -ne $tray) 'Tray-App startet nicht'
+                    $pid_ = [uint32]$tray.ProcessId
+                    $pill = [IntPtr]::Zero
+                    $deadline = (Get-Date).AddSeconds(30)
+                    while ($pill -eq [IntPtr]::Zero -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 200; $pill = [Tell.Windows]::Find($pid_, 'TellPill') }
+                    if ($pill -eq [IntPtr]::Zero) {
+                        Assert (-not $AsCurrentUser) 'Pillenfenster (TellPill) der Tray-App nicht gefunden'
+                        $script:live['pill'] = [ordered]@{ skipped = 'Pillenfenster des Testbenutzers liegt auf einem anderen Desktop' }
+                        return 'übersprungen: Fenster des Testbenutzers liegen auf einem anderen Desktop (mit -AsCurrentUser prüfen)'
+                    }
+                    # Zeitleiste: sichtbar/unsichtbar alle 100 ms, hängend nie; Zustellung = .txt der geretteten Aufnahme
+                    $timeline = New-Object System.Collections.Generic.List[string]
+                    $shown = $false; $hung = 0; $delivered = $null; $hiddenSince = $null
+                    $deadline = (Get-Date).AddSeconds(240)
+                    while ((Get-Date) -lt $deadline) {
+                        $visible = [Tell.Windows]::IsWindowVisible($pill)
+                        if ([Tell.Windows]::IsHungAppWindow($pill)) { $hung++ }
+                        if (-not $delivered -and (Test-Path $txt)) { $delivered = Get-Date; $timeline.Add('zugestellt') }
+                        # Unsichtbar zählt erst ab der Zustellung: eine Pause davor ist kein Verschwinden nach der Zustellung
+                        if ($visible) { $shown = $true; $hiddenSince = $null } elseif ($delivered -and -not $hiddenSince) { $hiddenSince = Get-Date }
+                        $last = if ($timeline.Count) { $timeline[$timeline.Count - 1] } else { '' }
+                        $now = if ($visible) { 'sichtbar' } else { 'unsichtbar' }
+                        if ($last -ne $now) { $timeline.Add($now) }
+                        # Fertig: zugestellt, danach die Ruhe abgewartet und mindestens 5 s ohne Pille
+                        if ($delivered -and $hiddenSince -and ((Get-Date) - $hiddenSince).TotalSeconds -ge 5) { break }
+                        if ($delivered -and ((Get-Date) - $delivered).TotalSeconds -gt $PillSettleSeconds + 5) { break }
+                        Start-Sleep -Milliseconds 100
+                    }
+                    $settle = if ($delivered -and $hiddenSince) { [math]::Round(($hiddenSince - $delivered).TotalSeconds, 1) } else { $null }
+                    $script:live['pill'] = [ordered]@{ shown = $shown; delivered = [bool]$delivered; hidden_after_delivery_s = $settle; hung_samples = $hung; timeline = $timeline.ToArray() }
+                    Assert ([bool]$delivered) "angefangene Aufnahme $id wurde nicht zugestellt ($txt fehlt)"
+                    Assert ($hung -eq 0) "Pillenfenster hing $hung Mal (IsHungAppWindow)"
+                    Assert ($null -ne $hiddenSince -and -not [Tell.Windows]::IsWindowVisible($pill)) "Pille bleibt nach der Zustellung stehen (Zeitleiste: $($timeline -join ' > '))"
+                    Assert ($settle -le $PillSettleSeconds) "Pille verschwand erst $settle s nach der Zustellung (erlaubt $PillSettleSeconds s)"
+                    Assert ([bool](Get-Process -Id $pid_ -ErrorAction SilentlyContinue)) 'Tray-App ist während der Prüfung abgestürzt'
+                    "Zeitleiste: $($timeline -join ' > '); Pille weg $settle s nach Zustellung, 0 hängende Proben"
+                }
             }
         } finally {
             Stop-Background
@@ -840,8 +1068,11 @@ try {
         }
     }
 } finally {
-    Stop-Background
-    Stop-E2ETell
+    # Das Video wird auch beendet, wenn das Aufräumen davor scheitert
+    try {
+        Stop-Background
+        Stop-E2ETell
+    } finally { Stop-VideoRecording }
     if ($ReleaseSetupExe) {
         # Der Bericht entsteht auch, wenn die Live-Phase mittendrin abbricht: gemessen ist, was bis dahin lief
         try {

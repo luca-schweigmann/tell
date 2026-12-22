@@ -62,7 +62,7 @@ final class AppState: ObservableObject {
 
     static func percent(_ p: Double) -> String { "\(Int((max(0, min(1, p)) * 100).rounded(.down))) %" }
 
-    let settings = Settings.shared
+    let settings: Settings
     /// vom AppController gesetzt; in Selftest und Renderern nil
     var updater: AppUpdater?
     var onShowPermissions: () -> Void = {}
@@ -98,8 +98,13 @@ final class AppState: ObservableObject {
         set { open(newValue) }
     }
     /// Einstellungsfenster: gewählter Reiter (gemerkt in `settings.settingsTab`, anfangs „Allgemein“)
-    @Published var settingsTab: SettingsTab = SettingsTab(stored: Settings.shared.settingsTab) {
-        didSet { if persistsSettingsTab, settings.settingsTab != settingsTab.rawValue { settings.settingsTab = settingsTab.rawValue } }
+    let settingsSurface = SettingsSurface()
+    var settingsTab: SettingsTab {
+        get { settingsSurface.tab }
+        set {
+            settingsSurface.tab = newValue
+            if persistsSettingsTab, settings.settingsTab != newValue.rawValue { settings.settingsTab = newValue.rawValue }
+        }
     }
     /// Render und Selftest: Reiterwahl nie in die echten Einstellungen schreiben
     var persistsSettingsTab = true
@@ -114,6 +119,16 @@ final class AppState: ObservableObject {
     func openDeviceSync() {
         deviceSyncPresented = true
         open(.settingsTab(.general))
+    }
+
+    func bindRescue(_ buffer: RescueBuffer, onDiscard: @escaping (UUID) -> Void = { _ in }) {
+        buffer.onChange = { [weak self, weak buffer] in
+            if let buffer { self?.updateRescue(from: buffer) }
+        }
+        onRescueDiscard = { [weak buffer] id in
+            if buffer?.discardCard(id: id) == true { onDiscard(id) }
+        }
+        updateRescue(from: buffer)
     }
 
     /// Verlauf mit dem jüngsten Eintrag im RescueBuffer versorgen (nur im RAM, nie Datei oder Defaults).
@@ -138,6 +153,7 @@ final class AppState: ObservableObject {
     @Published var rescueItem: RescueBuffer.Item?
     /// Karte im Verlauf: Einfügen bzw. Kopieren über den AppController
     var onRescueInsert: (UUID) -> Void = { _ in }
+    var onRescueDiscard: (UUID) -> Void = { _ in }
     var onRescueCopy: (UUID) -> Void = { _ in }
     /// Verlauf: Eintrag, zu dem die Suche gesprungen ist (kurz hervorgehoben)
     @Published var historyHighlight: Int?
@@ -150,13 +166,45 @@ final class AppState: ObservableObject {
     /// D-011: Name des zuletzt aktiven Coding-Agents (nil = noch keiner seit dem Start)
     @Published var lastCodingAgent: String?
 
-    init() {
+    init(settings: Settings = .shared, deviceSync: DeviceSync? = nil) {
+        self.settings = settings
+        settingsSurface.tab = SettingsTab(stored: settings.settingsTab)
+        self.deviceSync = deviceSync ?? DeviceSync(settings: settings)
         search.state = self
     }
     /// Live-Pegel für den Mikrofon-Test (eigenes Objekt: schnelle Updates zeichnen nicht das ganze Fenster neu)
     let micMeter = MicMeter()
     let firstSentence = FirstSentence()
     var onMicTest: () -> Void = {}
+    var onStopMicTest: () -> Void = {}
+
+    func dismissMicTest() {
+        guard settingsSurface.testsMic else { return }
+        settingsSurface.testsMic = false
+        if micMeter.testing { onStopMicTest() }
+    }
+
+    // Eine bereits eingereihte Taste kann nach Abbruch oder Neustart noch eintreffen.
+    func recordSettingsTrigger(_ receive: @escaping (Trigger) -> Void) -> UUID {
+        let attempt = UUID()
+        settingsSurface.recordingTrigger = attempt
+        onRecordTrigger { [weak self] trigger in
+            guard let self, self.settingsSurface.recordingTrigger == attempt else { return }
+            self.settingsSurface.recordingTrigger = nil
+            receive(trigger)
+        }
+        return attempt
+    }
+
+    func resetSettingsPage(closing: Bool = false) {
+        settingsSurface.topic = nil
+        dismissMicTest()
+        if closing || settingsSurface.recordingTrigger != nil {
+            settingsSurface.recordingTrigger = nil
+            onRecordTrigger(nil)
+        }
+    }
+
     /// Onboarding: Sprachmodell jetzt vorbereiten (still im Hintergrund, mehrfach aufrufbar)
     var onWarmModel: () -> Void = {}
     /// Onboarding: Bedienungshilfen wurden gerade erkannt (Event-Tap sofort aktivieren, statt auf den 1-s-Takt zu warten)
@@ -175,7 +223,7 @@ final class AppState: ObservableObject {
     /// Offscreen-Render: Oberfläche wie auf einem Mac mit/ohne T3 Code (nil = echte Prüfung)
     var previewT3Installed: Bool?
     /// Offscreen-Render: fester Stand der Bildschirmaufnahme (nil = echte Prüfung)
-    var previewScreenCapture: ScreenCaptureStatus?
+    @Published var previewScreenCapture: ScreenCaptureStatus?
     /// Offscreen-Render: Zustand der tell-CLI-Zeile fest statt aus `~/.local/bin`
     var previewCLIState: CLIInstaller.State?
     /// T3-spezifische Oberfläche nur, wenn T3 Code wirklich installiert ist
@@ -233,7 +281,7 @@ final class AppState: ObservableObject {
     /// Termin-Hinweis aus dem lokalen Kalender (nur nach Freigabe, startet nie eine Aufnahme)
     lazy var calendar = LocalCalendarMonitor(meetings: meetings)
     /// Geräte-Sync für Wörterbuch, Snippets und Standard-Meetings (opt-in, Standard aus, E2EE über TellSync)
-    let deviceSync = DeviceSync()
+    let deviceSync: DeviceSync
 
     /// vom AppController gesetzt: Vokabel-Modell laden (1-Klick-Button), Glossar hat sich geändert (Cache + Boosting neu)
     var onDownloadCtcModel: () -> Void = {}

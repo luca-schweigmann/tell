@@ -434,11 +434,11 @@ struct ContentView: View {
         let clock = AppRecordingClockLabel(dictation: dictation, font: .title2.weight(.medium))
             .accessibilityLabel("Recording")
             .accessibilityValue(HexTheme.formatClock(TimeInterval(dictation.recordingWholeSeconds)))
-        let cancel = Button {
+        let cancel = CancelDictationButton(confirmation: dictation.cancelConfirmation) {
             withAnimation(HexMotion.stageAnimation(reduceMotion: reduceMotion)) {
-                dictation.cancelCurrentJob()
+                dictation.cancelTapped()
             }
-        } label: {
+        } icon: {
             Image(systemName: "xmark")
                 .font(.body.weight(.semibold))
                 .foregroundStyle(HexTheme.textBase)
@@ -446,8 +446,6 @@ struct ContentView: View {
                 .background(TellTheme.surfaceMuted, in: Circle())
                 .contentShape(Circle())
         }
-        .buttonStyle(.plain)
-        .accessibilityLabel("Cancel")
         let done = Button {
             withAnimation(HexMotion.stageAnimation(reduceMotion: reduceMotion)) {
                 dictation.finishRecording()

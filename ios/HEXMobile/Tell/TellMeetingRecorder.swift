@@ -727,6 +727,12 @@ final class TellMeetingRecorder {
                     existing.isPartial = true
                 }
                 if existing.markers.isEmpty, let markers = m.markers { existing.markers = markers }
+                if existing.calendarEventId == nil {
+                    existing.calendarEventId = m.calendarEventID
+                    existing.calendarEventTitle = m.calendarEventTitle
+                    existing.recurringSeriesId = m.recurringSeriesId
+                    existing.attendees = m.attendees
+                }
                 if existing.people.isEmpty, let people = m.people { existing.people = people }
                 companion.addMeeting(existing)
             } else {
@@ -747,6 +753,10 @@ final class TellMeetingRecorder {
                     title: title,
                     start: m.startedAt,
                     duration: max(1, folder.durationSeconds),
+                    attendees: m.attendees,
+                    calendarEventTitle: m.calendarEventTitle,
+                    recurringSeriesId: m.recurringSeriesId,
+                    calendarEventId: m.calendarEventID,
                     people: m.people ?? [],
                     isLocalOnly: m.isLocalOnly,
                     localLabel: m.isLocalOnly ? m.localLabel : nil,
@@ -897,6 +907,7 @@ final class TellMeetingRecorder {
         }
         lastError = nil
 
+        if MobileSharing.read(companion.agents.file).locked { isLocalOnly = true }
         let startedAt = now()
         let meetingID = "m-\(UUID().uuidString.prefix(8).lowercased())"
         let folderName = Self.makeFolderName(meetingID: meetingID, date: startedAt)
@@ -911,6 +922,9 @@ final class TellMeetingRecorder {
             sampleRate: ringBuffer.sampleRate,
             includedPreRollSeconds: 0,
             title: event?.title,
+            attendees: event?.attendees,
+            calendarEventTitle: event?.title,
+            recurringSeriesId: event?.recurringSeriesId,
             people: event?.people,
             calendarEventID: event?.id,
             markers: []
@@ -1080,7 +1094,7 @@ final class TellMeetingRecorder {
         }
 
         // A `Lokal` lock that could not be written yet still makes this meeting `Lokal` (fail closed).
-        let savedIsLocal = isLocalOnly || pendingLocalLock != nil
+        let savedIsLocal = isLocalOnly || pendingLocalLock != nil || MobileSharing.read(companion.agents.file).locked
         let stopped = StoppedMeeting(
             meetingID: meetingID,
             startedAt: startedAt,
@@ -1239,6 +1253,10 @@ final class TellMeetingRecorder {
                     ?? Self.defaultMeetingTitle(at: stopped.startedAt, isLocalOnly: stopped.isLocalOnly, localLabel: stopped.localLabel),
                 start: stopped.startedAt,
                 duration: totalDuration,
+                attendees: stopped.prefill?.attendees,
+                calendarEventTitle: stopped.prefill?.title,
+                recurringSeriesId: stopped.prefill?.recurringSeriesId,
+                calendarEventId: stopped.prefill?.id,
                 people: stopped.prefill?.people ?? [],
                 isLocalOnly: stopped.isLocalOnly,
                 localLabel: stopped.localLabel,
@@ -1627,6 +1645,9 @@ final class TellMeetingRecorder {
         do {
             try spool.updateManifest { manifest in
                 manifest.title = event?.title
+                manifest.attendees = event?.attendees
+                manifest.calendarEventTitle = event?.title
+                manifest.recurringSeriesId = event?.recurringSeriesId
                 manifest.people = event?.people
                 manifest.calendarEventID = event?.id
                 manifest.markers = markers

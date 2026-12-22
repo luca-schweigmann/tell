@@ -83,6 +83,7 @@ enum DS {
                                          startPoint: .top, endPoint: .bottom)
     static let pillHeight: CGFloat = 32
     static let pillPadding: CGFloat = 11
+    static let pillPromptInset: CGFloat = 12
     static let pillSpacing: CGFloat = 8
     static let pillFont = Typo.pillLabel
 
@@ -100,6 +101,7 @@ enum DS {
         static let listTop: CGFloat = 2
         static let listBottom: CGFloat = 24
         static let iconTop: CGFloat = 1
+        static let waveformCornerRadius: CGFloat = 1
         static let editorInset: CGFloat = 26
         static func initial(_ size: CGFloat) -> Font { .system(size: size * 0.58, weight: .semibold) }
         static func waveform(_ size: CGFloat) -> Font { .system(size: size * 0.54, weight: .medium) }
@@ -720,6 +722,13 @@ extension DS {
         static let fieldGap: CGFloat = 8
         static let fieldHeight: CGFloat = 28
         static let fieldRadius: CGFloat = 6
+    }
+
+    /// Abstände für Agent-Notizen und Ordner/Tags-Popover im Meeting-Dokument.
+    enum MeetingDetail {
+        static let noteGap: CGFloat = 14
+        static let fieldGap: CGFloat = 10
+        static let popoverPadding: CGFloat = 16
     }
 
     /// Gemeinsamer Rahmen aller Einstellungs-Sheets: Kopf mit „Fertig“, Inhalt wächst bis zur Obergrenze, dann scrollt er

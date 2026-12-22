@@ -6,6 +6,9 @@
 //! Kein Diktat geht verloren: das Mikrofon läuft parallel als `.partial/audio.wav` auf die Platte, bevor es in den Encoder
 //! geht. Scheitert der Encoder oder stürzt Tell ab, bleibt das Audio liegen; `ClipStore::recover_partials` holt es zurück.
 //!
+//! Dazu die Video-Taste und `tell://video` ([`spawn_trigger`]) und der Export mit Zuschnitt ([`export`], Media-Foundation-
+//! Remux ohne neues Kodieren).
+//!
 //! Außerdem der WinHTTP-Weg für `clip_share` (nur HTTPS, keine Weiterleitungen, keine Cookies, Video als Datei-Stream).
 use crate::clip_share::{HttpBody, HttpRequest, HttpResponse, HttpTransport};
 use crate::clip_studio::{self, ClickEvent, StudioRenderer, WebcamFrame};
@@ -57,6 +60,8 @@ const MF_VERSION: u32 = (MF_SDK_VERSION << 16) | MF_API_VERSION;
 pub enum CaptureMode {
     Screen,
     Window,
+    /// Bildschirmbereich in virtuellen Desktop-Koordinaten
+    Region { x: i32, y: i32, w: i32, h: i32 },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,7 +75,11 @@ pub struct VideoClipOptions {
 impl VideoClipOptions {
     pub fn from_request(r: &VideoRecordRequest) -> Self {
         Self {
-            mode: if r.mode == "window" { CaptureMode::Window } else { CaptureMode::Screen },
+            mode: match (r.mode.as_str(), r.region) {
+                ("window", _) => CaptureMode::Window,
+                ("region", Some((x, y, w, h))) => CaptureMode::Region { x, y, w, h },
+                _ => CaptureMode::Screen,
+            },
             studio_style: r.studio_style,
             camera: r.camera,
             mic: r.mic,
@@ -280,6 +289,9 @@ impl Source {
                     }
                     let r = window_rect(hwnd).ok_or("Fenstergröße unbekannt")?;
                     (hwnd, r, window_title(hwnd))
+                }
+                CaptureMode::Region { x, y, w, h } => {
+                    (null_mut(), RECT { left: x, top: y, right: x.saturating_add(w), bottom: y.saturating_add(h) }, "Bereich".to_string())
                 }
             };
             let w = (rect.right - rect.left).max(0) as u32 & !1;
@@ -1248,4 +1260,206 @@ pub use winhttp::WinHttpTransport;
 /// Für `WinClipRuntime::share_transport`
 pub fn transport() -> Arc<dyn HttpTransport> {
     Arc::new(WinHttpTransport)
+}
+
+// ============================================================================
+// Export mit Zuschnitt (Remux: Samples werden nur umkopiert, nicht neu kodiert)
+// ============================================================================
+
+/// Video nach `dst`. Ohne Zuschnitt eine Kopie; mit Zuschnitt ab dem Schlüsselbild vor `start` bis `end` (Sekunden),
+/// Zeitstempel auf 0 verschoben. Scheitert es, bleibt keine halbe Datei liegen.
+pub fn export(src: &Path, dst: &Path, trim: Option<(f64, f64)>) -> Result<(), String> {
+    let Some((start, end)) = trim else {
+        return fs::copy(src, dst).map(|_| ()).map_err(|e| e.to_string());
+    };
+    if !(start.is_finite() && end.is_finite() && start >= 0.0 && end > start) {
+        return Err("Ende liegt vor dem Anfang.".into());
+    }
+    let _com = Com::mta();
+    let _mf = MfSession::start()?;
+    // SAFETY: COM und MF laufen in diesem Thread; Reader und Writer leben nur in `remux`.
+    let result = unsafe { remux(src, dst, (start * 1e7) as i64, (end * 1e7) as i64) };
+    if result.is_err() {
+        let _ = fs::remove_file(dst);
+    }
+    result
+}
+
+unsafe fn remux(src: &Path, dst: &Path, start: i64, end: i64) -> Result<(), String> {
+    let reader = MFCreateSourceReaderFromURL(&HSTRING::from(src.as_os_str()), None).map_err(err)?;
+    let mut attrs = None;
+    MFCreateAttributes(&mut attrs, 1).map_err(err)?;
+    let attrs = attrs.ok_or("MF-Attribute fehlen")?;
+    attrs.SetGUID(&MF_TRANSCODE_CONTAINERTYPE, &MFTranscodeContainerType_MPEG4).map_err(err)?;
+    let writer = MFCreateSinkWriterFromURL(&HSTRING::from(dst.as_os_str()), None, &attrs).map_err(err)?;
+    // Spuren 1:1 übernehmen (H.264 und AAC, wie aufgenommen)
+    // (Spur im Reader, Spur im Writer, ist Video)
+    let mut streams: Vec<(u32, u32, bool)> = Vec::new();
+    for i in 0..8u32 {
+        let Ok(native) = reader.GetNativeMediaType(i, 0) else { break };
+        let is_video = native.GetMajorType().is_ok_and(|t| t == MFMediaType_Video);
+        reader.SetStreamSelection(i, true).map_err(err)?;
+        reader.SetCurrentMediaType(i, None, &native).map_err(err)?;
+        let out = writer.AddStream(&native).map_err(err)?;
+        writer.SetInputMediaType(out, &native, None).map_err(err)?;
+        streams.push((i, out, is_video));
+    }
+    if streams.is_empty() {
+        return Err("Video hat keine Spuren.".into());
+    }
+    let position = windows::Win32::System::Com::StructuredStorage::PROPVARIANT::from(start);
+    reader.SetCurrentPosition(&windows::core::GUID::zeroed(), &position).map_err(err)?;
+    writer.BeginWriting().map_err(err)?;
+    let mut done = vec![false; streams.len()];
+    let has_video = streams.iter().any(|s| s.2);
+    let mut clock = crate::clips::TrimClock::default();
+    let mut written = 0u64;
+    for _ in 0..50_000_000u64 {
+        if done.iter().all(|d| *d) {
+            break;
+        }
+        let (mut index, mut flags, mut ts) = (0u32, 0u32, 0i64);
+        let mut sample = None;
+        reader
+            .ReadSample(MF_SOURCE_READER_ANY_STREAM.0 as u32, 0, Some(&mut index), Some(&mut flags), Some(&mut ts), Some(&mut sample))
+            .map_err(err)?;
+        let Some(slot) = streams.iter().position(|(i, _, _)| *i == index) else { continue };
+        if flags & MF_SOURCE_READERF_ERROR.0 as u32 != 0 {
+            return Err("Video lässt sich nicht lesen.".into());
+        }
+        if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
+            done[slot] = true;
+            continue;
+        }
+        let Some(sample) = sample else { continue };
+        if ts >= end {
+            done[slot] = true;
+            let _ = reader.SetStreamSelection(index, false);
+            continue;
+        }
+        let Some(at) = clock.place(ts, streams[slot].2, has_video) else { continue };
+        sample.SetSampleTime(at).map_err(err)?;
+        writer.WriteSample(streams[slot].1, &sample).map_err(err)?;
+        written += 1;
+    }
+    if written == 0 {
+        return Err("Im gewählten Abschnitt ist nichts zu sehen.".into());
+    }
+    writer.Finalize().map_err(err)
+}
+
+// ============================================================================
+// Video-Taste und `tell://video`
+// ============================================================================
+
+/// Thread mit eigener Nachrichtenschleife: registriert die Video-Taste aus `appshot.json` (Änderungen werden
+/// übernommen), schaut zweimal je Sekunde nach der `tell://video`-Marke und meldet `tell://` einmal für diesen Nutzer an.
+pub fn spawn_trigger(home: std::path::PathBuf) {
+    let _ = std::thread::Builder::new().name("tell-video-key".into()).spawn(move || trigger_loop(&home));
+}
+
+/// Videoaufnahme starten oder stoppen (Video-Taste, `tell://video`, Tray „Video aufnehmen“); Rückmeldung in der Pille
+pub fn toggle() {
+    use crate::extensions::VideoToggle;
+    match crate::extensions::toggle_video() {
+        Ok(VideoToggle::Started) => super::ui::notify("Videoaufnahme läuft. Gleiche Taste beendet sie.", false),
+        Ok(VideoToggle::Stopped { title, warning }) => {
+            super::ui::delivered("Video gesichert");
+            if let Some(w) = warning {
+                super::ui::warn(&w, false);
+            } else {
+                super::ui::notify(&format!("„{title}“ liegt unter Videos."), false);
+            }
+        }
+        Err(e) => super::ui::warn(&e, false),
+    }
+}
+
+fn trigger_loop(home: &Path) {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey, MOD_NOREPEAT};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetMessageW, KillTimer, SetTimer, MSG, WM_HOTKEY, WM_TIMER};
+    // Eigene Kennung neben Strg+Alt+V (`0x7E11` im Einfüge-Thread)
+    const HOTKEY_ID: i32 = 0x7E12;
+    register_protocol();
+    let request = crate::clips::video_request_path(home);
+    let mut registered: Option<String> = None;
+    // SAFETY: Thread-Timer und Hotkey gehören diesem Thread (Fenster NULL) und werden am Ende freigegeben.
+    unsafe {
+        let timer = SetTimer(null_mut(), 0, 500, None);
+        let mut msg: MSG = std::mem::zeroed();
+        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            match msg.message {
+                WM_HOTKEY if msg.wParam == HOTKEY_ID as usize => toggle(),
+                WM_TIMER => {
+                    let key = crate::appshot::Settings::load(home).normalized().video_key;
+                    if registered.as_deref() != Some(key.as_str()) {
+                        if registered.take().is_some() {
+                            UnregisterHotKey(null_mut(), HOTKEY_ID);
+                        }
+                        let parts = tell_core::platform::Chord::parse(&key)
+                            .ok()
+                            .and_then(|c| tell_core::platform::windows::chord_vks(&c))
+                            .and_then(|vks| crate::clips::hotkey_parts(&vks));
+                        match parts {
+                            Some((mods, vk)) if RegisterHotKey(null_mut(), HOTKEY_ID, mods | MOD_NOREPEAT, vk) != 0 => {
+                                registered = Some(key);
+                            }
+                            Some(_) => {
+                                super::ui::warn("Die Video-Taste ist schon von einer anderen App belegt.", false);
+                                registered = Some(key);
+                            }
+                            None => registered = Some(key),
+                        }
+                    }
+                    if fs::remove_file(&request).is_ok() {
+                        toggle();
+                    }
+                }
+                _ => {}
+            }
+        }
+        KillTimer(null_mut(), timer);
+        if registered.is_some() {
+            UnregisterHotKey(null_mut(), HOTKEY_ID);
+        }
+    }
+}
+
+/// `tell://` unter `HKCU\Software\Classes\tell` auf diese EXE zeigen lassen (nur wenn es fehlt oder auf eine
+/// andere, nicht mehr vorhandene Datei zeigt)
+fn register_protocol() {
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegCreateKeyExW, RegGetValueW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE,
+        REG_SZ, RRF_RT_REG_SZ,
+    };
+    let Ok(exe) = std::env::current_exe() else { return };
+    let command = format!("\"{}\" \"%1\"", exe.display());
+    let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+    // SAFETY: nur eigene Schlüssel unter HKCU; jeder geöffnete Schlüssel wird geschlossen.
+    unsafe {
+        let mut buf = [0u16; 1024];
+        let mut len = (buf.len() * 2) as u32;
+        let cmd_key = wide("Software\\Classes\\tell\\shell\\open\\command");
+        if RegGetValueW(HKEY_CURRENT_USER, cmd_key.as_ptr(), null(), RRF_RT_REG_SZ, null_mut(), buf.as_mut_ptr().cast(), &mut len) == 0 {
+            let current = String::from_utf16_lossy(&buf[..(len as usize / 2).saturating_sub(1)]);
+            let target = current.trim_start_matches('"').split('"').next().unwrap_or("").to_string();
+            if current == command || Path::new(&target).is_file() {
+                return;
+            }
+        }
+        let set = |path: &str, name: Option<&str>, value: &str| {
+            let mut key: HKEY = null_mut();
+            let p = wide(path);
+            if RegCreateKeyExW(HKEY_CURRENT_USER, p.as_ptr(), 0, null(), REG_OPTION_NON_VOLATILE, KEY_SET_VALUE, null(), &mut key, null_mut()) != 0 {
+                return;
+            }
+            let n = name.map(wide);
+            let v = wide(value);
+            RegSetValueExW(key, n.as_ref().map_or(null(), |n| n.as_ptr()), 0, REG_SZ, v.as_ptr().cast(), (v.len() * 2) as u32);
+            RegCloseKey(key);
+        };
+        set("Software\\Classes\\tell", None, "URL:Tell");
+        set("Software\\Classes\\tell", Some("URL Protocol"), "");
+        set("Software\\Classes\\tell\\shell\\open\\command", None, &command);
+    }
 }

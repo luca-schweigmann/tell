@@ -1,4 +1,29 @@
+import TellShared
 import CoreGraphics
+
+nonisolated struct MobileProfiles {
+    static let selectionKey = "tell.selectedProfile"
+    let defaults: UserDefaults?
+    init(_ defaults: UserDefaults? = TellAppGroup.sharedGroupDefaults) { self.defaults = defaults }
+
+    var profiles: [DictationProfile] {
+        guard let data = defaults?.data(forKey: "tell.mobileProfiles") else { return [] }
+        return (try? JSONDecoder().decode([DictationProfile].self, from: data)) ?? []
+    }
+
+    var active: DictationProfile? {
+        guard let id = defaults?.string(forKey: Self.selectionKey), !id.isEmpty else { return nil }
+        return profiles.first { $0.id.uuidString == id }
+    }
+
+    func publish(_ values: [DictationProfile]) throws {
+        try defaults?.set(JSONEncoder().encode(values), forKey: "tell.mobileProfiles")
+        if active == nil { select(nil) }
+    }
+
+    func select(_ id: UUID?) { defaults?.set(id?.uuidString ?? "", forKey: Self.selectionKey) }
+}
+
 import Foundation
 
 /// Settings › Dictation language and Settings › Keyboard › Languages, in the App Group so the
@@ -43,7 +68,10 @@ nonisolated struct LanguageSettings {
 
     /// A BCP 47 identifier such as `nb-NO`, or nil for Automatic.
     var dictationLanguage: String? {
-        get { defaults?.string(forKey: Key.dictation) }
+        get {
+            if let profile = MobileProfiles(defaults).active { return profile.language == "auto" ? nil : profile.language }
+            return defaults?.string(forKey: Key.dictation)
+        }
         nonmutating set { defaults?.set(newValue, forKey: Key.dictation) }
     }
 

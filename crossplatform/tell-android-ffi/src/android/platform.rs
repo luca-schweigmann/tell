@@ -1,5 +1,6 @@
+use super::pinned;
 use crate::{
-    sync::{Platform, MAX_BLOB},
+    sync::{Outgoing, Permit, Platform, MAX_BLOB},
     Result,
 };
 use jni::{
@@ -30,23 +31,12 @@ impl Android<'_, '_> {
             code
         })
     }
-}
 
-impl Platform for Android<'_, '_> {
-    fn wrap(&mut self, secret: &[u8]) -> Result<Vec<u8>> {
-        self.frame("keystore", |env| crypt(env, secret, true))
-    }
-    fn unwrap(&mut self, wrapped: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
-        self.frame("keystore", |env| {
-            crypt(env, wrapped, false).map(Zeroizing::new)
-        })
-    }
-    fn request(
+    fn connect<T>(
         &mut self,
         url: &Url,
-        bearer: &str,
-        upload: Option<&[u8]>,
-    ) -> Result<(u16, Vec<u8>)> {
+        op: impl FnOnce(&mut JNIEnv, &JObject) -> JniResult<T>,
+    ) -> Result<T> {
         if url.scheme() != "https" {
             return Err("pairing");
         }
@@ -63,7 +53,7 @@ impl Platform for Android<'_, '_> {
             if !env.is_instance_of(&conn, "javax/net/ssl/HttpsURLConnection")? {
                 return Err(invalid());
             }
-            let result = exchange(env, &conn, bearer, upload);
+            let result = op(env, &conn);
             if result.is_err() {
                 env.exception_clear()?;
             }
@@ -73,7 +63,52 @@ impl Platform for Android<'_, '_> {
     }
 }
 
-fn invalid() -> Error {
+impl Platform for Android<'_, '_> {
+    fn wrap(&mut self, secret: &[u8]) -> Result<Vec<u8>> {
+        self.frame("keystore", |env| crypt(env, secret, true))
+    }
+    fn unwrap(&mut self, wrapped: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+        self.frame("keystore", |env| {
+            crypt(env, wrapped, false).map(Zeroizing::new)
+        })
+    }
+    fn request(
+        &mut self,
+        url: &Url,
+        bearer: &str,
+        upload: Option<&[u8]>,
+        permit: Permit,
+    ) -> Result<(u16, Vec<u8>)> {
+        self.connect(url, |env, conn| exchange(env, conn, bearer, upload, permit))?
+            .ok_or("withheld")
+    }
+
+    fn send(&mut self, request: &Outgoing, permit: Permit) -> Result<u16> {
+        if let Some(addresses) = request.addresses {
+            return self
+                .frame("network", |env| {
+                    pinned::send(env, request, addresses, permit)
+                })?
+                .ok_or("withheld");
+        }
+        self.connect(request.url, |env, conn| {
+            prepare(env, conn, request.method, request.seconds)?;
+            for (name, value) in request.headers {
+                header(env, conn, name, value)?;
+            }
+            announce(env, conn, request.body)?;
+            env.call_method(conn, "connect", "()V", &[])?;
+            if !permit() {
+                return Ok(None);
+            }
+            write(env, conn, request.body)?;
+            status(env, conn).map(Some)
+        })?
+        .ok_or("withheld")
+    }
+}
+
+pub(super) fn invalid() -> Error {
     Error::JniCall(JniError::InvalidArguments)
 }
 
@@ -238,25 +273,52 @@ fn header(env: &mut JNIEnv, conn: &JObject, name: &str, value: &str) -> JniResul
     Ok(())
 }
 
+fn prepare(env: &mut JNIEnv, conn: &JObject, method: &str, seconds: u32) -> JniResult<()> {
+    for method in ["setInstanceFollowRedirects", "setUseCaches"] {
+        env.call_method(conn, method, "(Z)V", &[JValue::Bool(0)])?;
+    }
+    for method in ["setConnectTimeout", "setReadTimeout"] {
+        let limit = JValue::Int(seconds as i32 * 1000);
+        env.call_method(conn, method, "(I)V", &[limit])?;
+    }
+    let method = env.new_string(method)?;
+    let method = (&method).into();
+    env.call_method(conn, "setRequestMethod", "(Ljava/lang/String;)V", &[method])?;
+    Ok(())
+}
+
+/// A fixed length also keeps the platform from repeating the request by itself.
+fn announce(env: &mut JNIEnv, conn: &JObject, body: &[u8]) -> JniResult<()> {
+    env.call_method(conn, "setDoOutput", "(Z)V", &[JValue::Bool(1)])?;
+    let length = JValue::Int(body.len() as i32);
+    env.call_method(conn, "setFixedLengthStreamingMode", "(I)V", &[length])?;
+    Ok(())
+}
+
+fn write(env: &mut JNIEnv, conn: &JObject, body: &[u8]) -> JniResult<()> {
+    let body = env.byte_array_from_slice(body)?;
+    let out = env
+        .call_method(conn, "getOutputStream", "()Ljava/io/OutputStream;", &[])?
+        .l()?;
+    env.call_method(&out, "write", "([B)V", &[(&body).into()])?;
+    env.call_method(out, "close", "()V", &[])?;
+    Ok(())
+}
+
+fn status(env: &mut JNIEnv, conn: &JObject) -> JniResult<u16> {
+    let status = env.call_method(conn, "getResponseCode", "()I", &[])?.i()?;
+    u16::try_from(status).map_err(|_| invalid())
+}
+
 fn exchange(
     env: &mut JNIEnv,
     conn: &JObject,
     bearer: &str,
     upload: Option<&[u8]>,
-) -> JniResult<(u16, Vec<u8>)> {
-    for method in ["setInstanceFollowRedirects", "setUseCaches"] {
-        env.call_method(conn, method, "(Z)V", &[JValue::Bool(0)])?;
-    }
-    for method in ["setConnectTimeout", "setReadTimeout"] {
-        env.call_method(conn, method, "(I)V", &[JValue::Int(30_000)])?;
-    }
-    let method = env.new_string(if upload.is_some() { "PUT" } else { "GET" })?;
-    env.call_method(
-        conn,
-        "setRequestMethod",
-        "(Ljava/lang/String;)V",
-        &[(&method).into()],
-    )?;
+    permit: Permit,
+) -> JniResult<Option<(u16, Vec<u8>)>> {
+    let method = if upload.is_some() { "PUT" } else { "GET" };
+    prepare(env, conn, method, 30)?;
     header(
         env,
         conn,
@@ -265,24 +327,16 @@ fn exchange(
     )?;
     if let Some(data) = upload {
         header(env, conn, "Content-Type", "application/octet-stream")?;
-        env.call_method(conn, "setDoOutput", "(Z)V", &[JValue::Bool(1)])?;
-        env.call_method(
-            conn,
-            "setFixedLengthStreamingMode",
-            "(I)V",
-            &[JValue::Int(data.len() as i32)],
-        )?;
-        let body = env.byte_array_from_slice(data)?;
-        let out = env
-            .call_method(conn, "getOutputStream", "()Ljava/io/OutputStream;", &[])?
-            .l()?;
-        env.call_method(&out, "write", "([B)V", &[(&body).into()])?;
-        env.call_method(out, "close", "()V", &[])?;
+        announce(env, conn, data)?;
+        env.call_method(conn, "connect", "()V", &[])?;
+        if !permit() {
+            return Ok(None);
+        }
+        write(env, conn, data)?;
     }
-    let status = env.call_method(conn, "getResponseCode", "()I", &[])?.i()?;
-    let status = u16::try_from(status).map_err(|_| invalid())?;
+    let status = status(env, conn)?;
     if !matches!(status, 200 | 201) {
-        return Ok((status, vec![]));
+        return Ok(Some((status, vec![])));
     }
     let input = env
         .call_method(conn, "getInputStream", "()Ljava/io/InputStream;", &[])?
@@ -305,5 +359,5 @@ fn exchange(
         response.extend(buffer[..count].iter().map(|b| *b as u8));
     }
     env.call_method(input, "close", "()V", &[])?;
-    Ok((status, response))
+    Ok(Some((status, response)))
 }

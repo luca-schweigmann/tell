@@ -66,3 +66,22 @@ Signiert am Mac Studio (`sign_update -p`, Keychain), doppelt gegen `app/sparkle-
 Hochgeladen in obiger Reihenfolge mit `Cache-Control: no-cache`; alle fünf 0.1.1-Objekte vorher gesichert
 (Mac Studio `~/Developer/agent-scratch/tell-linux-0.2.0-release/backup/`, Rückweg `upload.sh` daneben). Live-Readback
 aller fünf Endpunkte grün, `tell update --json` gegen den öffentlichen Kanal liefert `ok: true, version: 0.2.0`.
+
+## 0.2.1 veröffentlicht (19.12.2026)
+
+Reproduzierbar mit `release.sh --verify` gebaut (zwei Bauten bytegleich), geprüft mit `release-check.sh`
+(frisches Ubuntu 24.04, Update von 0.2.0 mit Testschlüssel, AppImage) und 134/134 Chrome-UI-E2E-Checks.
+
+```
+868b4e682de292ece9f41fad63a8e55c3402eca4856165ccd1d45e24fc8a9f05  tell-linux-x86_64.tar.gz
+794f907f73b85d2607016227a6f664a62da15844211e6e79b21c9d4a84402046  Tell-linux-x86_64.AppImage
+fa200df72fc788408e37053606a9a23c4e3b4655388e29df3e1d78d8fd455d81  manifest.json
+```
+
+Ed25519-Signatur (`sign_update --verify` und `openssl` gegen `app/sparkle-public-key.txt` geprüft, inkl. Negativprobe):
+`manifest.json.sig` = `0YEZgLtLANWOVRZpICGz2qYEMy5UDW5AKdbZLODyTyF7HImgSWuLQPmv+qZNmFl6SCkdB6LmN7Y85SOGU1lPBg==` (SHA-256 `551bb8c613911a25ea4bcea3093f35c2ce4a97250a540564d2f514e40b2e59e3`).
+Live-Readback aller fünf Endpunkte mit `Cache-Control: no-cache` byteidentisch grün; 0.2.0-Backup für Rollback gesichert.
+
+## 0.2.2 in Vorbereitung
+
+[Versionshinweise auf Deutsch und Englisch](../../docs/releases/windows-0.5.2-linux-0.2.2-staging.md) zur Diktatprobe und zum Abbruch mit Esc. Paket und Update-Manifest übernehmen die Version aus `tell --version`.

@@ -119,6 +119,7 @@ enum SettingsRenderer {
         s.previewLocalGlossary = true
         s.previewCLIState = .missing
         s.previewScreenCapture = .allowed
+        s.previewT3Installed = false
         s.agents = .sample(.updated)
         s.localGlossary = LocalGlossaryData(
             terms: ["GraphQL", "Supabase", "Edge Functions", "PostgreSQL", "FastAPI", "Linear", "ACME-142", "Sprint Planning", "Kunde Nord",
@@ -173,12 +174,15 @@ enum SettingsRenderer {
     /// Nur die sichtbaren Ausschnitte an ihrer Fensterposition zeichnen, ohne den Inhalt zu verschieben.
     static func scrollSnapshot(of frame: NSView, host: NSView, settings: NSWindow? = nil) -> Data? {
         guard #available(macOS 26, *) else { return png(of: frame) }
-        var clips: [NSClipView] = []
+        var clips: [NSView] = []
         var searchField: NSSearchField?
         var hasGlass = false
         func collect(_ view: NSView) {
             for child in view.subviews where !child.isHidden && child.alphaValue > 0 {
-                if let scroll = child as? NSScrollView {
+                if child is SettingsPages.Container {
+                    // Der Seitenhost enthält auch die Ausblendung über dem NSClipView.
+                    clips.append(child)
+                } else if let scroll = child as? NSScrollView {
                     clips.append(scroll.contentView)
                 } else {
                     if let field = child as? NSSearchField { searchField = field }
@@ -296,7 +300,7 @@ enum SettingsRenderer {
             ("settings-1-allgemein", .general, nil),
             ("settings-1-allgemein-freigabe-fehlt", .general, { $0.accessibility = false }),
             ("settings-2-diktieren", .dictation, nil),
-            ("settings-3-aufnehmen", .capture, { $0.previewT3Installed = false }),
+            ("settings-3-aufnehmen", .capture, nil),
             ("settings-4-agents-neu", .agents, { $0.agents = .sample(.fresh) }),
             ("settings-4-agents-an", .agents, { $0.agents = .sample(.open) }),
             ("settings-4-agents-nach-update", .agents, { $0.agents = .sample(.updated) }),
@@ -402,6 +406,7 @@ enum SettingsRenderer {
         if enabled {
             sync.lanEnabled = true
             do { try sync.store.enable(key: SyncKey.random()) } catch { return nil }
+            sync.refreshPairing()
         }
         return draw(sync)
     }

@@ -244,13 +244,13 @@ fn seal_batch(key: &Key, batch: &Bundle) -> Result<Packet> {
 }
 
 pub(super) struct Session<'a> {
-    home: &'a Path,
+    pub home: &'a Path,
     key: &'a Key,
     state: Replica,
 }
 
 impl<'a> Session<'a> {
-    fn path(home: &Path, key: &Key) -> std::path::PathBuf {
+    pub fn path(home: &Path, key: &Key) -> std::path::PathBuf {
         home.join("data/sync")
             .join(format!("{}.tsr", key.vault_id()))
     }
@@ -290,6 +290,17 @@ impl<'a> Session<'a> {
         let local = self.finish(Local::read(self.home)?)?;
         self.save()?;
         Ok(local)
+    }
+
+    /// Everything here counts as unsent again, for an empty vault under `key`.
+    pub fn restart(&mut self, key: &Key) -> Result<()> {
+        self.state.cursor = 0;
+        self.state.last_received = None;
+        self.state.seen.clear();
+        self.state.outbox.clear();
+        self.state.pending = self.state.records.keys().cloned().collect();
+        let bytes = Zeroizing::new(serde_json::to_vec(&self.state).map_err(|_| "replica")?);
+        durable_write(&Self::path(self.home, key), &key.seal_replica(&bytes)?)
     }
 
     pub fn rewind(&mut self) -> Result<()> {

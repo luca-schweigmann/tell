@@ -258,7 +258,7 @@ private struct TellMeetingCaptureCard: View {
                     Text(event.title)
                         .font(.footnote.weight(.semibold))
                         .foregroundStyle(HexTheme.textBase)
-                    Text(([event.start.formatted(date: .omitted, time: .shortened)] + event.people).joined(separator: ", "))
+                    Text(([event.start.formatted(date: .omitted, time: .shortened), TellMeetingPeople.summary(event.people)].compactMap { $0 }).joined(separator: ", "))
                         .font(.footnote)
                         .foregroundStyle(HexTheme.textMuted)
                 }
@@ -783,24 +783,7 @@ struct TellMeetingDetailView: View {
                             .foregroundStyle(HexTheme.textMuted)
                     }
 
-                    if companion.canReleaseLocalRecording(current) {
-                        Button {
-                            confirmsRelease = true
-                        } label: {
-                            Label("Switch to Standard", systemImage: "lock.open")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(HexTheme.textBase)
-                                .padding(.horizontal, 14)
-                                .frame(height: 36)
-                                .background(HexTheme.surfaceMuted, in: Capsule())
-                                .frame(minHeight: 44)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .contentShape(Rectangle())
-                        .accessibilityIdentifier("meeting-release-local")
-                        .padding(.top, 2)
-                    } else if companion.canReleaseRecoveredLock(current) {
+                    if companion.canReleaseRecoveredLock(current) {
                         VStack(alignment: .leading, spacing: 8) {
                             Text("Tell locked this meeting locally after a crash as a precaution. If it wasn't confidential, you can make it available for sync again.")
                                 .font(.footnote)
@@ -892,9 +875,7 @@ struct TellMeetingDetailView: View {
         .alert("Make available for sync?", isPresented: $confirmsRelease) {
             Button("Cancel", role: .cancel) {}
             Button("Make available") {
-                releaseFailed = companion.canReleaseLocalRecording(current)
-                    ? !companion.releaseLocalRecording(id: current.id)
-                    : !companion.releaseRecoveredLock(id: current.id)
+                releaseFailed = !companion.releaseRecoveredLock(id: current.id)
             }
         } message: {
             Text("The meeting will then sync encrypted with your paired devices.")
@@ -920,7 +901,7 @@ struct TellMeetingDetailView: View {
         [
             current.start.formatted(date: .abbreviated, time: .shortened),
             current.durationText,
-            current.people.joined(separator: ", "),
+            TellMeetingPeople.summary(current.people),
         ]
         .compactMap { $0 }
         .filter { !$0.isEmpty }
@@ -1017,7 +998,7 @@ struct TellMeetingDetailView: View {
                         Text(line.text)
                             .font(.body)
                             .foregroundStyle(HexTheme.textBase)
-                            .textSelection(.enabled)
+                            .meetingSelection(allowed: companion.meeting(id: current.id)?.isLocalOnly == false)
                         Spacer(minLength: 0)
                         if let timestamp = line.timestamp {
                             Text(timestamp)
@@ -1047,7 +1028,7 @@ struct TellMeetingDetailView: View {
                             Text(line)
                                 .font(.body)
                                 .foregroundStyle(HexTheme.textBase)
-                                .textSelection(.enabled)
+                                .meetingSelection(allowed: companion.meeting(id: current.id)?.isLocalOnly == false)
                         }
                     }
                 }
@@ -1118,7 +1099,7 @@ struct TellMeetingDetailView: View {
                             Text("„\(item.quote)“")
                                 .font(.callout)
                                 .foregroundStyle(HexTheme.textBase)
-                                .textSelection(.enabled)
+                                .meetingSelection(allowed: companion.meeting(id: current.id)?.isLocalOnly == false)
                             Text("\(item.speaker) · \(item.timestamp)")
                                 .font(.caption.monospacedDigit())
                                 .foregroundStyle(HexTheme.textMuted)
@@ -1162,7 +1143,7 @@ struct TellMeetingDetailView: View {
                             Text(turn.text)
                                 .font(.body)
                                 .foregroundStyle(HexTheme.textBase)
-                                .textSelection(.enabled)
+                                .meetingSelection(allowed: companion.meeting(id: current.id)?.isLocalOnly == false)
                         } else {
                             Text(turn.text)
                                 .font(.body)
@@ -1179,9 +1160,12 @@ struct TellMeetingDetailView: View {
                             .stroke(focused ? HexTheme.warmMic.opacity(0.45) : Color.clear, lineWidth: 1)
                     )
                     .contextMenu {
-                        Button("Copy", systemImage: "doc.on.doc") {
-                            UIPasteboard.general.string = turn.text
-                            KeyboardClipboardTracker().markOwnedCopy()
+                        if !current.isLocalOnly {
+                            Button("Copy", systemImage: "doc.on.doc") {
+                                guard let text = companion.clipboardText(meetingID: meeting.id, turn: turn) else { return }
+                                UIPasteboard.general.string = text
+                                KeyboardClipboardTracker().markOwnedCopy()
+                            }
                         }
                     }
                     .id(turn.id)
@@ -1252,5 +1236,25 @@ private struct TellNewMeetingSheet: View {
                 }
             }
         }
+    }
+}
+
+private extension View {
+    @ViewBuilder func meetingSelection(allowed: Bool) -> some View {
+        if allowed { textSelection(.enabled) } else { textSelection(.disabled) }
+    }
+}
+
+/// A meeting's people for one line: a calendar invite with 30 names stays a line, not a paragraph.
+enum TellMeetingPeople {
+    static let shown = 3
+
+    /// „Anna, Ben, Carla +4“, or nil without anyone. Names only: addresses never show here.
+    static func summary(_ people: [String]) -> String? {
+        let names = people.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && !$0.contains("@") }
+        guard !names.isEmpty else { return nil }
+        let head = names.prefix(shown).joined(separator: ", ")
+        return names.count > shown ? "\(head) +\(names.count - shown)" : head
     }
 }

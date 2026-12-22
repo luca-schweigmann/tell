@@ -52,12 +52,14 @@ struct DeviceSyncSection: View {
     @State private var confirm: Confirm?
 
     static let title = "Geräte-Sync"
-    static let intro = "Wörterbuch, Snippets und Standard-Meetings Ende-zu-Ende verschlüsselt mit deinem iPhone oder einem zweiten Mac abgleichen. Lokale Meetings bleiben immer auf diesem Mac."
+    static let intro = "Wörterbuch, Snippets, Diktierprofile und Standard-Meetings Ende-zu-Ende verschlüsselt mit deinem iPhone oder einem zweiten Mac abgleichen. Diktate nur, wenn du es einschaltest. Lokale Meetings bleiben immer auf diesem Mac."
     static let pairingHint = "Öffne Tell auf dem iPhone, tippe auf „Mit Mac koppeln“ und scanne diesen Code."
     /// Ein einzelner lokaler Schlüssel ist eingerichtet, aber noch kein verbundenes Gerät.
     static let statusTitle = "Auf diesem Mac eingerichtet"
     static let addDeviceTitle = "Gerät hinzufügen"
     static let pairingSectionTitle = "Weiteres Gerät koppeln"
+    static let dictationTitle = "Diktate zwischen iPhone und Mac abgleichen"
+    static let dictationSubtitle = "Nur der Text neuer Diktate, Ende-zu-Ende verschlüsselt. Ob KI-Agents ihn lesen dürfen, stellst du unter „KI-Agents“ ein."
 
     /// QR-Code und Kopplungsschlüssel erscheinen nur nach bewusstem Klick auf „Gerät hinzufügen“.
     static func showsPairingCode(isEnabled: Bool, requested: Bool) -> Bool { isEnabled && requested }
@@ -266,8 +268,14 @@ struct DeviceSyncSection: View {
                 }
             }
 
+            // Handy → Agents: sichtbar statt unter „Erweitert“, damit der Weg vom iPhone-Diktat zum Agenten ein Schalter ist
             TellCard {
-                DisclosureRow(title: "Erweitert", summary: showAdvanced ? nil : "Wiederherstellungs-Wörter, Relay, WLAN",
+                ToggleRow(title: Self.dictationTitle, subtitle: Self.dictationSubtitle,
+                          isOn: Binding(get: { sync.syncDictations }, set: sync.setDictationSync))
+            }
+
+            TellCard {
+                DisclosureRow(title: "Erweitert", summary: showAdvanced ? nil : "Wiederherstellungs-Wörter und Verbindung",
                               isExpanded: $showAdvanced)
                 if showAdvanced {
                     TellDivider()

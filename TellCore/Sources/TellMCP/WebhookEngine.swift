@@ -3,6 +3,7 @@ import Foundation
 import Security
 import TellClips
 import TellCore
+import TellSync
 import TellMeetings
 
 // Tell Webhooks (Contract `contract/events-v1.md`): Ereignisse, Privacy-Gate, Ziel-Prüfung, Signatur, Konfiguration.
@@ -12,6 +13,12 @@ import TellMeetings
 
 public enum WebhookEvent: String, Codable, Sendable, CaseIterable {
     case dictationCreated = "dictation.created"
+    case meetingCreated = "meeting.created"
+    case meetingUpdated = "meeting.updated"
+    case meetingDeleted = "meeting.deleted"
+
+    var requiresIDOnly: Bool { self == .meetingCreated || self == .meetingUpdated || self == .meetingDeleted }
+
     case meetingStarted = "meeting.started"
     case meetingCompleted = "meeting.completed"
     case meetingFailed = "meeting.failed"
@@ -114,6 +121,8 @@ public struct WebhookPermit: Sendable, Equatable {
     /// (dieselbe Prüfung wie `AgentDictations.search`).
     public static func dictation(_ row: DictationHistory.Row, access: MCPAccessSettings) -> WebhookPermit? {
         guard access.dictations else { return nil }
+        var access = access
+        access.protectedLabels += ["POINT", "Lokal"]
         let text = (row.corrected ?? row.text ?? row.raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, !AgentDictations.ProtectionFilter(access: access).blocks(row) else { return nil }
         var inline: [String: WebhookJSON] = ["text": .string(text)]
@@ -124,6 +133,13 @@ public struct WebhookPermit: Sendable, Equatable {
                              privacyKey: AgentPrivacy.historyID(row.id, row.ts), inline: inline)
     }
 
+    public static func dictation(_ value: SyncDictation, access: MCPAccessSettings) -> WebhookPermit? {
+        guard access.dictations, value.valid, !AgentDictations.ProtectionFilter(access: access).isProtected(value.text) else { return nil }
+        return WebhookPermit(event: .dictationCreated, resource: .dictation, resourceID: value.id.uuidString,
+                             occurredAt: Date(timeIntervalSince1970: value.createdAt),
+                             privacyKey: value.id.uuidString, inline: ["text": .string(value.text)])
+    }
+
     /// Validate the transition without rebuilding a long inline transcript on every retry.
     static func meetingTime(_ m: Meeting, event: WebhookEvent) -> Date? {
         switch m.profile {
@@ -131,7 +147,9 @@ public struct WebhookPermit: Sendable, Equatable {
         case .privat, .genai: break
         }
         switch event {
-        case .meetingStarted: return m.startedAt
+        case .meetingCreated, .meetingStarted: return m.startedAt
+        case .meetingUpdated: return m.endedAt
+        case .meetingDeleted: return nil
         case .meetingCompleted: return m.endedAt
         case .meetingFailed:
             guard let notice = m.resultNotice, notice.phase != .ready else { return nil }
@@ -150,6 +168,9 @@ public struct WebhookPermit: Sendable, Equatable {
         let iso = { (d: Date) in WebhookJSON.string(d.formatted(.iso8601)) }
         var inline: [String: WebhookJSON] = ["title": .string(m.title)]
         switch event {
+        case .meetingCreated, .meetingUpdated:
+            return WebhookPermit(event: event, resource: .meeting, resourceID: m.id, occurredAt: now, inline: [:])
+        case .meetingDeleted: return nil
         case .meetingStarted:
             inline["started_at"] = iso(m.startedAt)
         case .meetingFailed:
@@ -166,6 +187,10 @@ public struct WebhookPermit: Sendable, Equatable {
         case .dictationCreated, .clipCreated, .test: return nil
         }
         return WebhookPermit(event: event, resource: .meeting, resourceID: m.id, occurredAt: at, inline: inline)
+    }
+
+    public static func deleted(_ proof: MeetingCleanup.Deletion) -> WebhookPermit {
+        WebhookPermit(event: .meetingDeleted, resource: .meeting, resourceID: proof.id, occurredAt: proof.date, inline: [:])
     }
 
     /// `clip.created` und `transcript.ready` für Clips. Lokal-Profile: `nil`. Nie ein Dateipfad, nie Frames oder Audio, nie
@@ -241,6 +266,28 @@ public enum WebhookTargetValidator {
         let last = host.split(separator: ".").last.map(String.init) ?? host
         if last.allSatisfy(\.isNumber) || last.hasPrefix("0x") { return .failure(.ambiguousAddress) }
         return .success(WebhookTarget(url: url, host: host, isLoopback: false))
+    }
+
+    public static func mobileTarget(_ raw: String, privateNetwork: Bool) -> WebhookTarget? {
+        guard case .success(let target) = validate(raw), !target.isLoopback, target.url.scheme?.lowercased() == "https",
+              target.url.fragment == nil, (1...65535).contains(target.url.port ?? 443),
+              target.needsResolution || mobileAddress(target.host, privateNetwork: privateNetwork) else { return nil }
+        return target
+    }
+
+    public static func mobileAddress(_ address: String, privateNetwork: Bool) -> Bool {
+        guard let ip = parseIP(address), !isBlocked(ip) else { return false }
+        switch ip {
+        case .v4(let b):
+            if b[0] == 10 || (b[0] == 172 && (16...31).contains(b[1])) || (b[0] == 192 && b[1] == 168)
+                || (b[0] == 100 && (64...127).contains(b[1])) { return privateNetwork }
+            return !(b[0...2] == [192, 0, 0] || b[0...2] == [192, 0, 2] || b[0] == 198 && (18...19).contains(b[1])
+                     || b == [168, 63, 129, 16] || b[0...2] == [198, 51, 100] || b[0...2] == [203, 0, 113])
+        case .v6(let b):
+            // Global unicast only. Exclude transition mechanisms, documentation and special use.
+            return b[0] & 0xe0 == 0x20 && !(b[0] == 0x20 && (b[1] == 2 || b[1] == 1 && b[2] < 2))
+                && b[0...3] != [0x20, 1, 0x0d, 0xb8]
+        }
     }
 
     public static func isLoopbackName(_ host: String) -> Bool { host == "127.0.0.1" || host == "::1" || host == "localhost" }

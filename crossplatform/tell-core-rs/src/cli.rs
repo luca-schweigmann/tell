@@ -185,6 +185,8 @@ enum Cmd {
     McpConfig,
     /// Lokalen MCP-Server über stdin/stdout starten (JSON-RPC)
     Mcp,
+    /// Lokale Agent-API der laufenden App finden: Port, REST- und MCP-Adresse (aus `<home>/api.port`)
+    Api,
     /// Konfiguration lesen und ändern
     Config {
         #[command(subcommand)]
@@ -339,6 +341,13 @@ enum ConfigCmd {
 
 #[derive(Subcommand, Debug)]
 enum TriggerCmd {
+    #[cfg(unix)]
+    #[command(hide = true)]
+    Escape {
+        recording_id: u64,
+        #[arg(value_parser = ["press", "release"])]
+        edge: String,
+    },
     /// Alle Trigger mit Tastenkombination
     List,
     /// Trigger setzen: primary, secondary oder appshot; `none` schaltet secondary/appshot ab
@@ -478,6 +487,7 @@ fn dispatch(cmd: &Cmd, ctx: &Ctx, out: &mut Out) {
         Cmd::Doctor => doctor(ctx, out),
         Cmd::Setup(args) => setup(args, ctx, out),
         Cmd::McpConfig => mcp_config(ctx, out),
+        Cmd::Api => api(ctx, out),
         Cmd::Mcp => mcp(ctx, out),
         Cmd::Config { action } => config_cmd(action, ctx, out),
         Cmd::Trigger { action } => trigger_cmd(action, ctx, out),
@@ -1033,6 +1043,65 @@ fn mcp_server_config(ctx: &Ctx) -> Value {
     json!({"command": command, "args": ["mcp"], "env": {"TELL_HOME": ctx.home().display().to_string()}})
 }
 
+// MARK: Agent-API finden und CLI in den PATH
+
+/// Fester Wunsch-Port der lokalen Agent-API. Ist er belegt, wählt die App einen freien Port und schreibt ihn in die Portdatei.
+pub const API_PORT: u16 = 47_731;
+/// Portdatei im Datenordner: eine Zeile mit der Portnummer, atomar geschrieben, solange die App läuft
+pub const API_PORT_FILE: &str = "api.port";
+
+/// Port der laufenden App aus `<home>/api.port`; `None`, wenn die Datei fehlt oder keinen gültigen Port enthält
+pub fn read_api_port(home: &std::path::Path) -> Option<u16> {
+    let raw = std::fs::read_to_string(home.join(API_PORT_FILE)).ok()?;
+    raw.trim().parse::<u16>().ok().filter(|p| *p != 0)
+}
+
+/// Ordner für den Kommandozeilen-Starter: `<Velopack-Ordner>\bin` neben `current\` (die Deinstallation räumt ihn mit
+/// weg), sonst `bin` neben `tell.exe`
+pub fn cli_bin_dir(exe: &std::path::Path) -> std::path::PathBuf {
+    let dir = exe.parent().unwrap_or(std::path::Path::new("."));
+    let velopack = dir.file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("current"));
+    match dir.parent() {
+        Some(root) if velopack => root.join("bin"),
+        _ => dir.join("bin"),
+    }
+}
+
+/// Inhalt von `tell.cmd`: ruft genau diese `tell.exe` mit allen Argumenten auf. `%` im Pfad wird verdoppelt, sonst
+/// läse `cmd` ihn als Variable (`C:\Users\a%PATH%b\…`).
+pub fn cli_shim(exe: &std::path::Path) -> String {
+    format!("@echo off\r\n\"{}\" %*\r\n", exe.display().to_string().replace('%', "%%"))
+}
+
+/// `PATH` des Benutzers mit `dir` am Ende. `None`: schon enthalten (ohne Groß-/Kleinschreibung, ohne Schrägstrich am Ende).
+pub fn path_with(current: &str, dir: &str) -> Option<String> {
+    // `PATH`-Einträge dürfen in Anführungszeichen stehen (`"C:\Program Files\x"`); Windows sucht trotzdem dort
+    let norm = |p: &str| p.trim().trim_matches('"').trim().trim_end_matches(['\\', '/']).to_ascii_lowercase();
+    let want = norm(dir);
+    if current.split(';').any(|p| norm(p) == want) {
+        return None;
+    }
+    let base = current.trim_end_matches(';');
+    Some(if base.is_empty() { dir.to_string() } else { format!("{base};{dir}") })
+}
+
+fn api(ctx: &Ctx, out: &mut Out) {
+    let home = ctx.home();
+    let Some(port) = read_api_port(&home) else {
+        out.fail("api_not_running", "Tell läuft nicht oder hat noch keinen API-Port gemeldet. Starte Tell und versuche es erneut.", 1);
+        return;
+    };
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    if std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(500)).is_err() {
+        out.fail("api_not_running", "Tell antwortet nicht auf dem gemeldeten Port (veraltete Portdatei). Starte Tell und versuche es erneut.", 1);
+        return;
+    }
+    let base = format!("http://127.0.0.1:{port}");
+    let v = json!({"port": port, "url": format!("{base}/v1"), "mcp": format!("{base}/mcp"), "fixedPort": port == API_PORT,
+        "auth": "Authorization: Bearer <Token aus Tell › Einstellungen › Agents>"});
+    out.ok(v, || format!("REST: {base}/v1\nMCP:  {base}/mcp\nToken: Tell › Einstellungen › Agents › Token erstellen"));
+}
+
 fn mcp_config(ctx: &Ctx, out: &mut Out) {
     let server = mcp_server_config(ctx);
     let servers = json!({"tell": server});
@@ -1049,7 +1118,7 @@ fn mcp_config(ctx: &Ctx, out: &mut Out) {
 
 fn mcp_tools() -> Value {
     let empty = json!({"type": "object", "properties": {}, "additionalProperties": false});
-    json!([
+    let mut list = json!([
         {"name": "status", "description": "Lokaler Tell-Status, keine Diktate.", "inputSchema": empty},
         {"name": "doctor", "description": "Lokale Systemprüfung.", "inputSchema": empty},
         {"name": "dictionary_list", "description": "Persönliches Wörterbuch (Begriffe und Aliase).", "inputSchema": empty},
@@ -1058,7 +1127,9 @@ fn mcp_tools() -> Value {
             "required": ["term"], "additionalProperties": false
         }, "annotations": {"readOnlyHint": false, "destructiveHint": true, "idempotentHint": true, "openWorldHint": false}},
         {"name": "snippets_list", "description": "Lokale Snippet-Auslöser (ohne Snippet-Texte).", "inputSchema": empty}
-    ])
+    ]);
+    list.as_array_mut().unwrap().extend(crate::connections::tools());
+    list
 }
 
 fn rpc_error(id: Value, code: i32, message: &str) -> Value {
@@ -1072,6 +1143,13 @@ fn mcp_call(params: &Value, ctx: &Ctx) -> Result<Value, (i32, &'static str)> {
         Some(value) => value.as_object().ok_or((-32602, "arguments muss ein Objekt sein"))?,
         None => &empty,
     };
+    if crate::connections::tools().iter().any(|tool| tool["name"] == name) {
+        return match crate::connections::Connections::new(&ctx.home()).operation(name, &json!(arguments)) {
+            Ok(data) => Ok(json!({"content":[{"type":"text","text":data.to_string()}],"structuredContent":data,"isError":false})),
+            Err(e) if e.0 == 400 => Err((-32602,"Ungültige Parameter")),
+            Err(e) => Ok(json!({"content":[{"type":"text","text":e.1}],"isError":true})),
+        };
+    }
     if name != "dictionary_add" && !arguments.is_empty() {
         return Err((-32602, "Tool erwartet keine Argumente"));
     }
@@ -1114,9 +1192,14 @@ fn mcp_response(request: &Value, ctx: &Ctx) -> Option<Value> {
                 Some(_) => "2025-11-25",
                 None => return Some(rpc_error(id, -32602, "protocolVersion fehlt")),
             };
-            json!({"protocolVersion": version, "capabilities": {"tools": {}}, "serverInfo": {"name": "tell", "version": VERSION}})
+            json!({"protocolVersion": version, "capabilities": {"tools": {}, "resources":{}}, "serverInfo": {"name": "tell", "version": VERSION}})
         }
         "ping" => json!({}),
+        "resources/list" => crate::connections::Connections::new(&ctx.home()).resources(),
+        "resources/read" => match crate::connections::Connections::new(&ctx.home()).resource(params["uri"].as_str().unwrap_or("")) {
+            Ok(value) => value,
+            Err(_) => return Some(rpc_error(id,-32002,"Resource not found")),
+        },
         "tools/list" => json!({"tools": mcp_tools()}),
         "tools/call" => match mcp_call(params, ctx) {
             Ok(v) => v,
@@ -1289,6 +1372,14 @@ fn trigger_cmd(action: &TriggerCmd, ctx: &Ctx, out: &mut Out) {
                     });
                 }
                 Err(e) => config_error(out, &e),
+            }
+        }
+        #[cfg(unix)]
+        TriggerCmd::Escape { recording_id, edge } => {
+            let body = json!({"cmd":"escape", "recording_id":recording_id, "down":edge == "press"});
+            match crate::daemon::request_json(&linux::socket(ctx), &body) {
+                Ok(reply) => out.ok(reply, String::new),
+                Err(e) => out.fail("not_running", e.to_string(), 1),
             }
         }
         TriggerCmd::Fire { name, edge } => {
@@ -1496,7 +1587,7 @@ fn postprocess_cmd(text: &str, no_glossary: bool, no_snippets: bool, ctx: &Ctx, 
     let snips = if no_snippets { vec![] } else { SnippetStore::at_home(&home).active() };
     let values = PlaceholderValues::now();
     let fill = |t: &str| snippets::fill_placeholders(t, &values);
-    let f = pipeline::finish(text, &glossary, &snips, &[], &fill);
+    let f = pipeline::finish_with(text, &glossary, &snips, &[], &fill, &finish_options(&home, &load_config(ctx), None));
     out.ok(
         json!({"input": text, "text": f.text, "snapped": f.snapped, "loops": f.loops,
                "snippets": f.snippet_hits.iter().map(|h| json!({"trigger": h.trigger, "spoken": h.spoken, "alone": h.alone})).collect::<Vec<_>>()}),
@@ -1580,8 +1671,13 @@ fn recover_transcribe(ctx: &Ctx, out: &mut Out) {
         Err(e) => return out.fail("model_unavailable", e, 1),
     };
     let home = ctx.paths().home;
-    let post = move |raw: &str| post_text(&home, raw);
-    let items = RecordingStore::new(ctx.paths().recordings()).catch_up(&*engine, &post, true, None);
+    let rec_dir = ctx.paths().recordings();
+    let meta_dir = rec_dir.clone();
+    let post = move |id: &str, raw: &str| {
+        let app = crate::history::read_meta(&meta_dir, id).app;
+        post_text(&home, raw, app.as_deref())
+    };
+    let items = RecordingStore::new(rec_dir).catch_up_for(&*engine, &post, true, None);
     let done = items.iter().filter(|i| i.text.is_some()).count();
     caught_up(json!({"ok": true, "count": items.len(), "transcribed": done, "sessions": items}), out);
 }
@@ -1696,11 +1792,46 @@ fn history_cmd(query: Option<&str>, since: Option<&str>, until: Option<&str>, li
     out.ok(result, || text);
 }
 
-/// Nachbearbeitung wie im Dienst (Glossar, Snippets, Platzhalter aus der Ortszeit)
-fn post_text(home: &Path, raw: &str) -> String {
+/// Stil, Selbstkorrektur, Füllwörter und Form für die Ziel-App: ihr Profil, sonst die Einstellungen
+fn finish_options(home: &Path, cfg: &Config, app: Option<&str>) -> pipeline::FinishOptions {
+    use crate::config::profiles::resolve;
+    let general = resolve(home, cfg, None);
+    // unter Linux heißt dieselbe App je nach Paket `slack`, `Slack` oder `com.slack.Slack`
+    let named: Vec<_> = app.map(crate::history::app_names).unwrap_or_default().iter().map(|n| resolve(home, cfg, Some(n))).collect();
+    let options = named.iter().find(|r| r.profile.is_some()).or_else(|| named.iter().find(|r| r.options.form != general.options.form)).unwrap_or(&general).options.clone();
+    #[cfg(unix)]
+    if cfg.bool("chameleon") && named.iter().all(|r| r.profile.is_none()) && app.is_some_and(crate::platform::linux::is_terminal) {
+        return pipeline::FinishOptions { form: crate::context::StyleProfile::Terminal, ..options };
+    }
+    options
+}
+
+/// Nachbearbeitung wie im Dienst (Glossar, Snippets, Platzhalter aus der Ortszeit, Einstellungen für die Ziel-App)
+fn post_text(home: &Path, raw: &str, app: Option<&str>) -> String {
     let values = PlaceholderValues::now();
     let fill = |t: &str| snippets::fill_placeholders(t, &values);
-    pipeline::finish(raw, &GlossaryStore::at_home(home).load(), &SnippetStore::at_home(home).active(), &[], &fill).text
+    let options = finish_options(home, &Config::load(&Paths::new(home.to_path_buf()).config()), app);
+    pipeline::finish_with(raw, &GlossaryStore::at_home(home).load(), &SnippetStore::at_home(home).active(), &[], &fill, &options).text
+}
+
+/// Regeln des Dienstes aus Einstellungen (`config.json`), Freigaben (`mcp-access.json`) und dem Desktop, je Diktat neu gelesen
+#[cfg(unix)]
+pub fn dictation_rules(home: &Path, backend: crate::platform::HotkeyBackend, runner: Arc<dyn CommandRunner>) -> crate::daemon::Rules {
+    use crate::daemon::{Policy, Rules, MAX_RECORDING};
+    use crate::platform::linux::{active_app, screen_locked};
+    let config = Paths::new(home.to_path_buf()).config();
+    let (policy_home, policy_config, post_home) = (home.to_path_buf(), config.clone(), home.to_path_buf());
+    let (lock_backend, lock_runner) = (backend.clone(), runner.clone());
+    Rules {
+        policy: Box::new(move || {
+            Policy::decide(crate::history::Access::read(&policy_home).as_ref(), &Config::load(&policy_config), active_app(&backend, &*runner))
+        }),
+        post: Box::new(move |raw, app| post_text(&post_home, raw, app)),
+        activation_mode: Box::new(move || Config::load(&config).activation_mode()),
+        screen_locked: Box::new(move || screen_locked(&lock_backend, &*lock_runner)),
+        close_mic: None,
+        max_recording: MAX_RECORDING,
+    }
 }
 
 #[cfg(any(feature = "sherpa", feature = "cohere-onnx"))]
@@ -1814,8 +1945,8 @@ mod linux {
 
     /// Mikrofon des Dienstes: einmal prüfen, mit Vorpuffer warm halten
     /// Wechselt das Standardgerät oder kommt eines dazu oder weg, wählt der nächste Tastendruck neu.
-    fn warm_mic(runner: Arc<dyn CommandRunner>, config: std::path::PathBuf) -> WarmMic {
-        let (probe_config, probe_runner) = (config.clone(), runner.clone());
+    fn warm_mic(runner: Arc<dyn CommandRunner>, config: std::path::PathBuf, backend: HotkeyBackend) -> WarmMic {
+        let (probe_config, probe_runner, lock_runner) = (config.clone(), runner.clone(), runner.clone());
         WarmMic::new(
             move |_| probe_mic(&probe_runner, &probe_config),
             move || {
@@ -1825,6 +1956,7 @@ mod linux {
             crate::preroll::WARM_FOR,
         )
         .with_fingerprint(move || source_fingerprint(&*runner))
+        .with_screen_locked(move || crate::platform::linux::screen_locked(&backend, &*lock_runner))
     }
 
     /// Tasten unter X11 selbst greifen (halten zum Sprechen); Fehler kommen als Hinweis, `tell trigger fire` geht weiter
@@ -1884,15 +2016,15 @@ mod linux {
         let threads = spec.threads;
         let (home, notify_runner) = (paths.home.clone(), ctx.runner.clone());
         // Gerät und Aufnahmeprogramm einmal beim Start prüfen, nicht bei jedem Tastendruck
-        let mic = Arc::new(warm_mic(ctx.runner.clone(), paths.config()));
-        let primed = mic.clone();
+        let mic = Arc::new(warm_mic(ctx.runner.clone(), paths.config(), ctx.backend().backend));
+        let (primed, mic_lock) = (mic.clone(), mic.clone());
         std::thread::spawn(move || primed.prime());
         eprintln!("tell: Erkennung mit {threads} Threads");
         let services = Services {
             recordings: paths.recordings(),
             load_engine: Box::new(move || load_engine(spec)),
             capture: Box::new(move |on_block| mic.start(on_block).map(|(stop, pre_roll)| Started { stop, pre_roll })),
-            post: Box::new(move |raw| post_text(&home, raw)),
+            post: Box::new(move |raw| post_text(&home, raw, None)),
             injector: injector(ctx, &cfg),
             notify: Box::new(move |message| {
                 eprintln!("tell: {message}");
@@ -1908,6 +2040,10 @@ mod linux {
             Ok(d) => d,
             Err(e) => return out.fail("not_started", e.to_string(), 1),
         };
+        service.set_escape_backend(ctx.backend().backend, ctx.runner.clone());
+        let mut rules = dictation_rules(&paths.home, ctx.backend().backend, ctx.runner.clone());
+        rules.close_mic = Some(Box::new(move || mic_lock.close_warm()));
+        service.set_rules(rules);
         // Webhooks: ohne webhooks.json passiert hier nichts (ein Dateizugriff je Diktat)
         service.set_dictation_hook(Box::new(move |id, text| crate::webhooks::dictation_created(&hook_home.0, &hook_home.1, id, text)));
         crate::webhooks::resume(&paths.home);
@@ -2028,5 +2164,25 @@ mod linux {
             }
             Err(e) => out.fail(e.code(), e.to_string(), 1),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_shim_escapes_percent_signs() {
+        let shim = cli_shim(std::path::Path::new(r"C:\Users\a%PATH%b\Tell\current\tell.exe"));
+        assert_eq!(shim, "@echo off\r\n\"C:\\Users\\a%%PATH%%b\\Tell\\current\\tell.exe\" %*\r\n");
+    }
+
+    #[test]
+    fn path_with_ignores_quotes_case_and_trailing_slashes() {
+        let dir = r"C:\Users\Luca\AppData\Local\Tell\bin";
+        assert_eq!(path_with(r#"C:\x;"C:\Users\luca\AppData\Local\Tell\bin\""#, dir), None);
+        assert_eq!(path_with(r"C:\x;c:\users\luca\appdata\local\tell\bin/", dir), None);
+        assert_eq!(path_with(r"C:\x;", dir).as_deref(), Some(r"C:\x;C:\Users\Luca\AppData\Local\Tell\bin"));
+        assert_eq!(path_with("", dir).as_deref(), Some(dir));
     }
 }

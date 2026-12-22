@@ -107,7 +107,7 @@ Windows-Datenordner: alle Befehle des Kerns (`status`, `config`, `postprocess`, 
 - `tell.exe win-update`: sucht und lädt ein Update (wie der Menüpunkt).
 - `tell.exe win-rpc-probe <Portdatei> [--load-model] [--max-seconds N]`: der echte RPC-Server der App (`Server::start`, echte
   Windows-Plattform und Erweiterungen) ohne Tray, Pille, Hotkey und Mikrofon, nur auf `127.0.0.1` (freier Port). Schreibt
-  `{"url","pid"}` in die Portdatei; das Sitzungs-Token steht wie in der App nur im HTML von `GET /`, nie in einer Datei.
+  `{"url","pid","uiPath"}` in die private Portdatei. Nur die Probe schreibt den Sitzungspfad. Halte die Datei aus Logs und Artefakten heraus.
   Für die headless Live-Phase der E2E (Update-Suche, Screenshots, Leerlauf-Messung); kein Ersatz für die App.
 - `tell.exe win-render-hud [Ordner]`: rendert alle Pillen-Zustände und die Tray-Symbole als `win-hud-states.png` und
   `win-hud-dpi.png` (headless, auch auf macOS/Linux per `cargo run --release --example render-hud <Ordner>`).
@@ -141,7 +141,7 @@ Klicks oder Einfügen in echte Apps:
 | Schritt | Beweis |
 |---|---|
 | `win-update` gegen `https://usetell.app/updates/win-x64` | Exit 0, `ok`, Zustand `up_to_date` oder `downloaded`: WinHTTP, Windows-Zertifikatsspeicher, Weiterleitungen und `releases.win.json` laufen auf echtem Windows |
-| `win-rpc-probe` | `GET /` liefert die Oberfläche, `/api/*` ohne oder mit falschem Token 401, fremder Host-Kopf 403 |
+| `win-rpc-probe` | Nur der private Sitzungspfad liefert die Oberfläche, `/api/*` ohne oder mit falschem Token 401, fremder Host-Kopf 403 |
 | `POST /api/update/check` | antwortet unter 500 ms, `mic-level` und `status` antworten währenddessen sofort, `update/status` endet in `upToDate`, `downloaded` oder `notPackaged` (nie `error`) |
 | Edge headless, 1200x820 | je Einstellungen und Verlauf in Dark und Light ein PNG; geprüft werden Größe, Streuung und dass Dark dunkler als Light ist |
 | `tell webhook test` | echter Python-Empfänger auf `127.0.0.1` rechnet `X-Tell-Signature-256` (HMAC-SHA256) unabhängig nach: `VALID`; eine gesperrte Adresse (Cloud-Metadata) sendet nichts |

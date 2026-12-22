@@ -85,7 +85,7 @@ fn synthesis_every_claim_has_verbatim_segment_evidence() {
     assert!(additions.iter().any(|a| a.kind == EvidenceKind::Detail && a.text.contains("12.000 Euro")));
     assert!(additions.iter().any(|a| a.kind == EvidenceKind::Decision && a.text.contains("beschlossen")));
     let todo = s.todos.iter().find(|t| t.text == "todo Angebot Agentur").unwrap();
-    assert_eq!(todo.owner.as_deref(), Some("Du"));
+    assert_eq!(todo.owner.as_deref(), Some("Ich"));
     assert_eq!(todo.evidence.as_ref().unwrap().segment_index, 2);
     assert!(s.missed_points.iter().any(|p| p.excerpt.contains("Newsletter")));
 
@@ -271,9 +271,10 @@ fn fixture() -> Fixture {
     }
     McpAccess::share_meeting(&home, &shared).unwrap();
     assert!(McpAccess::share_meeting(&home, &local).is_err(), "POINT/Kunde nicht freigebbar");
-    // von Hand eingetragen: zählt trotzdem nur mit --include-protected
+    // von Hand eingetragen: bleibt gesperrt
     let mut a = McpAccess::load(&home);
     a.shared_meetings.push(local.id.clone());
+    a.shared_meetings.push(shared.id.clone());
     a.save(&home).unwrap();
     Fixture { _tmp: tmp, home, shared, private, local }
 }
@@ -298,10 +299,11 @@ fn mcp_jsonrpc_protocol_and_error_codes() {
     let names: Vec<&str> = tools["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(
         names,
-        ["tell_list_meetings", "tell_get_meeting", "tell_search", "tell_list_clips", "tell_list_snippets", "tell_list_glossary", "tell_list_dictations"]
+        ["tell_list_meetings", "tell_get_meeting", "tell_search", "tell_list_clips", "tell_list_snippets", "tell_list_glossary", "tell_list_dictations",
+        "list_meetings", "get_meeting", "get_transcript", "search_meetings", "get_recording_status", "add_meeting_marker"]
     );
     for t in tools["result"]["tools"].as_array().unwrap() {
-        assert_eq!(t["annotations"]["readOnlyHint"], true);
+        assert_eq!(t["annotations"]["readOnlyHint"], t["name"] != "add_meeting_marker");
         assert_eq!(t["inputSchema"]["additionalProperties"], false);
     }
 
@@ -312,7 +314,7 @@ fn mcp_jsonrpc_protocol_and_error_codes() {
     assert_eq!(code(rpc(&s, json!({"id": 4, "method": "ping"}))), -32600, "ohne jsonrpc");
     assert_eq!(code(rpc(&s, json!([1, 2]))), -32600, "keine Batches");
     assert_eq!(code(rpc(&s, json!({"jsonrpc": "2.0", "id": {"x": 1}, "method": "ping"}))), -32600);
-    assert_eq!(code(rpc(&s, json!({"jsonrpc": "2.0", "id": 5, "method": "resources/list"}))), -32601);
+    assert_eq!(code(rpc(&s, json!({"jsonrpc": "2.0", "id": 5, "method": "resources/unknown"}))), -32601);
     assert_eq!(code(call(&s, "tell_delete_everything", json!({}))), -32602);
     assert_eq!(code(call(&s, "tell_get_meeting", json!({}))), -32602, "id fehlt");
     assert_eq!(code(call(&s, "tell_get_meeting", json!({"id": 7}))), -32602, "falscher Typ");
@@ -377,7 +379,7 @@ fn mcp_privacy_gate_for_meetings_clips_snippets_and_dictations() {
     let only_titles = call(&s, "tell_search_meetings", json!({"query": "relaunch", "fields": ["title"]}));
     assert_eq!(only_titles["result"]["structuredContent"]["count"], 1);
 
-    // Startflag: lokales Meeting mit Eintrag sichtbar, nicht freigegebenes weiter nicht
+    // Auch das alte Startflag darf das Profil nicht öffnen
     let wide = McpServer::new(&f.home).with_include_protected(true);
     let ids: Vec<String> = call(&wide, "tell_list_meetings", json!({}))["result"]["structuredContent"]["meetings"]
         .as_array()
@@ -385,7 +387,7 @@ fn mcp_privacy_gate_for_meetings_clips_snippets_and_dictations() {
         .iter()
         .map(|m| m["id"].as_str().unwrap().to_string())
         .collect();
-    assert!(ids.contains(&f.local.id) && ids.contains(&f.shared.id) && !ids.contains(&f.private.id));
+    assert!(!ids.contains(&f.local.id) && ids.contains(&f.shared.id) && !ids.contains(&f.private.id));
 
     // Widerruf gilt sofort
     McpAccess::revoke_meeting(&f.home, &f.shared.id).unwrap();

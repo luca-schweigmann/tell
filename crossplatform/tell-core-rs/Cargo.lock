@@ -1796,7 +1796,7 @@ dependencies = [
 
 [[package]]
 name = "tell-core"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "base64 0.22.1",
  "clap",
@@ -1812,6 +1812,7 @@ dependencies = [
  "sha2 0.10.9",
  "sherpa-onnx",
  "signal-hook",
+ "subtle",
  "tar",
  "tempfile",
  "thiserror",

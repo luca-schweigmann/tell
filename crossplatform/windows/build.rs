@@ -4,18 +4,28 @@ use std::{
     process::Command,
 };
 
+include!("ui/assemble.rs");
+
 fn main() {
-    println!("cargo:rerun-if-changed=ui");
     println!("cargo:rerun-if-changed=Cargo.toml");
     println!("cargo:rerun-if-changed=assets/tell.ico");
-    let html = fs::read("ui/index.html").unwrap_or_else(|e| {
-        if e.kind() != std::io::ErrorKind::NotFound {
-            panic!("Tell UI: {e}");
+    println!("cargo:rerun-if-changed=ui/assemble.rs");
+    println!("cargo:rerun-if-changed=ui/template.html");
+    // Oberfläche: `ui/template.html` + Module (`ui/assemble.rs`) → `OUT_DIR/index.html`, eingebettet von `server.rs`
+    let html = match assemble_ui(Path::new("ui")) {
+        Ok((html, sources)) => {
+            for source in sources {
+                println!("cargo:rerun-if-changed={}", source.display());
+            }
+            html
         }
-        b"<!doctype html><html lang=\"de\"><head><meta charset=\"utf-8\"><title>Tell</title></head><body><h1>Tell</h1><p>Tell l\xc3\xa4uft im Infobereich.</p></body></html>".to_vec()
-    });
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !Path::new("ui/template.html").exists() => {
+            "<!doctype html><html lang=\"de\"><head><meta charset=\"utf-8\"><title>Tell</title></head><body><h1>Tell</h1><p>Tell läuft im Infobereich.</p></body></html>".to_string()
+        }
+        Err(e) => panic!("Tell UI: {e}"),
+    };
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").unwrap());
-    fs::write(out_dir.join("tell-ui.html"), html).unwrap();
+    fs::write(out_dir.join("index.html"), html).unwrap();
 
     // SignPath Foundation erzwingt PE-Metadaten (ProductName + ProductVersion) via File Metadata Restrictions. Dieselbe
     // Ressource trägt das App-Symbol (`1 ICON`): Explorer, Taskleiste, Alt+Tab und Velopack-Verknüpfungen zeigen Tell.

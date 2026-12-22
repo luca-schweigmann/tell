@@ -25,6 +25,27 @@ class DeviceStoreTestCase: XCTestCase {
 
 @MainActor
 final class DeviceSyncTests: DeviceStoreTestCase {
+    func testProfileReadFailurePreservesDictationUploadAndReceivedCount() async throws {
+        let dir = try makeTempDir()
+        let phone = try makeCompanion(in: dir)
+        phone.sync.setupNewVault()
+        phone.sync.relayURLString = "https://relay.test"
+        let key = try XCTUnwrap(phone.sync.store.key())
+        let relay = RecordingRelay()
+        let mac = try makeMac(in: dir, key: key, relay: relay)
+        XCTAssertTrue(try mac.db.saveMeeting(MeetingDatabase.record(macMeeting()), updated: 1_780_002_000))
+        try await mac.sync()
+        phone.agents.update { $0.syncDictations = true }
+        XCTAssertTrue(phone.recordDictation(text: "mobileText", source: .app, shareable: true))
+        phone.sync.setProfileSync(true)
+        try Data("{".utf8).write(to: phone.sync.store.dir.appendingPathComponent("profiles.json"))
+        await phone.sync.syncNow(companion: phone, httpClient: relay, discoverSeconds: 0)
+        let lane = DictationSync(store: phone.sync.store, pairedKey: key, syncDictations: { true })
+        XCTAssertEqual(relay.allBlobs().compactMap { try? lane.decode($0).text }, ["mobileText"])
+        XCTAssertTrue(phone.sync.statusMessage?.contains("1 empfangen") == true, phone.sync.statusMessage ?? "nil")
+        XCTAssertEqual(phone.sync.transportErrors, [String(localized: "Couldn’t sync dictation profiles.")])
+    }
+
     private struct MacSide {
         let db: TellDatabase
         let store: TellSyncStore
@@ -1058,20 +1079,19 @@ final class RecordingRelay: SyncHTTPClient, @unchecked Sendable {
 }
 
 extension DeviceSyncTests {
-    func testLocalRecordingReleasePreservesPermanentLocksAndSurvivesReload() throws {
+    func testLocalRecordingRemainsLockedAfterReload() throws {
         let dir = try makeTempDir()
         let store = try makeCompanion(in: dir)
         let meeting = TellMeeting(title: "Besprechung", start: Date(), isLocalOnly: true, localLabel: "Lokal")
         try store.meetingStore.recordLocalRecording(id: meeting.id)
         try store.commitMeeting(meeting)
         XCTAssertFalse(store.releaseRecoveredLock(id: meeting.id))
-        XCTAssertTrue(store.releaseLocalRecording(id: meeting.id))
+        XCTAssertTrue(try XCTUnwrap(store.meetingsForSync()).isEmpty)
         let reopened = try makeCompanion(in: dir)
         reopened.reloadAll()
-        XCTAssertFalse(try XCTUnwrap(reopened.meetings.first).isLocalOnly)
+        XCTAssertTrue(try XCTUnwrap(reopened.meetings.first).isLocalOnly)
         for label in ["Lokal", "POINT", "Kunde"] {
             XCTAssertTrue(reopened.lockMeeting(id: meeting.id, label: label))
-            XCTAssertFalse(reopened.releaseLocalRecording(id: meeting.id))
             XCTAssertFalse(reopened.releaseRecoveredLock(id: meeting.id))
             XCTAssertTrue(try XCTUnwrap(reopened.meetingsForSync()).isEmpty)
         }

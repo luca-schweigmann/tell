@@ -145,7 +145,7 @@ final class Settings: ObservableObject {
     static let appShotHintLimit = 3
     @Published var appShotHintCount: Int { didSet { if !isReloading { d.set(appShotHintCount, forKey: "appShotHintCount") } } }
     /// Zuletzt offener Reiter im Einstellungsfenster (`SettingsTab.rawValue`); ⌘, kehrt dorthin zurück
-    @Published var settingsTab: String { didSet { if !isReloading { d.set(settingsTab, forKey: "settingsTab") } } }
+    var settingsTab: String { didSet { if !isReloading { d.set(settingsTab, forKey: "settingsTab") } } }
 
     /// D-013: erster Start von Tell (Unix-Sekunden, 0 = noch nie). Basis für „7 Tage seit dem ersten Mal“.
     @Published var firstUseTimestamp: TimeInterval { didSet { if !isReloading { d.set(firstUseTimestamp, forKey: "firstUseTimestamp") } } }

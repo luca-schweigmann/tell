@@ -83,7 +83,10 @@ struct FakeRuntime {
 }
 
 impl ClipRuntime for FakeRuntime {
-    fn capture(&self, _mode: &str) -> Result<(String, Vec<u8>), String> {
+    fn shot_contexts(&self, _target: &tell_win::extensions::ShotTarget) -> Vec<tell_win::appshot::ShotContext> {
+        vec![tell_win::appshot::ShotContext { exe: Some("code.exe".into()), ..Default::default() }]
+    }
+    fn capture(&self, _target: &tell_win::extensions::ShotTarget) -> Result<(String, Vec<u8>), String> {
         Ok(("Editor".into(), tell_win::clips::encode_png(1, 1, &[1, 2, 3, 255]).unwrap()))
     }
     fn copy_clip(&self, _markdown: &str, _png: &Path) -> Result<(), String> {
@@ -320,7 +323,7 @@ fn video_is_served_with_range_and_query_token() {
         s.read_to_end(&mut buf).unwrap();
         buf
     };
-    let html = String::from_utf8(raw("/", "")).unwrap();
+    let html = String::from_utf8(raw(&server.ui_path, "")).unwrap();
     let token = html.split("name=\"tell-token\" content=\"").nth(1).unwrap().split('"').next().unwrap().to_string();
     let split = |r: &[u8]| -> (String, Vec<u8>) {
         let i = r.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;

@@ -19,13 +19,27 @@ struct AppShotPhoto: @unchecked Sendable {
         var display: CGRect?
         /// Lage des Fensters beim Auslösen, für Rahmen und Kontext, bevor das Foto da ist
         var windowBounds: CGRect?
+        var bounds: CGRect? { windowBounds ?? display }
+    }
+
+    struct Filter {
+        let ownPID: pid_t
+        let excluded: [String]
+        let ownWindows: Set<CGWindowID>
+
+        func excludesApp(pid: pid_t, bundleID: String) -> Bool {
+            pid == ownPID || Settings.isExcluded(bundleID, in: excluded)
+        }
+
+        func includesOwnWindow(pid: pid_t, bundleID: String, id: CGWindowID, layer: Int) -> Bool {
+            pid == ownPID && layer == 0 && ownWindows.contains(id) && !Settings.isExcluded(bundleID, in: excluded)
+        }
     }
 
     static let timeoutMs: Double = 4_000
 
-    /// Fenster oder Bildschirm über ScreenCaptureKit. Tells eigene Fenster (Pille, Zeichenfläche, Bilderstreifen) und alle
-    /// ausgeschlossenen Apps fehlen im Bild immer, auch wenn sie sichtbar sind. Die Fensterliste wird jedes Mal frisch
-    /// gelesen: eine eben erst geöffnete ausgeschlossene App rutscht sonst durch.
+    /// Für jedes Foto neu filtern, damit auch gerade geöffnete ausgeschlossene Apps fehlen.
+    /// Vom Tell-Prozess dürfen nur reguläre Fenster ins Bild.
     static func take(_ target: Target, excluded: [String],
                      preflight: @Sendable () -> Bool = { CGPreflightScreenCaptureAccess() }) async -> Result<AppShotPhoto, Failure> {
         guard preflight() else { return .failure(.denied) }
@@ -37,8 +51,14 @@ struct AppShotPhoto: @unchecked Sendable {
     private static func capture(_ target: Target, excluded: [String]) async -> Result<AppShotPhoto, Failure> {
         do {
             let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            let policy = Filter(ownPID: getpid(), excluded: excluded, ownWindows: await ContextCapture.ownWindowIDs)
+            func visibleTellWindow(_ w: SCWindow) -> Bool {
+                guard let app = w.owningApplication else { return false }
+                return policy.includesOwnWindow(pid: app.processID, bundleID: app.bundleIdentifier, id: w.windowID, layer: w.windowLayer)
+            }
             if let id = target.window, let w = content.windows.first(where: { $0.windowID == id }) {
-                guard !Settings.isExcluded(w.owningApplication?.bundleIdentifier, in: excluded) else { return .failure(.excluded) }
+                guard let app = w.owningApplication, !Settings.isExcluded(app.bundleIdentifier, in: excluded),
+                      app.processID != policy.ownPID || visibleTellWindow(w) else { return .failure(.excluded) }
                 let filter = SCContentFilter(desktopIndependentWindow: w)
                 if let image = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config(filter, w.frame.size)) {
                     return .success(AppShotPhoto(image: image, bounds: w.frame, isWindow: true))
@@ -50,9 +70,15 @@ struct AppShotPhoto: @unchecked Sendable {
                     ?? content.displays.first(where: { $0.displayID == CGMainDisplayID() }) ?? content.displays.first else {
                 return .failure(.failed("Kein Bildschirm"))
             }
-            let own = getpid()
-            let hidden = content.applications.filter { $0.processID == own || Settings.isExcluded($0.bundleIdentifier, in: excluded) }
-            let filter = SCContentFilter(display: display, excludingApplications: hidden, exceptingWindows: [])
+            let hidden = content.applications.filter { policy.excludesApp(pid: $0.processID, bundleID: $0.bundleIdentifier) }
+            let visible = content.windows.filter(visibleTellWindow)
+            // Auch beim Fenster-Fallback und bei einer fremden Vordergrund-App
+            // können Tell-Fenster auf dem tatsächlich aufgenommenen Display liegen.
+            for window in visible where window.frame.intersects(display.frame) {
+                let check = await ContextCapture.OwnWindows.walk(visible: display.frame, wantsText: false, windowID: window.windowID)
+                if check.secure { return .failure(.secure) }
+            }
+            let filter = SCContentFilter(display: display, excludingApplications: hidden, exceptingWindows: visible)
             let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config(filter, display.frame.size))
             return .success(AppShotPhoto(image: image, bounds: display.frame, isWindow: false))
         } catch {

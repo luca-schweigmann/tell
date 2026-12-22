@@ -16,7 +16,17 @@ Mit `tell` prüfen und stellen Agents (Claude Code, Codex, Antigravity, Ben, Her
 - **Live-Reload:** Jede schreibende Aktion schreibt erst atomar (UserDefaults der App bzw. `glossary.json`/`snippets.json`, 0600). Danach sendet sie `app.usetell.Tell.cliConfigChanged` (`DistributedNotificationCenter`, `deliverImmediately`). Die App lädt dann `Settings`, Auslöser (Hotkey-Tap), Mikrofon, Wörterbuch und Snippets neu.
 - **Rechte:** TCC-Freigaben gelten je App, nicht für das Terminal. `status` und `doctor` fragen deshalb per `app.usetell.Tell.cliStatusRequest` bei der laufenden App nach. Die App schreibt `<home>/data/app-status.json` (0600, nur Rechte, PID, Version, kein Inhalt). Die CLI wartet bis 1,5 s. Antwortet die App nicht, steht `permissions.source` auf `stale` oder `unavailable`.
 - **Ziel-Domain:** Im Bundle gilt die Bundle-ID des Bundles (`de.lucaschweigmann.superwispr` lokal, `app.usetell.Tell` öffentlich). Ohne Bundle gilt eine laufende Tell-App, danach `/Applications/Tell.app`. `TELL_DEFAULTS_SUITE` überschreibt das (Tests). `SUPERWISPR_HOME` wählt den Datenordner wie bei der App.
-- **Privacy-Invariante:** Die CLI liest und schreibt nie Meetings, Aufnahmen oder Transkripte und geht nie ins Netz. Den Diktatverlauf liest nur `tell history`, rein lesend, nur mit dem Opt-in aus Tell (`mcp-access.json`, Standard aus) und über denselben Kern wie `tell_search_dictations` (`AgentDictations`: geschützte Apps, Kunde und eigene Lokal-Labels fehlen immer; ohne vorhandenen Verlauf entsteht nie eine Datenbank). Der Selftest prüft das am Quelltext.
+- **Privacy-Invariante:** Der Befehl `tell transcribe` verarbeitet die ausdrücklich angegebene lokale Datei und speichert ein neues Diktat. Er löst weder Hooks noch Webhooks aus. Die CLI greift auf keine Meetings zu. Vorhandene Diktate liest `tell history`, rein lesend, nur mit dem Opt-in aus Tell (`mcp-access.json`, Standard aus) und über denselben Kern wie `tell_search_dictations` (`AgentDictations`: geschützte Apps, Kunde und eigene Lokal-Labels fehlen immer; ohne vorhandenen Verlauf entsteht nie eine Datenbank). Der Selftest prüft das am Quelltext.
+
+## Lokale Dateien transkribieren
+
+```sh
+tell transcribe "Beispiel.m4a" --profile Deutsch --json
+```
+
+Tell liest die erste Audiospur von WAV, M4A, MP3, MP4, MOV, AAC und FLAC mit AVFoundation. Nach dem Auflösen symbolischer Links muss das Ziel eine reguläre Datei bis 2 GiB mit höchstens zwei Stunden Audio sein. Ohne Profil gilt die lokale Standarderkennung. Das gewählte Modell muss installiert sein. Ein fehlender oder mehrdeutiger Profilname bricht den Import ab.
+
+Ohne `--json` gibt Tell den Text aus. Mit `--json` enthält stdout ein Objekt mit `ok`, `text`, `id` und `source`. Tell speichert eine lokale WAV-Kopie und den Dateinamen im Verlauf. Bei aktivem Geräteschutz bleibt der Eintrag im geschützten Verlauf. Im Inkognitomodus ist der Import gesperrt.
 
 ## Befehle
 

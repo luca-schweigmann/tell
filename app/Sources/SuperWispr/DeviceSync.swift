@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import TellCore
 import TellSync
@@ -61,6 +62,45 @@ final class DeviceSync: ObservableObject {
     let wipeJobs: any PendingVaultWipeStore
     @Published private(set) var deviceOnly: Bool
 
+    @Published private(set) var syncDictations: Bool
+    private var incognitoObservation: AnyCancellable?
+    private let settings: Settings
+    private let scheduleInitialSync: Bool
+    private let wakeupSession: URLSession?
+    private(set) var wakeups: [RelayWakeupListener] = []
+
+    func setProfileSync(_ enabled: Bool) throws {
+        try ProfileStore(directory: store.dir).enable(enabled)
+        updateWakeups()
+        scheduleSync(after: 0)
+    }
+
+    func setDictationSync(_ on: Bool) {
+        do {
+            if on {
+                let settings = Settings.shared
+                guard settings.protectionListsReadable else { throw CocoaError(.fileReadCorruptFile) }
+                let old = MCPAccessSettings.load()
+                guard AgentDictationAccess.set(old.dictations, appShots: old.appShots, settings: settings)
+                else { throw CocoaError(.fileWriteUnknown) }
+            }
+            try privacy.update { $0.syncDictations = on }
+            syncDictations = on
+            updateWakeups()
+            scheduleSync(after: 0)
+        } catch { phase = .failed("Diktatfreigabe konnte nicht gespeichert werden.") }
+    }
+
+    func shareDictation(id: Int) {
+        guard syncDictations, !deviceOnly, !Settings.shared.incognitoMode, Settings.shared.protectionListsReadable,
+              let key = store.key(), let row = DictationHistory.shared.row(id: id) else { return }
+        do {
+            try AgentDictationBridge(home: databaseDir.deletingLastPathComponent(), store: store,
+                                     key: key, incognito: { UserDefaults.standard.bool(forKey: "incognitoMode") }).enqueue(row)
+            scheduleSync()
+        } catch { phase = .failed("Diktat nur auf diesem Mac gespeichert.") }
+    }
+
     func setDeviceOnly(_ on: Bool) throws {
         try privacy.update { $0.deviceOnly = on }
         deviceOnly = on
@@ -108,12 +148,17 @@ final class DeviceSync: ObservableObject {
     init(home: URL = SuperWisprHome.url, folder: URL?? = nil, relay: URL?? = nil,
          relayClient: any SyncHTTPClient = URLSessionHTTPClient(), device: String = SnippetStore.localDevice,
          defaults: UserDefaults = .standard, glossary: LocalGlossaryStore = .shared, snippets: SnippetStore = .shared,
-         wipeJobs: (any PendingVaultWipeStore)? = nil) {
+         wipeJobs: (any PendingVaultWipeStore)? = nil,
+         settings: Settings = .shared, wakeupSession: URLSession? = nil, scheduleInitialSync: Bool = true) {
+        self.scheduleInitialSync = scheduleInitialSync
+        self.settings = settings
+        self.wakeupSession = wakeupSession ?? (relayClient is URLSessionHTTPClient && home.path == SuperWisprHome.url.path ? .shared : nil)
         let policy = AgentPrivacyStore(home: home)
         privacy = policy
         deviceOnly = policy.load().deviceOnly
+        syncDictations = policy.load().syncDictations == true
         let syncStore = TellSyncStore(dir: home.appendingPathComponent("sync", isDirectory: true), device: device,
-                                      deviceOnly: { policy.load().deviceOnly })
+                                      deviceOnly: { policy.load().deviceOnly || UserDefaults.standard.bool(forKey: "incognitoMode") })
         store = syncStore
         self.wipeJobs = wipeJobs ?? FilePendingVaultWipeStore(
             url: syncStore.dir.appendingPathComponent(Self.pendingWipeFileName))
@@ -125,8 +170,12 @@ final class DeviceSync: ObservableObject {
         self.glossary = glossary
         self.snippets = snippets
         lanEnabled = defaults.bool(forKey: Self.lanKey)
-        phase = !deviceOnly && store.isEnabled ? .idle : .off
+        pairedForDisplay = store.isEnabled
+        phase = !deviceOnly && pairedForDisplay ? .idle : .off
         _ = try? reloadVaultWipes()
+        incognitoObservation = settings.$incognitoMode.dropFirst().sink { [weak self] enabled in
+            self?.updateWakeups(incognito: enabled)
+        }
     }
 
     /// eigener Ordner: `SUPERWISPR_SYNC_FOLDER` (Tests) oder Einstellung. Nie automatisch iCloud Drive.
@@ -154,6 +203,12 @@ final class DeviceSync: ObservableObject {
     }
 
     var isEnabled: Bool { store.isEnabled }
+    /// Der Zeilenaufbau darf die Schlüsseldatei nicht öffnen. Nur für die Darstellung.
+    @Published private(set) var pairedForDisplay = false
+    func refreshPairing() {
+        let paired = isEnabled
+        if pairedForDisplay != paired { pairedForDisplay = paired }
+    }
     var isListening: Bool { server != nil }
     /// Die 12 Wörter dieses Tresors (zum Koppeln weiterer Geräte)
     var phrase: String? { store.key()?.phrase }
@@ -205,6 +260,7 @@ final class DeviceSync: ObservableObject {
         guard !deviceOnly else { return .failed("Nur auf diesem Gerät") }
         guard !isEnabled else { return nil }
         do { try store.enable(key: key) } catch { return .failed(error.localizedDescription) }
+        refreshPairing()
         if let relay { setRelay(relay) }
         phase = .idle
         updateListener()
@@ -215,6 +271,7 @@ final class DeviceSync: ObservableObject {
     /// Relay-Adresse setzen oder entfernen (nil). Nur https.
     func setRelay(_ url: URL?) {
         relayURL = url
+        updateWakeups()
         defaults.set(url?.absoluteString ?? "", forKey: Self.relayKey)
         scheduleSync(after: 0)
     }
@@ -414,6 +471,12 @@ final class DeviceSync: ObservableObject {
                 }
                 do {
                     try await store.wipeAfterRotation(transport)
+                    if remote.kind == .relay, let dictations = wipeTransport(for: remote, key: key.dictationKey) {
+                        try await store.wipeAfterRotation(dictations)
+                        if let profiles = wipeTransport(for: remote, key: key.profileKey) {
+                            try await store.wipeAfterRotation(profiles)
+                        }
+                    }
                     if remote.kind == .folder {
                         // FolderSyncTransport.delete ignoriert fehlende Schreibrechte: nachprüfen statt Erfolg behaupten.
                         let folder = URL(fileURLWithPath: remote.location, isDirectory: true)
@@ -459,6 +522,7 @@ final class DeviceSync: ObservableObject {
         cancelSync()
         stopListener()
         store.disable()
+        refreshPairing()
         phase = .off
         lastSync = nil
         lastSummary = ""
@@ -475,13 +539,14 @@ final class DeviceSync: ObservableObject {
                 _ = await self.retryOldVaultWipes()
             }
         }
-        scheduleSync(after: 2)
+        if scheduleInitialSync { scheduleSync(after: 2) }
     }
 
     /// Mac aufgewacht: einmal holen, was die anderen Geräte in der Zwischenzeit geändert haben (WLAN braucht ein paar
     /// Sekunden nach dem Aufwachen)
     func syncAfterWake() {
-        guard !deviceOnly, isEnabled else { return }
+        updateWakeups()
+        guard !deviceOnly, !settings.incognitoMode, isEnabled else { return }
         scheduleSync(after: 5)
     }
 
@@ -534,7 +599,7 @@ final class DeviceSync: ObservableObject {
     /// Ein voller Durchgang: lokalen Stand buchen, Relay/Ordner und (falls an) WLAN-Peers, Ergebnis lokal anwenden.
     @discardableResult
     func syncNow(beforeTransfer: (@Sendable () async -> Void)? = nil) async -> Outcome? {
-        guard !deviceOnly, let key = store.key(), inFlight == nil else { return nil }
+        guard !deviceOnly, store.transferAllowed, let key = store.key(), inFlight == nil else { return nil }
         phase = .syncing
         let local: SyncSnapshot
         let staged: TellSyncStore.Round
@@ -556,6 +621,10 @@ final class DeviceSync: ObservableObject {
         let remotes = remotes(for: key), lan = lanEnabled
         let store = self.store, mirror = store.blobs, own = server?.serviceName
         let gate = SyncTransferGate()
+        let profileRelay = relayURL.map { TellRelayTransport(baseURL: $0, key: key.profileKey, client: relayClient) }
+        let dictationRelay = relayURL.map { TellRelayTransport(baseURL: $0, key: key.dictationKey, client: relayClient) }
+        let bridge = AgentDictationBridge(home: databaseDir.deletingLastPathComponent(), store: store, key: key,
+                                         incognito: { UserDefaults.standard.bool(forKey: "incognitoMode") })
         let task = Task.detached(priority: .utility) {
             var out = Outcome()
             await beforeTransfer?()
@@ -575,6 +644,19 @@ final class DeviceSync: ObservableObject {
                 }
             }
             try Task.checkCancellation()
+            if let profileRelay {
+                do {
+                    try await ProfileStore(directory: store.dir).transfer(store: store, pairedKey: key, remote: profileRelay)
+                } catch { out.unreachable.append("profiles") }
+            }
+            if let dictationRelay {
+                do {
+                    try await bridge.transfer(via: dictationRelay, push: true,
+                        cursor: store.dir.appendingPathComponent("dictations/" + key.vaultID + "/cursor")) { row in
+                        Task { @MainActor in WebhookService.shared.emitDictation(id: row.id) }
+                    }
+                } catch { out.unreachable.append("relay") }
+            }
             if lan {
                 let transport = BonjourSyncTransport(key: key, mirror: mirror, ownServiceName: own, gate: gate)
                 for case .success(let exchange) in await transport.syncWithPeers() {
@@ -621,6 +703,7 @@ final class DeviceSync: ObservableObject {
             out.recovered = round.recovered
             // verdichtet: Snapshot gleich hinterherschicken und abgedeckte Blobs auf den Transporten löschen
             if round.compacted > 0 || round.report.pruned > 0 { followUp = true }
+            MacProfiles.shared.reload()
             lastSync = Date()
             lastSummary = Self.summary(out)
             phase = .idle
@@ -704,8 +787,25 @@ final class DeviceSync: ObservableObject {
 
     // MARK: WLAN-Listener (nur wenn eingeschaltet und gewünscht)
 
+    private func updateWakeups(incognito: Bool? = nil) {
+        wakeups.forEach { $0.stop() }
+        wakeups = []
+        guard !(incognito ?? settings.incognitoMode), !deviceOnly, isEnabled, let relayURL, let key = store.key(),
+              let wakeupSession else { return }
+        var keys = syncDictations ? [key, key.dictationKey] : [key]
+        if ProfileStore(directory: store.dir).enabled { keys.append(key.profileKey) }
+        wakeups = keys.map { key in
+            let listener = RelayWakeupListener { [weak self] event in
+                if case .new = event { Task { @MainActor in self?.scheduleSync(after: 0.3) } }
+            }
+            listener.start(relay: TellRelayTransport(baseURL: relayURL, key: key), session: wakeupSession)
+            return listener
+        }
+    }
+
     private func updateListener() {
-        guard !deviceOnly, isEnabled, lanEnabled, let key = store.key() else { stopListener(); return }
+        updateWakeups()
+        guard !deviceOnly, isEnabled, lanEnabled, let key = store.key() else { server?.stop(); server = nil; return }
         guard server == nil else { return }
         let s = BonjourSyncServer(key: key, mirror: store.blobs)
         server = s
@@ -715,6 +815,8 @@ final class DeviceSync: ObservableObject {
     }
 
     private func stopListener() {
+        wakeups.forEach { $0.stop() }
+        wakeups = []
         server?.stop()
         server = nil
     }

@@ -386,7 +386,7 @@ struct HUDPill: View {
                         .font(.body.weight(.medium))
                         .foregroundStyle(.primary)
                         .lineLimit(1).fixedSize()
-                        .padding(.horizontal, 12)
+                        .padding(.horizontal, DS.pillPromptInset)
                         .frame(height: 24)
                         .background(.background, in: Capsule())
                         .overlay(Capsule().strokeBorder(.primary.opacity(0.25)))

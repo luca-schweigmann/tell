@@ -98,10 +98,14 @@ public final class MeetingDatabase: @unchecked Sendable {
         var owner: Attendee
         var attendees: [Attendee]
         var calendarEventTitle: String?
+        var calendarEventId: String?
+        var recurringSeriesId: String?
+        var details: MeetingDetails?
         var markers: [TimelineMarker]
         var segments: [SegmentDetail]
         var notes: [NoteAnchor]
         var doneItems: [String]? = nil
+        var resultNotice: MeetingResultNotice? = nil
     }
 
     static let encoder: JSONEncoder = {
@@ -111,10 +115,11 @@ public final class MeetingDatabase: @unchecked Sendable {
 
     public static func record(_ m: Meeting) -> TellDatabase.MeetingRecord {
         let meta = Meta(schemaVersion: m.schemaVersion, endedAt: m.endedAt, consent: m.consent, owner: m.owner, attendees: m.attendees,
-                        calendarEventTitle: m.calendarEventTitle, markers: m.markers,
+                        calendarEventTitle: m.calendarEventTitle, calendarEventId: m.calendarEventId,
+                        recurringSeriesId: m.recurringSeriesId, details: m.details, markers: m.markers,
                         segments: m.segments.map { .init(id: $0.id, source: $0.source, attribution: $0.attribution, confidence: $0.confidence, flags: $0.flags) },
                         notes: m.notes.map { .init(id: $0.id, typedAt: $0.typedAtOffset, editedAt: $0.editedAtOffset) },
-                        doneItems: m.doneItems)
+                        doneItems: m.doneItems, resultNotice: m.resultNotice)
         return TellDatabase.MeetingRecord(
             id: m.id, title: m.title, started: m.startedAt.timeIntervalSince1970, profile: m.profile.rawValue,
             meta: (try? encoder.encode(meta)).map { String(decoding: $0, as: UTF8.self) },
@@ -148,7 +153,11 @@ public final class MeetingDatabase: @unchecked Sendable {
                         consent: meta?.consent ?? .memoryOnly, owner: owner, attendees: meta?.attendees ?? [owner],
                         calendarEventTitle: meta?.calendarEventTitle, segments: segments, notes: notes, markers: meta?.markers ?? [])
         if let v = meta?.schemaVersion { m.schemaVersion = v }
+        m.calendarEventId = meta?.calendarEventId
+        m.recurringSeriesId = meta?.recurringSeriesId
+        m.details = meta?.details
         m.doneItems = meta?.doneItems
+        m.resultNotice = meta?.resultNotice
         return m
     }
 }

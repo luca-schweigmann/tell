@@ -147,19 +147,23 @@ nonisolated struct TellMeetingSummarizer: Sendable {
             )
         }
         let end = segments.last?.t1 ?? 0
-        return Meeting(
+        var result = Meeting(
             id: meeting.id,
             title: meeting.title,
             startedAt: meeting.start,
             profile: meeting.privacyProfile,
             consent: .memoryOnly,
             owner: Attendee(name: ""),
-            attendees: meeting.people.map { Attendee(name: $0) },
+            attendees: meeting.attendees ?? meeting.people.map { Attendee(name: $0) },
+            calendarEventTitle: meeting.calendarEventTitle,
             segments: segments,
             notes: meeting.typedNotes.enumerated().map { index, text in
                 MeetingNote(id: "n\(index)", text: text, typedAtOffset: end)
             }
         )
+        result.calendarEventId = meeting.calendarEventId
+        result.recurringSeriesId = meeting.recurringSeriesId
+        return result
     }
 }
 

@@ -23,6 +23,9 @@ public struct MCPAccessSettings: Codable, Sendable, Equatable {
     /// Passwort-Apps: fest ausgenommen, egal was in der gespeicherten Liste steht (auch in Beständen, die sie entfernt hatten)
     public static let passwordApps = ["com.1password.1password", "com.apple.Passwords", "com.bitwarden.desktop", "org.keepassxc.keepassxc"]
 
+    private var invalidFile: Bool?
+    var valid: Bool { invalidFile != true }
+
     /// Diktatverlauf über `tell_search_dictations` lesbar (Standard aus)
     public var dictations: Bool
     /// Bundle-IDs, deren Diktate Agents nie sehen (ausgeschlossene Apps aus Tell)
@@ -43,8 +46,13 @@ public struct MCPAccessSettings: Codable, Sendable, Equatable {
 
     /// Fehlt, unlesbar oder kaputt: alles aus (fail-closed)
     public static func load(from url: URL = defaultURL) -> MCPAccessSettings {
-        guard let data = try? Data(contentsOf: url), let s = try? JSONDecoder().decode(Self.self, from: data) else { return Self() }
-        return s
+        do { return try JSONDecoder().decode(Self.self, from: Data(contentsOf: url)) }
+        catch CocoaError.fileReadNoSuchFile { return Self() }
+        catch {
+            var blocked = Self()
+            blocked.invalidFile = true
+            return blocked
+        }
     }
 
     public func save(to url: URL = MCPAccessSettings.defaultURL) throws {

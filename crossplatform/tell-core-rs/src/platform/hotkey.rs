@@ -41,6 +41,12 @@ impl TriggerId {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CancelReason {
+    Chord,
+    Escape,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HotkeyEvent {
     pub trigger: TriggerId,
     pub pressed: bool,

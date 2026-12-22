@@ -210,35 +210,59 @@ public struct TellRelayTransport: SyncTransport {
 public final class RelayWakeupListener: NSObject, @unchecked Sendable {
     private let lock = NSLock()
     private var task: URLSessionWebSocketTask?
-    private var stopped = false
-    let onWake: @Sendable (TellRelayTransport.Wakeup) -> Void
+    private var retry: Task<Void, Never>?
+    private let onWake: @Sendable (TellRelayTransport.Wakeup) -> Void
 
     public init(onWake: @escaping @Sendable (TellRelayTransport.Wakeup) -> Void) { self.onWake = onWake }
 
+    deinit { stop() }
+
     public func start(relay: TellRelayTransport, session: URLSession = .shared) {
-        let t = session.webSocketTask(with: relay.wakeupRequest())
         lock.withLock {
-            stopped = false
+            retry?.cancel()
             task?.cancel(with: .goingAway, reason: nil)
-            task = t
+            connect(relay.wakeupRequest(), session: session, delay: 1)
         }
-        t.resume()
-        receive(t)
     }
 
-    private func receive(_ t: URLSessionWebSocketTask) {
-        t.receive { [weak self] result in
-            guard let self else { return }
-            guard case .success(let message) = result else { return }
-            if case .string(let text) = message, let w = TellRelayTransport.parseWakeup(text) { self.onWake(w) }
-            let go = self.lock.withLock { !self.stopped && self.task === t }
-            if go { self.receive(t) }
+    // Called under lock. Only the current socket can schedule its successor.
+    private func connect(_ request: URLRequest, session: URLSession, delay: Int) {
+        retry = nil
+        let socket = session.webSocketTask(with: request)
+        task = socket
+        socket.resume()
+        receive(socket, request: request, session: session, delay: delay)
+    }
+
+    private func receive(_ socket: URLSessionWebSocketTask, request: URLRequest, session: URLSession, delay: Int) {
+        socket.receive { [weak self, weak socket] result in
+            guard let self, let socket else { return }
+            switch result {
+            case .success(let message):
+                guard self.lock.withLock({ self.task === socket }) else { return }
+                if case .string(let text) = message, let wake = TellRelayTransport.parseWakeup(text) { self.onWake(wake) }
+                self.receive(socket, request: request, session: session, delay: 1)
+            case .failure:
+                self.lock.withLock {
+                    guard self.task === socket else { return }
+                    socket.cancel(with: .goingAway, reason: nil)
+                    self.retry = Task { [weak self, weak socket] in
+                        do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+                        guard let self, let socket else { return }
+                        self.lock.withLock {
+                            guard self.task === socket, !Task.isCancelled else { return }
+                            self.connect(request, session: session, delay: min(delay * 2, 60))
+                        }
+                    }
+                }
+            }
         }
     }
 
     public func stop() {
         lock.withLock {
-            stopped = true
+            retry?.cancel()
+            retry = nil
             task?.cancel(with: .goingAway, reason: nil)
             task = nil
         }

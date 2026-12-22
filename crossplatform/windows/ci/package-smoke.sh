@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Prüft unter Linux, was sich vom Packaging ohne Windows belegen lässt: die PowerShell-Skripte parsen fehlerfrei,
 # der Workflow-Entwurf ist gültiges YAML, und package.ps1 baut mit vpk aus einer tell.exe Setup.exe, portable.zip,
-# Prüfsummen und WinGet-Manifest. Ist Wine da, folgt der Velopack-Lebenszyklus (Installation, Umzug alter Daten, Update,
+# Prüfsummen und WinGet-Manifest. Schlank ist der Standard (kein Modell, Größen-Gate, Erststart-Download-Kennung in
+# tell.exe Pflicht); -BundleModel baut das Offline-Paket mit Modell auf Kanal win-offline. Ist Wine da, folgt der Velopack-Lebenszyklus (Installation, Umzug alter Daten, Update,
 # Deinstallation, Inhalt der Aufnahmen danach). Der Lebenszyklus braucht `win-update --feed`, das nur ein Prüfbau annimmt
 # (Feature `test-update-feed`); die Release-Fassung prüft wine-smoke.sh darauf, dass sie die Quelle ablehnt.
 #   package-smoke.sh <pfad/zu/tell.exe> [<pfad/zu/prüfbau/tell.exe>]
@@ -46,22 +47,58 @@ assert list(on) == ["workflow_dispatch"], on
 assert w["permissions"] == {"contents": "read"}
 print("ok   ci/windows-release.yml: nur workflow_dispatch,", len(w["jobs"]["windows-x64"]["steps"]), "Schritte")'
 
-echo "--- package.ps1"
-out=$(mktemp -d)
+echo "--- package.ps1 (schlank: Standard)"
+marker=tell-first-run-model-download/v1
 model=$(mktemp -d)/parakeet-tdt-0.6b-v3-int8
 mkdir -p "$model" && for f in encoder.int8.onnx decoder.int8.onnx joiner.int8.onnx tokens.txt; do echo "Platzhalter" > "$model/$f"; done
-pwsh -NoLogo -NoProfile -File packaging/package.ps1 -Exe "$exe" -ModelDir "$model" -OutDir "$out"
-for f in Tell-win-x64-Setup.exe Tell-win-x64-portable.zip SHA256SUMS.txt winget/LucaSchweigmann.Tell.installer.yaml; do
+# tell.exe ohne Erststart-Download darf nicht schlank gepackt werden; das Prüfen der Kennung lässt sich so belegen
+lean_exe="$exe"
+if ! grep -qa "$marker" "$exe"; then
+  refused=$(mktemp -d)
+  if pwsh -NoLogo -NoProfile -File packaging/package.ps1 -Exe "$exe" -OutDir "$refused" >"$refused/log" 2>&1; then
+    echo "FAIL schlankes Paket aus tell.exe ohne Erststart-Download"; exit 1
+  fi
+  grep -q "Erststart-Download" "$refused/log" && echo "ok   ohne $marker in tell.exe: schlankes Packen abgelehnt" || { echo "FAIL ${FUNCNAME:-smoke}: erwartete Ausgabe fehlt"; exit 1; }
+  # Bis model_download in der App verdrahtet ist, prüft der Rest eine Kopie mit angehängter Kennung
+  lean_exe=$(mktemp -d)/tell.exe
+  cp "$exe" "$lean_exe" && printf '%s' "$marker" >> "$lean_exe"
+fi
+out=$(mktemp -d)
+# -ModelDir ohne -BundleModel wird ignoriert (so ruft der bisherige Release-Workflow auf)
+pwsh -NoLogo -NoProfile -File packaging/package.ps1 -Exe "$lean_exe" -ModelDir "$model" -OutDir "$out"
+for f in Tell-win-x64-Setup.exe Tell-win-x64-portable.zip SHA256SUMS.txt winget/LucaSchweigmann.Tell.installer.yaml install.ps1; do
   [ -s "$out/$f" ] && echo "ok   $f" || { echo "FAIL $f fehlt"; exit 1; }
 done
 (cd "$out" && sha256sum -c SHA256SUMS.txt)
-file "$out/Tell-win-x64-Setup.exe"
+if command -v file >/dev/null; then file "$out/Tell-win-x64-Setup.exe"; fi
 echo "Inhalt portable.zip:"
 unzip -Z1 "$out/Tell-win-x64-portable.zip" | sort
-for entry in portable.flag current/tell.exe Update.exe current/models/parakeet-tdt-0.6b-v3-int8/tokens.txt; do
+for entry in portable.flag current/tell.exe Update.exe; do
   unzip -Z1 "$out/Tell-win-x64-portable.zip" | tr '\\' '/' | grep -qx "$entry" && echo "ok   Zip enthält $entry" || { echo "FAIL $entry fehlt im Zip"; exit 1; }
 done
+if unzip -Z1 "$out/Tell-win-x64-portable.zip" | tr '\\' '/' | grep -Eq '(^|/)models/|\.onnx$'; then echo "FAIL Modell im schlanken Zip"; exit 1; fi
+echo "ok   schlankes Zip ohne Modell"
+for f in Tell-win-x64-Setup.exe Tell-win-x64-portable.zip; do
+  size=$(stat -c %s "$out/$f")
+  [ "$size" -le $((50 * 1024 * 1024)) ] && echo "ok   $f $((size / 1024)) KiB (Gate 50 MB)" || { echo "FAIL $f $size Bytes > 50 MB"; exit 1; }
+done
+# Größen-Gate RED: mit 0 MB Grenze muss package.ps1 abbrechen
+gate=$(mktemp -d)
+if pwsh -NoLogo -NoProfile -File packaging/package.ps1 -Exe "$lean_exe" -OutDir "$gate" -MaxSizeMB 0 >"$gate/log" 2>&1; then
+  echo "FAIL Größen-Gate greift nicht"; exit 1
+fi
+grep -q "Größen-Gate" "$gate/log" && echo "ok   Größen-Gate bricht über der Grenze ab" || { echo "FAIL ${FUNCNAME:-smoke}: erwartete Ausgabe fehlt"; exit 1; }
 echo "Update-Feed:"; ls "$out/updates"
+
+echo "--- package.ps1 -BundleModel (Offline-Paket)"
+offline=$(mktemp -d)
+pwsh -NoLogo -NoProfile -File packaging/package.ps1 -Exe "$exe" -BundleModel -ModelDir "$model" -OutDir "$offline"
+for f in Tell-win-x64-offline-Setup.exe Tell-win-x64-offline-portable.zip SHA256SUMS.txt; do
+  [ -s "$offline/$f" ] && echo "ok   $f" || { echo "FAIL $f fehlt"; exit 1; }
+done
+unzip -Z1 "$offline/Tell-win-x64-offline-portable.zip" | tr '\\' '/' | grep -qx current/models/parakeet-tdt-0.6b-v3-int8/tokens.txt && echo "ok   Offline-Zip enthält das Modell" || { echo "FAIL ${FUNCNAME:-smoke}: erwartete Ausgabe fehlt"; exit 1; }
+ls "$offline/updates" | grep -q 'releases.win-offline.json' && echo "ok   eigener Update-Kanal win-offline" || { echo "FAIL Kanal win-offline fehlt: $(ls "$offline/updates")"; exit 1; }
+[ ! -e "$offline/winget" ] && echo "ok   kein WinGet-Manifest für das Offline-Paket"
 echo "WinGet-Manifest:"; grep -E 'PackageVersion|Scope|InstallerSha256|ElevationRequirement|InstallerUrl' "$out/winget/LucaSchweigmann.Tell.installer.yaml"
 ! grep -rq '{{' "$out/winget" && echo "ok   keine offenen Platzhalter"
 
@@ -71,8 +108,8 @@ if ! command -v wine >/dev/null || ! command -v Xvfb >/dev/null; then
 fi
 echo "--- Velopack-Lebenszyklus unter Wine (Prüfbau): installieren, umziehen, aktualisieren, deinstallieren"
 cur=$(mktemp -d); next=$(mktemp -d)
-pwsh -NoLogo -NoProfile -File packaging/package.ps1 -Exe "$testexe" -OutDir "$cur" >/dev/null
-pwsh -NoLogo -NoProfile -File packaging/package.ps1 -Exe "$testexe" -OutDir "$next" -Version 9.9.9 >/dev/null
+pwsh -NoLogo -NoProfile -File packaging/package.ps1 -Exe "$testexe" -OutDir "$cur" -SkipDownloaderCheck >/dev/null
+pwsh -NoLogo -NoProfile -File packaging/package.ps1 -Exe "$testexe" -OutDir "$next" -Version 9.9.9 -SkipDownloaderCheck >/dev/null
 export LC_ALL=C.UTF-8 WINEDEBUG=-all WINEPREFIX="$(mktemp -d)/prefix"
 Xvfb :96 -screen 0 1280x800x24 >/dev/null 2>&1 &
 xvfb=$!

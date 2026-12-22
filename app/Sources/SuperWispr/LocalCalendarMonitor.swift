@@ -63,12 +63,12 @@ final class LocalCalendarMonitor: ObservableObject {
     /// Termin → Kandidat. ID je Vorkommen (wiederkehrende Termine teilen sich die Termin-ID), Teilnehmer ohne mich.
     static func candidate(_ e: EKEvent) -> CalendarEventCandidate {
         let id = (e.eventIdentifier ?? e.calendarItemIdentifier) + "@\(Int(e.startDate.timeIntervalSince1970))"
-        let names = (e.attendees ?? []).filter { !$0.isCurrentUser }.compactMap { p -> String? in
-            if let n = p.name?.trimmingCharacters(in: .whitespaces), !n.isEmpty { return n }
-            let mail = p.url.absoluteString.replacingOccurrences(of: "mailto:", with: "")
-            return mail.isEmpty ? nil : mail
-        }
         let title = e.title?.trimmingCharacters(in: .whitespaces) ?? ""
-        return CalendarEventCandidate(id: id, title: title.isEmpty ? "Termin" : title, start: e.startDate, isAllDay: e.isAllDay, attendees: names)
+        var candidate = CalendarEventCandidate(id: id, title: title.isEmpty ? "Termin" : title, start: e.startDate, isAllDay: e.isAllDay)
+        candidate.participants = (e.attendees ?? []).filter { !$0.isCurrentUser }.compactMap {
+            Attendee.calendar(name: $0.name, url: $0.url)
+        }
+        candidate.recurringSeriesId = e.hasRecurrenceRules || e.isDetached ? e.calendarItemIdentifier : nil
+        return candidate
     }
 }

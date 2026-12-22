@@ -7,6 +7,7 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::json;
 use tell_core::glossary::{heard_key, valid_term};
+use zeroize::Zeroizing;
 
 pub(super) fn sorted_json(data: &impl Serialize) -> Result<Vec<u8>> {
     let value = serde_json::to_value(data).map_err(|_| "record")?;
@@ -33,6 +34,7 @@ pub(super) enum SharedProfile {
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) enum Kind {
+    Dictation,
     Document,
     GlossaryAlias,
     GlossaryTerm,
@@ -74,6 +76,13 @@ impl RecordKey {
             return false;
         }
         match self.kind {
+            Kind::Dictation => {
+                self.id.len() == 36
+                    && self.id.bytes().enumerate().all(|(i, b)| match i {
+                        8 | 13 | 18 | 23 => b == b'-',
+                        _ => b.is_ascii_digit() || (b'A'..=b'F').contains(&b),
+                    })
+            }
             Kind::Meeting => meetings::valid_id(&self.id),
             Kind::MeetingNote => self
                 .id
@@ -277,6 +286,33 @@ impl WireMeeting {
     }
 }
 
+/// The bundle every device writes for one dictation: a single immutable record.
+pub fn dictation(id: &str, text: &str, created: f64) -> Result<Zeroizing<Vec<u8>>> {
+    let device = "android".to_string();
+    let payload = json!({"id":id,"text":text.trim(),"createdAt":created,"sourceDevice":device});
+    let mut record = Record {
+        key: RecordKey::new(Kind::Dictation, id),
+        version: Version {
+            counter: 1,
+            device: device.clone(),
+        },
+        payload: Some(encode(&payload)?),
+        profile: None,
+        op: id.into(),
+        at: None,
+        base: None,
+        ancestry: vec![],
+    };
+    record.validate()?;
+    let bundle = Bundle {
+        id: id.into(),
+        device,
+        records: vec![record],
+        snapshot: None,
+    };
+    sorted_json(&bundle).map(Zeroizing::new)
+}
+
 impl Record {
     // Compare canonical payloads, even when peers escape slashes or emit whole
     // seconds as JSON integers. Otherwise an import would become a local edit.
@@ -284,6 +320,8 @@ impl Record {
         if !self.key.valid()
             || !self.version.valid()
             || self.op.is_empty()
+            || (self.key.kind == Kind::Dictation
+                && (self.payload.is_none() || self.version.counter != 1 || self.op != self.key.id))
             || self.ancestry.iter().any(|v| !v.valid())
             || self.base.as_ref().is_some_and(|b| !b.version.valid())
             || (!self.key.kind.merges_text() && (self.base.is_some() || !self.ancestry.is_empty()))
@@ -294,6 +332,31 @@ impl Record {
             return Ok(());
         };
         match self.key.kind {
+            Kind::Dictation => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields, rename_all = "camelCase")]
+                struct Dictation {
+                    id: String,
+                    text: String,
+                    created_at: f64,
+                    source_device: String,
+                }
+                let d: Dictation = decode(data)?;
+                if self.profile.is_some()
+                    || d.id != self.key.id
+                    || d.source_device != self.version.device
+                    || d.text
+                        .to_lowercase()
+                        .split(|c: char| !c.is_alphanumeric())
+                        .any(|word| matches!(word, "point" | "kunde" | "lokal"))
+                    || d.text.trim().is_empty()
+                    || d.text.len() > 512_000
+                    || !(0.0..=253402300799.0).contains(&d.created_at)
+                    || !matches!(d.source_device.as_str(), "iPhone" | "mac" | "android")
+                {
+                    return Err("privacy");
+                }
+            }
             Kind::Meeting => {
                 let m: WireMeeting = decode(data)?;
                 if m.id != self.key.id || Some(m.profile) != self.profile {
@@ -341,6 +404,8 @@ impl Bundle {
         let mut b: Self = serde_json::from_slice(&key.open(blob)?).map_err(|_| "bundle")?;
         if b.id.is_empty()
             || b.device.is_empty()
+            // This decoder serves the main vault. Dictations use a separate vault.
+            || b.records.iter().any(|r| r.key.kind == Kind::Dictation)
             || b.snapshot.as_ref().is_some_and(|s| {
                 s.parts
                     .iter()
@@ -353,4 +418,42 @@ impl Bundle {
         b.records.iter_mut().try_for_each(Record::validate)?;
         Ok(b)
     }
+}
+
+#[test]
+fn dictation_contract() {
+    let id = "91CFDC93-F418-47D5-A78F-F88694EF296C";
+    let record = |text: &str| -> Record {
+        serde_json::from_value(json!({
+            "key": {"kind": "dictation", "id": id},
+            "version": {"counter": 1, "device": "iPhone"}, "op": id,
+            "payload": encode(&json!({"id": id, "createdAt": 1, "text": text, "sourceDevice": "iPhone"})).unwrap()
+        })).unwrap()
+    };
+    let valid = record("Termin vereinbaren");
+    assert!(valid.clone().validate().is_ok());
+    let mut invalid_id = valid.clone();
+    invalid_id.key.id.make_ascii_lowercase();
+    assert!(!invalid_id.key.valid());
+    let mut deleted = valid.clone();
+    deleted.payload = None;
+    assert!(deleted.validate().is_err());
+    let mut edited = valid.clone();
+    edited.version.counter = 2;
+    assert!(edited.validate().is_err());
+    let mut wrong = valid.clone();
+    wrong.op = "other".into();
+    assert!(wrong.validate().is_err());
+    for text in ["(POINT)", "Kunde!", "nur LoKaL"] {
+        assert!(record(text).validate().is_err());
+    }
+    let key = tsb1::Pairing::create(None).unwrap().key;
+    let bundle = Bundle {
+        id: id.into(),
+        device: "iPhone".into(),
+        records: vec![valid],
+        snapshot: None,
+    };
+    let blob = key.seal(&sorted_json(&bundle).unwrap()).unwrap();
+    assert!(Bundle::open(&key, &blob).is_err());
 }

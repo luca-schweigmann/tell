@@ -1,6 +1,7 @@
 import Foundation
 import os
 import TellShared
+import TellMeetings
 
 /// Crash-safe sequential WAV chunk spool for iPhone meetings (Oracle P0.1/P0.2/P0.3 hardened):
 /// - Writes 0 bytes to disk until `start(preRoll:)` or `append(_:)` is explicitly invoked (`persist = true`).
@@ -78,6 +79,9 @@ nonisolated final class TellAudioSpool: @unchecked Sendable {
         var needsTranscription: Bool
         /// Build 21: what a crash must not lose, written as it changes.
         var title: String?
+        var attendees: [Attendee]?
+        var calendarEventTitle: String?
+        var recurringSeriesId: String?
         var people: [String]?
         var calendarEventID: String?
         var markers: [TellMeetingMarker]?
@@ -94,6 +98,9 @@ nonisolated final class TellAudioSpool: @unchecked Sendable {
             segments: [SegmentRecord] = [],
             needsTranscription: Bool = false,
             title: String? = nil,
+            attendees: [Attendee]? = nil,
+            calendarEventTitle: String? = nil,
+            recurringSeriesId: String? = nil,
             people: [String]? = nil,
             calendarEventID: String? = nil,
             markers: [TellMeetingMarker]? = nil,
@@ -109,6 +116,9 @@ nonisolated final class TellAudioSpool: @unchecked Sendable {
             self.segments = segments
             self.needsTranscription = needsTranscription
             self.title = title
+            self.attendees = attendees
+            self.calendarEventTitle = calendarEventTitle
+            self.recurringSeriesId = recurringSeriesId
             self.people = people
             self.calendarEventID = calendarEventID
             self.markers = markers
@@ -633,7 +643,8 @@ nonisolated final class TellAudioSpool: @unchecked Sendable {
             return count
         }
 
-        for partialURL in partials {
+        var unresolved = Set<String>()
+        for partialURL in partials where !unresolved.contains(partialURL.lastPathComponent) {
             let name = partialURL.lastPathComponent
             let idxStr = name
                 .dropFirst("segment-".count)
@@ -666,8 +677,21 @@ nonisolated final class TellAudioSpool: @unchecked Sendable {
             }
             let nextJournal = directory.appendingPathComponent(segmentPartialFilename(index: targetIndex))
             if targetIndex != segmentIndex, fileManager.fileExists(atPath: nextJournal.path) {
-                // The tail already went into its own journal before the kill; that one is recovered next.
-                try? fileManager.removeItem(at: partialURL)
+                // A truncated successor must not discard the only complete copy of the tail.
+                let tail = raw[(remainingStart * 2)..<(totalSamples * 2)]
+                do {
+                    let next = try Data(contentsOf: nextJournal)
+                    let common = min(next.count, tail.count)
+                    guard next.prefix(common) == tail.prefix(common) else { throw CocoaError(.fileReadCorruptFile) }
+                    if next.count < tail.count {
+                        try tail.write(to: nextJournal, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+                    }
+                    try fileManager.removeItem(at: partialURL)
+                } catch {
+                    // Keep both for retry. Converting the successor now would mask the conflict.
+                    unresolved.insert(nextJournal.lastPathComponent)
+                    hadReadError = true
+                }
                 continue
             }
             let targetWAV = directory.appendingPathComponent(chunkFilename(index: targetIndex))

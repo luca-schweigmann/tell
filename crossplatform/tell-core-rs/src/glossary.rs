@@ -15,6 +15,8 @@ use std::sync::Mutex;
 /// wie `glossary_learn.MAX_TERM_LEN` / `MAX_TERMS`
 pub const MAX_TERM_LENGTH: usize = 64;
 pub const MAX_TERMS: usize = 500;
+/// Höchstens so viele „gehört als“-Formen nach einem Import (eine präparierte Datei bläht das Glossar nicht unbegrenzt auf)
+pub const MAX_ALIASES: usize = 2_000;
 
 static LOCK: Mutex<()> = Mutex::new(());
 
@@ -31,7 +33,7 @@ impl GlossaryData {
 }
 
 /// Ein gelerntes Paar (für „Rückgängig“)
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Learned {
     pub heard: String,
     pub canonical: String,
@@ -360,6 +362,61 @@ impl GlossaryStore {
         Some(data_of(&o))
     }
 
+    /// Tabellen-Export: Kopfzeile, dann je Schreibweise eine Zeile und je „gehört als“ eine weitere (`Schreibweise,Gehört als`)
+    pub fn export_csv(g: &GlossaryData) -> Vec<u8> {
+        let mut out = String::from("Schreibweise,Gehört als\r\n");
+        let mut row = |a: &str, b: &str| {
+            out.push_str(&csv_field(a));
+            out.push(',');
+            out.push_str(&csv_field(b));
+            out.push_str("\r\n");
+        };
+        for t in &g.terms {
+            let heard: Vec<&String> = g.aliases.iter().filter(|(_, f)| *f == t).map(|(h, _)| h).collect();
+            if heard.is_empty() {
+                row(t, "");
+            }
+            for h in heard {
+                row(t, h);
+            }
+        }
+        for (h, f) in g.aliases.iter().filter(|(_, f)| !g.terms.contains(f)) {
+            row(f, h);
+        }
+        out.into_bytes()
+    }
+
+    /// CSV (Komma oder Semikolon, Anführungszeichen wie Excel) mit Spalten „Schreibweise[,Gehört als]“; Kopfzeile optional
+    pub fn parse_csv(data: &[u8]) -> Option<GlossaryData> {
+        let text = std::str::from_utf8(data).ok()?.trim_start_matches('\u{feff}');
+        let sep = if text.lines().next().is_some_and(|l| l.contains(';') && !l.contains(',')) { ';' } else { ',' };
+        let mut g = GlossaryData::default();
+        for (i, line) in text.lines().enumerate() {
+            let cols = csv_split(line, sep);
+            let term = cols.first().map(|c| c.trim()).unwrap_or("");
+            let heard = cols.get(1).map(|c| c.trim()).unwrap_or("");
+            if i == 0 && matches!(term.to_lowercase().as_str(), "schreibweise" | "term" | "begriff" | "wort") {
+                continue;
+            }
+            if !valid_term(term) {
+                continue;
+            }
+            if !g.terms.iter().any(|t| t == term) {
+                g.terms.push(term.to_string());
+            }
+            let h = heard_key(heard);
+            if valid_term(&h) && h != term {
+                g.aliases.insert(h, term.to_string());
+            }
+        }
+        (!g.terms.is_empty()).then_some(g)
+    }
+
+    /// JSON (Export oder `glossary.json`) oder CSV
+    pub fn parse_any(data: &[u8]) -> Option<GlossaryData> {
+        Self::parse(data).or_else(|| Self::parse_csv(data))
+    }
+
     /// Dazumischen: Bestehendes bleibt, Neues kommt dazu; bei gleicher „gehört“-Form gewinnt die importierte Schreibweise.
     pub fn merge(&self, incoming: &GlossaryData) -> MergeResult {
         let mut result = MergeResult::default();
@@ -375,6 +432,9 @@ impl GlossaryStore {
             for (heard, fixed) in &incoming.aliases {
                 let h = heard_key(heard);
                 if !valid_term(&h) || !valid_term(fixed) || &h == fixed || aliases.get(&h) == Some(fixed) {
+                    continue;
+                }
+                if !aliases.contains_key(&h) && aliases.len() >= MAX_ALIASES {
                     continue;
                 }
                 aliases.insert(h, fixed.clone());
@@ -394,9 +454,98 @@ impl GlossaryStore {
     }
 }
 
+/// Zeichen, mit denen Excel und Co. eine Zelle als Formel lesen
+const FORMULA_STARTS: [char; 6] = ['=', '+', '-', '@', '\t', '\r'];
+
+fn csv_field(s: &str) -> String {
+    // Formel-Anfänge entschärfen, damit Excel nichts ausführt (auch Tab und Wagenrücklauf vor der Formel)
+    let s = if s.starts_with(FORMULA_STARTS) { format!("'{s}") } else { s.to_string() };
+    if s.contains([',', ';', '"', '\n', '\r']) {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s
+    }
+}
+
+fn csv_split(line: &str, sep: char) -> Vec<String> {
+    let mut cols = vec![String::new()];
+    let mut quoted = false;
+    let mut chars = line.trim_end_matches('\r').chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' if quoted && chars.peek() == Some(&'"') => {
+                chars.next();
+                cols.last_mut().expect("Spalte").push('"');
+            }
+            '"' => quoted = !quoted,
+            c if c == sep && !quoted => cols.push(String::new()),
+            c => cols.last_mut().expect("Spalte").push(c),
+        }
+    }
+    for c in cols.iter_mut() {
+        if c.starts_with('\'') && c[1..].starts_with(FORMULA_STARTS) {
+            c.remove(0);
+        }
+    }
+    cols
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn csv_roundtrip_keeps_terms_and_heard_forms() {
+        let mut g = GlossaryData { terms: vec!["Mauritz".into(), "Next.js".into(), "A, B".into()], aliases: BTreeMap::new() };
+        g.aliases.insert("moritz".into(), "Mauritz".into());
+        g.aliases.insert("next js".into(), "Next.js".into());
+        let csv = GlossaryStore::export_csv(&g);
+        let text = String::from_utf8(csv.clone()).unwrap();
+        assert!(text.starts_with("Schreibweise,Gehört als"), "{text}");
+        assert!(text.contains("\"A, B\","), "{text}");
+        assert_eq!(GlossaryStore::parse_any(&csv), Some(g.clone()));
+        assert_eq!(GlossaryStore::parse_any(&GlossaryStore::export(&g)), Some(g));
+        let semi = GlossaryStore::parse_csv("Supabase;supa base\nGemma 4;\n".as_bytes()).unwrap();
+        assert_eq!(semi.terms, vec!["Supabase", "Gemma 4"]);
+        assert_eq!(semi.aliases.get("supa base").map(String::as_str), Some("Supabase"));
+        assert_eq!(GlossaryStore::parse_any(b"\x00\xff"), None);
+    }
+
+    #[test]
+    fn csv_export_defuses_formulas_behind_tab_and_carriage_return() {
+        let mut g = GlossaryData { terms: vec!["\t=HYPERLINK(1)".into(), "=1+1".into()], aliases: BTreeMap::new() };
+        g.aliases.insert("x y".into(), "=1+1".into());
+        let text = String::from_utf8(GlossaryStore::export_csv(&g)).unwrap();
+        for line in text.lines().skip(1) {
+            let first = line.trim_start_matches('"');
+            assert!(first.starts_with('\''), "Formel nicht entschärft: {line:?}");
+        }
+        assert!(csv_field("\r=cmd").starts_with("\"'\r"), "{:?}", csv_field("\r=cmd"));
+        assert_eq!(csv_split(&csv_field("\t=x"), ',')[0], "\t=x");
+    }
+
+    #[test]
+    fn merge_caps_new_heard_forms_at_max_aliases() {
+        let dir = std::env::temp_dir().join(format!("tell-gloss-cap-{}", crate::fsutil::short_id()));
+        let store = GlossaryStore::new(dir.join("glossary.json"));
+        let mut g = GlossaryData { terms: vec!["Ziel".into()], aliases: BTreeMap::new() };
+        for i in 0..(MAX_ALIASES + 300) {
+            g.aliases.insert(format!("gehoert {i}"), "Ziel".into());
+        }
+        let r = store.merge(&g);
+        assert_eq!(r.aliases, MAX_ALIASES);
+        assert_eq!(store.load().aliases.len(), MAX_ALIASES);
+        // Vorhandene Formen dürfen trotz voller Liste umgeschrieben werden
+        let first = store.load().aliases.keys().next().cloned().unwrap();
+        let mut again = GlossaryData { terms: vec!["Anders".into()], aliases: BTreeMap::new() };
+        again.aliases.insert(first.clone(), "Anders".into());
+        again.aliases.insert("ganz neu".into(), "Anders".into());
+        store.merge(&again);
+        let after = store.load();
+        assert_eq!(after.aliases.get(&first).map(String::as_str), Some("Anders"));
+        assert!(!after.aliases.contains_key("ganz neu"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn valid_terms() {

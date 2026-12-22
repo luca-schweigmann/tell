@@ -1,4 +1,5 @@
 import SwiftUI
+import TellShared
 import UIKit
 
 /// `Geräte-Sync` (`D-017`, no iCloud): End-to-end encrypted sync over Tell Relay & Bonjour Wi-Fi.
@@ -23,12 +24,34 @@ struct TellDeviceSyncView: View {
     @State private var showsPairingCode = false
 
     private var sync: TellSyncController { companion.sync }
+    /// „Alles nur auf diesem iPhone“ or Incognito: `TellSyncStore` moves nothing while either is on.
+    private var isLocked: Bool { companion.agents.settings.locked }
 
     var body: some View {
         SettingsPageScaffold(title: "Devices") {
 
             if sync.isConnected {
                 statusCard
+                if isLocked {
+                    // „Jetzt synchronisieren“ would otherwise do nothing without a word.
+                    feedbackRow(String(localized: "Sync is paused: everything stays on this iPhone."), isError: false, icon: "lock.fill")
+                        .accessibilityIdentifier("sync-paused-notice")
+                }
+                SettingsCard {
+                    SettingsToggleRow(
+                        title: String(localized: "Sync dictation profiles"),
+                        detail: String(localized: "Your Mac’s profiles appear in History and in the keyboard."),
+                        isOn: Binding(
+                            get: { sync.syncProfiles },
+                            set: { enabled in
+                                sync.setProfileSync(enabled)
+                                if enabled { sync.scheduleDebouncedSync(companion: companion, delay: 0) }
+                            }
+                        )
+                    )
+                    .disabled(isLocked)
+                    .accessibilityIdentifier("sync-profiles-toggle")
+                }
                 connectedActionsCard
                 pairAnotherCard
                 if let message = sync.statusMessage {
@@ -48,6 +71,8 @@ struct TellDeviceSyncView: View {
                     feedbackRow(error, isError: true)
                 }
             }
+
+            AgentSettingsCard(agents: companion.agents, isPaired: sync.isConnected)
 
             // „Ende-zu-Ende verschlüsselt“ appears once: in the status card when connected, here otherwise.
             Text(sync.isConnected
@@ -285,8 +310,8 @@ struct TellDeviceSyncView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .disabled(sync.isSyncing)
-
+            .disabled(sync.isSyncing || isLocked)
+            .opacity(isLocked ? 0.45 : 1)
         }
     }
 
@@ -721,11 +746,11 @@ struct TellDeviceSyncView: View {
         }
     }
 
-    private func feedbackRow(_ text: String, isError: Bool) -> some View {
+    private func feedbackRow(_ text: String, isError: Bool, icon: String? = nil) -> some View {
         HStack(spacing: 10) {
-            Image(systemName: isError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+            Image(systemName: icon ?? (isError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill"))
                 .font(.subheadline)
-                .foregroundStyle(isError ? HexTheme.danger : HexTheme.success)
+                .foregroundStyle(isError ? HexTheme.danger : icon == nil ? HexTheme.success : HexTheme.textMuted)
             Text(text)
                 .font(.footnote)
                 .foregroundStyle(HexTheme.textBase)
@@ -750,4 +775,361 @@ struct TellDeviceSyncView: View {
     /// „Gerät hinzufügen“ and the old subtitle leave at once, so they never show through the QR
     /// code and the new subtitle while those fade in.
     static let swap: AnyTransition = .asymmetric(insertion: .opacity, removal: .identity)
+}
+
+/// Privacy switches, shared dictations and the optional agent webhook, in the Tell V2 cards.
+struct AgentSettingsCard: View {
+    let agents: MobileAgents
+    /// Shared dictations travel over TellSync: without a paired device the switch has nothing to do.
+    var isPaired = true
+    @State private var url = ""
+    @State private var privateNetwork = false
+    @State private var showsWebhook = false
+    @State private var showSecret = false
+    @State private var copiedSecret = false
+    @State private var confirmsNewKey = false
+    @State private var confirmsRemoval = false
+    @State private var isTesting = false
+    @Environment(\.scenePhase) private var phase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var locked: Bool { agents.settings.locked }
+    private var trimmedURL: String { url.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    private func toggle(_ key: WritableKeyPath<MobileSharing, Bool>) -> Binding<Bool> {
+        Binding(get: { agents.settings[keyPath: key] }, set: { value in
+            agents.update { $0[keyPath: key] = value }
+            agents.resume()
+        })
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            SettingsSectionHeader(title: "Privacy")
+            SettingsCard {
+                SettingsToggleRow(
+                    title: String(localized: "Everything only on this iPhone"),
+                    detail: String(localized: "No sync, no shared dictations, no webhook."),
+                    isOn: toggle(\.deviceOnly)
+                )
+                .accessibilityIdentifier("agents-device-only")
+                SettingsDivider()
+                SettingsToggleRow(
+                    title: String(localized: "Incognito"),
+                    detail: String(localized: "Sync and the webhook pause while it’s on."),
+                    isOn: toggle(\.incognito)
+                )
+                .accessibilityIdentifier("agents-incognito")
+            }
+
+            SettingsSectionHeader(title: "Agents")
+            SettingsCard {
+                SettingsToggleRow(
+                    title: String(localized: "Share dictations with your Mac"),
+                    detail: isPaired
+                        ? String(localized: "New app dictations as text, end-to-end encrypted. No audio, keyboard dictations or password fields.")
+                        : String(localized: "Pair your Mac above first."),
+                    isOn: toggle(\.syncDictations)
+                )
+                .disabled(locked || !isPaired)
+                .accessibilityIdentifier("agents-share-dictations")
+                SettingsDivider()
+                webhookHeader
+                if showsWebhook {
+                    SettingsDivider()
+                    webhook
+                }
+            }
+            .disabled(locked)
+            .opacity(locked ? 0.55 : 1)
+            .clipShape(RoundedRectangle(cornerRadius: HexTheme.cardRadius, style: .continuous))
+
+            if locked {
+                Label("Paused while “Everything only on this iPhone” or Incognito is on.", systemImage: "lock.fill")
+                    .font(.footnote)
+                    .foregroundStyle(HexTheme.textMuted)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, 16)
+                    .accessibilityIdentifier("agents-locked-notice")
+            }
+        }
+        .onAppear {
+            url = agents.settings.endpoint?.url ?? ""
+            privateNetwork = agents.settings.privateNetwork
+            showsWebhook = agents.settings.endpoint != nil
+        }
+        .onDisappear { agents.status = nil }
+        .onChange(of: phase) { if phase != .active { showSecret = false } }
+        .onChange(of: agents.settings.locked) { if agents.settings.locked { showSecret = false } }
+        .sensoryFeedback(.success, trigger: copiedSecret) { _, copied in copied }
+        .alert("Create a new key?", isPresented: $confirmsNewKey) {
+            Button("Cancel", role: .cancel) {}
+            Button("New key", role: .destructive) { save() }
+        } message: {
+            Text("The current key stops working right away. Enter the new key where the webhook arrives.")
+        }
+        .alert("Remove webhook?", isPresented: $confirmsRemoval) {
+            Button("Cancel", role: .cancel) {}
+            Button("Remove", role: .destructive) { remove() }
+        } message: {
+            Text("Tell stops sending to this address and deletes its key from this iPhone.")
+        }
+    }
+
+    private var webhookHeader: some View {
+        Button {
+            withAnimation(HexMotion.trayAnimation(reduceMotion: reduceMotion)) { showsWebhook.toggle() }
+        } label: {
+            HStack(spacing: 12) {
+                SettingsRowLabel(
+                    title: String(localized: "Agent webhook"),
+                    detail: webhookSummary
+                )
+                Spacer(minLength: 8)
+                Image(systemName: showsWebhook ? "chevron.up" : "chevron.down")
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(HexTheme.textMuted)
+                    .accessibilityHidden(true)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+            .frame(minHeight: 54)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("agents-webhook")
+    }
+
+    private var webhookSummary: String {
+        guard let endpoint = agents.settings.endpoint else { return String(localized: "Optional, for your own agents") }
+        let host = URL(string: endpoint.url)?.host() ?? endpoint.url
+        return agents.settings.push ? String(localized: "On · \(host)") : String(localized: "Off · \(host)")
+    }
+
+    private var webhook: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Sends new app dictations and standard meetings with transcript to your HTTPS address. Local, POINT and client meetings stay on this iPhone.")
+                .font(.footnote)
+                .foregroundStyle(HexTheme.textMuted)
+                .fixedSize(horizontal: false, vertical: true)
+
+            TextField("https://…" as String, text: $url)
+                .font(.callout.monospaced())
+                .keyboardType(.URL)
+                .textContentType(.URL)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .submitLabel(.done)
+                .onSubmit { if canSave { requestSave() } }
+                .foregroundStyle(HexTheme.textBase)
+                .padding(12)
+                .frame(minHeight: 44)
+                .background(HexTheme.layer01, in: RoundedRectangle(cornerRadius: HexTheme.controlRadius, style: .continuous))
+                .accessibilityLabel("Webhook address")
+                .accessibilityIdentifier("agents-webhook-url")
+
+            if trimmedURL.lowercased().hasPrefix("http://") {
+                Label("Only HTTPS addresses are allowed.", systemImage: "exclamationmark.triangle.fill")
+                    .font(.footnote)
+                    .foregroundStyle(HexTheme.danger)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Toggle(isOn: $privateNetwork) {
+                SettingsRowLabel(
+                    title: String(localized: "Allow private network or tailnet"),
+                    detail: String(localized: "Only for addresses you run yourself.")
+                )
+            }
+            .tint(HexTheme.success)
+            .frame(minHeight: 44)
+
+            capsule(saveTitle, prominent: agents.settings.endpoint == nil) { requestSave() }
+                .disabled(!canSave)
+                .opacity(canSave ? 1 : 0.45)
+                .accessibilityIdentifier("agents-webhook-save")
+
+            if let endpoint = agents.settings.endpoint {
+                SettingsDivider(leading: 0)
+                endpointControls(endpoint)
+            }
+
+            if let status = agents.status {
+                Text(status)
+                    .font(.footnote)
+                    .foregroundStyle(HexTheme.textBase)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("agents-webhook-status")
+            }
+        }
+        .padding(16)
+    }
+
+    @ViewBuilder
+    private func endpointControls(_ endpoint: WebhookEndpoint) -> some View {
+        Toggle(isOn: toggle(\.push)) {
+            SettingsRowLabel(title: String(localized: "Send to this address"))
+        }
+        .tint(HexTheme.success)
+        .frame(minHeight: 44)
+        .accessibilityIdentifier("agents-webhook-send")
+
+        if showSecret, phase == .active, !locked, let data = agents.secrets.secret(for: endpoint.secretRef) {
+            let secret = String(decoding: data, as: UTF8.self)
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Signing key for the X-Tell-Signature-256 header")
+                    .font(.footnote)
+                    .foregroundStyle(HexTheme.textMuted)
+                Text(secret)
+                    .font(.caption.monospaced())
+                    .foregroundStyle(HexTheme.textBase)
+                    .textSelection(.enabled)
+                    .privacySensitive()
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(HexTheme.layer01, in: RoundedRectangle(cornerRadius: HexTheme.controlRadius, style: .continuous))
+                HStack(spacing: 10) {
+                    capsule(String(localized: "Hide key"), prominent: false) { showSecret = false }
+                    Button {
+                        UIPasteboard.general.setItems(
+                            [[UIPasteboard.typeAutomatic: secret]],
+                            options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(120)]
+                        )
+                        copiedSecret = true
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { copiedSecret = false }
+                    } label: {
+                        Label(copiedSecret ? String(localized: "Copied") : String(localized: "Copy key"),
+                              systemImage: copiedSecret ? "checkmark" : "doc.on.doc")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(copiedSecret ? HexTheme.success : HexTheme.textBase)
+                            .lineLimit(1)
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                            .background(HexTheme.surfaceMuted, in: Capsule())
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("agents-webhook-copy-key")
+                }
+                Text("Copied keys clear from the clipboard after 2 minutes.")
+                    .font(.caption)
+                    .foregroundStyle(HexTheme.textMuted)
+            }
+        } else {
+            capsule(String(localized: "Show key"), prominent: false) {
+                // A locked keychain gives no key: say so instead of a button that does nothing.
+                if agents.secrets.secret(for: endpoint.secretRef) == nil {
+                    agents.status = String(localized: "The keychain is locked. Unlock your iPhone and try again.")
+                } else {
+                    showSecret = true
+                }
+            }
+                .accessibilityIdentifier("agents-webhook-show-key")
+        }
+
+        VStack(alignment: .leading, spacing: 6) {
+            Button {
+                isTesting = true
+                Task {
+                    let result = await agents.dispatcher.sendTestEvent(to: endpoint.id)
+                    agents.status = MobileAgents.testMessage(ok: result.ok, httpCode: result.httpCode, error: result.error)
+                    isTesting = false
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    if isTesting { ProgressView().controlSize(.small) }
+                    Text(isTesting ? String(localized: "Sending test…") : String(localized: "Send test"))
+                }
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(HexTheme.textBase)
+                .lineLimit(1)
+                .frame(maxWidth: .infinity, minHeight: 44)
+                .background(HexTheme.surfaceMuted, in: Capsule())
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(!agents.settings.push || isTesting)
+            .opacity(agents.settings.push ? 1 : 0.45)
+            .accessibilityIdentifier("agents-webhook-test")
+            if !agents.settings.push {
+                Text("Turn on sending to test the address.")
+                    .font(.footnote)
+                    .foregroundStyle(HexTheme.textMuted)
+            }
+        }
+
+        if let last = agents.last, last.endpointID == endpoint.id {
+            Text(Self.deliveryLine(last))
+                .font(.footnote)
+                .foregroundStyle(HexTheme.textMuted)
+                .accessibilityIdentifier("agents-webhook-last")
+        }
+
+        Button(role: .destructive) {
+            confirmsRemoval = true
+        } label: {
+            Text("Remove webhook")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(HexTheme.danger)
+                .frame(maxWidth: .infinity, minHeight: 44)
+                .background(HexTheme.dangerSurface, in: Capsule())
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("agents-webhook-remove")
+    }
+
+    /// The last delivery, as a person reads it: what happened, and when.
+    static func deliveryLine(_ entry: WebhookOutbox.Entry) -> String {
+        let when = Date(timeIntervalSince1970: entry.updatedAt).formatted(.relative(presentation: .named))
+        switch entry.status {
+        case .delivered: return String(localized: "Last event delivered \(when).")
+        case .pending: return String(localized: "Last event waiting to be sent again (\(when)).")
+        case .dead: return String(localized: "Last event stopped after several failed attempts (\(when)).")
+        case .cancelled: return String(localized: "Last event held back for privacy (\(when)).")
+        }
+    }
+
+    private var canSave: Bool { !trimmedURL.isEmpty }
+
+    private var saveTitle: String {
+        guard let endpoint = agents.settings.endpoint else { return String(localized: "Save and create key") }
+        return trimmedURL == endpoint.url && privateNetwork == agents.settings.privateNetwork
+            ? String(localized: "Create new key…")
+            : String(localized: "Save new address…")
+    }
+
+    /// A first address saves at once; changing one replaces the key, so that asks first.
+    private func requestSave() {
+        if agents.settings.endpoint == nil { save() } else { confirmsNewKey = true }
+    }
+
+    private func save() {
+        url = trimmedURL
+        showSecret = agents.configure(url: trimmedURL, privateNetwork: privateNetwork)
+        if showSecret { showsWebhook = true }
+    }
+
+    private func remove() {
+        showSecret = false
+        agents.removeTarget()
+        if agents.settings.endpoint == nil {
+            url = ""
+            privateNetwork = false
+        }
+    }
+
+    private func capsule(_ title: String, prominent: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(prominent ? HexTheme.textContrast : HexTheme.textBase)
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
+                .frame(maxWidth: .infinity, minHeight: 44)
+                .background(prominent ? HexTheme.bgContrast : HexTheme.surfaceMuted, in: Capsule())
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
 }

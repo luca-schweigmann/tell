@@ -274,7 +274,7 @@ fn mcp_config_returns_launchable_stdio_config_and_cli_overview() {
     assert!(!home.path().join("config.json").exists());
     let metadata = ok_json(&ctx, &["mcp", "--json"]);
     assert_eq!(metadata["transport"], "stdio");
-    assert_eq!(metadata["tools"].as_array().unwrap().len(), 5);
+    assert_eq!(metadata["tools"].as_array().unwrap().len(), 11);
 }
 
 #[test]
@@ -312,7 +312,7 @@ fn mcp_stdio_handshake_calls_errors_and_privacy() {
         serde_json::from_str(by_id(j!(id))["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
     };
     assert_eq!(by_id(j!(1))["result"]["protocolVersion"], "2025-03-26");
-    assert_eq!(by_id(j!("list"))["result"]["tools"].as_array().unwrap().len(), 5);
+    assert_eq!(by_id(j!("list"))["result"]["tools"].as_array().unwrap().len(), 11);
     assert_eq!(payload(2)["ok"], true);
     assert_eq!(payload(3)["terms"], j!(["Mauritz"]));
     assert_eq!(payload(3)["aliases"], j!([{"heard": "moritz", "fixed": "Mauritz"}]));
@@ -980,4 +980,41 @@ fn real_binary_follows_the_contract() {
     assert_eq!(o.status.code(), Some(0));
     let o = run(&["postprocess", "--text", "Ähm hallo", "--json"]);
     assert_eq!(serde_json::from_slice::<Value>(&o.stdout).unwrap()["text"], "Hallo");
+}
+
+#[test]
+fn stdio_reads_only_granted_standard_meeting_resources() {
+    use std::process::{Command, Stdio};
+    use std::io::Write;
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join("data/meetings");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(home.path().join("mcp-access.json"), br#"{"sharedMeetings":["open","locked","unknown","open"]}"#).unwrap();
+    for (id, privacy) in [("open", "standard"), ("locked", "local"), ("unknown","new"), ("hidden","standard")] {
+        let m = j!({"id":id,"privacy":privacy,"title":format!("Fixture-{id}"),"started":1.0,
+            "segments":[{"ts_sec":1,"speaker":"Me","text":format!("Text-{id}")}]});
+        std::fs::write(dir.join(format!("{id}.json")), m.to_string()).unwrap();
+    }
+    let mut child = Command::new(env!("CARGO_BIN_EXE_tell")).arg("mcp").env("TELL_HOME",home.path())
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    for (id, method, params) in [
+        (1,"resources/list", j!({})),
+        (2,"resources/read",j!({"uri":"tell://meetings/open/transcript"})),
+        (3,"tools/call",j!({"name":"list_meetings","arguments":{}})),
+        (4,"resources/read",j!({"uri":"tell://meetings/locked"})),
+    ] {
+        writeln!(stdin,"{}",j!({"jsonrpc":"2.0","id":id,"method":method,"params":params})).unwrap();
+    }
+    drop(stdin);
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let text = String::from_utf8(output.stdout).unwrap();
+    for id in ["locked","unknown","hidden"] { assert!(!text.contains(id)); }
+    let lines: Vec<Value> = text.lines().map(|line|serde_json::from_str(line).unwrap()).collect();
+    assert_eq!(lines[0]["result"]["resources"].as_array().unwrap().len(),3);
+    assert!(lines[1]["result"]["contents"][0]["text"].as_str().unwrap().contains("Text-open"));
+    assert_eq!(lines[2]["result"]["structuredContent"]["meetings"].as_array().unwrap().len(), 1);
+    assert_eq!(lines[2]["result"]["structuredContent"]["meetings"][0]["title"],"Fixture-open");
+    assert_eq!(lines[3]["error"]["code"],-32002);
 }

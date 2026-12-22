@@ -1,4 +1,5 @@
 import AppKit
+import SwiftUI
 import XCTest
 @testable import SuperWispr
 
@@ -94,7 +95,538 @@ enum AppShotFixture {
 @MainActor
 final class AppShotTests: XCTestCase {
     private typealias F = AppShotFixture
+
+    private var tell: FrontApp { FrontApp(pid: getpid(), bundleID: "app.tell", name: "Tell") }
+
+    private func settingsWindow(_ state: AppState) throws -> SettingsWindowController {
+        _ = NSApplication.shared
+        state.persistsSettingsTab = false
+        state.settingsTab = .general
+        let controller = SettingsWindowController(state: state)
+        let window = try XCTUnwrap(controller.window)
+        controller.windowFrameAutosaveName = ""
+        window.alphaValue = 0
+        window.animationBehavior = .none
+        window.setFrame(NSRect(origin: offscreen.origin, size: SettingsWindowController.size), display: false)
+        window.orderFrontRegardless()
+        window.setFrameOrigin(offscreen.origin)
+        window.layoutIfNeeded()
+        return controller
+    }
+
+    private func closeSettingsWindow(_ controller: SettingsWindowController) {
+        controller.window?.makeFirstResponder(nil)
+        controller.window?.orderOut(nil)
+        controller.close()
+    }
+
+    private func cgBounds(_ window: NSWindow) -> CGRect {
+        CGRect(x: window.frame.minX, y: (NSScreen.screens.first?.frame.height ?? 0) - window.frame.maxY,
+               width: window.frame.width, height: window.frame.height)
+    }
+
+    func testSettingsSelfShot() async throws {
+        let state = AppState()
+        let controller = try settingsWindow(state)
+        let window = try XCTUnwrap(controller.window)
+        defer { closeSettingsWindow(controller) }
+        let app = tell, bounds = cgBounds(window), id = CGWindowID(window.windowNumber)
+        XCTAssertNil(ContextCapture.externalApplication(getpid()))
+        let expected: [SettingsTab: String] = [.general: "Töne abspielen", .dictation: "Diktierprofile",
+                                                .capture: "App-Shots", .agents: "KI-Agents", .advanced: "Spracherkennung"]
+        for tab in SettingsTab.allCases {
+            state.settingsTab = tab
+            await F.settle()
+            window.layoutIfNeeded()
+            let facts = await Task.detached(priority: .userInitiated) {
+                await AppShotContext.read(app: app, mouse: nil, bounds: bounds, isDark: false, windowID: id)
+            }.value
+            XCTAssertFalse(facts.ctx.secure, tab.title)
+            XCTAssertNil(facts.ctx.deepContext)
+            XCTAssertEqual(facts.ctx.windowTitle, tab.title)
+            XCTAssertTrue(facts.text.joined().contains(try XCTUnwrap(expected[tab])), tab.title)
+        }
+    }
+
+    func testRemoteViewFocusAllowsExternalOwnerButNeverTell() {
+        let host: pid_t = getpid() + 1
+        let remote = host + 1
+        XCTAssertTrue(ContextCapture.acceptsFocusedOwner(host, hostPID: host))
+        XCTAssertTrue(ContextCapture.acceptsFocusedOwner(remote, hostPID: host))
+        XCTAssertFalse(ContextCapture.acceptsFocusedOwner(getpid(), hostPID: host))
+        XCTAssertFalse(ContextCapture.acceptsFocusedOwner(0, hostPID: host))
+        XCTAssertFalse(ContextCapture.acceptsFocusedOwner(-1, hostPID: host))
+        XCTAssertFalse(ContextCapture.acceptsFocusedOwner(remote, hostPID: getpid()))
+    }
+
+    private func ownWindow(_ content: NSView) -> NSWindow {
+        _ = NSApplication.shared
+        let window = NSWindow(contentRect: offscreen, styleMask: .borderless, backing: .buffered, defer: false)
+        window.contentView = content
+        showOffscreen(window)
+        return window
+    }
+
+    func testOwnShotScrubsBearerInWalkAndFacts() async throws {
+        let field = NSTextField(string: "Hinweis Bearer dummyToken42")
+        let window = ownWindow(field)
+        defer { window.close() }
+        window.title = "API_KEY=dummyKey42"
+        XCTAssertTrue(window.makeFirstResponder(field))
+        let editor = try XCTUnwrap(window.firstResponder as? NSTextView)
+        editor.setSelectedRange(NSRange(location: editor.string.utf16.count, length: 0))
+        let bounds = cgBounds(window), id = CGWindowID(window.windowNumber)
+        let walk = await AppShotAX.walk(pid: getpid(), visible: bounds, wantsText: true, windowID: id)
+        let facts = await AppShotContext.read(app: tell, mouse: nil, bounds: bounds, isDark: false, windowID: id)
+        XCTAssertEqual(walk.pageTitle, "API_KEY=[REDACTED]")
+        XCTAssertEqual(facts.ctx.windowTitle, "API_KEY=[REDACTED]")
+        XCTAssertEqual(facts.ctx.before, "Hinweis Bearer [REDACTED]")
+        for lines in [walk.text, facts.text] {
+            XCTAssertTrue(lines.contains("Hinweis Bearer [REDACTED]"))
+            XCTAssertFalse(lines.joined().contains("dummyToken42"))
+        }
+    }
+
+    func testOwnShotChecksWholeDisplayOrExactWindow() async {
+        let back = ownWindow(NSHostingView(rootView: SecureField("Passwort", text: .constant("Beispiel"))))
+        let front = ownWindow(NSTextField(string: "Normales Fenster"))
+        defer { front.close(); back.close() }
+        back.setFrameOrigin(NSPoint(x: offscreen.maxX + 20, y: offscreen.minY))
+        back.layoutIfNeeded()
+        let area = cgBounds(front).union(cgBounds(back))
+        func walk(_ id: CGWindowID?) async -> AppShotAX.Walk {
+            await AppShotAX.walk(pid: getpid(), visible: area, wantsText: true, windowID: id)
+        }
+        let display = await walk(nil)
+        XCTAssertTrue(display.secure)
+        XCTAssertTrue(display.text.isEmpty)
+        let id = CGWindowID(front.windowNumber)
+        let normal = await walk(id)
+        XCTAssertFalse(normal.secure)
+        XCTAssertTrue(normal.text.contains("Normales Fenster"))
+        let secret = await walk(CGWindowID(back.windowNumber))
+        XCTAssertTrue(secret.secure)
+        let outside = await AppShotAX.walk(pid: getpid(), visible: cgBounds(front), wantsText: true)
+        XCTAssertFalse(outside.secure)
+        back.contentView = NSTextField(string: "Zweites Fenster")
+        let both = await walk(nil)
+        XCTAssertFalse(both.secure)
+        XCTAssertTrue(both.text.contains("Normales Fenster"))
+        XCTAssertTrue(both.text.contains("Zweites Fenster"))
+        front.sharingType = .none
+        let missing = await walk(id)
+        XCTAssertTrue(missing.secure)
+        XCTAssertTrue(missing.text.isEmpty)
+    }
+
+    func testOwnShotSessionKeepsOnlyExactSafeWindowWithOrWithoutText() async throws {
+        let safe = ownWindow(NSTextField(string: "Ausgewählt"))
+        let secret = ownWindow(NSSecureTextField())
+        defer { secret.close(); safe.close() }
+        // Beide Fenster liegen übereinander, die Geometrie allein reicht nicht aus.
+        let id = CGWindowID(safe.windowNumber), area = cgBounds(safe), app = tell
+        let photo = F.photo([])
+        for rich in [true, false] {
+            for display in [false, true] {
+                let overlay = AppShotDrawOverlay()
+                overlay.headless = true
+                let session = AppShotSession(options: .init(wholeDisplay: display, rich: rich), overlay: overlay, system: .init(
+                    now: { 0 }, front: { app }, target: { _, whole in
+                        whole ? .init(window: nil, display: area) : .init(window: id, display: nil, windowBounds: area)
+                    },
+                    mouse: { nil }, isDark: { false }, photo: { _, _ in .success(photo) }))
+                session.start(withPhoto: true)
+                let frame = try XCTUnwrap(session.current)
+                let result = await session.finish().value
+                let facts = await frame.facts?.value
+                XCTAssertEqual(facts?.ctx.secure, display)
+                XCTAssertEqual(result.images.count, display ? 0 : 1)
+                XCTAssertEqual(facts?.text.contains("Ausgewählt"), rich && !display)
+            }
+        }
+    }
+
+    func testOwnShotLargeWindowClipsTextAndChecksEntireViewTree() async {
+        let root = NSView(frame: NSRect(origin: .zero, size: offscreen.size))
+        let window = ownWindow(root)
+        defer { window.close() }
+        func addRows(_ indices: Range<Int>) {
+            for i in indices {
+                let row = NSTextField(labelWithString: "Zeile \(i)")
+                row.frame = NSRect(x: 0, y: i % 5 * 18, width: 150, height: 18)
+                root.addSubview(row)
+            }
+        }
+        func walk() async -> AppShotAX.Walk {
+            window.layoutIfNeeded()
+            return await AppShotAX.walk(pid: getpid(), visible: cgBounds(window), wantsText: true,
+                                        windowID: CGWindowID(window.windowNumber))
+        }
+        addRows(0..<650)
+        XCTAssertGreaterThan(root.accessibilityChildren()?.count ?? 0, 600)
+        let normal = await walk()
+        XCTAssertFalse(normal.secure)
+        XCTAssertTrue(normal.text.contains("Zeile 0"))
+        addRows(650..<2600)
+        let large = await walk()
+        XCTAssertFalse(large.secure)
+        XCTAssertTrue(large.clipped)
+        XCTAssertFalse(large.text.isEmpty)
+        let host = NSHostingView(rootView: SecureField("Passwort", text: .constant("Beispiel")))
+        host.frame = root.bounds
+        root.addSubview(host)
+        let secret = await walk()
+        XCTAssertTrue(secret.secure)
+        XCTAssertTrue(secret.text.isEmpty)
+    }
+
+    func testOwnShotRejectsUnsharedWindowsAndSecureSubtrees() async throws {
+        let window = ownWindow(NSTextField(string: "Nur freigegeben"))
+        defer { window.close() }
+        let bounds = cgBounds(window), id = CGWindowID(window.windowNumber)
+        func walk() async -> AppShotAX.Walk {
+            await Task.detached { await AppShotAX.walk(pid: getpid(), visible: bounds, wantsText: true, windowID: id) }.value
+        }
+        let normal = await walk()
+        XCTAssertTrue(normal.text.contains("Nur freigegeben"))
+        window.sharingType = .none
+        let locked = await walk()
+        XCTAssertTrue(locked.secure)
+        XCTAssertTrue(locked.text.isEmpty)
+        window.sharingType = .readOnly
+        window.contentView = NSHostingView(rootView: SecureField("Passwort", text: .constant("NichtWeitergeben")))
+        window.layoutIfNeeded()
+        let secret = await walk()
+        XCTAssertTrue(secret.secure)
+        XCTAssertTrue(secret.text.isEmpty)
+    }
+
+    func testSettingsFieldFocus() async throws {
+        let controller = try settingsWindow(AppState())
+        let window = try XCTUnwrap(controller.window)
+        defer { closeSettingsWindow(controller) }
+        let app = tell, id = CGWindowID(window.windowNumber)
+        func read() async -> DictationContext {
+            await Task.detached {
+                let secure = await ContextCapture.secureNow(pid: app.pid, bundleID: app.bundleID, windowID: id)
+                let (ctx, ref) = await ContextCapture.captureWithElement(app: app, windowID: id)
+                XCTAssertNil(ref)
+                XCTAssertEqual(secure, ctx.secure)
+                return ctx
+            }.value
+        }
+        await F.settle()
+        controller.search.query = "Hallo Welt!"
+        controller.focusSearch()
+        window.contentView?.layoutSubtreeIfNeeded()
+        controller.focusSearch()
+        let editor = try XCTUnwrap(window.firstResponder as? NSTextView)
+        editor.setSelectedRange(NSRange(location: 6, length: 4))
+        let normal = await read()
+        XCTAssertFalse(normal.secure)
+        XCTAssertEqual(normal.selectedText, "Welt")
+        XCTAssertEqual(normal.before, "Hallo ")
+        XCTAssertEqual(normal.after, "!")
+        XCTAssertTrue(normal.selectionEditable)
+        // SettingsRootView selbst hat kein Passwortfeld. Ein echtes SwiftUI-SecureField
+        // im selben Fenster benutzt den gemeinsamen AppKit-Feldeditor der Suche.
+        window.makeFirstResponder(nil)
+        window.contentViewController = NSHostingController(rootView: SecureField("Zugangsschlüssel", text: .constant("NichtWeitergeben")))
+        window.layoutIfNeeded()
+        let host = try XCTUnwrap(window.contentView)
+        func secureField(in view: NSView) -> NSSecureTextField? {
+            if let field = view as? NSSecureTextField { return field }
+            for child in view.subviews {
+                if let field = secureField(in: child) { return field }
+            }
+            return nil
+        }
+        let password = try XCTUnwrap(secureField(in: host))
+        XCTAssertTrue(window.makeFirstResponder(password))
+        let blocked = await read()
+        XCTAssertTrue(blocked.secure)
+        XCTAssertNil(blocked.before)
+        XCTAssertNil(blocked.after)
+        XCTAssertNil(blocked.selectedText)
+        XCTAssertNil(blocked.windowTitle)
+        let bounds = cgBounds(window)
+        let shot = await Task.detached {
+            await AppShotContext.read(app: app, mouse: nil, bounds: bounds, isDark: false, windowID: id)
+        }.value
+        XCTAssertTrue(shot.ctx.secure)
+        XCTAssertTrue(shot.text.isEmpty)
+        let overlay = AppShotDrawOverlay()
+        overlay.headless = true
+        let session = AppShotSession(options: .init(), overlay: overlay, system: .init(
+            now: { 0 }, front: { app }, target: { _, _ in .init(window: id, display: nil, windowBounds: bounds) },
+            mouse: { nil }, photo: { _, _ in
+                XCTFail("Bei Passwortfokus darf kein Foto entstehen")
+                return .failure(.failed("unerwartetes Foto"))
+            }))
+        session.start(withPhoto: true)
+        let collected = await AppShotMessage.collect(await session.finish().value)
+        XCTAssertTrue(collected.items.isEmpty)
+        XCTAssertTrue(collected.result.images.isEmpty)
+        XCTAssertNil(collected.only)
+    }
+
+    func testExternalProcessStaysExternal() async throws {
+        let pid = getppid()
+        let root = try XCTUnwrap(ContextCapture.externalApplication(pid))
+        var owner: pid_t = 0
+        XCTAssertEqual(AXUIElementGetPid(root, &owner), .success)
+        XCTAssertEqual(owner, pid)
+        let app = FrontApp(pid: pid, bundleID: nil, name: "Test runner")
+        let context = await Task.detached { await ContextCapture.captureWithElement(app: app, deep: false).0 }.value
+        XCTAssertEqual(context.appName, app.name)
+    }
+
+    // Nur Fensterwahl und Bildschirmfoto sind offscreen ersetzt. Die Pixel stammen vom
+    // echten SettingsRootView. Pin und Schwärzung gehen durch die AppKit-Treffersuche.
+    func testSettingsShotDelivery() async throws {
+        let controller = try settingsWindow(AppState())
+        let window = try XCTUnwrap(controller.window)
+        defer { closeSettingsWindow(controller) }
+        await F.settle()
+        let app = tell, bounds = cgBounds(window), id = CGWindowID(window.windowNumber)
+        let overlay = AppShotDrawOverlay()
+        overlay.headless = true
+        let session = AppShotSession(options: .init(), overlay: overlay, system: .init(
+            now: { 0 }, front: { app }, target: { _, _ in .init(window: id, display: nil, windowBounds: bounds) },
+            mouse: { nil },
+            photo: { target, _ in
+                await MainActor.run {
+                    guard target.window == id, ContextCapture.ownWindowIDs.contains(id),
+                          let view = NSApp.window(withWindowNumber: Int(id))?.contentView?.superview,
+                          let image = SettingsRenderer.bitmap(of: view)?.cgImage else { return .failure(.excluded) }
+                    return .success(AppShotPhoto(image: image, bounds: bounds, isWindow: true))
+                }
+            },
+            element: { point, area, _ in
+                await ContextCapture.captureMouseTarget(cgPoint: point, referenceBounds: area, pid: app.pid)
+            },
+            textUnder: { rect, _ in await ContextCapture.captureTextsInRects([rect], pid: app.pid) }))
+        session.start(withPhoto: true)
+        let frame = try XCTUnwrap(session.current)
+        let facts = await frame.facts?.value
+        XCTAssertTrue(facts?.text.contains("Töne abspielen") == true)
+        XCTAssertTrue(facts?.text.contains("Verlauf speichern") == true)
+        let photo = try await frame.photoTask.value.get()
+        XCTAssertEqual(photo.image.width, Int(bounds.width * 2))
+        func checkbox(_ label: String) throws -> CGPoint {
+            let points = stride(from: 60, to: Int(bounds.height), by: 8).map {
+                CGPoint(x: bounds.minX + 320, y: bounds.minY + CGFloat($0))
+            }
+            let hits = points.filter { point in
+                let target = ContextCapture.OwnWindows.captureMouseTarget(MouseTarget(cgPoint: point))
+                return target?.role == "AXCheckBox" && target?.label == label
+            }
+            return try XCTUnwrap(hits.dropFirst(hits.count / 2).first, label)
+        }
+        let pin = try checkbox("Töne abspielen"), hidden = try checkbox("Verlauf speichern")
+        let rect = CGRect(x: hidden.x - 100, y: hidden.y - 20, width: 260, height: 40)
+        overlay.testCommit(F.mark(pin.x, pin.y))
+        overlay.testCommit(.init(marks: [.blur(rect)]))
+        session.tapCommand()
+        XCTAssertEqual(session.mode, .free)
+        let result = await session.finish().value
+        XCTAssertTrue(result.hasBlur)
+        let redactions = await result.hidden?.value
+        XCTAssertTrue(redactions?.texts.contains("Verlauf speichern") == true)
+        XCTAssertEqual(redactions?.unsure, false)
+        let collected = await AppShotMessage.collect(result, graceMs: 8_000)
+        let item = try XCTUnwrap(collected.items.first)
+        XCTAssertEqual(item.targets[1]?.label, "Töne abspielen")
+        XCTAssertEqual(item.drawing.blurRects, [rect])
+        XCTAssertFalse(item.facts.text.joined().contains("Verlauf speichern"))
+        let package = AppShotMessage.package(text: "Schau hier", words: [], items: collected.items, only: nil, result: collected.result)
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let files = await AppShotDelivery.write(collected.result, root: root) { [items = collected.items] names, _ in
+            var named = items
+            for i in named.indices { named[i].fileNames = names[named[i].number] ?? [] }
+            return AppShotMessage.document(package.annotated, words: [], items: named, only: nil, date: Date())
+        }.value
+        XCTAssertTrue(files.dropped.isEmpty)
+        let document = try XCTUnwrap(files.urls.first { $0.pathExtension == "md" })
+        let markdown = try String(contentsOf: document, encoding: .utf8)
+        XCTAssertTrue(markdown.contains("Töne abspielen"))
+        XCTAssertFalse(markdown.contains("Verlauf speichern"))
+        XCTAssertGreaterThan(files.urls.count, 1)
+        for url in files.urls where url != document {
+            let image = try XCTUnwrap(NSBitmapImageRep(data: Data(contentsOf: url))?.cgImage)
+            XCTAssertGreaterThan(image.width, 0)
+            XCTAssertTrue(markdown.contains(url.lastPathComponent))
+            XCTAssertFalse(AppShotOCR.lines(image).map(\.text).joined(separator: " ").contains("Verlauf speichern"))
+        }
+    }
+
     private func words(_ list: [(String, Double)]) -> [AppShotReferences.Word] { list.map { .init(text: $0.0, start: $0.1, end: $0.1 + 0.2) } }
+
+    func testTellSettingsAreAWindowTargetUnlessDisplayRequested() {
+        let tell = FrontApp(pid: getpid(), bundleID: "app.tell", name: "Tell")
+        let target = AppShotSession.target(tell, false) { pid in pid == tell.pid ? (42, F.bounds) : nil }
+        XCTAssertEqual(target.window, 42)
+        XCTAssertEqual(target.windowBounds, F.bounds)
+        XCTAssertNil(AppShotSession.target(tell, true) { _ in (42, F.bounds) }.window)
+    }
+
+    func testTellDisplayExceptionsNeverOverridePrivacy() {
+        let filter = AppShotPhoto.Filter(ownPID: 100, excluded: ["APP.PRIVATE"], ownWindows: [42, 43])
+        XCTAssertTrue(filter.excludesApp(pid: 101, bundleID: "app.private"))
+        XCTAssertFalse(filter.includesOwnWindow(pid: 101, bundleID: "app.private", id: 42, layer: 0))
+        XCTAssertFalse(filter.excludesApp(pid: 102, bundleID: "app.other"))
+        XCTAssertTrue(filter.excludesApp(pid: 100, bundleID: "app.tell"))
+        XCTAssertFalse(filter.includesOwnWindow(pid: 100, bundleID: "app.private", id: 42, layer: 0))
+        XCTAssertFalse(filter.includesOwnWindow(pid: 100, bundleID: "app.tell", id: 42, layer: 24))
+        XCTAssertFalse(filter.includesOwnWindow(pid: 100, bundleID: "app.tell", id: 44, layer: 0))
+        for id: CGWindowID in [42, 43] {
+            XCTAssertTrue(filter.includesOwnWindow(pid: 100, bundleID: "app.tell", id: id, layer: 0))
+        }
+    }
+
+    func testTellHitSkipsPanelsButStopsAtSettings() {
+        func row(_ id: CGWindowID, _ layer: Int, _ pid: pid_t) -> [String: Any] {
+            [kCGWindowNumber as String: id, kCGWindowLayer as String: layer, kCGWindowOwnerPID as String: pid,
+             kCGWindowBounds as String: F.bounds.dictionaryRepresentation]
+        }
+        let list = [row(40, 24, getpid()), row(41, 0, getpid()), row(42, 0, getpid()), row(43, 0, 101)]
+        let point = CGPoint(x: 50, y: 80)
+        XCTAssertEqual(ContextCapture.windowOwnerPID(at: point, in: list, ownWindows: [40, 42]), getpid())
+        XCTAssertEqual(ContextCapture.windowOwnerPID(at: point, in: list, ownWindows: [40]), 101)
+    }
+
+    private let offscreen = NSRect(x: -30_000, y: -30_000, width: 320, height: 100)
+
+    private func showOffscreen(_ window: NSWindow) {
+        window.isReleasedWhenClosed = false
+        window.animationBehavior = .none
+        window.setFrame(offscreen, display: false)
+        window.orderFrontRegardless()
+        window.layoutIfNeeded()
+    }
+
+    func testOwnWindowIDsFollowAppKitVisibilityAndSharing() async throws {
+        _ = NSApplication.shared
+        let window = NSWindow(contentRect: offscreen, styleMask: [.borderless, .miniaturizable], backing: .buffered, defer: false)
+        let panel = NSPanel(contentRect: offscreen, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        panel.level = .normal
+        let arrow = ArrowShot.makePanel()
+        let windows = [window, panel, arrow]
+        defer { for w in windows { w.close() } }
+        for w in windows {
+            showOffscreen(w)
+            XCTAssertTrue(w.isVisible)
+        }
+        XCTAssertEqual(arrow.level, .statusBar)
+        XCTAssertTrue(arrow.ignoresMouseEvents)
+        XCTAssertTrue(arrow.styleMask.contains(.nonactivatingPanel))
+        XCTAssertFalse(ContextCapture.ownWindowIDs.contains(CGWindowID(arrow.windowNumber)))
+        XCTAssertFalse(ContextCapture.ownWindowIDs.contains(CGWindowID(panel.windowNumber)))
+        let id = CGWindowID(window.windowNumber)
+        XCTAssertTrue(ContextCapture.ownWindowIDs.contains(id))
+        window.sharingType = .none
+        XCTAssertFalse(ContextCapture.ownWindowIDs.contains(id))
+        window.sharingType = .readOnly
+        window.level = .floating
+        XCTAssertFalse(ContextCapture.ownWindowIDs.contains(id))
+        window.level = .normal
+        window.orderOut(nil)
+        XCTAssertFalse(ContextCapture.ownWindowIDs.contains(id))
+        showOffscreen(window)
+        XCTAssertTrue(ContextCapture.ownWindowIDs.contains(id))
+        window.miniaturize(nil)
+        for _ in 0..<100 where !window.isMiniaturized { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(window.isMiniaturized)
+        XCTAssertFalse(ContextCapture.ownWindowIDs.contains(id))
+    }
+
+    private final class ProtectedCell: NSTextFieldCell {
+        override func accessibilityAttributeNames() -> [NSAccessibility.Attribute] {
+            super.accessibilityAttributeNames() + [.init(rawValue: "AXSecure")]
+        }
+        override func accessibilityAttributeValue(_ attribute: NSAccessibility.Attribute) -> Any? {
+            attribute.rawValue == "AXSecure" ? true : nil
+        }
+    }
+
+    func testOwnShotProtectedCellBlocksFocusAndWalk() async {
+        let field = NSTextField()
+        field.cell = ProtectedCell(textCell: "Nur über AXSecure geschützt")
+        field.isEditable = true
+        let window = ownWindow(field)
+        defer { window.close() }
+        let id = CGWindowID(window.windowNumber)
+        let walk = await AppShotAX.walk(pid: getpid(), visible: cgBounds(window), wantsText: true, windowID: id)
+        XCTAssertTrue(walk.secure)
+        XCTAssertTrue(walk.text.isEmpty)
+        XCTAssertTrue(window.makeFirstResponder(field))
+        XCTAssertTrue(ContextCapture.OwnWindows.secureFocus(windowID: id))
+    }
+
+    func testOwnWindowHitsUnderCanvasRespectOrderAndSecureFields() throws {
+        _ = NSApplication.shared
+        let back = NSWindow(contentRect: offscreen, styleMask: .borderless, backing: .buffered, defer: false)
+        let front = NSWindow(contentRect: offscreen, styleMask: .borderless, backing: .buffered, defer: false)
+        let canvas = DrawCanvasPanel(frame: offscreen)
+        back.contentView = NSTextField(string: "Hintergrund")
+        front.contentView = NSTextField(string: "Clipadresse")
+        canvas.contentView = NSTextField(string: "Leinwand")
+        defer { canvas.close(); front.close(); back.close() }
+        for w in [back, front, canvas] { showOffscreen(w) }
+        XCTAssertTrue(canvas.isVisible)
+        XCTAssertFalse(canvas.ignoresMouseEvents)
+        let point = CGPoint(x: offscreen.midX, y: (NSScreen.screens.first?.frame.height ?? 0) - offscreen.midY)
+        let rect = CGRect(x: point.x - 20, y: point.y - 6, width: 40, height: 12)
+        func target() -> MouseTarget? { ContextCapture.OwnWindows.captureMouseTarget(MouseTarget(cgPoint: point)) }
+        func texts() -> [String] { ContextCapture.OwnWindows.captureTextsInRects([rect], maxPerRect: 9) }
+        XCTAssertEqual(target()?.role, "AXTextField")
+        XCTAssertEqual(target()?.label, "Clipadresse")
+        XCTAssertEqual(texts(), ["Clipadresse"])
+        back.orderFrontRegardless()
+        XCTAssertEqual(target()?.label, "Hintergrund")
+        XCTAssertEqual(texts(), ["Hintergrund"])
+        front.orderFrontRegardless()
+        let protected = NSTextField()
+        protected.cell = ProtectedCell(textCell: "Nur über AXSecure geschützt")
+        front.contentView = protected
+        front.layoutIfNeeded()
+        XCTAssertTrue(front.accessibilityHitTest(NSPoint(x: offscreen.midX, y: offscreen.midY)) is ProtectedCell)
+        XCTAssertNil(target())
+        XCTAssertEqual(texts(), [])
+
+        let secure = NSHostingView(rootView: SecureField("Zugangsschlüssel", text: .constant("Beispiel")))
+        secure.sizingOptions = []
+        front.contentView = secure
+        front.layoutIfNeeded()
+        let hit = try XCTUnwrap(front.accessibilityHitTest(NSPoint(x: offscreen.midX, y: offscreen.midY)) as? NSAccessibilityProtocol)
+        XCTAssertEqual(hit.accessibilitySubrole(), .secureTextField)
+        XCTAssertNil(target())
+        XCTAssertEqual(texts(), [])
+    }
+
+    func testTellShotPanelsCannotTakeFocus() {
+        let app = NSApplication.shared
+        let existing = Set(app.windows.map(ObjectIdentifier.init))
+        let overlay = AppShotDrawOverlay()
+        overlay.begin(initiallyHidden: true)
+        defer { overlay.finish() }
+        let canvases = app.windows.filter { !existing.contains(ObjectIdentifier($0)) }
+        XCTAssertEqual(canvases.count, NSScreen.screens.count)
+        // Die produktive Konfiguration auch ohne angeschlossenen Bildschirm prüfen.
+        let size = NSSize(width: 180, height: 60)
+        let canvas = DrawCanvasPanel(frame: offscreen)
+        XCTAssertEqual(canvas.level.rawValue, NSWindow.Level.statusBar.rawValue - 1)
+        XCTAssertFalse(canvas.ignoresMouseEvents)
+        let panels = canvases + [canvas, HUDPanel(size: size), ClipFloatingPanel(size: size), SnapGuidePanel(), ArrowShot.makePanel()]
+        for panel in panels {
+            XCTAssertTrue(panel.styleMask.contains(.nonactivatingPanel))
+            XCTAssertFalse(panel.canBecomeKey)
+            XCTAssertFalse(panel.canBecomeMain)
+            XCTAssertNotEqual(panel.level, .normal)
+            XCTAssertNotEqual(panel.accessibilitySubrole(), .standardWindow)
+        }
+    }
 
     // MARK: Verweise
 
@@ -306,6 +838,27 @@ final class AppShotTests: XCTestCase {
         await then(s, w)
         w.t = 3
         return await AppShotMessage.collect(await s.finish().value, graceMs: 8_000)
+    }
+
+    func testBlurOCRAloneCannotAuthorizeWindowText() async throws {
+        for axTexts in [[], [person]] {
+            let w = F.world()
+            w.photo = F.photo([("Clipadresse gekürzt", CGPoint(x: 40, y: 40))])
+            w.under = axTexts
+            w.text = ["app.eins": ["https://example.org/clips/123456789"]]
+            let (session, overlay) = F.session(w)
+            session.start(withPhoto: true)
+            await F.settle()
+            overlay.testCommit(blur)
+            let result = await session.finish().value
+            let read = try XCTUnwrap(result.hidden)
+            let hidden = await read.value
+            XCTAssertFalse(DeepAppContext.redactionNeedles(from: hidden.texts.filter { $0 != person }).isEmpty)
+            XCTAssertEqual(hidden.unsure, axTexts.isEmpty)
+            let collected = await AppShotMessage.collect(result, graceMs: 8_000)
+            let item = try XCTUnwrap(collected.items.first)
+            XCTAssertEqual(item.facts.text.isEmpty, axTexts.isEmpty)
+        }
     }
 
     func testBlurredTextIsNowhere() async throws {

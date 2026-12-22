@@ -8,6 +8,18 @@ let args = CommandLine.arguments
 
 if TellCLI.isInvocation(args) {
     // D-014: `tell` CLI (Symlink `tell` oder Unterbefehl): headless, kein Fenster, kein NSApplication
+    let words = Array(args.dropFirst())
+    if words.first(where: { $0 != "--json" }) == "transcribe", !words.contains("--help"), !words.contains("-h") {
+        Task { @MainActor in
+            var env = TellCLI.Env.live()
+            // Keep model diagnostics out of the machine-readable result.
+            let output = FileHandle(fileDescriptor: dup(STDOUT_FILENO), closeOnDealloc: true)
+            dup2(STDERR_FILENO, STDOUT_FILENO)
+            env.stdout = { output.write(Data(($0 + "\n").utf8)) }
+            exit(await TellCLI.transcribe(words, env: env))
+        }
+        dispatchMain()
+    }
     exit(MainActor.assumeIsolated { TellCLI.main(args) })
 }
 #if DEBUG || TELL_DEV

@@ -23,7 +23,7 @@ enum AdvancedTopic: String, CaseIterable, Identifiable {
         case .capture: return "Bild, Stift, Lupe, Zoom"
         case .privacy: return "Alles nur auf diesem Mac, ausgenommene Apps"
         case .look: return "Aufnahme-Anzeige, Menüleiste, Klang"
-        case .developer: return "Terminal-Befehl, MCP, Webhooks"
+        case .developer: return "Terminal-Befehl, MCP, HTTP-API, Webhooks"
         }
     }
 }
@@ -31,7 +31,6 @@ enum AdvancedTopic: String, CaseIterable, Identifiable {
 struct AdvancedPage: View {
     @ObservedObject var state: AppState
     @ObservedObject var settings: Settings
-    @State private var topic: AdvancedTopic?
 
     var body: some View {
         TellPage(title: SettingsTab.advanced.title) {
@@ -39,7 +38,7 @@ struct AdvancedPage: View {
                 ForEach(AdvancedTopic.allCases) { t in
                     if t != AdvancedTopic.allCases.first { TellDivider() }
                     TellRow(title: t.title, subtitle: t.summary) {
-                        Button(t == .developer ? "Öffnen …" : "Ändern …") { topic = t }
+                        Button(t == .developer ? "Öffnen …" : "Ändern …") { state.settingsSurface.topic = t }
                             .buttonStyle(TellSecondaryButtonStyle())
                             .accessibilityLabel("\(t.title) öffnen")
                     }
@@ -47,7 +46,6 @@ struct AdvancedPage: View {
                 }
             }
         }
-        .sheet(item: $topic) { AdvancedSheet(topic: $0, state: state, settings: settings) { topic = nil } }
     }
 }
 
@@ -73,6 +71,8 @@ struct AdvancedSheet: View {
                     TellCLIRow(previewState: state.previewCLIState)
                     TellDivider()
                     MCPConfigRow()
+                    TellDivider()
+                    LocalAPIRow()
                 }
                 WebhooksSection(service: WebhookService.shared)
             }
@@ -255,6 +255,23 @@ struct MCPConfigRow: View {
             }
             .fixedSize()
             .accessibilityLabel("MCP-Konfiguration kopieren")
+        }
+    }
+}
+
+/// Lokale HTTP-API (REST und MCP über HTTP): die Befehle mit Erklärung kopieren, statt eine Doku suchen zu müssen
+struct LocalAPIRow: View {
+    @State private var copied: Bool?
+
+    static let title = "Über HTTP verbinden (REST und MCP)"
+    static let subtitle = "Für Agents, die Tell nicht selbst starten können. Eigener Schlüssel mit festen Rechten, nur auf diesem Mac und nur, solange der Server läuft."
+
+    var body: some View {
+        TellRow(title: Self.title, subtitle: copied.map { $0 ? "Kopiert. Im Terminal einfügen, jeder Schritt ist erklärt." : "tell-mcp fehlt in diesem Build." } ?? Self.subtitle,
+                subtitleColor: copied == false ? DS.warning : DS.detail) {
+            Button("Befehle kopieren") { copied = AgentConnect.copyHTTPCommands() }
+                .buttonStyle(TellSecondaryButtonStyle())
+                .accessibilityLabel("Befehle für die HTTP-Verbindung kopieren")
         }
     }
 }

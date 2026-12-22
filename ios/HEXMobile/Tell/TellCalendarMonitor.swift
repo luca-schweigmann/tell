@@ -1,12 +1,15 @@
 import EventKit
 import Foundation
 import Observation
+import TellMeetings
 
 /// A calendar event the user can take over as title and participants of the next meeting.
 nonisolated struct TellMeetingPrefill: Equatable, Identifiable, Sendable {
     let id: String
     let title: String
     let people: [String]
+    var attendees: [Attendee] = []
+    var recurringSeriesId: String?
     let start: Date
     let end: Date
 
@@ -14,8 +17,9 @@ nonisolated struct TellMeetingPrefill: Equatable, Identifiable, Sendable {
         self.id = id
         let cleaned = Self.clean(title)
         self.title = cleaned.isEmpty ? "Termin" : cleaned
-        // Calendars without a display name report the mail address; only names belong in a meeting.
+        // Keep the compact people list display-only. The structured attendees retain the address.
         self.people = people.map(Self.clean).filter { !$0.isEmpty && !$0.contains("@") }
+        self.attendees = self.people.map { Attendee(name: $0) }
         self.start = start
         self.end = end
     }
@@ -77,7 +81,7 @@ final class TellCalendarMonitor {
         let attendees = event.attendees ?? []
         let declined = attendees.contains { $0.isCurrentUser && $0.participantStatus == .declined }
         guard !event.isAllDay, event.status != .canceled, !declined else { return nil }
-        return TellMeetingPrefill(
+        var result = TellMeetingPrefill(
             // Occurrences of a repeating event share the identifier.
             id: "\(event.calendarItemIdentifier)@\(Int(event.startDate.timeIntervalSince1970))",
             title: event.title,
@@ -85,6 +89,11 @@ final class TellCalendarMonitor {
             start: event.startDate,
             end: event.endDate
         )
+        result.attendees = attendees.filter { !$0.isCurrentUser }.compactMap {
+            Attendee.calendar(name: $0.name, url: $0.url)
+        }
+        result.recurringSeriesId = event.hasRecurrenceRules || event.isDetached ? event.calendarItemIdentifier : nil
+        return result
     }
 
     private static func systemAccess() -> Access {

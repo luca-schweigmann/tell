@@ -33,7 +33,7 @@ enum AgentDictationAccess {
     /// leere Ersatz. Dann wird nichts mit `[]` gespeichert, der Zugang geht aus und `false` kommt zurück (fail-closed).
     @discardableResult
     static func set(_ on: Bool, appShots: Bool? = nil, settings: Settings) -> Bool {
-        if on || appShots == true, !settings.protectionListsReadable {
+        if on || appShots == true || AgentPrivacyStore().load().syncDictations == true, !settings.protectionListsReadable {
             disable()
             return false
         }
@@ -52,12 +52,15 @@ enum AgentDictationAccess {
     /// nachgezogen. Sperrliste unlesbar oder nicht speicherbar: Zugang aus, damit nie eine veraltete Liste gilt.
     static func refresh(_ settings: Settings) {
         let now = MCPAccessSettings.load()
-        guard now.dictations || now.appShots == true, !set(now.dictations, appShots: now.appShots, settings: settings) else { return }
+        guard now.dictations || now.appShots == true || AgentPrivacyStore().load().syncDictations == true, !set(now.dictations, appShots: now.appShots, settings: settings) else { return }
         disable()
     }
 
     /// Zugang sicher aus: Datei mit `dictations: false`, sonst Datei entfernen (fehlt sie, bleibt der Zugang aus)
     static func disable() {
+        if AgentPrivacyStore().load().syncDictations == true {
+            try? AgentPrivacyStore().update { $0.syncDictations = false }
+        }
         if (try? MCPAccessSettings(dictations: false).save()) == nil {
             try? FileManager.default.removeItem(at: MCPAccessSettings.defaultURL)
         }

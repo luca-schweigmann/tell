@@ -2,11 +2,14 @@ import AppKit
 import SwiftUI
 import TellMCP
 
-/// Deutsche Namen der fünf abonnierbaren Ereignisse (`contract/events-v1.md`)
+/// Deutsche Namen der abonnierbaren Ereignisse (`contract/events-v1.md`)
 extension WebhookEvent {
     var title: String {
         switch self {
         case .dictationCreated: return "Diktat gespeichert"
+        case .meetingCreated: return "Meeting erstellt"
+        case .meetingUpdated: return "Meeting geändert"
+        case .meetingDeleted: return "Meeting gelöscht"
         case .meetingStarted: return "Meeting gestartet"
         case .meetingCompleted: return "Meeting beendet"
         case .meetingFailed: return "Meeting unvollständig"
@@ -19,6 +22,9 @@ extension WebhookEvent {
     var shortTitle: String {
         switch self {
         case .dictationCreated: return "Diktat"
+        case .meetingCreated: return "Meeting erstellt"
+        case .meetingUpdated: return "Meeting geändert"
+        case .meetingDeleted: return "Meeting gelöscht"
         case .meetingStarted: return "Meeting-Start"
         case .meetingCompleted: return "Meeting-Ende"
         case .meetingFailed: return "Meeting-Fehler"

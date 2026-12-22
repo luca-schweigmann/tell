@@ -141,7 +141,7 @@ impl Drop for Com {
 }
 
 /// Alle aktiven Mikrofone. Muss in einem Thread laufen, der COM initialisiert hat (`Com::mta`).
-fn list(enumerator: &DeviceEnumerator) -> Result<Vec<MicDevice>, String> {
+pub(crate) fn list(enumerator: &DeviceEnumerator) -> Result<Vec<MicDevice>, String> {
     let default_id = enumerator.get_default_device(Direction::Capture).ok().and_then(|d| d.get_id().ok());
     let collection = enumerator.get_device_collection(Direction::Capture).map_err(|e| e.to_string())?;
     let mut out = Vec::new();

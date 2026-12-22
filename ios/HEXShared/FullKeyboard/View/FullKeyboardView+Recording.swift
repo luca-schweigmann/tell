@@ -153,19 +153,20 @@ extension FullKeyboardView {
         let bar = RecordingMiniBar(loudness: { [weak model] in model?.liveLoudnessDB ?? -62 })
         bar.palette = palette
         bar.bindClock(model.clock)
+        bar.cancelButton.bind(model.cancelConfirmation)
         bar.update(phase: model.dotScopePhase)
         bar.onExpand = { [weak self] in
             self?.setRecordingCollapsed(false)
         }
         bar.onCancel = { [weak self] in
-            self?.typingLog?.ui("dictation_cancel")
-            self?.setRecordingCollapsed(false)
-            self?.model.onCancelTap?()
+            guard let self, self.model.cancelTapped() else { return }
+            self.typingLog?.ui("dictation_cancel")
+            self.setRecordingCollapsed(false)
         }
         bar.onDone = { [weak self] in
             self?.typingLog?.ui("dictation_stop")
             self?.setRecordingCollapsed(false)
-            self?.model.onStopTap?()
+            self?.model.stopTapped()
         }
         addSubview(bar)
         recordingMiniBar = bar
@@ -349,7 +350,7 @@ final class RecordingMiniBar: UIView {
     private let scope: TellVoiceWaveView
     private let elapsed = UILabel()
     let expandButton = PanelKeyButton()
-    let cancelButton = PanelKeyButton()
+    let cancelButton = CancelKeyButton()
     let doneButton = PanelKeyButton()
     private var clockSubscription: AnyCancellable?
     private var currentPhase: DotScopePhase = .hidden
@@ -488,10 +489,11 @@ final class RecordingMiniBar: UIView {
         let radius = size / 2
         var right = bounds.width - edge
         for button in [doneButton, cancelButton, expandButton] {
-            button.bounds = CGRect(x: 0, y: 0, width: size, height: size)
-            button.center = CGPoint(x: right - radius, y: bounds.midY)
+            let width = button === cancelButton && cancelButton.showsPrompt ? CancelConfirmation.promptWidth : size
+            button.bounds = CGRect(x: 0, y: 0, width: width, height: size)
+            button.center = CGPoint(x: right - width / 2, y: bounds.midY)
             button.cornerRadius = radius
-            right -= size + 4
+            right -= width + 4
         }
         let pulseSize: CGFloat = 10
         pulse.bounds = CGRect(x: 0, y: 0, width: pulseSize, height: pulseSize)

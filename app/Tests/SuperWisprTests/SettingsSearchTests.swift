@@ -2,6 +2,40 @@ import XCTest
 @testable import SuperWispr
 
 final class SettingsSearchTests: XCTestCase {
+    @MainActor
+    func testDictationSyncRequiresPairingAndPermission() throws {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let previous = ProcessInfo.processInfo.environment["SUPERWISPR_HOME"]
+        setenv("SUPERWISPR_HOME", home.path, 1)
+        defer {
+            if let previous { setenv("SUPERWISPR_HOME", previous, 1) } else { unsetenv("SUPERWISPR_HOME") }
+            try? FileManager.default.removeItem(at: home)
+        }
+        let state = AppState()
+        state.persistsSettingsTab = false
+        let root = SettingsRootView(state: state, settings: state.settings)
+        root.search.query = "sync"
+        XCTAssertFalse(root.matches.contains { $0.id == .dictationSync })
+        XCTAssertTrue(root.matches.contains { $0.id == .profileSync })
+        try state.deviceSync.store.enable(key: .random())
+        state.deviceSync.refreshPairing()
+        root.open(try XCTUnwrap(root.matches.first { $0.id == .dictationSync }))
+        XCTAssertTrue(state.deviceSyncPresented)
+        try state.deviceSync.setDeviceOnly(true)
+        root.search.query = "sync"
+        XCTAssertFalse(root.matches.contains { $0.id == .dictationSync })
+    }
+
+    @MainActor
+    func testSearchExplainsCaptureDestinationsAndAccess() throws {
+        let target = try XCTUnwrap(SettingsSearchIndex.search("zwischenablage").first { $0.id == .shotTarget })
+        XCTAssertTrue(target.summary.contains("Zwischenablage"))
+        let access = try XCTUnwrap(SettingsSearchIndex.search("Videos").first { $0.id == .access(.captures) })
+        XCTAssertTrue(access.summary.contains("KI-Agents"))
+        XCTAssertFalse(SettingsSearchIndex.search("datei").contains { $0.id == .access(.captures) })
+        XCTAssertTrue(TellCLIRow.subtitle(.installed).contains("Es gelten die unter „KI-Agents“ freigegebenen Bereiche."))
+    }
+
     func testClipboardIsFirstEvenWhenAppShotsCanAlsoUseIt() throws {
         for query in ["Zwischenablage", "CLIPBoard", "  kopieren ", "Diktate auch kopieren", "ablage diktieren"] {
             let hit = try XCTUnwrap(SettingsSearchIndex.search(query).first, query)

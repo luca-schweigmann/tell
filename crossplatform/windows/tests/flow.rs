@@ -458,6 +458,10 @@ fn a_hang_during_early_decoding_ends_the_delivery_at_once_and_asks_for_a_fresh_e
 
 #[test]
 fn delivery_waits_for_a_running_early_piece_instead_of_decoding_beside_it() {
+    let home = tempfile::tempdir().unwrap();
+    let (store, released) = record(home.path(), TestMic::new(1.0));
+    let rec = ready(released);
+    let injector = SafeInjector::new(FakeOs::with(|s| s.foreground = Some(5)), true);
     let gate = Arc::new(DecodeGate::default());
     let held = gate.clone();
     let (tx, rx) = std::sync::mpsc::channel();
@@ -467,10 +471,6 @@ fn delivery_waits_for_a_running_early_piece_instead_of_decoding_beside_it() {
         std::thread::sleep(Duration::from_millis(300));
     });
     rx.recv().unwrap();
-    let home = tempfile::tempdir().unwrap();
-    let (store, released) = record(home.path(), TestMic::new(1.0));
-    let rec = ready(released);
-    let injector = SafeInjector::new(FakeOs::with(|s| s.foreground = Some(5)), true);
     let t = Instant::now();
     let (report, hung) = deliver_guarded(&store, home.path(), &rec, Arc::new(MockAsr::text(SPOKEN)), None, Duration::from_secs(5), &gate, &injector, Target::Window(5));
     assert!(t.elapsed() >= Duration::from_millis(200), "erst nach dem laufenden Stück: {:?}", t.elapsed());

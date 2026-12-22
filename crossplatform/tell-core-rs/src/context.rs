@@ -206,6 +206,281 @@ pub fn apply_text(text: &str) -> String {
     apply(text, &[]).text
 }
 
+// MARK: Bildschirm-Begriffe
+
+/// Höchstzahl Bildschirm-Begriffe je Diktat (die Nachbearbeitung nutzt davon ohnehin nur die ersten zwölf neuen)
+pub const MAX_SCREEN_TERMS: usize = 200;
+
+/// Kandidaten-Begriffe aus sichtbaren Beschriftungen des aktiven Fensters (UI-Automation-Namen, nie Feldinhalte):
+/// markenartige Wörter mit Großbuchstaben im Inneren („GitHub“, „iPhone“, „PDF“), Ziffern-Buchstaben-Mischungen („Q4“
+/// bleibt außen vor, „GPT5“ nicht) oder innerem Punkt („Next.js“). Häufigste zuerst, ohne Dubletten, höchstens 200.
+pub fn terms_from_screen_text<S: AsRef<str>>(texts: &[S]) -> Vec<String> {
+    let mut order: Vec<String> = Vec::new();
+    let mut count: std::collections::HashMap<String, (usize, usize)> = std::collections::HashMap::new();
+    for t in texts {
+        for raw in t.as_ref().split(|c: char| !(is_alnum(c) || c == '.' || c == '-' || c == '_' || c == '+' || c == '#')) {
+            let w = raw.trim_matches(|c: char| matches!(c, '.' | '-' | '_'));
+            if w.chars().count() < 3 || w.chars().count() > 40 || !brand_like(w) {
+                continue;
+            }
+            let key = w.to_lowercase();
+            let n = order.len();
+            let e = count.entry(key).or_insert_with(|| (0, n));
+            if e.0 == 0 {
+                order.push(w.to_string());
+            }
+            e.0 += 1;
+        }
+    }
+    order.sort_by_key(|w| {
+        let (n, first) = count[&w.to_lowercase()];
+        (std::cmp::Reverse(n), first)
+    });
+    order.truncate(MAX_SCREEN_TERMS);
+    order
+}
+
+fn brand_like(w: &str) -> bool {
+    let letters = w.chars().filter(|c| c.is_alphabetic()).count();
+    if letters < 2 {
+        return false;
+    }
+    let inner_upper = w.chars().skip(1).any(|c| c.is_uppercase());
+    let digit = w.chars().any(|c| c.is_ascii_digit());
+    let inner_dot = w.trim_end_matches('.').contains('.');
+    inner_upper || (digit && letters >= 2) || inner_dot
+}
+
+// MARK: Kontext-Chamäleon
+
+/// Form je Ziel-App (Port von `ContextChameleon.swift`): dieselben Wörter, nur Satzzeichen, Zeilen und gesprochene
+/// Form-Befehle ändern sich, nie ein Inhaltswort.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StyleProfile {
+    #[default]
+    Standard,
+    /// Slack, Teams, WhatsApp …: einzelner Satz ohne Schlusspunkt, „neue Zeile“ wird Umbruch
+    Chat,
+    /// Outlook, Thunderbird: Anrede auf eigener Zeile
+    Mail,
+    /// Editoren und IDEs: unverändert
+    Code,
+    /// Konsole: kein Schlusspunkt
+    Terminal,
+    /// Obsidian, Notion, OneNote: „erstens … zweitens“ wird Liste, „Überschrift X“ Markdown-Überschrift
+    Notes,
+}
+
+impl StyleProfile {
+    /// Windows-Programmname (`slack.exe`) → Form
+    pub fn for_app(exe: &str) -> Self {
+        let e = exe.trim().to_ascii_lowercase();
+        let e = e.rsplit(['\\', '/']).next().unwrap_or(&e).trim_end_matches(".exe");
+        match e {
+            "slack" | "teams" | "ms-teams" | "msteams" | "discord" | "whatsapp" | "whatsapp.root" | "telegram" | "signal" | "element" | "mattermost" => Self::Chat,
+            "outlook" | "olk" | "thunderbird" | "hxoutlook" | "mailspring" => Self::Mail,
+            "windowsterminal" | "wt" | "cmd" | "powershell" | "pwsh" | "conhost" | "wezterm-gui" | "alacritty" | "mintty" | "putty" => Self::Terminal,
+            "code" | "cursor" | "devenv" | "idea64" | "rider64" | "pycharm64" | "zed" | "sublime_text" | "notepad++" => Self::Code,
+            "obsidian" | "notion" | "onenote" | "logseq" => Self::Notes,
+            _ => Self::Standard,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::Chat => "chat",
+            Self::Mail => "mail",
+            Self::Code => "code",
+            Self::Terminal => "terminal",
+            Self::Notes => "notes",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s.trim().to_ascii_lowercase().as_str() {
+            "standard" => Self::Standard,
+            "chat" => Self::Chat,
+            "mail" => Self::Mail,
+            "code" => Self::Code,
+            "terminal" => Self::Terminal,
+            "notes" => Self::Notes,
+            _ => return None,
+        })
+    }
+}
+
+/// Text in die Form der Ziel-App bringen
+pub fn chameleon(text: &str, p: StyleProfile) -> String {
+    if text.is_empty() {
+        return String::new();
+    }
+    match p {
+        StyleProfile::Standard | StyleProfile::Code => text.to_string(),
+        StyleProfile::Chat => drop_final_period_if_single_sentence(&line_commands(text)),
+        StyleProfile::Terminal => drop_final_period_if_single_sentence(text),
+        StyleProfile::Mail => mail_layout(&line_commands(text)),
+        StyleProfile::Notes => numbered_list(&line_commands(text)),
+    }
+}
+
+const ABBREVIATIONS: [&str; 15] = ["usw.", "bzw.", "ca.", "etc.", "z.", "b.", "d.", "h.", "ggf.", "inkl.", "evtl.", "vgl.", "nr.", "dr.", "str."];
+
+/// Ein Satz ohne inneres Satzende: Schlusspunkt weg. „…“, „?“, „!“ und Abkürzungen („usw.“) bleiben.
+pub fn drop_final_period_if_single_sentence(t: &str) -> String {
+    let s = t.trim_matches([' ', '\t']);
+    if !s.ends_with('.') || s.ends_with("..") || s.ends_with('…') {
+        return t.to_string();
+    }
+    let body = &s[..s.len() - 1];
+    static INNER: OnceLock<Regex> = OnceLock::new();
+    let inner = INNER.get_or_init(|| rx(r"[.!?]\s+\p{Lu}", false));
+    if first(inner, body) || body.contains('\n') {
+        return t.to_string();
+    }
+    if let Some(last) = body.split(' ').next_back() {
+        if ABBREVIATIONS.contains(&format!("{}.", last.to_lowercase()).as_str()) {
+            return t.to_string();
+        }
+    }
+    body.to_string()
+}
+
+/// „neue Zeile“ → Umbruch, „neuer Absatz“ → Leerzeile; Satzzeichen davor fallen weg, danach groß weiter
+pub fn line_commands(t: &str) -> String {
+    static R: OnceLock<[Regex; 3]> = OnceLock::new();
+    let [any, para, line] = R.get_or_init(|| {
+        [
+            rx(r"\bneue[rn]?\s+(zeile|absatz)\b", true),
+            rx(r"[,;]?\s*\bneue[rn]?\s+absatz\b[.,:;]?\s*", true),
+            rx(r"[,;]?\s*\bneue\s+zeile\b[.,:;]?\s*", true),
+        ]
+    });
+    if !first(any, t) {
+        return t.to_string();
+    }
+    let out = para.replace_all(t, "\n\n");
+    let out = line.replace_all(&out, "\n");
+    let mut res = String::with_capacity(out.len());
+    let mut up = false;
+    for ch in out.chars() {
+        if ch == '\n' {
+            up = true;
+            res.push(ch);
+            continue;
+        }
+        if up && ch.is_alphabetic() {
+            res.extend(ch.to_uppercase());
+            up = false;
+            continue;
+        }
+        if !ch.is_whitespace() {
+            up = false;
+        }
+        res.push(ch);
+    }
+    res.trim().to_string()
+}
+
+fn upper_first(s: &str) -> String {
+    let mut c = s.chars();
+    c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
+}
+
+/// Gesprochene Anrede („Hallo Jana, …“) auf eine eigene Zeile mit Leerzeile danach
+pub fn mail_layout(t: &str) -> String {
+    static R: OnceLock<Regex> = OnceLock::new();
+    let greeting = R.get_or_init(|| {
+        rx(r"^((?:hallo|hi|hey|moin|servus|liebe[rs]?|sehr\s+geehrte[rs]?|guten\s+(?:morgen|tag|abend)|dear|hello)\b[^,.!?\n]{0,40}),\s+", true)
+    });
+    match greeting.captures(t).ok().flatten() {
+        Some(c) => {
+            let whole = c.get(0).expect("Gruppe 0");
+            format!("{},\n\n{}", &c[1], upper_first(&t[whole.end()..]))
+        }
+        None => t.to_string(),
+    }
+}
+
+const ORDINALS: [&str; 10] = ["erstens", "zweitens", "drittens", "viertens", "fünftens", "sechstens", "siebtens", "achtens", "neuntens", "zehntens"];
+
+/// „Erstens A, zweitens B“ → nummerierte Liste (ab zwei Punkten), „Überschrift X.“ → „# X“
+pub fn numbered_list(t: &str) -> String {
+    static H: OnceLock<Regex> = OnceLock::new();
+    let heading = H.get_or_init(|| rx(r"^(?:überschrift)[:,]?\s+([^\n.:!?]+)[.:!?]?\s*", true));
+    let t = match heading.captures(t).ok().flatten() {
+        Some(c) => {
+            let rest = t[c.get(0).expect("Gruppe 0").end()..].trim();
+            format!("# {}{}", upper_first(&c[1]), if rest.is_empty() { String::new() } else { format!("\n{rest}") })
+        }
+        None => t.to_string(),
+    };
+    let mut hits: Vec<(usize, usize)> = Vec::new();
+    for word in ORDINALS {
+        let from = hits.last().map(|h| h.1).unwrap_or(0);
+        let r = rx(&format!(r"\b{word}\b[,:]?\s*"), true);
+        match r.find_from_pos(&t, from).ok().flatten() {
+            Some(m) => hits.push((m.start(), m.end())),
+            None => break,
+        }
+    }
+    if hits.len() < 2 {
+        return t;
+    }
+    let mut items = Vec::new();
+    for (i, (_, start)) in hits.iter().enumerate() {
+        let end = hits.get(i + 1).map(|h| h.0).unwrap_or(t.len());
+        let mut item = t[*start..end].trim_matches(|c: char| c.is_whitespace() || c == ',' || c == ';').to_string();
+        if item.ends_with('.') && !item.ends_with("..") {
+            item.pop();
+        }
+        items.push(format!("{}. {}", i + 1, upper_first(&item)));
+    }
+    let mut intro = t[..hits[0].0].trim().to_string();
+    if intro.ends_with([',', ';']) {
+        intro.pop();
+    }
+    let heading_intro = intro.lines().last().is_some_and(|l| l.starts_with('#'));
+    if !intro.is_empty() && !heading_intro && !intro.ends_with([':', '.', '!', '?']) {
+        intro.push(':');
+    }
+    format!("{}{}", if intro.is_empty() { String::new() } else { format!("{intro}\n") }, items.join("\n"))
+}
+
+#[cfg(test)]
+mod chameleon_tests {
+    use super::*;
+
+    #[test]
+    fn chat_drops_single_final_period_and_honours_line_commands() {
+        let p = StyleProfile::for_app(r"C:\Program Files\Slack\slack.exe");
+        assert_eq!(p, StyleProfile::Chat);
+        assert_eq!(chameleon("Bin gleich da.", p), "Bin gleich da");
+        assert_eq!(chameleon("Bin da. Komm rein.", p), "Bin da. Komm rein.");
+        assert_eq!(chameleon("Siehe usw.", p), "Siehe usw.");
+        assert_eq!(chameleon("Hallo, neue Zeile wie gehts?", p), "Hallo\nWie gehts?");
+        assert_eq!(chameleon("Bin gleich da.", StyleProfile::for_app("WINWORD.EXE")), "Bin gleich da.");
+    }
+
+    #[test]
+    fn mail_and_notes_layouts() {
+        assert_eq!(chameleon("Hallo Jana, anbei die Zahlen.", StyleProfile::Mail), "Hallo Jana,\n\nAnbei die Zahlen.");
+        assert_eq!(
+            chameleon("Einkauf erstens Milch, zweitens Brot.", StyleProfile::Notes),
+            "Einkauf:\n1. Milch\n2. Brot"
+        );
+        assert_eq!(chameleon("Überschrift Wochenplan.", StyleProfile::Notes), "# Wochenplan");
+    }
+
+    #[test]
+    fn screen_terms_keep_brand_like_words_only() {
+        let t = terms_from_screen_text(&["GitHub Pull Requests – mein-projekt", "Datei Bearbeiten Ansicht", "Next.js GitHub iPhone", "GPT5 ok"]);
+        assert_eq!(t[0], "GitHub", "häufigster Begriff zuerst: {t:?}");
+        assert!(t.contains(&"Next.js".to_string()) && t.contains(&"iPhone".to_string()) && t.contains(&"GPT5".to_string()), "{t:?}");
+        assert!(!t.iter().any(|w| w == "Datei" || w == "Bearbeiten" || w == "ok"), "{t:?}");
+    }
+}
+
 // MARK: Werkzeuge
 
 fn first(r: &Regex, s: &str) -> bool {

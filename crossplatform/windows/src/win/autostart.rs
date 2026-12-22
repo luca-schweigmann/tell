@@ -163,6 +163,47 @@ pub fn set(on: bool) -> io::Result<()> {
         Err(io::Error::from_raw_os_error(result as i32))
     }
 }
+/// Hängt `dir` an den Benutzer-`PATH` (`HKCU\Environment\Path`, nie der System-PATH) und meldet die
+/// Änderung an laufende Programme (`WM_SETTINGCHANGE`), damit neue Terminals `tell` finden. `Ok(false)`: schon enthalten.
+#[cfg(windows)]
+pub fn add_user_path(dir: &std::path::Path) -> io::Result<bool> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, WM_SETTINGCHANGE};
+    let env = wide("Environment");
+    let mut h = null_mut();
+    let r = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, env.as_ptr(), 0, KEY_QUERY_VALUE | KEY_SET_VALUE, &mut h) };
+    if r != ERROR_SUCCESS {
+        return Err(io::Error::from_raw_os_error(r as i32));
+    }
+    let key = Key(h);
+    let name = wide("Path");
+    let (mut ty, mut size) = (0, 0);
+    let r = unsafe { RegQueryValueExW(key.0, name.as_ptr(), null(), &mut ty, null_mut(), &mut size) };
+    // Vorhandenen Typ behalten: aus `REG_EXPAND_SZ` darf kein `REG_SZ` werden (sonst bleiben `%USERPROFILE%`-Einträge
+    // unaufgelöst) und umgekehrt. Fehlt der Wert, legt Tell ihn wie Windows als `REG_EXPAND_SZ` an.
+    let (current, kind) = match r {
+        ERROR_FILE_NOT_FOUND => (String::new(), REG_EXPAND_SZ),
+        ERROR_SUCCESS if (ty == REG_SZ || ty == REG_EXPAND_SZ) && size % 2 == 0 && size <= 65536 => {
+            let mut buf = vec![0u16; size as usize / 2];
+            let r = unsafe { RegQueryValueExW(key.0, name.as_ptr(), null(), &mut ty, buf.as_mut_ptr().cast(), &mut size) };
+            if r != ERROR_SUCCESS {
+                return Err(io::Error::from_raw_os_error(r as i32));
+            }
+            (String::from_utf16_lossy(&buf).trim_end_matches('\0').to_owned(), ty)
+        }
+        ERROR_SUCCESS => return Err(io::Error::other("Der Benutzer-PATH hat ein unerwartetes Format und bleibt unverändert.")),
+        r => return Err(io::Error::from_raw_os_error(r as i32)),
+    };
+    let Some(next) = tell_core::cli::path_with(&current, &dir.display().to_string()) else {
+        return Ok(false);
+    };
+    let value = wide(&next);
+    let r = unsafe { RegSetValueExW(key.0, name.as_ptr(), 0, kind, value.as_ptr().cast(), (value.len() * 2) as u32) };
+    if r != ERROR_SUCCESS {
+        return Err(io::Error::from_raw_os_error(r as i32));
+    }
+    unsafe { SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, 0, env.as_ptr() as isize, SMTO_ABORTIFHUNG, 2000, null_mut()) };
+    Ok(true)
+}
 fn matches_command(actual: &str, exe: &std::path::Path) -> bool {
     actual.eq_ignore_ascii_case(&command(exe))
 }

@@ -6,6 +6,14 @@ import XCTest
 import TellCore
 import TellSync
 
+private final class WakeupSession: URLSession, @unchecked Sendable {
+    let attempts = OSAllocatedUnfairLock(initialState: 0)
+    override func webSocketTask(with request: URLRequest) -> URLSessionWebSocketTask {
+        attempts.withLock { $0 += 1 }
+        return URLSession.shared.webSocketTask(with: URLRequest(url: URL(fileURLWithPath: "/dev/null")))
+    }
+}
+
 private struct OfflineRelay: SyncHTTPClient {
     func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
         throw URLError(.notConnectedToInternet)
@@ -25,6 +33,34 @@ private struct MeterFrame: Sendable {
 
 @MainActor
 final class WaveE4MacTests: XCTestCase {
+    func testWakeupsReconnectAndStopInIncognito() async throws {
+        let root = tempRoot("wakeup")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let suite = "wake-\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = Settings(defaults: defaults)
+        let session = WakeupSession()
+        let sync = DeviceSync(home: root, folder: .some(nil), relay: .some(URL(string: "https://relay.invalid")),
+                              relayClient: OfflineRelay(), device: "test", defaults: defaults,
+                              settings: settings, wakeupSession: session)
+        try sync.store.enable(key: .random())
+        sync.start()
+        defer { sync.disable() }
+        XCTAssertEqual(session.attempts.withLock { $0 }, 1)
+        try await Task.sleep(for: .milliseconds(1250))
+        XCTAssertEqual(session.attempts.withLock { $0 }, 2)
+        sync.syncAfterWake()
+        XCTAssertEqual(session.attempts.withLock { $0 }, 3)
+        settings.incognitoMode = true
+        XCTAssertTrue(sync.wakeups.isEmpty)
+        sync.syncAfterWake()
+        try await Task.sleep(for: .milliseconds(1250))
+        XCTAssertEqual(session.attempts.withLock { $0 }, 3)
+        settings.incognitoMode = false
+        XCTAssertEqual(session.attempts.withLock { $0 }, 4)
+    }
+
     // MARK: Hilfen
 
     private func tempRoot(_ name: String) -> URL {

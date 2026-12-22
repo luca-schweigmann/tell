@@ -99,6 +99,7 @@ enum STTRoute: String, Sendable { case neuralEngine = "ane" }
 struct DictationOutcome: Sendable {
     enum Kind: Sendable, Equatable {
         case pasted(PasteResult)
+        case routed(DeliveryAction)
         /// Passwort-/Secure-Feld: nie eingefügt, Text liegt im Speicher
         case secureKept
         case nothingRecognized
@@ -149,6 +150,7 @@ extension DictationOutcome {
     /// Was das HUD am Ende sagt (nil = Erfolgsanzeige mit Latenz)
     var hudMessage: String? {
         switch kind {
+        case .routed(let action): return action == .localCommand ? "Programm gestartet" : "An Webhook übergeben"
         case .nothingRecognized:
             return privacy == nil && recordingKept ? "Nichts erkannt, Aufnahme im Menü gesichert" : "Nichts erkannt"
         case .rewriteUnavailable:
@@ -189,6 +191,9 @@ struct DictationPipeline {
     var copyPrivately: (@MainActor (String) -> Void)?
     /// nil = Neural-Engine-Erkennung nicht geladen
     var local: LocalTranscribe?
+    var dictationProfile: DictationProfile?
+    var deviceOnly = false
+    var profileDelivery: (@MainActor (String, Int?) -> Bool)?
     /// Wartet (höchstens `timeout` s) darauf, dass die Neural Engine lädt; nil = kam nicht
     var waitForLocal: @Sendable (TimeInterval) async -> LocalTranscribe? = { _ in nil }
     var paste: @MainActor (String) async -> PasteResult
@@ -382,7 +387,7 @@ struct DictationPipeline {
             let start = DictationTimings.now
             defer { req.timings?.finish(.persist_ms, since: start) }
             store?.append(e)
-            if let history, let id = history.record(app: e.app, mode: e.mode, raw: e.raw, text: e.text, sttMs: stt.ms, polishMs: polishMs) {
+            if let history, let id = history.record(app: e.app, mode: e.mode, raw: e.raw, text: e.text, sttMs: stt.ms, polishMs: polishMs, recording: e.recording) {
                 out.id = id
             }
         }
@@ -415,7 +420,9 @@ struct DictationPipeline {
             final = rewritten
         } else {
             let started = Date()
-            if let polisher {
+            if let dictationProfile {
+                final = dictationProfile.process(stt.text, terms: glossary.terms, aliases: glossary.aliases, screen: req.terms)
+            } else if let polisher {
                 let r = await polisher.polish(stt.text, mode: req.mode, rawMode: req.rawMode, contextTerms: req.terms)
                 final = r.text; out.polishTier = r.tier; out.guardFallbackReason = r.guardFallbackReason
             } else {
@@ -450,7 +457,7 @@ struct DictationPipeline {
             }
         }
         final = final.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !req.rewrite {
+        if !req.rewrite, dictationProfile?.formatting != false {
             // Kontext-Chamäleon + Voice-Snippets: Form je Ziel, Auslöser → Text; danach die Satzanpassung an den Cursor.
             // Bei App-Wechsel während des Sprechens zählen Modus und Feldform der App, die jetzt vorne ist.
             let mode = appSwitched ? ModeTable.mode(for: currentApp) : req.mode
@@ -520,10 +527,21 @@ struct DictationPipeline {
             req.timings?.finish(.persist_ms, since: start)
             if let history {
                 historyID = Task.detached(priority: .userInitiated) { [sttMs = stt.ms, polishMs = out.polishMs] in
-                    history.record(app: e.app, mode: e.mode, raw: e.raw, text: e.text, sttMs: sttMs, polishMs: polishMs, ts: e.ts)
+                    history.record(app: e.app, mode: e.mode, raw: e.raw, text: e.text, sttMs: sttMs, polishMs: polishMs, ts: e.ts, recording: e.recording)
                 }
                 if store == nil { _ = await historyID?.value }   // ohne Textdatei ist der Verlauf die einzige Sicherung
             }
+        }
+        if let action = dictationProfile?.delivery, action != .pasteAndCopy {
+            out.id = await historyID?.value
+            if action.permitted(privateContext: privacy != nil, deviceOnly: deviceOnly),
+               profileDelivery?(final, out.id) == true {
+                out.kind = action == .clipboardOnly ? .pasted(.clipboardOnly) : .routed(action)
+            } else {
+                rescue(final, privacy != nil, .notDelivered)
+                out.kind = .rescued(.notDelivered)
+            }
+            return out
         }
         out.insertedApp = currentApp ?? req.app
         let lostOriginal = !stillCurrent() && originalFieldFocused?() == false

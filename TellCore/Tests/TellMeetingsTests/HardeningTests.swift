@@ -13,6 +13,20 @@ private func tempDir() -> URL {
 
 @Suite("Verschlüsseltes Journal (AES-GCM, Schlüsselbund)")
 struct SealedJournalTests {
+    @Test func interruptedWriterLock() throws {
+        var calls = 0
+        try MeetingArchive.acquireWriterLock(7) { fd, operation in
+            #expect(fd == 7 && operation == LOCK_EX)
+            calls += 1
+            errno = EINTR
+            return calls <= 2 ? -1 : 0
+        }
+        #expect(calls == 3)
+        #expect(throws: CocoaError(.fileWriteUnknown)) {
+            try MeetingArchive.acquireWriterLock(-1)
+        }
+    }
+
     @Test("Start braucht ein neues, beschreibbares Journal und überschreibt keine bestehende ID")
     func beginRequiresFreshJournal() throws {
         let dir = tempDir(); defer { try? FileManager.default.removeItem(at: dir) }
@@ -104,10 +118,30 @@ struct SealedJournalTests {
         #expect(store.meeting(m.id)?.profile == .kunde)
     }
 
+    @Test func lockedJournalNeverCreatesAKey() {
+        let store = KeychainJournalKey(service: "fixture", allowInteraction: false)
+        var inserts = 0
+        for status in [errSecInteractionNotAllowed, errSecAuthFailed, errSecUserCanceled, errSecNotAvailable, errSecSuccess] {
+            let key = store.loadOrCreate(read: { query in
+                #expect(query[kSecUseAuthenticationUI as String] as? String == kSecUseAuthenticationUIFail as String)
+                return (status, nil)
+            }, add: { _ in inserts += 1; return errSecSuccess })
+            #expect(key == nil)
+        }
+        #expect(inserts == 0)
+        let key = store.loadOrCreate(read: { _ in (errSecItemNotFound, nil) }, add: { attributes in
+            #expect(attributes[kSecUseAuthenticationUI as String] as? String == kSecUseAuthenticationUIFail as String)
+            inserts += 1
+            return errSecSuccess
+        })
+        #expect(key != nil)
+        #expect(inserts == 1)
+    }
+
     @Test func journalKeyCreationAndConcurrentInsert() throws {
         let store = KeychainJournalKey(service: "fixture", account: "journal")
         var saved: Data?
-        let created = try #require(store.loadOrCreate(read: { nil }, add: { attributes in
+        let created = try #require(store.loadOrCreate(read: { _ in (errSecItemNotFound, nil) }, add: { attributes in
             #expect(attributes[kSecAttrAccessible as String] as? String == kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly as String)
             #expect(attributes[kSecAttrSynchronizable as String] as? Bool == false)
             saved = attributes[kSecValueData as String] as? Data
@@ -116,12 +150,12 @@ struct SealedJournalTests {
         #expect(saved?.count == 32)
         #expect(created.withUnsafeBytes { Data($0) } == saved)
         var reads = 0
-        let winner = store.loadOrCreate(read: {
+        let winner = store.loadOrCreate(read: { _ in
             reads += 1
-            return reads == 1 ? nil : created
+            return reads == 1 ? (errSecItemNotFound, nil) : (errSecSuccess, saved)
         }, add: { _ in errSecDuplicateItem })
         #expect(winner == created)
-        #expect(store.loadOrCreate(read: { nil }, add: { _ in errSecInteractionNotAllowed }) == nil)
+        #expect(store.loadOrCreate(read: { _ in (errSecItemNotFound, nil) }, add: { _ in errSecInteractionNotAllowed }) == nil)
     }
 }
 

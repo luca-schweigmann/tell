@@ -33,6 +33,13 @@ final class AgentSettings: ObservableObject {
         self.access = access; self.singles = singles; self.connected = connected; self.available = available; self.deviceOnly = deviceOnly
     }
 
+    #if DEBUG
+    func setPreviewEnabled(_ enabled: Bool) {
+        precondition(preview)
+        access.enabled = enabled
+    }
+    #endif
+
     /// Beim Start der App: den Stand von vor den Bereichen einmal festhalten. Wer nichts angebunden hat, startet mit „aus“.
     static func settle() {
         _ = try? AgentAccessStore().settle {
@@ -42,22 +49,49 @@ final class AgentSettings: ObservableObject {
         }
     }
 
-    func refresh() {
-        guard !preview else { return }
-        access = AgentAccessStore().load()
+    private var revision = 0
+    private struct Snapshot: Sendable {
+        let access: AgentAccess
+        let deviceOnly: Bool
+        let singles: Singles
+    }
+
+    nonisolated private static func readSnapshot() -> Snapshot {
+        let access = AgentAccessStore().load()
         let privacy = AgentPrivacyStore().load()
-        deviceOnly = privacy.deviceOnly
         let keys = privacy.selectedDictations ?? []
         let shots = keys.count { Self.isAppShot($0, policy: privacy) }
-        singles = Singles(dictations: keys.count - shots,
-                          meetings: Set(AgentShareStore().all().filter(\.isActive).map(\.meetingID)).count,
-                          appShots: shots, videos: privacy.clips.count)
+        let singles = Singles(dictations: keys.count - shots,
+                              meetings: Set(AgentShareStore().all().filter(\.isActive).map(\.meetingID)).count,
+                              appShots: shots, videos: privacy.clips.count)
+        return Snapshot(access: access, deviceOnly: privacy.deviceOnly, singles: singles)
+    }
+
+    private func apply(_ value: Snapshot) {
+        if access != value.access { access = value.access }
+        if deviceOnly != value.deviceOnly { deviceOnly = value.deviceOnly }
+        if singles != value.singles { singles = value.singles }
+    }
+
+    func refresh() {
+        guard !preview else { return }
+        revision += 1
+        apply(Self.readSnapshot())
+    }
+
+    func refreshForDisplay() async {
+        guard !preview else { return }
+        revision += 1
+        let expected = revision
+        let value = await Task.detached { Self.readSnapshot() }.value
+        if !Task.isCancelled, revision == expected { apply(value) }
     }
 
     /// Welche Clients gibt es hier? Fragt die Login-Shell, deshalb nebenher.
     func scanClients() async {
         guard !preview else { return }
         let (known, here) = await Task.detached { (AgentConnect.connected(), AgentConnect.installed()) }.value
+        guard !Task.isCancelled else { return }
         connected = known
         available = here.filter { !known.contains($0.title) }
     }
