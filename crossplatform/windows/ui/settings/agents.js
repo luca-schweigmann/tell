@@ -72,10 +72,10 @@ function webhookView(root) {
     install.onclick = () => act(install, async () => {
       const r = await POST("/api/agents/cli/install");
       fresh = null;
-      toast(r.pathAdded ? "tell ist im PATH. Neues Terminal öffnen." : "tell eingerichtet");
+      toast(r.pathAdded ? "tell ist im PATH. Neues Terminal öffnen." : r.onPath === false ? `tell eingerichtet. Ergänze ${r.dir} im PATH.` : "tell eingerichtet");
       await load();
     });
-    const cliCard = el("div", { class: "card" }, row("tell im Terminal", cli.installed ? (cli.onPath ? "Eingerichtet und im PATH." : "Eingerichtet. Ein neues Terminal findet tell.") : "Legt tell.cmd an und ergänzt deinen Benutzer-PATH.", install));
+    const cliCard = el("div", { class: "card" }, row("tell im Terminal", cli.installed ? (cli.onPath ? "Eingerichtet und im PATH." : platformCaps().platform === "linux" ? `Eingerichtet, aber ${cli.dir} fehlt im PATH.` : "Eingerichtet. Ein neues Terminal findet tell.") : platformCaps().platform === "linux" ? "Legt tell in ~/.local/bin an." : "Legt tell.cmd an und ergänzt deinen Benutzer-PATH.", install));
     // Tokens
     const tokens = el("div", { class: "card tokens" });
     if (!(a.tokens || []).length) tokens.append(row("Noch kein Token", "Ein Token pro Agent. Rechte lassen sich nicht nachträglich erweitern."));
@@ -174,11 +174,8 @@ function tabPrivacy() {
     deviceRows.push(row("Neue Meetings", "Auch bei erkannten Anrufen.", privacy));
   }
   if (cp.meetings || cp.clips) deviceRows.push(row("Lokale und vertrauliche Aufnahmen", "Kein Sync, Upload oder Zugriff durch Agents."));
-  if (cp.platform === "windows") {
-    deviceRows.push(row("Datenschutzerklärung", "Was Tell speichert und wo.", btnI("link", "Öffnen", "", async () => { try { await POST("/api/privacy/open"); } catch (e) { fail(e); } })));
-  } else {
-    deviceRows.push(row("Lokale Erkennung", "Tell wandelt deine Sprache auf diesem Gerät in Text um."));
-  }
+  if (cp.platform === "linux") deviceRows.push(row("Lokale Erkennung", "Tell wandelt deine Sprache auf diesem Gerät in Text um."));
+  deviceRows.push(row("Datenschutzerklärung", "Was Tell speichert und wo.", btnI("link", "Öffnen", "", async () => { try { await POST("/api/privacy/open"); } catch (e) { fail(e); } })));
   const deviceCard = el("div", { class: "card" }, ...deviceRows);
   return [el("div", { class: "sect" }, "KI-Agents"), card, el("div", { class: "sect" }, "Geräte & Datenschutz"), deviceCard];
 }

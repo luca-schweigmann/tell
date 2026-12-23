@@ -1,0 +1,39 @@
+# Linux-Binärdatei `tell`: verbindet den Kern (`tell-core`: Diktat-Dienst, CLI) mit dem App-Server (`tell-desktop`). Eigener
+# Workspace mit eigenem Lockfile; der Kern hängt nie von `tell-desktop` ab.
+[workspace]
+resolver = "2"
+
+[package]
+name = "tell-linux"
+# Die Fassung der App ist die von `tell-core` (`tell --version`, Update-Manifest); diese hier liest niemand
+version = "0.0.0"
+edition = "2021"
+description = "Tell für Linux: Diktat-Dienst, CLI und dieselbe Oberfläche wie Tell für Windows"
+publish = false
+
+[lib]
+name = "tell_linux"
+path = "src/lib.rs"
+
+[[bin]]
+name = "tell"
+path = "src/main.rs"
+
+[features]
+default = []
+# Spracherkennung, siehe `../tell-core-rs/Cargo.toml`
+sherpa = ["tell-core/sherpa"]
+cohere-onnx = ["tell-core/cohere-onnx"]
+
+[dependencies]
+tell-core = { path = "../tell-core-rs" }
+tell-desktop = { path = "../tell-desktop" }
+serde_json = "1"
+url = "2" # Typ in `tell_desktop::sync::RelayHttp`, dort schon dabei
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

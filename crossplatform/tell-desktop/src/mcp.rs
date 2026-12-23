@@ -497,7 +497,17 @@ impl McpServer {
         })
     }
 
+    /// Alles mit Inhalt läuft unter der Sperre: sie gilt vor der Arbeit und noch einmal, bevor das Ergebnis herausgeht
     fn dispatch(&self, method: &str, params: &Value) -> Result<Value, RpcError> {
+        match method {
+            "tools/list" | "resources/list" | "resources/read" | "tools/call" => {
+                connections::sealed(|| self.locked(), || self.answer(method, params)).unwrap_or_else(|| Err(RpcError::locked()))
+            }
+            _ => self.answer(method, params),
+        }
+    }
+
+    fn answer(&self, method: &str, params: &Value) -> Result<Value, RpcError> {
         match method {
             "initialize" => {
                 let asked = params.get("protocolVersion").and_then(Value::as_str);
@@ -510,7 +520,6 @@ impl McpServer {
                 }))
             }
             "notifications/initialized" | "notifications/cancelled" | "initialized" | "ping" => Ok(json!({})),
-            "tools/list" | "resources/list" | "resources/read" | "tools/call" if self.locked() => Err(RpcError::locked()),
             "resources/list" => {
                 self.require(Scope::ReadMeetings)?;
                 Ok(Connections::new(&self.home).resources())
@@ -937,6 +946,14 @@ impl McpServer {
 /// Abgelehnte Agent-Anfrage: HTTP-Status und Meldung
 pub type Denied = (u16, &'static str);
 
+const LOCKED_REPLY: Denied = (503, "Agent-Zugriff ist in Tell gesperrt.");
+
+/// `/v1`, `/v1/…` (mit oder ohne Query)? Auch die bloße Wurzel braucht Token und offene Sperre.
+pub fn is_v1_path(path: &str) -> bool {
+    let path = path.split_once('?').map_or(path, |(p, _)| p);
+    path == "/v1" || path.starts_with("/v1/")
+}
+
 /// `/mcp` (ohne Query)?
 pub fn is_mcp_path(path: &str) -> bool {
     path.split_once('?').map_or(path, |(p, _)| p) == "/mcp"
@@ -947,7 +964,7 @@ pub fn is_mcp_path(path: &str) -> bool {
 pub fn authorize(home: &Path, method: &str, path: &str, bearer: Option<&str>) -> Result<Identity, Denied> {
     let who = TokenStore::new(home).authenticate(bearer).ok_or((401, "Bearer-Token fehlt oder ungültig."))?;
     if connections::privacy_locked(home) {
-        return Err((503, "Agent-Zugriff ist in Tell gesperrt."));
+        return Err(LOCKED_REPLY);
     }
     let need = if is_mcp_path(path) { Some(Scope::Mcp) } else { connections::required_scope(method, path) };
     match need {
@@ -957,9 +974,13 @@ pub fn authorize(home: &Path, method: &str, path: &str, bearer: Option<&str>) ->
 }
 
 /// `POST /mcp` (Streamable HTTP, zustandslos): genau eine JSON-RPC-Nachricht. Rückgabe: HTTP-Status und Antwort;
-/// `None` = Notification oder Client-Antwort (202 ohne Inhalt). Fehlt einem Tool der Scope: 403 mit JSON-RPC-Fehler.
+/// `None` = Notification oder Client-Antwort (202 ohne Inhalt). Fehlt einem Tool der Scope: 403 mit JSON-RPC-Fehler. Bei
+/// gesetzter Sperre antwortet jede Methode mit 503, auch `initialize` und `ping`.
 pub fn http(home: &Path, who: Identity, body: &Value) -> (u16, Option<Value>) {
-    let reply = McpServer::for_agent(home, who).handle_message(body);
+    let Some(reply) = connections::sealed(|| connections::privacy_locked(home), || McpServer::for_agent(home, who).handle_message(body)) else {
+        let id = body.get("id").filter(|i| i.is_string() || i.is_number()).cloned().unwrap_or(Value::Null);
+        return (LOCKED_REPLY.0, Some(error_value(id, &RpcError::locked())));
+    };
     let status = match reply.as_ref().and_then(|r| r["error"]["code"].as_i64()) {
         Some(RpcError::FORBIDDEN) => 403,
         Some(RpcError::LOCKED) => 503,
@@ -970,12 +991,18 @@ pub fn http(home: &Path, who: Identity, body: &Value) -> (u16, Option<Value>) {
 }
 
 /// `/v1/*` für ein angemeldetes Token (Scope schon geprüft). Diktate, Wörterbuch, Snippets und Clips laufen über dieselben
-/// Freigaben wie die MCP-Tools; Meetings, Marker und Agent-Notizen über [`Connections::api_with`].
-pub fn v1(home: &Path, who: &Identity, method: &str, target: &str, body: &Value) -> Result<Value, (u16, String)> {
+/// Freigaben wie die MCP-Tools; Meetings, Marker und Agent-Notizen über [`Connections::api_with`]. Gesperrt: immer 503 ohne
+/// Inhalt, auch wenn die Sperre erst während der Arbeit kam. `version`: App-Version für `/v1/health`.
+pub fn v1(home: &Path, version: &str, who: &Identity, method: &str, target: &str, body: &Value) -> Result<Value, (u16, String)> {
+    connections::sealed(|| connections::privacy_locked(home), || v1_open(home, version, who, method, target, body))
+        .unwrap_or_else(|| Err((LOCKED_REPLY.0, LOCKED_REPLY.1.into())))
+}
+
+fn v1_open(home: &Path, version: &str, who: &Identity, method: &str, target: &str, body: &Value) -> Result<Value, (u16, String)> {
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
     let tool = match (method, path) {
         ("GET", "/v1/health") => {
-            return Ok(json!({"ok": true, "version": crate::VERSION, "scopes": who.scope_names()}));
+            return Ok(json!({"ok": true, "version": version, "scopes": who.scope_names()}));
         }
         ("GET", "/v1/dictations") => "tell_list_dictations",
         ("GET", "/v1/vocabulary") => "tell_list_glossary",
@@ -1061,7 +1088,7 @@ fn find_program(name: &str) -> Option<PathBuf> {
 }
 
 /// Befehl, den ein Client startet: die eigene `tell.exe`, bei Store-Paketen der Ausführungsalias
-fn launch_exe() -> PathBuf {
+pub(crate) fn launch_exe() -> PathBuf {
     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("tell.exe"));
     if crate::server::is_store_exe_path(&exe) { PathBuf::from("tell.exe") } else { exe }
 }
@@ -1124,9 +1151,8 @@ fn connect_cursor(exe: &Path) -> Result<PathBuf, String> {
 
 /// „Verbinden“: trägt Tell als lokalen stdio-MCP-Server im Client ein (ohne Token, ohne offenen Port). Fehlt das Programm
 /// oder scheitert es, kommt der Befehl bzw. Ausschnitt zum Kopieren zurück (`manual`).
-fn connect(client: &str) -> Owner {
+fn connect(exe: PathBuf, client: &str) -> Owner {
     let c = CLIENTS.iter().find(|c| c.id == client).ok_or_else(|| bad("Unbekannter Client."))?;
-    let exe = launch_exe();
     let snippet = json!({"mcpServers": {"tell": stdio_entry(&exe)}});
     let manual = |reason: String, command: Option<String>| {
         Ok(json!({"ok": true, "connected": false, "client": c.id, "label": c.label, "manual": true, "reason": reason, "command": command, "snippet": snippet}))
@@ -1158,24 +1184,24 @@ fn connect(client: &str) -> Owner {
 }
 
 /// `tell.cmd` in [`tell_core::cli::cli_bin_dir`] schreiben und den Ordner an den Benutzer-PATH hängen
-fn install_cli(platform: &dyn crate::server::Platform) -> Owner {
-    let exe = std::env::current_exe().map_err(|e| (500, e.to_string()))?;
+pub(crate) fn install_windows_cli(add_to_path: &dyn Fn(&Path) -> io::Result<bool>) -> crate::server::RpcResult {
+    let exe = std::env::current_exe().map_err(|e| crate::server::RpcError::failed(e.to_string()))?;
     let dir = tell_core::cli::cli_bin_dir(&exe);
-    let fail = |e: io::Error| (500, format!("Kommandozeile nicht eingerichtet: {e}"));
+    let fail = |e: io::Error| crate::server::RpcError::failed(format!("Kommandozeile nicht eingerichtet: {e}"));
     fs::create_dir_all(&dir).map_err(fail)?;
     write_atomic(&dir.join("tell.cmd"), tell_core::cli::cli_shim(&exe).as_bytes()).map_err(fail)?;
-    let added = platform.add_cli_to_path(&dir).map_err(fail)?;
+    let added = add_to_path(&dir).map_err(fail)?;
     Ok(json!({"ok": true, "dir": dir.display().to_string(), "pathAdded": added, "installed": true}))
 }
 
-fn cli_status() -> Value {
+pub(crate) fn windows_cli_status() -> Value {
     let exe = std::env::current_exe().unwrap_or_default();
     let dir = tell_core::cli::cli_bin_dir(&exe);
     let on_path = std::env::var("PATH").is_ok_and(|p| tell_core::cli::path_with(&p, &dir.display().to_string()).is_none());
     json!({"dir": dir.display().to_string(), "installed": dir.join("tell.cmd").is_file(), "onPath": on_path})
 }
 
-fn overview(home: &Path) -> Owner {
+fn overview(home: &Path, platform: &dyn crate::server::Platform) -> Owner {
     let tokens = TokenStore::new(home).list().map_err(|e| (500, e.to_string()))?;
     let port = tell_core::cli::read_api_port(home);
     let base = port.map(|p| format!("http://127.0.0.1:{p}"));
@@ -1193,7 +1219,7 @@ fn overview(home: &Path) -> Owner {
         "clients": CLIENTS.iter().map(|c| json!({"id": c.id, "label": c.label,
             "kind": if c.program.is_some() { "command" } else if c.id == "cursor" { "file" } else { "snippet" },
             "available": c.program.is_none_or(|p| find_program(p).is_some())})).collect::<Vec<_>>(),
-        "cli": cli_status(),
+        "cli": platform.cli_status(),
     }))
 }
 
@@ -1231,7 +1257,7 @@ pub fn agents_route(home: &Path, platform: &dyn crate::server::Platform, method:
     let not_found = || Err((404, "Nicht gefunden.".to_string()));
     let id_of = |prefix: &str| rest.strip_prefix(prefix).filter(|id| !id.is_empty() && !id.contains('/'));
     Some(match (method, rest) {
-        ("GET", "") => overview(home),
+        ("GET", "") => overview(home, platform),
         ("POST", "/tokens") => create_token(home, body),
         ("DELETE", _) if id_of("/tokens/").is_some() => match TokenStore::new(home).revoke(id_of("/tokens/").unwrap()) {
             Ok(()) => Ok(json!({"ok": true})),
@@ -1250,8 +1276,8 @@ pub fn agents_route(home: &Path, platform: &dyn crate::server::Platform, method:
         ("DELETE", _) if id_of("/webhooks/").is_some() => {
             tell_core::webhooks::remove_endpoint(home, id_of("/webhooks/").unwrap()).map(|_| json!({"ok": true})).map_err(bad)
         }
-        ("POST", "/connect") => connect(body["client"].as_str().unwrap_or("")),
-        ("POST", "/cli/install") => install_cli(platform),
+        ("POST", "/connect") => connect(platform.agent_exe(), body["client"].as_str().unwrap_or("")),
+        ("POST", "/cli/install") => platform.install_cli().map_err(|crate::server::RpcError(code, message)| (code, message)),
         _ => not_found(),
     })
 }
@@ -1509,6 +1535,26 @@ mod tests {
         }
         let (status, reply) = http(tmp.path(), who, &list);
         assert_eq!((status, reply.unwrap()["error"]["code"].clone()), (503, json!(RpcError::LOCKED)));
+    }
+
+    /// Die Sperre kommt, nachdem das Token schon geprüft war: auch dann geht nichts mehr hinaus
+    #[test]
+    fn a_lock_after_the_token_check_still_closes_v1_and_every_mcp_method() {
+        let tmp = tempfile::tempdir().unwrap();
+        let who = Identity { token_id: "t1".into(), agent_id: None, scopes: Scope::ALL.into_iter().collect() };
+        let ping = json!({"jsonrpc": "2.0", "id": 7, "method": "ping"});
+        assert_eq!(v1(tmp.path(), "1.2.3", &who, "GET", "/v1/health", &Value::Null).unwrap()["version"], "1.2.3");
+        assert_eq!(http(tmp.path(), who.clone(), &ping).0, 200);
+        connections::set_privacy_lock(tmp.path(), true).unwrap();
+        for path in ["/v1", "/v1/", "/v1/health", "/v1/dictations?limit=1", "/v1/unbekannt"] {
+            let (code, message) = v1(tmp.path(), "1.2.3", &who, "GET", path, &Value::Null).unwrap_err();
+            assert_eq!((code, message.as_str()), LOCKED_REPLY, "{path}");
+        }
+        for method in ["ping", "initialize", "tools/list", "unbekannt"] {
+            let (code, reply) = http(tmp.path(), who.clone(), &json!({"jsonrpc": "2.0", "id": 7, "method": method}));
+            let reply = reply.unwrap();
+            assert_eq!((code, &reply["id"], reply.get("result")), (503, &json!(7), None), "{method}");
+        }
     }
 
     #[test]

@@ -44,10 +44,14 @@ function recordChord(node, done) {
 }
 
 /* ======================================================================
-   DIKTIERPROFILE, PRIVATSPHÄRE BEIM DIKTIEREN  (Reiter Diktieren, nur Windows)
+   DIKTIERPROFILE, PRIVATSPHÄRE BEIM DIKTIEREN  (Reiter Diktieren)
    ====================================================================== */
 const PROFILE_FORMS = [["auto", "Passend zur App"], ["standard", "Standard"], ["chat", "Chat"], ["mail", "E-Mail"], ["code", "Code"], ["terminal", "Terminal"], ["notes", "Notizen"]];
 const listText = a => (a || []).join(", ");
+/* Der Kern vergleicht Programme als `name.exe`; unter Linux trägt niemand diese Endung */
+const onLinux = () => platformCaps().platform === "linux";
+const appText = a => listText((a || []).map(x => onLinux() ? x.replace(/\.exe$/i, "") : x));
+const appHint = names => `z. B. ${names.map(n => onLinux() ? n : `${n}.exe`).join(", ")}`;
 [
   ["profiles", "Diktierprofile", ["Profil", "App", "Füllwörter", "Formatierung", "Chamäleon"]],
   ["incognito", "Inkognito", ["Verlauf", "Privat", "Nicht speichern"]],
@@ -60,7 +64,7 @@ function profileDialog(p) {
   return new Promise(resolve => {
     const d = el("dialog", { class: "corr-dialog profile-dialog", "aria-labelledby": "profT" });
     const name = el("input", { class: "field", value: p?.name || "", "aria-label": "Name", maxlength: "60", autocomplete: "off" });
-    const apps = el("input", { class: "field", value: listText(p?.apps), placeholder: "z. B. slack.exe, outlook.exe", "aria-label": "Apps", autocomplete: "off" });
+    const apps = el("input", { class: "field", value: appText(p?.apps), placeholder: appHint(onLinux() ? ["slack", "thunderbird"] : ["slack", "outlook"]), "aria-label": "Apps", autocomplete: "off" });
     const fillers = el("input", { class: "field", value: listText(p?.fillers), placeholder: "z. B. halt, quasi", "aria-label": "Füllwörter", autocomplete: "off" });
     const style = selectEl(STYLES, p?.style || "auto", "Nachbearbeitung", () => {});
     const form = selectEl(PROFILE_FORMS, p?.form || "auto", "Formatierung", () => {});
@@ -105,7 +109,7 @@ function dictationProfilesCard() {
         if (!await confirmDialog({ title: `Profil „${p.name}“ löschen?`, body: "Die Apps nutzen dann wieder das Standardprofil.", confirm: "Löschen", danger: true })) return;
         try { await DEL("/api/profiles", { id: p.id }); toast("Profil gelöscht"); load(); } catch (e) { fail(e); }
       }, "sm danger");
-      const r = row(p.name, p.apps?.length ? `Apps: ${listText(p.apps)}` : "Keiner App zugeordnet", edit, del);
+      const r = row(p.name, p.apps?.length ? `Apps: ${appText(p.apps)}` : "Keiner App zugeordnet", edit, del);
       r.dataset.profile = p.id;
       return r;
     });
@@ -120,7 +124,7 @@ function dictationPrivacyCard() {
   const sw = (key, label) => switchEl(c[key] === true, async (v, b) => {
     if (!await saveConfig({ [key]: v })) b.setAttribute("aria-checked", String(!v));
   }, label);
-  const excluded = el("input", { class: "field excluded-apps", value: c.excludedApps || "", placeholder: "z. B. keepass.exe", "aria-label": "Ausgeschlossene Apps" });
+  const excluded = el("input", { class: "field excluded-apps", value: c.excludedApps || "", placeholder: appHint([onLinux() ? "keepassxc" : "keepass"]), "aria-label": "Ausgeschlossene Apps" });
   const saveExcluded = btnI(null, "Sichern", "sm", () => saveConfig({ excludedApps: excluded.value.trim() }));
   excluded.addEventListener("keydown", e => { if (e.key === "Enter") saveExcluded.click(); });
   return el("div", { class: "card dict-privacy" },
@@ -134,7 +138,6 @@ function dictationPrivacyCard() {
   const dictationBase = tabDictation;
   tabDictation = function (mics) {
     const base = dictationBase(mics);
-    if (platformCaps().platform === "linux") return base;
     return [...base, el("div", { class: "sect" }, "Diktierprofile"), dictationProfilesCard(),
       el("div", { class: "sect" }, "Privatsphäre beim Diktieren"), dictationPrivacyCard()];
   };

@@ -4,7 +4,14 @@ function pageSync(root) {
   // Geräte-Sync gehört in der neuen Einstellungs-Navigation (Track A) zu „Allgemein“
   const head = backHead("Geräte-Sync", "#/einstellungen/allgemein", "Zurück zu Einstellungen");
   $(".grow", head).append(el("p", { class: "sub" }, "Wörter, Snippets und Meetings auf deinen Geräten."));
-  root.append(head, body);
+  const keyNote = el("div");
+  root.append(head, keyNote, body);
+
+  // Nur Linux ohne Schlüsselbund meldet `warning`. Eigener Platz, damit eine halb getippte Kopplung stehen bleibt.
+  function showWarning(text) {
+    if (keyNote.textContent === (text || "")) return;
+    keyNote.replaceChildren(...(text ? [el("div", { class: "banner", role: "alert", "data-key-storage": sy.keyStorage || "none" }, iconNode("warn"), el("div", { class: "lab" }, text))] : []));
+  }
 
   // `false`: Status kam nicht an, die Ansicht blieb stehen. Nach `force` baut der nächste gelungene Abruf sie neu auf.
   async function load(force) {
@@ -14,6 +21,7 @@ function pageSync(root) {
       return false;
     }
     body.dataset.ok = "1";
+    showWarning(sy.warning);
     const s = JSON.stringify([sy.enabled, sy.phase, sy.lastSync, sy.lastSummary, sy.background, sy.lastError]);
     if (s === phaseSig && !force) return true; phaseSig = s;
     if (sy.phase === "error") renderUnreadable(); else if (sy.enabled) renderOn(); else if (force || !$(".sync-off", body)) renderOff();

@@ -7,7 +7,7 @@ Wer hier etwas ändert, ändert alle Implementierungen im selben PR; die Tests j
 |---|---|---|
 | `schema.sql` | `tell.db`: Items + FTS5, Segmente, Notizen, Glossar, Snippets, `changes`-Outbox (Trigger) | `TellDatabaseTests` (byte-gleich eingebettet) |
 | `schema-protected.sql` | `tell-protected.db`: Lokal-Profile, keine Outbox, nie im Sync | `TellDatabaseTests` |
-| `tsb1.md` + `tsb1-vectors.json` | BIP39, HKDF (`vault_id`, `relay_token`, `bundle_key`, `peer_auth`), gepaddetes `TSB1` | `ContractVectorTests` |
+| `tsb1.md` + `tsb1-vectors.json` | BIP39, HKDF (`vault_id`, `relay_token`, `bundle_key`, `peer_auth`), gepaddetes `TSB1`, Tresore `dictations-v1` und `profiles-v1` | `ContractVectorTests`, `VaultContractTests`, `windows/src/sync.rs` |
 | `diff3.md` + `diff3-vectors.json` | Absatz-Merge, Konfliktblöcke | `ContractVectorTests` |
 | `relay-api.md` | Tell-Relay-HTTP/WebSocket-API | `tell-relay-worker/test`, `TellRelayTransportTests` |
 | `events-v1.md` | Tell Webhooks: Envelope `tell.event.v1`, fünf Ereignisse, HMAC-Signatur, SSRF-Regeln, Outbox/Retry | `WebhookEngineTests` |

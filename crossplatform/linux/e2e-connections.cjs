@@ -9,7 +9,7 @@ const path = require("node:path");
 const { chromium } = require("playwright");
 
 async function main() {
-  const tell = process.argv[2] || "tell";
+  const tell = process.argv[2] || spawnSync("sh", ["-c", "command -v tell"], { encoding: "utf8" }).stdout.trim();
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "tell-connections-"));
   const env = { ...process.env, TELL_HOME: home };
   const key = randomBytes(32).toString("hex");
@@ -63,7 +63,7 @@ async function main() {
     await page.getByText("Einstellungen", { exact: true }).first().click();
     const accessResponse = page.waitForResponse(r => r.url().endsWith("/api/mcp/access")
       && r.request().method() === "GET" && r.ok());
-    await page.getByText("Datenschutz", { exact: true }).first().click();
+    await page.getByText("KI-Agents", { exact: true }).first().click();
     const state = await (await accessResponse).json();
     assert.equal(state.apiEnabled, true);
     assert.equal(state.webhooksEnabled, false);
@@ -72,7 +72,7 @@ async function main() {
     await settings.click();
     await page.getByText("Mit tell mcp verbinden.", { exact: true }).waitFor();
     const config = JSON.parse(await page.locator(".agent-card pre").first().textContent());
-    assert.deepEqual(config.mcpServers.tell, { command: "tell", args: ["mcp"] });
+    assert.deepEqual(config.mcpServers.tell, { command: fs.realpathSync(tell), args: ["mcp"] });
     assert(!(await page.locator(".agent-card").innerText()).includes("locked"));
 
     const toggle = page.getByRole("switch", { name: "Diktate für Agents freigeben" });

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Setzt die Oberfläche aus `ui/template.html` und den Modulen zusammen. Jede Zeile `/*__ui:<Pfad>__*/` im Template wird
 // durch den Inhalt von `ui/<Pfad>` ersetzt (ohne dessen letzten Zeilenumbruch). Dieselbe Regel steht in `ui/assemble.rs`
-// für `build.rs` (Windows) und `tell-core-rs/build.rs` (Linux); `tests/ui_assemble.test.mjs` hält beide gleich.
+// für `windows/build.rs` und `tell-desktop/build.rs` (Windows und Linux); `tests/ui_assemble.test.mjs` hält beide gleich.
 //
 //   import { assembleUi } from "./assemble.mjs";   const html = assembleUi();
 //   node crossplatform/windows/ui/assemble.mjs > index.html

@@ -195,7 +195,9 @@ Laufzeit, Warm-up nach dem Laden. In `tell-core-rs`: `num-threads` Standard 0 = 
 
 ## Rust-Kern `tell-core-rs/`
 
-Details, CLI-Vertrag und Testbefehle: `tell-core-rs/README.md`.
+Details, CLI-Vertrag und Testbefehle: `tell-core-rs/README.md`. Die Desktop-Oberfläche samt App-Server liegt für Windows
+und Linux gemeinsam in `tell-desktop/`; `windows/` und `linux/` hängen nur ihre Plattform an. Das ausgelieferte Linux-`tell`
+baut die Crate `linux/`.
 
 - **Postprocessor-Port** (`postprocess`, `context`, `term_snapper`, `text_kit`, `learning`): Aliase → Füllwörter → Schleifen →
   Kontext → Snapping wie `LocalPostprocess.process`. Test gegen das eingefrorene Swift-Orakel

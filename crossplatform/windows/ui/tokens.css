@@ -418,7 +418,7 @@ label.lbl{display:block;font-size:12px;font-weight:600;color:var(--ink-2);margin
 @keyframes tick{from{transform:scale(.92);opacity:.4}to{transform:none;opacity:1}}
 .lvl{display:flex;align-items:center;gap:2px;height:18px}
 .lvl i{display:block;width:3px;height:100%;border-radius:2px;background:var(--surface-3);transition:background .08s}
-:root[data-theme=light] .lvl i{background:#E2E2E6}
+:where(:root[data-theme=light]) .lvl i{background:#E2E2E6}
 .lvl i.on{background:var(--ink-2)}
 .lvl i.hot{background:var(--record)}
 .clips{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}
@@ -551,7 +551,7 @@ label.lbl{display:block;font-size:12px;font-weight:600;color:var(--ink-2);margin
 .empty .btn svg{width:16px;height:16px;margin:0;color:inherit}
 .meter-inline{display:flex;align-items:center;gap:2px;height:14px}
 .meter-inline i{display:block;width:3px;height:100%;border-radius:2px;background:var(--surface-3);transition:background .08s}
-:root[data-theme=light] .meter-inline i{background:#E2E2E6}
+:where(:root[data-theme=light]) .meter-inline i{background:#E2E2E6}
 .meter-inline i.on{background:var(--ink-2)}
 .meter-inline i.hot{background:var(--record)}
 .row select.field{width:auto;min-width:190px;max-width:260px}
@@ -749,6 +749,11 @@ tell-glass canvas{display:block;width:100%;height:100%}
   .fix .arrow{display:none}
 }
 @media (max-width:620px){
+  /* Text zuerst, Knöpfe darunter: neben zwei Knöpfen blieben ihm sonst keine 90 px */
+  .banner{flex-wrap:wrap}
+  .banner .lab{flex:1 1 220px}
+  .toast{width:max-content;height:auto;min-height:36px;padding:8px 15px;white-space:normal}
+  .toast svg{flex:none}
   .ob{place-items:start center}
   .ob-content{padding:0 18px}
   .ob-body{max-width:calc(100vw - 36px)}

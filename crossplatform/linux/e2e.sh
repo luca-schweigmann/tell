@@ -38,7 +38,10 @@ since=$(date '+%F %T')
 trap cleanup EXIT
 
 v1=$(sed -n 's/^version = "\(.*\)"$/\1/p' "$repo/crossplatform/tell-core-rs/Cargo.toml" | head -n 1)
-step "Pakete bauen ($v1 und 0.2.0, Testschlüssel)"
+# Folgeversionen immer über der gebauten, sonst lehnt der Updater sie als Rückschritt ab
+next() { echo "${v1%.*}.$((${v1##*.} + $1))"; }
+v2=$(next 1) broken=$(next 2) v3=$(next 3)
+step "Pakete bauen ($v1 und $v2, Testschlüssel)"
 openssl genpkey -algorithm ed25519 -out "$work/key.pem" 2>/dev/null
 export TELL_UPDATE_PUBLIC_KEY=$(openssl pkey -in "$work/key.pem" -pubout -outform DER | tail -c 32 | base64)
 (cd "$repo" && TELL_SIGN_KEY=$work/key.pem crossplatform/linux/package.sh --dry-run) > "$out/package.log" 2>&1 || { tail -30 "$out/package.log"; exit 1; }
@@ -46,8 +49,8 @@ tail -8 "$out/package.log"
 cp -R "$repo/crossplatform/linux/dist" "$work/v1"
 mkdir -p "$work/next/app"
 cp "$repo/app/sparkle-public-key.txt" "$work/next/app/"
-(cd "$repo" && git archive HEAD crossplatform) | tar -x -C "$work/next"
-sed -i '/^name = "tell-core"/{n;s/"[0-9.]*"/"0.2.0"/}' "$work"/next/crossplatform/tell-core-rs/Cargo.{toml,lock}
+(cd "$repo" && git archive HEAD crossplatform contract) | tar -x -C "$work/next"
+sed -i '/^name = "tell-core"/{n;s/"[0-9.]*"/"'"$v2"'"/}' "$work"/next/crossplatform/{tell-core-rs/Cargo.toml,linux/Cargo.lock}
 TELL_SIGN_KEY=$work/key.pem "$work/next/crossplatform/linux/package.sh" --dry-run >> "$out/package.log" 2>&1 || { tail -30 "$out/package.log"; exit 1; }
 server=$work/next/crossplatform/linux/dist
 
@@ -199,26 +202,26 @@ export TELL_UPDATE_URL=file://$server
 exe() { readlink "/proc/$(pid tell)/exe" | grep -o 'versions/[0-9.]*'; }
 refuse() { if "$tell" update --json > "$work/answer"; then fail "angenommen: $1"; fi; echo "$1: $(json error < "$work/answer") | aktiv: $(readlink "$HOME/.local/share/tell/current")"; }
 cp -R "$server" "$work/good"
-sed -i 's/0.2.0/0.9.0/' "$server/manifest.json"; refuse "Manifest verändert"; cp "$work/good/manifest.json" "$server/"
+sed -i "s/\"$v2\"/\"99.0.0\"/" "$server/manifest.json"; refuse "Manifest verändert"; cp "$work/good/manifest.json" "$server/"
 printf x >> "$server/tell-linux-x86_64.tar.gz"; refuse "Archiv verändert"; cp "$work/good/tell-linux-x86_64.tar.gz" "$server/"
 rm "$server/manifest.json.sig"; refuse "Signatur fehlt"; cp "$work/good/manifest.json.sig" "$server/"
-echo "Gegenprobe, laufende Datei überschreiben: $(cp "$work/good/tell-0.2.0/bin/tell" "$HOME/.local/share/tell/versions/$v1/bin/tell" 2>&1 | grep -o 'Text file busy' || true)"
+echo "Gegenprobe, laufende Datei überschreiben: $(cp "$work/good/tell-$v2/bin/tell" "$HOME/.local/share/tell/versions/$v1/bin/tell" 2>&1 | grep -o 'Text file busy' || true)"
 "$tell" dictate start >/dev/null; speak "$work/de.wav"
 "$tell" update
 echo "Dienst läuft weiter auf $(exe), neue Aufrufe: $("$tell" --version)"
 [ "$(exe)" = versions/$v1 ] || fail "Neustart mitten im Diktat"
 sleep "$clip"; "$tell" dictate stop --json | json ok text || true
-wait_for '[ "$(exe)" = versions/0.2.0 ] && [ -S $XDG_RUNTIME_DIR/tell/tell.sock ]'; echo "Nach dem Diktat von selbst: $(exe)"
+wait_for '[ "$(exe)" = versions/$v2 ] && [ -S $XDG_RUNTIME_DIR/tell/tell.sock ]'; echo "Nach dem Diktat von selbst: $(exe)"
 
 ln -sfn versions/$v1 "$HOME/.local/share/tell/current"; systemctl --user restart tell; sleep 1
 echo "Im Leerlauf, vorher $(exe):"; "$tell" update; sleep 1
-[ "$(exe)" = versions/0.2.0 ] || fail "Dienst startet nach dem Update nicht neu"; echo "danach $(exe)"
+[ "$(exe)" = versions/$v2 ] || fail "Dienst startet nach dem Update nicht neu"; echo "danach $(exe)"
 
-step "Echt signierte, aber kaputte Version: Startprüfung vor dem Umschalten, Tell bleibt auf 0.2.0"
-# Archiv aus 0.2.0, nur bin/tell ist ein Vorschaltskript: es meldet <Version> und besteht die Startprüfung (ok) oder nicht
+step "Echt signierte, aber kaputte Version: Startprüfung vor dem Umschalten, Tell bleibt auf $v2"
+# Archiv aus $v2, nur bin/tell ist ein Vorschaltskript: es meldet <Version> und besteht die Startprüfung (ok) oder nicht
 fake() {
   local v=$1 d=$work/fake-$1 sha
-  rm -rf "$d"; mkdir -p "$d"; cp -R "$work/good/tell-0.2.0" "$d/tell-$v"
+  rm -rf "$d"; mkdir -p "$d"; cp -R "$work/good/tell-$v2" "$d/tell-$v"
   mv "$d/tell-$v/bin/tell" "$d/tell-$v/bin/tell.real"
   cat > "$d/tell-$v/bin/tell" <<EOF
 #!/bin/sh
@@ -237,22 +240,22 @@ EOF
   openssl pkeyutl -sign -inkey "$work/key.pem" -rawin -in "$d/manifest.json" | base64 -w0 > "$d/manifest.json.sig"
 }
 versions() { ls "$HOME/.local/share/tell/versions" | grep -E '^[0-9.]+$' | paste -sd' '; }
-fake 0.3.0 kaputt
-export TELL_UPDATE_URL=file://$work/fake-0.3.0
+fake "$broken" kaputt
+export TELL_UPDATE_URL=file://$work/fake-$broken
 if "$tell" update --json > "$work/answer"; then fail "kaputte Version angenommen"; fi
 echo "Antwort: $(python3 -I -c 'import json,sys; e=json.load(sys.stdin)["error"]; print(e["code"], "|", e["message"])' < "$work/answer")"
 [ "$(python3 -I -c 'import json,sys; print(json.load(sys.stdin)["error"]["code"])' < "$work/answer")" = rolled_back ] || fail "kein rolled_back"
-[ "$(readlink "$HOME/.local/share/tell/current")" = versions/0.2.0 ] || fail "current zeigt auf $(readlink "$HOME/.local/share/tell/current")"
-[ ! -e "$HOME/.local/share/tell/versions/0.3.0" ] || fail "die kaputte Version bleibt liegen"
-[ "$(exe)" = versions/0.2.0 ] && [ -S "$XDG_RUNTIME_DIR/tell/tell.sock" ] || fail "Dienst nicht mehr auf 0.2.0"
+[ "$(readlink "$HOME/.local/share/tell/current")" = versions/$v2 ] || fail "current zeigt auf $(readlink "$HOME/.local/share/tell/current")"
+[ ! -e "$HOME/.local/share/tell/versions/$broken" ] || fail "die kaputte Version bleibt liegen"
+[ "$(exe)" = versions/$v2 ] && [ -S "$XDG_RUNTIME_DIR/tell/tell.sock" ] || fail "Dienst nicht mehr auf $v2"
 echo "aktiv: $(readlink "$HOME/.local/share/tell/current"), Dienst: $(exe), Versionen: $(versions)"
 
 step "Gute Version danach: umschalten, Dienst neu, nur neue und vorige Version bleiben"
-fake 0.4.0 ok
-export TELL_UPDATE_URL=file://$work/fake-0.4.0
+fake "$v3" ok
+export TELL_UPDATE_URL=file://$work/fake-$v3
 "$tell" update --json | json ok version updated
-wait_for '[ "$(exe)" = versions/0.4.0 ] && [ -S $XDG_RUNTIME_DIR/tell/tell.sock ]'
-[ "$(versions)" = "0.2.0 0.4.0" ] || fail "Versionen nach dem Aufräumen: $(versions)"
+wait_for '[ "$(exe)" = versions/$v3 ] && [ -S $XDG_RUNTIME_DIR/tell/tell.sock ]'
+[ "$(versions)" = "$v2 $v3" ] || fail "Versionen nach dem Aufräumen: $(versions)"
 echo "Dienst: $(exe), Versionen: $(versions)"
 unset TELL_UPDATE_URL
 

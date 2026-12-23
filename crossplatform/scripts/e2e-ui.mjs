@@ -12,7 +12,8 @@
 // Exit 0 = alle Checks grün, Exit 1 = mindestens ein Check rot.
 
 import { spawn } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, existsSync, writeFileSync, mkdirSync, chmodSync } from "node:fs";
+import { createServer } from "node:net";
+import { mkdtempSync, readFileSync, realpathSync, rmSync, existsSync, writeFileSync, mkdirSync, chmodSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -728,9 +729,15 @@ async function motionProof({ cdp, session, navigate, evaluate, waitFor, clickSel
 function launchTell(binary, profile) {
   const home = join(profile, "tell");
   mkdirSync(home, { mode: 0o700 });
-  const env = { PATH: process.env.PATH, HOME: home, TELL_HOME: home, XDG_RUNTIME_DIR: home };
+  // Statt des Browsers schreibt `xdg-open` nur seine Argumente mit; `wl-copy` und `xclip` nehmen den Text an
+  const bin = join(profile, "bin"), opened = join(profile, "opened"), copied = join(profile, "copied");
+  mkdirSync(bin);
+  const tool = (name, script) => writeFileSync(join(bin, name), `#!/bin/sh\n${script}\n`, { mode: 0o755 });
+  tool("xdg-open", `printf '%s\\n' "$@" > '${opened}.tmp' && mv '${opened}.tmp' '${opened}'`);
+  for (const name of ["wl-copy", "xclip"]) tool(name, `cat > '${copied}'`);
+  const env = { PATH: `${bin}:${process.env.PATH}`, HOME: home, TELL_HOME: home, XDG_RUNTIME_DIR: home, WAYLAND_DISPLAY: "wayland-e2e" };
   return new Promise((resolve, reject) => {
-    const proc = spawn(binary, ["ui", "--no-open", "--port", "0", "--json"], { env, stdio: ["ignore", "pipe", "ignore"] });
+    const proc = spawn(binary, ["ui", "--port", "0", "--json"], { env, stdio: ["ignore", "pipe", "ignore"] });
     const timer = setTimeout(() => { proc.kill(); reject(new Error("tell ui antwortet nicht")); }, 10000);
     proc.once("error", err => { clearTimeout(timer); reject(err); });
     proc.once("exit", () => { clearTimeout(timer); reject(new Error("tell ui wurde vorzeitig beendet")); });
@@ -742,7 +749,7 @@ function launchTell(binary, profile) {
       try { info = JSON.parse(output); } catch { return; }
       clearTimeout(timer);
       if (info.ok && new URL(info.url).origin === `http://127.0.0.1:${info.port}`) {
-        resolve({ proc, port: info.port, url: info.url });
+        resolve({ proc, port: info.port, url: info.url, token: info.token, home, opened, copied });
       } else {
         proc.kill();
         reject(new Error("Ungültige Antwort von tell ui"));
@@ -751,7 +758,174 @@ function launchTell(binary, profile) {
   });
 }
 
-async function linuxJourney({ url, cdp, session, navigate, clickSelector, clickText, typeText, waitFor, evaluate, auditSurface }) {
+/* Stand-in für den Dienst (`tell daemon`) an seinem echten Socket: die Seite fragt über das echte `tell ui`, eingefügt wird
+   nichts. Den echten Dienst mit echtem Verlauf prüft crossplatform/linux/tests. */
+async function fakeService(home) {
+  // `arriving`: ein Diktat, das genau zwischen der Prüfung von `tell ui` und dem Auftrag an den Dienst ankommt
+  const state = { rescue: null, inserts: 0, arriving: null };
+  mkdirSync(join(home, "tell"), { recursive: true, mode: 0o700 });
+  const answer = {
+    status: () => ({ ok: true, state: "idle", model: "ready", model_loaded: true, hotkey: { ok: true, detail: "" } }),
+    rescue: () => ({ ok: true, rescue: state.rescue }),
+    rescue_dismiss: ({ at_ms }) => {
+      if (state.arriving) { state.rescue = state.arriving; state.arriving = null; }
+      const dismissed = state.rescue?.at_ms === at_ms;
+      if (dismissed) state.rescue = null;
+      return { ok: true, dismissed };
+    },
+    insert_last: () => { state.inserts++; const rescued = !!state.rescue; state.rescue = null; return { ok: true, rescued }; },
+  };
+  const server = createServer(socket => {
+    let line = "";
+    socket.on("error", () => {});
+    socket.on("data", chunk => {
+      line += chunk;
+      if (!line.includes("\n")) return;
+      const request = JSON.parse(line), { cmd } = request;
+      socket.end(JSON.stringify(answer[cmd]?.(request) ?? { ok: false, error: { code: "bad_request", message: cmd } }) + "\n");
+    });
+  });
+  await new Promise((resolve, reject) => { server.once("error", reject); server.listen(join(home, "tell/tell.sock"), resolve); });
+  return { state, close: () => server.close() };
+}
+
+/* Alles, was Linux seit der gemeinsamen Oberfläche dazubekommt */
+async function linuxDesktopJourney({ server, cdp, session, navigate, clickSelector, clickText, typeText, waitFor, evaluate, shot }) {
+  const { url, port, home, copied } = server;
+  const has = selector => waitFor(`!!document.querySelector(${JSON.stringify(selector)})`);
+  const enter = async (selector, text) => { await clickSelector(selector); await typeText(text); };
+  const dictation = async () => { await clickSelector('a[data-id="einstellungen"]'); await clickSelector('.set-tabs [data-v="diktieren"]'); };
+  const reload = async () => { await navigate(url); await has("#nav a"); };
+  const agent = async (token, path, init = {}) => {
+    const r = await fetch(`http://127.0.0.1:${port}${path}`, { ...init, headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" } });
+    return { code: r.status, body: await r.text() };
+  };
+
+  // Tastenmodi
+  await dictation();
+  for (const mode of ["hold", "auto", "toggle"]) {
+    await clickSelector(`#activationMode [data-v="${mode}"]`);
+    await waitFor(`document.querySelector('#activationMode:not([aria-busy]) [data-v="${mode}"]')?.getAttribute("aria-pressed") === "true"`);
+  }
+  // Profile
+  await clickSelector(".profile-add");
+  await enter('.profile-dialog input[aria-label="Name"]', "Kurznachrichten");
+  await enter('.profile-dialog input[aria-label="Apps"]', "slack, signal-desktop");
+  await clickText(".profile-dialog button", "Sichern");
+  await has(".profiles [data-profile]");
+  check("Linux · Diktierprofil nennt Programme ohne .exe",
+    await evaluate(`document.querySelector(".profiles [data-profile]").textContent.includes("Apps: slack, signal-desktop") && !document.querySelector("#view").textContent.includes(".exe") && ![...document.querySelectorAll("#view input")].some(i => /\\.exe/.test(i.placeholder))`));
+  // Inkognito und ausgeschlossene Apps
+  await clickSelector('.dict-privacy [aria-label="Inkognito"]');
+  await has('.dict-privacy [aria-label="Inkognito"][aria-checked=true]');
+  await enter(".excluded-apps", "keepassxc");
+  await clickText(".dict-privacy button", "Sichern");
+  await waitFor(`fetch("/api/config", { headers: { "X-Tell-Token": ${JSON.stringify(server.token)} } }).then(r => r.json()).then(c => c.excludedApps === "keepassxc")`);
+  await shot("Profile und Inkognito", ".dict-privacy");
+  await reload();
+  await dictation();
+  await has(".profiles [data-profile]");
+  check("Linux · Tastenmodus, Profil, Inkognito und Ausnahme bleiben nach Neuladen erhalten", await evaluate(`(() => {
+    const on = s => document.querySelector(s)?.getAttribute("aria-checked") === "true";
+    return !!document.querySelector('#activationMode [data-v="toggle"][aria-pressed=true]') && on('.dict-privacy [aria-label="Inkognito"]') && document.querySelector(".excluded-apps").value === "keepassxc"
+      && document.querySelector(".profiles [data-profile]").textContent.includes("Kurznachrichten");
+  })()`));
+  const config = JSON.parse(readFileSync(join(home, "config.json"), "utf8"));
+  check("Linux · der Dienst liest dieselben Einstellungen", config.incognito === true && JSON.stringify(config).includes("keepassxc"), Object.keys(config).join(", "));
+  await clickSelector('.dict-privacy [aria-label="Inkognito"]');
+  await has('.dict-privacy [aria-label="Inkognito"][aria-checked=false]');
+  // Einstellungssuche ohne Sackgassen
+  const settingsHits = async query => {
+    await evaluate(`(() => { const i = document.querySelector(".set-search"); i.value = ${JSON.stringify(query)}; i.dispatchEvent(new Event("input", { bubbles: true })); })()`);
+    return evaluate('[...document.querySelectorAll(".set-hit")].map(b => b.dataset.id)');
+  };
+  const found = await settingsHits("inkognito"), dead = [...await settingsHits("windows"), ...await settingsHits("bluetooth")];
+  check("Linux · Einstellungssuche findet Inkognito und Sync, aber nichts, was es hier nicht gibt", found.includes("incognito") && (await settingsHits("sync")).length > 0 && !dead.length, [...found, "|", ...dead].join(" "));
+
+  // Verlauf, Suche, Kopieren und Rettungskarte
+  const recordings = join(home, "data/recordings");
+  mkdirSync(recordings, { recursive: true });
+  writeFileSync(join(recordings, "rec-e2e.txt"), "Die Lieferung aus Bremen kommt am Freitag.");
+  const service = await fakeService(home);
+  try {
+    service.state.rescue = { id: "rec-e2e", text: "Die Lieferung aus Bremen kommt am Freitag.", cause: "focus_changed", at_ms: Date.now() };
+    await reload();
+    await clickSelector('a[data-id="verlauf"]');
+    await has('.h-item[data-id="rec-e2e"]');
+    await has('.rescue[data-rescue="rec-e2e"]');
+    await shot("Rettungskarte", ".rescue");
+    await clickSelector(".rescue-copy");
+    for (let i = 0; i < 250 && !(existsSync(copied) && readFileSync(copied, "utf8") === service.state.rescue.text); i++) await sleep(20);
+    check("Linux · Kopieren geht über die Zwischenablage der Sitzung", existsSync(copied) && readFileSync(copied, "utf8") === service.state.rescue.text);
+    // Eingefügt wird erst, wenn der Nutzer Tell verlassen hat
+    await clickSelector(".rescue-insert");
+    await sleep(900);
+    const early = service.state.inserts;
+    await evaluate("document.hasFocus = () => false");
+    await waitFor('!document.querySelector(".rescue")');
+    check("Linux · Einfügen wartet, bis das Zielfeld den Cursor hat", early === 0 && service.state.inserts === 1, `${early} vorher, ${service.state.inserts} danach`);
+    service.state.rescue = { id: "", text: "Nur im Speicher", cause: "not_delivered", at_ms: Date.now() + 1 };
+    await reload();
+    await has(".rescue");
+    check("Linux · Rettungskarte sagt „Nicht eingefügt“ nur einmal", await evaluate(`document.querySelector(".rescue .t")?.textContent`) === "Nicht eingefügt – gesichert");
+    service.state.arriving = { id: "", text: "Kam gerade dazu", cause: "not_delivered", at_ms: Date.now() + 2 };
+    await clickSelector(".rescue-dismiss");
+    await waitFor('document.querySelector(".rescue-text")?.textContent === "Kam gerade dazu"');
+    check("Linux · Verwerfen der alten Karte lässt ein neues Diktat stehen und zeigt es", service.state.rescue?.text === "Kam gerade dazu");
+    await clickSelector(".rescue-dismiss");
+    await waitFor('!document.querySelector(".rescue")');
+    check("Linux · Verwerfen erreicht den Dienst", service.state.rescue === null);
+  } finally { service.close(); }
+  await clickSelector("#findBtn");
+  await typeText("bremen");
+  await waitFor('document.querySelector(".cmdk-list")?.textContent.includes("Lieferung aus Bremen")');
+  await shot("Suche", ".cmdk-panel");
+  await cdp.send("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 }, session);
+  await waitFor('!document.querySelector(".cmdk")');
+  pass("Linux · Suche findet ein Diktat im Volltext");
+
+  // Agents: Token, Sperre, Widerruf, Webhook, Kommandozeile
+  await evaluate('location.hash = "#/einstellungen/webhooks"');
+  await enter('.tokens input[aria-label="Token-Name"]', "E2E");
+  await clickText(".tokens button", "Token erstellen");
+  await has("code.secret");
+  const token = await evaluate('document.querySelector("code.secret").textContent');
+  const rpc = { method: "POST", body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }) };
+  const both = async () => [await agent(token, "/v1/health"), await agent(token, "/mcp", rpc)];
+  const lock = 'button[aria-label="Agent-Zugriff sperren"]';
+  const open = await both();
+  await clickSelector(lock);
+  await has(`${lock}[aria-checked=true]:enabled`);
+  await shot("Agents gesperrt", ".tokens");
+  const locked = await both();
+  check("Linux · gesperrt: /v1 und /mcp antworten mit 503 und ohne Inhalt",
+    open.every(r => r.code === 200) && locked.every(r => r.code === 503 && !/tell_|version/.test(r.body)), [...open, ...locked].map(r => r.code).join(", "));
+  await clickSelector(lock);
+  await has(`${lock}[aria-checked=false]:enabled`);
+  check("Linux · entsperrt: dasselbe Token gilt sofort wieder", (await both()).every(r => r.code === 200));
+  await clickSelector('button[aria-label="Token E2E widerrufen"]');
+  await clickText("dialog button", "Widerrufen");
+  await waitFor('!document.querySelector(".token")');
+  check("Linux · widerrufen: Token abgelehnt", (await both()).every(r => r.code === 401));
+  await enter('input[aria-label="Webhook-Adresse"]', "https://example.com/tell");
+  await clickText(".hooks button", "Webhook hinzufügen");
+  await has(".hook[data-hook]");
+  await clickText("#view button", "Einrichten");
+  for (let i = 0; i < 100 && !existsSync(join(home, ".local/bin/tell")); i++) await sleep(20);
+  await waitFor('document.querySelector("#view").textContent.includes("Eingerichtet, aber")');
+  check("Linux · Kommandozeile liegt in ~/.local/bin", existsSync(join(home, ".local/bin/tell")));
+  await shot("Agents und Webhooks", ".hook");
+
+  // Sync und Meetings sind da; Clips fehlen und sagen das
+  const api = path => evaluate(`fetch(${JSON.stringify(path)}, { headers: { "X-Tell-Token": ${JSON.stringify(server.token)} } }).then(r => r.json())`);
+  const sync = await api("/api/sync"), caps = (await api("/api/status")).capabilities;
+  check("Linux · Sync ist da und aus, ohne Wörter im Status; Clips fehlen", sync.available === true && sync.enabled === false && caps.sync === true && !/recovery_words|pairingUri|qrSvg/.test(JSON.stringify(sync)) && !caps.clips
+    && await evaluate(`!document.querySelector('a[data-id="clips"],a[data-id="sync"]')`));
+  check("Linux · Meetings sind da", caps.meetings === true && await evaluate(`!!document.querySelector('a[data-id="meetings"]')`));
+}
+
+async function linuxJourney({ server, cdp, session, navigate, clickSelector, clickText, typeText, waitFor, evaluate, auditSurface }) {
+  const { url } = server;
   const shots = [];
   const has = selector => waitFor(`!!document.querySelector(${JSON.stringify(selector)})`);
   const shot = async (label, selector) => {
@@ -760,8 +934,14 @@ async function linuxJourney({ url, cdp, session, navigate, clickSelector, clickT
     if (PROOF_DIR) shots.push({ label, data: (await cdp.send("Page.captureScreenshot", { format: "png" }, session)).data });
   };
   const enter = async (selector, text) => { await clickSelector(selector); await typeText(text); };
-  await navigate(url);
+  // Der Weg des Nutzers: `tell ui` übergibt dem Browser einen Einmal-Link
+  for (let i = 0; i < 200 && !existsSync(server.opened); i++) await sleep(20);
+  const argv = readFileSync(server.opened, "utf8").trim();
+  check("Linux · xdg-open sieht kein Sitzungs-Token", !argv.includes(server.token) && !argv.includes("/session/") && argv.startsWith(`http://127.0.0.1:${server.port}/open/`));
+  await navigate(argv);
   await has(".first-use .reopen");
+  check("Linux · Einmal-Link öffnet Tell genau einmal", await evaluate("location.pathname") === new URL(url).pathname
+    && (await fetch(argv, { redirect: "manual" })).status === 401);
   await waitFor(`(${glassAudit})()?.red > 100`);
   await shot("Erster Start", ".first-use");
   await clickSelector(".first-use .reopen");
@@ -797,7 +977,7 @@ async function linuxJourney({ url, cdp, session, navigate, clickSelector, clickT
   await clickSelector(".agent-card .disclose");
   const exe = await evaluate('JSON.parse(document.querySelector(".agent-card pre").textContent).mcpServers.tell');
   check("Linux · kopierbare MCP-Konfiguration hat genau ein Argument",
-    exe.command === "tell" && JSON.stringify(exe.args) === '["mcp"]');
+    exe.command === realpathSync(LINUX_BIN) && JSON.stringify(exe.args) === '["mcp"]');
   // No user data, daemon, or configured destinations in this temporary profile.
   await has(grant + '[aria-checked=false]');
   for (const allow of [true, false]) {
@@ -825,6 +1005,7 @@ async function linuxJourney({ url, cdp, session, navigate, clickSelector, clickT
   await has('.w-item[data-key="Testgruß"]');
   check("Linux · Wörterbuch, Aussprache und Textbaustein bleiben nach Neuladen erhalten",
     await evaluate('document.querySelector(".w-item").textContent.includes("Bis morgen!")'));
+  await linuxDesktopJourney({ server, cdp, session, navigate, clickSelector, clickText, typeText, waitFor, evaluate, shot });
   if (PROOF_DIR) await writeSheet(cdp, shots, join(PROOF_DIR, "linux-e2e.png"), {
     cols: 2, tileW: 720, aspect: VIEWPORT.height / VIEWPORT.width, title: "Tell   /   Linux mit lokalem tell ui",
   });
@@ -834,6 +1015,7 @@ async function main() {
   const profile = mkdtempSync(join(tmpdir(), "tell-e2e-ui-"));
   let server = null, chrome = null, cdp = null;
   const errors = [];
+  let conflicts = 0;
   try {
     server = LINUX_BIN ? await launchTell(resolve(LINUX_BIN), profile) : await launchMock();
     const base = `http://127.0.0.1:${server.port}`;
@@ -853,6 +1035,8 @@ async function main() {
     });
     cdp.on("Log.entryAdded", p => {
       if (p.entry?.level !== "error") return;
+      // Erwartet: der Klick auf eine überholte Rettungskarte wird mit 409 abgelehnt, und Chrome protokolliert jede 4xx
+      if (LINUX_BIN && /status of 409/.test(p.entry.text) && p.entry.url?.endsWith("/api/rescue/dismiss") && !conflicts++) return;
       // Die Adresse nennt die Ursache; das Sitzungs-Token darin gehört nicht ins Protokoll
       const url = (p.entry.url || "").replace(/\b[a-f0-9]{24,}\b/gi, "[geschützt]");
       errors.push(`log.error: ${p.entry.text || ""} (${url})`);
@@ -1012,8 +1196,8 @@ async function main() {
       const expected = assembleUi();
       const response = await fetch(server.url, { redirect: "error" });
       check("Linux · eingebettete Oberfläche entspricht dem aktuellen Quelltext", response.ok &&
-        await response.text() === expected.replace("__TELL_TOKEN__", new URL(server.url).searchParams.get("token")));
-      await linuxJourney({ url: server.url, cdp, session: S, navigate, clickSelector, clickText, typeText, waitFor, evaluate, auditSurface });
+        await response.text() === expected.replace("__TELL_TOKEN__", server.token));
+      await linuxJourney({ server, cdp, session: S, navigate, clickSelector, clickText, typeText, waitFor, evaluate, auditSurface });
       check("0 externe Netzwerkanfragen", !external.size);
       check("0 Browserfehler", !errors.length, `${errors.length} Fehler`);
       return;
@@ -1243,6 +1427,25 @@ async function main() {
         fail(`Wortkorrektur ${theme}: .just-fixed-Flow`, e.message + " " + JSON.stringify(dbg));
       }
       await sleep(700); // .just-fixed-Animation abklingen lassen
+
+      // Pegelstriche: die Grundfarbe eines Themes darf aktive und übersteuerte Striche nicht überdecken
+      await navigate(`${base}/?mock=recording&theme=${theme}#/meetings`);
+      try {
+        await waitFor(`!!document.querySelector(".m-row")`, { desc: `laufendes Meeting in der Liste (${theme})` });
+        await evaluate(`document.querySelector(".m-row").click()`);
+        await waitFor(`!!document.querySelector(".meter-inline i.on")`, { timeout: 8000, desc: `aktiver Pegelstrich im laufenden Meeting (${theme})` });
+        for (const cls of ["meter-inline", "lvl"]) {
+          const c = await evaluate(`(() => {
+            const n = document.createElement("div"); n.className = "${cls}";
+            n.innerHTML = '<i></i><i class="on"></i><i class="hot"></i><b style="color:var(--ink-2)"></b><b style="color:var(--record)"></b>';
+            document.body.append(n);
+            const [off, on, hot, ink, record] = [...n.children].map((e, i) => getComputedStyle(e)[i < 3 ? "backgroundColor" : "color"]);
+            n.remove();
+            return { off, on, hot, ink, record };
+          })()`);
+          check(`Pegel ${theme}: .${cls} zeigt aktive und übersteuerte Striche`, c.on === c.ink && c.hot === c.record && c.off !== c.on, JSON.stringify(c));
+        }
+      } catch (e) { fail(`Pegel ${theme}`, e.message); }
 
       // 4. Live-Recording & Meeting-Status (nur Dark, wie gefordert; Light nimmt den Rest mit)
       if (theme === "dark") {

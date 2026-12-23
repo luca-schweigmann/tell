@@ -79,11 +79,62 @@ UUID in Großbuchstaben. `op` und die Bündel-ID entsprechen dieser UUID. `versi
 {"id":"91CFDC93-F418-47D5-A78F-F88694EF296C","text":"Termin vereinbaren","createdAt":1797757200,"sourceDevice":"iPhone"}
 ```
 
-`createdAt` zählt Unix-Sekunden, `sourceDevice` ist `iPhone` oder `mac`. Der Text umfasst höchstens
-512 000 UTF-8-Bytes. Audio, Rohfassung, Dateipfade, App-IDs und zusätzliche Nutzfelder sind ausgeschlossen.
+`createdAt` zählt Unix-Sekunden. `sourceDevice` ist `iPhone`, `mac` oder `android`, Groß- und Kleinschreibung zählt.
+Derselbe Wert steht in `version.device` und im `device` des Bündels. Der Text umfasst höchstens 512 000 UTF-8-Bytes. Audio, Rohfassung, Dateipfade, App-IDs und zusätzliche Nutzfelder sind ausgeschlossen.
 Das Relay erhält gepaddete, verschlüsselte Blobs. Zeitpunkt, Größe, Anzahl und Tresor-ID bleiben sichtbar.
 
-Der Mac importiert iPhone-Texte anhand der UUID genau einmal. Die Importquittung bleibt nach lokaler Löschung
+Der Mac importiert Texte jeder bekannten Quelle außer `mac` anhand der UUID genau einmal. Die Importquittung bleibt nach lokaler Löschung
 erhalten. Das Abschalten stoppt die Übertragung. Es löscht weder bereits zugestellte Kopien noch Relay-Blobs.
 Schlüsselwechsel und „Vom Relay löschen“ erfassen beide Tresore. Der Diktat-Tresor hat keine Snapshots
 oder geräteübergreifenden Löschmarkierungen.
+
+### Neue Quellen und Vorwärtskompatibilität
+
+Ein Empfänger teilt jeden Blob in genau eine von drei Gruppen ein. `vaults.dictations.cases` in `tsb1-vectors.json`
+enthält für jede Gruppe Beispiele (`accept`, `wait`, `reject`).
+
+- **Annehmen:** Alle Regeln erfüllt, Quelle bekannt. Der Cursor rückt erst nach dem dauerhaften Import vor.
+- **Warten:** Der Blob lässt sich öffnen und erfüllt alle Regeln, nur die nicht leere Quelle ist unbekannt. Der Empfänger
+  merkt sich den Blob-Namen dauerhaft, bevor der Cursor vorrückt, und prüft ihn bei jedem Abruf erneut. Nach einem
+  Update, das die Quelle kennt, folgt der Import. Der Name entfällt erst, wenn der Blob angenommen, abgelehnt oder
+  im Relay gelöscht ist.
+- **Ablehnen:** Nicht zu öffnen oder eine andere Regel verletzt. Der Cursor rückt vor, der Blob wird nicht erneut gelesen.
+
+Swift-Empfänger vor dieser Fassung kennen nur `iPhone` und `mac`. Sie lehnen jede andere Quelle ab und rücken den Cursor
+trotzdem vor. Ein späteres Update holt diese Diktate nicht nach. Ein Client darf deshalb erst mit der Quelle `android` senden,
+wenn alle Macs im Tresor diese Fassung haben. Dieselbe Reihenfolge gilt für jede weitere Quelle, solange Empfänger ohne die
+Gruppe „Warten“ im Einsatz sind.
+
+Windows und Linux lesen den Diktat-Tresor nicht. Ihre Cursor gelten nur für den Haupttresor.
+
+## Optionaler Profil-Tresor
+
+Diktierprofile laufen in einem eigenen Tresor mit eigener Freigabe je Gerät, anfangs aus. Seine Wurzel entsteht wie beim
+Diktat-Tresor, mit Info `profiles-v1`. Swift: `ProfileSync.swift`. Windows und Linux gleichen Profile nicht ab.
+
+Die Nutzlast des TSB1-Umschlags ist eine einzelne Änderung als UTF-8-JSON, ohne `ChangeBundle` und ohne `SyncRecord`.
+
+```json
+{"id":"5E3C8B1A-6E0B-4B52-9D0E-0B7B6C1D2E3F","operation":"00000000-0000-4000-8000-000000000001","revision":1,"profile":{"bundleIDs":[],"delivery":"pasteAndCopy","domains":["example.org"],"fillersOff":true,"formatting":true,"id":"5E3C8B1A-6E0B-4B52-9D0E-0B7B6C1D2E3F","language":"de","name":"Deutsch","sttEngine":"standard","vocabularySet":[]}}
+```
+
+- `id` benennt das Profil, `operation` diese eine Änderung. Beide sind UUIDs in Großbuchstaben.
+- `revision` ist eine ganze Zahl von 1 bis 2⁶⁴ − 2. Eine lokale Änderung schreibt die gespeicherte Revision plus 1.
+- `profile` fehlt bei einer Löschung. Sonst gilt `profile.id` = `id`, `name` enthält mehr als Leerraum und alle Felder des
+  Beispiels sind Pflicht. `hotkey` (ganze Zahl) ist optional.
+- `sttEngine`: `standard`, `parakeet`, `cohere`, `appleSpeech`. `delivery`: `pasteAndCopy`, `clipboardOnly`, `webhookEvent`,
+  `localCommand`. Pfad und Freigabe eines lokalen Programms bleiben auf dem Mac.
+
+**Konflikt je `id`:** Die höhere `revision` gewinnt immer, auch gegen eine ältere Löschung. Bei gleicher Revision gewinnt die
+Löschung, sonst die größere `operation` im Zeichenvergleich. Die Reihenfolge der Zustellung ändert das Ergebnis nicht. Ein
+unterlegener oder doppelter Blob bleibt ohne Wirkung. Löschungen bleiben als Änderung gespeichert.
+
+**Größen:** Eine Änderung umfasst höchstens 64 000 Bytes JSON vor dem Padding. Leere Nutzlasten (0 Byte) sind ungültig.
+Quittungen sind lokale Dateien mit 0 Byte, benannt nach der `operation` und getrennt je Tresor und Relay. Allein ihr
+Vorhandensein zählt: Eine quittierte Änderung wird nicht erneut hochgeladen. Quittungen verlassen das Gerät nie.
+
+Ungültige Änderungen werden übersprungen und erhalten keine Quittung, der Cursor rückt vor. Das gilt auch für unbekannte Werte
+in `sttEngine` und `delivery`: Der Profil-Tresor kennt die Gruppe „Warten“ nicht. Neue Werte brauchen deshalb zuerst
+aktualisierte Empfänger. Der Profil-Tresor hat keine Snapshots.
+
+`vaults.profiles.cases` in `tsb1-vectors.json` nennt je Fall die Änderungen und den Index des Gewinners.

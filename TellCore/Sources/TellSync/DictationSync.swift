@@ -11,7 +11,7 @@ extension SyncKey {
 }
 
 public struct SyncDictation: Codable, Equatable, Sendable {
-    public enum Source: String, Codable, Sendable { case iPhone, mac }
+    public enum Source: String, Codable, Sendable { case iPhone, mac, android }
     public enum Context: Sendable { case standard, password, incognito, excludedApp, protected, unknown }
     public let id: UUID
     public let text: String
@@ -39,13 +39,28 @@ extension SyncRecord {
         guard key.kind == .dictation, profile == nil, base == nil, ancestry == nil, let payload,
               let fields = try? JSONSerialization.jsonObject(with: payload) as? [String: Any], fields.count == 4,
               let value = try? JSONDecoder().decode(SyncDictation.self, from: payload),
-              value.valid, value.id.uuidString == key.id else { return nil }
+              value.valid, value.id.uuidString == key.id, value.sourceDevice.rawValue == version.device else { return nil }
         return value
+    }
+
+    /// Valid in every respect except for a source that only a newer version knows. Must wait for an update, never be skipped.
+    var hasUnknownDictationSource: Bool {
+        guard let payload, var fields = try? JSONSerialization.jsonObject(with: payload) as? [String: Any],
+              let source = fields["sourceDevice"] as? String, !source.isEmpty, source == version.device,
+              SyncDictation.Source(rawValue: source) == nil else { return false }
+        let known = SyncDictation.Source.mac.rawValue
+        fields["sourceDevice"] = known
+        var record = self
+        record.version.device = known
+        record.payload = try? JSONSerialization.data(withJSONObject: fields)
+        return record.dictation != nil
     }
 }
 
 /// Immutable, encrypted pending records. The receiver commits the cursor only after durable import.
 public struct DictationSync: Sendable {
+    public struct UnknownSource: Error {}
+
     public let key: SyncKey
     public let pending: FolderTransport
     private let enabled: @Sendable () -> Bool
@@ -69,14 +84,15 @@ public struct DictationSync: Sendable {
     }
 
     public func decode(_ blob: Data) throws -> SyncDictation {
-        let bundle = try SyncEnvelope.open(blob, key: key)
-        guard bundle.snapshot == nil, bundle.records.count == 1, let record = bundle.records.first,
-              let value = record.dictation, bundle.id == record.key.id, record.op == bundle.id,
-              bundle.device == value.sourceDevice.rawValue, record.version.device == bundle.device,
-              record.version.counter == 1 else {
+        let plain = try SyncEnvelope.openPayload(blob, key: key)
+        guard let bundle = try? JSONDecoder().decode(ChangeBundle.self, from: plain),
+              bundle.snapshot == nil, bundle.records.count == 1, let record = bundle.records.first,
+              bundle.id == record.key.id, record.op == bundle.id,
+              record.version.device == bundle.device, record.version.counter == 1 else {
             throw SyncEnvelope.Failure.invalidRecords
         }
-        return value
+        if let value = record.dictation { return value }
+        throw record.hasUnknownDictationSource ? UnknownSource() : SyncEnvelope.Failure.invalidRecords
     }
 
     private func check(_ remote: any SyncTransport) throws {
@@ -119,6 +135,10 @@ public struct DictationSync: Sendable {
             guard let blob = try await page.download(name) else { continue }
             let value: SyncDictation
             do { value = try decode(blob) }
+            catch is UnknownSource {
+                page.quarantine.insert(name)
+                continue
+            }
             catch is SyncEnvelope.Failure { continue }
             guard enabled() else { return }
             try apply(value)

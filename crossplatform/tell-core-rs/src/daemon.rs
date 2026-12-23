@@ -2,9 +2,10 @@
 //!
 //! Protokoll: eine JSON-Zeile hin (`{"cmd": "start"}`), eine zurück. Befehle: `status`, `start`, `stop`, `toggle`,
 //! `restart` (nach einem Update: neu starten, sobald kein Diktat mehr läuft), `recover` (offene Aufnahmen erkennen und als
-//! erledigt markieren, ohne einzufügen) und `watch` (eine Zeile je Zustandsänderung, für
-//! die Pille). Tastendrücke kommen zusätzlich über den Auslöser-Socket
-//! (`tell trigger fire`).
+//! erledigt markieren, ohne einzufügen), `insert_last` (das gerettete, sonst das jüngste Diktat am Cursor einfügen; mit `at_ms`
+//! nur genau diese Karte), `rescue` (das Diktat, das nicht ankam: `{"id", "text", "cause", "at_ms"}` oder null),
+//! `rescue_dismiss` (`at_ms` nennt die Karte) und `watch` (eine Zeile je Zustandsänderung, für die Pille). Tastendrücke kommen zusätzlich über den
+//! Auslöser-Socket (`tell trigger fire`).
 //!
 //! Jeder Block liegt auf der Platte, bevor irgendetwas anderes mit ihm passiert. Lange Aufnahmen werden schon während des
 //! Sprechens erkannt, mit denselben Schnitten in Sprechpausen wie `transcribe_long` danach: gleicher Text, kürzere Wartezeit.
@@ -458,7 +459,42 @@ struct Shared {
     /// Nullpunkt der Tastenzeiten
     epoch: Instant,
     /// Inkognito-Text, der sich nicht einfügen ließ: nur im Arbeitsspeicher, höchstens bis zum nächsten Diktat
-    unsaved: Mutex<Option<String>>,
+    unsaved: Mutex<Option<Unsaved>>,
+    /// Rettungskarte der Oberfläche: das jüngste Diktat, das nicht im Zielfeld ankam
+    rescue: Mutex<Option<Rescued>>,
+    /// Name der zuletzt vergebenen Karte (`Rescued::at_ms`)
+    last_card: Mutex<u64>,
+    /// Höchstens ein `insert_last` zur Zeit (Doppelklick, zwei offene Fenster)
+    inserting: Mutex<()>,
+}
+
+/// Inkognito-Text samt dem Namen seiner Karte: wer Karte A verwirft oder einfügt, nimmt nie den Text von Karte B mit
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Unsaved {
+    at_ms: u64,
+    text: String,
+}
+
+/// Ein nicht zugestelltes Diktat. Der Text bleibt, wo er liegt: im Verlauf (`id`) oder bei Inkognito (`id` leer) in `unsaved`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Rescued {
+    id: String,
+    /// `partial`, `focus_changed`, `focus_lost_midway` oder `not_delivered`
+    cause: &'static str,
+    /// Millisekunden seit 1970, zugleich der Name dieser Karte ([`Shared::card_name`]: nie zweimal vergeben)
+    at_ms: u64,
+}
+
+impl Rescued {
+    fn new(at_ms: u64, id: &str, partial: bool, source: Option<&InjectError>) -> Self {
+        let cause = match source {
+            _ if partial => "partial",
+            Some(InjectError::Aborted(_)) => "focus_changed",
+            Some(InjectError::MaybePartial(_)) => "focus_lost_midway",
+            _ => "not_delivered",
+        };
+        Self { id: id.into(), cause, at_ms }
+    }
 }
 
 fn fail(code: &str, message: impl Into<String>) -> Value {
@@ -528,6 +564,7 @@ impl Shared {
             return fail(code, message);
         }
         *self.unsaved.lock().unwrap() = None;
+        self.rescue.lock().unwrap().take_if(|r| r.id.is_empty());
         let seq = self.next_recording.fetch_add(1, Ordering::Relaxed) + 1;
         match self.open_live(seq, policy) {
             Ok(l) => {
@@ -1065,20 +1102,77 @@ impl Shared {
         if recording { self.finish(self.release(None)) } else { self.start() }
     }
 
+    /// Name für eine neue Karte: die Uhrzeit, aber immer größer als der letzte (zwei Karten in einer Millisekunde, Uhr zurückgestellt)
+    fn card_name(&self) -> u64 {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
+        let mut last = self.last_card.lock().unwrap();
+        *last = now.max(*last + 1);
+        *last
+    }
+
+    /// Karte, deren Text es noch gibt; ein gelöschtes Diktat nimmt seine Karte mit
+    fn rescue(&self) -> Option<Rescued> {
+        let card = self.rescue.lock().unwrap().clone()?;
+        if self.rescue_text(&card).is_some() {
+            return Some(card);
+        }
+        self.rescue.lock().unwrap().take_if(|r| *r == card);
+        None
+    }
+
+    fn rescue_text(&self, card: &Rescued) -> Option<String> {
+        if card.id.is_empty() {
+            return self.unsaved.lock().unwrap().as_ref().filter(|u| u.at_ms == card.at_ms).map(|u| u.text.clone());
+        }
+        self.store.dictation_text(Some(&card.id)).map(|(_, _, text)| text)
+    }
+
+    /// Antwort auf `rescue`: die Karte mit Text (nur über diesen Socket, nie in `status` oder `watch`)
+    fn rescue_json(&self) -> Value {
+        let card = self.rescue().and_then(|r| Some(json!({"id": r.id, "text": self.rescue_text(&r)?, "cause": r.cause, "at_ms": r.at_ms})));
+        json!({"ok": true, "rescue": card})
+    }
+
+    /// Genau diese Karte verwerfen; eine inzwischen neuere bleibt. Bei Inkognito ist der Text damit weg.
+    fn dismiss_rescue(&self, at_ms: u64) -> Value {
+        let gone = self.rescue.lock().unwrap().take_if(|r| r.at_ms == at_ms);
+        // Zwischen den beiden Sperren kann schon der nächste Inkognito-Text liegen: nur den eigenen löschen
+        self.unsaved.lock().unwrap().take_if(|u| u.at_ms == at_ms);
+        json!({"ok": true, "dismissed": gone.is_some()})
+    }
+
     /// „Letztes Diktat hier einfügen“: den zuletzt gespeicherten Text (auch gescheitert/teilweise) bewusst an der
-    /// Cursor-Position einfügen.
-    fn insert_last(&self) -> Value {
-        let unsaved = self.unsaved.lock().unwrap().clone();
-        if let Some(text) = unsaved {
+    /// Cursor-Position einfügen. Mit `only` (Knopf auf einer angezeigten Karte) nur genau diese Karte, nie eine andere und nie
+    /// ersatzweise das jüngste Diktat.
+    fn insert_last(&self, only: Option<u64>) -> Value {
+        // Eine vergiftete Sperre (Panik in einem früheren Einfügen) darf das Einfügen nicht für immer schließen
+        let _one = match self.inserting.try_lock() {
+            Err(std::sync::TryLockError::WouldBlock) => return fail("busy", "Einfügen läuft schon"),
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Ok(g) => g,
+        };
+        let replaced = || fail("rescue_changed", "Diese Karte ist nicht mehr aktuell. Es wurde nichts eingefügt.");
+        let card = self.rescue();
+        if only.is_some() && card.as_ref().map(|r| r.at_ms) != only {
+            return replaced();
+        }
+        let unsaved = self.unsaved.lock().unwrap().clone().filter(|u| only.is_none() || only == Some(u.at_ms));
+        if let Some(Unsaved { at_ms, text }) = unsaved {
             let focus = self.injector.capture_focus();
             if self.injector.insert_at(&text, focus.as_deref()).is_err() {
                 (self.notify)(INCOGNITO_NOT_PASTED);
                 return fail("not_pasted", INCOGNITO_NOT_PASTED);
             }
-            self.unsaved.lock().unwrap().take_if(|t| *t == text);
-            return json!({"ok": true, "text": text});
+            self.dismiss_rescue(at_ms);
+            return json!({"ok": true, "text": text, "rescued": true});
         }
-        let Some((id, _raw, text)) = self.store.dictation_text(None) else {
+        // Zuerst das Diktat der Rettungskarte, auch wenn danach schon ein anderes gelang; sonst das jüngste
+        let rescued = card.as_ref().and_then(|r| self.store.dictation_text(Some(&r.id)));
+        let from_card = rescued.is_some();
+        if only.is_some() && !from_card {
+            return replaced(); // die Karte verschwand gerade eben
+        }
+        let Some((id, _raw, text)) = rescued.or_else(|| self.store.dictation_text(None)) else {
             return fail("nothing_saved", "Kein gespeichertes Diktat vorhanden");
         };
         let focus = self.injector.capture_focus();
@@ -1089,7 +1183,10 @@ impl Shared {
                         let _ = self.store.mark_done(&rec);
                     }
                 }
-                json!({"ok": true, "id": id, "text": text})
+                if card.is_some() {
+                    self.rescue.lock().unwrap().take_if(|r| Some(&*r) == card.as_ref());
+                }
+                json!({"ok": true, "id": id, "text": text, "rescued": from_card})
             }
             Err(e) => {
                 let message = match &e {
@@ -1124,7 +1221,7 @@ impl Shared {
         let recording = match recording {
             Take::Disk(r) => r,
             Take::Ram { pcm, partial } => {
-                let (mut answer, hung) = self.deliver_from_memory(&pcm, early, &post, &injector, reason.is_some());
+                let (mut answer, hung) = self.deliver_from_memory(&pcm, early, &post, &injector, reason.is_some(), partial);
                 answer["seconds"] = json!(pcm.len() as f64 / RATE as f64);
                 answer["incognito"] = json!(true);
                 if partial {
@@ -1166,6 +1263,7 @@ impl Shared {
         let mut answer = match result {
             Ok(Ok(d)) => json!({"ok": true, "id": d.id, "text": d.text, "seconds": seconds, "text_ms": text_ms, "early_seconds": early_seconds}),
             Ok(Err(DeliverError::Inject { text, source, .. })) => {
+                *self.rescue.lock().unwrap() = Some(Rescued::new(self.card_name(), &recording.id, recording.partial(), Some(&source)));
                 let message = match source {
                     InjectError::Unsupported(m) => m,
                     _ => "Einfügen ging nicht. Dein Text ist gesichert und im Verlauf kopierbar.".into(),
@@ -1212,7 +1310,7 @@ impl Shared {
 
     /// Inkognito: erkennen und einfügen, ohne dass Ton, Text oder Meta-Daten je die Platte berühren. Antwort und ob die
     /// Erkennung hing. Lässt sich der Text nicht einfügen, bleibt er für `insert_last` im Arbeitsspeicher.
-    fn deliver_from_memory(&self, pcm: &[i16], early: Option<Early>, post: &dyn Fn(&str) -> String, injector: &dyn TextInjector, held_back: bool) -> (Value, bool) {
+    fn deliver_from_memory(&self, pcm: &[i16], early: Option<Early>, post: &dyn Fn(&str) -> String, injector: &dyn TextInjector, held_back: bool, partial: bool) -> (Value, bool) {
         let recognized = self.engine().and_then(|engine| {
             let asr = Continued::new(Arc::new(Watchdog::new(engine, self.patience)), early);
             let asr = Gated::new(&asr, &self.gate);
@@ -1226,10 +1324,12 @@ impl Shared {
                 let pasted = injector.insert(&text);
                 // eine Warnung des Einfügens gehört zu diesem Diktat, ihr Text spricht aber vom Verlauf
                 let _ = self.injector.take_warning();
-                if pasted.is_ok() {
+                let Err(source) = pasted else {
                     return (json!({"ok": true, "text": text}), false);
-                }
-                *self.unsaved.lock().unwrap() = Some(text.clone());
+                };
+                let at_ms = self.card_name();
+                *self.unsaved.lock().unwrap() = Some(Unsaved { at_ms, text: text.clone() });
+                *self.rescue.lock().unwrap() = Some(Rescued::new(at_ms, "", partial, Some(&source)));
                 let message = if held_back { INCOGNITO_HELD_BACK } else { INCOGNITO_NOT_PASTED };
                 (self.notify)(message);
                 let mut answer = fail("not_pasted", message);
@@ -1396,9 +1496,17 @@ impl Shared {
                     }
                 }
             }
-            Some("insert_last") => self.insert_last(),
+            Some("insert_last") => match &request["at_ms"] {
+                Value::Null => self.insert_last(None),
+                at_ms => at_ms.as_u64().map_or_else(|| fail("bad_request", "at_ms nennt eine Karte"), |at_ms| self.insert_last(Some(at_ms))),
+            },
+            Some("rescue") => self.rescue_json(),
+            Some("rescue_dismiss") => match request["at_ms"].as_u64() {
+                Some(at_ms) => self.dismiss_rescue(at_ms),
+                None => fail("bad_request", "rescue_dismiss braucht at_ms"),
+            },
             Some("watch") => return self.watch(&stream),
-            _ => fail("bad_request", "Erwartet: {\"cmd\": \"status|start|stop|toggle|restart|recover|insert_last|watch\"}"),
+            _ => fail("bad_request", "Erwartet: {\"cmd\": \"status|start|stop|toggle|restart|recover|insert_last|rescue|rescue_dismiss|watch\"}"),
         };
         writeln!(&stream, "{answer}")
     }
@@ -1585,6 +1693,9 @@ impl Daemon {
             keys: Mutex::new(Keys { engine: ActivationEngine::new(ActivationMode::Hold), presses: HashMap::new(), next_press: 0, recording: None, source: None }),
             epoch: Instant::now(),
             unsaved: Mutex::default(),
+            rescue: Mutex::default(),
+            last_card: Mutex::default(),
+            inserting: Mutex::default(),
         });
 
         let s = shared.clone();

@@ -101,7 +101,7 @@ async function api(method, path, body, ctl = {}) {
   if (!res.ok || (data && data.ok === false)) {
     // Der Loopback-Server kennt evtl. nur GET/POST/DELETE: PUT/PATCH einmal als POST wiederholen
     if ((method === "PUT" || method === "PATCH") && (res.status === 405 || (res.status === 400 && /invalid request|ungültige anfrage/i.test(data?.error || "")))) return api("POST", path, body);
-    const x = new Error((data && (data.error || data.message)) || "Das hat nicht geklappt."); x.status = res.status; throw x;
+    const x = new Error((data && (data.error || data.message)) || "Das hat nicht geklappt."); x.status = res.status; x.data = data; throw x;
   }
   return data || { ok: true };
 }

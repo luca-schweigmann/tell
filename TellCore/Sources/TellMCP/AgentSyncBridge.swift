@@ -55,7 +55,7 @@ public struct AgentDictationBridge: Sendable {
             }
         }
         try await channel.pull(from: remote, cursorURL: cursor) { value in
-            guard value.sourceDevice == .iPhone, let lists = access,
+            guard value.sourceDevice != .mac, let lists = access,
                   !AgentDictations.ProtectionFilter(access: lists).isProtected(value.text) else { return }
             if let id = try history.importText(id: value.id, text: value.text, source: value.sourceDevice.rawValue, ts: value.createdAt),
                let row = history.row(id: id) { imported(row) }

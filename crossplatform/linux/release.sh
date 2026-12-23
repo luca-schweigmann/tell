@@ -21,8 +21,8 @@ trap 'rm -rf "$work"' EXIT
 build() {  # $1: Zielordner; immer frische Quelle und frischer target-Ordner
   local src="$work/$1/src"
   mkdir -p "$src"
-  git -C "$(git rev-parse --show-toplevel)" archive "$commit" crossplatform/tell-core-rs crossplatform/linux crossplatform/windows/ui \
-    app/sparkle-public-key.txt | tar -x -C "$src"
+  git -C "$(git rev-parse --show-toplevel)" archive "$commit" crossplatform/tell-core-rs crossplatform/tell-desktop crossplatform/linux \
+    crossplatform/windows/Cargo.toml crossplatform/windows/ui contract app/sparkle-public-key.txt | tar -x -C "$src"
   # package.sh prüft vorher den Modell-Pin (check-model-pin.sh) dieses Commits
   podman run --rm --network=host -e SOURCE_DATE_EPOCH="$epoch" -v "$src:/src" -w /src/crossplatform/linux "$image" \
     sh -c './package.sh && rustc -vV > dist/rustc.txt' > "$work/$1.log" 2>&1 || { tail -n 30 "$work/$1.log" >&2; fail "Bau $1 gescheitert"; }

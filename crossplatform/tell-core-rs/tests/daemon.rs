@@ -4,6 +4,7 @@
 use serde_json::Value;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -18,6 +19,11 @@ struct Screen {
     hints: Arc<Mutex<Vec<String>>>,
     escape_backend: Option<(HotkeyBackend, Arc<ScriptedRunner>)>,
     refuse: bool,
+    /// Wie `refuse`, während des Laufs umschaltbar
+    broken: Arc<AtomicBool>,
+    /// Einfügen zählt sich hier an und wartet dann auf die Sperre
+    begun: Arc<AtomicUsize>,
+    gate: Arc<Mutex<()>>,
 }
 
 impl TextInjector for Screen {
@@ -25,7 +31,9 @@ impl TextInjector for Screen {
         "test"
     }
     fn insert(&self, text: &str) -> Result<(), InjectError> {
-        if self.refuse {
+        self.begun.fetch_add(1, Ordering::SeqCst);
+        let _open = self.gate.lock().unwrap();
+        if self.refuse || self.broken.load(Ordering::SeqCst) {
             return Err(InjectError::Unsupported("liegt in der Zwischenablage".into()));
         }
         self.pasted.lock().unwrap().push(text.into());
@@ -1074,6 +1082,140 @@ fn escape_rescues_audio_above_three_seconds_even_without_speech() {
             assert!(!p.auto_recover());
         }
         assert!(r.screen.pasted.lock().unwrap().is_empty());
+        r.end().unwrap();
+    }
+}
+
+fn dictate(r: &Run) -> Value {
+    r.ask("start");
+    r.ask("stop")
+}
+
+/// Ein Modell, das jedes Diktat durchzählt: „Text 1“, „Text 2“ …
+struct Counting(AtomicUsize);
+impl AsrEngine for Counting {
+    fn name(&self) -> String {
+        "zählt".into()
+    }
+    fn transcribe(&self, samples: &[f32], _: u32) -> Result<String, AsrError> {
+        if samples.iter().all(|s| *s == 0.0) {
+            return Ok(String::new());
+        }
+        Ok(format!("Text {}", self.0.fetch_add(1, Ordering::SeqCst) + 1))
+    }
+}
+
+#[test]
+fn rescue_card_names_the_lost_dictation_and_leaks_nothing_into_status() {
+    let screen = Screen::default();
+    screen.broken.store(true, Ordering::SeqCst);
+    let r = run(seconds(1), screen.clone(), PATIENT, || Ok(Arc::new(MockAsr::text("Geheimer Satz"))));
+    eventually("Modell bereit", || r.ask("status")["model"] == "ready");
+    assert_eq!(r.ask("rescue")["rescue"], Value::Null);
+    assert_eq!(dictate(&r)["error"]["code"], "not_pasted");
+    let card = r.ask("rescue")["rescue"].clone();
+    assert_eq!((card["text"].as_str(), card["cause"].as_str()), (Some("Geheimer Satz"), Some("not_delivered")), "{card}");
+    let status = r.ask("status");
+    assert!(!status.to_string().contains("Geheimer"), "{status}");
+    // Ohne den Namen der Karte wird nichts verworfen
+    assert_eq!(r.ask("rescue_dismiss")["error"]["code"], "bad_request");
+    assert_eq!(r.ask("rescue")["rescue"], card);
+    let v = request_json(&r.socket, &serde_json::json!({"cmd": "rescue_dismiss", "at_ms": card["at_ms"]})).unwrap();
+    assert_eq!(v["dismissed"], true);
+    assert_eq!(r.ask("rescue")["rescue"], Value::Null);
+    assert_eq!(r.pending(), [(SessionState::Transcribed, Some("Geheimer Satz".into()))], "nur die Karte ist weg, nicht der Text");
+    r.end().unwrap();
+}
+
+#[test]
+fn insert_last_runs_once_and_answers_busy_to_a_second_request() {
+    let screen = Screen::default();
+    screen.broken.store(true, Ordering::SeqCst);
+    let r = run(seconds(1), screen.clone(), PATIENT, || Ok(Arc::new(MockAsr::text("einmal"))));
+    eventually("Modell bereit", || r.ask("status")["model"] == "ready");
+    dictate(&r);
+    screen.broken.store(false, Ordering::SeqCst);
+    let before = screen.begun.load(Ordering::SeqCst);
+    let closed = screen.gate.lock().unwrap();
+    let socket = r.socket.clone();
+    let first = std::thread::spawn(move || request(&socket, "insert_last").unwrap());
+    eventually("erstes Einfügen läuft", || screen.begun.load(Ordering::SeqCst) > before);
+    assert_eq!(r.ask("insert_last")["error"]["code"], "busy");
+    drop(closed);
+    let first = first.join().unwrap();
+    assert_eq!((first["ok"].as_bool(), first["rescued"].as_bool()), (Some(true), Some(true)), "{first}");
+    assert_eq!(*screen.pasted.lock().unwrap(), ["einmal"]);
+    assert_eq!(r.ask("rescue")["rescue"], Value::Null);
+    r.end().unwrap();
+}
+
+/// Text des Diktats mit der größten ID auf der Platte
+fn newest(r: &Run) -> Option<String> {
+    let names = std::fs::read_dir(r.dir.path().join("recordings")).ok()?.flatten().map(|e| e.path());
+    let last = names.filter(|p| p.to_string_lossy().ends_with(".txt") && !p.to_string_lossy().ends_with(".raw.txt")).max()?;
+    std::fs::read_to_string(last).ok()
+}
+
+/// Zustandsmodell der Rettungskarte. Invarianten nach jedem Schritt:
+/// R1 die Karte ist genau das jüngste nicht angekommene Diktat, bis es eingefügt oder verworfen wurde,
+/// R2 ein gescheitertes Einfügen meldet nie Erfolg und lässt die Karte stehen,
+/// R3 Verwerfen mit fremdem Namen ändert nichts,
+/// R4 eingefügt wird nur, was das Modell erwartet, genau einmal je Erfolg.
+#[test]
+fn mbt_rescue_card_survives_until_inserted_or_dismissed() {
+    for seed in 1..=4u64 {
+        let screen = Screen::default();
+        let r = run(seconds(1), screen.clone(), PATIENT, || Ok(Arc::new(Counting(AtomicUsize::new(0)))));
+        eventually("Modell bereit", || r.ask("status")["model"] == "ready");
+        let (mut n, mut card, mut pasted) = (0, None::<String>, Vec::<String>::new());
+        let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let mut trace = vec![];
+        for _ in 0..24 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let broken = x & 16 != 0;
+            screen.broken.store(broken, Ordering::SeqCst);
+            let step = x % 4;
+            trace.push((step, broken));
+            match step {
+                0 | 1 => {
+                    let v = dictate(&r);
+                    n += 1;
+                    let text = format!("Text {n}");
+                    assert_eq!(v["ok"].as_bool(), Some(!broken), "{trace:?}: {v}");
+                    if broken { card = Some(text) } else { pasted.push(text) }
+                }
+                2 => {
+                    let v = r.ask("insert_last");
+                    // Ohne Karte das jüngste nach ID (Sekundentakt: im Test fallen mehrere Diktate in eine Sekunde)
+                    match card.clone().or_else(|| newest(&r)) {
+                        None => assert_eq!(v["error"]["code"], "nothing_saved", "{trace:?}"),
+                        Some(text) if broken => {
+                            assert_eq!((v["error"]["code"].as_str(), v["text"].as_str()), (Some("not_pasted"), Some(text.as_str())), "R2 {trace:?}: {v}");
+                        }
+                        Some(text) => {
+                            assert_eq!((v["ok"].as_bool(), v["text"].as_str(), v["rescued"].as_bool()), (Some(true), Some(text.as_str()), Some(card.is_some())), "{trace:?}: {v}");
+                            pasted.push(text);
+                            card = None;
+                        }
+                    }
+                }
+                _ => {
+                    let at = r.ask("rescue")["rescue"]["at_ms"].as_u64();
+                    let foreign = request_json(&r.socket, &serde_json::json!({"cmd": "rescue_dismiss", "at_ms": at.unwrap_or(7) + 1})).unwrap();
+                    assert_eq!(foreign["dismissed"], false, "R3 {trace:?}");
+                    assert_eq!(r.ask("rescue")["rescue"]["text"].as_str(), card.as_deref(), "R3 {trace:?}");
+                    if let (Some(at), false) = (at, broken) {
+                        let v = request_json(&r.socket, &serde_json::json!({"cmd": "rescue_dismiss", "at_ms": at})).unwrap();
+                        assert_eq!(v["dismissed"], true, "{trace:?}");
+                        card = None;
+                    }
+                }
+            }
+            assert_eq!(r.ask("rescue")["rescue"]["text"].as_str(), card.as_deref(), "R1 {trace:?}");
+            assert_eq!(*screen.pasted.lock().unwrap(), pasted, "R4 {trace:?}");
+        }
         r.end().unwrap();
     }
 }

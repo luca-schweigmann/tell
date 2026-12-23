@@ -56,6 +56,10 @@ pub enum ShotTarget {
 }
 
 pub trait ClipRuntime: Send + Sync {
+    /// Kann diese Plattform die Video-Taste global belegen? Standard: Windows-Regel (`RegisterHotKey`).
+    fn video_key_ok(&self, chord: &tell_core::platform::Chord) -> bool {
+        tell_core::platform::windows::chord_vks(chord).and_then(|vks| crate::clips::hotkey_parts(&vks)).is_some()
+    }
     /// Ziel für `POST /api/clips/capture` festlegen (`window` braucht die Plattform, `region` lässt aufziehen)
     fn shot_target(&self, mode: &str) -> Result<ShotTarget, String> {
         match mode {
@@ -307,11 +311,7 @@ impl ClipsExtension {
         if let Some(k) = body["videoKey"].as_str() {
             let k = k.trim();
             let ok = k.is_empty()
-                || tell_core::platform::Chord::parse(k)
-                    .ok()
-                    .and_then(|c| tell_core::platform::windows::chord_vks(&c))
-                    .and_then(|vks| crate::clips::hotkey_parts(&vks))
-                    .is_some();
+                || tell_core::platform::Chord::parse(k).is_ok_and(|c| self.runtime.video_key_ok(&c));
             if !ok {
                 return Err(RpcError::bad("Diese Kombination geht nicht als Video-Taste. Bitte eine Taste mit Strg, Alt oder Umschalt wählen."));
             }

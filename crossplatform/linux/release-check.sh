@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 # Prüft einen Release-Kandidaten aus release.sh auf einem frischen Ubuntu 24.04 (glibc 2.39, podman, ohne Desktop und Mikrofon):
-# Prüfsummen und Manifest, Neuinstallation und Update für Tarball und AppImage, Erkennung einer echten deutschen Aufnahme.
+# Prüfsummen und Manifest, Neuinstallation und Update für Tarball und AppImage, Erkennung einer echten deutschen Aufnahme,
+# Oberfläche (`tell ui`) und `tell mcp` aus beiden Paketen.
 #   release-check.sh <dist> [--old <tell 0.1.x mit Testschlüssel> --key <Ed25519-PEM>] [--model <Datenordner mit models/>]
 #                           [--public <Ordner mit öffentlichem tell-linux-x86_64.tar.gz und Tell-linux-x86_64.AppImage>]
 # --old/--key: Update-Pfad des Tarballs (alte Version nimmt den Kandidaten über ein mit dem Testschlüssel signiertes Manifest an,
 #              lehnt manipuliertes Archiv und falsche Signatur ab). Der echte Schlüssel wird nie gebraucht.
 # --model: Modell lokal statt von Hugging Face (TELL_MODEL_BASE=file://…); die Prüfsummen gelten trotzdem.
-# --public: zeigt, dass das öffentliche Paket frisch scheitert, und prüft den AppImage-Wechsel mit vorhandenen Daten.
+# --public: installiert den Kandidaten über das öffentliche Paket (Daten bleiben) und prüft den AppImage-Wechsel mit
+#           vorhandenen Daten. Das öffentliche 0.1.0 muss frisch scheitern: es lädt sein Modell von resolve/main.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 image=docker.io/library/ubuntu:24.04@sha256:b7521181b30c566b297c6b60a0a59124213353c05552c67c76285ffef2866486
@@ -34,7 +36,7 @@ fail() { echo "FEHLER: $*" >&2; exit 1; }
 step() { echo; echo "== $*"; }
 json() { python3 -I -c 'import json,sys; d=json.load(sys.stdin); print(*[d.get(k) for k in sys.argv[1:]])' "$@"; }
 [ -d /model ] && export TELL_MODEL_BASE=file:///model/models/parakeet-tdt-0.6b-v3-int8
-curl -sSfL -o /tmp/de-22k.wav https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8/resolve/ed5d745623472f97cfc2e6c2916ee248798fc5a8/test_wavs/de.wav
+curl --disable -sSfL --connect-timeout 10 --max-time 60 -o /tmp/de-22k.wav https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8/resolve/ed5d745623472f97cfc2e6c2916ee248798fc5a8/test_wavs/de.wav
 python3 -I - /tmp/de-22k.wav /tmp/de.wav <<'PY'  # Testaufnahme 22,05 kHz -> 16 kHz mono (lineare Interpolation reicht für den Test)
 import array, sys, wave
 r = wave.open(sys.argv[1]); assert r.getnchannels() == 1 and r.getsampwidth() == 2
@@ -45,6 +47,40 @@ w = wave.open(sys.argv[2], "wb"); w.setnchannels(1); w.setsampwidth(2); w.setfra
 PY
 fresh() { export HOME=/tmp/home-$1; rm -rf "$HOME"; mkdir -p "$HOME"; unset TELL_HOME XDG_DATA_HOME TELL_UPDATE_URL; cd "$HOME"; }
 transcribe() { local t; t=$("$@" transcribe /tmp/de.wav --json | json text); [ -n "$t" ] || fail "leere Erkennung"; echo "erkannt: $t"; }
+ui_pid=""
+stop_ui() {
+  [ -n "${ui_pid:-}" ] || return 0
+  kill "$ui_pid" 2>/dev/null || true
+  for _ in $(seq 50); do kill -0 "$ui_pid" 2>/dev/null || break; sleep 0.1; done
+  kill -9 "$ui_pid" 2>/dev/null || true
+  wait "$ui_pid" 2>/dev/null || true
+  ui_pid=""
+  rm -f ui.json ui.html
+}
+trap stop_ui EXIT
+ui_ok() {  # Oberfläche und App-Server stecken im Paket: Seite, Sitzungstoken, Version, Fähigkeiten, MCP
+  "$@" ui --no-open --port 0 --json > ui.json 2> ui.log & ui_pid=$!
+  local url token base
+  for _ in $(seq 100); do json ok < ui.json 2>/dev/null | grep -q True && break; kill -0 "$ui_pid" 2>/dev/null || break; sleep 0.1; done
+  json ok < ui.json 2>/dev/null | grep -q True || { cat ui.log; stop_ui; fail "tell ui startet nicht"; }
+  url=$(json url < ui.json) token=$(json token < ui.json) base=http://127.0.0.1:$(json port < ui.json)
+  curl --disable -sSf --connect-timeout 5 --max-time 10 -o ui.html --config - <<< "url = \"$url\"" && grep -q '<title>' ui.html || { stop_ui; fail "Oberfläche kommt nicht"; }
+  [ "$(curl --disable -s --connect-timeout 5 --max-time 10 -o /dev/null -w '%{http_code}' "$base/api/status")" = 401 ] || { stop_ui; fail "Abfrage ohne Token angenommen"; }
+  curl --disable -sSf --connect-timeout 5 --max-time 10 --config - "$base/api/status" <<< "header = \"X-Tell-Token: $token\"" | python3 -I -c '
+import json, sys
+s = json.load(sys.stdin); c = s["capabilities"]
+assert s["version"] == sys.argv[1], s["version"]
+assert c["platform"] == "linux" and c["meetings"] and c["sync"], c
+print("Oberfläche", s["version"], "da, ohne Token 401, Meetings und Sync vorhanden")' "$version" || { stop_ui; fail "tell ui: Status"; }
+  stop_ui
+  echo '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | timeout -k 2 10 "$@" mcp | python3 -I -c '
+import json, sys
+tools = [t["name"] for t in json.loads(sys.stdin.readline())["result"]["tools"]]
+required = {"tell_list_meetings", "tell_search", "tell_list_glossary", "tell_list_snippets"}
+missing = required - set(tools)
+assert not missing, f"MCP-Werkzeuge fehlen: {sorted(missing)} (erhalten: {tools})"
+print("tell mcp:", len(tools), "Werkzeuge")' || fail "tell mcp"
+}
 model_ok() {
   local m=$1/models/parakeet-tdt-0.6b-v3-int8
   (cd "$m" && sha256sum -c --quiet) <<'SUMS' || fail "Modell in $m stimmt nicht"
@@ -64,10 +100,22 @@ version=$(json version < manifest.json)
 echo "Version $version, glibc $(getconf GNU_LIBC_VERSION)"
 
 if [ -f /public/tell-linux-x86_64.tar.gz ]; then
-  step "Öffentliches Paket frisch (erwartet: scheitert an der Prüfsumme, weil es von resolve/main lädt)"
-  fresh public; tar xzf /public/tell-linux-x86_64.tar.gz
-  if (unset TELL_MODEL_BASE; ./tell-*/install.sh) > log 2>&1; then fail "öffentliches Paket installiert frisch?"; fi
-  grep "Prüfsumme" log
+  fresh public; tar xzf /public/tell-linux-x86_64.tar.gz; public=$(basename tell-*)
+  if [ "$public" = tell-0.1.0 ]; then
+    step "Öffentliches 0.1.0 frisch (erwartet: scheitert an der Prüfsumme, weil es von resolve/main lädt)"
+    if (unset TELL_MODEL_BASE; ./tell-*/install.sh) > log 2>&1; then fail "öffentliches 0.1.0 installiert frisch?"; fi
+    grep "Prüfsumme" log
+  else
+    step "Tarball: Kandidat über das öffentliche ${public#tell-}"
+    "./$public/install.sh" > log 2>&1 || { tail -n 5 log; fail "öffentliches Paket installiert nicht"; }
+    [ "$(.local/bin/tell --version)" = "tell ${public#tell-}" ] || fail "öffentliche Version nicht aktiv"
+    .local/bin/tell dictionary add Mauritz --json >/dev/null
+    tar xzf /dist/tell-linux-x86_64.tar.gz; "./tell-$version/install.sh" > log 2>&1 || { tail -n 5 log; fail "Kandidat installiert nicht"; }
+    grep -q "Lade Sprachmodell" log && fail "lädt das Modell erneut"
+    [ "$(.local/bin/tell --version)" = "tell $version" ] || fail "Kandidat nicht aktiv"
+    .local/bin/tell dictionary list | grep -q Mauritz || fail "Wörterbuch nach Wechsel verloren"
+    echo "in Ordnung"
+  fi
 fi
 
 step "Tarball: Neuinstallation"
@@ -79,6 +127,7 @@ model_ok .local/share/tell
 [ -f .local/share/applications/tell.desktop ] && [ -f .config/systemd/user/tell.service ] || fail "Starter oder Dienst-Datei fehlt"
 .local/bin/tell selfcheck --json | json ok version
 transcribe .local/bin/tell
+ui_ok .local/bin/tell
 .local/bin/tell dictionary add Mauritz --json >/dev/null
 step "Tarball: install.sh ein zweites Mal (nichts neu laden, Daten bleiben)"
 "./tell-$version/install.sh" > log; grep -q "Lade Sprachmodell" log && fail "lädt erneut"
@@ -138,6 +187,7 @@ echo "Dienst läuft (Socket da), Modell geladen: $("$app" status --json | python
 kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null || true
 model_ok .local/share/tell
 transcribe "$app"
+ui_ok "$app"
 "$app" update --json > answer && fail "AppImage aktualisiert sich selbst?" || true
 echo "tell update im AppImage: $(python3 -I -c 'import json,sys; print(json.load(sys.stdin)["error"]["code"])' < answer)"
 

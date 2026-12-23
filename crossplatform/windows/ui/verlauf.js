@@ -107,11 +107,22 @@ function pageVerlauf(root) {
   practice.hidden = true;
   head.append(practice);
   let insertLastBtn = null;
+  /* Unter Linux fügt Tell am Cursor ein, und der steht nach dem Klick in diesem Fenster. Erst wenn der Nutzer ins Zielfeld
+     gewechselt ist, geht der Auftrag raus, sonst landete der Text in Tell und gälte als eingefügt. */
+  async function targetWindow() {
+    if (!isLinux) return;
+    const pause = ms => new Promise(r => setTimeout(r, ms));
+    const focused = () => document.hasFocus();
+    if (focused()) toast("Klick jetzt in das Feld für deinen Text.");
+    for (const end = Date.now() + 15000; focused() && Date.now() < end;) await pause(100);
+    await pause(600); // bis das Zielfeld den Cursor hat
+    if (focused()) throw new Error("Nicht eingefügt. Klick nach „Einfügen“ in das Feld für deinen Text.");
+  }
   async function insertLast(btn) {
     if (!btn || btn.disabled) return;
     const label = btn.textContent;
     btn.disabled = true; btn.textContent = "Fügt ein …";
-    try { await POST("/api/history/last/insert"); toast("Letztes Diktat eingefügt"); }
+    try { await targetWindow(); await POST("/api/history/last/insert"); toast("Letztes Diktat eingefügt"); }
     catch (e) { fail(e); }
     finally { btn.disabled = false; btn.textContent = label; }
   }
@@ -145,31 +156,33 @@ function pageVerlauf(root) {
   root.append(head, rescueSlot, learnSlot, banner, list);
 
   function renderRescue(r) {
-    const nsig = r ? JSON.stringify([r.id, r.text, r.inserting]) : "";
+    const nsig = r ? JSON.stringify([r.cardId, r.text, r.inserting]) : "";
     if (nsig === rescueSig) return;
     rescueSig = nsig;
     if (!r) { rescueSlot.replaceChildren(); return; }
     const gone = () => { rescueSig = ""; rescueSlot.replaceChildren(); };
+    /* 409: seit der Anzeige kam ein neueres Diktat. Der Klick galt der alten Karte, also jetzt die aktuelle zeigen. */
+    const failed = e => { if (e.status === 409 && e.data && "rescue" in e.data) renderRescue(e.data.rescue); fail(e); };
     const copyB = btnI("copy", "Kopieren", "sm rescue-copy", async () => {
-      try { await POST("/api/rescue/copy"); flashCopied(copyB); }
-      catch (e) { if (await copyText(r.text)) flashCopied(copyB); else fail(e); }
+      try { await POST("/api/rescue/copy", { id: r.cardId }); flashCopied(copyB); }
+      catch (e) { if (e.status === 409) { failed(e); return; } if (await copyText(r.text)) flashCopied(copyB); else fail(e); }
     });
     const insertB = btnI("arrowRight", "Einfügen", "sm primary rescue-insert", async () => {
       insertB.disabled = true;
-      try { await POST("/api/history/last/insert"); gone(); toast("Eingefügt"); }
-      catch (e) { insertB.disabled = false; fail(e); }
+      try { await targetWindow(); await POST("/api/history/last/insert", { id: r.cardId }); gone(); toast("Eingefügt"); }
+      catch (e) { insertB.disabled = false; failed(e); }
     });
-    insertB.title = "Strg+Alt+V";
+    if (!isLinux) insertB.title = "Strg+Alt+V";
     if (r.inserting) insertB.disabled = true;
     const card = el("div", { class: "banner rescue", role: "status", "data-rescue": r.id });
     card.innerHTML = ic("warn");
     card.append(
       el("div", { class: "lab" },
-        el("div", { class: "t" }, `Nicht eingefügt – ${r.detail || "gesichert"}`),
+        el("div", { class: "t" }, `Nicht eingefügt – ${r.detail && r.detail !== "Nicht eingefügt" ? r.detail : "gesichert"}`),
         el("div", { class: "s rescue-text", style: "white-space:pre-wrap;overflow-wrap:anywhere;max-height:4.5em;overflow:hidden" }, r.text)),
       copyB, insertB,
       iconBtn("x", "Verwerfen", async () => {
-        try { await DEL("/api/rescue"); gone(); } catch (e) { fail(e); }
+        try { await POST("/api/rescue/dismiss", { id: r.cardId }); gone(); } catch (e) { failed(e); }
       }, "sm rescue-dismiss"));
     rescueSlot.replaceChildren(card);
   }

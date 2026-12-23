@@ -13,7 +13,7 @@
 //!   I3  Passwortschutz fail-closed: Jede Feldprobe mit Passwort, Geheimnis-Namen, sicherem Desktop, ausgeschlossener App
 //!       oder unlesbarem Feld sperrt das Diktat; vor der Sperre entsteht keine Aufnahme.
 //!   I4  Rettungskarte = Modell: nach erfolgreichem Einfügen, × oder Löschen des Verlaufseintrags ist sie weg; nach
-//!       gescheitertem Einfügen oder Kopieren bleibt sie stehen.
+//!       gescheitertem Einfügen oder Kopieren bleibt sie stehen. × und „Einfügen“ für eine andere Karte ändern nichts (409).
 //!   I5  Keine hängende Warteschlange: Nach jedem Einfügen über die Route ist nichts mehr „in Arbeit“; ein abgebrochenes
 //!       Einfügen gibt die Karte nach `INSERT_TIMEOUT_MS` wieder frei; „Einfügen läuft schon“ (409) nur, solange wirklich
 //!       eingefügt wird; ein altes Ticket ändert nichts.
@@ -496,7 +496,17 @@ impl World {
     }
 
     fn dismiss(&mut self) -> Result<String, String> {
-        let r = self.app.route("DELETE", "/api/rescue", &Value::Null).map_err(|e| format!("{e:?}"))?;
+        let shown = self.rescue.view(now_ms()).map(|v| v.card_id);
+        if shown.is_some() {
+            for path in ["/api/rescue/dismiss", "/api/history/last/insert"] {
+                let r = self.app.route("POST", path, &json!({"id": "0-frühere-karte"}));
+                if err_code(&r) != Some(409) || self.rescue.view(now_ms()).map(|v| v.card_id) != shown {
+                    return Err(format!("I4 {path} für eine fremde Karte: {r:?}"));
+                }
+            }
+        }
+        let id = shown.unwrap_or_else(|| "0-".into());
+        let r = self.app.route("POST", "/api/rescue/dismiss", &json!({"id": id})).map_err(|e| format!("{e:?}"))?;
         let expected = self.card.is_some();
         if r["dismissed"] != json!(expected) {
             return Err(format!("I4 × meldet {r}, Karte im Modell: {expected}"));

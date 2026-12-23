@@ -90,6 +90,8 @@ fn ctx_with(home: &Path, os: &str, env: &[(&str, &str)], runner: Arc<ScriptedRun
         probe: Box::new(FakeProbe::default()),
         tell_exe: "/usr/bin/tell".into(),
         bundle_dir: None,
+        #[cfg(unix)]
+        desktop: None,
     }
 }
 
@@ -327,6 +329,32 @@ fn mcp_stdio_handshake_calls_errors_and_privacy() {
     assert_eq!(by_id(j!(10))["result"], j!({}));
     assert_eq!(by_id(Value::Null)["error"]["code"], -32700);
     assert_eq!(ok_json(&ctx, &["dictionary", "list", "--json"])["terms"], j!(["Mauritz"]));
+}
+
+#[test]
+fn mcp_stdio_answers_only_the_lock_while_privacy_is_locked() {
+    let home = tempfile::tempdir().unwrap();
+    let mut ctx = linux_ctx(home.path());
+    ok_json(&ctx, &["snippet", "add", "Signatur", "PRIVATE_SNIPPET_CONTENT", "--json"]);
+    tell_core::connections::set_privacy_lock(home.path(), true).unwrap();
+    let input = ["snippets_list", "dictionary_list", "status"].iter().enumerate()
+        .map(|(id, name)| j!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": name}}).to_string() + "\n").collect::<String>()
+        + &j!({"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "dictionary_add", "arguments": {"term": "Gesperrt"}}}).to_string() + "\n";
+    let output = Arc::new(Mutex::new(vec![]));
+    ctx.probe = Box::new(FakeProbe { input: Some(input), output: output.clone(), ..Default::default() });
+    assert_eq!(tell(&ctx, &["mcp"]).code, 0);
+    let text = String::from_utf8(output.lock().unwrap().clone()).unwrap();
+    let answers: Vec<Value> = text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(answers.len(), 4);
+    assert!(answers.iter().all(|a| a["error"]["code"] == -32004 && a["result"].is_null()), "{text}");
+    assert!(!text.to_lowercase().contains("signatur"), "{text}");
+    assert_eq!(ok_json(&ctx, &["dictionary", "list", "--json"])["terms"], j!([]), "gesperrt heißt auch: nichts geschrieben");
+}
+
+#[test]
+fn core_alone_has_no_window_and_says_so() {
+    let home = tempfile::tempdir().unwrap();
+    err_json(&linux_ctx(home.path()), &["ui", "--json"], 1, "ui_unavailable");
 }
 
 // MARK: config

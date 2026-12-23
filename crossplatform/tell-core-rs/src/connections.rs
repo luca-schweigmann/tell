@@ -650,6 +650,16 @@ pub fn lock_set(home: &Path) -> bool {
     }
 }
 
+/// `work` nur ausführen, wenn nicht gesperrt ist, und das Ergebnis verwerfen, wenn die Sperre währenddessen kam (gesetzt von
+/// einem zweiten Prozess, nicht nur unter dem Schreib-Tor der Oberfläche). `None`: gesperrt, nichts verlässt Tell.
+pub fn sealed<T>(locked: impl Fn() -> bool, work: impl FnOnce() -> T) -> Option<T> {
+    if locked() {
+        return None;
+    }
+    let result = work();
+    (!locked()).then_some(result)
+}
+
 /// Sperre setzen oder lösen (Oberfläche: „Agent-Zugriff sofort sperren“)
 pub fn set_privacy_lock(home: &Path, locked: bool) -> io::Result<()> {
     let path = home.join(TOKEN_DIR).join(PRIVACY_LOCK_FILE);
@@ -1034,6 +1044,17 @@ mod tests {
         fn unprotect(&self, sealed: &[u8]) -> io::Result<Vec<u8>> {
             Ok(sealed.to_vec())
         }
+    }
+
+    #[test]
+    fn sealed_drops_the_answer_when_the_lock_arrives_during_the_work() {
+        let home = tempfile::tempdir().unwrap();
+        let locked = || privacy_locked(home.path());
+        assert_eq!(sealed(locked, || "offen"), Some("offen"));
+        assert_eq!(sealed(locked, || { set_privacy_lock(home.path(), true).unwrap(); "geheim" }), None);
+        assert_eq!(sealed(locked, || -> &str { panic!("gesperrt darf nicht arbeiten") }), None);
+        set_privacy_lock(home.path(), false).unwrap();
+        assert_eq!(sealed(locked, || "wieder offen"), Some("wieder offen"));
     }
 
     fn contains(hay: &[u8], needle: &[u8]) -> bool {

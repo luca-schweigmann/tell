@@ -11,6 +11,8 @@
   ["open-source", "Open Source & kostenlos", ["GitHub", "Quelltext", "Lizenz"]],
   ["support", "Tell unterstützen", ["Spenden", "Kaffee"]],
 ].forEach(([id, title, keywords]) => registerSetting({ tab: "allgemein", id, title, keywords }));
+/* Diese Zeilen gibt es nur mit der Fähigkeit; die Suche führt sonst ins Leere */
+const SETTING_NEEDS = { autostart: "autostart", sync: "sync", "avoid-bluetooth": "mics", feedback: "feedback" };
 [
   ["hotkey", "Taste zum Diktieren", ["Hotkey", "Tastenkürzel", "AltGr", "Kurzbefehl"]],
   ["activation-mode", "Tastenmodus", ["Halten", "Umschalten", "Drücken"]],
@@ -76,7 +78,7 @@ async function pageSettings(root) {
     if (back) { const b = back.cloneNode(true); b.addEventListener("click", () => select(tab)); back.replaceWith(b); }
   }
   function showHits() {
-    const hits = searchSettings(search.value).filter(e => visible.some(([id]) => id === e.tab));
+    const hits = searchSettings(search.value).filter(e => visible.some(([id]) => id === e.tab) && cp[SETTING_NEEDS[e.id]] !== false);
     const list = hits.map(e => {
       const b = el("button", { type: "button", class: "row set-hit", "data-id": e.id, onclick: () => openHit(e) },
         el("div", { class: "lab" }, el("div", { class: "t" }, e.title)), el("span", { class: "set-hit-tab" }, settingsTabLabel(e.tab)));

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Linux-Gate für Tell Windows: Kern- und Windows-Tests, danach Kreuzkompilieren nach x86_64-pc-windows-gnu.
+# Linux-Gate für Tell Windows: Kern-, Linux- und Windows-Tests, danach Kreuzkompilieren nach x86_64-pc-windows-gnu.
 # Läuft auf einer frischen Linux-VM (`bash crossplatform/windows/ci/linux-gate.sh`).
 set -euo pipefail
 cd "$(dirname "$0")/../.."
@@ -20,6 +20,9 @@ step() { printf '\n=== %s ===\n' "$*"; }
 step "tell-core-rs: cargo test"
 (cd tell-core-rs && cargo test 2>&1 | grep -E '^(test result|error|failures:|---- )|FAILED|panicked')
 (cd tell-core-rs && cargo test --test parity -- --nocapture 2>&1 | grep -E '^PARITÄT')
+
+step "tell-linux: cargo test"
+(cd linux && cargo test --locked 2>&1 | grep -E '^(test result|error|failures:|---- )|FAILED|panicked')
 
 step "tell-win: cargo test"
 (cd windows && cargo test 2>&1 | grep -E '^(test |test result|running|error|warning|failures:|---- )|FAILED|panicked')

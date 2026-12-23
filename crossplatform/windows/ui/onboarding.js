@@ -469,7 +469,7 @@ function onboarding(startAt = 0) {
       el("kbd", null, hotkeyName(curHotkey())), el("span", null, "halten und sprechen")),
       el("p", { class: "ob-note" }, "Tell ist kostenlos, lokal und Open Source."));
     if (cp.sync) b.append(btnI("devices", "Sync einrichten", "ghost ob-sync", () => finish("#/sync")));
-    if (cp.platform === "windows") b.append(btnI("link", "KI-Agents verbinden", "ghost ob-agents", () => finish("#/einstellungen/webhooks")));
+    b.append(btnI("link", "KI-Agents verbinden", "ghost ob-agents", () => finish("#/einstellungen/webhooks")));
     paint = ({ ready, detail, error }) => {
       title.textContent = ready ? "Alles bereit" : error ? "Einrichtung prüfen" : "Fast bereit";
       lead.textContent = detail || (cp.platform === "linux" ?

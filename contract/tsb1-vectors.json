@@ -162,5 +162,156 @@
       "aad": "54534231ffeeddccbbaa998877665544332211003736613236326261373137376165313931653566653836653764616132653634",
       "blob": "54534231ffeeddccbbaa998877665544332211000000000000000000000000016eecb2eb684bac4bb19bb691ff3d89df9c43c0d232ee88599776b16de105e8d25d0f026b8fd0ffb7012abd17d794264334191f91e8c769b1f806f9134e68f51b273f91876ab09992f046b324c0a912cfff9485d13adb6ded6d52abe389a3fc960fa9936f871568bb239e9a0d4818f7f440b97b6bad599e6296170298aedf519e17acddabda6ee673e05b5059adf11dac9f683aa825055ecc997fed09d0b37fdb5c4a77b50b7dfbe144f38ad00e62baf1084e0661f9aaaa1499176af3d20c527f2e77e0046a7a39d8aac24483e9b7c865b80fcdebdbe066eb39495fd730f92a41e70b1fd310ce5eaba0a6ef828d128d8ac739cbc618c257e0b5b843cf3512817e7df0e99802b5c569e1c56d3023efecdec4ff817851a8e5e4a93e9e95ffcdbd40b19094e8be30e9be840a1bc2494238e6630aea6f138ecca9769c7111441bbc19217e87e8fb3dc95bd9dd34f1296776e0e7e79b8a73af33b43099eae5ea99e3cebe31baf9bb4f26f40eda8588e547d7a09734732542cd067710e02ab60b7b9f647b9593128611d8ffa4f9e240960e5998f9f710bb512dad53abada35ac02fda2a33fa62cae4aac137ec51ac66824d8c40ade233f0b8e1c5055d9c1384f6fb5fd64323be5d76d70e73d174851ffb684def4a598199e0ca931c26576bdeed50bcf6a7a94025df8af94345c5ec02406a34632a3bf69a9fd2a71b21bab4bc411ddcddf0f94572f27dcab764f567d42e4398d68da73182edfda97cc60bfab39bc9e5750120ef38ce3a9e290885399f039acd6b8e4dc87c803b9afd7212e8132ae30fa363394c9f8bb9da80f68f0d63161b697195c5b253880c02c35a8cfd335ec67e20bd4b74eceba621299ed3c7c1d52c03c6da20473ce8767f1e8915380896c97ea2bd32924d3355aab6b3049e1e307f0bd2ec3ff30558950d2cfe0b6071dceb736c86b8cda69e7d8af774ed1a91e902b662812e33be02e337a3624237d8522ed449e76854fccf48c290a1e81eb016aaf71fd2406efc73c018d9d9efe8582df3c74a6e1361dfc74b95c7bc09938ed5622ca9e6f13a4732cf5f3ced123dff3860394a5ad3925b18c49be58ab6e6e7a9258aa98926d1f0ee0f730a428b8a89f4bb533a66832d63288f6392f4a805db5cfc27d1e566a1ad6b8bd3eaed15d56f6ac8cd1d38e6c2c13fda234f46e30fea2a308e2a45b46998050565a76e220d23aa2ab2c7a8fcf7e226c1aa4259402f7963b70165dd777b2e6040f355af53df116882419f99c9f22b0ec3bffd1a32922dbb01b2658e45026e5b193b7cd7f89837ff5fba179ca8baebf13dd834033040cb2197bb001ee309d10d3d6536361ead304f04eac227962fa13a3679ce0436383fc988b7f03981df3a98a121228100a2177b019bb68a781ed83a112cba1583b6874928faa32276024bd639f94812d8301c25caa75fe63ad0646c27d3e4acd8b8e6b68f78f7"
     }
-  ]
+  ],
+  "vaults": {
+    "dictations": {
+      "info": "dictations-v1",
+      "paired_root": "0c1e24e5917779d297e14d45f14e1a1a",
+      "root": "6a703a9b082251dab265c82ea34e6887",
+      "vault_id": "cec6efd486d340d5c9fdfbf8cb22e3d0",
+      "blob_id": "202122232425262728292a2b2c2d2e2f",
+      "nonce": "303132333435363738393a3b",
+      "payload": "{\"device\":\"android\",\"id\":\"91CFDC93-F418-47D5-A78F-F88694EF296C\",\"records\":[{\"key\":{\"id\":\"91CFDC93-F418-47D5-A78F-F88694EF296C\",\"kind\":\"dictation\"},\"op\":\"91CFDC93-F418-47D5-A78F-F88694EF296C\",\"version\":{\"counter\":1,\"device\":\"android\"},\"payload\":\"eyJjcmVhdGVkQXQiOjE3OTc3NTcyMDAsImlkIjoiOTFDRkRDOTMtRjQxOC00N0Q1LUE3OEYtRjg4Njk0RUYyOTZDIiwic291cmNlRGV2aWNlIjoiYW5kcm9pZCIsInRleHQiOiJUZXJtaW4gdmVyZWluYmFyZW4ifQ==\"}]}",
+      "blob": "54534231202122232425262728292a2b2c2d2e2f303132333435363738393a3b7bb3789619a511415a4569c29f7ab403b7a1e025685da2c7e6fe91d58d9d078a4a98e0c854ca9a6e87d281a65a6339f95e153bc443b06475da11785903a161dd2f9a8bddeb0f8c83352395ea0d6d58a502a84b4a2f36e00b3a9da9dbcc0edcce3e23f299a64e97e1d49adec396d0248273ce95908fde8adc8f197245f075e11a9b5ee588eb2ad48db7532c9d5d5c70e80ce1d835b090be2eb51ed7db29999b34a541bf0ea8758c88d8449b08d28475b440c966c0f5aaf79c44f0fa4e36be8c51d19ed83d7de3092d8b49fe5bd67a1970eb42600c80851062fa1263d7dc797380e0a12b28a92b356f6e99241112e83ab189afed601684e3e3aad8424bfe9d8dfdde03482fd02afcf9f65e3813b59724b99a024406ab76e9549088b25fdbbd5f59562bc04fab055bfa9c8ad404b64a2fea1c6f40e58e982c2804ff4a70a46ef36fe831e406da7348f7eef112fc181a2666198828d823edc0ff4dab87d6ab60ace15511ede05960a76f16fe061b743c01e32db5e3040029fd4d6bfd4ba0b0552070f68b84aca333addbbea2017168819fb68adbfe4a315a8635954e2c395984d0c42f54d37134fa80e3274835a26e0b27fcf8c6be5063636b766d769dafca7cb67741cca11fe4586bd04250c7ffb7a89f1e686c0d6fc5bf7c2a8b4edbec6c35373a70f32396f560bd1dbd2f0b881e6bb32d4c1bcb6651210c8506d6979beb2431da06961aba0f1a1cec4c9688f2e4db96e4",
+      "cases": [
+        {
+          "name": "iPhone",
+          "expect": "accept",
+          "bundle": "{\"device\":\"iPhone\",\"id\":\"91CFDC93-F418-47D5-A78F-F88694EF296C\",\"records\":[{\"key\":{\"id\":\"91CFDC93-F418-47D5-A78F-F88694EF296C\",\"kind\":\"dictation\"},\"op\":\"91CFDC93-F418-47D5-A78F-F88694EF296C\",\"version\":{\"counter\":1,\"device\":\"iPhone\"},\"payload\":\"eyJjcmVhdGVkQXQiOjE3OTc3NTcyMDAsImlkIjoiOTFDRkRDOTMtRjQxOC00N0Q1LUE3OEYtRjg4Njk0RUYyOTZDIiwic291cmNlRGV2aWNlIjoiaVBob25lIiwidGV4dCI6IlRlcm1pbiB2ZXJlaW5iYXJlbiJ9\"}]}"
+        },
+        {
+          "name": "mac",
+          "expect": "accept",
+          "bundle": "{\"device\":\"mac\",\"id\":\"91CFDC93-F418-47D5-A78F-F88694EF296C\",\"records\":[{\"key\":{\"id\":\"91CFDC93-F418-47D5-A78F-F88694EF296C\",\"kind\":\"dictation\"},\"op\":\"91CFDC93-F418-47D5-A78F-F88694EF296C\",\"version\":{\"counter\":1,\"device\":\"mac\"},\"payload\":\"eyJjcmVhdGVkQXQiOjE3OTc3NTcyMDAsImlkIjoiOTFDRkRDOTMtRjQxOC00N0Q1LUE3OEYtRjg4Njk0RUYyOTZDIiwic291cmNlRGV2aWNlIjoibWFjIiwidGV4dCI6IlRlcm1pbiB2ZXJlaW5iYXJlbiJ9\"}]}"
+        },
+        {
+          "name": "android",
+          "expect": "accept",
+          "bundle": "{\"device\":\"android\",\"id\":\"91CFDC93-F418-47D5-A78F-F88694EF296C\",\"records\":[{\"key\":{\"id\":\"91CFDC93-F418-47D5-A78F-F88694EF296C\",\"kind\":\"dictation\"},\"op\":\"91CFDC93-F418-47D5-A78F-F88694EF296C\",\"version\":{\"counter\":1,\"device\":\"android\"},\"payload\":\"eyJjcmVhdGVkQXQiOjE3OTc3NTcyMDAsImlkIjoiOTFDRkRDOTMtRjQxOC00N0Q1LUE3OEYtRjg4Njk0RUYyOTZDIiwic291cmNlRGV2aWNlIjoiYW5kcm9pZCIsInRleHQiOiJUZXJtaW4gdmVyZWluYmFyZW4ifQ==\"}]}"
+        },
+        {
+          "name": "unknown source",
+          "expect": "wait",
+          "bundle": "{\"device\":\"watch\",\"id\":\"91CFDC93-F418-47D5-A78F-F88694EF296C\",\"records\":[{\"key\":{\"id\":\"91CFDC93-F418-47D5-A78F-F88694EF296C\",\"kind\":\"dictation\"},\"op\":\"91CFDC93-F418-47D5-A78F-F88694EF296C\",\"version\":{\"counter\":1,\"device\":\"watch\"},\"payload\":\"eyJjcmVhdGVkQXQiOjE3OTc3NTcyMDAsImlkIjoiOTFDRkRDOTMtRjQxOC00N0Q1LUE3OEYtRjg4Njk0RUYyOTZDIiwic291cmNlRGV2aWNlIjoid2F0Y2giLCJ0ZXh0IjoiVGVybWluIHZlcmVpbmJhcmVuIn0=\"}]}"
+        },
+        {
+          "name": "source is case-sensitive",
+          "expect": "wait",
+          "bundle": "{\"device\":\"Android\",\"id\":\"91CFDC93-F418-47D5-A78F-F88694EF296C\",\"records\":[{\"key\":{\"id\":\"91CFDC93-F418-47D5-A78F-F88694EF296C\",\"kind\":\"dictation\"},\"op\":\"91CFDC93-F418-47D5-A78F-F88694EF296C\",\"version\":{\"counter\":1,\"device\":\"Android\"},\"payload\":\"eyJjcmVhdGVkQXQiOjE3OTc3NTcyMDAsImlkIjoiOTFDRkRDOTMtRjQxOC00N0Q1LUE3OEYtRjg4Njk0RUYyOTZDIiwic291cmNlRGV2aWNlIjoiQW5kcm9pZCIsInRleHQiOiJUZXJtaW4gdmVyZWluYmFyZW4ifQ==\"}]}"
+        },
+        {
+          "name": "empty source",
+          "expect": "reject",
+          "bundle": "{\"device\":\"\",\"id\":\"91CFDC93-F418-47D5-A78F-F88694EF296C\",\"records\":[{\"key\":{\"id\":\"91CFDC93-F418-47D5-A78F-F88694EF296C\",\"kind\":\"dictation\"},\"op\":\"91CFDC93-F418-47D5-A78F-F88694EF296C\",\"version\":{\"counter\":1,\"device\":\"\"},\"payload\":\"eyJjcmVhdGVkQXQiOjE3OTc3NTcyMDAsImlkIjoiOTFDRkRDOTMtRjQxOC00N0Q1LUE3OEYtRjg4Njk0RUYyOTZDIiwic291cmNlRGV2aWNlIjoiIiwidGV4dCI6IlRlcm1pbiB2ZXJlaW5iYXJlbiJ9\"}]}"
+        },
+        {
+          "name": "android with foreign bundle device",
+          "expect": "reject",
+          "bundle": "{\"device\":\"iPhone\",\"id\":\"91CFDC93-F418-47D5-A78F-F88694EF296C\",\"records\":[{\"key\":{\"id\":\"91CFDC93-F418-47D5-A78F-F88694EF296C\",\"kind\":\"dictation\"},\"op\":\"91CFDC93-F418-47D5-A78F-F88694EF296C\",\"version\":{\"counter\":1,\"device\":\"android\"},\"payload\":\"eyJjcmVhdGVkQXQiOjE3OTc3NTcyMDAsImlkIjoiOTFDRkRDOTMtRjQxOC00N0Q1LUE3OEYtRjg4Njk0RUYyOTZDIiwic291cmNlRGV2aWNlIjoiYW5kcm9pZCIsInRleHQiOiJUZXJtaW4gdmVyZWluYmFyZW4ifQ==\"}]}"
+        },
+        {
+          "name": "android with foreign payload source",
+          "expect": "reject",
+          "bundle": "{\"device\":\"android\",\"id\":\"91CFDC93-F418-47D5-A78F-F88694EF296C\",\"records\":[{\"key\":{\"id\":\"91CFDC93-F418-47D5-A78F-F88694EF296C\",\"kind\":\"dictation\"},\"op\":\"91CFDC93-F418-47D5-A78F-F88694EF296C\",\"version\":{\"counter\":1,\"device\":\"android\"},\"payload\":\"eyJjcmVhdGVkQXQiOjE3OTc3NTcyMDAsImlkIjoiOTFDRkRDOTMtRjQxOC00N0Q1LUE3OEYtRjg4Njk0RUYyOTZDIiwic291cmNlRGV2aWNlIjoibWFjIiwidGV4dCI6IlRlcm1pbiB2ZXJlaW5iYXJlbiJ9\"}]}"
+        },
+        {
+          "name": "android with extra field",
+          "expect": "reject",
+          "bundle": "{\"device\":\"android\",\"id\":\"91CFDC93-F418-47D5-A78F-F88694EF296C\",\"records\":[{\"key\":{\"id\":\"91CFDC93-F418-47D5-A78F-F88694EF296C\",\"kind\":\"dictation\"},\"op\":\"91CFDC93-F418-47D5-A78F-F88694EF296C\",\"version\":{\"counter\":1,\"device\":\"android\"},\"payload\":\"eyJjcmVhdGVkQXQiOjE3OTc3NTcyMDAsImlkIjoiOTFDRkRDOTMtRjQxOC00N0Q1LUE3OEYtRjg4Njk0RUYyOTZDIiwic291cmNlRGV2aWNlIjoiYW5kcm9pZCIsInRleHQiOiJUZXJtaW4gdmVyZWluYmFyZW4iLCJhcHAiOiJ4In0=\"}]}"
+        },
+        {
+          "name": "android without text",
+          "expect": "reject",
+          "bundle": "{\"device\":\"android\",\"id\":\"91CFDC93-F418-47D5-A78F-F88694EF296C\",\"records\":[{\"key\":{\"id\":\"91CFDC93-F418-47D5-A78F-F88694EF296C\",\"kind\":\"dictation\"},\"op\":\"91CFDC93-F418-47D5-A78F-F88694EF296C\",\"version\":{\"counter\":1,\"device\":\"android\"},\"payload\":\"eyJjcmVhdGVkQXQiOjE3OTc3NTcyMDAsImlkIjoiOTFDRkRDOTMtRjQxOC00N0Q1LUE3OEYtRjg4Njk0RUYyOTZDIiwic291cmNlRGV2aWNlIjoiYW5kcm9pZCIsInRleHQiOiIifQ==\"}]}"
+        },
+        {
+          "name": "android second version",
+          "expect": "reject",
+          "bundle": "{\"device\":\"android\",\"id\":\"91CFDC93-F418-47D5-A78F-F88694EF296C\",\"records\":[{\"key\":{\"id\":\"91CFDC93-F418-47D5-A78F-F88694EF296C\",\"kind\":\"dictation\"},\"op\":\"91CFDC93-F418-47D5-A78F-F88694EF296C\",\"version\":{\"counter\":2,\"device\":\"android\"},\"payload\":\"eyJjcmVhdGVkQXQiOjE3OTc3NTcyMDAsImlkIjoiOTFDRkRDOTMtRjQxOC00N0Q1LUE3OEYtRjg4Njk0RUYyOTZDIiwic291cmNlRGV2aWNlIjoiYW5kcm9pZCIsInRleHQiOiJUZXJtaW4gdmVyZWluYmFyZW4ifQ==\"}]}"
+        },
+        {
+          "name": "android with profile",
+          "expect": "reject",
+          "bundle": "{\"device\":\"android\",\"id\":\"91CFDC93-F418-47D5-A78F-F88694EF296C\",\"records\":[{\"key\":{\"id\":\"91CFDC93-F418-47D5-A78F-F88694EF296C\",\"kind\":\"dictation\"},\"op\":\"91CFDC93-F418-47D5-A78F-F88694EF296C\",\"version\":{\"counter\":1,\"device\":\"android\"},\"payload\":\"eyJjcmVhdGVkQXQiOjE3OTc3NTcyMDAsImlkIjoiOTFDRkRDOTMtRjQxOC00N0Q1LUE3OEYtRjg4Njk0RUYyOTZDIiwic291cmNlRGV2aWNlIjoiYW5kcm9pZCIsInRleHQiOiJUZXJtaW4gdmVyZWluYmFyZW4ifQ==\",\"profile\":\"privat\"}]}"
+        },
+        {
+          "name": "unknown source with extra field",
+          "expect": "reject",
+          "bundle": "{\"device\":\"watch\",\"id\":\"91CFDC93-F418-47D5-A78F-F88694EF296C\",\"records\":[{\"key\":{\"id\":\"91CFDC93-F418-47D5-A78F-F88694EF296C\",\"kind\":\"dictation\"},\"op\":\"91CFDC93-F418-47D5-A78F-F88694EF296C\",\"version\":{\"counter\":1,\"device\":\"watch\"},\"payload\":\"eyJjcmVhdGVkQXQiOjE3OTc3NTcyMDAsImlkIjoiOTFDRkRDOTMtRjQxOC00N0Q1LUE3OEYtRjg4Njk0RUYyOTZDIiwic291cmNlRGV2aWNlIjoid2F0Y2giLCJ0ZXh0IjoiVGVybWluIHZlcmVpbmJhcmVuIiwiYXBwIjoieCJ9\"}]}"
+        },
+        {
+          "name": "unknown source without text",
+          "expect": "reject",
+          "bundle": "{\"device\":\"watch\",\"id\":\"91CFDC93-F418-47D5-A78F-F88694EF296C\",\"records\":[{\"key\":{\"id\":\"91CFDC93-F418-47D5-A78F-F88694EF296C\",\"kind\":\"dictation\"},\"op\":\"91CFDC93-F418-47D5-A78F-F88694EF296C\",\"version\":{\"counter\":1,\"device\":\"watch\"},\"payload\":\"eyJjcmVhdGVkQXQiOjE3OTc3NTcyMDAsImlkIjoiOTFDRkRDOTMtRjQxOC00N0Q1LUE3OEYtRjg4Njk0RUYyOTZDIiwic291cmNlRGV2aWNlIjoid2F0Y2giLCJ0ZXh0IjoiIn0=\"}]}"
+        }
+      ]
+    },
+    "profiles": {
+      "info": "profiles-v1",
+      "paired_root": "0c1e24e5917779d297e14d45f14e1a1a",
+      "root": "128040c75f1a2ea350dd27043defc85d",
+      "vault_id": "75e38a7659f809fbac1f07075084ceb5",
+      "blob_id": "404142434445464748494a4b4c4d4e4f",
+      "nonce": "505152535455565758595a5b",
+      "payload": "{\"id\":\"5E3C8B1A-6E0B-4B52-9D0E-0B7B6C1D2E3F\",\"operation\":\"00000000-0000-4000-8000-000000000001\",\"revision\":1,\"profile\":{\"bundleIDs\":[],\"delivery\":\"pasteAndCopy\",\"domains\":[\"example.org\"],\"fillersOff\":true,\"formatting\":true,\"id\":\"5E3C8B1A-6E0B-4B52-9D0E-0B7B6C1D2E3F\",\"language\":\"de\",\"name\":\"Deutsch\",\"sttEngine\":\"standard\",\"vocabularySet\":[]}}",
+      "blob": "54534231404142434445464748494a4b4c4d4e4f505152535455565758595a5b250a6c2c6b94a17edda2ec8520adeb4e59759006749798a86fb13ec63efb07511b967a28ff7f939c6580290d9670f76a3637b8098e2b4b1afd04f4c7095f84349f52d5c3685dab402845f1a1a30cb462d74ee3326a8efa685321de4b34dfabb42a732145686503ae872f835cc956ac974ff9d54c90358ffc06fa9d3c722f8e7f6971ab062140c9867bbe1f2bde89d294c3fe783efdd4b380d6f91d28806b51120d7e846cd75334638b03385632c434cb13f2c6b64395cac697e422a413334b224b06bd11c1b8ac45c262a6e6efce6cc7484750fa7e86dfcf3e12cc93306fc1bf1552067334104b5629889f993999507b8756c254053324839d7e265a216e4b0e6a2d6490187e23b2999b06e27a2fec5ef7f1d5f29e166c642c1c9e29eda5f32f49ef16b94950f5e32400f5bb198b6156d745d0f71ee712f6b942ecd18f010268385a139ac7c8a35d9e914ea33166bd701e23066b33beb0c674e7f97d0c566f4be6b0a8b13f80f674f8afdf88d56f853b648c010e07590a261dd8b5b299c4fadc725eea50e9d6a45849c1509324ec0b6f6d7e6b8a77242dea981487ffd5c8b1400f826b396b2a27031c37fbbbdc3d25568e7cb09cf6e54d0a518dcabd11340fbc96537fb5df6871c66eecb91870137066ad0ed4ee4070d3d3c75a824f271e4b8c4a35d58e88672e0c353dc6c5adea25575ce6c4026bf23a08a0ed9234b61fd6495bb129cfd1ee9f02a2d83a39eebb1b3e",
+      "cases": [
+        {
+          "name": "higher revision wins",
+          "changes": [
+            "{\"id\":\"5E3C8B1A-6E0B-4B52-9D0E-0B7B6C1D2E3F\",\"operation\":\"00000000-0000-4000-8000-000000000009\",\"revision\":1,\"profile\":{\"bundleIDs\":[],\"delivery\":\"pasteAndCopy\",\"domains\":[\"example.org\"],\"fillersOff\":true,\"formatting\":true,\"id\":\"5E3C8B1A-6E0B-4B52-9D0E-0B7B6C1D2E3F\",\"language\":\"de\",\"name\":\"Alt\",\"sttEngine\":\"standard\",\"vocabularySet\":[]}}",
+            "{\"id\":\"5E3C8B1A-6E0B-4B52-9D0E-0B7B6C1D2E3F\",\"operation\":\"00000000-0000-4000-8000-000000000001\",\"revision\":2,\"profile\":{\"bundleIDs\":[],\"delivery\":\"pasteAndCopy\",\"domains\":[\"example.org\"],\"fillersOff\":true,\"formatting\":true,\"id\":\"5E3C8B1A-6E0B-4B52-9D0E-0B7B6C1D2E3F\",\"language\":\"de\",\"name\":\"Neu\",\"sttEngine\":\"standard\",\"vocabularySet\":[]}}"
+          ],
+          "winner": 1
+        },
+        {
+          "name": "higher revision beats an older deletion",
+          "changes": [
+            "{\"id\":\"5E3C8B1A-6E0B-4B52-9D0E-0B7B6C1D2E3F\",\"operation\":\"00000000-0000-4000-8000-000000000009\",\"revision\":1}",
+            "{\"id\":\"5E3C8B1A-6E0B-4B52-9D0E-0B7B6C1D2E3F\",\"operation\":\"00000000-0000-4000-8000-000000000001\",\"revision\":2,\"profile\":{\"bundleIDs\":[],\"delivery\":\"pasteAndCopy\",\"domains\":[\"example.org\"],\"fillersOff\":true,\"formatting\":true,\"id\":\"5E3C8B1A-6E0B-4B52-9D0E-0B7B6C1D2E3F\",\"language\":\"de\",\"name\":\"Neu\",\"sttEngine\":\"standard\",\"vocabularySet\":[]}}"
+          ],
+          "winner": 1
+        },
+        {
+          "name": "deletion wins a tie",
+          "changes": [
+            "{\"id\":\"5E3C8B1A-6E0B-4B52-9D0E-0B7B6C1D2E3F\",\"operation\":\"00000000-0000-4000-8000-000000000009\",\"revision\":3,\"profile\":{\"bundleIDs\":[],\"delivery\":\"pasteAndCopy\",\"domains\":[\"example.org\"],\"fillersOff\":true,\"formatting\":true,\"id\":\"5E3C8B1A-6E0B-4B52-9D0E-0B7B6C1D2E3F\",\"language\":\"de\",\"name\":\"Text\",\"sttEngine\":\"standard\",\"vocabularySet\":[]}}",
+            "{\"id\":\"5E3C8B1A-6E0B-4B52-9D0E-0B7B6C1D2E3F\",\"operation\":\"00000000-0000-4000-8000-000000000001\",\"revision\":3}"
+          ],
+          "winner": 1
+        },
+        {
+          "name": "greater operation wins a tie",
+          "changes": [
+            "{\"id\":\"5E3C8B1A-6E0B-4B52-9D0E-0B7B6C1D2E3F\",\"operation\":\"00000000-0000-4000-8000-000000000001\",\"revision\":3,\"profile\":{\"bundleIDs\":[],\"delivery\":\"pasteAndCopy\",\"domains\":[\"example.org\"],\"fillersOff\":true,\"formatting\":true,\"id\":\"5E3C8B1A-6E0B-4B52-9D0E-0B7B6C1D2E3F\",\"language\":\"de\",\"name\":\"A\",\"sttEngine\":\"standard\",\"vocabularySet\":[]}}",
+            "{\"id\":\"5E3C8B1A-6E0B-4B52-9D0E-0B7B6C1D2E3F\",\"operation\":\"00000000-0000-4000-8000-000000000002\",\"revision\":3,\"profile\":{\"bundleIDs\":[],\"delivery\":\"pasteAndCopy\",\"domains\":[\"example.org\"],\"fillersOff\":true,\"formatting\":true,\"id\":\"5E3C8B1A-6E0B-4B52-9D0E-0B7B6C1D2E3F\",\"language\":\"de\",\"name\":\"B\",\"sttEngine\":\"standard\",\"vocabularySet\":[]}}"
+          ],
+          "winner": 1
+        },
+        {
+          "name": "revision 0 is invalid",
+          "changes": [
+            "{\"id\":\"5E3C8B1A-6E0B-4B52-9D0E-0B7B6C1D2E3F\",\"operation\":\"00000000-0000-4000-8000-000000000009\",\"revision\":0,\"profile\":{\"bundleIDs\":[],\"delivery\":\"pasteAndCopy\",\"domains\":[\"example.org\"],\"fillersOff\":true,\"formatting\":true,\"id\":\"5E3C8B1A-6E0B-4B52-9D0E-0B7B6C1D2E3F\",\"language\":\"de\",\"name\":\"Null\",\"sttEngine\":\"standard\",\"vocabularySet\":[]}}",
+            "{\"id\":\"5E3C8B1A-6E0B-4B52-9D0E-0B7B6C1D2E3F\",\"operation\":\"00000000-0000-4000-8000-000000000001\",\"revision\":1,\"profile\":{\"bundleIDs\":[],\"delivery\":\"pasteAndCopy\",\"domains\":[\"example.org\"],\"fillersOff\":true,\"formatting\":true,\"id\":\"5E3C8B1A-6E0B-4B52-9D0E-0B7B6C1D2E3F\",\"language\":\"de\",\"name\":\"Gültig\",\"sttEngine\":\"standard\",\"vocabularySet\":[]}}"
+          ],
+          "winner": 1
+        },
+        {
+          "name": "empty name is invalid",
+          "changes": [
+            "{\"id\":\"5E3C8B1A-6E0B-4B52-9D0E-0B7B6C1D2E3F\",\"operation\":\"00000000-0000-4000-8000-000000000009\",\"revision\":2,\"profile\":{\"bundleIDs\":[],\"delivery\":\"pasteAndCopy\",\"domains\":[\"example.org\"],\"fillersOff\":true,\"formatting\":true,\"id\":\"5E3C8B1A-6E0B-4B52-9D0E-0B7B6C1D2E3F\",\"language\":\"de\",\"name\":\" \",\"sttEngine\":\"standard\",\"vocabularySet\":[]}}",
+            "{\"id\":\"5E3C8B1A-6E0B-4B52-9D0E-0B7B6C1D2E3F\",\"operation\":\"00000000-0000-4000-8000-000000000001\",\"revision\":1,\"profile\":{\"bundleIDs\":[],\"delivery\":\"pasteAndCopy\",\"domains\":[\"example.org\"],\"fillersOff\":true,\"formatting\":true,\"id\":\"5E3C8B1A-6E0B-4B52-9D0E-0B7B6C1D2E3F\",\"language\":\"de\",\"name\":\"Gültig\",\"sttEngine\":\"standard\",\"vocabularySet\":[]}}"
+          ],
+          "winner": 1
+        },
+        {
+          "name": "only invalid changes",
+          "changes": [
+            "{\"id\":\"5E3C8B1A-6E0B-4B52-9D0E-0B7B6C1D2E3F\",\"operation\":\"00000000-0000-4000-8000-000000000001\",\"revision\":0,\"profile\":{\"bundleIDs\":[],\"delivery\":\"pasteAndCopy\",\"domains\":[\"example.org\"],\"fillersOff\":true,\"formatting\":true,\"id\":\"5E3C8B1A-6E0B-4B52-9D0E-0B7B6C1D2E3F\",\"language\":\"de\",\"name\":\"Null\",\"sttEngine\":\"standard\",\"vocabularySet\":[]}}"
+          ],
+          "winner": null
+        }
+      ]
+    }
+  }
 }

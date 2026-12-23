@@ -3,7 +3,7 @@
 # baut das echte Release-Binary mit sherpa, startet den echten Dienst mit dem echten Parakeet-Modell und einem virtuellen
 # Mikrofon unter Xvfb (X11-Einfügen über xdotool in ein xterm) und prüft dann gegen einen echten Loopback-Empfänger
 # (HMAC unabhängig in Python), `tell history`, `tell ui` und die Budgets aus docs/performance-budgets.md.
-# Davor das Gate: Kern- und Windows-Tests und `cargo check` für x86_64-pc-windows-gnu.
+# Davor das Gate: Kern-, Linux- und Windows-Tests und `cargo check` für x86_64-pc-windows-gnu.
 #   bash crossplatform/linux/e2e-webhooks-ui-boat.sh
 # Ergebnis: $BOAT_OUT/e2e-webhooks-ui.json und e2e-webhooks-ui.log (Standard: crossplatform/linux/e2e-out).
 set -euo pipefail
@@ -29,6 +29,9 @@ rustc --version; uname -srm; echo "Kerne: $(nproc), RAM: $(awk '/MemTotal/ {prin
 step "Gate: tell-core-rs cargo test"
 (cd crossplatform/tell-core-rs && env -u DISPLAY -u WAYLAND_DISPLAY cargo test 2>&1 | tee "$out/test-core.log" | grep -E '^(test result|error|failures:)|FAILED|panicked') || true
 ! grep -qE 'FAILED|^error' "$out/test-core.log" || fail "tell-core-rs: Tests rot (siehe test-core.log)"
+step "Gate: tell-linux cargo test"
+(cd crossplatform/linux && env -u DISPLAY -u WAYLAND_DISPLAY cargo test --locked 2>&1 | tee "$out/test-linux.log" | grep -E '^(test result|error|failures:)|FAILED|panicked') || true
+! grep -qE 'FAILED|^error' "$out/test-linux.log" || fail "tell-linux: Tests rot (siehe test-linux.log)"
 step "Gate: tell-win cargo test"
 (cd crossplatform/windows && env -u DISPLAY -u WAYLAND_DISPLAY cargo test 2>&1 | tee "$out/test-win.log" | grep -E '^(test result|error|failures:)|FAILED|panicked') || true
 ! grep -qE 'FAILED|^error' "$out/test-win.log" || fail "tell-win: Tests rot (siehe test-win.log)"
@@ -41,7 +44,7 @@ desktop-file-validate crossplatform/linux/share/tell.desktop && echo "tell.deskt
 
 step "Release-Binary (sherpa)"
 export CARGO_TARGET_DIR=$HOME/tell-target
-(cd crossplatform/tell-core-rs && cargo build --release --locked --features sherpa 2>&1 | tail -n 3)
+(cd crossplatform/linux && cargo build --release --locked --features sherpa 2>&1 | tail -n 3)
 tell=$CARGO_TARGET_DIR/release/tell
 "$tell" --version; ls -l "$tell"
 

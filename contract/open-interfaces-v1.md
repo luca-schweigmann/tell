@@ -87,7 +87,7 @@ Windows schreibt `lifecycle` und die offenen `pending_notices` zusammen mit dem 
 Nach lokalem Import lesen `GET /v1/dictations`, `GET /v1/meetings` und die Tools `tell_search_dictations`,
 `tell_list_meetings` und `tell_search` über `POST /mcp` denselben Bestand. Konfigurierte Mac-Webhooks
 erhalten die freigegebenen Ereignisse. Der [Diktat-Tresor](tsb1.md#optionaler-diktat-tresor) nutzt das
-Relay. Der iPhone-Client sendet Diktate und importiert keinen Mac-Diktatverlauf.
+Relay. Der Mac nimmt darüber auch Diktate der Quelle `android` an. Der iPhone-Client sendet Diktate und importiert keinen Mac-Diktatverlauf.
 
 Nur neue, in der Tell-App begonnene und gespeicherte Standard-Diktate dürfen das iPhone verlassen.
 Bei Tastaturaufträgen lässt sich die Ziel-App nicht verlässlich nachweisen. Diese Aufträge und

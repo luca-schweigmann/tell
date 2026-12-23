@@ -49,6 +49,7 @@ Hochgeladen in obiger Reihenfolge mit `Cache-Control: no-cache`; alle fünf 0.1.
 (Mac Studio `~/Developer/agent-scratch/tell-linux-0.1.1-release/backup/`, Rückweg `upload.sh` daneben). Danach öffentlich
 geladen: `sha256sum -c` grün, beide Tarball-Pfade identisch, Signatur gültig, `release-check.sh --public` gegen 0.1.0 grün,
 und ein echtes öffentliches 0.1.0 holt per `tell update` 0.1.1 vom Live-Kanal.
+
 ## 0.2.0 veröffentlicht (18.12.2026)
 
 Gebaut aus `2e3eaa7bca53ad28a58b8780afb2750d217c85df` mit `release.sh --verify` (zwei Bauten bytegleich), geprüft mit
@@ -82,6 +83,40 @@ Ed25519-Signatur (`sign_update --verify` und `openssl` gegen `app/sparkle-public
 `manifest.json.sig` = `0YEZgLtLANWOVRZpICGz2qYEMy5UDW5AKdbZLODyTyF7HImgSWuLQPmv+qZNmFl6SCkdB6LmN7Y85SOGU1lPBg==` (SHA-256 `551bb8c613911a25ea4bcea3093f35c2ce4a97250a540564d2f514e40b2e59e3`).
 Live-Readback aller fünf Endpunkte mit `Cache-Control: no-cache` byteidentisch grün; 0.2.0-Backup für Rollback gesichert.
 
-## 0.2.2 in Vorbereitung
+## 0.2.2 veröffentlicht (20.12.2026)
 
-[Versionshinweise auf Deutsch und Englisch](../../docs/releases/windows-0.5.2-linux-0.2.2-staging.md) zur Diktatprobe und zum Abbruch mit Esc. Paket und Update-Manifest übernehmen die Version aus `tell --version`.
+Gebaut aus `cb95784f5cd641511103c5103fa67ef55c9c7e9e` mit `release.sh --verify` (zwei Bauten bytegleich laut `release.json`).
+Neu: erste Diktatprobe beim Einrichten, ab 30 Sekunden Diktat bricht Esc erst beim zweiten Druck ab (X11 und Hyprland).
+
+```
+d3c180807f66acf4bbe2001848bfb395767d700215cb4798e68096567df132e5  tell-linux-x86_64.tar.gz
+496f6cc336d6635b7b7a146598063bc44bbfd5ae23c1e011377fac5dd62dc772  Tell-linux-x86_64.AppImage
+5015e63cd1188215117ee9a6a9bc2a36cf02c6ad093ecfc4ff2e5eb4da017dc1  manifest.json
+```
+
+`manifest.json.sig` = `45EkhGUARFrdFZMriesdYPwhIcVXUhzAcDVlE7vx5mTi8jp0ezjWoI8k9jR5/Nglkg3CSifc1gMgygsO21WYCA==`.
+Am 22.12.2026 nachgeprüft: Signatur gültig gegen `app/sparkle-public-key.txt`, alle fünf öffentlichen Dateien byteidentisch
+mit dem GitHub-Release `v0.2.2`. Eintrag nachgetragen, ein Protokoll von `release-check.sh` liegt hier nicht vor.
+
+## 0.3.0 in Vorbereitung
+
+Tell Linux V2, Funktionsstand von Tell für Windows 0.6.0 und Mac 5.11.0. Clips gibt es unter Linux noch nicht.
+
+- **Diktat:** Unter X11 und Hyprland fügt Tell nur ein, wenn die Fenster-ID beim Start und beim Einfügen lesbar und noch
+  dieselbe ist (ist keine Fenster-ID lesbar, greift diese Prüfung nicht); sonst bleibt der Text im Verlauf und auf der
+  Rettungskarte. Sway, GNOME und KDE unter Wayland haben diese Prüfung noch nicht. Tastenmodi (antippen, halten,
+  automatisch), Inkognito, Diktierprofile je App, ausgeschlossene und geschützte Apps.
+- **Oberfläche (`tell ui`):** dieselbe wie unter Windows, mit Rettungskarte, Suche, Agents, MCP, Webhooks und Sperre für den
+  Agent-Zugriff.
+- **Geräte-Sync:** Ende-zu-Ende verschlüsselt über ein HTTPS-Relay, Schlüssel im Schlüsselbund (Secret Service). Ohne
+  Schlüsselbund liegt er in einer Datei nur für den Benutzer, und die Oberfläche sagt das. Der Abgleich läuft, solange
+  `tell ui` läuft.
+- **Meetings:** Mikrofon und Call-Ton als zwei getrennte Spuren über PipeWire. Die Aufnahme startet erst, wenn du bestätigst,
+  dass alle einverstanden sind (§ 201 StGB). „Nur Text“ hält den Ton im Arbeitsspeicher.
+
+Ablauf: Der Kandidat aus dem PR belegt nur, dass der Stand baut und läuft. Zeitstempel und damit die Summen hängen am Commit,
+deshalb nach dem Merge `release.sh --verify <Merge-Commit>` und `release-check.sh` neu laufen lassen und nur diese Dateien
+signieren. Summen, Commit und Signatur hier nach der Veröffentlichung eintragen.
+
+**Tag:** `v0.3.0` ist im öffentlichen Repo schon vergeben (Windows, 08.12.2026). Nicht verschieben oder überschreiben, für Linux
+braucht es einen anderen Namen, etwa `linux-v0.3.0`.

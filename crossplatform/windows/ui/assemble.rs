@@ -1,5 +1,5 @@
 // Zusammenbau der Oberfläche aus `ui/template.html` und den Modulen, eingebunden per `include!` in `windows/build.rs` und
-// `tell-core-rs/build.rs`. Jede Zeile `/*__ui:<Pfad>__*/` im Template wird durch den Inhalt von `ui/<Pfad>` ersetzt (ohne
+// `tell-desktop/build.rs`. Jede Zeile `/*__ui:<Pfad>__*/` im Template wird durch den Inhalt von `ui/<Pfad>` ersetzt (ohne
 // dessen letzten Zeilenumbruch). `ui/assemble.mjs` macht dasselbe für Node; `tests/ui_assemble.test.mjs` hält beide gleich.
 
 /// Setzt die Seite zusammen. Liefert sie und alle gelesenen Dateien (für `cargo:rerun-if-changed`).

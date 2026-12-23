@@ -4,6 +4,9 @@ Plattformübergreifender Kern von Tell für Linux (Wayland/Hyprland, X11) und Wi
 die Bibliothek `tell_core` und die Binärdatei `tell`. Die macOS-App und `TellCore/` (Swift) bleiben unberührt; dieses
 Crate ist der Rust-Port der Nachbearbeitung plus alles, was auf Linux/Windows plattformspezifisch ist.
 
+Die Binärdatei hier ist nur der Kern, ohne Fenster. Das ausgelieferte Linux-`tell` mit `tell ui` baut `../linux` aus diesem
+Kern und der gemeinsamen Oberfläche `../tell-desktop`.
+
 ## Module
 
 | Modul | Inhalt |

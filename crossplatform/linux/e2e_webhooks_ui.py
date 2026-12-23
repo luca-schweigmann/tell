@@ -410,8 +410,8 @@ def main():
         except urllib.error.HTTPError as e:
             return e.code, e.read()
 
-    s, body = http(f"/?token={token}")
-    check("tell ui: GET /?token=… = HTTP 200, HTML mit Token", s == 200 and body.startswith(b"<!doctype html") and token.encode() in body and b"__TELL_TOKEN__" not in body, f"{s}, {len(body)} Byte")
+    s, body = http(f"/session/{token}/")
+    check("tell ui: GET /session/…/ = HTTP 200, HTML mit Token", s == 200 and body.startswith(b"<!doctype html") and token.encode() in body and b"__TELL_TOKEN__" not in body, f"{s}, {len(body)} Byte")
     s, _ = http("/")
     check("tell ui: GET / ohne Token = HTTP 401", s == 401, s)
     s, _ = http("/api/status")
@@ -438,7 +438,7 @@ def main():
     shot = None
     if shutil.which("chromium") or shutil.which("chromium-browser") or shutil.which("google-chrome"):
         shot = OUT / "tell-ui.png"
-        subprocess.run([shutil.which("chromium") or shutil.which("chromium-browser") or shutil.which("google-chrome"), "--headless", "--no-sandbox", "--disable-gpu", f"--screenshot={shot}", "--window-size=1280,800", "--virtual-time-budget=4000", f"{base}/?token={token}"], capture_output=True, timeout=60)
+        subprocess.run([shutil.which("chromium") or shutil.which("chromium-browser") or shutil.which("google-chrome"), "--headless", "--no-sandbox", "--disable-gpu", f"--screenshot={shot}", "--window-size=1280,800", "--virtual-time-budget=4000", f"{base}/session/{token}/"], capture_output=True, timeout=60)
     RESULT["measure"]["ui_screenshot"] = str(shot) if shot and shot.exists() else None
     ui.terminate()
     try:

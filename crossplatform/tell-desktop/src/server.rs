@@ -29,6 +29,10 @@ impl RpcError {
     pub fn failed(message: impl Into<String>) -> Self {
         Self(500, message.into())
     }
+    /// Der Klick galt einer Rettungskarte, die nicht mehr die aktuelle ist. Die Antwort nennt die aktuelle ([`App::error_body`]).
+    pub fn card_changed() -> Self {
+        Self(409, "Diese Karte ist nicht mehr aktuell. Es wurde nichts verändert.".into())
+    }
 }
 type R<T> = Result<T, RpcError>;
 
@@ -51,8 +55,76 @@ pub struct Extensions {
     pub clips: Option<Arc<dyn Extension>>,
 }
 
+/// Was die Oberfläche auf dieser Plattform zeigen darf. `false`: der Bereich ist aus und sagt das auch, nie ein Schein-Erfolg.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct Capabilities {
+    pub meetings: bool,
+    pub clips: bool,
+    pub sync: bool,
+    pub mics: bool,
+    pub autostart: bool,
+    pub updates: bool,
+    pub feedback: bool,
+    pub pill: bool,
+}
+
+/// Feste Eigenschaften einer Plattform
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlatformInfo {
+    /// `platform` in `/api/status`
+    pub name: &'static str,
+    /// App-Version in Status und `/v1/health`
+    pub version: &'static str,
+    pub capabilities: Capabilities,
+    /// Die Oberfläche führt durch den Erststart. `false`: das macht ein anderer Weg (Linux: `tell setup`), sie gilt als erledigt.
+    pub onboarding: bool,
+    /// Den Stil zusätzlich in der Oberflächen-Datei ablegen (ältere Windows-Fassungen lasen ihn dort)
+    pub mirror_style: bool,
+}
+
+impl PlatformInfo {
+    pub const WINDOWS: Self = Self {
+        name: "windows",
+        version: crate::VERSION,
+        capabilities: Capabilities { meetings: true, clips: true, sync: true, mics: true, autostart: true, updates: true, feedback: true, pill: true },
+        onboarding: true,
+        mirror_style: true,
+    };
+}
+
 /// OS actions are injectable for headless tests. No clipboard or network access in tests.
 pub trait Platform: Send + Sync {
+    /// Name, Version und Fähigkeiten. Standard: Windows.
+    fn info(&self) -> PlatformInfo {
+        PlatformInfo::WINDOWS
+    }
+    /// Programm, das ein Agent-Client als `<programm> mcp` startet. Standard: diese EXE, bei Store-Paketen der Alias.
+    fn agent_exe(&self) -> PathBuf {
+        crate::mcp::launch_exe()
+    }
+    /// `tell` im Terminal: Ordner, eingerichtet?, im PATH? Standard: `tell.cmd` unter Windows.
+    fn cli_status(&self) -> Value {
+        crate::mcp::windows_cli_status()
+    }
+    /// `tell` im Terminal einrichten. Standard: `tell.cmd` schreiben und [`Platform::add_cli_to_path`] fragen.
+    fn install_cli(&self) -> RpcResult {
+        crate::mcp::install_windows_cli(&|dir| self.add_cli_to_path(dir))
+    }
+    /// Rettungskarte vor jeder Anzeige mit dem Prozess abgleichen, der zustellt. Standard: er ist derselbe und füllt sie selbst.
+    fn sync_rescue(&self, _: &crate::rescue::RescueStore) {}
+    /// Diese Rettungskarte soll weg (`×`). `Err`: der zustellende Prozess weiß es nicht, die Karte bleibt.
+    fn rescue_dismissed(&self, _: &crate::rescue::Rescue) -> R<()> {
+        Ok(())
+    }
+    /// „Letztes Diktat hier einfügen“, wenn ein anderer Prozess einfügt. `only`: genau diese Karte, sonst 409.
+    /// `None`: die Rettungskarte dieses Prozesses entscheidet.
+    fn insert_last(&self, _only: Option<&crate::rescue::Rescue>) -> Option<RpcResult> {
+        None
+    }
+    /// Mikrofon-Einstellungen des Systems öffnen
+    fn open_mic_settings(&self) -> R<()> {
+        self.open_url(MIC_SETTINGS_URL)
+    }
     /// Kann diese Plattform die Diktat-Taste global belegen? `Err`: Hinweis für die Oberfläche. Standard: Windows-Regel.
     fn check_hotkey(&self, chord: &tell_core::platform::Chord) -> Result<(), String> {
         match tell_core::platform::windows::chord_vks(chord) {
@@ -134,8 +206,20 @@ pub fn insert_last(
     via: InsertVia,
     insert: &dyn Fn(&str, Option<isize>) -> R<()>,
 ) -> RpcResult {
+    insert_card(rescue, recordings, via, None, insert)
+}
+
+/// Wie [`insert_last`]; mit `only` nur genau diese Karte, nie ersatzweise eine andere oder das neueste Diktat
+fn insert_card(
+    rescue: &crate::rescue::RescueStore,
+    recordings: &Path,
+    via: InsertVia,
+    only: Option<&str>,
+    insert: &dyn Fn(&str, Option<isize>) -> R<()>,
+) -> RpcResult {
     use crate::rescue::Begin;
-    match rescue.begin_insert(crate::rescue::now_ms()) {
+    match rescue.begin_insert_of(only, crate::rescue::now_ms()) {
+        Begin::Changed => Err(RpcError::card_changed()),
         Begin::Go(ticket, r) => {
             let target = match via {
                 InsertVia::HistoryButton => r.target,
@@ -273,13 +357,13 @@ const MAX_HEADER: usize = 16 * 1024;
 
 impl App {
     pub fn new(home: &Path, platform: Arc<dyn Platform>, extensions: Extensions) -> Self {
-        let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("tell.exe"));
+        let mcp_command = mcp_command_for(&platform.agent_exe());
         Self {
             home: home.to_path_buf(),
             paths: Paths::new(home),
             platform,
             extensions,
-            mcp_command: mcp_command_for(&exe),
+            mcp_command,
             model: None,
             ui_cache: Mutex::new(UiCache::default()),
             rescue: Arc::new(crate::rescue::RescueStore::new()),
@@ -293,8 +377,40 @@ impl App {
     pub fn rescue(&self) -> &Arc<crate::rescue::RescueStore> {
         &self.rescue
     }
-    pub fn insert_last(&self) -> RpcResult {
-        insert_last(&self.rescue, &self.paths.recordings(), InsertVia::HistoryButton, &|text, target| self.platform.insert_text(text, target))
+    /// Rettungskarte, wie die Oberfläche sie sieht (vorher mit dem zustellenden Prozess abgeglichen)
+    fn rescue_view(&self) -> Option<crate::rescue::RescueView> {
+        self.platform.sync_rescue(&self.rescue);
+        self.rescue.view(crate::rescue::now_ms())
+    }
+    /// Die angezeigte Karte, sofern sie noch die aktuelle ist; sonst 409
+    fn shown_card(&self, id: &str) -> R<crate::rescue::Rescue> {
+        self.rescue_view().filter(|v| v.card_id == id).map(|v| v.rescue).ok_or_else(RpcError::card_changed)
+    }
+    /// `×` auf der Karte `id`. Kommt vorher ein neueres Diktat an, bleibt dessen Karte stehen (409).
+    fn dismiss_rescue(&self, id: &str) -> RpcResult {
+        if self.rescue_view().is_none() {
+            return Ok(json!({"ok":true,"dismissed":false}));
+        }
+        self.platform.rescue_dismissed(&self.shown_card(id)?)?;
+        Ok(json!({"ok":true,"dismissed":self.rescue.dismiss_card(id)}))
+    }
+    /// Antwort auf einen Fehler. Bei 409 auf den Karten-Wegen mit der aktuellen Karte, damit die Oberfläche sie sofort zeigt.
+    fn error_body(&self, path: &str, e: &RpcError) -> Value {
+        let mut body = json!({"error": e.1});
+        if e.0 == 409 && matches!(path, "/api/rescue/dismiss" | "/api/rescue/copy" | "/api/history/last/insert") {
+            body["rescue"] = json!(self.rescue_view());
+        }
+        body
+    }
+    /// `only`: „Einfügen“ auf genau dieser Karte
+    pub fn insert_last(&self, only: Option<&str>) -> RpcResult {
+        let card = only.map(|id| self.shown_card(id)).transpose()?;
+        if let Some(result) = self.platform.insert_last(card.as_ref()) {
+            self.platform.sync_rescue(&self.rescue);
+            self.ui_cache.lock().unwrap_or_else(|e| e.into_inner()).invalidate_history();
+            return result;
+        }
+        insert_card(&self.rescue, &self.paths.recordings(), InsertVia::HistoryButton, only, &|text, target| self.platform.insert_text(text, target))
     }
     /// Hängt den Erststart-Download an: `/api/status` meldet `modelDownload`, dazu `POST /api/model/download` und `/cancel`
     pub fn with_model_setup(mut self, model: Arc<crate::model_setup::ModelSetup>) -> Self {
@@ -437,7 +553,7 @@ impl App {
             .unwrap_or_else(|| json!({}))
     }
     pub fn onboarding_done(&self) -> bool {
-        self.shell()["onboardingDone"].as_bool().unwrap_or(false)
+        !self.platform.info().onboarding || self.shell()["onboardingDone"].as_bool().unwrap_or(false)
     }
     fn configuration(&self) -> RpcResult {
         let c = Config::load(&self.paths.config());
@@ -501,7 +617,9 @@ impl App {
                 match k.as_str() {
                     "style" if v.as_str().is_some_and(|s| matches!(s, "auto" | "light" | "raw")) => {
                         let s = v.as_str().unwrap().to_string();
-                        shell[k] = v.clone();
+                        if self.platform.info().mirror_style {
+                            shell[k] = v.clone();
+                        }
                         updates.push(("style", s));
                     }
                     "onboardingDone" if v.is_boolean() => shell[k] = v.clone(),
@@ -575,19 +693,11 @@ impl App {
                 let (hotkey, mic) = self.cached_config_fields();
                 let mut status = self.platform.status();
                 status["ok"] = json!(true);
-                status["version"] = json!(crate::VERSION);
-                status["platform"] = json!("windows");
-                status["capabilities"] = json!({
-                    "platform": "windows",
-                    "meetings": true,
-                    "clips": true,
-                    "sync": true,
-                    "mics": true,
-                    "autostart": true,
-                    "updates": true,
-                    "feedback": true,
-                    "pill": true,
-                });
+                let info = self.platform.info();
+                status["version"] = json!(info.version);
+                status["platform"] = json!(info.name);
+                status["capabilities"] = json!(info.capabilities);
+                status["capabilities"]["platform"] = json!(info.name);
                 status["pending"] = json!(self.cached_pending_count(&store));
                 if let Some(page) = take_requested_page() {
                     status["openPage"] = json!(page);
@@ -640,16 +750,25 @@ impl App {
                     })
                     .cloned()
                     .collect();
-                Ok(json!({"ok":true,"items":items,"rescue":self.rescue.view(crate::rescue::now_ms())}))
+                let mut out = history_page(items, query)?;
+                out["rescue"] = json!(self.rescue_view());
+                Ok(out)
             }
-            ("GET", "/api/rescue") => Ok(json!({"ok":true,"rescue":self.rescue.view(crate::rescue::now_ms())})),
-            ("DELETE", "/api/rescue") => Ok(json!({"ok":true,"dismissed":self.rescue.dismiss()})),
+            ("GET", "/api/rescue") => Ok(json!({"ok":true,"rescue":self.rescue_view()})),
+            ("POST", "/api/rescue/dismiss") => self.dismiss_rescue(required(body, "id")?),
             ("POST", "/api/rescue/copy") => {
-                let text = self.rescue.text().ok_or_else(|| RpcError(404, "Keine Rettungskarte.".into()))?;
+                let card = self.rescue_view().ok_or_else(|| RpcError(404, "Keine Rettungskarte.".into()))?;
+                if !body["id"].is_null() && required(body, "id")? != card.card_id {
+                    return Err(RpcError::card_changed());
+                }
+                let text = card.rescue.text;
                 self.platform.copy(&text)?;
                 Ok(json!({"ok":true}))
             }
-            ("POST", "/api/history/last/insert") => self.insert_last(),
+            ("POST", "/api/history/last/insert") => {
+                let only = (!body["id"].is_null()).then(|| required(body, "id")).transpose()?;
+                self.insert_last(only)
+            }
             ("DELETE", "/api/history/learned") => {
                 // Mit `id` (`learnedUndo` aus der Korrektur) nur genau diesen Lern-Vorgang, sonst den letzten
                 let undone = match body["id"].as_str() {
@@ -826,7 +945,7 @@ impl App {
                 Ok(json!({"ok":true}))
             }
             ("POST", "/api/system/open-mic-settings") => {
-                self.platform.open_url(MIC_SETTINGS_URL)?;
+                self.platform.open_mic_settings()?;
                 Ok(json!({"ok":true}))
             }
             _ if path.starts_with("/api/history/") => {
@@ -951,6 +1070,31 @@ impl App {
         }?;
         Some((ext, path))
     }
+}
+/// Verlauf seitenweise, sobald die Anfrage `limit` oder `cursor` nennt; sonst alles wie bisher
+fn history_page(items: Vec<Value>, query: &str) -> RpcResult {
+    let param = |key: &str| url::form_urlencoded::parse(query.as_bytes()).find(|(k, _)| k == key).map(|(_, v)| v.into_owned());
+    let (limit, cursor) = (param("limit"), param("cursor").filter(|c| !c.is_empty()));
+    if limit.is_none() && cursor.is_none() {
+        return Ok(json!({"ok":true,"items":items}));
+    }
+    let limit = match limit {
+        Some(raw) => raw.parse::<usize>().ok().filter(|n| (1..=500).contains(n)).ok_or_else(|| RpcError::bad("Limit muss zwischen 1 und 500 liegen."))?,
+        None => 50,
+    };
+    // Zeiger ist die letzte gesehene Aufnahme (bleibt richtig, wenn oben neue Diktate dazukommen) oder eine Anzahl
+    let offset = match cursor {
+        None => 0,
+        Some(c) => match c.parse::<usize>() {
+            Ok(n) => n,
+            Err(_) => items.iter().position(|v| v["id"] == c.as_str()).map(|i| i + 1).ok_or_else(|| RpcError::bad("Unbekannter Zeiger."))?,
+        },
+    };
+    let total = items.len();
+    let page: Vec<Value> = items.into_iter().skip(offset).take(limit).collect();
+    let more = offset.saturating_add(page.len()) < total && !page.is_empty();
+    let next = page.last().filter(|_| more).map(|v| v["id"].clone());
+    Ok(json!({"ok":true,"items":page,"total":total,"hasMore":more,"nextCursor":next}))
 }
 fn required<'a>(v: &'a Value, k: &str) -> R<&'a str> {
     v[k].as_str()
@@ -1193,6 +1337,8 @@ struct Shared {
     /// Schreibende Anfragen an den Kern-Speicher (Einstellungen, Glossar, Snippets, Verlauf löschen) laufen nacheinander, damit
     /// zwei gleichzeitige Lese-ändern-schreiben-Vorgänge auf derselben Datei sich nie überschreiben. Lesende laufen nie darauf.
     write_gate: Mutex<()>,
+    /// Einmal-Link für den Browser ([`Server::one_time_url`]); ohne ausgestellten Link antwortet `/open/…` immer mit 401
+    bootstrap: crate::bootstrap::OneTimeLink,
 }
 
 /// `path` ist `root` selbst oder liegt darunter (`/api/sync` und `/api/sync/pair`, nicht `/api/syncfoo`)
@@ -1226,34 +1372,49 @@ fn needs_write_gate(method: &str, path: &str) -> bool {
 
 pub struct Server {
     pub url: String,
+    pub port: u16,
     /// Private bootstrap path for the owner window. Never expose it via agent routes.
     pub ui_path: String,
+    shared: Arc<Shared>,
 }
+
+/// Welchen Port der Server nimmt
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Port {
+    /// [`tell_core::cli::API_PORT`], ist er belegt, ein freier
+    Preferred,
+    /// Genau dieser (0: ein freier); ist er belegt, scheitert der Start
+    Exact(u16),
+}
+
 impl Server {
     /// Startet den Loopback-Server. Jede Verbindung läuft in einem eigenen kurzlebigen Thread, höchstens `MAX_CONNECTIONS`
     /// gleichzeitig: ein langsamer Aufruf (Mikrofon-Pegel, `<video>`-Range, Suche) hält nie `/api/status` oder den Verlauf auf.
     pub fn start(app: App) -> io::Result<Self> {
+        Self::start_on(app, Port::Preferred)
+    }
+    /// Wie [`Server::start`], mit Portwahl (`tell ui --port`)
+    pub fn start_on(app: App, port: Port) -> io::Result<Self> {
         // Fester Port für Agenten (`tell api`, 1-Klick-Verbinden); ist er belegt, ein freier. Die Portdatei nennt ihn.
-        let listener = TcpListener::bind(("127.0.0.1", tell_core::cli::API_PORT)).or_else(|_| TcpListener::bind(("127.0.0.1", 0)))?;
+        let listener = match port {
+            Port::Preferred => TcpListener::bind(("127.0.0.1", tell_core::cli::API_PORT)).or_else(|_| TcpListener::bind(("127.0.0.1", 0)))?,
+            Port::Exact(port) => TcpListener::bind(("127.0.0.1", port))?,
+        };
         let port = listener.local_addr()?.port();
         let _ = tell_core::fsutil::write_atomic(&app.home.join(tell_core::cli::API_PORT_FILE), format!("{port}\n").as_bytes());
         let authority = listener.local_addr()?.to_string();
         let url = format!("http://{authority}");
-        let mut random = [0u8; 32];
-        getrandom::fill(&mut random).map_err(io::Error::other)?;
-        let token = random
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>();
+        let token = crate::bootstrap::random_hex()?;
         let ui_path = format!("/session/{token}/");
-        let shared = Arc::new(Shared { app, authority, token, write_gate: Mutex::new(()) });
+        let shared = Arc::new(Shared { app, authority, token, write_gate: Mutex::new(()), bootstrap: Default::default() });
+        let serving = shared.clone();
         let slots = Slots::new(MAX_CONNECTIONS);
         std::thread::Builder::new()
             .name("tell-rpc".into())
             .spawn(move || {
                 for stream in listener.incoming().flatten() {
                     let slot = slots.acquire();
-                    let shared = shared.clone();
+                    let shared = serving.clone();
                     // Scheitert das Starten, wird der Verschluss samt Stream und Platz freigegeben; die Verbindung schließt.
                     let _ = std::thread::Builder::new().name("tell-rpc-conn".into()).spawn(move || {
                         let _slot = slot;
@@ -1261,7 +1422,28 @@ impl Server {
                     });
                 }
             })?;
-        Ok(Self { url, ui_path })
+        Ok(Self { url, port, ui_path, shared })
+    }
+    /// Sitzungs-Token des Fensters. Nie in Prozessargumente, Logs oder Agent-Routen.
+    pub fn token(&self) -> &str {
+        &self.shared.token
+    }
+    /// Adresse für einen fremden Browser-Starter (`xdg-open`): führt genau einmal, kurz und nur denselben Benutzer in die
+    /// Sitzung. Das Sitzungs-Token steht nicht darin, Prozessargumente kann schließlich jeder auf dem Rechner lesen.
+    pub fn one_time_url(&self) -> io::Result<String> {
+        let code = self.shared.bootstrap.issue(std::time::Instant::now())?;
+        Ok(format!("{}{}{code}", self.url, crate::bootstrap::ROUTE))
+    }
+}
+/// `GET /open/<code>`: Einmal-Link gegen die Sitzungsadresse tauschen
+fn redeem(stream: &mut TcpStream, shared: &Shared, code: &str) -> io::Result<()> {
+    use crate::bootstrap::{same_user, Redeem};
+    let owner = same_user(stream);
+    match shared.bootstrap.redeem(code, owner, std::time::Instant::now()) {
+        Redeem::Granted => {
+            write!(stream, "HTTP/1.1 303 See Other\r\nLocation: /session/{}/\r\nContent-Length: 0\r\nConnection: close\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\n\r\n", shared.token)
+        }
+        Redeem::Denied => error(stream, RpcError(401, "Dieser Link gilt nur einmal und nur kurz. Starte die Oberfläche neu oder nimm die Adresse aus dem Terminal.".into())),
     }
 }
 fn serve(mut stream: TcpStream, shared: &Shared) -> io::Result<()> {
@@ -1302,7 +1484,7 @@ fn serve(mut stream: TcpStream, shared: &Shared) -> io::Result<()> {
                     Ok(who) => who,
                     Err(e) => return error(&mut stream, e),
                 };
-                match crate::mcp::v1(&app.home, &who, &method, &path, &body) {
+                match crate::mcp::v1(&app.home, app.platform.info().version, &who, &method, &path, &body) {
                     Ok(v) => (200, Some(v)),
                     Err((code, message)) => return error(&mut stream, RpcError(code, message)),
                 }
@@ -1319,6 +1501,9 @@ fn serve(mut stream: TcpStream, shared: &Shared) -> io::Result<()> {
                 Some(v) => response(&mut stream, code, "application/json", &serde_json::to_vec(&v)?),
                 None => response(&mut stream, 202, "application/json", b""),
             }
+        }
+        Ok(Request { method, path, .. }) if method == "GET" && path.starts_with(crate::bootstrap::ROUTE) => {
+            redeem(&mut stream, shared, &path[crate::bootstrap::ROUTE.len()..])
         }
         Ok(Request { method, path, .. }) if method == "GET" && session_path_ok(&path, token) => {
             let raw_html = crate::INDEX_HTML;
@@ -1361,7 +1546,7 @@ fn serve(mut stream: TcpStream, shared: &Shared) -> io::Result<()> {
                         "application/json",
                         &serde_json::to_vec(&value)?,
                     ),
-                    Err(e) => error(&mut stream, e),
+                    Err(e) => response(&mut stream, e.0, "application/json", &serde_json::to_vec(&app.error_body(&path, &e))?),
                 }
             }
         }
@@ -1461,7 +1646,7 @@ fn read_request(
             return Err(RpcError::bad("Doppelter Header."));
         }
     }
-    let agent_path = path.starts_with("/v1/") || crate::mcp::is_mcp_path(path);
+    let agent_path = crate::mcp::is_v1_path(path) || crate::mcp::is_mcp_path(path);
     // Agenten dürfen auch `localhost:<port>` schreiben; das Tell-Fenster nutzt immer die IP
     let local_alias = authority.strip_prefix("127.0.0.1:").map(|port| format!("localhost:{port}"));
     let host_ok = h.get("host").is_some_and(|v| *v == authority || (agent_path && local_alias.as_deref() == Some(*v)));
@@ -2009,6 +2194,70 @@ mod tests {
         stream.read_to_string(&mut out).expect("RPC antwortet nicht innerhalb von 3 s");
         out
     }
+    /// Server mit ausgestelltem Einmal-Link und dessen Pfad. Was auf jeder Plattform gilt, ist hier schon geprüft.
+    fn server_with_link(tmp: &Path) -> (Server, String) {
+        let server = Server::start(App::new(tmp, Arc::new(Fake::default()), Extensions::default())).unwrap();
+        assert_denied(&server, "/open/geraten");
+        let link = server.one_time_url().unwrap();
+        assert!(!link.contains(server.token()), "der Link verrät das Sitzungs-Token nicht");
+        let path = link.strip_prefix(&server.url).unwrap().to_string();
+        assert!(http(&server, "", "POST", &path).starts_with("HTTP/1.1 4"), "nur GET löst ein");
+        (server, path)
+    }
+    fn assert_denied(server: &Server, path: &str) {
+        let answer = http(server, "", "GET", path);
+        assert!(answer.starts_with("HTTP/1.1 401") && !answer.contains(server.token()) && !answer.contains("Location:"), "{answer}");
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn one_time_link_opens_the_session_once_and_only_when_issued() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (server, path) = server_with_link(tmp.path());
+        let first = http(&server, "", "GET", &path);
+        assert!(first.starts_with("HTTP/1.1 303") && first.contains(&server.ui_path), "{first}");
+        assert_denied(&server, &path);
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_expired_one_time_link_is_denied() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (server, _) = server_with_link(tmp.path());
+        let long_ago = std::time::Instant::now().checked_sub(crate::bootstrap::LIFETIME).unwrap();
+        let code = server.shared.bootstrap.issue(long_ago).unwrap();
+        assert_denied(&server, &format!("{}{code}", crate::bootstrap::ROUTE));
+    }
+    /// Ohne `/proc/net/tcp` ist der Besitzer der Verbindung unbekannt: auch der richtige Link öffnet nichts
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn a_one_time_link_never_opens_the_session_outside_linux() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (server, path) = server_with_link(tmp.path());
+        assert_denied(&server, &path);
+        assert_denied(&server, &path);
+    }
+    #[test]
+    fn history_pages_cover_every_item_once_and_reject_bad_cursors() {
+        let items = |n: usize| (0..n).map(|i| json!({"id": format!("rec-{i}")})).collect::<Vec<_>>();
+        // Ohne Seitenangabe wie bisher: alles auf einmal, keine neuen Felder
+        assert_eq!(history_page(items(3), "").unwrap(), json!({"ok":true,"items":items(3)}));
+        for (n, limit) in [(0, 1), (1, 1), (5, 2), (6, 2), (7, 500)] {
+            let (mut seen, mut query) = (vec![], format!("limit={limit}"));
+            loop {
+                let page = history_page(items(n), &query).unwrap();
+                seen.extend(page["items"].as_array().unwrap().clone());
+                assert_eq!((page["total"].as_u64(), page["hasMore"].as_bool()), (Some(n as u64), Some(seen.len() < n)));
+                match page["nextCursor"].as_str() {
+                    Some(c) => query = format!("limit={limit}&cursor={c}"),
+                    None => break,
+                }
+            }
+            assert_eq!(seen, items(n));
+        }
+        assert_eq!(history_page(items(60), "cursor=5").unwrap()["items"].as_array().unwrap().len(), 50);
+        for bad in ["limit=0", "limit=501", "limit=x", "cursor=rec-fehlt"] {
+            assert_eq!(history_page(items(3), bad).unwrap_err().0, 400, "{bad}");
+        }
+    }
     #[test]
     fn slow_request_does_not_block_parallel_requests_status_history_and_range_streaming() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2359,7 +2608,9 @@ mod tests {
         assert_eq!(platform.inserted.lock().unwrap().last().cloned(), Some(("Gerettet".into(), Some(42))));
         assert!(app.route("GET", "/api/rescue", &Value::Null).unwrap()["rescue"].is_null(), "nach Einfügen weg");
         offer("rec-2");
-        assert_eq!(app.route("DELETE", "/api/rescue", &Value::Null).unwrap()["dismissed"], true);
+        let card = app.route("GET", "/api/rescue", &Value::Null).unwrap()["rescue"]["cardId"].clone();
+        assert_eq!(app.route("POST", "/api/rescue/dismiss", &Value::Null).unwrap_err().0, 400, "ohne Kennung bleibt die Karte");
+        assert_eq!(app.route("POST", "/api/rescue/dismiss", &json!({"id": card})).unwrap()["dismissed"], true);
         assert!(app.route("GET", "/api/rescue", &Value::Null).unwrap()["rescue"].is_null(), "nach × weg");
         // Löschen des Verlaufseintrags nimmt die Karte mit
         let store = RecordingStore::new(Paths::new(tmp.path()).recordings());
@@ -2475,6 +2726,37 @@ mod tests {
         insert_last(&rescue, tmp.path(), InsertVia::HistoryButton, &insert).unwrap();
         let hallo = |target| ("Hallo".to_string(), target);
         assert_eq!(*seen.lock().unwrap(), vec![hallo(None), hallo(None), hallo(Some(4242))]);
+    }
+
+    /// Karte A ist zu sehen, B kommt dazu, dann treffen Klicks auf A ein: 409 mit B in der Antwort, B bleibt, nichts wird eingefügt
+    #[test]
+    fn clicks_on_a_replaced_card_answer_409_with_the_current_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = App::new(tmp.path(), Arc::new(Fake::default()), Extensions::default());
+        let rescue = app.rescue().clone();
+        let offer = |at_ms: u64, text: &str| {
+            let cause = crate::rescue::RescueCause::NoTarget;
+            rescue.offer(crate::rescue::Rescue { id: String::new(), text: text.into(), cause, at_ms, target: None });
+            rescue.view(crate::rescue::now_ms()).unwrap().card_id
+        };
+        let a = offer(1, "A");
+        let b = offer(2, "B");
+        let server = Server::start(app).unwrap();
+        let token = token_of(&server);
+        let post = |path: &str, body: Value| {
+            let answer = http_with(&server, &token, "POST", path, "Content-Type: application/json\r\n", &body.to_string());
+            let (head, body) = answer.split_once("\r\n\r\n").unwrap();
+            (head.split(' ').nth(1).unwrap().to_string(), serde_json::from_str::<Value>(body).unwrap())
+        };
+        for path in ["/api/rescue/dismiss", "/api/history/last/insert"] {
+            let (code, body) = post(path, json!({"id": a}));
+            assert_eq!((code.as_str(), &body["rescue"]["text"], &body["rescue"]["cardId"]), ("409", &json!("B"), &json!(b)), "{path}: {body}");
+        }
+        assert_eq!(post("/api/rescue/copy", json!({"id": a})).0, "409");
+        assert_eq!(post("/api/rescue/dismiss", json!({})).0, "400", "ohne Kennung wird nichts verworfen");
+        assert_eq!(rescue.text().as_deref(), Some("B"));
+        assert_eq!(post("/api/rescue/dismiss", json!({"id": b})).1["dismissed"], true);
+        assert_eq!(post("/api/rescue/dismiss", json!({"id": b})).1["dismissed"], false, "Doppelklick ist kein Fehler");
     }
 
     /// Plattform, die hochgeladene Dateien annimmt (wie der Transkriptions-Job)

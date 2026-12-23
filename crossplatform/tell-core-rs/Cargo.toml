@@ -1,6 +1,6 @@
 [package]
 name = "tell-core"
-version = "0.2.2"
+version = "0.3.0"
 edition = "2021"
 description = "Plattformübergreifender Kern von Tell (Nachbearbeitung, Glossar/Snippets, SafeRecorder, Agent-CLI) für Linux und Windows"
 publish = false

@@ -2,7 +2,7 @@ use std::{env, fs, path::PathBuf};
 
 include!("../windows/ui/assemble.rs");
 
-// Dieselbe Oberfläche wie `windows/build.rs` und `tell-core-rs/build.rs`: `windows/ui/template.html` + Module → `OUT_DIR/index.html`
+// Dieselbe Oberfläche wie `windows/build.rs`, auch für `tell ui` unter Linux: `windows/ui/template.html` + Module → `OUT_DIR/index.html`
 fn main() {
     let manifest = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let ui = manifest.join("../windows/ui");

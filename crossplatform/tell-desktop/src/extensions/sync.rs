@@ -63,13 +63,29 @@ struct Shared {
     syncing: AtomicBool,
     io_lock: Mutex<()>,
     interval: Duration,
+    /// `None`: Versiegelung des Prozesses ([`sealer`])
+    sealer: Option<Arc<dyn Sealer>>,
 }
 
-/// Hält den Abgleich-Riegel (`syncing`) und gibt ihn beim Verlassen frei, auch wenn der Runner in Panik gerät
-struct Busy<'a>(&'a AtomicBool);
+/// Gibt die Sperre ausdrücklich frei: Ein gerade gestarteter Prozess erbt die Datei bis zu seinem `exec` und hielte sie sonst
+/// über das Schließen hinaus gesperrt.
+struct LockGuard(fs::File);
+impl Drop for LockGuard {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+/// Hält den Abgleich-Riegel (`syncing`) lokal und prozessübergreifend (`sync.lock`) und gibt beides beim Verlassen frei,
+/// auch wenn der Runner in Panik gerät.
+struct Busy<'a> {
+    flag: &'a AtomicBool,
+    _file: Option<LockGuard>,
+}
 impl Drop for Busy<'_> {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
+        self._file.take();
+        self.flag.store(false, Ordering::Release);
     }
 }
 
@@ -87,12 +103,23 @@ impl SyncExtension {
 
     /// Mit eigenem Takt für den Hintergrund-Sync. Der Thread endet, sobald die Erweiterung freigegeben ist.
     pub fn with_interval(home: &Path, runner: Arc<dyn SyncRunner>, interval: Duration) -> Self {
+        Self::start(home, runner, None, interval)
+    }
+
+    /// Eigene Versiegelung nur für die Kopplung. Linux: Tokens und Webhook-Secrets liest auch der Dienst, sie dürfen nicht am
+    /// Schlüsselbund der Sitzung hängen.
+    pub fn with_sealer(home: &Path, runner: Arc<dyn SyncRunner>, sealer: Arc<dyn Sealer>, interval: Duration) -> Self {
+        Self::start(home, runner, Some(sealer), interval)
+    }
+
+    fn start(home: &Path, runner: Arc<dyn SyncRunner>, sealer: Option<Arc<dyn Sealer>>, interval: Duration) -> Self {
         let shared = Arc::new(Shared {
             home: home.to_path_buf(),
             runner,
             syncing: AtomicBool::new(false),
             io_lock: Mutex::new(()),
             interval,
+            sealer,
         });
         let weak = Arc::downgrade(&shared);
         let stop = Arc::new(AtomicBool::new(false));
@@ -136,6 +163,10 @@ impl Shared {
         self.home.join("data/sync/pairing.json")
     }
 
+    fn sealer(&self) -> &dyn Sealer {
+        self.sealer.as_deref().unwrap_or_else(|| sealer())
+    }
+
     fn lock_io(&self) -> MutexGuard<'_, ()> {
         self.io_lock.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -148,7 +179,7 @@ impl Shared {
     /// Nur unter `io_lock`: Klartext wird hier versiegelt zurückgeschrieben und könnte sonst eine eben gelöschte Kopplung
     /// wieder anlegen oder eine neue überschreiben.
     fn load_locked(&self, _io: &MutexGuard<'_, ()>) -> Result<Option<StoredSync>, String> {
-        read_stored(sealer(), &self.pairing_path())
+        read_stored(self.sealer(), &self.pairing_path())
     }
 
     /// Neue Kopplung darf eine vorhandene nur ersetzen, wenn diese lesbar ist (sonst bewusst erst „Trennen“)
@@ -158,7 +189,7 @@ impl Shared {
 
     fn save_stored(&self, stored: &StoredSync) -> Result<(), RpcError> {
         let bytes = serde_json::to_vec_pretty(stored).map_err(|e| RpcError::failed(e.to_string()))?;
-        write_secret(sealer(), &self.pairing_path(), &bytes).map_err(|e| RpcError::failed(e.to_string()))
+        write_secret(self.sealer(), &self.pairing_path(), &bytes).map_err(|e| RpcError::failed(e.to_string()))
     }
 
     fn update_stored(&self, f: impl FnOnce(&mut StoredSync)) {
@@ -167,6 +198,17 @@ impl Shared {
             f(&mut stored);
             let _ = self.save_stored(&stored);
         }
+    }
+
+    fn update_stored_checked(&self, f: impl FnOnce(&mut StoredSync)) -> Result<(), RpcError> {
+        let io = self.lock_io();
+        let mut stored = match self.load_locked(&io) {
+            Ok(Some(stored)) => stored,
+            Ok(None) => return Err(RpcError::bad("Geräte-Sync ist nicht eingerichtet.")),
+            Err(e) => return Err(RpcError(409, format!("{e} {UNREADABLE_HINT}"))),
+        };
+        f(&mut stored);
+        self.save_stored(&stored)
     }
 
     fn stored_pairing(&self) -> Result<(StoredSync, SyncPairing), RpcError> {
@@ -232,14 +274,18 @@ impl Shared {
         }))
     }
 
-    /// Abgleich-Riegel nehmen; `None`, wenn schon ein Abgleich oder eine exklusive Relay-Arbeit läuft
+    /// Abgleich-Riegel nehmen (im Prozess und über `sync.lock` profilweit); `None`, wenn schon ein Abgleich oder eine
+    /// exklusive Relay-Arbeit läuft (auch in einem zweiten `tell ui`-Fenster).
     fn begin(&self) -> Option<Busy<'_>> {
-        (!self.syncing.swap(true, Ordering::AcqRel)).then(|| Busy(&self.syncing))
-    }
-
-    fn run_sync(&self, pairing: &SyncPairing) -> Result<SyncReport, String> {
-        let Some(_busy) = self.begin() else { return Err("Abgleich läuft bereits.".into()) };
-        self.sync_held(pairing)
+        if self.syncing.swap(true, Ordering::AcqRel) {
+            return None;
+        }
+        let mut guard = Busy { flag: &self.syncing, _file: None };
+        let _ = fs::create_dir_all(&self.home);
+        let file = fs::File::options().create(true).truncate(false).write(true).open(self.home.join("sync.lock")).ok()?;
+        file.try_lock().ok()?;
+        guard._file = Some(LockGuard(file));
+        Some(guard)
     }
 
     /// Abgleich, während der Aufrufer den Riegel hält; Ergebnis landet in der Kopplung
@@ -257,11 +303,12 @@ impl Shared {
     }
 
     fn background_round(&self) {
+        let Some(_busy) = self.begin() else { return };
         let Some(stored) = self.load_stored().ok().flatten().filter(|s| s.background) else {
             return;
         };
         if let Ok(pairing) = SyncPairing::from_uri(&stored.uri) {
-            let _ = self.run_sync(&pairing);
+            let _ = self.sync_held(&pairing);
         }
     }
 
@@ -383,8 +430,10 @@ impl Extension for SyncExtension {
                 s.status_json()
             }
             ("POST", "/api/sync/now") => {
-                let (_, pairing) = s.stored_pairing()?;
-                let report = s.run_sync(&pairing).map_err(|e| RpcError(503, e))?;
+                let report = s.exclusive(|| {
+                    let (_, pairing) = s.stored_pairing()?;
+                    s.sync_held(&pairing).map_err(|e| RpcError(503, e))
+                })?;
                 Ok(json!({
                     "ok": true,
                     "uploaded": report.uploaded,
@@ -393,8 +442,7 @@ impl Extension for SyncExtension {
             }
             ("POST", "/api/sync/background") => {
                 let on = body["enabled"].as_bool().ok_or_else(|| RpcError::bad("enabled (true/false) fehlt."))?;
-                s.stored_pairing()?;
-                s.update_stored(|stored| stored.background = on);
+                s.exclusive(|| s.update_stored_checked(|stored| stored.background = on))?;
                 s.status_json()
             }
             // Neuer Schlüssel: alter Tresor wird geleert, dieses Gerät lädt alles neu hoch, andere Geräte koppeln mit
@@ -501,6 +549,21 @@ mod tests {
         assert!(!ext.shared.syncing.load(Ordering::Acquire), "Riegel blieb nach der Panik gesetzt");
         assert_eq!(ext.handle("GET", "/api/sync", &Value::Null).unwrap()["phase"], "idle");
         assert_eq!(ext.handle("POST", "/api/sync/now", &Value::Null).unwrap()["ok"], true);
+    }
+
+    /// Die Kopie teilt sich die Sperre mit dem Original, genau wie ein Kindprozess zwischen `fork` und `exec`
+    #[cfg(unix)]
+    #[test]
+    fn the_lock_is_free_at_once_even_if_a_forked_child_still_has_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let ext = SyncExtension::new(dir.path(), Arc::new(Offline));
+        let mut inherited = vec![];
+        for round in 0..10 {
+            let busy = ext.shared.begin().unwrap_or_else(|| panic!("Runde {round}: Sperre hängt am Kindprozess"));
+            inherited.push(busy._file.as_ref().unwrap().0.try_clone().unwrap());
+            let other = fs::File::open(dir.path().join("sync.lock")).unwrap();
+            assert!(other.try_lock().is_err(), "Runde {round}: während des Abgleichs nicht gesperrt");
+        }
     }
 
     #[test]
@@ -712,5 +775,74 @@ mod tests {
         assert!(ext.handle("POST", "/api/sync/disable", &Value::Null).is_ok());
         assert!(!path.exists());
         assert_eq!(ext.handle("GET", "/api/sync", &Value::Null).unwrap()["phase"], "off");
+    }
+
+    struct Counted(std::sync::atomic::AtomicUsize);
+    impl SyncRunner for Counted {
+        fn run_once(&self, _: &Path, _: &SyncPairing) -> Result<SyncReport, String> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(SyncReport::default())
+        }
+    }
+
+    #[test]
+    fn sync_never_runs_with_a_pairing_that_was_disabled_while_waiting_for_the_lock() {
+        test_sealer();
+        let dir = tempfile::tempdir().unwrap();
+        let runner = Arc::new(Counted(std::sync::atomic::AtomicUsize::new(0)));
+        let ext = SyncExtension::with_interval(dir.path(), runner.clone(), Duration::from_secs(3600));
+        ext.handle("POST", "/api/sync/create", &Value::Null).unwrap();
+        let before = runner.0.load(Ordering::SeqCst);
+        let busy = ext.shared.begin().unwrap();
+        assert_eq!(ext.handle("POST", "/api/sync/now", &Value::Null).unwrap_err().0, 409);
+        ext.shared.background_round();
+        assert_eq!(runner.0.load(Ordering::SeqCst), before, "Abgleich lief trotz Riegel");
+        drop(busy);
+        assert_eq!(ext.handle("POST", "/api/sync/disable", &Value::Null).unwrap()["removed"], true);
+        assert_eq!(ext.handle("POST", "/api/sync/now", &Value::Null).unwrap_err().0, 400);
+        ext.shared.background_round();
+        assert_eq!(runner.0.load(Ordering::SeqCst), before, "Abgleich lief nach dem Trennen");
+    }
+
+    #[test]
+    fn two_instances_on_the_same_home_serialize_sync_and_disable() {
+        test_sealer();
+        let dir = tempfile::tempdir().unwrap();
+        let runner_a = Arc::new(Counted(std::sync::atomic::AtomicUsize::new(0)));
+        let runner_b = Arc::new(Counted(std::sync::atomic::AtomicUsize::new(0)));
+        let ext_a = SyncExtension::with_interval(dir.path(), runner_a.clone(), Duration::from_secs(3600));
+        let ext_b = SyncExtension::with_interval(dir.path(), runner_b.clone(), Duration::from_secs(3600));
+        ext_a.handle("POST", "/api/sync/create", &Value::Null).unwrap();
+        let calls_a = runner_a.0.load(Ordering::SeqCst);
+        let calls_b = runner_b.0.load(Ordering::SeqCst);
+
+        // Solange Instanz A den Profil-Riegel hält, darf Instanz B weder trennen noch abgleichen noch umstellen
+        let busy = ext_a.shared.begin().unwrap();
+        assert_eq!(ext_b.handle("POST", "/api/sync/disable", &Value::Null).unwrap_err().0, 409);
+        assert_eq!(ext_b.handle("POST", "/api/sync/now", &Value::Null).unwrap_err().0, 409);
+        assert_eq!(ext_b.handle("POST", "/api/sync/background", &json!({"enabled": false})).unwrap_err().0, 409);
+        ext_b.shared.background_round();
+        assert_eq!(runner_b.0.load(Ordering::SeqCst), calls_b);
+        drop(busy);
+
+        // Nach dem Trennen in Instanz B darf Instanz A weder manuell noch im Hintergrund noch per Umstellen neu schreiben
+        assert_eq!(ext_b.handle("POST", "/api/sync/disable", &Value::Null).unwrap()["removed"], true);
+        assert_eq!(ext_a.handle("POST", "/api/sync/now", &Value::Null).unwrap_err().0, 400);
+        assert_eq!(ext_a.handle("POST", "/api/sync/background", &json!({"enabled": false})).unwrap_err().0, 400);
+        assert!(!dir.path().join(PAIRING).exists(), "gelöschte Kopplung wurde zurückgeschrieben");
+        ext_a.shared.background_round();
+        assert_eq!(runner_a.0.load(Ordering::SeqCst), calls_a);
+    }
+
+    #[test]
+    fn toggling_background_fails_loudly_when_saving_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, plain) = legacy_pairing(dir.path());
+        // `legacy_pairing` hat `background: false`; `CannotSeal` kann es lesen, aber nicht speichern
+        let ext = SyncExtension::with_sealer(dir.path(), Arc::new(Offline), Arc::new(CannotSeal), Duration::from_secs(3600));
+        let err = ext.handle("POST", "/api/sync/background", &json!({"enabled": true})).unwrap_err();
+        assert_eq!(err.0, 500, "Speicherfehler still verschluckt: {err:?}");
+        assert_eq!(fs::read(&path).unwrap(), plain);
+        assert_eq!(ext.handle("GET", "/api/sync", &Value::Null).unwrap()["background"], false);
     }
 }

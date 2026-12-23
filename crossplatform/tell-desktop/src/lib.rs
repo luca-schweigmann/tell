@@ -4,7 +4,7 @@
 //! Die Plattform hängt sich über Traits ein: [`server::Platform`] (Aktionen des Betriebssystems), [`insert::InsertOs`]
 //! (Einfügen), [`extensions::MeetingLauncher`], [`extensions::ClipRuntime`] und [`extensions::SyncRunner`] sowie
 //! [`calls::CallDetector`] (Call-Hinweis). Geheimnisse versiegelt der `Sealer`, den die Plattform beim Start mit
-//! `tell_core::connections::install_sealer` einsetzt. Windows: `crossplatform/windows`.
+//! `tell_core::connections::install_sealer` einsetzt. Windows: `crossplatform/windows`, Linux: `crossplatform/linux`.
 
 /// App-Version in Status, `/v1/health` und User-Agent
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -14,6 +14,7 @@ pub const INDEX_HTML: &str = include_str!(concat!(env!("OUT_DIR"), "/index.html"
 
 pub mod app_icons;
 pub mod appshot;
+pub mod bootstrap;
 pub mod calls;
 pub mod clip_share;
 pub mod clip_studio;

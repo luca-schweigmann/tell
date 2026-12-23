@@ -123,7 +123,7 @@ struct MobileBridgeTests {
                 let eligible = action == .standard && !before.locked
                 let text = eligible ? "MobileText\(index)X" : "SECRET\(index)"
                 if let item = SyncDictation(id: UUID(), text: text, createdAt: Date().timeIntervalSince1970,
-                                             sourceDevice: .iPhone, context: context) {
+                                             sourceDevice: index.isMultiple(of: 2) ? .iPhone : .android, context: context) {
                     if eligible { dictations.withLock { $0[item.id.uuidString] = item } }
                     try lane.enqueue(item)
                     if let permit = WebhookPermit.dictation(item, access: .init(dictations: true)) {
@@ -291,6 +291,38 @@ struct MobileBridgeTests {
         try f.corrupt(.mcpAccess)
         for row in history.search() { try bridge.enqueue(row) }
         #expect(try lane.pending.list().isEmpty)
+    }
+
+    /// Written as raw JSON like a foreign client would, so the test does not depend on the enum it checks.
+    @Test func androidDictationReachesHistoryOnceAndUnknownSourceWaits() async throws {
+        let f = try APIFixture()
+        defer { try? FileManager.default.removeItem(at: f.home) }
+        let key = SyncKey.random()
+        let store = TellSyncStore(dir: f.home.appendingPathComponent("sync"), device: "Mac")
+        try store.enable(key: key)
+        try f.privacy.update { $0.syncDictations = true }
+        let bridge = AgentDictationBridge(home: f.home, store: store, key: key, incognito: { false })
+        let relay = FolderTransport(dir: f.home.appendingPathComponent("relay"))
+        func upload(_ source: String, _ text: String) throws {
+            let id = UUID().uuidString
+            let payload = try JSONSerialization.data(withJSONObject: ["id": id, "text": text, "createdAt": 100, "sourceDevice": source])
+            let record = SyncRecord(key: .init(kind: .dictation, id: id), version: .init(counter: 1, device: source), payload: payload, op: id)
+            try relay.upload(SyncEngine.randomName(), SyncEnvelope.seal(ChangeBundle(id: id, device: source, records: [record]), key: key.dictationKey))
+        }
+        for source in ["android", "iPhone", "mac", "watch"] { try upload(source, "Text von \(source)") }
+        let rows = OSAllocatedUnfairLock(initialState: [DictationHistory.Row]())
+        for _ in 0..<2 {
+            try await bridge.transfer(via: relay, push: false, cursor: f.home.appendingPathComponent("cursor")) { row in
+                rows.withLock { $0.append(row) }
+            }
+        }
+        #expect(rows.withLock { Set($0.map { "\($0.app ?? ""): \($0.text ?? "")" }) } == ["android: Text von android", "iPhone: Text von iPhone"])
+        #expect(rows.withLock { $0.count } == 2)
+        let history = DictationHistory(url: f.home.appendingPathComponent("data/history.db"))
+        #expect(history.search("Text von android").map(\.ts) == [100])
+        let auth = try f.api.tokens.create(Set(APIScope.allCases))
+        let response = try await f.send("/v1/dictations", auth)
+        #expect(String(decoding: response.body, as: UTF8.self).contains("Text von android"))
     }
 
     @Test func pullPastPermanentErrors() async throws {

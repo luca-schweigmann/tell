@@ -70,6 +70,13 @@ pub struct Rescue {
     pub target: Option<isize>,
 }
 
+impl Rescue {
+    /// Eindeutiger Name dieser Karte. Die Aufnahme-ID allein genügt nicht: bei Inkognito ist sie leer.
+    pub fn card_id(&self) -> String {
+        format!("{}-{}", self.at_ms, self.id)
+    }
+}
+
 /// Ausweis eines laufenden Einfügens; nur das jüngste darf es abschließen
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Ticket(u64);
@@ -81,10 +88,21 @@ enum State {
     Inserting { rescue: Rescue, ticket: Ticket, since_ms: u64 },
 }
 
+impl State {
+    fn card(&self) -> Option<&Rescue> {
+        match self {
+            State::Empty => None,
+            State::Holding(r) | State::Inserting { rescue: r, .. } => Some(r),
+        }
+    }
+}
+
 /// Was die Oberfläche sieht
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RescueView {
+    /// [`Rescue::card_id`]: „×“ und „Einfügen“ schicken ihn zurück, damit sie nie eine andere Karte treffen
+    pub card_id: String,
     #[serde(flatten)]
     pub rescue: Rescue,
     pub detail: &'static str,
@@ -100,6 +118,8 @@ pub enum Begin {
     Busy,
     /// Keine Karte
     Empty,
+    /// Verlangt war eine andere Karte als die aktuelle
+    Changed,
 }
 
 #[derive(Debug)]
@@ -136,8 +156,8 @@ impl RescueStore {
         self.tick(now_ms);
         self.with(|s, _| match s {
             State::Empty => None,
-            State::Holding(r) => Some(RescueView { detail: r.cause.detail(), rescue: r.clone(), inserting: false }),
-            State::Inserting { rescue, .. } => Some(RescueView { detail: rescue.cause.detail(), rescue: rescue.clone(), inserting: true }),
+            State::Holding(r) => Some(RescueView { card_id: r.card_id(), detail: r.cause.detail(), rescue: r.clone(), inserting: false }),
+            State::Inserting { rescue, .. } => Some(RescueView { card_id: rescue.card_id(), detail: rescue.cause.detail(), rescue: rescue.clone(), inserting: true }),
         })
     }
 
@@ -150,8 +170,17 @@ impl RescueStore {
     }
 
     pub fn begin_insert(&self, now_ms: u64) -> Begin {
+        self.begin_insert_of(None, now_ms)
+    }
+
+    /// Wie `begin_insert`; mit `only` ([`Rescue::card_id`]) startet nur genau diese Karte
+    pub fn begin_insert_of(&self, only: Option<&str>, now_ms: u64) -> Begin {
         self.tick(now_ms);
         self.with(|s, next| match std::mem::replace(s, State::Empty) {
+            other if only.is_some_and(|id| other.card().map(Rescue::card_id).as_deref() != Some(id)) => {
+                *s = other;
+                Begin::Changed
+            }
             State::Empty => Begin::Empty,
             busy @ State::Inserting { .. } => {
                 *s = busy;
@@ -180,6 +209,17 @@ impl RescueStore {
     /// „×“: Karte weg, egal in welchem Zustand. true = es gab eine.
     pub fn dismiss(&self) -> bool {
         self.with(|s, _| !matches!(std::mem::replace(s, State::Empty), State::Empty))
+    }
+
+    /// „×“ auf genau dieser Karte; eine inzwischen neuere bleibt. true = sie war noch da.
+    pub fn dismiss_card(&self, card_id: &str) -> bool {
+        self.with(|s, _| {
+            let hit = s.card().is_some_and(|r| r.card_id() == card_id);
+            if hit {
+                *s = State::Empty;
+            }
+            hit
+        })
     }
 
     /// Die Aufnahme wurde aus dem Verlauf gelöscht: ihre Karte verschwindet mit
@@ -226,6 +266,25 @@ mod tests {
 
     fn r(text: &str) -> Rescue {
         Rescue { id: "rec-1".into(), text: text.into(), cause: RescueCause::NoTarget, at_ms: 1, target: None }
+    }
+
+    /// Zwei Inkognito-Karten: beide ohne Aufnahme-ID, sogar mit gleichem Text
+    #[test]
+    fn a_click_on_an_old_card_never_touches_the_newer_one() {
+        let s = RescueStore::new();
+        let card = |at_ms| Rescue { id: String::new(), at_ms, ..r("Hallo") };
+        s.offer(card(1));
+        let old = s.view(1).unwrap().card_id;
+        s.offer(card(2));
+        let new = s.view(2).unwrap().card_id;
+        assert_ne!(old, new);
+        assert!(!s.dismiss_card(&old));
+        assert_eq!(s.begin_insert_of(Some(&old), 2), Begin::Changed);
+        assert_eq!(s.view(2).map(|v| (v.card_id, v.inserting)), Some((new.clone(), false)));
+        assert!(matches!(s.begin_insert_of(Some(&new), 2), Begin::Go(..)));
+        assert!(!s.dismiss_card(&old), "auch nicht während des Einfügens");
+        assert!(s.dismiss_card(&new) && s.view(2).is_none());
+        assert_eq!(s.begin_insert_of(Some(&new), 2), Begin::Changed, "verschwunden ist nicht dasselbe wie nie da");
     }
 
     #[test]

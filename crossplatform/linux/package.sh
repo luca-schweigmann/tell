@@ -10,14 +10,13 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 dry=${1:-}
-crate=../tell-core-rs
-target=${CARGO_TARGET_DIR:-$crate/target}
+target=${CARGO_TARGET_DIR:-target}
 export TZ=UTC
 export SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH:-$(git log -1 --format=%ct 2>/dev/null || date +%s)}
 
 [ "$(uname -sm)" = "Linux x86_64" ] || { echo "package.sh läuft nur auf Linux x86_64" >&2; exit 1; }
 ./check-model-pin.sh  # Modell von fester Revision mit voller Prüfsumme, sonst scheitert jede Neuinstallation
-cargo build --release --locked --features sherpa --manifest-path "$crate/Cargo.toml"
+cargo build --release --locked --features sherpa
 version=$("$target/release/tell" --version | cut -d' ' -f2)
 
 rm -rf dist

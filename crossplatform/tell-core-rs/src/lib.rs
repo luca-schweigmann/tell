@@ -30,8 +30,6 @@ pub mod sync {
 pub mod term_snapper;
 pub mod text_kit;
 #[cfg(unix)]
-pub mod ui_server;
-#[cfg(unix)]
 pub mod updater;
 pub mod wav;
 pub mod webhooks;

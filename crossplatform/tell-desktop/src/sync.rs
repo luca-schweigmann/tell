@@ -1508,6 +1508,43 @@ mod tests {
             assert!(SyncEnvelope::open_payload(&bad, &key).is_err());
         }
     }
+    /// Windows reads neither vault. Keys and envelope must match, and nothing from them may pass as main-vault data.
+    #[test]
+    fn dictation_and_profile_vaults_stay_separate() {
+        let v: Value =
+            serde_json::from_str(include_str!("../../../contract/tsb1-vectors.json")).unwrap();
+        for name in ["dictations", "profiles"] {
+            let vault = &v["vaults"][name];
+            let s = |k: &str| vault[k].as_str().unwrap().to_owned();
+            let main = SyncKey::from_root(decode_hex(&s("paired_root")).try_into().unwrap());
+            let root = main.derive::<16>(&s("info"));
+            assert_eq!(hex(&root), s("root"));
+            let key = SyncKey::from_root(root);
+            assert_eq!(key.vault_id(), s("vault_id"));
+            let payload = s("payload");
+            let blob = SyncEnvelope::seal_with(
+                payload.as_bytes(),
+                &key,
+                decode_hex(&s("blob_id")).try_into().unwrap(),
+                decode_hex(&s("nonce")).try_into().unwrap(),
+            )
+            .unwrap();
+            assert_eq!(blob, decode_hex(&s("blob")));
+            assert_eq!(
+                SyncEnvelope::open_payload(&blob, &key).unwrap(),
+                payload.as_bytes()
+            );
+            assert!(SyncEnvelope::open_payload(&blob, &main).is_err());
+            let misplaced = SyncEnvelope::seal_payload(payload.as_bytes(), &main).unwrap();
+            assert!(SyncEnvelope::open(&misplaced, &main).is_err(), "{name}");
+        }
+        for case in v["vaults"]["dictations"]["cases"].as_array().unwrap() {
+            let main = SyncKey::from_root([7; 16]);
+            let bundle = case["bundle"].as_str().unwrap();
+            let blob = SyncEnvelope::seal_payload(bundle.as_bytes(), &main).unwrap();
+            assert!(SyncEnvelope::open(&blob, &main).is_err(), "{}", case["name"]);
+        }
+    }
     #[test]
     fn pairing_custom_relay_and_qr() {
         let p = SyncPairing::new(

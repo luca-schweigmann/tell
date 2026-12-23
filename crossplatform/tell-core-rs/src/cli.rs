@@ -24,7 +24,8 @@ use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
 use std::path::Path;
 use std::sync::Arc;
 
-const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Fassung des Kerns, unter Linux zugleich die der App (`tell --version`, Updates)
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 // MARK: Umgebung
 
@@ -105,6 +106,28 @@ impl Probe for SystemProbe {
     }
 }
 
+/// Was über dem Kern liegt: der App-Server `tell-desktop`. Der Kern kennt ihn nicht (sonst hinge er im Kreis von ihm ab), die
+/// Linux-Binärdatei (`crossplatform/linux`) hängt ihn hier ein.
+#[cfg(unix)]
+pub trait Desktop: Send + Sync {
+    /// App-Server auf 127.0.0.1 starten; er läuft im Hintergrund bis zum Ende des Prozesses. `port`: `None` nimmt
+    /// [`API_PORT`] oder, wenn er belegt ist, einen freien; `Some(0)` einen freien; sonst genau diesen.
+    fn start_ui(&self, ctx: &Ctx, port: Option<u16>) -> io::Result<RunningUi>;
+    /// Eine MCP-Anfrage des App-Servers beantworten (stdio, ohne Token). Seine Werkzeuge ergänzen die des Kerns.
+    fn mcp(&self, home: &Path, request: &Value) -> Option<Value>;
+}
+
+/// Laufender App-Server
+#[cfg(unix)]
+pub struct RunningUi {
+    /// Sitzungsadresse mit Token: nur für das eigene Terminal, nie in Prozessargumente
+    pub url: String,
+    pub port: u16,
+    pub token: String,
+    /// Adresse für `xdg-open`, ohne Sitzungs-Token
+    pub one_time_url: Box<dyn Fn() -> io::Result<String>>,
+}
+
 pub struct Ctx {
     pub env: Box<dyn Fn(&str) -> Option<String> + Send + Sync>,
     pub os: String,
@@ -115,6 +138,9 @@ pub struct Ctx {
     pub tell_exe: String,
     /// Ordner mit mitgelieferten Dateien neben der Binärdatei (Windows: der Ordner von `tell.exe` mit `models/<modell>`)
     pub bundle_dir: Option<std::path::PathBuf>,
+    /// Oberfläche und weitere MCP-Werkzeuge (`None`: der Kern allein bringt keine mit)
+    #[cfg(unix)]
+    pub desktop: Option<Arc<dyn Desktop>>,
 }
 
 impl Ctx {
@@ -127,6 +153,8 @@ impl Ctx {
             probe: Box::new(SystemProbe),
             tell_exe: std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_else(|_| "tell".into()),
             bundle_dir: None,
+            #[cfg(unix)]
+            desktop: None,
         }
     }
 
@@ -267,12 +295,12 @@ enum Cmd {
         #[command(subcommand)]
         action: WebhookCmd,
     },
-    /// Tell-Oberfläche (Status, Verlauf, Wörterbuch, Snippets, Einstellungen) im Browser öffnen: lokaler Server auf 127.0.0.1
+    /// Tell-Oberfläche im Browser öffnen (dieselbe wie Tell für Windows) samt REST und MCP für Agenten: lokaler Server auf 127.0.0.1
     #[cfg(unix)]
     Ui {
-        /// Port auf 127.0.0.1 (0 = frei wählen)
-        #[arg(long, default_value_t = 0)]
-        port: u16,
+        /// Port auf 127.0.0.1 (0 = frei wählen; ohne Angabe 47731, ist er belegt, ein freier)
+        #[arg(long)]
+        port: Option<u16>,
         /// Nur die Adresse ausgeben, keinen Browser öffnen
         #[arg(long)]
         no_open: bool,
@@ -1108,7 +1136,7 @@ fn mcp_config(ctx: &Ctx, out: &mut Out) {
     let cli = json!(["tell status --json", "tell doctor --json", "tell transcribe <wav> --json",
         "tell dictionary list --json", "tell snippets list --json", "tell correct <text> --json", "tell setup --json",
         "tell history [--query <text>] [--since <iso|24h|7d>] [--until <iso>] [--limit <1..50>] --json"]);
-    let privacy = "Tell läuft lokal über stdio, ohne Port und ohne Token. Der verbundene Agent kann das Wörterbuch lesen/ändern und Snippet-Auslöser sehen. Keine Diktate, Snippet-Texte, Aufnahmen oder privaten Meetings (Diktate liest nur `tell history`, rein lesend und nur mit Freigabe in Tell). Agent-Clients können Tool-Ergebnisse ihrerseits übertragen.";
+    let privacy = "Tell läuft lokal über stdio, ohne Port und ohne Token. Der verbundene Agent kann das Wörterbuch lesen/ändern und Textbausteine lesen (keine, die nach Passwort oder Schlüssel aussehen). Diktate liest er nur mit Freigabe in Tell, Meetings nur einzeln freigegebene, Aufnahmen nie. „Agent-Zugriff sperren“ in Tell schließt alles sofort. Agent-Clients können Tool-Ergebnisse ihrerseits übertragen.";
     out.ok(json!({"mcpServers": servers, "cli": cli, "privacy": privacy}), || {
         format!("Claude Code / Cursor / Antigravity: diesen MCP-Block in den Client übernehmen:\n{}\nCodex (config.toml):\n[mcp_servers.tell]\ncommand = {}\nargs = [\"mcp\"]\n[mcp_servers.tell.env]\nTELL_HOME = {}\n\nCLI (JSON):\n{}\n\n{privacy}",
             pretty(&json!({"mcpServers": servers})), server["command"], server["env"]["TELL_HOME"],
@@ -1116,7 +1144,7 @@ fn mcp_config(ctx: &Ctx, out: &mut Out) {
     });
 }
 
-fn mcp_tools() -> Value {
+fn mcp_tools(ctx: &Ctx) -> Value {
     let empty = json!({"type": "object", "properties": {}, "additionalProperties": false});
     let mut list = json!([
         {"name": "status", "description": "Lokaler Tell-Status, keine Diktate.", "inputSchema": empty},
@@ -1128,15 +1156,52 @@ fn mcp_tools() -> Value {
         }, "annotations": {"readOnlyHint": false, "destructiveHint": true, "idempotentHint": true, "openWorldHint": false}},
         {"name": "snippets_list", "description": "Lokale Snippet-Auslöser (ohne Snippet-Texte).", "inputSchema": empty}
     ]);
-    list.as_array_mut().unwrap().extend(crate::connections::tools());
+    let all = list.as_array_mut().unwrap();
+    all.extend(crate::connections::tools());
+    // Werkzeuge des App-Servers dazu; bei gleichem Namen gilt das des Kerns
+    if let Some(Value::Array(more)) = desktop_mcp(ctx, "tools/list", &json!({})).and_then(|mut r| r["result"].get_mut("tools").map(Value::take)) {
+        for tool in more {
+            if !all.iter().any(|t| t["name"] == tool["name"]) {
+                all.push(tool);
+            }
+        }
+    }
     list
+}
+
+/// Antwort des App-Servers auf eine MCP-Methode; `None`, wenn diese Fassung keinen mitbringt
+fn desktop_mcp(ctx: &Ctx, method: &str, params: &Value) -> Option<Value> {
+    #[cfg(unix)]
+    {
+        ctx.desktop.as_ref()?.mcp(&ctx.home(), &json!({"jsonrpc": "2.0", "id": 0, "method": method, "params": params}))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (ctx, method, params);
+        None
+    }
 }
 
 fn rpc_error(id: Value, code: i32, message: &str) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
 }
 
-fn mcp_call(params: &Value, ctx: &Ctx) -> Result<Value, (i32, &'static str)> {
+fn mcp_call(params: &Value, ctx: &Ctx) -> Result<Value, (i32, String)> {
+    let own = |(code, message): (i32, &str)| (code, message.to_string());
+    let name = params["name"].as_str().ok_or_else(|| own((-32602, "Tool-Name fehlt")))?;
+    if CORE_TOOLS.contains(&name) || crate::connections::tools().iter().any(|t| t["name"] == name) {
+        return core_mcp_call(params, ctx).map_err(own);
+    }
+    match desktop_mcp(ctx, "tools/call", params) {
+        Some(mut reply) if reply["error"].is_null() => Ok(reply["result"].take()),
+        Some(reply) => Err((reply["error"]["code"].as_i64().unwrap_or(-32603) as i32, reply["error"]["message"].as_str().unwrap_or("Interner Fehler").to_string())),
+        None => Err(own((-32602, "Unbekanntes Tool"))),
+    }
+}
+
+const CORE_TOOLS: [&str; 5] = ["status", "doctor", "dictionary_list", "dictionary_add", "snippets_list"];
+
+fn core_mcp_call(params: &Value, ctx: &Ctx) -> Result<Value, (i32, &'static str)> {
     let name = params["name"].as_str().ok_or((-32602, "Tool-Name fehlt"))?;
     let empty = Map::new();
     let arguments = match params.get("arguments") {
@@ -1184,8 +1249,18 @@ fn mcp_response(request: &Value, ctx: &Ctx) -> Option<Value> {
     if request.get("id").is_none() {
         return None;
     }
-    let params = &request["params"];
-    let result = match request["method"].as_str().unwrap() {
+    let method = request["method"].as_str().unwrap();
+    // Alles mit Inhalt steht unter dem Schalter „Agent-Zugriff sperren“, wie bei `/v1` und `/mcp`
+    if matches!(method, "tools/list" | "tools/call" | "resources/list" | "resources/read") {
+        let home = ctx.home();
+        return crate::connections::sealed(|| crate::connections::lock_set(&home), || mcp_answer(id.clone(), method, &request["params"], ctx))
+            .unwrap_or_else(|| Some(rpc_error(id, -32004, "Agent-Zugriff ist in Tell gesperrt.")));
+    }
+    mcp_answer(id, method, &request["params"], ctx)
+}
+
+fn mcp_answer(id: Value, method: &str, params: &Value, ctx: &Ctx) -> Option<Value> {
+    let result = match method {
         "initialize" => {
             let version = match params["protocolVersion"].as_str() {
                 Some(v @ ("2024-11-05" | "2025-03-26" | "2025-06-18" | "2025-11-25")) => v,
@@ -1200,10 +1275,10 @@ fn mcp_response(request: &Value, ctx: &Ctx) -> Option<Value> {
             Ok(value) => value,
             Err(_) => return Some(rpc_error(id,-32002,"Resource not found")),
         },
-        "tools/list" => json!({"tools": mcp_tools()}),
+        "tools/list" => json!({"tools": mcp_tools(ctx)}),
         "tools/call" => match mcp_call(params, ctx) {
             Ok(v) => v,
-            Err((code, message)) => return Some(rpc_error(id, code, message)),
+            Err((code, message)) => return Some(rpc_error(id, code, &message)),
         },
         _ => return Some(rpc_error(id, -32601, "Unbekannte Methode")),
     };
@@ -1212,7 +1287,7 @@ fn mcp_response(request: &Value, ctx: &Ctx) -> Option<Value> {
 
 fn mcp(ctx: &Ctx, out: &mut Out) {
     if out.json {
-        return out.ok(json!({"transport": "stdio", "tools": mcp_tools()}), String::new);
+        return out.ok(json!({"transport": "stdio", "tools": mcp_tools(ctx)}), String::new);
     }
     let Some((mut input, mut output)) = ctx.probe.stdio() else {
         return out.fail("input_unavailable", "stdio nicht verfügbar", 1);
@@ -1911,6 +1986,9 @@ fn clipboard_serve(probe: bool, out: &mut Out) {
 // MARK: Linux-Dienst
 
 #[cfg(unix)]
+pub use linux::open_browser;
+
+#[cfg(unix)]
 mod linux {
     use super::*;
     use crate::daemon::{self, Daemon, End, Engine, Services, Started};
@@ -2089,11 +2167,9 @@ mod linux {
         unsafe { libc::_exit(code) }
     }
 
-    /// Öffnet den Browser, ohne auf ihn zu warten (`xdg-open` bleibt bei manchen Browsern bis zu deren Ende stehen)
-    fn open_browser(ctx: &Ctx, url: &str) -> bool {
-        if !ctx.runner.exists("xdg-open") {
-            return false;
-        }
+    /// Öffnet den Browser, ohne auf ihn zu warten (`xdg-open` bleibt bei manchen Browsern bis zu deren Ende stehen). Die
+    /// Adresse sieht jeder Prozess auf dem Rechner: nie eine mit Token übergeben.
+    pub fn open_browser(url: &str) -> bool {
         std::process::Command::new("xdg-open")
             .arg(url)
             .stdin(std::process::Stdio::null())
@@ -2106,23 +2182,36 @@ mod linux {
             .is_ok()
     }
 
-    pub(super) fn ui(port: u16, no_open: bool, ctx: &Ctx, out: &mut Out) {
-        use crate::ui_server::{copy_to_clipboard, UiCtx, UiServer};
-        let server = match UiServer::bind(UiCtx { home: ctx.home(), socket: socket(ctx), version: VERSION, copy: Box::new(|t| copy_to_clipboard(t)) }, port) {
-            Ok(s) => s,
-            Err(e) => return out.fail("ui_bind", format!("Die Oberfläche startet nicht (127.0.0.1:{port}): {e}"), 1),
+    pub(super) fn ui(port: Option<u16>, no_open: bool, ctx: &Ctx, out: &mut Out) {
+        let Some(desktop) = &ctx.desktop else {
+            return out.fail("ui_unavailable", "Diese Fassung ist nur der Kern und bringt keine Oberfläche mit. Sie steckt im Linux-Paket von Tell.", 1);
         };
-        let opened = !no_open && open_browser(ctx, &server.url);
+        // Vor dem Start: danach endet Strg+C geordnet und nimmt die Portdatei mit
+        let mut signals = match signal_hook::iterator::Signals::new([signal_hook::consts::SIGTERM, signal_hook::consts::SIGINT]) {
+            Ok(s) => s,
+            Err(e) => return out.fail("not_started", e.to_string(), 1),
+        };
+        let ui = match desktop.start_ui(ctx, port) {
+            Ok(ui) => ui,
+            Err(e) => return out.fail("ui_bind", format!("Die Oberfläche startet nicht (127.0.0.1:{}): {e}", port.unwrap_or(API_PORT)), 1),
+        };
+        // Prozessargumente sieht jeder auf dem Rechner (`ps`): der Browser-Starter bekommt nur den Einmal-Link
+        let opened = !no_open && (ui.one_time_url)().is_ok_and(|url| open_browser(&url));
         let hint = if no_open { "" } else if opened { "Der Browser öffnet sich." } else { "Öffne die Adresse selbst im Browser (xdg-open fehlt oder scheiterte)." };
         let line = if out.json {
-            pretty(&json!({"ok": true, "url": server.url, "port": server.port, "token": server.token, "opened": opened}))
+            pretty(&json!({"ok": true, "url": ui.url, "port": ui.port, "token": ui.token, "opened": opened}))
         } else {
-            format!("Tell-Oberfläche: {}\n{hint} Strg+C beendet sie.\n", server.url)
+            format!("Tell-Oberfläche: {}\n{hint} Strg+C beendet sie.\n", ui.url)
         };
-        // sofort ausgeben: `out` wird erst am Ende des Befehls geschrieben, `serve` kehrt nie zurück
+        // sofort ausgeben: `out` wird erst am Ende des Befehls geschrieben, und der kommt erst mit einem Signal
         let _ = std::io::stdout().write_all(line.as_bytes());
         let _ = std::io::stdout().flush();
-        server.serve();
+        let _ = signals.forever().next();
+        let home = ctx.home();
+        // Eine zweite Oberfläche kann die Portdatei inzwischen übernommen haben
+        if read_api_port(&home) == Some(ui.port) {
+            let _ = std::fs::remove_file(home.join(API_PORT_FILE));
+        }
     }
 
     pub(super) fn dictate(action: &str, ctx: &Ctx, out: &mut Out) {
