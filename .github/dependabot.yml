@@ -1,0 +1,50 @@
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+      time: '06:00'
+      timezone: Europe/Berlin
+    open-pull-requests-limit: 3
+    groups:
+      github-actions:
+        update-types: [minor, patch]
+  - package-ecosystem: npm
+    directory: /tell-relay-worker
+    schedule:
+      interval: weekly
+      day: monday
+      time: '06:00'
+      timezone: Europe/Berlin
+    open-pull-requests-limit: 3
+    groups:
+      npm:
+        update-types: [minor, patch]
+  - package-ecosystem: cargo
+    directories:
+      - /crossplatform/linux
+      - /crossplatform/tell-android-ffi
+      - /crossplatform/tell-core-rs
+      - /crossplatform/windows
+    schedule:
+      interval: weekly
+      day: monday
+      time: '06:00'
+      timezone: Europe/Berlin
+    open-pull-requests-limit: 3
+    groups:
+      cargo:
+        update-types: [minor, patch]
+  - package-ecosystem: swift
+    directory: /app
+    schedule:
+      interval: weekly
+      day: monday
+      time: '06:00'
+      timezone: Europe/Berlin
+    open-pull-requests-limit: 3
+    groups:
+      swift:
+        update-types: [minor, patch]
