@@ -58,7 +58,7 @@ jobs:
       # sherpa-onnx liefert statische MT-Bibliotheken; die C-Laufzeit wird deshalb statisch gelinkt (keine VC++-Runtime nötig).
       RUSTFLAGS: -C target-feature=+crt-static
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # Vor dem Build, damit eine unvollständige Einrichtung nicht erst nach 30 Minuten auffällt
       - name: SignPath-Vorabprüfung
