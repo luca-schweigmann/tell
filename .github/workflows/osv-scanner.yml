@@ -1,0 +1,63 @@
+# Known vulnerabilities in the lockfiles (osv.dev). A PR only fails for findings it introduces. The weekly run
+# on the default branch reports every open one.
+name: OSV
+on:
+  pull_request:
+    paths:
+      - '**/package-lock.json'
+      - '**/Cargo.lock'
+      - '**/Package.resolved'
+      - '.github/workflows/osv-scanner.yml'
+  schedule:
+    - cron: '21 5 * * 1'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: osv-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  osv:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Check lockfiles against OSV
+        run: |
+          set -euo pipefail
+          osv="$RUNNER_TEMP/osv-scanner"
+          curl -fsSL --retry 2 -o "$osv" https://github.com/google/osv-scanner/releases/download/v2.8.1/osv-scanner_linux_amd64
+          echo "57f5f728d1d2e5fe74c38e9e900d3ce707316b206360cfc3a798eb997d183b1f  $osv" | sha256sum -c -
+          chmod +x "$osv"
+          # Exit 0 is clean, 1 means findings. Anything else is a broken scan and fails the job.
+          scan() {
+            local rc=0
+            "$osv" scan source -r --allow-no-lockfiles --format json --output-file "$2" "$1" || rc=$?
+            [[ $rc -le 1 ]]
+          }
+          scan "$PWD" "$RUNNER_TEMP/head.json"
+          args=("$RUNNER_TEMP/head.json" "$PWD")
+          if [[ $GITHUB_EVENT_NAME == pull_request ]]; then
+            git worktree add -q --detach "$RUNNER_TEMP/base" HEAD^1
+            scan "$RUNNER_TEMP/base" "$RUNNER_TEMP/base.json"
+            args+=("$RUNNER_TEMP/base.json" "$RUNNER_TEMP/base")
+          fi
+          python3 -I - "${args[@]}" <<'PY'
+          import json, os, sys
+
+          def findings(path, root):
+              return {(os.path.relpath(r["source"]["path"], root), p["package"]["name"], p["package"]["version"], g["ids"][0],
+                       g.get("max_severity") or "?")
+                      for r in json.load(open(path)).get("results") or []
+                      for p in r["packages"] for g in p.get("groups") or []}
+
+          args = sys.argv[1:]
+          found = findings(*args[:2]) - (findings(*args[2:]) if args[2:] else set())
+          for lockfile, name, version, advisory, severity in sorted(found):
+              print(f"{lockfile}: {name} {version}, https://osv.dev/{advisory} (CVSS {severity})")
+          print(f"{len(found)} findings")
+          sys.exit(bool(found))
+          PY
