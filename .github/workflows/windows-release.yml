@@ -139,7 +139,7 @@ jobs:
 
       - name: Ergebnis sichern (Berichte und Screenshots)
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: tell-win-x64-report
           retention-days: 14
@@ -156,7 +156,7 @@ jobs:
       # Deshalb nur auf Wunsch und kurz: 8 Läufe mit 90 Tagen hatten den GitHub-Speicher gefüllt.
       - name: Pakete sichern (nur mit keep_packages)
         if: ${{ success() && inputs.keep_packages }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ inputs.only_store && 'tell-win-x64-store' || 'tell-win-x64' }}
           retention-days: 3
@@ -173,7 +173,7 @@ jobs:
       - name: SignPath-Eingabe sichern (nur zu signierende Binaries)
         id: upload-signpath-input
         if: ${{ success() && !inputs.only_store && vars.SIGNPATH_ORGANIZATION_ID != '' }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: tell-win-x64-signpath-input
           retention-days: 1
@@ -281,7 +281,7 @@ jobs:
 
       - name: Signierte Pakete sichern (SignPath)
         if: ${{ success() && !inputs.only_store && vars.SIGNPATH_ORGANIZATION_ID != '' }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: tell-win-x64-signed
           retention-days: 7
