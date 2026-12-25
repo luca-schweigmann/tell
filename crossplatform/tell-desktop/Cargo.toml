@@ -22,7 +22,7 @@ hkdf = "0.12"
 sha2 = "0.10"
 base64 = "0.22"
 getrandom = "0.4"
-qrcode = { version = "0.14", default-features = false }
+qrcode = { version = "0.15", default-features = false }
 png = "0.17"
 unicode-normalization = "0.1"
 url = "2"
