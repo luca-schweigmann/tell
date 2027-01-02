@@ -2,6 +2,8 @@
 
 Mit `tell` prüfen und stellen Agents (Claude Code, Codex, Antigravity, Ben, Hermes) die laufende Tell-App vom Terminal aus ein. Dafür braucht es weder `defaults write` noch `pkill` noch Klicks in der Oberfläche. Jede Änderung gilt sofort, ohne Neustart.
 
+Diese Seite beschreibt die CLI der Mac-App. Unter Linux gilt der Abschnitt [Linux](#linux-030).
+
 ## Installieren
 
 - **Im Bundle:** `Tell.app/Contents/Helpers/tell` ist ein relativer Symlink auf `../MacOS/Tell` (dasselbe Binary, headless). `Contents/MacOS/tell` geht nicht, weil APFS ohne Groß/Klein-Unterscheidung `tell` und `Tell` als dieselbe Datei sieht.
@@ -26,7 +28,7 @@ tell transcribe "Beispiel.m4a" --profile Deutsch --json
 
 Tell liest die erste Audiospur von WAV, M4A, MP3, MP4, MOV, AAC und FLAC mit AVFoundation. Nach dem Auflösen symbolischer Links muss das Ziel eine reguläre Datei bis 2 GiB mit höchstens zwei Stunden Audio sein. Ohne Profil gilt die lokale Standarderkennung. Das gewählte Modell muss installiert sein. Ein fehlender oder mehrdeutiger Profilname bricht den Import ab.
 
-Ohne `--json` gibt Tell den Text aus. Mit `--json` enthält stdout ein Objekt mit `ok`, `text`, `id` und `source`. Tell speichert eine lokale WAV-Kopie und den Dateinamen im Verlauf. Bei aktivem Geräteschutz bleibt der Eintrag im geschützten Verlauf. Im Inkognitomodus ist der Import gesperrt.
+Ohne `--json` gibt Tell den Text aus. Mit `--json` enthält stdout ein Objekt mit `ok`, `text`, `id` und `source`. Tell speichert eine lokale WAV-Kopie und den Dateinamen im Verlauf. Bei aktivem Geräteschutz bleibt der Eintrag im geschützten Verlauf. Im Inkognitomodus ist der Import gesperrt. Lässt sich das Ergebnis nicht speichern, endet der Befehl mit Exit 1 und gibt den erkannten Text trotzdem aus, mit `--json` im Feld `text`.
 
 ## Befehle
 
@@ -51,7 +53,7 @@ Eine explizite Wahl bleibt bestehen. Sonst bevorzugt Tell ein kompatibles lokale
 
 ### Einstellungen (`tell config list`)
 
-`avoid-bluetooth-mic` (Standard `true`: „Automatisch“ nimmt statt eines Bluetooth-Headsets das eingebaute, sonst ein USB-Mikrofon; ein ausdrücklich gewähltes bleibt), `pre-roll` (`off|warm|always`), `auto-learn`, `context-enabled`, `keep-in-clipboard` („Diktat in Zwischenablage behalten“, Standard `true`; `false` legt das vorher Kopierte zurück), `paste-enabled`, `restore-delay-ms` (0 bis 5000), `show-menubar-icon`, `hud-anchor` (`top-left|top-center|top-right|bottom-left|bottom-center|bottom-right`), `model-polish` (`auto|fast-only|apple-intelligence`), `asr-engine` (`parakeet|cohere-nano`; Modellwahl und Rückfall siehe oben), `cohere-mode` (`clean|verbatim`), `cohere-language` (`auto|ar|de|el|en|es|fr|it|ja|ko|nl|pl|pt|vi|zh`), `expressive-voice`, `vocabulary-boost`, `incognito`, `leave-dictation-out-of-meetings` (Standard `true`: die Meeting-Mikrofonspur bleibt während eines Diktats für genau diese Länge still), `arrow-shot`, `shift-sends`, `enter-sends`, `t3-draw`, `t3-cursor-marker`, `t3-rich-context`, `t3-screenshot`, `t3-shot-scope` (`window|display`), `t3-delivery-mode` (`clipboard|composer|direct-send`), `t3-send-directly`, `t3-auto-zoom`, `appshot-to-last-agent`.
+`avoid-bluetooth-mic` (Standard `true`: „Automatisch“ nimmt statt eines Bluetooth-Headsets das eingebaute, sonst ein USB-Mikrofon; ein ausdrücklich gewähltes bleibt), `pre-roll` (`off|warm|always`), `auto-learn`, `context-enabled`, `keep-in-clipboard` („Diktat in Zwischenablage behalten“, Standard `true`; `false` legt das vorher Kopierte zurück), `paste-enabled`, `restore-delay-ms` (0 bis 5000), `show-menubar-icon`, `hud-anchor` (`top-left|top-center|top-right|bottom-left|bottom-center|bottom-right`), `model-polish` (`auto|fast-only|apple-intelligence`), `asr-engine` (`parakeet|cohere-nano`; Modellwahl und Rückfall siehe oben), `cohere-mode` (`clean|verbatim`), `cohere-language` (`auto|ar|de|el|en|es|fr|it|ja|ko|nl|pl|pt|vi|zh`, mehrere mit Komma: `de,en`; Text in einer Schrift, die zu keiner gewählten Sprache passt, gilt als nicht verstanden und wird nie eingefügt), `expressive-voice`, `vocabulary-boost`, `incognito`, `leave-dictation-out-of-meetings` (Standard `true`: die Meeting-Mikrofonspur bleibt während eines Diktats für genau diese Länge still), `arrow-shot`, `shift-sends`, `enter-sends`, `t3-draw`, `t3-cursor-marker`, `t3-rich-context`, `t3-screenshot`, `t3-shot-scope` (`window|display`), `t3-delivery-mode` (`clipboard|composer|direct-send`), `t3-send-directly`, `t3-auto-zoom`, `appshot-to-last-agent`.
 
 Bool-Werte: `true/false`, `on/off`, `1/0`, `yes/no`, `ja/nein`, `an/aus`.
 
@@ -100,6 +102,28 @@ tell snippet add "kalender link" "https://cal.com/luca"
 ```json
 { "ok": false, "error": { "code": "collision", "message": "mouse3 geht nicht für secondary: Schon für eine andere Aktion belegt." } }
 ```
+
+## Linux (0.3.0)
+
+Das Linux-`tell` (`linux-v0.3.0`) ist Dienst, CLI, Oberfläche und MCP-Server in einer Binärdatei. `--json` und die Exit-Codes gelten wie oben, die Einstellungen heißen teils anders (`tell config list`). `tell <befehl> --help` nennt alle Optionen.
+
+| Befehl | Wirkung |
+|---|---|
+| `tell ui [--port N] [--no-open]` | Oberfläche im Browser auf `127.0.0.1`: Verlauf mit Rettungskarte, Meetings, Wörterbuch, Snippets, Diktierprofile, Inkognito, Geräte-Sync, Agents und Webhooks |
+| `tell setup` | Einrichtung: Start-Check, Diktat-Taste, Stil, erstes eigenes Wort |
+| `tell dictate toggle` | Diktat umschalten, etwa für ein eigenes Tastenkürzel unter GNOME und KDE |
+| `tell recover [--transcribe]` | Offene Aufnahmen zeigen oder nachträglich erkennen, auch nicht verstandene (`notUnderstood`) |
+| `tell correct <text>` | Letztes Diktat korrigieren |
+| `tell mcp`, `tell mcp-config` | Lokaler MCP-Server über stdio mit 18 Werkzeugen, fertiger Block für den Client |
+| `tell api` | Adresse von REST und MCP über HTTP, solange `tell ui` läuft |
+| `tell update` | Signiertes Update, nur auf Aufruf |
+
+- **Meetings** nimmt `tell ui` über PipeWire auf, Mikrofon und Call-Ton als zwei Spuren, erst nach bestätigtem Einverständnis aller. „Nur Text“ hält den Ton im Arbeitsspeicher.
+- **Geräte-Sync** ist Ende-zu-Ende verschlüsselt und gleicht ab, solange `tell ui` läuft.
+- **Bildschirmsperre:** Wird der Bildschirm während eines Diktats mit gehaltener Taste gesperrt, endet die Aufnahme. Tell fügt nichts ein, der Text liegt im Verlauf.
+- **Clips** gibt es unter Linux noch nicht.
+
+Details: [`crossplatform/linux/README.md`](../crossplatform/linux/README.md).
 
 ## Prüfen
 

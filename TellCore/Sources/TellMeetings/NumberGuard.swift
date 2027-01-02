@@ -179,8 +179,14 @@ public enum NumberGuard {
         return first.isLowercase || NoteCondenser.months.contains(word)
     }
 
+    private static let negations = ContentGuard.negations.union(["nichts", "weder", "nirgends", "nix", "kaum"])
+
+    static func isNegation(_ word: String) -> Bool {
+        word.hasPrefix("kein") || word.hasPrefix("niemand") || negations.contains(word)
+    }
+
     static func hasNegation(_ s: String) -> Bool {
-        TextTools.words(s).contains { ContentGuard.negations.contains($0) }
+        TextTools.words(s).contains(where: isNegation)
     }
 
     static func hasCorrection(_ s: String) -> Bool { ContentGuard.hasSelfCorrection(s) }
@@ -220,15 +226,27 @@ public enum NumberGuard {
         }
         guard !claim.evidence.isEmpty else { return [.missingEvidence] }
         var violations: [Violation] = []
+        var verbatim = claim.kind == .fact
         for e in claim.evidence {
             guard let seg = segments.first(where: { $0.id == e.segmentId }) else { violations.append(.unknownSegment(e.segmentId)); continue }
             let quote = TextTools.normalizedSpaces(e.quote), text = TextTools.normalizedSpaces(seg.text)
             if quote.isEmpty || text.range(of: quote, options: [.caseInsensitive]) == nil { violations.append(.quoteNotInSegment(seg.id)) }
             if e.t0 < seg.t0 - 0.5 || e.t1 > seg.t1 + 0.5 { violations.append(.quoteOutsideSegmentTime(seg.id)) }
             if e.speakerId != seg.attribution.speakerId { violations.append(.speakerMismatch(seg.id)) }
+            verbatim = verbatim && claim.text == e.quote && TextTools.sentences(seg.text).contains(e.quote)
         }
         if let sp = claim.speakerId, !claim.evidence.contains(where: { $0.speakerId == sp }) { violations.append(.speakerMismatch(sp)) }
         guard violations.isEmpty else { return violations }
+        // Eine Selbstkorrektur im vollständigen Satz ist mitlesbar. Nur spätere Werte können ihn überholen.
+        if verbatim {
+            let tails = claim.evidence.map { tail(of: $0, in: segments) }
+            guard tails.contains(where: hasCorrection) else { return [] }
+            let following = tails.map { clauses($0).prefix(3).map(\.text) }
+            for q in quantities(claim.text) where following.allSatisfy({ superseded(q, by: $0) }) {
+                violations.append(.superseded(q.raw))
+            }
+            return violations + weekdayViolations(claim, segments: segments, verbatim: true)
+        }
 
         let claimClauses = clauses(claim.text, claim: true)
         for q in quantities(claim.text) {
@@ -264,12 +282,20 @@ public enum NumberGuard {
         guard let seg = segments.first(where: { $0.id == e.segmentId }) else { return "" }
         let text = TextTools.normalizedSpaces(seg.text), quote = TextTools.normalizedSpaces(e.quote)
         guard let r = text.range(of: quote, options: .caseInsensitive) else { return "" }
-        return String(text[r.upperBound...].prefix(200))
+        var rest = String(text[r.upperBound...].prefix(200))
+        // Ein Schnitt an der Sprechpause trennt oft Zahl und Selbstkorrektur.
+        if rest.count < 200, let next = segments.first(where: {
+            $0.id != seg.id && $0.attribution.speakerId == seg.attribution.speakerId && $0.source == seg.source
+                && $0.t0 >= seg.t1 && $0.t0 - seg.t1 <= 2 && !$0.isSuspectedEcho
+        }), hasCorrection(String(next.text.prefix(48))) {
+            rest += " " + next.text.prefix(200 - rest.count)
+        }
+        return rest
     }
 
     /// Wochentage verhalten sich wie Zahlen: Der Beleg muss ihn nennen, und er darf dort nicht korrigiert sein
     /// („Dienstag … warte … Donnerstag“). `NumberGuard` kannte bisher nur Ziffern.
-    static func weekdayViolations(_ claim: EvidencedClaim, segments: [TranscriptSegment]) -> [Violation] {
+    static func weekdayViolations(_ claim: EvidencedClaim, segments: [TranscriptSegment], verbatim: Bool = false) -> [Violation] {
         let claimDays = Set(TextTools.words(claim.text).filter(NoteCondenser.weekdays.contains))
         var out: [Violation] = []
         for day in claimDays.sorted() {
@@ -284,7 +310,7 @@ public enum NumberGuard {
                 while let r = Optional(ns.range(of: day, options: .caseInsensitive, range: NSRange(location: from, length: ns.length - from))), r.location != NSNotFound {
                     from = NSMaxRange(r)
                     guard r.location < (e.quote as NSString).length else { break }
-                    let after = ns.substring(from: from)
+                    let after = ns.substring(from: verbatim ? (e.quote as NSString).length : from)
                     guard let m = ContentGuard.correctionMarkers.firstMatch(in: after, range: NSRange(location: 0, length: (after as NSString).length)) else { continue }
                     let corrected = (after as NSString).substring(from: NSMaxRange(m.range))
                     if TextTools.words(corrected).contains(where: { $0 != day && NoteCondenser.weekdays.contains($0) }) { stale = true }
@@ -313,12 +339,14 @@ public enum NumberGuard {
 
     /// „15 Euro, nein, 50 Euro“: Nach der Fundstelle folgt ein Korrektur-Marker und dann ein anderer Wert gleicher Einheit.
     static func superseded(_ hit: Quantity, clauseIndex i: Int, clauses: [(text: String, start: Int, end: Int)]) -> Bool {
+        let own = clauses[i].text as NSString
+        let rest = own.substring(from: min(hit.location + (hit.raw as NSString).length, own.length))
+        return superseded(hit, by: [rest] + clauses.dropFirst(i + 1).prefix(3).map(\.text))
+    }
+
+    private static func superseded(_ hit: Quantity, by following: [String]) -> Bool {
         var sawMarker = false
-        for (k, c) in clauses[i...].prefix(4).enumerated() {
-            let own = k == 0
-            // In der eigenen Klausel zählt nur, was hinter der Fundstelle steht
-            let rest = own ? String((c.text as NSString).substring(from: min(hit.location + (hit.raw as NSString).length,
-                                                                             (c.text as NSString).length))) : c.text
+        for rest in following {
             if hasCorrection(rest) { sawMarker = true }
             guard sawMarker else { continue }
             if quantities(rest).contains(where: { $0.value != hit.value && ($0.unit == hit.unit || $0.unit == nil || hit.unit == nil) }) {

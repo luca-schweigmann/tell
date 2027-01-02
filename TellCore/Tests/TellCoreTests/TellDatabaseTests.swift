@@ -99,7 +99,11 @@ struct TellDatabaseTests {
         #expect(try prot.int("PRAGMA application_id") == 0x5445_4C50)
         let mode = (try FileManager.default.attributesOfItem(atPath: prot.url.path)[.posixPermissions] as? NSNumber)?.intValue
         #expect(mode == 0o600)
-        #expect(try prot.url.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup == true)
+        // Neue Zeilen stehen zuerst im WAL: auch er darf nicht ins Backup
+        for suffix in ["", "-wal"] {
+            let file = URL(fileURLWithPath: prot.url.path + suffix)
+            #expect(try file.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup == true, "\(suffix)")
+        }
         // zwei getrennte Dateien
         #expect(std.url.lastPathComponent == "tell.db" && prot.url.lastPathComponent == "tell-protected.db" && std.url != prot.url)
     }

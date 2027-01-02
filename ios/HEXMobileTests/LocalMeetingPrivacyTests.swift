@@ -63,6 +63,38 @@ final class LocalMeetingPrivacyTests: XCTestCase {
 
     // MARK: - Local summary
 
+    func testSummaryKeepsTheOriginalEvidenceForTypedNotes() async throws {
+        let rent = "Die Miete beträgt nicht 400 Euro, sondern 350 Euro."
+        let invoice = "Die Rechnung über 500 Euro ist noch nicht bezahlt."
+        var source = meeting(id: "evidence", label: "POINT", notes: ["Miete", "Rechnung"])
+        source.transcript = [
+            TellTranscriptTurn(speaker: "Aufnahme", timestamp: "00:05", text: rent),
+            TellTranscriptTurn(speaker: "Aufnahme", timestamp: "00:30", text: invoice),
+            TellTranscriptTurn(speaker: "Aufnahme", timestamp: "00:45", text: "Nein, noch nicht.")
+        ]
+        let summary = try await TellMeetingSummarizer(enricher: ExtractiveEnricher()).summarize(source)
+        XCTAssertEqual(summary.points, [.init(text: rent, timestamp: "00:05"), .init(text: invoice, timestamp: "00:30")])
+        XCTAssertTrue(summary.decisions.isEmpty)
+        XCTAssertTrue(summary.todos.isEmpty)
+    }
+
+    func testOfflineSummaryKeepsContrastsAsTimestampedFacts() async throws {
+        let statements = [
+            "Wir haben nicht das Budget beschlossen, sondern den Zeitplan.",
+            "Ich kümmere mich nicht darum, sondern die Hausverwaltung.",
+            "Ich schicke das Angebot nicht bis Freitag, sondern bis Montag."
+        ]
+        var source = meeting(id: "contrast", label: "Kunde", notes: ["Zeitplan", "Hausverwaltung", "Angebot"])
+        source.transcript = statements.enumerated().map { index, text in
+            TellTranscriptTurn(speaker: "Aufnahme", timestamp: "00:\((index + 1) * 10)", text: text)
+        }
+        let summary = try await TellMeetingSummarizer(enricher: FoundationModelsEnricher(generate: nil)).summarize(source)
+        XCTAssertEqual(summary.points.map(\.text), statements)
+        XCTAssertEqual(summary.points.compactMap(\.timestamp), ["00:10", "00:20", "00:30"])
+        XCTAssertTrue(summary.decisions.isEmpty)
+        XCTAssertTrue(summary.todos.isEmpty)
+    }
+
     func testSummaryWorksForStandardAndLokalWithoutAnyNetworkRequest() async throws {
         RequestCounter.reset()
         XCTAssertTrue(URLProtocol.registerClass(RequestCounter.self))
@@ -492,6 +524,58 @@ final class LocalMeetingPrivacyTests: XCTestCase {
         }
     }
 
+    func testAudioExpiresOnlyAfterDurableTranscriptionAndProfileDeadline() throws {
+        let companion = makeCompanion()
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        for label in [nil, "POINT", "Kunde"] {
+            let id = "retention-\(label ?? "standard")"
+            var m = meeting(id: id, label: label)
+            let name = try makeRecording(id: id)
+            m.audioDirectoryName = name
+            m.audioChunkCount = 1
+            m.transcript[0].chunkID = "chunk-001"
+            XCTAssertTrue(companion.addMeeting(m))
+            let folder = companion.meetingStore.audioRoot.appendingPathComponent(name)
+            var manifest = try XCTUnwrap(TellAudioSpool.readManifest(in: folder))
+            let deadline = start.addingTimeInterval(label == "POINT" ? 7200 : 86400)
+            let partial = folder.appendingPathComponent("segment-002.pcm.partial")
+            var checkpoints = TellTranscriptCheckpoints()
+            checkpoints.chunks["chunk-001.wav"] = .init(text: m.transcript[0].text, offsetSeconds: 0, sampleCount: 16_000)
+            try checkpoints.save(in: folder)
+            companion.expireTranscribedAudio(now: deadline)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: folder.path), "legacy recording")
+            manifest.audioRetentionStart = start
+            try TellAudioSpool.writeManifest(manifest, in: folder)
+            companion.expireTranscribedAudio(now: deadline.addingTimeInterval(-1))
+            XCTAssertTrue(FileManager.default.fileExists(atPath: folder.path))
+            try Data([0, 1]).write(to: partial)
+            companion.expireTranscribedAudio(now: deadline)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: partial.path))
+            try FileManager.default.removeItem(at: partial)
+            checkpoints.chunks["chunk-001.wav"]?.text = "Anderer Text"
+            try checkpoints.save(in: folder)
+            companion.expireTranscribedAudio(now: deadline)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: folder.path))
+            checkpoints.chunks["chunk-001.wav"]?.text = m.transcript[0].text
+            try checkpoints.save(in: folder)
+            let call = TellAudioSpool.Manifest.GapRecord(atSeconds: 1, seconds: 30, reason: .interruption)
+            for reason in [TellAudioSpool.Manifest.GapRecord.Reason.overflow, .stall] {
+                manifest.gaps = [call, .init(atSeconds: 32, seconds: 1, reason: reason)]
+                try TellAudioSpool.writeManifest(manifest, in: folder)
+                companion.expireTranscribedAudio(now: deadline)
+                XCTAssertTrue(FileManager.default.fileExists(atPath: folder.path))
+            }
+            manifest.gaps = [call]
+            try TellAudioSpool.writeManifest(manifest, in: folder)
+            companion.expireTranscribedAudio(now: deadline)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: folder.path))
+            let saved = try XCTUnwrap(TellMeetingStore(directory: directory).loadAll().first { $0.id == id })
+            XCTAssertNil(saved.audioDirectoryName)
+            XCTAssertEqual(saved.transcript, m.transcript)
+            XCTAssertEqual(saved.isLocalOnly, label != nil)
+        }
+    }
+
     private func makeRecording(id: String) throws -> String {
         let name = "20261203-100000-\(id)"
         let folder = directory.appendingPathComponent("MeetingsAudio/\(name)", isDirectory: true)
@@ -671,7 +755,7 @@ private final class LocalMeetingActivity: TellMeetingActivityManaging {
     func showWarmReady(expiresAt: Date, isLocalOnly: Bool, localLabel: String?) {}
     func endWarmReady() {}
     func startMeeting(meetingID: String, startedAt: Date, includedPreRollSeconds: Int, isLocalOnly: Bool, localLabel: String?) {}
-    func updateMeeting(stage: TellMeetingActivityAttributes.Stage, startedAt: Date, includedPreRollSeconds: Int, markerCount: Int, isLocalOnly: Bool, localLabel: String?, statusText: String) {}
+    func updateMeeting(stage: TellMeetingActivityAttributes.Stage, startedAt: Date, pausedAt: Date?, includedPreRollSeconds: Int, markerCount: Int, isLocalOnly: Bool, localLabel: String?, statusText: String) {}
     func finishMeeting(startedAt: Date, includedPreRollSeconds: Int, markerCount: Int, isLocalOnly: Bool, localLabel: String?) {}
     func endImmediately() {}
 }

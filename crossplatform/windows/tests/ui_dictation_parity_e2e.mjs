@@ -18,9 +18,11 @@
 //   5. Snippets: Reiter heißt „Snippets“, vorhandenes Snippet sichtbar, neues anlegen.
 //   6. Datei transkribieren: eine `.exe` wird abgelehnt (Hinweis, nichts kommt an), eine WAV geht roh (kein Base64) und
 //      Byte für Byte an die Plattform.
+//   7. Nicht verstanden: Der Eintrag sagt es samt Hinweis auf die Diktiersprachen, zählt nicht als „wartet auf Text“, lässt
+//      sich nur auf Klick erneut umwandeln und löschen. Eine Aufnahme, die noch auf Text wartet, bleibt vor dem Löschen geschützt.
 //   Je Lauf in breitem und schmalem Fenster (1280×860 und 420×860), je mit frischer Fixture: kein seitlicher Überlauf,
 //   0 Seitenfehler. Das Fixture endet regulär (stdin zu), sein Datenordner ist danach weg.
-import { spawn } from "node:child_process";
+import { spawn, execFileSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, rmSync, existsSync, writeFileSync, readFileSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname, resolve } from "node:path";
@@ -73,10 +75,16 @@ function launch(cmd, args, pattern, ms, opts = {}) {
     p.once("exit", code => { clearTimeout(timer); fail(new Error(`${cmd} endet (${code}): ${out.slice(-800)}`)); });
   });
 }
+const testExe = (() => {
+  const build = process.env.TELL_E2E_BUILD ? readFileSync(process.env.TELL_E2E_BUILD, "utf8") : execFileSync("cargo", ["test", "--test", "rescue_insert_mbt", "--no-run", "--message-format=json-render-diagnostics"], { cwd: crate, encoding: "utf8", maxBuffer: 64 << 20, stdio: ["ignore", "pipe", "inherit"] });
+  return build.split("\n").filter(Boolean).map(l => { try { return JSON.parse(l); } catch { return null; } }).find(m => m && m.reason === "compiler-artifact" && m.target?.name === "rescue_insert_mbt" && m.executable)?.executable;
+})();
+if (!testExe) throw new Error("Testbinary rescue_insert_mbt nicht gefunden");
+
 /* Fixture mit Steuerung über stdin: `rescue` legt die Rettungskarte neu an, `state` meldet Zwischenablage und Eingefügtes */
 async function fixture() {
-  const args = ["test", "--quiet", "--test", "rescue_insert_mbt", "--", "--ignored", "ui_fixture", "--exact", "--nocapture"];
-  const { p, m } = await launch("cargo", args, /(\{"(?:ui|home)":[^\n]*\})/, 900_000, { cwd: crate });
+  const args = ["--ignored", "ui_fixture", "--exact", "--nocapture"];
+  const { p, m } = await launch(testExe, args, /(\{"(?:ui|home)":[^\n]*\})/, 900_000, { cwd: crate });
   fixtures.push(p);
   const info = JSON.parse(m[1]);
   let buf = "";
@@ -142,8 +150,19 @@ async function until(expr, what, ms = 8000) {
   }
 }
 async function clickSelector(sel) {
-  const box = await js(`(() => { const n = ${q(sel)}; if (!n) return null; n.scrollIntoView({ block: "center" }); const r = n.getBoundingClientRect(); return r.width ? [r.left + r.width / 2, r.top + r.height / 2] : null; })()`);
-  if (!box) throw new Error(`nicht sichtbar: ${sel}`);
+  // Erst klicken, wenn das Ziel zweimal an derselben Stelle steht (Scrollen und Dialog-Bewegung sind fertig).
+  // Die 80 ms dazwischen lassen auch den Fokus-Timer frisch geöffneter Dialoge ablaufen, der sonst mitten in typeInto feuert
+  // Es muss dort auch wirklich oben liegen: Ein aufklappendes .acc schneidet seinen Inhalt noch ab, obwohl dessen Maße schon stimmen
+  const where = `(() => { const n = ${q(sel)}; if (!n || n.disabled) return null; n.scrollIntoView({ block: "center", behavior: "instant" }); const r = n.getBoundingClientRect(); if (!r.width || !r.height) return null; const x = r.left + r.width / 2, y = r.top + r.height / 2; const hit = document.elementFromPoint(x, y); return hit && n.contains(hit) ? [x, y] : null; })()`;
+  let box = null, last = null;
+  const end = Date.now() + 5000;
+  while (Date.now() < end) {
+    box = await js(where);
+    if (box && last && box[0] === last[0] && box[1] === last[1]) break;
+    last = box; box = null;
+    await sleep(80);
+  }
+  if (!box) throw new Error(`nicht klickbar: ${sel}`);
   for (const type of ["mousePressed", "mouseReleased"]) await cdp("Input.dispatchMouseEvent", { type, x: box[0], y: box[1], button: "left", clickCount: 1 });
 }
 /* In ein Feld tippen: echter Klick hinein, Inhalt markieren, echte Texteingabe */
@@ -254,8 +273,10 @@ const tests = {
   },
   async "Diktierprofile: anlegen, umbenennen, löschen"(f) {
     await open(page(f, "#/einstellungen/diktieren"));
+    await clickSelector('.dict-pages [data-v="text"]');
+    assert(await js(`${q(".card.dict-privacy")}?.textContent.includes("Ohne Verlauf")`), "Privatsphäre-Karte mit Ohne Verlauf");
+    await clickSelector('.dict-pages [data-v="profiles"]');
     await until(`!!${q(".card.profiles .profile-add")}`, "Karte Diktierprofile");
-    assert(await js(`${q(".card.dict-privacy")}?.textContent.includes("Inkognito")`), "Privatsphäre-Karte mit Inkognito");
     await clickSelector(".card.profiles .profile-add");
     await until(`!!${q("dialog.profile-dialog[open]")}`, "Profil-Dialog");
     await typeInto(`dialog.profile-dialog input[aria-label="Name"]`, "Chat");
@@ -266,6 +287,7 @@ const tests = {
     await clickSelector(`dialog.profile-dialog button[type=submit]`);
     await until(`!${q("dialog.profile-dialog")} && [...document.querySelectorAll(".card.profiles [data-profile]")].some(r => r.textContent.includes("Chat") && r.textContent.includes("slack.exe"))`, "Profil in der Liste");
     await open(page(f, "#/einstellungen/diktieren"));
+    await clickSelector('.dict-pages [data-v="profiles"]');
     await until(`[...document.querySelectorAll(".card.profiles [data-profile]")].some(r => r.textContent.includes("Chat"))`, "Profil nach dem Neuladen");
     await clickSelector(`.card.profiles [aria-label="Chat bearbeiten"]`);
     await until(`${q('dialog.profile-dialog input[aria-label="Name"]')}?.value === "Chat"`, "Dialog mit Profil");
@@ -282,7 +304,7 @@ const tests = {
     await noOverflow("Einstellungen");
   },
   async "Schneller Wechsel Diktieren → Allgemein: Diktierprofile bleiben in Diktieren"(f) {
-    const own = `[...document.querySelectorAll("#view .profiles, #view .dict-privacy")].length + ($("#view").textContent.includes("Privatsphäre beim Diktieren") ? 1 : 0)`;
+    const own = `document.querySelectorAll("#view .profiles, #view .dict-privacy, #view .dict-pages").length`;
     const tab = v => `.set-tabs [data-v=${v}]`;
     const selected = v => `${q(`${tab(v)}[aria-selected=true]`)} !== null`;
     // `/api/profiles` antwortet erst nach dem Wechsel zurück; jede Zeichnung von Allgemein wird mitgeschrieben
@@ -297,9 +319,11 @@ const tests = {
       await cdp("Page.reload");
       await until(`!!${q("#activationMode")}`, "Reiter Diktieren gezeichnet");
       await js(`window.__leaks = []; new MutationObserver(() => { if (${selected("allgemein")} && ${own}) window.__leaks.push($("#view").textContent.slice(0, 200)); }).observe($("#view"), { childList: true, subtree: true }); true`);
+      await clickSelector('.dict-pages [data-v="profiles"]');
       for (const v of ["allgemein", "diktieren", "allgemein"]) {
         await clickSelector(tab(v));
         await until(selected(v), `Reiter ${v}`);
+        if (v === "diktieren") await clickSelector('.dict-pages [data-v="profiles"]');
       }
       assert(await js(`window.__late`) === 0, "Antwort kam vor dem Wechsel, der Test prüft nichts");
       await until(`window.__late >= 2`, "verzögerte Antworten da");
@@ -308,7 +332,10 @@ const tests = {
       assert((await js(`window.__leaks`)).length === 0, "Diktierprofile blitzten in Allgemein auf");
       await shot("allgemein-ohne-profile");
       await clickSelector(tab("diktieren"));
-      await until(`!!${q(".card.profiles .profile-add")} && ${own} === 3`, "beide Karten in Diktieren");
+      await clickSelector('.dict-pages [data-v="text"]');
+      await until(`!!${q(".card.dict-privacy")} && ${own} === 2`, "Datenschutz in Diktieren");
+      await clickSelector('.dict-pages [data-v="profiles"]');
+      await until(`!!${q(".card.profiles .profile-add")} && ${own} === 2`, "Profile in Diktieren");
       await noOverflow("Diktieren");
       await js(`${q(".card.profiles")}.scrollIntoView({ block: "center" }); true`);
       await shot("diktieren-mit-profilen");
@@ -331,6 +358,7 @@ const tests = {
     await until(`!!${q('.w-item[data-key="Grafana"] .heard-as')}`, "importierter Begriff mit „gehört als“");
     assert(await js(`document.querySelector("#toast").textContent.includes("übernommen")`), "Import gemeldet");
     for (const [btn, file, needle] of [[".glossary-export-csv", "tell-woerterbuch.csv", "Grafana"], [".glossary-export-json", "tell-woerterbuch.json", "kuber netis"]]) {
+      await clickSelector(".more-btn");
       await clickSelector(btn);
       const end = Date.now() + 8000;
       while (!(existsSync(join(downloads, file)) && readFileSync(join(downloads, file), "utf8").includes(needle))) {
@@ -383,6 +411,33 @@ const tests = {
     assert(st.imports.length === 1 && st.imports[0][0] === "Besprechung März.wav" && st.imports[0][1] === bytes.length, `Upload: ${JSON.stringify(st.imports)}`);
     await noOverflow("Verlauf mit Upload");
   },
+  async "Nicht verstanden: ehrlich benannt, erneut umwandeln, löschen"(f) {
+    const missed = "rec-20261221-091500-gh78", waiting = "rec-20261221-091000-ij90";
+    await open(page(f, "#/verlauf"));
+    await until(`!!${q(row(missed))} && !!${q(row(waiting))}`, "beide offenen Aufnahmen im Verlauf");
+    assert(await js(`${q(row(missed) + " .h-text")}.textContent`) === "Nicht verstanden", "Eintrag heißt „Nicht verstanden“");
+    assert(await js(`${q(row(waiting) + " .h-text")}.textContent`) === "Wird noch umgewandelt", "die andere wartet noch");
+    await until(`[...document.querySelectorAll(".banner .t")].some(t => t.textContent === "1 Aufnahme wartet auf Text")`, "Hinweis zählt nur die wartende Aufnahme");
+    const before = (await f.state()).recovers;
+    await openRow(waiting);
+    assert(await js(`${q(row(waiting) + " .btn.danger")}.disabled && !${q(row(waiting) + " .again")}`), "wartende Aufnahme lässt sich nicht löschen");
+    await openRow(missed);
+    const details = await js(`${q(row(missed) + " .h-more")}.textContent`);
+    assert(details.includes("Einstellungen › Diktieren") && details.includes("Erkannt: Спасибо за внимание"), `Hinweis: ${details}`);
+    await noOverflow("Nicht verstanden");
+    await shot("nicht-verstanden");
+    assert((await f.state()).recovers === before, "nichts wandelt von selbst um");
+    await clickSelector(`${row(missed)} .again`);
+    await until(`${q("#toast")}.textContent.includes("Wird erneut umgewandelt")`, "Auftrag bestätigt");
+    assert((await f.state()).recovers === before + 1, "genau ein Auftrag");
+    await clickSelector(`${row(missed)} .btn.danger`);
+    await until(`!${q(row(missed))}`, "Eintrag gelöscht");
+    await open(page(f, "#/verlauf"));
+    await until(`!!${q(row(waiting))}`, "Verlauf nach dem Neuladen");
+    assert(await js(`!${q(row(missed))}`), "gelöscht bleibt gelöscht");
+    assert(!readdirSync(join(f.home, "data", "recordings")).some(n => n.startsWith(missed)), "Audio und Rohtext sind weg");
+    assert(readdirSync(join(f.home, "data", "recordings")).includes(`${waiting}.wav`), "die wartende Aufnahme liegt noch da");
+  },
 };
 
 let failed = 0;
@@ -404,6 +459,7 @@ for (const [w, h, label] of [[1280, 860, "breit"], [420, 860, "schmal"]]) {
         console.log(`ok   ${name} (${label})`);
       } catch (e) { failed++; console.log(`FAIL ${name} (${label})\n     ${String(e.message).split("\n").join("\n     ")}`); }
     }
+    await js(`for (let i = 0; i < 4; i++) (async () => { try { for (;;) await GET("/api/status"); } catch {} })(); true`); // Seite fragt beim Beenden weiter
   } finally {
     // Auch nach einem unerwarteten Fehler endet das Fixture regulär (stdin zu), damit sein Datenordner verschwindet
     graceful = await f.stop();

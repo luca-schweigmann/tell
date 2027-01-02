@@ -41,7 +41,7 @@ struct ContentView: View {
     /// (`KeyboardLaunchRequest.home`): Settings closes back to Verlauf.
     var homeRequests = 0
 
-    @State private var selectedTab: TellTab = TellBuild13Fixture.current?.initialTab ?? TellBuild13Fixture.snapTab ?? .verlauf
+    @State private var selectedTab: TellTab = TellBuild13Fixture.current?.initialTab ?? .verlauf
     @State private var searchText = ""
     @State private var showSettingsSheet: Bool = {
         if TellBuild13Fixture.current?.opensSyncSheet == true { return true }
@@ -56,19 +56,12 @@ struct ContentView: View {
     @State private var setupMonitor = KeyboardSetupMonitor()
     @State private var keyboardSpeech = KeyboardSpeechPreparation()
     @State private var onboardingStep = OnboardingProgress.launchStep
-    @State private var intro = TellIntroChecklist()
     /// Whether Tell went to the background, so only a real return starts the keyboard's check over.
     @State private var keyboardCheckWasInBackground = false
 
     @ScaledMetric(relativeTo: .title3) private var headerMarkSize: CGFloat = 22
     @Environment(\.dynamicTypeSize) private var typeSize
     private let handoffRibbonHeight: CGFloat = 196
-
-    private static var simulatesHomeButtonDevice: Bool {
-        let args = ProcessInfo.processInfo.arguments
-        guard let idx = args.firstIndex(of: "--snap-state"), idx + 1 < args.count else { return false }
-        return args[idx + 1] == "handoff-no-home-bar"
-    }
 
     var body: some View {
         ZStack {
@@ -163,9 +156,7 @@ struct ContentView: View {
                     setupMonitor: setupMonitor,
                     keyboardSpeech: keyboardSpeech,
                     onOpenSetup: { showSetup = true },
-                    onOpenSettings: { openSettings() },
-                    intro: intro,
-                    onIntro: openIntroStation
+                    onOpenSettings: { openSettings() }
                 )
                 .environment(\.keyboardSetupPresented, $showSetup)
                 .modifier(TellRunningMeetingBar(recorder: meetingRecorder) { selectedTab = .meetings })
@@ -223,11 +214,6 @@ struct ContentView: View {
                 onRepeatOnboarding: {
                     OnboardingProgress.save(.speak)
                     onboardingStep = .speak
-                },
-                onShowIntro: {
-                    intro.reopen()
-                    showSettingsSheet = false
-                    selectedTab = .verlauf
                 }
             )
         }
@@ -236,8 +222,7 @@ struct ContentView: View {
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active {
-                setupMonitor.refresh()
-                companion.drainKeyboardSpool()
+                setupMonitor.refresh()      // `HEXMobileApp` takes over the keyboard's dictations.
             }
         }
         .task(id: setupIsShowing) {
@@ -261,20 +246,6 @@ struct ContentView: View {
         }
     }
 
-    /// „Tell kennenlernen“: each station leads straight to the real feature.
-    private func openIntroStation(_ station: TellIntroStation) {
-        switch station {
-        case .words:
-            selectedTab = .woerter
-        case .meetings:
-            selectedTab = .meetings
-        case .style:
-            openSettings()
-        case .devices:
-            openSettings([.deviceSync(showWords: false)])
-        }
-    }
-
     private func openSettings(_ path: [TellSettingsDestination] = []) {
         settingsDestinations = path
         showSettingsSheet = true
@@ -288,7 +259,7 @@ struct ContentView: View {
 
     private var keyboardHandoffView: some View {
         GeometryReader { geo in
-            let bottomInset: CGFloat = Self.simulatesHomeButtonDevice ? 0 : geo.safeAreaInsets.bottom
+            let bottomInset: CGFloat = geo.safeAreaInsets.bottom
             let hasHomeIndicator = bottomInset > 0
 
             let mode = appStageMode
@@ -520,16 +491,17 @@ struct TellRunningMeetingBar: ViewModifier {
             if recorder.isMeetingActive {
                 Button(action: onOpen) {
                     HStack(spacing: 10) {
-                        Circle()
-                            .fill(recorder.isInterrupted ? Color.orange : HexTheme.warmMic)
-                            .frame(width: 9, height: 9)
+                        Image(systemName: recorder.isRecording ? "waveform" : "pause")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(HexTheme.textMuted)
                             .accessibilityHidden(true)
-                        Text(recorder.isInterrupted ? String(localized: "Recording paused") : String(localized: "Meeting is recording"))
+                        Text(recorder.isRecording ? String(localized: "Meeting is recording") : String(localized: "Recording paused"))
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(HexTheme.textBase)
-                            .lineLimit(1)
+                            .fixedSize(horizontal: false, vertical: true)
                         Spacer(minLength: 8)
                         Text(HexTheme.formatClock(recorder.elapsedSeconds))
+                            .fixedSize()
                             .font(.subheadline.monospacedDigit())
                             .foregroundStyle(HexTheme.textMuted)
                         Image(systemName: "chevron.right")

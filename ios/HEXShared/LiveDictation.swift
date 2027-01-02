@@ -171,24 +171,17 @@ final class LiveDictationPrewarm {
 }
 
 /// What the keyboard shows while it records: nil while no live source runs (the keys stay as
-/// they are), else the words so far. The preview and Type as I speak read it; changing it
-/// never refreshes the rest of the keyboard.
+/// they are), else the words so far. The preview reads it; changing it never
+/// refreshes the rest of the keyboard.
 @MainActor
 final class LiveDictationText: ObservableObject {
     @Published private(set) var transcript: LiveTranscript?
-    /// Settings › Dictation's two switches as this dictation started.
+    /// Whether Settings › Dictation showed the live words as this dictation started.
     private(set) var showsPreview = false
-    private(set) var typesIntoField = false
-    /// Counts dictations, so what follows the words can tell a new one from the last.
-    private(set) var dictation = 0
-    /// Whether Type as I speak could type in the field the keyboard is in now (`KeyboardLiveTyping`).
-    var fieldTakesTyping: () -> Bool = { true }
 
     /// A source started: the preview shows, empty until the first words.
-    func begin(showsPreview: Bool, typesIntoField: Bool) {
+    func begin(showsPreview: Bool) {
         self.showsPreview = showsPreview
-        self.typesIntoField = typesIntoField
-        dictation += 1
         transcript = LiveTranscript()
     }
 
@@ -202,64 +195,24 @@ final class LiveDictationText: ObservableObject {
     }
 }
 
-/// Settings › Dictation's live-words switch, in the App Group so the keyboard reads it: Show
-/// what I say (the words over the keys, opt-in). Typing live words into the host field was
-/// removed in Build 35: it could delete host text with a truncated context or duplicate words
-/// after a cursor move. An older "into field" choice now shows safely in the keyboard preview,
-/// and live words never touch the field before the final `insertText`.
+/// Settings › Live preview, in the App Group so the keyboard reads it: the words over the keys
+/// while recording, off until chosen. They never touch the field before the final `insertText`.
 nonisolated struct LiveDictationSettings {
     static let previewKey = "settings.liveDictationPreview"
-    /// Retained for migration only; live typing into the field is permanently disabled.
+    /// Builds before 35 typed live words into the field. Whoever chose that gets the preview.
     static let typingKey = "settings.liveDictationTyping"
-    static let leftoverKey = "liveDictation.leftover"
 
     private let defaults: UserDefaults?
 
-    init(defaults: UserDefaults? = UserDefaults(suiteName: KeyboardBridge.appGroup)) {
+    init(defaults: UserDefaults? = TellAppGroup.sharedGroupDefaults) {
         self.defaults = defaults
     }
 
     var showsPreview: Bool {
-        get { defaults?.object(forKey: Self.previewKey) as? Bool ?? false }
-        nonmutating set { defaults?.set(newValue, forKey: Self.previewKey) }
-    }
-
-    /// Type as I speak is permanently off, whatever an old build stored: live words stay in
-    /// the keyboard's preview and the final text goes in once through `insertText()`.
-    var typesIntoField: Bool {
-        get { false }
-        nonmutating set { defaults?.set(false, forKey: Self.typingKey) }
-    }
-
-    /// Whether an earlier build had turned on typing live words into the field; those people
-    /// keep live words, now safely in the keyboard preview.
-    var legacyTypesIntoField: Bool {
-        defaults?.object(forKey: Self.typingKey) as? Bool ?? false
-    }
-
-    /// Either switch (including a migrated old one) needs live words while recording.
-    var wantsLiveWords: Bool { showsPreview || legacyTypesIntoField }
-
-    /// Live words only ever render in the keyboard preview; never in the host field.
-    func liveWords(translating: Bool, fieldTakesTyping: Bool) -> (showsPreview: Bool, typesIntoField: Bool) {
-        (showsPreview || legacyTypesIntoField, false)
-    }
-
-    /// The words Type as I speak typed in a field whose keyboard hid before the dictation went
-    /// in (an app gone to the background takes no edits), and when: the held text replaces them
-    /// where the field still ends with them. A new dictation clears them.
-    var leftover: (text: String, at: TimeInterval)? {
-        get {
-            guard let stored = defaults?.dictionary(forKey: Self.leftoverKey),
-                  let text = stored["text"] as? String, let at = stored["at"] as? Double else { return nil }
-            return (text, at)
-        }
+        get { defaults.map { $0.bool(forKey: Self.previewKey) || $0.bool(forKey: Self.typingKey) } ?? false }
         nonmutating set {
-            if let newValue {
-                defaults?.set(["text": newValue.text, "at": newValue.at], forKey: Self.leftoverKey)
-            } else {
-                defaults?.removeObject(forKey: Self.leftoverKey)
-            }
+            defaults?.set(newValue, forKey: Self.previewKey)
+            defaults?.removeObject(forKey: Self.typingKey)
         }
     }
 }
@@ -576,7 +529,6 @@ nonisolated enum LiveSinglePass {
         case interrupted = "interrupted"
         case captureError = "capture-error"
         case empty = "empty"
-        case twoLanguage = "two-language"
         case keyboardModel = "keyboard-model"
         case error = "error"
 
@@ -591,8 +543,7 @@ nonisolated enum LiveSinglePass {
     }
 
     /// Whether the single-pass live path must stand aside for this dictation: a keyboard model
-    /// the person explicitly chose is enabled and actively ready to transcribe, or Labs ›
-    /// Two-language dictation is on. Nil on the default settings (both model opt-ins off):
+    /// the person explicitly chose is enabled and actively ready to transcribe. Nil on the default settings (both model opt-ins off):
     /// Apple Speech's live analyzer finishes the recording in one pass. The readiness closures
     /// are only asked when the matching opt-in is on.
     static func standAsideReason(
@@ -600,7 +551,6 @@ nonisolated enum LiveSinglePass {
         cohereWillTranscribe: () -> Bool,
         parakeetWillTranscribe: () -> Bool
     ) -> Failure? {
-        if TwoLanguageDictationSettings(defaults: defaults).isEnabled { return .twoLanguage }
         if CohereNanoSettings(defaults: defaults).isEnabled, cohereWillTranscribe() { return .keyboardModel }
         if KeyboardParakeetSettings(defaults: defaults).isEnabled, parakeetWillTranscribe() { return .keyboardModel }
         return nil

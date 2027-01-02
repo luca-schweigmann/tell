@@ -216,7 +216,7 @@ struct SettingsRootView: View {
                                     needsScreen: settings.triggers.t3Quick != nil && settings.t3ScreenshotDefault) != nil
             case .dictationSync: canSyncDictations
             case .updates: state.updater?.isAvailable == true
-            case .language, .fillers: settings.asrEngine == .cohereNano && state.cohereInstalled
+            case .fillers: settings.asrEngine == .cohereNano && state.cohereInstalled
             case .shotTarget: settings.triggers.t3Quick != nil
             case .access, .connect: state.agents.access.enabled
             default: true

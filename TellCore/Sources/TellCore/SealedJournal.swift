@@ -142,12 +142,13 @@ public enum DiskSpace {
         var u = url.standardizedFileURL
         let fm = FileManager.default
         while !fm.fileExists(atPath: u.path), u.pathComponents.count > 1 { u.deleteLastPathComponent() }
+        let available = try? u.resourceValues(forKeys: [.volumeAvailableCapacityKey]).volumeAvailableCapacity
         #if os(macOS) || os(iOS)
+        if let available, case .ok = evaluate(Int64(available)) { return Int64(available) }
         if let v = try? u.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]),
            let c = v.volumeAvailableCapacityForImportantUsage, c > 0 { return c }
         #endif
-        if let v = try? u.resourceValues(forKeys: [.volumeAvailableCapacityKey]), let c = v.volumeAvailableCapacity { return Int64(c) }
-        return nil
+        return available.map { Int64($0) }
     }
 
     /// „noch 1,8 GB“ (deutsches Komma, eine Nachkommastelle)

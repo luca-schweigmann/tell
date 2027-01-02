@@ -157,7 +157,7 @@ async function meeting(home, mode, spoken) {
   // Marker, während beide noch einmal sprechen: So sind auch die Pegel im Bild
   const talking = Promise.all([play(MIC_SINK, MIC_WAV), play(callSink, CALL_WAV)]);
   await until(`["mic", "system"].every(t => document.querySelector('[data-track=' + t + '] i.on'))`, "Pegel beider Spuren");
-  await click(".mt-bar button", "Wichtiger Moment");
+  await click(".mt-bar button", "Marker");
   await until(`GET("/api/meetings").then(r => r.active.markers?.length === 1)`, "Marker");
   assert(await js(`${warning} === ""`), `Warnung ohne Anlass: ${await js(warning)}`);
   assert(await post(`/api/meetings/${id}/privacy`, { privacy: "standard" }) === 409, "Speicherort im Meeting änderbar");

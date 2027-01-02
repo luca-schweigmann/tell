@@ -39,16 +39,14 @@ nonisolated struct TellMeetingSummarizer: Sendable {
         let source = Self.meeting(from: meeting)
         guard let last = source.segments.last else { return TellMeetingSummary() }
 
-        var synthesizer = HybridSynthesizer(enricher: enricher)
+        var synthesizer = HybridSynthesizer(interactive: enricher)
         // Notes on the iPhone have no typing time: each may draw on the whole transcript.
         synthesizer.window.before = last.t1
         // Runs first: it throws before any enricher with an endpoint is called.
         let whole = try await synthesizer.synthesize(source)
 
         var builder = Builder(segments: source.segments)
-        for segment in source.segments {
-            for decision in try await Self.decisions(in: segment, of: source) { builder.add(decision) }
-        }
+        for line in whole.overview where line.kind == .decision { builder.add(line) }
         (whole.todos + whole.unsure.map(\.claim).filter { $0.kind == .todo }).forEach { builder.add($0) }
         whole.bullets.flatMap(\.claims).forEach { builder.add($0) }
 
@@ -60,7 +58,7 @@ nonisolated struct TellMeetingSummarizer: Sendable {
             section.notes = []
             section.segments = segments
             let note = MeetingNote(id: "section", text: Self.sectionNote, typedAtOffset: 0)
-            var claims = try await enricher.enrich(note: note, evidence: segments, meeting: section)
+            var claims = try await synthesizer.enricher.enrich(note: note, evidence: segments, meeting: section)
             if claims.isEmpty {
                 let topics = try await HybridSynthesizer(enricher: ExtractiveEnricher()).synthesize(section).gaps
                 let keywords = MeetingNote(id: "topics", text: topics.flatMap(\.keywords).joined(separator: " "), typedAtOffset: 0)
@@ -70,20 +68,6 @@ nonisolated struct TellMeetingSummarizer: Sendable {
             claims.filter { $0.kind != .todo }.prefix(linesPerSection).forEach { builder.add($0) }
         }
         return builder.summary
-    }
-
-    /// Every sentence that states a decision, so none depends on the model picking it.
-    private static func decisions(in segment: TranscriptSegment, of meeting: Meeting) async throws -> [EvidencedClaim] {
-        var extractor = ExtractiveEnricher()
-        extractor.maxPerNote = .max
-        // A segment used as its own note matches each of its sentences.
-        let itself = MeetingNote(id: segment.id, text: segment.text, typedAtOffset: segment.t0)
-        return try await extractor.enrich(note: itself, evidence: [segment], meeting: meeting).filter { claim in
-            let text = claim.text.lowercased()
-            // „Entschieden ist noch nichts“ names a decision without one.
-            let isOpen = text.hasSuffix("?") || ["noch nicht", "noch kein", "nichts"].contains { text.contains($0) }
-            return claim.kind == .decision && !isOpen
-        }
     }
 
     /// Checks claims, sorts them into the three groups and uses each spoken sentence once.

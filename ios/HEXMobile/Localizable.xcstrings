@@ -1,66 +1,50 @@
 {
   "sourceLanguage": "en",
   "strings": {
-    "Get to know Tell": {
+    "For multiple languages, choose Advanced › Speech recognition › Best accuracy.": {
       "localizations": {
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Tell kennenlernen"
+            "value": "Mehrere Sprachen mit Erweitert › Spracherkennung › Beste Genauigkeit."
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Get to know Tell"
+            "value": "For multiple languages, choose Advanced › Speech recognition › Best accuracy."
           }
         }
       }
     },
-    "Hide Get to know Tell": {
+    "Choose every language you speak.": {
       "localizations": {
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "„Tell kennenlernen“ ausblenden"
+            "value": "Wähle alle Sprachen, die du sprichst."
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Hide Get to know Tell"
+            "value": "Choose every language you speak."
           }
         }
       }
     },
-    "Show Get to know Tell": {
+    "Not understood. Your recording is kept.": {
       "localizations": {
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "„Tell kennenlernen“ einblenden"
+            "value": "Nicht verstanden. Deine Aufnahme ist gesichert."
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Show Get to know Tell"
-          }
-        }
-      }
-    },
-    "Fix and remember a word": {
-      "localizations": {
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Wort korrigieren & merken"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Fix and remember a word"
+            "value": "Not understood. Your recording is kept."
           }
         }
       }
@@ -97,242 +81,18 @@
         }
       }
     },
-    "Tap a word in History. Tell learns how you spell it.": {
+    "Music keeps playing. Dictation starts instantly.": {
       "localizations": {
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Tippe im Verlauf auf ein Wort. Tell lernt deine Schreibweise."
+            "value": "Musik läuft weiter. Diktate starten sofort."
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Tap a word in History. Tell learns how you spell it."
-          }
-        }
-      }
-    },
-    "Record meetings": {
-      "localizations": {
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Meetings mitschreiben"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Record meetings"
-          }
-        }
-      }
-    },
-    "Unlimited and on this iPhone, with a summary and the Local lock.": {
-      "localizations": {
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Unbegrenzt lokal aufnehmen, mit Zusammenfassung und „Lokal“-Schutz."
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Unlimited and on this iPhone, with a summary and the Local lock."
-          }
-        }
-      }
-    },
-    "Style, languages and Ready now": {
-      "localizations": {
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Stil, Sprachen & „Jetzt bereit“"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Style, languages and Ready now"
-          }
-        }
-      }
-    },
-    "Polished or word for word. Pick keyboard and instant start.": {
-      "localizations": {
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Ausformuliert oder wortwörtlich. Tastatur und Sofortstart wählen."
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Polished or word for word. Pick keyboard and instant start."
-          }
-        }
-      }
-    },
-    "Pair with Mac, Windows or Linux": {
-      "localizations": {
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Mit Mac, Windows oder Linux koppeln"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Pair with Mac, Windows or Linux"
-          }
-        }
-      }
-    },
-    "Sync end-to-end encrypted by QR code, no account.": {
-      "localizations": {
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Ende-zu-Ende verschlüsselt per QR-Code synchronisieren, ohne Konto."
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Sync end-to-end encrypted by QR code, no account."
-          }
-        }
-      }
-    },
-    "Off · Turn on to keep music playing & start instantly": {
-      "localizations": {
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Aus · Einschalten, damit Musik durchläuft & Sofortstart klappt"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Off · Turn on to keep music playing & start instantly"
-          }
-        }
-      }
-    },
-    "How meetings work": {
-      "localizations": {
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "So funktionieren Meetings"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "How meetings work"
-          }
-        }
-      }
-    },
-    "Unlimited and local": {
-      "localizations": {
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Unbegrenzt & lokal"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Unlimited and local"
-          }
-        }
-      }
-    },
-    "Tell records right on this iPhone, as long as the meeting lasts.": {
-      "localizations": {
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Tell nimmt direkt auf diesem iPhone auf, so lange das Meeting dauert."
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Tell records right on this iPhone, as long as the meeting lasts."
-          }
-        }
-      }
-    },
-    "Summary and tasks": {
-      "localizations": {
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Zusammenfassung & Aufgaben"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Summary and tasks"
-          }
-        }
-      }
-    },
-    "Afterwards Tell sums up the key points and to-dos for you.": {
-      "localizations": {
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Danach fasst Tell Kernpunkte und Aufgaben für dich zusammen."
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Afterwards Tell sums up the key points and to-dos for you."
-          }
-        }
-      }
-    },
-    "Local for confidential talks": {
-      "localizations": {
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "„Lokal“ für Vertrauliches"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Local for confidential talks"
-          }
-        }
-      }
-    },
-    "With Local, the meeting never leaves this iPhone.": {
-      "localizations": {
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Mit „Lokal“ verlässt das Meeting nie dieses iPhone."
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "With Local, the meeting never leaves this iPhone."
+            "value": "Music keeps playing. Dictation starts instantly."
           }
         }
       }
@@ -560,12 +320,18 @@
         }
       }
     },
-    "Tell writes these words exactly like this, when you dictate and when you type. Tap a word to add what Tell hears instead.": {
+    "Tap a word to add what Tell hears instead.": {
       "localizations": {
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Tell schreibt diese Wörter genau so, beim Diktieren und beim Tippen. Tippe auf ein Wort, um einzutragen, was Tell stattdessen hört."
+            "value": "Tippe auf ein Wort, um die gehörte Variante zu ergänzen."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tap a word to add what Tell hears instead."
           }
         }
       }
@@ -850,22 +616,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "%lld neu"
-          }
-        }
-      }
-    },
-    "%lld of %lld": {
-      "localizations": {
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "%1$lld von %2$lld"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "%1$lld of %2$lld"
           }
         }
       }
@@ -1255,16 +1005,6 @@
         }
       }
     },
-    "14 languages, detected by itself. Runs on this iPhone. A %@ download on Wi-Fi.": {
-      "localizations": {
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "14 Sprachen, automatisch erkannt. Läuft auf diesem iPhone. %@ Download über WLAN."
-          }
-        }
-      }
-    },
     "15 minutes": {
       "localizations": {
         "de": {
@@ -1297,16 +1037,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "1 h"
-          }
-        }
-      }
-    },
-    "25 European languages, even mixed in one sentence. A %@ download on Wi-Fi.": {
-      "localizations": {
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "25 europäische Sprachen, auch gemischt in einem Satz. %@ Download über WLAN."
           }
         }
       }
@@ -1390,16 +1120,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "Aktivitäten"
-          }
-        }
-      }
-    },
-    "Adaptive touch": {
-      "localizations": {
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Adaptives Tippen"
           }
         }
       }
@@ -1841,32 +1561,18 @@
         }
       }
     },
-    "Apple (built in)": {
+    "Apple (ready now)": {
       "localizations": {
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Apple (eingebaut)"
+            "value": "Apple (sofort bereit)"
           }
-        }
-      }
-    },
-    "Apple Intelligence is getting ready": {
-      "localizations": {
-        "de": {
+        },
+        "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Apple Intelligence wird vorbereitet"
-          }
-        }
-      }
-    },
-    "Apple Intelligence is unavailable": {
-      "localizations": {
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Apple Intelligence ist nicht verfügbar"
+            "value": "Apple (ready now)"
           }
         }
       }
@@ -2037,44 +1743,12 @@
         }
       }
     },
-    "Black": {
-      "localizations": {
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Schwarz"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Black"
-          }
-        }
-      }
-    },
     "Bluetooth": {
       "localizations": {
         "de": {
           "stringUnit": {
             "state": "translated",
             "value": "Bluetooth"
-          }
-        }
-      }
-    },
-    "Burgundy": {
-      "localizations": {
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Burgund"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Burgundy"
           }
         }
       }
@@ -2271,26 +1945,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "Bereinigt"
-          }
-        }
-      }
-    },
-    "Clean up what I say": {
-      "localizations": {
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Aufräumen"
-          }
-        }
-      }
-    },
-    "Clean up with Apple Intelligence": {
-      "localizations": {
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Mit Apple Intelligence aufräumen"
           }
         }
       }
@@ -2525,16 +2179,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "Wörter"
-          }
-        }
-      }
-    },
-    "Cut": {
-      "localizations": {
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Ausschneiden"
           }
         }
       }
@@ -3047,22 +2691,6 @@
         }
       }
     },
-    "Ember": {
-      "localizations": {
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Glut"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Ember"
-          }
-        }
-      }
-    },
     "Emergency call": {
       "localizations": {
         "de": {
@@ -3105,16 +2733,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "Emoji-Taste"
-          }
-        }
-      }
-    },
-    "Emoji shortcodes": {
-      "localizations": {
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Emoji-Kürzel"
           }
         }
       }
@@ -3181,16 +2799,6 @@
         }
       }
     },
-    "English dictation, right in the keyboard.": {
-      "localizations": {
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Englisch diktieren, direkt in der Tastatur."
-          }
-        }
-      }
-    },
     "English only": {
       "localizations": {
         "de": {
@@ -3227,16 +2835,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "Alles bleibt auf diesem iPhone"
-          }
-        }
-      }
-    },
-    "Exact words from the model": {
-      "localizations": {
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Exakt wie erkannt"
           }
         }
       }
@@ -3425,32 +3023,6 @@
         }
       }
     },
-    "For instant start, Tell keeps the microphone ready. That is the orange dot at the top. Turn off instant start above to release it.": {
-      "localizations": {
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Für den Sofortstart hält Tell das Mikrofon bereit. Das ist der orange Punkt oben. Schalte den Sofortstart oben aus, um es freizugeben."
-          }
-        }
-      }
-    },
-    "Forest": {
-      "localizations": {
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Waldgrün"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Forest"
-          }
-        }
-      }
-    },
     "Format lists": {
       "localizations": {
         "de": {
@@ -3545,16 +3117,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "Voller Zugriff ist aus. %@"
-          }
-        }
-      }
-    },
-    "Full sentences, fillers trimmed": {
-      "localizations": {
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Ganze Sätze, ohne Füllwörter"
           }
         }
       }
@@ -3851,12 +3413,18 @@
         }
       }
     },
-    "Most accurate on this iPhone · 14 languages, %@": {
+    "German, English and 12 more languages offline (%@).": {
       "localizations": {
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Am genauesten auf diesem iPhone · 14 Sprachen, %@"
+            "value": "Deutsch, Englisch und 12 weitere Sprachen offline (%@)."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "German, English and 12 more languages offline (%@)."
           }
         }
       }
@@ -3911,16 +3479,6 @@
         }
       }
     },
-    "Once you dictate or record a meeting, you can find every word here.": {
-      "localizations": {
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Sobald du diktierst oder ein Meeting aufnimmst, findest du hier jedes Wort."
-          }
-        }
-      }
-    },
     "Only needed when you report a typing problem.": {
       "localizations": {
         "de": {
@@ -3937,22 +3495,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "Koppel deinen Mac, dann bleiben Wörterbuch, Snippets und Standard-Meetings auf beiden gleich. Ende-zu-Ende verschlüsselt."
-          }
-        }
-      }
-    },
-    "Preview": {
-      "localizations": {
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Vorschau"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Preview"
           }
         }
       }
@@ -4333,16 +3875,6 @@
         }
       }
     },
-    "Learn each language separately": {
-      "localizations": {
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Jede Sprache getrennt lernen"
-          }
-        }
-      }
-    },
     "Learn how I type": {
       "localizations": {
         "de": {
@@ -4511,22 +4043,6 @@
         }
       }
     },
-    "Live words": {
-      "localizations": {
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Mitlesen"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Live words"
-          }
-        }
-      }
-    },
     "Loading the speech model": {
       "localizations": {
         "de": {
@@ -4537,12 +4053,22 @@
         }
       }
     },
+    "Lockdown Mode blocks dictation here. Open Tell and dictate there": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Der Blockierungsmodus sperrt das Diktat hier. Öffne Tell und diktiere dort"
+          }
+        }
+      }
+    },
     "Lockdown Mode keeps the keyboard from using the microphone. Turn it off for Tell in Settings › Privacy & Security › Lockdown Mode, or dictate in the Tell app.": {
       "localizations": {
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Der Sperrmodus blockiert das Mikrofon der Tastatur. Schalte ihn für Tell unter Einstellungen › Datenschutz & Sicherheit › Sperrmodus aus oder diktiere in der Tell-App."
+            "value": "Der Blockierungsmodus sperrt das Mikrofon der Tastatur. Schalte ihn für Tell unter Einstellungen › Datenschutz & Sicherheit › Blockierungsmodus aus oder diktiere in der Tell-App."
           }
         }
       }
@@ -4664,34 +4190,18 @@
         }
       }
     },
-    "Multilingual": {
+    "Mixed languages": {
       "localizations": {
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Mehrsprachig"
+            "value": "Gemischte Sprachen"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Multilingual"
-          }
-        }
-      }
-    },
-    "Navy": {
-      "localizations": {
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Marine"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Navy"
+            "value": "Mixed languages"
           }
         }
       }
@@ -4784,16 +4294,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "Neue Spracherkennung"
-          }
-        }
-      }
-    },
-    "New: Tell's own speech model": {
-      "localizations": {
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Neu: Tells eigene Spracherkennung"
           }
         }
       }
@@ -4900,16 +4400,6 @@
         }
       }
     },
-    "No text selected": {
-      "localizations": {
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Kein Text ausgewählt"
-          }
-        }
-      }
-    },
     "Not added": {
       "localizations": {
         "de": {
@@ -4932,16 +4422,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "Noch nicht erlaubt"
-          }
-        }
-      }
-    },
-    "Not available on this iPhone": {
-      "localizations": {
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Auf diesem iPhone nicht verfügbar"
           }
         }
       }
@@ -5356,12 +4836,12 @@
         }
       }
     },
-    "Closes in %lld s · tap Tell to talk": {
+    "Closes in %lld s": {
       "localizations": {
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Schließt in %lld s · Tell tippen"
+            "value": "Noch %lld s"
           }
         }
       }
@@ -5534,16 +5014,6 @@
         }
       }
     },
-    "Paste as spoken": {
-      "localizations": {
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Wie gesprochen einfügen"
-          }
-        }
-      }
-    },
     "Paste dictation": {
       "localizations": {
         "de": {
@@ -5572,16 +5042,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "Paste from Other Apps"
-          }
-        }
-      }
-    },
-    "Paste in %@": {
-      "localizations": {
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Auf %@ einfügen"
           }
         }
       }
@@ -6016,16 +5476,6 @@
         }
       }
     },
-    "Requires iOS 26": {
-      "localizations": {
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Erfordert iOS 26"
-          }
-        }
-      }
-    },
     "Reset touch learning": {
       "localizations": {
         "de": {
@@ -6156,16 +5606,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "Search emoji"
-          }
-        }
-      }
-    },
-    "Selected: %@": {
-      "localizations": {
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Ausgewählt: %@"
           }
         }
       }
@@ -6330,16 +5770,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "Teilen…"
-          }
-        }
-      }
-    },
-    "Short lines, a list for several items": {
-      "localizations": {
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Kurze Zeilen, bei mehreren Punkten als Liste"
           }
         }
       }
@@ -6630,6 +6060,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "Startet oder beendet ein lokales Diktat und kopiert den Text."
+          }
+        }
+      }
+    },
+    "After a complete transcript is saved, Tell deletes the audio when you reopen the app after %lld hours. Recordings with unresolved errors stay on this iPhone for recovery.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sobald das vollständige Transkript gesichert ist, löscht Tell die Aufnahme beim nächsten Öffnen nach %lld Stunden. Bei Aufnahmefehlern bleibt sie zur Wiederherstellung auf diesem iPhone."
           }
         }
       }
@@ -7379,16 +6819,6 @@
     "Testing the full-width Dot Scope bar right now.": {
       "shouldTranslate": false
     },
-    "Texting: lowercase start, no final period": {
-      "localizations": {
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Wie im Chat: Satzanfang klein, kein Punkt am Ende"
-          }
-        }
-      }
-    },
     "Thanks for your feedback": {
       "localizations": {
         "de": {
@@ -8049,32 +7479,12 @@
         }
       }
     },
-    "Turn on Apple Intelligence in Settings": {
-      "localizations": {
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Apple Intelligence in den Einstellungen einschalten"
-          }
-        }
-      }
-    },
     "Turn on Custom vocabulary": {
       "localizations": {
         "de": {
           "stringUnit": {
             "state": "translated",
             "value": "„Wörter“ einschalten"
-          }
-        }
-      }
-    },
-    "Turn on Key colors in Labs, which used to be Experiments, and pick a color for the keys.": {
-      "localizations": {
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Schalte „Tastenfarben“ im Labor ein und wähle eine Farbe für deine Tasten."
           }
         }
       }
@@ -8452,22 +7862,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "Wo du neben der Mitte tippst"
-          }
-        }
-      }
-    },
-    "White": {
-      "localizations": {
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Weiß"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "White"
           }
         }
       }
@@ -9176,50 +8570,66 @@
         }
       }
     },
-    "Standard (Recommended)": {
+    "Best accuracy (Recommended)": {
       "localizations": {
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Standard (empfohlen)"
+            "value": "Beste Genauigkeit (Empfohlen)"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Standard (Recommended)"
+            "value": "Best accuracy (Recommended)"
           }
         }
       }
     },
-    "No download, ready right away": {
+    "No download. Less accurate with technical terms.": {
       "localizations": {
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Kein Download, sofort bereit"
+            "value": "Ohne Download. Bei Fachbegriffen etwas ungenauer."
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "No download, ready right away"
+            "value": "No download. Less accurate with technical terms."
           }
         }
       }
     },
-    "25 languages, even mixed, %@": {
+    "Ready right away with no download. Higher-accuracy offline recognition needs an iPhone with at least 8 GB of memory.": {
       "localizations": {
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "25 Sprachen, auch gemischt, %@"
+            "value": "Sofort nutzbar ohne Download. Genauere Offline-Erkennung braucht ein iPhone mit mindestens 8 GB Arbeitsspeicher."
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "25 languages, even mixed, %@"
+            "value": "Ready right away with no download. Higher-accuracy offline recognition needs an iPhone with at least 8 GB of memory."
+          }
+        }
+      }
+    },
+    "Mix German and English. 25 languages offline (%@).": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Deutsch und Englisch mischen. 25 Sprachen offline (%@)."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mix German and English. 25 languages offline (%@)."
           }
         }
       }
@@ -10205,54 +9615,6 @@
         }
       }
     },
-    "Tell is asleep": {
-      "localizations": {
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Tell schläft"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Tell is asleep"
-          }
-        }
-      }
-    },
-    "Tell is listening": {
-      "localizations": {
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Tell hört zu"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Tell is listening"
-          }
-        }
-      }
-    },
-    "Inserted": {
-      "localizations": {
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Eingefügt"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Inserted"
-          }
-        }
-      }
-    },
     "%lldh": {
       "localizations": {
         "de": {
@@ -10413,18 +9775,18 @@
         }
       }
     },
-    "Starts immediately, with an orange dot and a little more battery use.": {
+    "Keeps the microphone open and uses more battery.": {
       "localizations": {
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Startet ohne Wartezeit, dafür oranger Punkt und etwas mehr Akku."
+            "value": "Hält das Mikrofon offen und verbraucht mehr Akku."
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Starts immediately, with an orange dot and a little more battery use."
+            "value": "Keeps the microphone open and uses more battery."
           }
         }
       }
@@ -10733,22 +10095,6 @@
         }
       }
     },
-    "Shows the text while you speak": {
-      "localizations": {
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Zeigt den Text schon beim Sprechen"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Shows the text while you speak"
-          }
-        }
-      }
-    },
     "For car and headset": {
       "localizations": {
         "de": {
@@ -10770,7 +10116,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Dauer von Sofortstart"
+            "value": "Dauer"
           }
         },
         "en": {
@@ -12109,6 +11455,54 @@
         }
       }
     },
+    "Pause": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pause"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pause"
+          }
+        }
+      }
+    },
+    "Paused": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pausiert"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Paused"
+          }
+        }
+      }
+    },
+    "Resume": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Fortsetzen"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Resume"
+          }
+        }
+      }
+    },
     "· %lld Marker": {
       "localizations": {
         "de": {
@@ -12925,18 +12319,18 @@
         }
       }
     },
-    "Recent meetings": {
+    "Search dictations, meetings, words and snippets.": {
       "localizations": {
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Letzte Meetings"
+            "value": "Durchsuche Diktate, Meetings, Wörter und Snippets."
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Recent meetings"
+            "value": "Search dictations, meetings, words and snippets."
           }
         }
       }
@@ -13931,16 +13325,6 @@
         }
       }
     },
-    "Type a name or a word. Dictations and meetings show up here too once you have some.": {
-      "localizations": {
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Gib einen Namen oder ein Wort ein. Diktate und Meetings erscheinen hier, sobald es welche gibt."
-          }
-        }
-      }
-    },
     "Automatic · %@": {
       "localizations": {
         "de": {
@@ -13961,22 +13345,18 @@
         }
       }
     },
-    "Keep ready automatically": {
+    "Dictation not inserted": {
       "localizations": {
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Automatisch bereithalten"
+            "value": "Diktat nicht eingefügt"
           }
-        }
-      }
-    },
-    "Keep ready for": {
-      "localizations": {
-        "de": {
+        },
+        "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Bereithalten für"
+            "value": "Dictation not inserted"
           }
         }
       }
@@ -14031,16 +13411,6 @@
         }
       }
     },
-    "Ready now": {
-      "localizations": {
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Jetzt bereit"
-          }
-        }
-      }
-    },
     "Restore": {
       "localizations": {
         "de": {
@@ -14051,12 +13421,18 @@
         }
       }
     },
-    "So Tell is ready now, it keeps the microphone open. That is the orange dot at the top. Turn off Ready now above to release it.": {
+    "Instant start keeps the microphone open. The orange dot shows when it’s on.": {
       "localizations": {
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Damit Tell jetzt bereit ist, bleibt das Mikrofon offen. Das ist der orange Punkt oben. Schalte oben „Jetzt bereit“ aus, um es freizugeben."
+            "value": "Beim Sofortstart bleibt das Mikrofon offen. Das zeigt der orange Punkt an."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Instant start keeps the microphone open. The orange dot shows when it’s on."
           }
         }
       }
@@ -14133,16 +13509,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "Trage oben den Namen einer Kollegin oder eines Kollegen ein, oder tippe im Verlauf auf ein falsch geschriebenes Wort."
-          }
-        }
-      }
-    },
-    "For example, say “my address” and Tell writes out the whole address.": {
-      "localizations": {
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Sag zum Beispiel „meine Adresse“, und Tell schreibt die ganze Adresse aus."
           }
         }
       }
@@ -15279,6 +14645,166 @@
           "stringUnit": {
             "state": "translated",
             "value": "Your Mac’s profiles appear in History and in the keyboard."
+          }
+        }
+      }
+    },
+    "Live preview": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Live-Vorschau"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Live preview"
+          }
+        }
+      }
+    },
+    "See your words in place of the keys. Tap Done to insert the text.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Dein Text ersetzt beim Sprechen die Tasten. „Fertig“ fügt ihn ein."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "See your words in place of the keys. Tap Done to insert the text."
+          }
+        }
+      }
+    },
+    "Typing corrections": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tippkorrekturen"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Typing corrections"
+          }
+        }
+      }
+    },
+    "Show and edit all": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Alle ansehen und bearbeiten"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Show and edit all"
+          }
+        }
+      }
+    },
+    "Edit correction": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Korrektur bearbeiten"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Edit correction"
+          }
+        }
+      }
+    },
+    "One word Tell writes for “%@”.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ein Wort, das Tell für „%@“ schreibt."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "One word Tell writes for “%@”."
+          }
+        }
+      }
+    },
+    "Tap a correction to change it. Tell never replaces real words by itself, it only suggests yours.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tippe auf eine Korrektur, um sie zu ändern. Echte Wörter ersetzt Tell nie von selbst, es schlägt dir deins nur vor."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tap a correction to change it. Tell never replaces real words by itself, it only suggests yours."
+          }
+        }
+      }
+    },
+    "Tell couldn’t read your corrections.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tell konnte deine Korrekturen nicht lesen."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tell couldn’t read your corrections."
+          }
+        }
+      }
+    },
+    "This correction no longer exists.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Diese Korrektur gibt es nicht mehr."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This correction no longer exists."
+          }
+        }
+      }
+    },
+    "Couldn't delete everything. Try again.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nicht alles ließ sich löschen. Versuche es noch einmal."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn't delete everything. Try again."
           }
         }
       }

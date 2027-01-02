@@ -41,16 +41,6 @@ nonisolated enum WarmSessionDuration: String, Codable, CaseIterable, Sendable {
         isFocus ? now + 86400 : seconds.map { now + $0 }
     }
 
-    var shortLabel: String {
-        switch self {
-        case .off: "Aus"
-        case .twoMinutes: "2m"
-        case .fifteenMinutes: "15m"
-        case .sixtyMinutes: "60m"
-        case .focus: "Fokus"
-        }
-    }
-
     var title: String {
         switch self {
         case .off: "Aus"
@@ -470,8 +460,6 @@ nonisolated struct KeyboardHeldDictation: Codable, Equatable, Sendable {
     var stages: DictationStages? = nil
     var translationFailure: TranslationFailure? = nil
 
-    /// Retained for source compatibility; no held dictation auto-inserts any more.
-    static let insertWindow: TimeInterval = 30
     /// How long after it finished a legacy held dictation (without an open recording draft)
     /// is still offered. Open drafts with a `recordingID` stay offered until inserted/dismissed.
     static let offerWindow: TimeInterval = 120
@@ -507,6 +495,9 @@ nonisolated enum KeyboardJobWatchdog {
     static let captureSilence: TimeInterval = 6
     /// Apple Speech takes seconds for a long dictation; this is far past any of them.
     static let transcription: TimeInterval = 120
+    /// What a second recognition pass (`PauseRerun`) may take once its transcription has run for
+    /// `elapsed`: it has to give up well before `transcription`, which would drop the first text.
+    static func secondPassLimit(elapsed: TimeInterval) -> TimeInterval { max(0, transcription * 0.75 - elapsed) }
     /// How long a capture the page says another sound interrupted may wait to come back. A
     /// notification's tone is a second or two and Siri reading one out a few more, and the page
     /// then needs up to a second to resume and open the microphone again; a call or an alarm
@@ -645,7 +636,7 @@ struct KeyboardBridge {
     private let ipcDirectory: URL?
 
     init(defaults: UserDefaults? = nil, containerURL: URL? = nil) {
-        self.defaults = defaults ?? UserDefaults(suiteName: Self.appGroup)
+        self.defaults = defaults ?? TellAppGroup.sharedGroupDefaults
         ipcDirectory = (containerURL ?? (defaults == nil
             ? FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: Self.appGroup)
             : nil))?.appendingPathComponent("BridgeIPC", isDirectory: true)

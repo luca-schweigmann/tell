@@ -83,6 +83,9 @@ pub(super) fn clean(home: &Path, active: &Pairing, platform: &mut impl Platform)
 pub(super) fn rotate(home: &Path, old: &Pairing, platform: &mut impl Platform) -> Result<Value> {
     let mut session = Session::load(home, &old.key)?;
     relay::exchange(&mut session, old, platform)?;
+    if !session.quarantine().is_empty() {
+        return Err("quarantined");
+    }
     profiles::exchange(home, old, platform)?;
     let new = old.renew()?;
     session.restart(&new.key)?;

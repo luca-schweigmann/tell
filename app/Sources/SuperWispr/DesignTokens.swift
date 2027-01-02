@@ -27,23 +27,11 @@ enum DS {
     static let tileLacquer = [Color(red: 1.0, green: 0x5E / 255, blue: 0x3A / 255),
                               Color(red: 0xEA / 255, green: 0x3B / 255, blue: 0x1C / 255),
                               Color(red: 0xA8 / 255, green: 0x1B / 255, blue: 0x0D / 255)]
-    static let tileObsidian = [Color(red: 0x17 / 255, green: 0x18 / 255, blue: 0x1E / 255),
-                               Color(red: 0x07 / 255, green: 0x08 / 255, blue: 0x0B / 255)]
-    static let tileIvory = Color(red: 0xF6 / 255, green: 0xF2 / 255, blue: 0xEA / 255)
     /// Apples Squircle-Radius (Anteil der Kantenlänge) und Tahoe-Specular-Rand der Kachel
     static let tileCornerRatio: CGFloat = 0.2237
     static let tileRim = LinearGradient(colors: [Color.white.opacity(0.42), Color.white.opacity(0.08), Color.white.opacity(0.02)],
                                         startPoint: .top, endPoint: .bottom)
-    /// Rewrite Indigo: ausschließlich aktiver Umschreib-Modus
-    static let rewriteIndigo = Color(red: 0xB6 / 255, green: 0xAB / 255, blue: 1.0)
-    /// Rewrite-Indigo für Text auf Glas: hell dunkles Indigo (#4B3BD9), dunkel weiches Indigo (#B6ABFF)
-    static let rewriteIndigoTextNS = NSColor(name: nil) { appearance in
-        appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
-            ? NSColor(srgbRed: 0xB6 / 255, green: 0xAB / 255, blue: 1.0, alpha: 1)
-            : NSColor(srgbRed: 0x4B / 255, green: 0x3B / 255, blue: 0xD9 / 255, alpha: 1)
-    }
-    static let rewriteIndigoText = Color(nsColor: rewriteIndigoTextNS)
-    /// T3-Ziel-Chip („Direkt an T3“): gleiches Indigo, 20 % Fläche, nur in der T3-Pille
+    /// T3-Ziel-Chip („Direkt an T3“): Indigo, 20 % Fläche, nur in der T3-Pille
     static let t3Indigo = Color(red: 0x84 / 255, green: 0x74 / 255, blue: 1.0)
     static let t3ChipOpacity: Double = 0.20
     /// T3-Bestätigung bleibt kurz stehen
@@ -594,7 +582,6 @@ extension DS {
         static let setupBarHeight: CGFloat = 44
         static let setupBarRadius: CGFloat = 14
         static let setupDetailsWidth: CGFloat = 532
-        static let tileHeight: CGFloat = 58
         static let trimHeight: CGFloat = 38
         static let handleWidth: CGFloat = 9
         static let barHeight: CGFloat = 40
@@ -619,7 +606,6 @@ extension DS {
         static let switchLabel = Font.system(size: 10.5, weight: .semibold)
         static let glyph = Font.system(size: 12, weight: .semibold)
         static let smallGlyph = Font.system(size: 9.5, weight: .semibold)
-        static let tileGlyph = Font.system(size: 17, weight: .regular)
         /// Flächen auf Obsidian
         static let tileFill = Color.white.opacity(0.06)
         static let tileSelected = Color.white.opacity(0.16)
@@ -720,7 +706,6 @@ extension DS {
         static let padding: CGFloat = 16
         static let gap: CGFloat = 12
         static let fieldGap: CGFloat = 8
-        static let fieldHeight: CGFloat = 28
         static let fieldRadius: CGFloat = 6
     }
 

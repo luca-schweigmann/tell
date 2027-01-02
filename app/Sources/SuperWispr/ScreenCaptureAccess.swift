@@ -74,11 +74,6 @@ enum ScreenCaptureAccess {
         _ = AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary)
     }
 
-    /// Öffnet die Bedienungshilfen direkt ohne erneuten System-Prompt
-    static func openAccessibilitySettings() {
-        NSWorkspace.shared.open(accessibilityURL)
-    }
-
     /// Notfall, falls Tell nicht in der Liste steht: das laufende App-Paket im Finder zeigen
     static func revealAppInFinder() {
         NSWorkspace.shared.activateFileViewerSelecting([Bundle.main.bundleURL])

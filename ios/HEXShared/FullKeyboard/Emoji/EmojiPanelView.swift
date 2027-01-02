@@ -21,16 +21,6 @@ final class EmojiPanelView: UIView, UICollectionViewDataSource, UICollectionView
     var showsKeyPopups = true
     var metrics = KeyboardMetrics.portrait { didSet { if metrics != oldValue { setNeedsLayout() } } }
     var horizontalInset: CGFloat = 0 { didSet { if horizontalInset != oldValue { setNeedsLayout() } } }
-    /// The full keyboard's current emoji key, in the panel's coordinates, when it has one: only
-    /// its x and width are used. ABC takes both, under the thumb that just lifted off the key
-    /// (Settings › Labs › ABC under the emoji key); nil keeps ABC at the bar's leading
-    /// end, as on the dictation bar and in a panel a fixture shows alone.
-    var emojiKeyFrame: CGRect? {
-        didSet {
-            guard emojiKeyFrame != oldValue else { return }
-            setNeedsLayout()
-        }
-    }
     /// An emoji went in: the text to insert, its entry, and where it came from
     /// ("suggestion", "grid", "tone").
     var onInsert: ((String, Int, String) -> Void)?
@@ -290,10 +280,7 @@ final class EmojiPanelView: UIView, UICollectionViewDataSource, UICollectionView
         // ABC and delete are drawn without keys, so they take only their label's room and the
         // categories get the rest.
         let keyWidth = min(44, KeyboardLayout.letterWidth(innerWidth: bounds.width - 2 * horizontalInset, metrics: metrics) * KeyboardLayout.bottomSwitchWidthRatio)
-        let lettersFrame = emojiKeyFrame.map {
-            CGRect(x: $0.minX, y: barY, width: $0.width, height: barKeyHeight)
-        } ?? CGRect(x: horizontalInset + side, y: barY, width: keyWidth, height: barKeyHeight)
-        lettersKey.frame = lettersFrame
+        lettersKey.frame = CGRect(x: horizontalInset + side, y: barY, width: keyWidth, height: barKeyHeight)
         deleteKey.frame = CGRect(x: bounds.width - horizontalInset - side - keyWidth, y: barY, width: keyWidth, height: barKeyHeight)
         lettersKey.cornerRadius = metrics.cornerRadius
         deleteKey.cornerRadius = metrics.cornerRadius
@@ -535,7 +522,7 @@ final class EmojiPanelView: UIView, UICollectionViewDataSource, UICollectionView
 
     private func jump(toSection section: Int) {
         guard section < sections.count else { return }
-        onKeyDown?()
+        onSelectionStep?()
         grid.layoutIfNeeded()
         if sectionStarts.isEmpty { measureSections() }
         let start = sectionStarts[section] == .greatestFiniteMagnitude ? 0 : sectionStarts[section]
@@ -650,32 +637,6 @@ final class EmojiPanelView: UIView, UICollectionViewDataSource, UICollectionView
         // Every cell showing it takes the new tone.
         grid.reloadData()
         suggestionRow.setItems(suggestions.map { (display(for: $0), library.name(of: $0)) })
-    }
-
-    /// Fixtures: hold an emoji in the grid until its tones open.
-    func debugShowTones(for emoji: String, selecting tone: Int) {
-        grid.layoutIfNeeded()
-        guard let entry = library.entryByEmoji[emoji] else { return }
-        for (section, content) in sections.enumerated() {
-            guard let item = content.entries.firstIndex(of: entry) else { continue }
-            let indexPath = IndexPath(item: item, section: section)
-            if cellFrame(indexPath).map({ !grid.frame.contains(CGPoint(x: $0.midX, y: $0.midY)) }) ?? true {
-                grid.scrollToItem(at: indexPath, at: .centeredHorizontally, animated: false)
-                grid.layoutIfNeeded()
-            }
-            guard let frame = cellFrame(indexPath) else { return }
-            showTones(for: entry, over: frame)
-            if var menu = tonePicker.menu, let index = menu.options.firstIndex(of: library.entries[entry].tones[tone - 1]) {
-                menu.selectedIndex = index
-                tonePicker.show(menu)
-            }
-            return
-        }
-    }
-
-    /// Fixtures and probes: the section the grid shows first.
-    func debugJump(toSection section: Int) {
-        jump(toSection: section)
     }
 
     /// Probes: the grid scrolled to its `page`th screen (clamped to the end).

@@ -77,8 +77,13 @@ enum AgentDictationAccess {
 /// ausschließlich den normalen Verlauf. Wiederholungen übernehmen den Schutz der Aufnahme.
 enum DeviceHistory {
     static var directory: URL { TellHome.url.appendingPathComponent("data/device-recordings", isDirectory: true) }
-    static var history: DictationHistory { DictationHistory(url: TellHome.url.appendingPathComponent("data/device-history.db")) }
-    static var backup: DictationStore { DictationStore(url: TellHome.url.appendingPathComponent("data/device-dictations.jsonl")) }
+    static var history: DictationHistory { DictationHistory(url: TellHome.url.appendingPathComponent("data/device-history.db"), excludedFromBackup: true) }
+    static var backup: DictationStore { DictationStore(url: TellHome.url.appendingPathComponent("data/device-dictations.jsonl"), excludedFromBackup: true) }
+
+    /// Im Geräteordner nur mit nachgewiesenem Backup-Ausschluss, sonst wirft es, bevor Ton auf die Platte kommt.
+    static func spool(in dir: URL) throws -> RecordingSpool {
+        try RecordingSpool(directory: dir, requireBackupExclusion: dir.standardizedFileURL.path == directory.standardizedFileURL.path)
+    }
 
     static func protected(_ recording: URL?) -> Bool {
         recording?.deletingLastPathComponent().standardizedFileURL.path == directory.standardizedFileURL.path

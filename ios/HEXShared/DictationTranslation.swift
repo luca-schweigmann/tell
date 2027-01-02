@@ -160,11 +160,6 @@ struct TranslationPasteChoice: Equatable {
         self.source = source
     }
 
-    var translatedTitle: String {
-        let name = Self.name(of: Locale.Language(identifier: target).minimalIdentifier)
-        return String(localized: "Paste in \(name)")
-    }
-
     /// The Hex key menu's switch: "Translate to English".
     static func toggleTitle(target: String) -> String {
         let name = name(of: Locale.Language(identifier: target).minimalIdentifier)
@@ -180,12 +175,6 @@ struct TranslationPasteChoice: Equatable {
     static func translatingLabel(target: String) -> String {
         let name = name(of: Locale.Language(identifier: target).minimalIdentifier)
         return String(localized: "Translating to \(name)")
-    }
-
-    var spokenTitle: String {
-        guard let source else { return String(localized: "Paste as spoken") }
-        let name = Self.name(of: Self.code(of: source))
-        return String(localized: "Paste in \(name)")
     }
 
     /// "Spanish", "Chinese, Traditional"; Norwegian without "Bokmål".

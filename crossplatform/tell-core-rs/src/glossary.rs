@@ -9,6 +9,7 @@ use crate::swift_json;
 use crate::text_kit::{is_newline, trim_horizontal};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -144,24 +145,33 @@ impl GlossaryStore {
 
     /// Lesen, ändern, atomar schreiben – alles unter einem Lock. `change` gibt false zurück = nichts schreiben.
     fn mutate(&self, change: impl FnOnce(&mut Map<String, Value>) -> bool) -> bool {
+        self.try_mutate(change).unwrap_or(false)
+    }
+
+    /// Wie `mutate`, trennt aber „nichts zu ändern“ (`Ok(false)`) von „nicht gespeichert“ (`Err`)
+    fn try_mutate(&self, change: impl FnOnce(&mut Map<String, Value>) -> bool) -> io::Result<bool> {
         let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut o = self.read_object();
         if !change(&mut o) {
-            return false;
+            return Ok(false);
         }
-        match swift_json::to_vec(&Value::Object(o)) {
-            Ok(bytes) => write_atomic(&self.path, &bytes).is_ok(),
-            Err(_) => false,
-        }
+        let bytes = swift_json::to_vec(&Value::Object(o)).map_err(io::Error::other)?;
+        write_atomic(&self.path, &bytes)?;
+        Ok(true)
     }
 
     /// Begriff in exakter Schreibweise. false = ungültig, schon da oder Grenze (500) erreicht.
     pub fn add_term(&self, term: &str) -> bool {
+        self.try_add_term(term).unwrap_or(false)
+    }
+
+    /// Wie `add_term`; `Err` = die Datei ließ sich nicht schreiben
+    pub fn try_add_term(&self, term: &str) -> io::Result<bool> {
         let t = crate::text_kit::trim_whitespace_newlines(term).to_string();
         if !valid_term(&t) {
-            return false;
+            return Ok(false);
         }
-        self.mutate(|o| {
+        self.try_mutate(|o| {
             let mut terms = terms_of(o);
             if terms.contains(&t) || terms.len() >= MAX_TERMS {
                 return false;
@@ -188,12 +198,21 @@ impl GlossaryStore {
     /// „gehört“ → Schreibweise. „gehört“ wird klein und mit einfachen Leerzeichen gespeichert; `fixed` kommt auch in die
     /// Begriffe (sonst würde das Boosting die Schreibweise nicht kennen).
     pub fn set_alias(&self, heard: &str, fixed: &str) -> bool {
+        self.try_set_alias(heard, fixed).unwrap_or(false)
+    }
+
+    /// Wie `set_alias`; `Err` = die Datei ließ sich nicht schreiben. Steht das Paar schon da, ist das `Ok(true)` ohne Schreiben.
+    pub fn try_set_alias(&self, heard: &str, fixed: &str) -> io::Result<bool> {
         let h = heard_key(heard);
         let f = crate::text_kit::trim_whitespace_newlines(fixed).to_string();
         if !valid_term(&h) || !valid_term(&f) || h == f {
-            return false;
+            return Ok(false);
         }
-        self.mutate(|o| {
+        let known = self.load();
+        if known.aliases.get(&h) == Some(&f) && known.terms.contains(&f) {
+            return Ok(true);
+        }
+        self.try_mutate(|o| {
             let mut aliases = aliases_of(o);
             aliases.insert(h, f.clone());
             set_aliases(o, aliases);
@@ -207,8 +226,13 @@ impl GlossaryStore {
     }
 
     pub fn remove_alias(&self, heard: &str) -> bool {
+        self.try_remove_alias(heard).unwrap_or(false)
+    }
+
+    /// Wie `remove_alias`; `Err` = die Datei ließ sich nicht schreiben
+    pub fn try_remove_alias(&self, heard: &str) -> io::Result<bool> {
         let h = heard_key(heard);
-        self.mutate(|o| {
+        self.try_mutate(|o| {
             let mut aliases = aliases_of(o);
             if aliases.remove(&h).is_none() && aliases.remove(heard).is_none() {
                 return false;

@@ -6,9 +6,9 @@ import TellCore
 /// Attrappe für Stufe 1 des `LocalPolisher`: feste Antwort, Fehler oder Verzögerung; zählt Aufrufe.
 final class FakePolishModel: PolishLanguageModel, @unchecked Sendable {
     private let lock = NSLock()
-    private var _calls: [(task: PolishTask, prompt: String)] = []
+    private var _calls: [String] = []
     var calls: Int { lock.withLock { _calls.count } }
-    var lastPrompt: String? { lock.withLock { _calls.last?.prompt } }
+    var lastPrompt: String? { lock.withLock { _calls.last } }
     var available = true
     var answer: (String) -> String = { $0 }
     var error: Error?
@@ -17,8 +17,8 @@ final class FakePolishModel: PolishLanguageModel, @unchecked Sendable {
     var name: String { "Attrappe" }
     var isAvailable: Bool { available }
 
-    func respond(task: PolishTask, instructions: String, prompt: String) async throws -> String {
-        lock.withLock { _calls.append((task, prompt)) }
+    func respond(instructions: String, prompt: String) async throws -> String {
+        lock.withLock { _calls.append(prompt) }
         if delayMs > 0 { try await Task.sleep(for: .milliseconds(delayMs)) }
         if let error { throw error }
         let input = prompt.components(separatedBy: "\n").dropFirst().dropLast().joined(separator: "\n")
@@ -159,22 +159,6 @@ enum PostprocessContracts {
         let noAI = await p.polish(longRaw, mode: .default, rawMode: false)
         fake.available = true
         report("LocalPolisher: ohne Apple Intelligence Stufe 0 (kein Fehler)", noAI.tier == .fast && noAI.fastPathReason == "kein Apple Intelligence", noAI.fastPathReason ?? "-")
-
-        // Umschreiben der Auswahl
-        fake.answer = { _ in "- Punkt A\n- Punkt B" }
-        let rw = await p.rewrite(selectedText: "Punkt A und dann noch Punkt B", instruction: "mach daraus stichpunkte")
-        fake.answer = { _ in "Treffen Montag 10 Uhr" }
-        let rwBad = await p.rewrite(selectedText: "Wir treffen uns am Montag im Büro", instruction: "mach's kürzer")
-        let before = fake.calls
-        fake.answer = { _ in "Wir treffen uns am Montag   im Büro" }   // Modell kopiert nur
-        let rwCopy = await p.rewrite(selectedText: "Wir treffen uns am Montag im Büro", instruction: "mach's förmlich")
-        let copyCalls = fake.calls - before
-        report("LocalPolisher Umschreiben: Stichpunkte übernommen, erfundene Zahl → Auswahl bleibt, Kopie → 2. Fassung, dann „unverändert“",
-               rw.text == "- Punkt A\n- Punkt B" && rwBad.text == nil && rwBad.reason == "neue Zahlen 10"
-               && rwCopy.text == nil && rwCopy.reason == "unverändert" && copyCalls == 2
-               && fake.lastPrompt?.hasPrefix("Aufgabe: Formuliere den Text förmlich") == true
-               && LocalPolisher.rewriteTask(for: "auf Englisch bitte").hasPrefix("Übersetze den Text ins Englische"),
-               "\(rw.text ?? "-") / \(rwBad.reason ?? "-") / Kopie: \(rwCopy.reason ?? "-") nach \(copyCalls) Aufrufen")
     }
     // MARK: Privatsphäre in der Pipeline
 
@@ -293,39 +277,6 @@ enum PostprocessContracts {
             let out = await p.run(samples: samples, r.req())
             report("Routing: ohne Polisher → LocalPostprocess mit Glossar", out.polishTier == nil
                    && r.pasted == [LocalPostprocess.process(longRaw, terms: ["Meeting"])] && r.store.last()?.status == "pending", "\(r.pasted)")
-        }
-        do {   // Umschreiben mit Apple Intelligence; abgelehnt → Auswahl bleibt
-            let r = PipelineContracts.Rig()
-            let ins: DictationPipeline.LocalTranscribe = { _, _ in LocalSTT.Output(text: "mach daraus stichpunkte", ms: 5) }
-            var p = r.pipeline(local: ins)
-            let rf = FakePolishModel(); rf.answer = { _ in "- Punkt A\n- Punkt B" }
-            p.polisher = LocalPolisher(engine: .auto, model: rf)
-            var ctx = DictationContext(bundleID: "com.apple.Notes"); ctx.selectedText = "Punkt A und Punkt B"
-            let ok = await p.run(samples: samples, r.req("com.apple.Notes", ctx: ctx, rewrite: true))
-            rf.answer = { _ in "Am 12. Mai: Punkt A" }
-            let r2 = PipelineContracts.Rig()
-            var p2 = r2.pipeline(local: ins); p2.polisher = LocalPolisher(engine: .auto, model: rf)
-            let bad = await p2.run(samples: samples, r2.req("com.apple.Notes", ctx: ctx, rewrite: true))
-            report("Routing: Umschreiben lokal; Guard lehnt ab → Auswahl unverändert",
-                   ok.kind == .pasted(.pasted) && r.pasted == ["- Punkt A\n- Punkt B"]
-                   && bad.kind == .rewriteUnavailable && r2.pasted.isEmpty && bad.hudMessage == "Umschreiben nicht sicher, Auswahl unverändert",
-                   "\(r.pasted) / \(bad.kind) \(bad.guardFallbackReason ?? "-")")
-        }
-        do {   // „nur schnell“: kein Umschreiben (Auswahl bleibt), auto: umgeschrieben
-            let ins: DictationPipeline.LocalTranscribe = { _, _ in LocalSTT.Output(text: "mach daraus stichpunkte", ms: 5) }
-            var ctx = DictationContext(bundleID: "com.apple.Notes"); ctx.selectedText = "Punkt A und Punkt B"
-            let rf = FakePolishModel(); rf.answer = { _ in "- Punkt A\n- Punkt B" }
-            let r1 = PipelineContracts.Rig()
-            var p1 = r1.pipeline(local: ins); p1.polisher = LocalPolisher(engine: .fastOnly, model: rf)
-            let fast = await p1.run(samples: samples, r1.req("com.apple.Notes", ctx: ctx, rewrite: true))
-            let callsAfterFast = rf.calls
-            let r2 = PipelineContracts.Rig()
-            var p2 = r2.pipeline(local: ins); p2.polisher = LocalPolisher(engine: .auto, model: rf)
-            let auto = await p2.run(samples: samples, r2.req("com.apple.Notes", ctx: ctx, rewrite: true))
-            report("Routing: „nur schnell“ schreibt nie um (Auswahl bleibt); auto → lokal umgeschrieben",
-                   fast.kind == .rewriteUnavailable && r1.pasted.isEmpty && callsAfterFast == 0
-                   && auto.polishTier == .appleIntelligence && r2.pasted == ["- Punkt A\n- Punkt B"] && rf.calls == 1,
-                   "\(r1.pasted) / \(r2.pasted)")
         }
     }
 

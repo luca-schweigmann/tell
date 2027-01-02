@@ -17,7 +17,7 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
-use tell_core::asr::{AsrEngine, AsrError};
+use tell_core::asr::{AsrEngine, AsrError, LanguageSelection};
 use tell_core::cli::dictation_rules;
 use tell_core::context::StyleProfile;
 use tell_core::daemon::{request, Daemon, DaemonError, End, Rules, Services, Started, StopCapture, Stopper, MAX_RECORDING};
@@ -63,6 +63,8 @@ struct World {
     app: Arc<Mutex<Option<&'static str>>>,
     locked: Arc<AtomicBool>,
     said: Arc<Mutex<String>>,
+    /// Diktiersprachen wie in `cohere-language`; leer = automatisch
+    languages: Arc<Mutex<String>>,
     asr_broken: Arc<AtomicBool>,
     mic_dies: Arc<AtomicBool>,
     refuse_paste: Arc<AtomicBool>,
@@ -91,6 +93,9 @@ impl TextInjector for World {
 impl AsrEngine for World {
     fn name(&self) -> String {
         "test".into()
+    }
+    fn languages(&self) -> LanguageSelection {
+        LanguageSelection::parse(&self.languages.lock().unwrap())
     }
     fn transcribe(&self, samples: &[f32], _: u32) -> Result<String, AsrError> {
         if samples.iter().all(|s| *s == 0.0) {
@@ -421,6 +426,21 @@ fn protection_survives_a_crash_and_unreadable_or_later_changed_permissions() {
 }
 
 // MARK: 2. Inkognito
+
+#[test]
+fn incognito_reports_foreign_script_without_leaving_a_trace() {
+    let r = run(home_with(r#"{"dictations": true}"#, json!({"incognito": true})), PATIENT);
+    let before = files(r.home.path());
+    *r.world.languages.lock().unwrap() = "de,en".into();
+    r.say("何でしょう");
+    assert_eq!(r.ask("start")["ok"], true);
+    let v = r.ask("stop");
+    assert_eq!(v["error"]["code"], "not_understood", "{v}");
+    r.idle();
+    assert_eq!(files(r.home.path()), before);
+    assert!(r.pasted().is_empty());
+    r.end();
+}
 
 #[test]
 fn incognito_leaves_no_file_and_no_webhook_however_it_ends() {

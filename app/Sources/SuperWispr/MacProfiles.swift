@@ -269,6 +269,25 @@ struct ProfileSettings: View {
     }
 }
 
+/// Diktiersprachen: automatisch, eine oder mehrere
+struct LanguageMenu: View {
+    @Binding var languages: LanguageSelection
+
+    var body: some View {
+        Menu(languages.title) {
+            Toggle(CohereLanguage.auto.title, isOn: Binding(get: { languages.codes.isEmpty }, set: { _ in languages = LanguageSelection() }))
+            Divider()
+            ForEach(CohereLanguage.allCases.filter { $0 != .auto }) { language in
+                Toggle(language.title, isOn: Binding(get: { languages.codes.contains(language.rawValue) },
+                                                     set: { _ in languages = languages.toggling(language.rawValue) }))
+            }
+        }
+        .fixedSize()
+        .accessibilityLabel("Sprache")
+        .accessibilityValue(languages.title)
+    }
+}
+
 struct ProfileEditor: View {
     @State var profile: DictationProfile
     @State var hook: String
@@ -297,11 +316,8 @@ struct ProfileEditor: View {
                     Picker("Spracherkennung", selection: $profile.sttEngine) {
                         ForEach(DictationProfile.Engine.allCases, id: \.self) { Text($0.title).tag($0) }
                     }
-                    Picker("Sprache", selection: $profile.language) {
-                        ForEach(CohereLanguage.allCases) { Text($0.title).tag($0.rawValue) }
-                        if CohereLanguage(rawValue: profile.language) == nil {
-                            Text(Locale(identifier: "de_DE").localizedString(forIdentifier: profile.language) ?? profile.language).tag(profile.language)
-                        }
+                    LabeledContent("Sprache") {
+                        LanguageMenu(languages: Binding(get: { LanguageSelection(profile.language) }, set: { profile.language = $0.stored }))
                     }
                     list("Eigene Wörter", $profile.vocabularySet, "Leer lassen für dein Wörterbuch")
                     Toggle("Füllwörter weglassen", isOn: $profile.fillersOff)

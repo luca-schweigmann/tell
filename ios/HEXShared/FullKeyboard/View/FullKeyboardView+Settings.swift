@@ -1,6 +1,6 @@
 import UIKit
 
-/// The keyboard's key layout settings (Settings › Keyboard and Settings › Labs),
+/// The keyboard's key layout settings (Settings › Keyboard),
 /// applied on every sync: where the Hex key sits, the number row, and whether the Duo unfolded
 /// draws one keyboard. Switches that only change typing behaviour stay in
 /// `FullKeyboardView.syncSettings`.
@@ -33,18 +33,5 @@ extension FullKeyboardView {
         engine.showsNumberRow = shows
         setNeedsLayout()
         onPreferredHeightChange?()
-    }
-
-
-    /// Settings › Labs › Comma and period keys: a comma and a period join the space bar
-    /// on an iPhone's letters page in a text field. No row changes height, so the host is asked
-    /// for nothing.
-    func syncCommaPeriodKeys() {
-        let on = FullKeyboardSettings().commaPeriodKeys
-        guard engine.commaPeriodKeys != on else { return }
-        plane.cancelAllTouches()
-        dismissStyleMenu()
-        engine.commaPeriodKeys = on
-        setNeedsLayout()
     }
 }

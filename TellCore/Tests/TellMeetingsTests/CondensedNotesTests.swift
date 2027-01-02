@@ -94,7 +94,7 @@ struct CondensedNotesTests {
         }
     }
 
-    @Test("Jede ergänzte Zeile: höchstens 14 Wörter, keine Ich-Form, Beschluss vorn, höchstens 60 % wörtlich")
+    @Test("Verdichtete Zeilen erfüllen die Stilregeln, verneinte Aussagen bleiben vollständig belegt")
     func style() async throws {
         var total = 0
         for m in CondenseFixtures.all {
@@ -102,7 +102,11 @@ struct CondensedNotesTests {
             let merged = TurnMerger.merge(m.segments)
             let lines = Self.lines(s) + s.gaps.compactMap { g in g.line.map { EvidencedClaim(text: $0, kind: .fact, evidence: [g.excerpt]) } }
             #expect(lines.count >= 3, "\(m.title): nur \(lines.count) Zeilen")
-            for c in lines {
+            let verbatim = Set(merged.filter { NumberGuard.hasNegation($0.text) }.map {
+                EvidencedClaim(text: $0.text, kind: .fact, evidence: [.init(segment: $0, quote: $0.text)])
+            })
+            #expect(verbatim.isSubset(of: lines))
+            for c in lines where !verbatim.contains(c) {
                 total += 1
                 #expect(NoteStyle.wordCount(c.text) <= 14, "\(c.text)")
                 #expect(!TextTools.words(c.text).contains(where: NoteStyle.personal.contains), "Ich-Form: \(c.text)")
@@ -150,12 +154,16 @@ struct CondensedNotesTests {
         #expect(numbers >= 8)
     }
 
-    @Test("Nicht sicher verdichtbar: weggelassen und gezählt, nie wörtlich kopiert")
+    @Test("Unbekanntes Ich-Verb ohne Verneinung wird ausgelassen und gezählt")
     func omittedNotCopied() async throws {
-        let j = try await HybridSynthesizer(enricher: ExtractiveEnricher()).synthesize(CondenseFixtures.jourFixe)
+        var meeting = CondenseFixtures.jourFixe
+        let unknown = "Ich sehe das mit der Frühschicht kritisch, wir finden zu wenige Leute."
+        meeting.segments.append(CondenseFixtures.them("j6", 25, 28, unknown))
+        let j = try await HybridSynthesizer(enricher: ExtractiveEnricher()).synthesize(meeting)
         let all = Self.lines(j).map(\.text)
-        #expect(!all.contains { $0.contains("kritisch") || $0.contains("finden") })
-        #expect(!j.unsure.isEmpty)
+        #expect(all.contains("Ich sehe das mit der Frühschicht kritisch, wir finden keine Leute."))
+        #expect(!all.contains { $0.contains("wenige") })
+        #expect(j.unsure.contains { $0.claim.text == unknown })
     }
 
     @Test("Zusage wird offener Punkt mit Besitzer und Frist, Lucas todo bekommt sie zugeordnet")

@@ -44,6 +44,13 @@ struct GermanHybridNumberRepairTests {
         ) == "Das sind 15.800")
     }
 
+    @Test func livePreviewLeavesAddressesUntouched() {
+        for text in ["Mail an info@2hundert.de bitte", "Mail an https://2hundert.de bitte"] {
+            #expect(GermanHybridNumberRepair.repair(text, livePreview: "Mail an 200 bitte") == text)
+        }
+        #expect(GermanHybridNumberRepair.repair("Das sind 15.8hundert€", livePreview: "Das sind 15.800") == "Das sind 15.800€")
+    }
+
     @Test func leavesNormalWordsAndNumbersUntouched() {
         let sentence = "8fach, 80er, 2mal, 3D, 4K und 15.824 bleiben."
         #expect(LocalPostprocess.process(sentence) == sentence)

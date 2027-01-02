@@ -81,11 +81,8 @@ impl Track {
                 .capture
                 .read_from_device_to_deque(&mut bytes)
                 .map_err(|e| e.to_string())?;
-            let data: Vec<u8> = bytes.drain(..).collect();
-            let pcm: Vec<i16> = data
-                .chunks_exact(2)
-                .map(|b| i16::from_le_bytes([b[0], b[1]]))
-                .collect();
+            let pcm = crate::audio_queue::front_samples(&bytes, bytes.len());
+            bytes.clear();
             if pcm.is_empty() {
                 break;
             }
@@ -205,6 +202,15 @@ impl Devices {
         }
     }
 
+    /// Letzter Rest vor dem Schließen; ein Fehler ändert dann nichts mehr.
+    fn drain(&self, session: &mut MeetingSession, origin: u64) {
+        for (track, speaker) in [(&self.mic, Speaker::Du), (&self.sys, Speaker::Gegenüber)] {
+            if let Some(track) = track {
+                let _ = track.drain(session, speaker, origin);
+            }
+        }
+    }
+
     fn lost(&mut self, speaker: Speaker, raw: &str) {
         match speaker {
             Speaker::Du => {
@@ -242,6 +248,8 @@ pub struct CaptureStatus {
 enum SessionCommand {
     Mark(String),
     Note(Option<String>, String, f64),
+    Pause,
+    Resume,
 }
 type MarkerCommand = (SessionCommand, mpsc::SyncSender<Result<(), String>>);
 
@@ -273,7 +281,7 @@ impl LoopbackCapture {
                         .map_err(|e| calm_capture_error("Audio", &e.to_string()))?;
                     let _com = Com;
                     let en = DeviceEnumerator::new().map_err(|e| calm_capture_error("Audio", &e.to_string()))?;
-                    let origin = qpc_hns()?;
+                    let mut origin = qpc_hns()?;
                     let mut devices = Devices::default();
                     devices.reconcile(&en, &home);
                     tx.send(Ok(()))
@@ -284,11 +292,39 @@ impl LoopbackCapture {
                     while !worker_stop.load(Ordering::Acquire) {
                         while let Ok((command, reply)) = marker_rx.try_recv() {
                             let result = match command {
-                                SessionCommand::Mark(text) => qpc_hns().and_then(|now| {
-                                    session
-                                        .mark(now.saturating_sub(origin) as f64 / 10_000_000., text)
-                                        .map_err(|e| e.to_string())
+                                SessionCommand::Mark(text) => session.mark_now(text).map_err(|e| e.to_string()),
+                                SessionCommand::Pause => {
+                                    if !session.paused() {
+                                        // Erst einsortieren, was die Geräte schon geliefert haben, dann beide schließen.
+                                        devices.drain(&mut session, origin);
+                                        let warning = devices.warning();
+                                        devices = Devices::default();
+                                        session.pause(warning);
+                                    }
+                                    Ok(())
+                                }
+                                // Erst öffnen, dann die Pause verlassen: Geht keine Spur auf, bleibt alles, wie es in der Pause war.
+                                SessionCommand::Resume if session.paused() => qpc_hns().and_then(|now| {
+                                    devices.reconcile(&en, &home);
+                                    let opened = if devices.mic.is_some() || devices.sys.is_some() {
+                                        Ok(())
+                                    } else {
+                                        Err(devices.warning().unwrap_or_default())
+                                    };
+                                    match session.resume(opened) {
+                                        Ok(at) => {
+                                            let recorded = (at.unwrap_or(0) as u128 * 10_000_000 / SAMPLE_RATE as u128) as u64;
+                                            origin = now.saturating_sub(recorded);
+                                            last_check = Instant::now();
+                                            Ok(())
+                                        }
+                                        Err(e) => {
+                                            devices = Devices::default();
+                                            Err(e.to_string())
+                                        }
+                                    }
                                 }),
+                                SessionCommand::Resume => Ok(()),
                                 SessionCommand::Note(id, text, anchor_sec) => session
                                     .write_note(id.as_deref(), &text, anchor_sec)
                                     .map(|_| ())
@@ -297,7 +333,7 @@ impl LoopbackCapture {
                             let _ = reply.send(result);
                         }
                         // Gerätewechsel, Trennung und neue Auswahl in den Einstellungen alle 2 s prüfen.
-                        if last_check.elapsed() >= DEVICE_CHECK {
+                        if !session.paused() && last_check.elapsed() >= DEVICE_CHECK {
                             last_check = Instant::now();
                             devices.reconcile(&en, &home);
                         }
@@ -339,12 +375,7 @@ impl LoopbackCapture {
                         status.warning = devices.warning();
                     }
                     // Drain queued packets before stopping the clients.
-                    if let Some(track) = &devices.mic {
-                        let _ = track.drain(&mut session, Speaker::Du, origin);
-                    }
-                    if let Some(track) = &devices.sys {
-                        let _ = track.drain(&mut session, Speaker::Gegenüber, origin);
-                    }
+                    devices.drain(&mut session, origin);
                     Ok(())
                 })();
                 let error = result.err();
@@ -382,6 +413,13 @@ impl LoopbackCapture {
     pub fn write_note(&self, note_id: Option<String>, text: String, anchor_sec: f64) -> Result<(), String> {
         self.command(SessionCommand::Note(note_id, text, anchor_sec))
     }
+    /// Beide Geräte sind geschlossen, wenn das zurückkommt; das Meeting bleibt offen.
+    pub fn pause(&self) -> Result<(), String> {
+        self.command(SessionCommand::Pause)
+    }
+    pub fn resume(&self) -> Result<(), String> {
+        self.command(SessionCommand::Resume)
+    }
     fn command(&self, command: SessionCommand) -> Result<(), String> {
         let (reply, result) = mpsc::sync_channel(1);
         self.markers
@@ -403,7 +441,8 @@ impl LoopbackCapture {
             "Aufnahme-Thread abgestürzt; WAV-Dateien bleiben wiederherstellbar".to_string()
         })?;
         let warning = error.or_else(|| self.status().warning);
-        let meeting = session.finish_with_warning(engine, warning.clone()).map_err(|e| e.to_string())?;
+        let meeting = session.finish_with_warning(engine, warning).map_err(|e| e.to_string())?;
+        let warning = meeting.capture_warning.clone();
         Ok((meeting, warning))
     }
 }

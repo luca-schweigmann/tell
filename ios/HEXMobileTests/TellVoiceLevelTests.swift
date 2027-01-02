@@ -73,7 +73,7 @@ final class TellVoiceLevelTests: XCTestCase {
     /// The recording bars (keyboard strip, 52 pt mini bar, History) at conversational volume:
     /// syllables of −18 dBFS RMS with −34 dBFS valleys, four per second.
     func testRecordingBarsDanceWithHeadroomAtNormalVolume() {
-        let wave = TellVoiceWaveView(style: TellVoiceWaveStyle.resolved())
+        let wave = TellVoiceWaveView()
         wave.hostFades = true
         wave.phase = .recording
         let dt: Float = 1 / 60
@@ -92,7 +92,7 @@ final class TellVoiceLevelTests: XCTestCase {
         XCTAssertGreaterThan(top - valley, 0.12, "syllables open visible valleys")
         XCTAssertLessThan(bars.max() ?? 1, 0.95, "no bar sticks at the top")
 
-        let loud = TellVoiceWaveView(style: TellVoiceWaveStyle.resolved())
+        let loud = TellVoiceWaveView()
         loud.hostFades = true
         loud.phase = .recording
         for _ in 0..<60 { loud.debugStep(dt: dt, loudnessDB: -5) }

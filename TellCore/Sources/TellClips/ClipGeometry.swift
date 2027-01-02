@@ -106,11 +106,6 @@ public enum ClipGeometry {
         return CGPoint(x: (p.x - capture.minX) / capture.width, y: (p.y - capture.minY) / capture.height)
     }
 
-    /// Normiert → Pixel der Ausgabe (Ursprung oben links)
-    public static func denormalize(_ p: CGPoint, in size: CGSize) -> CGPoint {
-        CGPoint(x: p.x * size.width, y: p.y * size.height)
-    }
-
     /// Bild der Größe `source` passt vollständig in `box` (Letterbox), zentriert
     public static func aspectFit(_ source: CGSize, into box: CGRect) -> CGRect {
         guard source.width > 0, source.height > 0 else { return box }

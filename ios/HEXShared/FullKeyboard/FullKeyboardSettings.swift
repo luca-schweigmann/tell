@@ -25,31 +25,6 @@ nonisolated enum DictationBarAutoStart: String, CaseIterable, Sendable {
 /// without Full Access.
 @MainActor
 struct FullKeyboardSettings {
-    static let launchArgument = "--experiment-full-keyboard"
-    static let emojiLaunchArgument = "--experiment-emoji"
-    static let emojiLettersLaunchArgument = "--experiment-emoji-letters"
-    /// Simulator scenes pass `--experiment-keyboard-themes` for Settings › Labs ›
-    /// Key colors.
-    static let keyboardThemesLaunchArgument = "--experiment-keyboard-themes"
-    /// Simulator scenes pass `--keyboard-theme <automatic|black|white|navy|forest|ember>` for
-    /// the full keyboard's theme (with the experiment on).
-    static let keyboardThemeLaunchArgument = "--keyboard-theme"
-    static let swipeLaunchArgument = "--experiment-swipe"
-    static let twoThumbSelectionLaunchArgument = "--experiment-two-thumb-selection"
-    static let trackpadHapticsLaunchArgument = "--experiment-trackpad-haptics"
-    /// Simulator scenes pass `--hex-key left` (or `right`) for Settings › Keyboard › Hex key.
-    static let hexKeyLaunchArgument = "--hex-key"
-    /// Simulator scenes pass `--keyboard dictation-bar` (or `full`) to pick the keyboard.
-    static let keyboardLaunchArgument = "--keyboard"
-    /// Simulator scenes pass `--number-row on` (or `off`) for Settings › Keyboard › Number row.
-    static let numberRowLaunchArgument = "--number-row"
-    /// Simulator scenes pass `--experiment-comma-period-keys` for Settings › Labs ›
-    /// Comma and period keys.
-    static let commaPeriodKeysLaunchArgument = "--experiment-comma-period-keys"
-    /// Simulator scenes pass `--experiment-quick-accents` for Settings › Labs ›
-    /// Quick accents.
-    static let quickAccentsLaunchArgument = "--experiment-quick-accents"
-
     private enum Key {
         static let fullKeyboard = "experiments.fullKeyboard"
         static let autocorrect = "settings.keyboardAutocorrect"
@@ -62,22 +37,12 @@ struct FullKeyboardSettings {
         static let suggestSwearWords = "settings.keyboardSuggestSwearWords"
         static let emoji = "experiments.emoji"
         static let emojiSuggestions = "settings.keyboardEmojiSuggestions"
-        static let emojiLettersUnderEmojiKey = "experiments.emojiLettersUnderEmojiKey"
-        static let keyboardThemes = "experiments.keyboardThemes"
-        static let keyboardTheme = "settings.keyboardTheme"
         static let swipeTyping = "experiments.swipeTyping"
         static let swipeMoreLanguages = "experiments.swipeMoreLanguages"
-        static let swipeDeleteLetterByLetter = "experiments.swipeDeleteLetterByLetter"
-        static let twoThumbSelection = "experiments.twoThumbSelection"
-        static let trackpadHaptics = "experiments.trackpadHaptics"
-        static let hideWordSuggestions = "experiments.hideWordSuggestions"
         static let hexKeyOnLeft = "settings.keyboardHexKeyLeft"
         static let numberRow = "settings.keyboardNumberRow"
         static let keyFlicks = "settings.keyboardKeyFlicks"
         static let dictationBarAutoStart = "settings.dictationBarAutoStart"
-        static let commaPeriodKeys = "experiments.commaPeriodKeys"
-        static let quickAccents = "experiments.quickAccents"
-        static let emojiShortcodes = "experiments.emojiShortcodes"
     }
 
     /// One App Group store for this process. Building `UserDefaults(suiteName:)` per settings
@@ -128,11 +93,10 @@ struct FullKeyboardSettings {
         nonmutating set { defaults?.set(newValue, forKey: Key.spatialAutocorrect) }
     }
 
-    /// Settings › Labs › German spatial autocorrect: lets the Deutsch layout read your
+    /// German spatial autocorrect: lets the Deutsch layout read your
     /// taps with the German model Android ships (`TypingDecoder`), as English, Spanish and
-    /// French already do. Off by default, like every experiment: a keyboard without it types German
-    /// exactly as before (the dictionary engine, and no word list for the letter odds, the
-    /// strip or a bilingual partner). Stored as `experiments.germanSpatialAutocorrect`.
+    /// French already do. The dictionary and predictions can still use word frequencies
+    /// with spatial decoding off.
     var germanSpatialAutocorrect: Bool {
         get { defaults?.object(forKey: Key.germanSpatialAutocorrect) as? Bool ?? true }
         nonmutating set { defaults?.set(newValue, forKey: Key.germanSpatialAutocorrect) }
@@ -140,9 +104,7 @@ struct FullKeyboardSettings {
 
     /// The typing model the keyboard may read `language`'s taps with: its bundled model, with
     /// German's only while both Spatial autocorrect and the German experiment are on; English
-    /// never waits on the experiment. The keyboard asks this for the word list, the
-    /// decoder and a bilingual partner, so one gate keeps a German model out of everything
-    /// until it is chosen; `TypingDecoderModel.bundled` still loads any bundled file for tests.
+    /// never waits on the experiment.
     func typingModel(for language: KeyboardLanguage) -> TypingDecoderModel? {
         if language == .german, !(spatialAutocorrect && germanSpatialAutocorrect) { return nil }
         return TypingDecoderModel.bundled(language.rawValue)
@@ -200,78 +162,12 @@ struct FullKeyboardSettings {
     }
 
     /// Settings › Keyboard › Emoji suggestions: the strip's emoji for the word typed ("cry"
-    /// offers 😭) and just finished, and Emoji shortcodes' while that experiment is on, with
-    /// or without the emoji key. Unset, it follows `emojiKey`, the one switch both used to
+    /// offers 😭) and just finished, with or without the emoji key. Unset, it follows `emojiKey`, the one switch both used to
     /// be, so whoever had emoji on or off keeps both as they were, in the app
     /// and the keyboard alike, whichever runs first.
     var emojiSuggestions: Bool {
         get { defaults?.object(forKey: Key.emojiSuggestions) as? Bool ?? emojiKey }
         nonmutating set { defaults?.set(newValue, forKey: Key.emojiSuggestions) }
-    }
-
-    /// Settings › Labs › ABC under the emoji key: the emoji panel's ABC sits where the
-    /// emoji key that opened it was, so switching back to the letters needs no thumb move.
-    /// Off by default; a panel with no emoji key behind it (the dictation bar's, a standalone
-    /// panel) keeps ABC at the bar's leading end. Stored as
-    /// `experiments.emojiLettersUnderEmojiKey`.
-    var emojiLettersUnderEmojiKey: Bool {
-        get { defaults?.object(forKey: Key.emojiLettersUnderEmojiKey) as? Bool ?? false }
-        nonmutating set { defaults?.set(newValue, forKey: Key.emojiLettersUnderEmojiKey) }
-    }
-
-    /// Settings › Labs › Key colors: the full keyboard draws its own opaque
-    /// colours (black, white, navy, forest or ember) instead of translucent keycaps over
-    /// iOS's glass. Off by default, so the keyboard keeps the system look; the dictation bar
-    /// and iOS's own strip above the keyboard keep it either way. Stored as
-    /// `experiments.keyboardThemes`.
-    var keyboardThemesEnabled: Bool {
-        get { defaults?.object(forKey: Key.keyboardThemes) as? Bool ?? false }
-        nonmutating set { defaults?.set(newValue, forKey: Key.keyboardThemes) }
-    }
-
-    /// Settings › Labs › Key colors: the theme the full keyboard draws with.
-    /// Automatic when unset, unknown, or without the App Group.
-    var keyboardTheme: KeyboardTheme {
-        get {
-            defaults?.string(forKey: Key.keyboardTheme).flatMap(KeyboardTheme.init(rawValue:)) ?? .automatic
-        }
-        nonmutating set { defaults?.set(newValue.rawValue, forKey: Key.keyboardTheme) }
-    }
-
-    /// The theme the full keyboard actually draws with: Automatic until the experiment is
-    /// turned on, whatever theme is stored.
-    var effectiveKeyboardTheme: KeyboardTheme {
-        keyboardThemesEnabled ? keyboardTheme : .automatic
-    }
-
-    /// Settings › Labs › Two-thumb selection: while the space bar is the trackpad, a
-    /// second thumb selects — each thumb moves one end, shown in the strip, with Delete, Cut,
-    /// Copy, Dictate and Cancel once both lift. Off by default. Stored as
-    /// `experiments.twoThumbSelection`; off, a second finger is ignored as it always was.
-    var twoThumbSelection: Bool {
-        get { defaults?.object(forKey: Key.twoThumbSelection) as? Bool ?? false }
-        nonmutating set { defaults?.set(newValue, forKey: Key.twoThumbSelection) }
-    }
-
-    /// Settings › Labs › Trackpad haptics: selection ticks on word starts and line breaks while
-    /// moving the space bar's trackpad, and a crisp stop at the start or end of the text. Off by
-    /// default; the hold's own latch pop follows Haptics. Stored as
-    /// `experiments.trackpadHaptics`.
-    var trackpadHaptics: Bool {
-        get { defaults?.object(forKey: Key.trackpadHaptics) as? Bool ?? false }
-        nonmutating set { defaults?.set(newValue, forKey: Key.trackpadHaptics) }
-    }
-
-    /// Settings › Labs › Hide word suggestions: the strip above the keys stops suggesting
-    /// words (typing and next-word suggestions, swipe readings, the finished word's emoji, and
-    /// the chip that keeps what you typed while a correction is still ahead), while the Hex key,
-    /// Undo, status, notices and the Paste chip stay. Autocorrect still corrects on space, and
-    /// the chip that puts back what a correction replaced stays after Delete; holding a strip
-    /// word to add it to Custom vocabulary needs a suggestion, so it goes. Off by default.
-    /// Stored as `experiments.hideWordSuggestions`; off, the strip suggests exactly as it did.
-    var hideWordSuggestions: Bool {
-        get { defaults?.object(forKey: Key.hideWordSuggestions) as? Bool ?? false }
-        nonmutating set { defaults?.set(newValue, forKey: Key.hideWordSuggestions) }
     }
 
     /// Settings › Keyboard › Swipe typing: slide through a word's letters to type it, on the
@@ -284,24 +180,13 @@ struct FullKeyboardSettings {
         nonmutating set { defaults?.set(newValue, forKey: Key.swipeTyping) }
     }
 
-    /// Settings › Labs › Swipe typing in more languages: a swipe reads the layout
+    /// Swipe typing in more languages: a swipe reads the layout
     /// language's own word list wherever one is bundled, not only on English and Spanish (see
     /// `swipesIn(_:)`). Off by default, like every experiment. Stored as
     /// `experiments.swipeMoreLanguages`; off, only English and Spanish swipe as before.
     var swipeMoreLanguages: Bool {
         get { defaults?.object(forKey: Key.swipeMoreLanguages) as? Bool ?? true }
         nonmutating set { defaults?.set(newValue, forKey: Key.swipeMoreLanguages) }
-    }
-
-    /// Settings › Labs › Delete swiped words letter by letter: delete right after a swipe
-    /// acts as anywhere else and takes one character, instead of the whole swiped word and the
-    /// space the swipe added before it (`FullKeyboardEngine.deleteBackward`). The swipe's record
-    /// clears with that delete, as with any delete, so what remains types like ordinary text.
-    /// Off by default, like every experiment. Stored as
-    /// `experiments.swipeDeleteLetterByLetter`; off, delete takes the whole word back as before.
-    var deletesSwipedWordsLetterByLetter: Bool {
-        get { defaults?.object(forKey: Key.swipeDeleteLetterByLetter) as? Bool ?? false }
-        nonmutating set { defaults?.set(newValue, forKey: Key.swipeDeleteLetterByLetter) }
     }
 
     /// Settings › Keyboard › Hex key: Right (false, the default) or Left. Left puts the Hex key
@@ -329,35 +214,6 @@ struct FullKeyboardSettings {
         nonmutating set { defaults?.set(newValue, forKey: Key.keyFlicks) }
     }
 
-    /// Settings › Labs › Comma and period keys (off by default): a comma just left of the
-    /// space bar and a period just right of it, both a letter wide, on an iPhone's letters page
-    /// in a text field. Stored as `experiments.commaPeriodKeys`.
-    var commaPeriodKeys: Bool {
-        get { defaults?.bool(forKey: Key.commaPeriodKeys) ?? false }
-        nonmutating set { defaults?.set(newValue, forKey: Key.commaPeriodKeys) }
-    }
-
-    /// Settings › Labs › Quick accents: a held letter's callout opens on its language's
-    /// preferred accent (Spanish "o" → "ó"), or the first variant after the key's own where the
-    /// language has none, so letting go types it. Sliding still picks another, and the 123 and
-    /// #+= pages' held symbols are unchanged. Off by default, like every experiment. Stored as
-    /// `experiments.quickAccents`.
-    var quickAccents: Bool {
-        get { defaults?.bool(forKey: Key.quickAccents) ?? false }
-        nonmutating set { defaults?.set(newValue, forKey: Key.quickAccents) }
-    }
-
-    /// Settings › Labs › Emoji shortcodes: the strip offers emoji for a ":name" typed
-    /// after a space or at the start of the field (":pizza"), a tap takes the whole token back
-    /// and types the emoji, and the closing ":" of a name typed in full (":pizza:") types it
-    /// instead. Off by default, so a keyboard without it types colons exactly as before; without
-    /// Full Access the App Group reads false, which is off. Stored as
-    /// `experiments.emojiShortcodes`.
-    var emojiShortcodes: Bool {
-        get { defaults?.object(forKey: Key.emojiShortcodes) as? Bool ?? false }
-        nonmutating set { defaults?.set(newValue, forKey: Key.emojiShortcodes) }
-    }
-
     /// Settings › Keyboard › Auto-start: when the dictation bar starts dictating by itself.
     /// When switching by default.
     var dictationBarAutoStart: DictationBarAutoStart {
@@ -372,71 +228,6 @@ struct FullKeyboardSettings {
     var hexKeyPlacement: HexKeyPlacement {
         hexKeyOnLeft ? .stripLeading : .stripTrailing
     }
-
-    /// Simulator scenes pass `--experiment-full-keyboard` or `--keyboard full|dictation-bar`
-    /// to pick the keyboard, `--experiment-emoji` to turn Emoji on, `--experiment-swipe` for
-    /// Swipe typing (both on by default; the arguments override a stored off),
-    /// `--experiment-emoji-letters` for ABC under the emoji key,
-    /// `--experiment-keyboard-themes` for Key colors and `--keyboard-theme <raw>` for
-    /// the theme it draws,
-    /// `--hex-key left|right` for the Hex key's side, `--number-row on|off` for the number row,
-    /// `--experiment-comma-period-keys` for the comma and period keys, and
-    /// `--experiment-quick-accents` for the quick accents.
-    func applyLaunchArguments(_ arguments: [String] = ProcessInfo.processInfo.arguments) {
-        if arguments.contains(Self.launchArgument) {
-            isEnabled = true
-        }
-        if let index = arguments.firstIndex(of: Self.keyboardLaunchArgument), index + 1 < arguments.count {
-            switch arguments[index + 1] {
-            case "full": isEnabled = true
-            case "dictation-bar": isEnabled = false
-            default: break
-            }
-        }
-        if arguments.contains(Self.emojiLaunchArgument) {
-            emojiKey = true
-            emojiSuggestions = true
-        }
-        if arguments.contains(Self.emojiLettersLaunchArgument) {
-            emojiLettersUnderEmojiKey = true
-        }
-        if arguments.contains(Self.commaPeriodKeysLaunchArgument) {
-            commaPeriodKeys = true
-        }
-        if arguments.contains(Self.quickAccentsLaunchArgument) {
-            quickAccents = true
-        }
-        if arguments.contains(Self.keyboardThemesLaunchArgument) {
-            keyboardThemesEnabled = true
-        }
-        if let index = arguments.firstIndex(of: Self.keyboardThemeLaunchArgument), index + 1 < arguments.count,
-           let theme = KeyboardTheme(rawValue: arguments[index + 1]) {
-            keyboardTheme = theme
-        }
-        if arguments.contains(Self.swipeLaunchArgument) {
-            swipeTyping = true
-        }
-        if arguments.contains(Self.twoThumbSelectionLaunchArgument) {
-            twoThumbSelection = true
-        }
-        if arguments.contains(Self.trackpadHapticsLaunchArgument) {
-            trackpadHaptics = true
-        }
-        if let index = arguments.firstIndex(of: Self.hexKeyLaunchArgument), index + 1 < arguments.count {
-            switch arguments[index + 1] {
-            case "left": hexKeyOnLeft = true
-            case "right": hexKeyOnLeft = false
-            default: break
-            }
-        }
-        if let index = arguments.firstIndex(of: Self.numberRowLaunchArgument), index + 1 < arguments.count {
-            switch arguments[index + 1] {
-            case "on": numberRow = true
-            case "off": numberRow = false
-            default: break
-            }
-        }
-    }
 }
 
 /// Pacing for the keyboard's two clocks: the 30 Hz level tick (in-memory only) and the
@@ -444,7 +235,7 @@ struct FullKeyboardSettings {
 nonisolated enum KeyboardPolling {
     static let levelInterval: TimeInterval = 1.0 / 30
     static let activeBridgeInterval: TimeInterval = 0.25
-    static let idleBridgeInterval: TimeInterval = 1.0
+    static let idleBridgeInterval: TimeInterval = 5
     static let settingsSyncInterval: TimeInterval = 3.0
 }
 

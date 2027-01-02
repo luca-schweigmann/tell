@@ -2,6 +2,7 @@
 //!
 //! `profiles.json` holds the same changes as `ProfileStore` in TellSync, so the
 //! `profiles-v1` vault exchanges them as they are.
+use super::outcome::{Languages, AUTO, OFFERED};
 use super::{durable_write, library_lock, valid_id, Result, Step, Tell};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -30,6 +31,10 @@ pub enum Command {
     SetDefaults {
         fillers_off: bool,
         self_correction: bool,
+    },
+    /// `auto`, one language or several: `de,en`.
+    SetLanguages {
+        languages: String,
     },
     SetIncognito {
         on: bool,
@@ -329,6 +334,13 @@ pub(crate) struct Settings {
     active: Option<String>,
     #[serde(default)]
     defaults: Voice,
+    /// Missing in files of older versions, which had no choice.
+    #[serde(default = "automatic")]
+    languages: String,
+}
+
+fn automatic() -> String {
+    AUTO.into()
 }
 
 impl Settings {
@@ -344,6 +356,7 @@ impl Settings {
             incognito,
             active: None,
             defaults: Voice::default(),
+            languages: automatic(),
         })
     }
 
@@ -360,6 +373,23 @@ impl Settings {
             .find_map(|c| c.profile)
             .map_or(self.defaults, |p| p.voice)
     }
+}
+
+/// The languages a dictation may be in right now. A profile made on another
+/// device can name its own. They only add to the choice: this app does not show
+/// them, so they must not lock anything out.
+pub(crate) fn languages(home: &Path) -> Languages {
+    let settings = Settings::load(home);
+    let profile = changes(home)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|c| Some(&c.id) == settings.active.as_ref())
+        .find_map(|c| c.profile);
+    let own = profile
+        .as_ref()
+        .and_then(|p| p.other.get("language")?.as_str())
+        .unwrap_or(AUTO);
+    Languages::parse(&settings.languages).with(&Languages::parse(own))
 }
 
 /// Nothing dictated while this is true may be stored, learned or sent anywhere.
@@ -693,6 +723,8 @@ impl Tell {
             "incognito": settings.incognito, "active": active, "profiles": profiles,
             "fillersOff": settings.defaults.fillers_off,
             "selfCorrection": settings.defaults.self_correction,
+            "languages": Languages::parse(&settings.languages).stored(),
+            "languageOptions": OFFERED,
             "learned": self.lessons.latest(),
         })
     }
@@ -749,6 +781,10 @@ impl Tell {
             } => {
                 settings.defaults.fillers_off = fillers_off;
                 settings.defaults.self_correction = self_correction;
+                settings.save(&self.home)?;
+            }
+            Command::SetLanguages { languages } => {
+                settings.languages = Languages::chosen(&languages).ok_or("language")?.stored();
                 settings.save(&self.home)?;
             }
             Command::SetIncognito { on } => {
@@ -834,5 +870,43 @@ impl Tell {
         let _ = fs::remove_file(recording.quarantine_path());
         Voice::thaw(self.recordings.dir(), id);
         Ok(())
+    }
+}
+
+/// `vaults.profiles.cases`, which Swift reads in `VaultContractTests`: any order leaves the same profile.
+#[test]
+fn shared_profile_contract() {
+    let v: Value =
+        serde_json::from_str(include_str!("../../../contract/tsb1-vectors.json")).unwrap();
+    let cases = v["vaults"]["profiles"]["cases"].as_array().unwrap();
+    assert!(!cases.is_empty());
+    for case in cases {
+        let texts: Vec<&str> = case["changes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c.as_str().unwrap())
+            .collect();
+        let expected: Vec<Value> = case["winner"]
+            .as_u64()
+            // Compared as this device reads it: optional settings take their default.
+            .map(|i| Change::parse(texts[i as usize].as_bytes()).unwrap())
+            .map(|c| serde_json::to_value(c).unwrap())
+            .into_iter()
+            .collect();
+        let backwards: Vec<&str> = texts.iter().rev().copied().collect();
+        for order in [&texts, &backwards] {
+            let home = tempfile::tempdir().unwrap();
+            fs::create_dir(home.path().join("data")).unwrap();
+            for change in order {
+                receive(home.path(), change.as_bytes()).unwrap();
+            }
+            let stored: Vec<Value> = changes(home.path())
+                .unwrap()
+                .iter()
+                .map(|c| serde_json::to_value(c).unwrap())
+                .collect();
+            assert_eq!(stored, expected, "{}", case["name"]);
+        }
     }
 }

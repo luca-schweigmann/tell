@@ -125,7 +125,7 @@ final class ProfileWorkflowTests: XCTestCase {
                 var ctx = DictationContext(bundleID: bundle)
                 ctx.secure = context == 1
                 let request = DictationRequest(mode: .default, app: bundle, ctx: ctx, terms: [], rawMode: false,
-                    rewrite: false, boostTerms: [], sendEnter: false, incognito: context == 2)
+                    boostTerms: [], sendEnter: false, incognito: context == 2)
                 _ = await pipeline.run(samples: [], request, recognized: ("Guten Morgen", 1))
                 let expected = action != .pasteAndCopy && (context == 0 || (context == 4 && action == .clipboardOnly))
                 if starts != (expected ? 1 : 0) || (bytes > 0) != expected { return "delivery" }
@@ -138,7 +138,7 @@ final class ProfileWorkflowTests: XCTestCase {
                                                       sttMs: nil, polishMs: nil, recording: file.lastPathComponent))
                 let row = try XCTUnwrap(history.row(id: id))
                 do {
-                    _ = try await FileTranscription.run(file, profile: domain, original: HistoryItem(row), recognize: { _, _, _ in
+                    _ = try await FileTranscription.run(file, profile: domain, original: HistoryItem(row), languages: LanguageSelection(), recognize: { _, _, _ in
                         throw CocoaError(.coderInvalidValue)
                     })
                     return "missing error"
@@ -262,7 +262,7 @@ final class ProfileWorkflowTests: XCTestCase {
             let row = HistoryItem(id: 1, ts: nil, app: nil, mode: nil, raw: nil, text: nil)
             do {
                 _ = try await FileTranscription.run(source, profile: nil, original: fault == .reprocess ? row : nil,
-                    incognito: {
+                    languages: LanguageSelection(), incognito: {
                         if fault == .lateIncognito {
                             return (try? fm.contentsOfDirectory(atPath: dir.path).contains { $0.hasSuffix(".done.wav") }) == true
                         }
@@ -282,6 +282,40 @@ final class ProfileWorkflowTests: XCTestCase {
             XCTAssertEqual(try fm.contentsOfDirectory(atPath: dir.path), ["original.wav"], "\(fault)")
             XCTAssertEqual(try Data(contentsOf: source), bytes)
         }
+    }
+
+    /// `tell transcribe` mit `cohere-language de,en` ließ eine russische Stimme durch: Geprüft wurde gegen `.standard` statt
+    /// gegen die Einstellungen der CLI (Kunststimmen-E2E, 24.12.2026).
+    @MainActor
+    func testTranscribeCommandUsesTheLanguagesOfItsOwnSettings() async throws {
+        let suiteName = "test.transcribe.languages.\(UUID().uuidString)"
+        nonisolated(unsafe) let suite = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(suiteName)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer {
+            suite.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: dir)
+        }
+        let file = dir.appendingPathComponent("milena.wav")
+        try WavWriter.write(samples: Array(repeating: 321, count: 1600), to: file)
+        let cap = CLIContracts.Capture()
+        let env = CLIContracts.makeEnv(suite: suite, suiteName: suiteName, home: dir, root: dir, cap: cap)
+        for (languages, message) in [("de,en", FileTranscription.Failure.notUnderstood), ("auto", .privateMode)] {
+            suite.set(languages, forKey: CohereLanguage.defaultsKey)
+            suite.set(false, forKey: "incognitoMode")
+            cap.out.removeAll()
+            let code = await TellCLI.transcribe(["transcribe", file.path, "--json"], env: env) { _, _, _ in
+                // Inkognito ab jetzt: Nach der Schriftprüfung ist Schluss, der Test schreibt nie in einen Verlauf
+                suite.set(true, forKey: "incognitoMode")
+                return LocalSTT.Output(text: "Спасибо за внимание", ms: 1)
+            }
+            let reply = cap.out.joined()
+            XCTAssertEqual(code, 1, languages)
+            XCTAssertTrue(reply.contains(try XCTUnwrap(message.errorDescription)), "\(languages): \(reply)")
+        }
+        await LocalSTT.shared.configure(engine: { .parakeet })
+        XCTAssertTrue(cap.notified.isEmpty)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: dir.path), ["milena.wav"])
     }
 
     func testHookPruningAndCanonicalPath() throws {
@@ -349,12 +383,12 @@ final class ProfileWorkflowTests: XCTestCase {
         profile.sttEngine = .parakeet
         profile.language = "de"
         try MacProfiles.shared.store.save(profile)
-        let first = try await FileTranscription.run(source, profile: nil)
+        let first = try await FileTranscription.run(source, profile: nil, languages: LanguageSelection())
         let bytes = try Data(contentsOf: first.audio)
         let row = try XCTUnwrap(DictationHistory.shared.row(id: first.id))
         let linked = try XCTUnwrap(HistoryItem.linked([row]).first)
         let url = try XCTUnwrap(linked.audioURL)
-        let second = try await FileTranscription.run(url, profile: profile, original: linked)
+        let second = try await FileTranscription.run(url, profile: profile, original: linked, languages: LanguageSelection())
         XCTAssertNotEqual(first.id, second.id)
         XCTAssertEqual(try Data(contentsOf: first.audio), bytes)
         XCTAssertEqual(DictationHistory.shared.row(id: first.id), row)

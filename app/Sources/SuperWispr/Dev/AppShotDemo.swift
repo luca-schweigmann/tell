@@ -60,7 +60,7 @@ enum AppShotDemo {
             now: { w.t }, front: { w.app.map { FrontApp(pid: 0, bundleID: $0.id, name: $0.name, bundleURL: nil) } },
             target: { _, _ in .init(window: nil, display: box(), windowBounds: box()) }, mouse: { nil }, isDark: { false },
             photo: { _, _ in w.photo.map { .success($0) } ?? .failure(.failed("kein Foto")) },
-            secure: { _ in w.app?.secure == true },
+            fieldSafety: { _ in w.app?.secure == true ? .sensitive : .safe },
             facts: { [w] _, _, _, dark in await MainActor.run { facts(w.app, dark) } },
             element: { p, _, _ in w.element.map { MouseTarget(cgPoint: p, role: $0.role, label: $0.label, parentLabel: $0.parent, value: $0.value, selector: $0.selector) } },
             textUnder: { _, _ in [] }))

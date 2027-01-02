@@ -477,9 +477,6 @@ struct ClipSetupView: View {
         .accessibilityLabel(label)
         .accessibilityValue(active ? "an" : "aus")
     }
-
-    /// Einheitlicher Profiltitel (U5, kein Generation AI im öffentlichen UI)
-    static func profileTitle(_ p: MeetingPrivacyProfile) -> String { p.unifiedTitle }
 }
 
 // MARK: - Aufnahme-Leiste (bleibt aus dem Video)

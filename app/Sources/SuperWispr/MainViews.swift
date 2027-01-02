@@ -34,8 +34,6 @@ enum MainSection: String, CaseIterable, Identifiable, Hashable {
     }
     /// ⌘1 bis ⌘4 in Sidebar-Reihenfolge
     var shortcut: Int { (Self.allCases.firstIndex(of: self) ?? 0) + 1 }
-    /// Kein Bereich ist mehr eine Einstellung (die liegen im eigenen Fenster)
-    var isSettings: Bool { false }
     /// Sidebar-Einträge in Reihenfolge
     static var primary: [MainSection] { allCases }
 }

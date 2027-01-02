@@ -43,7 +43,7 @@ fn cursor(text: &str) -> Result<u64> {
 fn refused(status: u16) -> &'static str {
     match status {
         401 | 403 => "authorization",
-        404 => "missing",
+        404 | 410 => "missing",
         409 => "conflict",
         413 => "tooLarge",
         429 => "rateLimit",
@@ -159,7 +159,7 @@ impl<'a, P: Platform> Relay<'a, P> {
             for item in page.items {
                 let seq = cursor(&item.seq)?;
                 if !tsb1::valid_name(&item.name)
-                    || !tsb1::valid_size(item.size)
+                    || item.size > tsb1::MAX_BLOB
                     || seq <= after
                     || !names.insert(item.name.clone())
                 {
@@ -185,8 +185,30 @@ impl<'a, P: Platform> Relay<'a, P> {
         Ok(bytes)
     }
 
-    fn fetch(&mut self, item: &Item) -> Result<Bundle> {
-        Bundle::open(self.key, &self.bytes(item)?)
+    fn fetch(
+        &mut self,
+        name: &str,
+        size: Option<usize>,
+        quarantine: &mut BTreeSet<String>,
+    ) -> Result<Option<Bundle>> {
+        if !tsb1::valid_name(name) {
+            return Err("replica");
+        }
+        match self.request(&format!("/{name}"), None, &|| true) {
+            Ok(bytes) => {
+                if size.is_none_or(|expected| bytes.len() == expected) {
+                    if let Ok(bundle) = Bundle::open(self.key, &bytes) {
+                        return Ok(Some(bundle));
+                    }
+                }
+            }
+            Err("missing") => return Ok(None),
+            Err("tooLarge") => {}
+            Err("network" | "relay" | "rateLimit") if size.is_none() => {}
+            Err(error) => return Err(error),
+        }
+        quarantine.insert(name.to_owned());
+        Ok(None)
     }
 
     /// Fails with "withheld" and sends no body if `permit` refuses once the
@@ -221,23 +243,42 @@ pub(super) fn exchange(
     let mut relay = Relay::new(platform, pairing, &pairing.key);
     let initial = session.capture()?;
     let (items, cursor) = relay.list(session.after())?;
-    let names = items.iter().map(|i| i.name.as_str()).collect();
-    let mut covered = BTreeSet::new();
+    let mut retry = std::mem::take(session.quarantine());
     for item in &items {
-        let b = relay.fetch(item)?;
-        if let Some(s) = &b.snapshot {
-            covered.extend(replaced(&item.name, s, &names));
-        }
-        session.ingest(&initial, b)?;
+        retry.remove(&item.name);
     }
-    // A compacting peer can publish its last part before removing old blobs.
-    // Rebuild only in that overlap, without buffering a vault of cleartext.
+    let fresh = items.iter().map(|i| (i.name.as_str(), Some(i.size)));
+    let previous = retry.iter().map(|name| (name.as_str(), None));
+    let mut quarantine = BTreeSet::new();
+    let mut accepted = Vec::new();
+    let mut snapshots = Vec::new();
+    for (name, size) in fresh.chain(previous) {
+        let Some(mut bundle) = relay.fetch(name, size, &mut quarantine)? else {
+            continue;
+        };
+        if let Some(snapshot) = bundle.snapshot.take() {
+            snapshots.push((name, snapshot));
+        }
+        session.ingest(&initial, bundle)?;
+        accepted.push((name, size));
+    }
+    // Only authenticated parts can supersede earlier batches.
+    let names = accepted.iter().map(|&(name, _)| name).collect();
+    let mut covered = BTreeSet::new();
+    for (head, snapshot) in snapshots {
+        covered.extend(replaced(head, &snapshot, &names));
+    }
     if !covered.is_empty() {
         session.rewind()?;
-        for item in items.iter().filter(|i| !covered.contains(&i.name)) {
-            session.ingest(&initial, relay.fetch(item)?)?;
+        for &(name, size) in &accepted {
+            if !covered.contains(name) {
+                // A changed snapshot during replay invalidates the cover decision.
+                let bundle = relay.fetch(name, size, &mut quarantine)?.ok_or("relay")?;
+                session.ingest(&initial, bundle)?;
+            }
         }
     }
+    *session.quarantine() = quarantine;
     session.commit(initial, Some(cursor))?;
     let mut uploaded = 0;
     let home = session.home;
@@ -259,7 +300,7 @@ pub(super) fn exchange(
         session.acknowledge()?;
         uploaded += 1;
     }
-    Ok((uploaded, items.len() - covered.len()))
+    Ok((uploaded, accepted.len() - covered.len()))
 }
 
 pub(super) fn import(session: &mut Session, key: &tsb1::Key, packets: &[Packet]) -> Result<usize> {

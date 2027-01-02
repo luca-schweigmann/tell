@@ -84,7 +84,7 @@ enum AppShotBench {
                     now: { now - t0 }, front: { FrontApp(pid: 0, bundleID: "app.test", name: "Test", bundleURL: nil) },
                     target: { _, _ in .init(window: nil, display: bounds, windowBounds: bounds) }, mouse: { nil }, isDark: { false },
                     photo: { [pages] _, _ in .success(AppShotPhoto(image: pages[await Counter.shared.next() % 10], bounds: bounds, isWindow: true)) },
-                    secure: { _ in false },
+                    fieldSafety: { _ in .safe },
                     facts: { f, _, _, dark in AppShotFacts(ctx: DictationContext(bundleID: f?.bundleID, appName: f?.name), dark: dark) },
                     element: { _, _, _ in nil }, textUnder: { _, _ in [] }))
                 for k in 0..<n {

@@ -41,7 +41,7 @@ enum FailureContracts {
             let rSec = PipelineContracts.Rig()
             var pSec = rSec.pipeline(local: ane)
             pSec.frontApp = { "com.1password.1password" }
-            pSec.secureNow = { true }
+            pSec.fieldSafetyNow = { .sensitive }
             let outSec = await pSec.run(samples: samples, rSec.req("com.apple.Safari", raw: true, enter: true))
             report("Einfügeziel: Wechsel in Passwortfeld → weiterhin blockiert, kein Enter",
                    outSec.kind == .rescued(.secureField) && rSec.pasted.isEmpty && rSec.enters == 0, "\(outSec.kind)")
@@ -68,7 +68,7 @@ enum FailureContracts {
         do {
             let r = PipelineContracts.Rig()
             var p = r.pipeline(local: ane)
-            p.secureNow = { true }
+            p.fieldSafetyNow = { .sensitive }
             let out = await p.run(samples: samples, r.req("com.apple.Safari", raw: true, enter: true))
             report("Passwortfeld beim Einfügen (Secure Input) → nicht eingefügt, kein Enter, nichts gespeichert",
                    out.kind == .rescued(.secureField) && r.pasted.isEmpty && r.enters == 0 && r.store.all().isEmpty && out.privacy == .secure, "\(out.kind)")
@@ -161,7 +161,7 @@ enum FailureContracts {
                    && h2.search("welt").map(\.id) == [a ?? -1] && mode == 0o600,
                    "ids \(a ?? -1)/\(b ?? -1) mode \(String(mode ?? 0, radix: 8))")
         }
-        // 10) leere Erkennung bei ≥ 0,3 s: „Nichts erkannt“, Aufnahme bleibt, nichts eingefügt
+        // 10) leere Erkennung bei ≥ 0,3 s: „Nichts gehört“, Aufnahme bleibt, nichts eingefügt
         do {
             let r = PipelineContracts.Rig()
             let empty: DictationPipeline.LocalTranscribe = { _, _ in LocalSTT.Output(text: "", ms: 5) }
@@ -170,9 +170,20 @@ enum FailureContracts {
             let kept = RecordingStore.toDelete([rec] + (0..<30).map { i in
                 RecordingStore.Recording(url: URL(fileURLWithPath: "/tmp/n\(i).wav"), date: Date(), seconds: 5, done: true)
             }).isEmpty == false && !RecordingStore.toDelete([rec]).contains(rec)
-            report("Leere Erkennung (0,5 s): „Nichts erkannt“, nichts eingefügt, Aufnahme bleibt",
+            report("Leere Erkennung (0,5 s): „Nichts gehört“, nichts eingefügt, Aufnahme bleibt",
                    out.kind == .nothingRecognized && r.pasted.isEmpty && r.audioKept && kept
-                   && out.hudMessage?.hasPrefix("Nichts erkannt") == true && r.history.count() == 0, out.hudMessage ?? "-")
+                   && out.hudMessage == "Nichts gehört. Aufnahme gesichert." && r.history.count() == 0, out.hudMessage ?? "-")
+        }
+        // 11) fremde Schrift, aus dem Einzeldurchgang wie gestreamt: „Nicht verstanden“, Aufnahme bleibt, nichts eingefügt
+        for streamed in [false, true] {
+            let r = PipelineContracts.Rig()
+            let foreign: DictationPipeline.LocalTranscribe = { _, _ in LocalSTT.Output(text: "Спасибо за внимание", ms: 5) }
+            var p = r.pipeline(local: foreign)
+            p.languages = LanguageSelection("de,en")
+            let out = await p.run(samples: samples, r.req("x"), recognized: streamed ? ("Спасибо за внимание", 5) : nil)
+            report("Fremde Schrift (\(streamed ? "gestreamt" : "Einzeldurchgang")): „Nicht verstanden“, nichts eingefügt, Aufnahme bleibt",
+                   out.kind == .nothingRecognized && out.notUnderstood && r.pasted.isEmpty && r.audioKept && r.history.count() == 0
+                   && out.hudMessage == "Nicht verstanden. Aufnahme gesichert.", out.hudMessage ?? "-")
         }
     }
 }

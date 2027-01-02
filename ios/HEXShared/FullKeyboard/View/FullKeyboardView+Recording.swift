@@ -9,6 +9,15 @@ extension FullKeyboardView {
     /// Reveal the capsule from the trigger. Reduce Motion crossfades in place.
     func setRecording(_ recording: Bool) {
         showsRecording = recording
+        recordingTransition &+= 1
+        let transition = recordingTransition
+        stripView.accessibilityElementsHidden = recording
+        hexKey.isAccessibilityElement = !recording
+        if !recording { syncStripPopupVisibility() }
+        // The reveal masks don't limit hit testing: a leaving panel must let go of the Hex key and
+        // the words under it now, not when its animation ends. A restart mid-way takes it back.
+        recordingPanel?.isUserInteractionEnabled = recording
+        recordingPanel?.accessibilityElementsHidden = !recording
         if !recording {
             if isRecordingCollapsed { setRecordingCollapsed(false) }
             hideRecordingMiniBar()
@@ -50,7 +59,7 @@ extension FullKeyboardView {
                 self.placeReveal(open: true, panel: panel)
             }, completion: { [weak self] _ in
                 // Masked away, the words would still take touches.
-                guard let self, self.showsRecording else { return }
+                guard let self, self.recordingTransition == transition, self.showsRecording else { return }
                 self.stripView.isHidden = true
                 // Neither the idle strip nor a full-width mask needs compositing while listening.
                 self.endReveal(panel)
@@ -62,13 +71,13 @@ extension FullKeyboardView {
             }, completion: { [weak self] _ in
                 // A Hex key still held for push to talk stays in the window (at alpha 0), so its
                 // touch keeps arriving and lifting the finger finishes the dictation.
-                guard let self, self.showsRecording, !self.hexKey.isTracking else { return }
+                guard let self, self.recordingTransition == transition, self.showsRecording, !self.hexKey.isTracking else { return }
                 self.hexKey.isHidden = true
             })
             layoutRecordingMinimizeButton()
         } else if let panel = recordingPanel {
             let finish = { [weak self, weak panel] in
-                guard let self, !self.showsRecording, let panel, panel === self.recordingPanel else { return }
+                guard let self, self.recordingTransition == transition, !self.showsRecording, let panel, panel === self.recordingPanel else { return }
                 self.finishRecordingPresentation()
             }
             guard travels else {
@@ -303,8 +312,7 @@ extension FullKeyboardView {
         after: (() -> Void)? = nil
     ) {
         shown.forEach { $0.isHidden = false }
-        let globeHidden = engine.layout.key(.globe) == nil
-        let accentHidden = engine.activeAccentMenu == nil
+        let transition = recordingTransition
         let duration = window == nil ? 0 : requested
         if duration == 0 {
             shown.forEach { $0.alpha = 1 }
@@ -312,22 +320,23 @@ extension FullKeyboardView {
                 $0.alpha = 0
                 $0.isHidden = true
             }
-            if globeHidden { globeButton.isHidden = true }
-            if accentHidden { accentCallout.isHidden = true }
+            if engine.layout.key(.globe) == nil { globeButton.isHidden = true }
+            if engine.activeAccentMenu == nil { accentCallout.isHidden = true }
             after?()
             return
         }
-        UIView.animate(springDuration: duration, bounce: 0, initialSpringVelocity: 0, delay: delay * MotionDebug.slow, options: [.beginFromCurrentState, .allowUserInteraction]) {
+        UIView.animate(springDuration: duration, bounce: 0, initialSpringVelocity: 0, delay: delay, options: [.beginFromCurrentState, .allowUserInteraction]) {
             shown.forEach { $0.alpha = 1 }
             hidden.forEach { $0.alpha = 0 }
         } completion: { _ in
+            guard self.recordingTransition == transition else { return }
             // A Hex key still held for push to talk stays in the window (at alpha 0), so its
             // touch keeps arriving and lifting the finger finishes the dictation.
             for view in hidden where view.alpha == 0 && (view as? UIControl)?.isTracking != true {
                 view.isHidden = true
             }
-            if globeHidden { self.globeButton.isHidden = true }
-            if accentHidden { self.accentCallout.isHidden = true }
+            if self.engine.layout.key(.globe) == nil { self.globeButton.isHidden = true }
+            if self.engine.activeAccentMenu == nil { self.accentCallout.isHidden = true }
             after?()
         }
     }
@@ -356,7 +365,7 @@ final class RecordingMiniBar: UIView {
     private var currentPhase: DotScopePhase = .hidden
 
     init(loudness: @escaping () -> Float) {
-        scope = TellVoiceWaveView(style: TellVoiceWaveStyle.resolved())
+        scope = TellVoiceWaveView()
         super.init(frame: .zero)
         backgroundColor = .clear
         isUserInteractionEnabled = true

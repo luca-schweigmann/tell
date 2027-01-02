@@ -29,7 +29,7 @@ enum FirstRunProbe {
         let backend = await LocalSTT.shared.prepareEngine()
         let reason = await LocalSTT.shared.cohereFallback
         print("Erkennung: \(backend?.statusName ?? LocalSTT.parakeetName) (Wahl \(config.engine.rawValue), \(config.mode.rawValue), "
-              + "Sprache \(config.language.rawValue)\(reason.map { ", Rückfall: \($0)" } ?? ""))"
+              + "Sprache \(config.languages.stored)\(reason.map { ", Rückfall: \($0)" } ?? ""))"
               + (backend == nil ? "" : String(format: ", geladen in %.1f s", Date().timeIntervalSince(t0))))
 
         let dir = SuperWisprHome.url.appendingPathComponent("probe", isDirectory: true)
@@ -46,7 +46,7 @@ enum FirstRunProbe {
         pipeline.glossary = LocalPostprocess.loadGlossary()
         pipeline.store = DictationStore(url: dir.appendingPathComponent("dictations.jsonl"))
         let req = DictationRequest(mode: .default, app: "probe", ctx: DictationContext(bundleID: "probe"), terms: [],
-                                   rawMode: true, rewrite: false, boostTerms: [], sendEnter: false)
+                                   rawMode: true, boostTerms: [], sendEnter: false)
         let out = await pipeline.run(samples: samples, req)
         if let o = heard.value {
             print(String(format: "Roh (%@, %.0f ms, %.1f s Audio): %@", o.engine, o.ms, Double(samples.count) / 16_000, o.text))

@@ -7,6 +7,11 @@
 //! Dateien daneben und meldet das Ende des Laufs genau einmal ([`RunEnd`]): bei `Ready` lädt `tell.exe` die Erkennung ohne
 //! Neustart, bei `Failed` weist es darauf hin, dass das Modell noch fehlt.
 //!
+//! Ohne Netz beim Erststart: Scheitert das Manifest an einem vorübergehenden Fehler, versucht der Lauf es nach derselben
+//! [`RetryPolicy`] wie bei den Modelldateien erneut. Sind deren Versuche verbraucht, meldet er einmal `Failed` und fragt im
+//! Abstand `max_backoff` weiter, bis das Netz da ist oder jemand abbricht. In den Pausen steht der Zustand auf `failed` mit
+//! dem Grund; ein erneuter [`ModelSetup::start`] („Erneut laden“) versucht es sofort. [`RetryPolicy::none`] heißt: gar nicht.
+//!
 //! Vertrauen (fail-closed): Ist ein SHA-256-Pin gesetzt, muss das geladene Manifest-JSON Byte für Byte dazu passen. Ein
 //! Release-Build (ohne `test-model-feed`) lädt nur über `https://`, nur mit Pin ([`RELEASE_MANIFEST_SHA256`]) und nur Dateien
 //! vom Ursprung des Manifests; ohne hinterlegten Pin meldet er „noch nicht freigeschaltet“, ohne das Netz zu berühren.
@@ -20,8 +25,9 @@ use std::{
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex, Weak,
+        Arc, Condvar, Mutex, Weak,
     },
+    time::Duration,
 };
 
 /// Umgebungsvariable für eine andere Manifest-Adresse (Test-Server); nur mit Feature `test-model-feed` wirksam
@@ -72,7 +78,8 @@ fn sha256_hex(bytes: &[u8]) -> String {
     Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// So endete ein Download-Lauf
+/// So endete ein Download-Lauf. `Failed` kommt auch, wenn das Manifest nach allen regulären Versuchen fehlt und der Lauf in
+/// großen Abständen weiter fragt; danach folgt noch sein wirkliches Ende.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunEnd {
     Ready,
@@ -99,7 +106,8 @@ pub struct ModelSetupOptions {
 struct Extra {
     /// Hintergrund-Lauf aktiv (Manifest holen oder laden)
     busy: bool,
-    /// Manifest wird geholt; der Downloader läuft noch nicht
+    /// Manifest wird geholt; der Downloader läuft noch nicht. Mit `busy` und ohne `preparing` wartet der Lauf nach
+    /// `fetch_error` auf den nächsten Versuch.
     preparing: bool,
     /// Abbruch erbeten; gilt bis zum nächsten Start. Mit `busy` zusammen ist das der Zustand `cancelling`.
     cancel_requested: bool,
@@ -117,7 +125,10 @@ pub struct ModelSetup {
     models_root: PathBuf,
     model_name: String,
     installed: AtomicBool,
+    retry: RetryPolicy,
     extra: Mutex<Extra>,
+    /// Beendet die Pause vor dem nächsten Manifest-Versuch (Abbruch oder erneuter Start)
+    wake: Condvar,
     /// Zustände des letzten Laufs in Reihenfolge (`downloading`, `verifying`, …), für Diagnose und Tests
     trail: Mutex<Vec<&'static str>>,
     on_end: Box<dyn Fn(RunEnd) + Send + Sync>,
@@ -127,7 +138,7 @@ impl ModelSetup {
     pub fn new(options: ModelSetupOptions, on_end: impl Fn(RunEnd) + Send + Sync + 'static) -> Arc<Self> {
         Arc::new_cyclic(|me: &Weak<Self>| {
             let me = me.clone();
-            let downloader = ModelDownloader::new(options.transport.clone()).with_retry(options.retry).with_listener(move |state| {
+            let downloader = ModelDownloader::new(options.transport.clone()).with_retry(options.retry.clone()).with_listener(move |state| {
                 if let Some(me) = me.upgrade() {
                     me.on_state(state);
                 }
@@ -140,7 +151,9 @@ impl ModelSetup {
                 models_root: options.models_root,
                 model_name: options.model_name,
                 installed: AtomicBool::new(options.installed),
+                retry: options.retry,
                 extra: Mutex::new(Extra::default()),
+                wake: Condvar::new(),
                 trail: Mutex::default(),
                 on_end: Box::new(on_end),
             }
@@ -203,11 +216,16 @@ impl ModelSetup {
         out
     }
 
-    /// Startet den Download (auch als neuer Versuch). Läuft schon einer oder liegt das Modell schon da, passiert nichts.
+    /// Startet den Download (auch als neuer Versuch). Läuft schon einer oder liegt das Modell schon da, passiert nichts;
+    /// wartet der Lauf gerade auf den nächsten Manifest-Versuch, kommt dieser sofort.
     pub fn start(self: &Arc<Self>) -> Value {
         {
             let mut extra = self.extra();
             if self.is_installed() || extra.busy {
+                if extra.busy && !extra.cancel_requested && extra.fetch_error.take().is_some() {
+                    extra.preparing = true;
+                    self.wake.notify_all();
+                }
                 return self.status_with(&extra);
             }
             *extra = Extra { busy: true, preparing: true, ..Extra::default() };
@@ -233,6 +251,7 @@ impl ModelSetup {
             let mut extra = self.extra();
             if extra.busy {
                 extra.cancel_requested = true;
+                self.wake.notify_all();
             }
             self.status_with(&extra)
         };
@@ -241,7 +260,7 @@ impl ModelSetup {
     }
 
     fn run(&self) -> RunEnd {
-        let manifest = self.fetch_manifest();
+        let manifest = self.fetch_manifest_with_retry();
         let source = {
             let mut extra = self.extra();
             extra.preparing = false;
@@ -267,6 +286,35 @@ impl ModelSetup {
         }
         *self.extra() = Extra { cancelled: end == RunEnd::Cancelled, ..Extra::default() };
         end
+    }
+
+    fn fetch_manifest_with_retry(&self) -> Result<ModelSource, FailReason> {
+        let mut attempt = 1;
+        loop {
+            let reason = match self.fetch_manifest() {
+                Err(reason) if reason.retryable() && self.retry.attempts > 1 => reason,
+                done => return done,
+            };
+            if attempt == self.retry.attempts {
+                (self.on_end)(RunEnd::Failed);
+            }
+            if !self.wait_for_retry(&reason, self.retry.wait_after(attempt)) {
+                return Err(reason);
+            }
+            attempt = attempt.saturating_add(1);
+        }
+    }
+
+    /// Zeigt `reason` als Zustand und wartet. `false` nach einem Abbruch, sonst ist der nächste Versuch dran.
+    fn wait_for_retry(&self, reason: &FailReason, wait: Duration) -> bool {
+        let mut extra = self.extra();
+        extra.preparing = false;
+        extra.fetch_error = Some(reason.clone());
+        let (mut extra, _) =
+            self.wake.wait_timeout_while(extra, wait, |e| !e.cancel_requested && !e.preparing).unwrap_or_else(|e| e.into_inner());
+        extra.preparing = true;
+        extra.fetch_error = None;
+        !extra.cancel_requested
     }
 
     fn fetch_manifest(&self) -> Result<ModelSource, FailReason> {
@@ -364,5 +412,93 @@ mod tests {
         for bad in ["https://evil.example/a.onnx", "https://downloads.usetell.app:8443/a.onnx", "http://downloads.usetell.app/a.onnx", "not a url"] {
             assert!(source(file(Some(bad))).check_origin(&manifest_url, false).is_err(), "{bad} muss abgelehnt werden");
         }
+    }
+
+    /// Netz für den Erststart: das Manifest scheitert `manifest_errors`-mal, danach kommen Manifest und Datei an
+    struct FlakyNet {
+        manifest_errors: Mutex<u32>,
+        manifest_hits: std::sync::atomic::AtomicU32,
+    }
+
+    const FILE: &[u8] = b"synthetisches Modell";
+
+    impl Transport for FlakyNet {
+        fn get(&self, url: &str, _offset: u64) -> Result<crate::model_download::Response, FailReason> {
+            let body = if url.ends_with("/manifest.json") {
+                self.manifest_hits.fetch_add(1, Ordering::SeqCst);
+                let mut left = self.manifest_errors.lock().unwrap();
+                if *left > 0 {
+                    *left -= 1;
+                    return Err(FailReason::Network("kein Netz".into()));
+                }
+                json!({"name": "m", "files": [{"path": "a.onnx", "size": FILE.len(), "sha256": sha256_hex(FILE)}]}).to_string().into_bytes()
+            } else {
+                FILE.to_vec()
+            };
+            Ok(crate::model_download::Response { status: 200, length: Some(body.len() as u64), range_start: None, body: Box::new(std::io::Cursor::new(body)) })
+        }
+    }
+
+    type Ends = Arc<Mutex<Vec<RunEnd>>>;
+
+    fn offline_setup(errors: u32, attempts: u32, wait: Duration) -> (tempfile::TempDir, Arc<FlakyNet>, Arc<ModelSetup>, Ends) {
+        let dir = tempfile::tempdir().unwrap();
+        let net = Arc::new(FlakyNet { manifest_errors: Mutex::new(errors), manifest_hits: Default::default() });
+        let ends = Ends::default();
+        let seen = ends.clone();
+        let options = ModelSetupOptions {
+            transport: net.clone(),
+            manifest_url: "https://test.invalid/m/manifest.json".into(),
+            models_root: dir.path().join("models"),
+            model_name: "m".into(),
+            installed: false,
+            retry: RetryPolicy { attempts, backoff: wait, max_backoff: wait },
+            expected_manifest_sha256: None,
+        };
+        let setup = ModelSetup::new(options, move |end| seen.lock().unwrap().push(end));
+        (dir, net, setup, ends)
+    }
+
+    fn until(what: &str, ok: impl Fn() -> bool) {
+        let end = std::time::Instant::now() + Duration::from_secs(10);
+        while !ok() {
+            assert!(std::time::Instant::now() < end, "Zeitgrenze: {what}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn manifest_retry_loads_the_model_once_the_network_is_back() {
+        // Innerhalb der regulären Versuche, und danach (2 Versuche, 5 Fehler): beides endet ohne Zutun mit dem Modell
+        for (errors, attempts, want) in [(2, 4, vec![RunEnd::Ready]), (5, 2, vec![RunEnd::Failed, RunEnd::Ready])] {
+            let (dir, net, setup, ends) = offline_setup(errors, attempts, Duration::from_millis(5));
+            setup.start();
+            until("Lauf zu Ende", || ends.lock().unwrap().len() == want.len());
+            assert_eq!(*ends.lock().unwrap(), want, "{errors} Netzfehler: {}", setup.status());
+            assert_eq!(setup.status()["state"], "ready");
+            assert_eq!(net.manifest_hits.load(Ordering::SeqCst), errors + 1);
+            assert_eq!(std::fs::read(dir.path().join("models/m/a.onnx")).unwrap(), FILE);
+        }
+    }
+
+    #[test]
+    fn manifest_retry_wait_shows_the_error_and_can_be_cancelled_or_skipped() {
+        let (_dir, net, setup, ends) = offline_setup(2, 4, Duration::from_secs(3600));
+        let hits = || net.manifest_hits.load(Ordering::SeqCst);
+        setup.start();
+        until("erste Pause", || setup.status()["state"] == "failed");
+        assert_eq!((setup.status()["reason"].clone(), hits()), (json!("network"), 1), "die Pause zeigt den Grund");
+        // Abbruch während der Wartezeit: sofort zu Ende, kein weiterer Versuch
+        assert_eq!(setup.cancel()["state"], "cancelling");
+        until("abgebrochen", || !ends.lock().unwrap().is_empty());
+        assert_eq!(*ends.lock().unwrap(), [RunEnd::Cancelled]);
+        assert_eq!((setup.status()["state"].clone(), hits()), (json!("cancelled"), 1));
+        // „Erneut laden“ während der Wartezeit versucht es sofort
+        setup.start();
+        until("zweite Pause", || setup.status()["state"] == "failed");
+        assert_eq!(setup.start()["preparing"], true);
+        until("Modell da", || ends.lock().unwrap().len() == 2);
+        assert_eq!(*ends.lock().unwrap(), [RunEnd::Cancelled, RunEnd::Ready]);
+        assert_eq!(hits(), 3);
     }
 }

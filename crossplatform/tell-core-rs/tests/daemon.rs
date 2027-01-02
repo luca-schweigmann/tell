@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
-use tell_core::asr::{transcribe_long, AsrEngine, AsrError, MockAsr};
+use tell_core::asr::{transcribe_long, AsrEngine, AsrError, LanguageSelection, MockAsr};
 use tell_core::daemon::{request, request_json, Daemon, DaemonError, End, Engine, Services, Started, StopCapture, Stopper};
 use tell_core::platform::{CmdOutput, HotkeyBackend, HotkeyEvent, InjectError, ScriptedRunner, TextInjector, TriggerId};
 use tell_core::recorder::{RecordingStore, SessionState};
@@ -243,6 +243,72 @@ fn every_failure_keeps_the_recording_and_tells_the_user() {
         assert!(r.screen.hints.lock().unwrap().iter().any(|h| h.contains("gesichert")));
         r.end().unwrap();
     }
+}
+
+/// Zwei Sätze mit Pause: ganz erkannt fehlt der zweite, einzeln kommen beide. `hang` hängt am zweiten Stück.
+struct Loses {
+    whole: &'static str,
+    languages: &'static str,
+    hang: bool,
+}
+const TWO_SENTENCES: usize = 8 * 16_000;
+fn two_sentences() -> Vec<i16> {
+    let mut pcm = vec![2000; TWO_SENTENCES];
+    pcm[56_000..72_000].fill(0);
+    pcm
+}
+impl AsrEngine for Loses {
+    fn name(&self) -> String {
+        "verliert einen Satz".into()
+    }
+    fn languages(&self) -> LanguageSelection {
+        LanguageSelection::parse(self.languages)
+    }
+    fn transcribe(&self, s: &[f32], _: u32) -> Result<String, AsrError> {
+        if s.iter().all(|x| *x == 0.0) {
+            return Ok(String::new()); // Aufwärmen
+        }
+        if s.len() == TWO_SENTENCES {
+            return Ok(self.whole.into());
+        }
+        let second = s[0] == 0.0;
+        if second && self.hang {
+            std::thread::sleep(Duration::from_secs(3600));
+        }
+        Ok(if second { "Please send me the file." } else { "Ich komme morgen." }.into())
+    }
+}
+
+#[test]
+fn a_sentence_lost_at_a_language_switch_comes_back_from_the_second_run() {
+    let r = run(two_sentences(), Screen::default(), PATIENT, || Ok(Arc::new(Loses { whole: "Ich komme morgen.", languages: "de,en", hang: false })));
+    r.ask("start");
+    assert_eq!(r.ask("stop")["text"], "Ich komme morgen. Please send me the file.");
+    assert!(r.pending().is_empty());
+    r.end().unwrap();
+}
+
+#[test]
+fn a_hanging_second_run_delivers_the_first_text_and_restarts_the_engine() {
+    let r = run(two_sentences(), Screen::default(), Duration::from_millis(400), || Ok(Arc::new(Loses { whole: "Ich komme morgen.", languages: "de,en", hang: true })));
+    r.ask("start");
+    r.ask("stop");
+    let recordings = r.dir.path().join("recordings");
+    assert!(matches!(r.thread.join().unwrap(), Err(DaemonError::Hung)));
+    assert_eq!(*r.screen.pasted.lock().unwrap(), ["Ich komme morgen."]);
+    assert!(RecordingStore::new(&recordings).pending().is_empty(), "zugestellt, nicht in Quarantäne");
+}
+
+#[test]
+fn foreign_script_is_reported_as_not_understood_and_never_pasted() {
+    let r = run(two_sentences(), Screen::default(), PATIENT, || Ok(Arc::new(Loses { whole: "うん。", languages: "de,en", hang: false })));
+    r.ask("start");
+    let v = r.ask("stop");
+    assert_eq!(v["error"]["code"], "not_understood", "{v}");
+    assert!(r.screen.pasted.lock().unwrap().is_empty());
+    assert_eq!(r.pending(), [(SessionState::Recorded, None)]);
+    assert!(r.screen.hints.lock().unwrap().iter().any(|h| h.contains("Nicht verstanden") && h.contains("gesichert")));
+    r.end().unwrap();
 }
 
 #[test]
@@ -963,6 +1029,29 @@ fn live_dictation_jumps_between_recovery_items_and_is_never_marked_done_by_recov
     }
     assert_eq!(pending_ids.len(), 2);
     assert!(std::fs::read_dir(r.dir.path().join("recordings")).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".done.wav")).count() == 1);
+    r.end().unwrap();
+}
+
+/// Ein Neustart hört eine nicht verstandene Aufnahme nicht noch einmal, eine unterbrochene schon. Der ausdrückliche Auftrag
+/// nimmt auch die nicht verstandene.
+#[test]
+fn startup_leaves_a_dictation_alone_that_was_not_understood() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = RecordingStore::new(dir.path().join("recordings"));
+    let old: Vec<_> = (0..2)
+        .map(|_| {
+            let mut rec = store.start(16_000).unwrap();
+            rec.write_block(&vec![100i16; 16_000]).unwrap();
+            rec.finish().unwrap()
+        })
+        .collect();
+    std::fs::write(old[0].raw_text_path(), "Спасибо за внимание").unwrap();
+    let r = run_in(dir, vec![], 0, Screen::default(), PATIENT, || Ok(Arc::new(MockAsr::text("nachgeholt"))));
+    eventually("unterbrochene Aufnahme nachgeholt", || old[1].text_path().exists() && r.ask("status")["recovering"] == 0);
+    assert!(!old[0].text_path().exists() && old[0].wav.exists(), "nicht verstanden bleibt liegen");
+    let v = request_json(&r.socket, &serde_json::json!({"cmd": "recover"})).unwrap();
+    assert_eq!(v["transcribed"], 2, "{v}");
+    assert_eq!(std::fs::read_to_string(old[0].text_path()).unwrap(), "nachgeholt");
     r.end().unwrap();
 }
 

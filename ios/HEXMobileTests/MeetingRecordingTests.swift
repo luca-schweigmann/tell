@@ -1,5 +1,6 @@
 import AVFAudio
 import Foundation
+import Observation
 import os
 import TellShared
 import TellMeetings
@@ -361,6 +362,240 @@ final class MeetingRecordingTests: XCTestCase {
         XCTAssertEqual(recovered.calendarEventTitle, "Quartalsplanung")
         XCTAssertEqual(recovered.audioChunkCount, 1)
         XCTAssertFalse(recovered.isLocalOnly, "a cleanly finalized Standard recording stays Standard")
+    }
+
+    func testSignalRequiresEightRecordedSecondsAndOnlyPublishesTransitions() async throws {
+        let dir = try makeTempDir()
+        let activity = MeetingActivity()
+        var clock = Date(timeIntervalSince1970: 1_780_000_000)
+        let recorder = makeRecorder(dir: dir, companion: makeCompanion(in: dir), activity: activity, now: { clock })
+        recorder.isLocalOnly = true
+        recorder.localLabel = "POINT"
+        XCTAssertNotNil(recorder.startMeeting())
+        func feed(_ amplitude: Int16, samples: Int) {
+            clock.addTimeInterval(Double(samples) / 16_000)
+            recorder.ingestSamplesForTesting(Array(repeating: amplitude, count: samples))
+            recorder.checkCaptureWatchdog()
+        }
+        feed(0, samples: 8 * 16_000 - 1)
+        XCTAssertTrue(activity.signals.isEmpty)
+        feed(0, samples: 1)
+        for _ in 0..<10 { feed(0, samples: 16_000) }
+        XCTAssertEqual(activity.signals, ["Kein Ton"])
+        feed(1_000, samples: 1_600)
+        feed(50, samples: 8 * 16_000)
+        XCTAssertEqual(activity.signals, ["Kein Ton", "Sehr leise"])
+        _ = recorder.addMarker(label: "Vertrauliche Notiz")
+        XCTAssertEqual(activity.signals.last, "Sehr leise")
+        feed(2_000, samples: 12 * 16_000)
+        XCTAssertEqual(activity.signals.last, "Aufnahme")
+        feed(0, samples: 12 * 16_000)
+        XCTAssertEqual(activity.signals.last, "Kein Ton")
+        recorder.handleInterruptionBegan()
+        XCTAssertFalse(recorder.handleInterruptionEnded(shouldResume: false))
+        XCTAssertTrue(recorder.resumeMeeting())
+        feed(0, samples: 7 * 16_000)
+        XCTAssertEqual(activity.signals.last, "Aufnahme")
+        _ = await recorder.stopMeeting()
+        XCTAssertEqual(activity.signals, ["Kein Ton", "Sehr leise", "Sehr leise", "Aufnahme", "Kein Ton", "Aufnahme"])
+        XCTAssertTrue(activity.labels.isEmpty)
+        XCTAssertEqual(activity.stages, [.interrupted, .saving])
+        XCTAssertEqual(activity.finishCalls, 1)
+    }
+
+    func testSignalUpdatesAreCoalescedAndInterruptionsStayImmediate() async throws {
+        let dir = try makeTempDir()
+        var clock = Date(timeIntervalSince1970: 1_780_000_000)
+        let activity = MeetingActivity()
+        let recorder = makeRecorder(dir: dir, companion: makeCompanion(in: dir), activity: activity, now: { clock })
+        XCTAssertNotNil(recorder.startMeeting())
+        func second(_ level: Int16) {
+            clock.addTimeInterval(1)
+            recorder.ingestSamplesForTesting(Array(repeating: level, count: 16_000))
+            recorder.checkCaptureWatchdog()
+        }
+        for _ in 0..<8 { second(0) }
+        XCTAssertEqual(activity.signals, ["Kein Ton"])
+        for _ in 0..<11 { second(500) }
+        XCTAssertEqual(activity.signals, ["Kein Ton"])
+        second(500)
+        XCTAssertEqual(activity.signals, ["Kein Ton", "Aufnahme"])
+        for _ in 0..<8 { second(0) }
+        for _ in 0..<4 { second(500) }
+        XCTAssertEqual(activity.signals, ["Kein Ton", "Aufnahme"], "Discard obsolete warnings")
+        for _ in 0..<8 { second(50) }
+        XCTAssertEqual(activity.signals.last, "Sehr leise")
+        recorder.handleInterruptionBegan()
+        XCTAssertEqual(activity.stages, [.interrupted])
+        XCTAssertTrue(recorder.resumeMeeting())
+        XCTAssertEqual(activity.signals.last, "Aufnahme")
+        _ = await recorder.stopMeeting()
+        XCTAssertEqual(activity.finishCalls, 1)
+    }
+
+    func testLockScreenAcceptsOnlyKnownSignalText() throws {
+        let titles: [(TellMeetingActivityAttributes.Stage, String)] = [
+            (.warmReady, "Tell bereit"), (.recording, "Aufnahme läuft"), (.interrupted, "Aufnahme unterbrochen"),
+            (.paused, "Pausiert"),
+            (.saving, "Wird gesichert"), (.saved, "Meeting gesichert"), (.unsaved, "Noch nicht gesichert")
+        ]
+        for (stage, title) in titles {
+            for input in ["Kein Ton", "Sehr leise", "POINT · Testkunde · Notiz · Transkript"] {
+                let status = TellMeetingLiveActivityCoordinator.safeStatus(input, for: stage)
+                var state = TellMeetingActivityAttributes.lockScreenState(
+                    stage: stage, startedAt: Date(), includedPreRollSeconds: 60, markerCount: 7,
+                    isLocalOnly: true, statusText: status
+                )
+                let encoded = String(decoding: try JSONEncoder().encode(state), as: UTF8.self)
+                for forbidden in ["POINT", "Testkunde", "Notiz", "Transkript"] {
+                    XCTAssertFalse(encoded.contains(forbidden))
+                }
+                XCTAssertNil(state.localLabel)
+                let signal = stage == .recording && !input.contains("POINT") ? input : nil
+                XCTAssertEqual(status == input, signal != nil)
+                XCTAssertEqual(state.signal, signal)
+                XCTAssertEqual(state.title, signal ?? title)
+                state.statusText = input
+                XCTAssertEqual(state.title, signal ?? title, "Untrusted payloads also use fixed titles")
+            }
+        }
+    }
+
+    func testOnlyRecognitionCopyIsLeveledAndFailuresRemainRetryable() async throws {
+        let url = try makeTempDir().appendingPathComponent("chunk-001.wav")
+        let samples = (0..<48_000).map { i in
+            i % 8_000 < 4_000 ? Int16(70 * sin(Double(i) * 0.1)) : Int16(0)
+        }
+        let bytes = WavWriter.data(samples: samples)
+        try bytes.write(to: url)
+        let copy = OSAllocatedUnfairLock<URL?>(initialState: nil)
+        let result = await TellMeetingRecorder.transcribeMeetingAudio(url) { temporary in
+            copy.withLock { $0 = temporary }
+            let leveled = try WavReader.read16kMono(temporary.path)
+            XCTAssertEqual(leveled.count, samples.count)
+            XCTAssertNil(SpeechGate.pre(leveled))
+            let attrs = try FileManager.default.attributesOfItem(atPath: temporary.path)
+            // Some simulator runtimes omit data protection attributes entirely.
+            #if !targetEnvironment(simulator)
+            XCTAssertNotNil(attrs[.protectionKey])
+            #endif
+            if let protection = attrs[.protectionKey] {
+                XCTAssertEqual(protection as? FileProtectionType, .complete)
+            }
+            throw CocoaError(.fileReadUnknown)
+        }
+        XCTAssertNil(result)
+        let temporary = try XCTUnwrap(copy.withLock { $0 })
+        XCTAssertNotEqual(temporary, url)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: temporary.path))
+        XCTAssertEqual(try Data(contentsOf: url), bytes)
+        try WavWriter.data(samples: Array(repeating: 0, count: 48_000)).write(to: url)
+        struct NoSpeech: NoSpeechError { let meansNoSpeech = true }
+        let checked = OSAllocatedUnfairLock(initialState: false)
+        let silence = await TellMeetingRecorder.transcribeMeetingAudio(url) { input in
+            XCTAssertEqual(input, url)
+            checked.withLock { $0 = true }
+            throw await SpeechCheck.emptyError(NoSpeech(), for: input)
+        }
+        XCTAssertTrue(checked.withLock { $0 })
+        XCTAssertEqual(silence, "")
+        try Data([0, 1]).write(to: url)
+        let corrupt = await TellMeetingRecorder.transcribeMeetingAudio(url) { _ in "Erfunden" }
+        XCTAssertNil(corrupt)
+    }
+
+    func testSpeechInNoiseReachesTranscriberEvenWhenLevelerCannotIsolateIt() async throws {
+        // Two changing speech bands in broadband noise. The total RMS hardly moves.
+        var seed: UInt64 = 2026
+        let samples = (0..<32_000).map { i -> Int16 in
+            seed = seed &* 6364136223846793005 &+ 1
+            let noise = Int16(truncatingIfNeeded: seed >> 32) / 28
+            guard i % 5_120 < 3_200 else { return noise }
+            let angle = 2 * Double.pi * Double(i) / 16_000
+            let pitch = i % 10_240 < 5_120 ? 350.0 : 450.0
+            return noise + Int16(850 * (sin(angle * pitch) + sin(angle * 1_250)))
+        }
+        let url = try makeTempDir().appendingPathComponent("chunk-001.wav")
+        let data = WavWriter.data(samples: samples)
+        try data.write(to: url)
+        XCTAssertTrue(MeetingAudioLeveler.prepare(samples) == nil)
+        XCTAssertTrue(try XCTUnwrap(InventedWords.Audibility(url: url)).soundsLikeSpeech)
+        let result = await TellMeetingRecorder.transcribeMeetingAudio(url) { input in
+            XCTAssertEqual(input, url)
+            XCTAssertEqual(try Data(contentsOf: input), data)
+            return await SpeechCheck.heard("Ja", in: input)
+        }
+        XCTAssertEqual(result, "Ja")
+        let retry = await TellMeetingRecorder.transcribeMeetingAudio(url) { _ in throw SpeechCheck.NotUnderstood() }
+        XCTAssertNil(retry)
+    }
+
+    func testForegroundDuringStopDoesNotMissTheHandoff() async throws {
+        let dir = try makeTempDir()
+        let companion = makeCompanion(in: dir)
+        let activity = MeetingActivity()
+        var background = true
+        activity.onFinish = { background = false }
+        let recorder = makeRecorder(
+            dir: dir, companion: companion, activity: activity, isInBackground: { background },
+            transcribe: { _ in "Erkannt" }
+        )
+        recorder.startMeeting()
+        recorder.ingestSamplesForTesting(numbered(0..<16_000))
+        _ = await recorder.stopMeeting()
+        await recorder.transcriptionWorker.waitUntilIdle()
+        let meeting = try XCTUnwrap(companion.meetingStore.loadAll().first)
+        XCTAssertFalse(meeting.needsTranscription)
+        XCTAssertEqual(meeting.transcript.map(\.text), ["Erkannt"])
+    }
+
+    func testModelReadyResumesQueueWithoutAnotherForeground() async throws {
+        try await checkTranscriptionResumes(unloadDuringLastChunk: false)
+    }
+
+    func testModelUnloadedDuringLastChunkRetriesOnceReady() async throws {
+        try await checkTranscriptionResumes(unloadDuringLastChunk: true)
+    }
+
+    private func checkTranscriptionResumes(unloadDuringLastChunk: Bool) async throws {
+        let dir = try makeTempDir()
+        let companion = makeCompanion(in: dir)
+        let model = MeetingModelReadiness()
+        model.ready = unloadDuringLastChunk
+        let calls = OSAllocatedUnfairLock(initialState: 0)
+        let recognized = expectation(description: "Model ready")
+        let recorder = TellMeetingRecorder(
+            audio: MeetingAudio(), companion: companion, activity: MeetingActivity(),
+            recordingsRoot: dir.appendingPathComponent("MeetingsAudio", isDirectory: true),
+            isWarmKeepaliveActive: { false }, isInBackground: { false }, isLowPowerMode: { true },
+            transcribeChunk: { _ in
+                let attempt = calls.withLock { $0 += 1; return $0 }
+                if unloadDuringLastChunk && attempt == 1 {
+                    await MainActor.run { model.ready = false }
+                    return nil
+                }
+                recognized.fulfill()
+                return "Erkannt"
+            },
+            isModelReady: { model.ready }
+        )
+        recorder.startMeeting()
+        recorder.ingestSamplesForTesting(numbered(0..<16_000))
+        _ = await recorder.stopMeeting()
+        if unloadDuringLastChunk {
+            await recorder.transcriptionWorker.waitUntilIdle()
+        } else {
+            recorder.resumePendingTranscriptionsIfPossible()
+            XCTAssertTrue(recorder.transcriptionWorker.isIdle)
+        }
+        XCTAssertEqual(companion.meetings.first?.needsTranscription, true)
+        model.ready = true
+        await fulfillment(of: [recognized], timeout: 3)
+        await recorder.transcriptionWorker.waitUntilIdle()
+        let saved = try XCTUnwrap(companion.meetingStore.loadAll().first)
+        XCTAssertFalse(saved.needsTranscription)
+        XCTAssertEqual(saved.transcript.map(\.text), ["Erkannt"])
+        XCTAssertEqual(calls.withLock { $0 }, unloadDuringLastChunk ? 2 : 1)
     }
 
     func testSavedIsShownOnlyAfterTheMeetingIsOnDisk() async throws {
@@ -1564,27 +1799,44 @@ private final class MeetingAudio: AudioManaging {
 }
 
 @MainActor
+@Observable
+private final class MeetingModelReadiness {
+    var ready = false
+}
+
+@MainActor
 private final class MeetingActivity: TellMeetingActivityManaging {
     var stages: [TellMeetingActivityAttributes.Stage] = []
+    var signals: [String] = []
+    var labels: [String] = []
     var finishCalls = 0
     var failCalls = 0
     var onFinish: (() -> Void)?
 
     func showWarmReady(expiresAt: Date, isLocalOnly: Bool, localLabel: String?) {}
     func endWarmReady() {}
-    func startMeeting(meetingID: String, startedAt: Date, includedPreRollSeconds: Int, isLocalOnly: Bool, localLabel: String?) {}
+    func startMeeting(meetingID: String, startedAt: Date, includedPreRollSeconds: Int, isLocalOnly: Bool, localLabel: String?) {
+        if let localLabel { labels.append(localLabel) }
+    }
     func updateMeeting(
         stage: TellMeetingActivityAttributes.Stage,
         startedAt: Date,
+        pausedAt: Date?,
         includedPreRollSeconds: Int,
         markerCount: Int,
         isLocalOnly: Bool,
         localLabel: String?,
         statusText: String
     ) {
-        if stage != .recording, stage != .interrupted { stages.append(stage) }
+        if let localLabel { labels.append(localLabel) }
+        if stage == .recording {
+            signals.append(statusText)
+        } else {
+            stages.append(stage)
+        }
     }
     func finishMeeting(startedAt: Date, includedPreRollSeconds: Int, markerCount: Int, isLocalOnly: Bool, localLabel: String?) {
+        if let localLabel { labels.append(localLabel) }
         finishCalls += 1
         onFinish?()
     }

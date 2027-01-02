@@ -7,11 +7,6 @@ nonisolated enum EmptyCapture {
     /// with audio always reaches recognition. Kept for callers that profile very short audio.
     static let minimumDuration: TimeInterval = 0.30
 
-    static func isTooShort(frames: Int64, sampleRate: Double) -> Bool {
-        guard sampleRate > 0, frames > 0 else { return true }
-        return Double(frames) / sampleRate < minimumDuration
-    }
-
     /// Errors that mean nothing was said, or that the person stopped it: the dictation ends
     /// without a message. Whether its recording may go is `deletesRecording`.
     static func endsQuietly(_ error: Error) -> Bool {

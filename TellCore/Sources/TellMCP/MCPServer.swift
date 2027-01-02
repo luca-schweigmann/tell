@@ -193,7 +193,7 @@ public final class MCPServer: @unchecked Sendable {
         [
             "name": "tell_get_meeting",
             "title": "Meeting lesen",
-            "description": "Ein freigegebenes Meeting komplett (widerrufen: Fehler access_revoked): Eigene Notizen (wörtlich, mit Zeitanker), Hybrid-Notizen mit belegten Aussagen (claims[].evidence[] = wörtliches Zitat mit segment_id, t0, t1, speaker_id), To-dos, nicht notierte Themen, wichtige Momente mit Kontext, Lücken und Transkript (Du/Gegenüber, vermutetes Echo markiert). Belege tragen playback = tell://-Adresse, die die Stelle in Tell öffnet.",
+            "description": "Ein freigegebenes Meeting komplett (widerrufen: Fehler access_revoked): Eigene Notizen (wörtlich, mit Zeitanker), Hybrid-Notizen mit belegten Aussagen (claims[].evidence[] = wörtliches Zitat mit segment_id, t0, t1, speaker_id), To-dos, nicht notierte Themen, Marker mit Kontext, Lücken und Transkript (Du/Gegenüber, vermutetes Echo markiert). Belege tragen playback = tell://-Adresse, die die Stelle in Tell öffnet.",
             "inputSchema": ["type": "object", "additionalProperties": false, "required": ["id"],
                             "properties": [
                                 "id": ["type": "string", "description": "Meeting-ID aus tell_list_meetings oder tell_search_meetings"],
@@ -204,7 +204,7 @@ public final class MCPServer: @unchecked Sendable {
         [
             "name": "tell_search_meetings",
             "title": "In allen Meetings suchen",
-            "description": "Volltextsuche über Titel, Notizen, wichtige Momente und Transkripte der freigegebenen Meetings (ohne Groß-/Kleinschreibung und Akzente, alle Wörter müssen in derselben Stelle vorkommen). Jeder Treffer liefert ein wörtliches Zitat-Snippet mit meeting_id, field, ref_id (Segment- oder Notiz-ID), t (Meeting-Sekunde), speaker und bei Transkript-Treffern playback (tell://-Adresse, öffnet die Stelle in Tell).",
+            "description": "Volltextsuche über Titel, Notizen, Marker und Transkripte der freigegebenen Meetings (ohne Groß-/Kleinschreibung und Akzente, alle Wörter müssen in derselben Stelle vorkommen). Jeder Treffer liefert ein wörtliches Zitat-Snippet mit meeting_id, field, ref_id (Segment- oder Notiz-ID), t (Meeting-Sekunde), speaker und bei Transkript-Treffern playback (tell://-Adresse, öffnet die Stelle in Tell).",
             "inputSchema": ["type": "object", "additionalProperties": false, "required": ["query"],
                             "properties": filterProps.merging([
                                 "query": ["type": "string", "minLength": 1, "description": "Suchwörter, z. B. \"Budget Yoga\""],

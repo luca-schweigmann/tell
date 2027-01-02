@@ -27,7 +27,7 @@ enum STTBatch {
                 let backend = await LocalSTT.shared.prepareEngine()
                 cohereReady = backend != nil
                 let config = await LocalSTT.shared.config
-                print("SuperWispr STT: Erkennung \(backend?.statusName ?? LocalSTT.parakeetName), \(config.mode.rawValue), Sprache \(config.language.rawValue)")
+                print("SuperWispr STT: Erkennung \(backend?.statusName ?? LocalSTT.parakeetName), \(config.mode.rawValue), Sprache \(config.languages.stored)")
             }
             if cohereReady {
                 try? await LocalSTT.shared.load(modelDir: modelDir)
@@ -78,8 +78,8 @@ enum STTBatch {
                         let f = SpeechGate.features(pcm)
                         row["gate"] = ["peak": num(Double(f.peakDb), 1), "floor": num(Double(f.floorDb), 1), "p50": num(Double(f.p50Db), 1),
                                        "p95": num(Double(f.p95Db), 1), "loud_s": num(f.loudSeconds, 2), "run_s": num(f.longestRun, 2),
-                                       "conf": num(Double(r.confidence), 3),
-                                       "tok": r.tokens.map { [num($0.start, 2), num($0.end, 2), num(Double($0.conf), 3)] }]
+                                       "conf": r.confidence.map { num(Double($0), 3) as Any } ?? NSNull(),
+                                       "tok": r.tokens.map { t -> [Any] in [num(t.start, 2), num(t.end, 2), t.conf.map { num(Double($0), 3) as Any } ?? NSNull()] }] as [String: Any]
                     }
                     var data = try JSONSerialization.data(withJSONObject: row, options: [.sortedKeys, .withoutEscapingSlashes])
                     data.append(0x0A)

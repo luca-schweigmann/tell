@@ -3,12 +3,14 @@
 #[cfg(target_os = "android")]
 mod android;
 pub mod meetings;
+mod outcome;
 pub mod profiles;
 pub mod runtime;
 pub mod sync;
 #[cfg(test)]
 mod tests;
 
+use outcome::{Careful, NOT_UNDERSTOOD};
 use profiles::{Lessons, Private, PrivateSlot, Settings, Voice};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -140,7 +142,16 @@ impl Job {
                 id,
                 home,
                 clean,
-            } => return profiles::transcribe_private(&slot, &id, &home, clean, engine),
+            } => {
+                let engine = Careful::new(engine, profiles::languages(&home));
+                let done = profiles::transcribe_private(&slot, &id, &home, clean, &engine);
+                if done.is_err() && engine.not_understood() {
+                    // Incognito keeps nothing that did not become text.
+                    profiles::lock(&slot).take_if(|clip| clip.id == id);
+                    return Err(NOT_UNDERSTOOD);
+                }
+                return done;
+            }
             Job::Dictation {
                 recordings,
                 recording,
@@ -148,13 +159,21 @@ impl Job {
                 voice,
             } => (recordings, recording, home, voice),
         };
+        // As chosen now, not when it was recorded: a retry after a wrong choice has to work.
+        let careful = Careful::new(engine, profiles::languages(&home));
+        let engine: &dyn AsrEngine = &careful;
         let post = |raw: &str| voice.finish(raw, &home);
         let text = recordings
             .transcribe_only(&recording, engine, &post)
             .map_err(|error| match error {
                 DeliverError::NothingRecognized { .. } => "empty",
+                DeliverError::NotUnderstood { .. } => NOT_UNDERSTOOD,
                 DeliverError::Asr { .. } | DeliverError::Stuck { .. } => "asr",
                 _ => "storage",
+            })
+            .map_err(|code| match careful.not_understood() {
+                true => NOT_UNDERSTOOD,
+                false => code,
             })?;
         recordings.mark_done(&recording).map_err(|_| "storage")?;
         Voice::thaw(recordings.dir(), &recording.id);

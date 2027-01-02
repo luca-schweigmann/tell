@@ -239,13 +239,15 @@ final class RecordingCapsuleTests: XCTestCase {
                 view.frame = CGRect(x: 0, y: 0, width: width, height: view.preferredHeight)
                 view.layoutIfNeeded()
                 XCTAssertNil(view.micHoldNotice)
+                let dictateTarget = view.hexKey.frame
                 view.didInsertDictation("Bin gleich da", before: "", after: "")
                 model.setMicHoldSecondsLeft(42)
                 // The strip follows the model on the next run loop turn.
                 try await Task.sleep(for: .milliseconds(150))
                 view.layoutIfNeeded()
+                XCTAssertEqual(view.hexKey.frame, dictateTarget, "The next tap must reach the same key")
                 XCTAssertEqual(view.micHoldNotice?.title, String(localized: "Microphone open"))
-                XCTAssertEqual(view.micHoldNotice?.detail, String(localized: "Closes in \(42) s · tap Tell to talk"))
+                XCTAssertEqual(view.micHoldNotice?.detail, String(localized: "Closes in \(42) s"))
                 XCTAssertEqual(view.micHoldNotice?.dismissible, true)
                 XCTAssertEqual(view.micHoldNotice?.button, String(localized: "Undo"), "the dictation's Undo stays reachable")
                 let format = UIGraphicsImageRendererFormat()
@@ -270,6 +272,40 @@ final class RecordingCapsuleTests: XCTestCase {
                 XCTAssertNil(view.micHoldNotice)
             }
         }
+    }
+
+    /// While the 60 s mic hold stays warm in the background, the strip yields immediately to
+    /// dictation correction alternatives and to typing so suggestions are never blocked.
+    func testMicHoldNoticeYieldsToTypingAndCorrectionAlternatives() async throws {
+        let model = KeyboardViewModel()
+        var ended: [String] = []
+        model.onEndMicHold = { ended.append($0) }
+        let field = FixtureTextTarget(text: "Hallo Studio")
+        let view = FullKeyboardView(model: model, target: field)
+        view.languageOverride = .german
+        view.frame = CGRect(x: 0, y: 0, width: 402, height: view.preferredHeight)
+        view.layoutIfNeeded()
+
+        let choices = [DictationAlternative(original: "Studio", replacement: "Studium")]
+        view.didInsertDictation("Studio", before: "Hallo ", after: "", alternatives: choices)
+        model.setMicHoldSecondsLeft(42)
+        try await Task.sleep(for: .milliseconds(150))
+        XCTAssertNil(view.micHoldNotice, "dictation correction chips must not be hidden by the mic countdown")
+        XCTAssertEqual(view.stripView.content, .correction(choices))
+
+        view.didInsertDictation("Hallo", before: "", after: "", alternatives: [])
+        try await Task.sleep(for: .milliseconds(150))
+        XCTAssertNotNil(view.micHoldNotice)
+
+        let key = try XCTUnwrap(view.engine.layout.key(.character("h"))).frame
+        view.engine.touchBegan(id: 1, at: CGPoint(x: key.midX, y: key.midY))
+        view.engine.touchEnded(id: 1, at: CGPoint(x: key.midX, y: key.midY))
+        XCTAssertNil(view.micHoldNotice, "typing yields the strip back to word suggestions")
+        XCTAssertEqual(ended, [], "typing keeps the 60 s microphone hold open in the background")
+
+        view.didInsertDictation("Weiter", before: "", after: "", alternatives: [])
+        try await Task.sleep(for: .milliseconds(150))
+        XCTAssertNotNil(view.micHoldNotice, "a fresh dictation restores the mic-open notice")
     }
 
     /// The trigger may move sides. In either case the same thumb target must finish,
@@ -507,6 +543,195 @@ final class RecordingCapsuleTests: XCTestCase {
                     attachment.name = "aufnahmeleiste-ohne-overlap-\(placement == .stripLeading ? "links" : "rechts")"
                     attachment.lifetime = .keepAlways
                     add(attachment)
+                }
+            }
+        }
+    }
+
+    /// A keyboard in a real window, so its strip animates. `set` moves the model and the view in
+    /// the same turn: whatever a test checks next, it checks while the animation still runs.
+    @MainActor
+    private final class LiveKeyboard {
+        let window: UIWindow
+        let model = KeyboardViewModel()
+        let view: FullKeyboardView
+
+        init(_ placement: HexKeyPlacement) throws {
+            let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+            window = UIWindow(windowScene: scene)
+            window.frame = CGRect(x: 0, y: 0, width: 402, height: 874)
+            window.rootViewController = UIViewController()
+            window.makeKeyAndVisible()
+            view = FullKeyboardView(model: model, target: FixtureTextTarget(text: ""))
+            view.languageOverride = .german
+            view.hexPlacementOverride = placement
+            view.frame = CGRect(x: 0, y: 400, width: 402, height: view.preferredHeight)
+            window.rootViewController?.view.addSubview(view)
+            view.onPreferredHeightChange = { [weak view] in
+                guard let view else { return }
+                view.frame.size.height = view.preferredHeight
+            }
+            view.layoutIfNeeded()
+        }
+
+        func set(_ recording: Bool) {
+            let t = Date().timeIntervalSince1970
+            model.configureFixture(snapshot: KeyboardSnapshot(state: recording ? .recording : .offline, heartbeat: t, expiresAt: t + 60,
+                                                              recordingStartedAt: recording ? t - 1 : nil, jobID: "exit"), now: t)
+            if view.showsRecording != recording { view.setRecording(recording) }
+        }
+
+        /// What a finger at `point` (in the keyboard) lands on, asked of the window.
+        func hit(_ point: CGPoint) -> UIView? {
+            window.hitTest(view.convert(point, to: window), with: nil)
+        }
+    }
+
+    /// The one rule for every moment, mid-animation or not: fingers and VoiceOver reach what the
+    /// current state shows, and nothing of the other state.
+    private func assertTouches(_ keyboard: LiveKeyboard, _ label: String, line: UInt = #line) throws {
+        let view = keyboard.view
+        view.layoutIfNeeded()
+        XCTAssertEqual(view.stripView.accessibilityElementsHidden, view.showsRecording, label, line: line)
+        XCTAssertEqual(view.hexKey.isAccessibilityElement, !view.showsRecording, label, line: line)
+        XCTAssertEqual(view.stripView.isUserInteractionEnabled, !view.showsRecording, label, line: line)
+        let onHexKey = keyboard.hit(view.hexKey.center)
+        let onWords = try XCTUnwrap(keyboard.hit(CGPoint(x: view.stripView.frame.midX, y: view.stripView.frame.midY)), label, line: line)
+        guard view.showsRecording else {
+            XCTAssertTrue(onHexKey === view.hexKey, "Dictate is covered by \(String(describing: onHexKey)): \(label)", line: line)
+            XCTAssertTrue(onWords.isDescendant(of: view.stripView), "the words are covered by \(onWords): \(label)", line: line)
+            if let panel = view.recordingPanel {
+                XCTAssertTrue(panel.accessibilityElementsHidden, label, line: line)
+            }
+            return
+        }
+        XCTAssertFalse(onHexKey === view.hexKey, label, line: line)
+        XCTAssertFalse(onWords.isDescendant(of: view.stripView), label, line: line)
+        if view.isRecordingCollapsed {
+            let bar = try XCTUnwrap(view.recordingMiniBar, label, line: line)
+            XCTAssertFalse(bar.accessibilityElementsHidden, label, line: line)
+            for button in [bar.expandButton, bar.cancelButton, bar.doneButton] {
+                XCTAssertTrue(keyboard.hit(bar.convert(button.center, to: view)) === button, label, line: line)
+            }
+            return
+        }
+        let panel = try XCTUnwrap(view.recordingPanel, label, line: line)
+        XCTAssertFalse(panel.accessibilityElementsHidden, label, line: line)
+        let controls = try buttons(in: panel)
+        for button in [controls.left, controls.right] {
+            XCTAssertTrue(keyboard.hit(panel.convert(button.center, to: view)) === button, label, line: line)
+        }
+        let minimize = view.recordingMinimizeButton
+        XCTAssertTrue(keyboard.hit(minimize.center) === minimize, label, line: line)
+    }
+
+    /// A leaving panel must not swallow the next tap during its 0.32 s exit. Dictate
+    /// and the words take touches in the very turn the recording ends, by Done, Cancel or from the
+    /// mini bar, and a restart mid-way hands the same panel its controls back.
+    func testLeavingPanelFreesDictateAndWordsAtOnce() async throws {
+        defer { StripMotion.reduceMotionOverrideForTesting = nil }
+        for placement in [HexKeyPlacement.stripLeading, .stripTrailing] {
+            for reduced in [false, true] {
+                StripMotion.reduceMotionOverrideForTesting = reduced
+                for exit in ["done", "cancel", "mini bar"] {
+                    let label = "\(placement), reduced \(reduced), \(exit)"
+                    let keyboard = try LiveKeyboard(placement)
+                    defer { keyboard.window.isHidden = true; keyboard.view.finishRecordingPresentation() }
+                    let view = keyboard.view
+                    keyboard.model.onStopTap = { [weak keyboard] in keyboard?.set(false) }
+                    keyboard.model.onCancelTap = { [weak keyboard] in keyboard?.set(false) }
+                    keyboard.set(true)
+                    let panel = try XCTUnwrap(view.recordingPanel)
+                    try assertTouches(keyboard, "starting, \(label)")
+                    try await waitUntil { view.stripView.isHidden }
+                    try assertTouches(keyboard, "recording, \(label)")
+
+                    let controls = try buttons(in: panel)
+                    switch exit {
+                    case "done": controls.right.sendActions(for: .touchUpInside)
+                    case "cancel": controls.left.sendActions(for: .touchUpInside)
+                    default:
+                        view.recordingMinimizeButton.sendActions(for: .touchUpInside)
+                        try assertTouches(keyboard, "collapsed, \(label)")
+                        try XCTUnwrap(view.recordingMiniBar).doneButton.sendActions(for: .touchUpInside)
+                    }
+                    XCTAssertFalse(view.showsRecording, label)
+                    XCTAssertTrue(view.recordingPanel === panel, "still on its way out: \(label)")
+                    try assertTouches(keyboard, "leaving, \(label)")
+
+                    keyboard.set(true)
+                    XCTAssertTrue(view.recordingPanel === panel, "the restart keeps the panel: \(label)")
+                    try assertTouches(keyboard, "restarted, \(label)")
+                    // The first exit's completion has fired by now and must not have taken anything back.
+                    try await waitUntil { view.stripView.isHidden }
+                    XCTAssertTrue(view.recordingPanel === panel, label)
+                    try assertTouches(keyboard, "restarted and settled, \(label)")
+
+                    keyboard.set(false)
+                    XCTAssertTrue(view.recordingPanel === panel, "still on its way out again: \(label)")
+                    try assertTouches(keyboard, "leaving again, \(label)")
+                    try await waitUntil { view.recordingPanel == nil }
+                    try assertTouches(keyboard, "idle, \(label)")
+                }
+            }
+        }
+    }
+
+    /// The same point must start a second dictation after Undo and the countdown appear.
+    func testMicrophoneCountdownLeavesTheNextTapOnDictate() async throws {
+        for placement in [HexKeyPlacement.stripLeading, .stripTrailing] {
+            let keyboard = try LiveKeyboard(placement)
+            defer { keyboard.window.isHidden = true; keyboard.view.finishRecordingPresentation() }
+            let view = keyboard.view
+            let point = view.hexKey.center
+            XCTAssertTrue(keyboard.hit(point) === view.hexKey)
+            view.didInsertDictation("Bin gleich da", before: "", after: "")
+            keyboard.model.setMicHoldSecondsLeft(59)
+            let notice = try XCTUnwrap(view.micHoldNotice)
+            try await waitUntil { view.stripView.content == .notice(notice) }
+            view.layoutIfNeeded()
+            XCTAssertTrue(keyboard.hit(point) === view.hexKey)
+            XCTAssertEqual(view.hexKey.center, point)
+        }
+    }
+
+    /// Seeded walks through start, stop, collapse and expand including changes within one frame.
+    /// The rule holds immediately after each step and again after its gap.
+    func testRandomRecordingSequencesNeverSwallowATouch() async throws {
+        defer { StripMotion.reduceMotionOverrideForTesting = nil }
+        var seed: UInt64 = 320
+        func pick(_ upper: Int) -> Int {
+            seed = seed &* 6364136223846793005 &+ 1
+            return Int(seed >> 32) % upper
+        }
+        let gaps = [0, 0, 0, 16, 50]
+        for placement in [HexKeyPlacement.stripLeading, .stripTrailing] {
+            for reduced in [false, true] {
+                StripMotion.reduceMotionOverrideForTesting = reduced
+                let keyboard = try LiveKeyboard(placement)
+                defer { keyboard.window.isHidden = true; keyboard.view.finishRecordingPresentation() }
+                let view = keyboard.view
+                var recording = false, collapsed = false
+                var trace = "\(placement), reduced \(reduced):"
+                for _ in 0..<40 {
+                    if recording, pick(3) == 0 {
+                        collapsed.toggle()
+                        view.setRecordingCollapsed(collapsed)
+                        trace += collapsed ? " collapse" : " expand"
+                    } else {
+                        recording.toggle()
+                        collapsed = false
+                        keyboard.set(recording)
+                        trace += recording ? " start" : " stop"
+                    }
+                    XCTAssertEqual(view.showsRecording, recording, trace)
+                    XCTAssertEqual(view.isRecordingCollapsed, collapsed, trace)
+                    try assertTouches(keyboard, trace)
+                    let gap = gaps[pick(gaps.count)]
+                    guard gap > 0 else { continue }
+                    try await Task.sleep(for: .milliseconds(gap))
+                    trace += " \(gap)ms"
+                    try assertTouches(keyboard, trace)
                 }
             }
         }

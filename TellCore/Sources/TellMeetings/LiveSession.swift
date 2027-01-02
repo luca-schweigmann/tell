@@ -122,7 +122,17 @@ public struct PauseCutter: Sendable {
     public var pause: Double = 0.3
     /// RMS-Schwelle für „leise“ (wie `StreamCut.pauseRMS`)
     public var quietRMS: Float = 0.006
+    private var maxQuietRMS: Float?
     public init() {}
+
+    public static var meeting: Self {
+        var cutter = Self()
+        cutter.minChunk = 2.5
+        cutter.maxChunk = 6
+        cutter.quietRMS = 0.0008 // −62 dBFS
+        cutter.maxQuietRMS = 0.012 // −38 dBFS
+        return cutter
+    }
 
     static let frame = 160   // 10 ms
 
@@ -136,8 +146,8 @@ public struct PauseCutter: Sendable {
         return (acc / Float(frame)).squareRoot()
     }
 
-    func frameRMS(_ s: [Int16]) -> [Float] {
-        let frames = s.count / Self.frame
+    func frameRMS(_ s: [Int16], limit: Int = .max) -> [Float] {
+        let frames = min(s.count / Self.frame, limit)
         var out = [Float](repeating: 0, count: frames)
         s.withUnsafeBufferPointer { p in
             for f in 0..<frames {
@@ -147,16 +157,32 @@ public struct PauseCutter: Sendable {
         return out
     }
 
+    /// Leiseste 50 ms plus knapp 4 dB Spielraum für schwankendes Raumrauschen.
+    /// Ohne Pegelabfall um mindestens 6 dB bleibt die feste Untergrenze, auch bei leisem Dauerton.
+    private func pauseThreshold(frames: Int, rmsAt: (Int) -> Float) -> Float {
+        guard let maxQuietRMS else { return quietRMS }
+        var floor = Float.greatestFiniteMagnitude, peak: Float = 0
+        for end in stride(from: 5, through: frames, by: 5) {
+            var level: Float = 0
+            for i in (end - 5)..<end { level += rmsAt(i) }
+            level /= 5
+            floor = min(floor, level)
+            peak = max(peak, level)
+        }
+        return max(quietRMS, min(maxQuietRMS, floor * 1.5, peak * 0.5))
+    }
+
     /// Schnittindex (Samples ab Anfang) aus vorberechneten 10-ms-Frame-RMS-Werten (O(Frames), ohne Sample-Scan
     /// und ohne `[Float]`-Allokation). Semantisch identisch zu `cut(_ samples: [Int16])`.
     public func cut(frameCount: Int, rmsAt: (Int) -> Float) -> Int? {
         let fps = rate / Self.frame
         let minF = Int(minChunk * Double(fps)), maxF = Int(maxChunk * Double(fps)), pauseF = max(1, Int(pause * Double(fps)))
         guard frameCount >= minF + pauseF else { return nil }
+        let threshold = pauseThreshold(frames: min(frameCount, maxF), rmsAt: rmsAt)
         // erste Pause nach minChunk: Schnitt in ihrer Mitte
         var run = 0
         for f in minF..<min(frameCount, maxF) {
-            run = rmsAt(f) < quietRMS ? run + 1 : 0
+            run = rmsAt(f) < threshold ? run + 1 : 0
             if run >= pauseF { return (f - pauseF / 2) * Self.frame }
         }
         guard frameCount >= maxF else { return nil }
@@ -185,30 +211,7 @@ public struct PauseCutter: Sendable {
         let minF = Int(minChunk * Double(fps)), maxF = Int(maxChunk * Double(fps)), pauseF = max(1, Int(pause * Double(fps)))
         let frameCount = s.count / Self.frame
         guard frameCount >= minF + pauseF else { return nil }
-        return s.withUnsafeBufferPointer { buf in
-            let upper = min(frameCount, maxF)
-            var run = 0
-            for f in minF..<upper {
-                run = Self.rmsOfFrame(buf, offset: f * Self.frame) < quietRMS ? run + 1 : 0
-                if run >= pauseF { return (f - pauseF / 2) * Self.frame }
-            }
-            guard frameCount >= maxF else { return nil }
-            let win = 12
-            let searchStart = max(minF, maxF - 3 * fps)
-            let searchEnd = maxF - win
-            guard searchStart <= searchEnd else { return maxF * Self.frame }
-            var tailRMS = [Float](repeating: 0, count: maxF - searchStart)
-            for f in searchStart..<maxF {
-                tailRMS[f - searchStart] = Self.rmsOfFrame(buf, offset: f * Self.frame)
-            }
-            var best = searchEnd, bestE = Float.greatestFiniteMagnitude
-            for f in searchStart...searchEnd {
-                var e: Float = 0
-                for k in f..<(f + win) { e += tailRMS[k - searchStart] }
-                if e < bestE { bestE = e; best = f }
-            }
-            return (best + win / 2) * Self.frame
-        }
+        return cut(frameRMS: frameRMS(s, limit: maxF))
     }
 
     /// Nur Stille (Raumrauschen): gar nicht erst erkennen lassen.
@@ -223,7 +226,7 @@ public struct PauseCutter: Sendable {
             }
             return count
         }
-        return Double(loud) / Double(frames) < 0.03
+        return loud < 8 && Double(loud) / Double(frames) < 0.03
     }
 
     /// Stille-Erkennung direkt auf vorberechneten Frame-RMS-Werten.
@@ -232,7 +235,7 @@ public struct PauseCutter: Sendable {
         let threshold = quietRMS * 2
         var loud = 0
         for f in 0..<frameCount where rmsAt(f) >= threshold { loud += 1 }
-        return Double(loud) / Double(frameCount) < 0.03
+        return loud < 8 && Double(loud) / Double(frameCount) < 0.03
     }
 }
 
@@ -298,7 +301,8 @@ public final class TrackMeter: @unchecked Sendable {
         }
         lock.lock(); defer { lock.unlock() }
         if let t {
-            if let end = sampleEnd, interruptionReported || t - end >= Self.failAfter {
+            let end = sampleEnd ?? 0
+            if interruptionReported || t - end >= Self.failAfter {
                 interruptions.append((end, max(t, end)))
             }
             interruptionReported = false
@@ -335,15 +339,19 @@ public final class TrackMeter: @unchecked Sendable {
         return next
     }
 
+    public func isStalled(now: Double) -> Bool {
+        lock.withLock { now - (lastFrame ?? started) >= Self.failAfter }
+    }
+
     /// Ein Tap kann ohne Gerätemeldung einfrieren. Auch bei verzögertem Watchdog
     /// bleiben die Grenzen der fehlenden Frames erhalten. Digitale Stille zählt als Audio.
     public func takeInterruptions(now: Double) -> [(start: Double, end: Double?)] {
         lock.withLock {
             var out: [(start: Double, end: Double?)] = interruptions.map { ($0.start, $0.end) }
             interruptions.removeAll(keepingCapacity: true)
-            if !interruptionReported, let end = sampleEnd, let lastFrame, now - lastFrame >= Self.failAfter {
+            if !interruptionReported, now - (lastFrame ?? started) >= Self.failAfter {
                 interruptionReported = true
-                out.append((end, nil))
+                out.append((sampleEnd ?? 0, nil))
             }
             return out
         }
@@ -353,17 +361,31 @@ public final class TrackMeter: @unchecked Sendable {
     public var heardSignal: Bool { lock.withLock { audibleFrames > 0 } }
 }
 
-/// Senke mit Watchdog: misst, dann weiter an die eigentliche Senke.
+/// Senke mit Watchdog: misst, dann weiter an die eigentliche Senke. `start` ist die Meeting-Sekunde, an der diese
+/// Aufnahme beginnt: 0 beim Start, nach einer Pause später. Die Quelle zählt je Aufnahme ab 0.
 public final class MeteredSink: TrackSink, @unchecked Sendable {
     public let meter: TrackMeter
     public let inner: any TrackSink
+    private let start: Double
     private let clock: @Sendable () -> Double
-    public init(_ inner: any TrackSink, meter: TrackMeter, clock: @escaping @Sendable () -> Double) {
-        self.inner = inner; self.meter = meter; self.clock = clock
+    private let lock = NSLock()
+    private var closed = false
+    private var end = 0.0
+    public init(_ inner: any TrackSink, meter: TrackMeter, start: Double = 0, clock: @escaping @Sendable () -> Double) {
+        self.inner = inner; self.meter = meter; self.start = start; self.clock = clock
     }
     public func routeChanged() { inner.routeChanged() }
     public func append(_ samples: [Int16], t: Double) {
-        meter.record(samples, now: clock(), t: t)
-        inner.append(samples, t: t)
+        lock.withLock {
+            guard !closed else { return }
+            meter.record(samples, now: clock(), t: t)
+            inner.append(samples, t: start + t)
+            end = start + t + Double(samples.count) / AudioTimeline.rate
+        }
     }
+
+    /// Wartet auf eine laufende Lieferung. Danach kommt kein Sample mehr durch, auch nicht aus einem späten Callback.
+    /// Rückgabe: Meeting-Sekunde hinter dem letzten Sample, 0 ohne Audio.
+    @discardableResult
+    public func close() -> Double { lock.withLock { closed = true; return end } }
 }

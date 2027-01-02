@@ -68,7 +68,8 @@ pub fn sounds_alike(a: &str, b: &str, threshold: f64) -> bool {
 
 /// `extract(raw, corrected)`: raw = Erkennung (vor der Nachbearbeitung)
 pub fn extract(raw: &str, corrected: &str) -> Vec<Mapping> {
-    let a = words(raw);
+    // Satzpunkte auf beiden Seiten weg: Sonst gilt das letzte Wort („Nachricht.“) immer als geändert und wird gelernt.
+    let a: Vec<String> = words(raw).iter().map(|w| rstrip(w, &['.']).to_string()).collect();
     let b = words(corrected);
     let al: Vec<String> = a.iter().map(|w| casefold(w)).collect();
     let bl: Vec<String> = b.iter().map(|w| rstrip(&casefold(w), &['.']).to_string()).collect();

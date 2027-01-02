@@ -33,23 +33,6 @@ enum TellBuild13Fixture: String {
         #endif
     }()
 
-    /// Simulator proof: `--snap-tab search` opens on Search (with any or no `--snap-state`).
-    static let snapTab: TellTab? = {
-        #if DEBUG
-        let args = ProcessInfo.processInfo.arguments
-        guard let idx = args.firstIndex(of: "--snap-tab"), idx + 1 < args.count else { return nil }
-        switch args[idx + 1] {
-        case "search": return .suche
-        case "words": return .woerter
-        case "meetings": return .meetings
-        case "history": return .verlauf
-        default: return nil
-        }
-        #else
-        return nil
-        #endif
-    }()
-
     var initialTab: TellTab {
         switch self {
         case .verlaufLight, .verlaufDark, .sync: .verlauf

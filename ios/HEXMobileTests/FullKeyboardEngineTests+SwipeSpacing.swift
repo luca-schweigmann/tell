@@ -60,33 +60,6 @@ extension FullKeyboardEngineTests {
         XCTAssertNil(empty.documentContextBeforeInput)
         swipe(readings, on: blank)
         XCTAssertEqual(empty.text, "yep", "at the start of an empty field too")
-
-        let (letters, keys) = try swipeKeyboard("so")
-        keys.engine.deletesSwipedWordsLetterByLetter = true
-        swipe(readings, on: keys)
-        for _ in 0..<4 { tap(.delete, on: keys) }
-        XCTAssertEqual(letters.text, "so")
-        swipe(readings, on: keys)
-        XCTAssertEqual(letters.text, "so yep", "every character the swipe typed taken out")
-        for _ in 0..<3 { tap(.delete, on: keys) }
-        XCTAssertEqual(letters.text, "so ")
-        swipe(readings, on: keys)
-        XCTAssertEqual(letters.text, "so tip", "or just its letters")
-    }
-
-    /// Settings › Labs › Delete swiped words letter by letter (off by default): right
-    /// after a swipe, delete acts as anywhere else and takes one character, instead of the
-    /// whole word and the space the swipe added before it (#2321).
-    func testDeleteSwipedWordsLetterByLetterTakesOneCharacterAtATime() throws {
-        let (field, plane) = try swipeKeyboard()
-        plane.engine.deletesSwipedWordsLetterByLetter = true
-        swipe("hello", on: plane)
-        swipe("world", on: plane)
-        tap(.delete, on: plane)
-        XCTAssertEqual(field.text, "hello worl", "one letter, not the word and the space before it")
-        XCTAssertNil(plane.engine.swipedWord, "the swipe's record goes with the deleted letter")
-        tap(.delete, on: plane)
-        XCTAssertEqual(field.text, "hello wor", "and one at a time after it")
     }
 
     func testTheStripOffersTheSwipesOtherReadingsInItsWordsPlace() throws {

@@ -163,7 +163,16 @@ function setupPanel(title, ...children) {
   return d;
 }
 
-function onboarding(startAt = 0) {
+/* Merkt sich den Schritt einer offenen Einrichtung über Schließen und Neuladen hinweg; `null` vergisst ihn */
+const OB_STEP = "tell.onboardingStep";
+function rememberStep(step) {
+  try { if (step === null) localStorage.removeItem(OB_STEP); else localStorage.setItem(OB_STEP, String(step)); } catch {}
+}
+function rememberedStep() {
+  try { return S.config?.onboardingDone ? 0 : Number(localStorage.getItem(OB_STEP)); } catch { return 0; }
+}
+
+function onboarding(startAt = rememberedStep()) {
   if ($(".ob")) return;
   const cp = platformCaps(), app = $(".app"), opener = document.activeElement;
   const fromSettings = S.page === "einstellungen" && $("button.reopen");
@@ -171,11 +180,11 @@ function onboarding(startAt = 0) {
   if (fromSettings) stopPagePolls();
   const word = { term: "", heard: "", saved: "" };
   let step = [0, 1, 2, 3].includes(startAt) ? startAt : 0;
-  let mics = [], loaded = !cp.mics, levelPoll, paint, refreshMic;
+  let mics = [], loaded = !cp.mics, micError = false, levelPoll, paint, refreshMic, refreshMicPanel;
   let trialText = "";
   const curHotkey = () => S.config?.hotkey || S.status?.hotkey || "rightalt";
   const ov = el("div", { class: "ob", role: "dialog", "aria-modal": "true", "aria-labelledby": "obT" });
-  const skip = btnI(null, S.config?.onboardingDone ? "Schließen" : "Später", "ghost ob-skip", () => finish());
+  const skip = btnI(null, S.config?.onboardingDone ? "Schließen" : "Später", "ghost ob-skip", () => close());
   const back = btnI("back", "Zurück", "ghost ob-back", () => { step--; render(-1); });
   const progress = el("div", { class: "ob-steps", "aria-hidden": "true" }, el("i"), el("i"), el("i"), el("i"));
   const head = el("div", { class: "ob-head" }, back, progress, skip);
@@ -189,14 +198,20 @@ function onboarding(startAt = 0) {
   app.inert = true;
   backgroundArt?.redraw();
   ov.addEventListener("keydown", e => {
-    if (e.key === "Escape") { e.preventDefault(); finish(); }
+    if (e.key === "Escape") { e.preventDefault(); close(); }
     if (e.key !== "Tab") return;
     const stops = $$("button:not(:disabled), textarea", panel).filter(b => !b.hidden && b.tabIndex >= 0);
     if (e.shiftKey && document.activeElement === stops[0]) { e.preventDefault(); stops.at(-1).focus(); }
     if (!e.shiftKey && document.activeElement === stops.at(-1)) { e.preventDefault(); stops[0].focus(); }
   });
 
+  // Bewusster Abschluss in Schritt 4. „Später“ und Esc rufen nur `close`: Die Einrichtung bleibt offen.
   async function finish(hash) {
+    await close(hash);
+    if (!S.config?.onboardingDone && !await saveConfig({ onboardingDone: true }, true)) { toast("Einrichtung konnte nicht gespeichert werden.", "err"); return; }
+    rememberStep(null);
+  }
+  async function close(hash) {
     levelPoll?.stop();
     document.removeEventListener("tell:status", update);
     ov.remove();
@@ -213,7 +228,6 @@ function onboarding(startAt = 0) {
         $("button.reopen").focus({ preventScroll: true });
       }
     }
-    if (!S.config?.onboardingDone && !await saveConfig({ onboardingDone: true }, true)) toast("Einrichtung konnte nicht gespeichert werden.", "err");
   }
   function update() {
     const status = modelStatus();
@@ -238,10 +252,11 @@ function onboarding(startAt = 0) {
     paint?.(status);
   }
   async function reloadMics() {
-    try { mics = (await GET("/api/mics")).mics || []; }
-    catch { mics = []; }
+    try { mics = (await GET("/api/mics")).mics || []; micError = false; }
+    catch { mics = []; micError = true; } // Liste unbekannt, nicht „kein Mikrofon“
     loaded = true;
     refreshMic?.();
+    refreshMicPanel?.();
   }
   function heading(b, title, lead) {
     b.append(el("h2", { id: "obT" }, title), el("p", { class: "lead" }, lead));
@@ -267,15 +282,23 @@ function onboarding(startAt = 0) {
     const wave = el("div", { class: "wave", role: "meter", "aria-label": "Mikrofonpegel", "aria-valuemin": 0, "aria-valuemax": 100 });
     const bars = Array.from({ length: 32 }, () => el("i"));
     wave.append(...bars);
-    const message = el("p", { role: "status" }, "Sag kurz zum Test: ‚Ich bringe die Unterlagen morgen mit.‘");
-    const noMic = el("div", { class: "mic-retry" }, btnI("mic", "Windows-Mikrofon öffnen", "", openMicSettings),
-      btnI("sync", "Erneut prüfen", "ghost", async () => { await reloadMics(); d.close(); chooseMic(); }));
-    noMic.hidden = !!mics.length;
-    if (!mics.length) message.textContent = "Kein Mikrofon gefunden. Prüfe den Zugriff in Windows.";
-    const apple = artwork();
-    const d = setupPanel("Mikrofon", apple, picker, wave, message, noMic);
+    const message = el("p", { role: "status" });
+    const reopen = async e => { e.currentTarget.disabled = true; await reloadMics(); d.close(); chooseMic(); };
+    const noMic = el("div", { class: "mic-retry" });
+    // Solange die Liste noch lädt, ist „kein Mikrofon“ nicht wahr; `reloadMics` zeichnet neu, sobald sie da ist
+    const paintPanel = refreshMicPanel = () => {
+      picker.replaceChildren(...micOptions(mics).map(([value, name]) => el("option", { value }, name)));
+      picker.value = S.config.mic || "";
+      if (picker.selectedIndex < 0) picker.selectedIndex = 0;
+      noMic.hidden = !loaded || !!mics.length;
+      noMic.replaceChildren(...(micError ? [btnI("sync", "Erneut versuchen", "", reopen)]
+        : [btnI("mic", "Windows-Mikrofon öffnen", "", openMicSettings), btnI("sync", "Erneut prüfen", "ghost", reopen)]));
+      message.textContent = !loaded ? "Wird gesucht …" : micError ? "Die Mikrofonliste konnte nicht geladen werden." : mics.length ? "Sag kurz zum Test: ‚Ich bringe die Unterlagen morgen mit.‘"
+        : "Kein Mikrofon gefunden. Prüfe den Zugriff in Windows.";
+    };
+    paintPanel();
+    const d = setupPanel("Mikrofon", picker, wave, message, noMic);
     levelPoll = startLevelPoll(level => {
-      apple.level = level;
       wave.setAttribute("aria-valuenow", Math.round(level * 100));
       bars.forEach((x, i) => {
         const v = level * bars.length - i;
@@ -283,12 +306,13 @@ function onboarding(startAt = 0) {
       });
     }, false);
     const meter = levelPoll;
-    d.addEventListener("close", () => meter.stop(), { once: true });
+    d.addEventListener("close", () => { meter.stop(); if (refreshMicPanel === paintPanel) refreshMicPanel = null; }, { once: true });
     picker.focus();
   }
 
   function stepKey(b) {
-    heading(b, "Deine Taste", "Halte sie zum Sprechen. Lass los, um den Text einzufügen.");
+    const [press, end] = dictateHint(S.config?.activationMode);
+    heading(b, "Deine Taste", `${press[0].toUpperCase()}${press.slice(1)} und sprechen. ${end}.`);
     const keys = ["rightalt", "rightctrl", "mouse4"];
     if (!keys.includes(curHotkey())) keys[2] = curHotkey();
     const caps = el("div", { class: "keycaps", role: "radiogroup", "aria-label": "Diktier-Taste" });
@@ -320,7 +344,7 @@ function onboarding(startAt = 0) {
     const option = (icon, title, value, open) => el("button", { class: "setup-row", type: "button", onclick: open, "aria-haspopup": "dialog" },
       iconNode(icon), el("span", null, title), el("span", { class: "value" }, value), iconNode("back", "chevron"));
     const mic = option("mic", "Mikrofon", "", chooseMic);
-    refreshMic = () => $(".value", mic).textContent = !loaded ? "Wird gesucht …" : cp.mics && !mics.length ? "Zugriff prüfen" : micLabel(mics);
+    refreshMic = () => $(".value", mic).textContent = !loaded ? "Wird gesucht …" : micError ? "Nicht geladen" : cp.mics && !mics.length ? "Zugriff prüfen" : micLabel(mics);
     refreshMic();
     const language = option("wave", "Sprache & Modell", "", () => {
       const engine = S.status?.engineName;
@@ -343,7 +367,7 @@ function onboarding(startAt = 0) {
       } else {
         const scope = el("p", null, "Freigabe wird geprüft …");
         setupPanel("Datenschutz", hint, scope, btnI("gear", "Freigaben ansehen", "", () => {
-          scope.closest("dialog").close(); finish("#/einstellungen/agents");
+          scope.closest("dialog").close(); close("#/einstellungen/agents");
         }));
         GET("/api/mcp/access").then(r => { scope.textContent = r.dictationsShared ? "Diktate sind für Agents freigegeben." : "Diktate sind für Agents gesperrt."; })
           .catch(() => { scope.textContent = "Freigaben sind gerade nicht abrufbar."; });
@@ -351,7 +375,7 @@ function onboarding(startAt = 0) {
     });
     paint = () => {
       $(".value", language).textContent = S.status?.engineName || "Lokale Erkennung";
-      $(".value", privacy).textContent = cp.meetings ? "Meetings · " + PRIV[defaultMeetingPrivacy()] : "Auf diesem Gerät";
+      $(".value", privacy).textContent = cp.meetings ? ["Meetings", PRIV[defaultMeetingPrivacy()]].filter(Boolean).join(" · ") : "Auf diesem Gerät";
     };
     b.append(caps, el("div", { class: "setup-list" }, mic, language, privacy));
     next.textContent = "Ausprobieren";
@@ -359,6 +383,9 @@ function onboarding(startAt = 0) {
 
   function stepTry(b) {
     const hk = hotkeyName(curHotkey());
+    const [press, end] = dictateHint(S.config?.activationMode);
+    // Mehr offene Aufnahmen als beim Öffnen und noch kein Modell: Die Probe liegt gesichert, ihr Text fehlt noch
+    const pendingBefore = S.status?.pending || 0;
     const wave = artwork("silk");
     const cap = el("kbd", null, hk);
     const prompt = () => word.saved ? `„Hallo, ich bin ${word.saved}.“` : "„Ich bringe die Unterlagen morgen mit.“";
@@ -403,7 +430,14 @@ function onboarding(startAt = 0) {
         return { id: items?.[0]?.id ?? null, text: items?.[0]?.text?.trim() || "" };
       } catch { return undefined; }
     };
-    const baseline = latestHistoryId().then(entry => { historyBaseline = entry?.id; });
+    // Ohne Vergleichsstand gilt nichts als neu. Scheitert der Abruf, holt ihn der nächste Status-Tick in Ruhe nach,
+    // also bevor das nächste Diktat im Verlauf steht.
+    let baseline;
+    const loadBaseline = () => baseline ||= latestHistoryId().then(entry => {
+      historyBaseline = entry?.id;
+      if (!entry) baseline = null;
+    });
+    loadBaseline();
     const dictated = () => sawRecording || sawBusy || historyNew;
     const restore = btnI("tray", "Diktat aus Verlauf anzeigen", "ghost restore", () => {
       ta.value = trialText = latestText; confirmed = ta.value; restore.hidden = true; ta.focus(); paintTry();
@@ -412,7 +446,7 @@ function onboarding(startAt = 0) {
     let attempt = 0;
     const checkHistory = async () => {
       const currentAttempt = ++attempt;
-      await baseline;
+      await loadBaseline();
       if (historyBaseline === undefined || !ta.isConnected) return;
       const entry = await latestHistoryId();
       if (currentAttempt !== attempt || entry?.id == null || !entry.text || !ta.isConnected) return;
@@ -430,6 +464,7 @@ function onboarding(startAt = 0) {
       ok.classList.toggle("yes", has && dict);
       const state = modelStatus();
       const text = S.status?.recording ? "Ich höre zu …" : S.status?.busy ? "Ich schreibe …"
+        : !S.status?.engineReady && S.status?.pending > pendingBefore ? "Deine Probe ist gesichert. Sprich den Satz noch einmal, sobald das Modell bereit ist."
         : has && dict ? (hit ? `Sitzt. Und „${word.saved}“ stimmt auf Anhieb.` : "Sitzt. So einfach geht das.")
         : has ? `Probier es mit deiner Taste (${hk}) — genau so tippt Tell in jeder App.`
         : state.detail || (!state.ready ? "Du kannst loslegen, sobald das Modell bereit ist." : "");
@@ -453,11 +488,12 @@ function onboarding(startAt = 0) {
       if (st.busy) sawBusy = true;
       cap.classList.toggle("down", !!st.recording);
       if (wasActive && !active) checkHistory();
+      else if (!active) loadBaseline();
       paintTry();
     };
     if (cp.mics) levelPoll = startLevelPoll(level => { wave.level = S.status?.recording ? level : 0; }, false);
     b.append(wave, el("h2", { id: "obT" }, "Dein erstes Diktat"),
-      el("p", { class: "lead" }, cap, " halten und einen Satz sagen."),
+      el("p", { class: "lead" }, cap, ` ${press} und einen Satz sagen. ${end}.`),
       el("div", { class: "ob-try" }, ta, ok, restore, add));
     next.textContent = "Weiter";
   }
@@ -465,8 +501,8 @@ function onboarding(startAt = 0) {
   function stepReady(b) {
     b.classList.add("ob-final");
     const title = el("h2", { id: "obT" }), lead = el("p", { class: "lead" });
-    b.append(artwork(), title, lead, el("div", { class: "recap" },
-      el("kbd", null, hotkeyName(curHotkey())), el("span", null, "halten und sprechen")),
+    b.append(signet(), title, lead, el("div", { class: "recap" },
+      el("kbd", null, hotkeyName(curHotkey())), el("span", null, `${dictateHint(S.config?.activationMode)[0]} und sprechen`)),
       el("p", { class: "ob-note" }, "Tell ist kostenlos, lokal und Open Source."));
     if (cp.sync) b.append(btnI("devices", "Sync einrichten", "ghost ob-sync", () => finish("#/sync")));
     b.append(btnI("link", "KI-Agents verbinden", "ghost ob-agents", () => finish("#/einstellungen/webhooks")));
@@ -485,6 +521,7 @@ function onboarding(startAt = 0) {
     back.hidden = step === 0;
     skip.hidden = step === 3;
     panel.dataset.step = step;
+    if (!S.config?.onboardingDone) rememberStep(step);
     [...progress.children].forEach((x, i) => x.classList.toggle("on", i === step));
     const body = el("div", { class: "ob-body" });
     [stepMic, stepKey, stepTry, stepReady][step](body);

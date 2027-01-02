@@ -36,7 +36,7 @@ final class RapidVoiceProbe: XCTestCase {
             let previous = try WavReader.read16kMono(root.appendingPathComponent("\((i+1)%6).wav").path)
             let pcm = try WavReader.read16kMono(root.appendingPathComponent("\(i).wav").path)
             let reference = try String(contentsOf: root.appendingPathComponent("\(i).reference"), encoding: .utf8)
-            // bench/v3/make_clips.py spricht zwei technische Begriffe ausgeschrieben.
+            // Die synthetische Stimme spricht zwei technische Begriffe ausgeschrieben.
             // Das Schreibziel und den tatsächlich synthetisierten Wortlaut getrennt zählen.
             let utterance = reference.replacingOccurrences(of: "kubectl", with: "kube control")
                 .replacingOccurrences(of: "pnpm", with: "p n p m")

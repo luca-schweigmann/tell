@@ -19,7 +19,6 @@ public enum SpeechGate {
         public var loudSeconds: Double
         /// längster zusammenhängender Lauf solcher Rahmen (Lücken ≤ 60 ms überbrückt), Sekunden
         public var longestRun: Double
-        public var dynamicDb: Float { p95Db - floorDb }
         public init(seconds: Double, peakDb: Float, floorDb: Float, p50Db: Float, p95Db: Float, loudSeconds: Double, longestRun: Double) {
             self.seconds = seconds; self.peakDb = peakDb; self.floorDb = floorDb; self.p50Db = p50Db; self.p95Db = p95Db
             self.loudSeconds = loudSeconds; self.longestRun = longestRun
@@ -115,6 +114,35 @@ public enum SpeechGate {
         /// Exakt dieselben Merkmale wie `SpeechGate.features` über das vollständige Float-Array.
         public func features(margin: Float = SpeechGate.margin, absMin: Float = SpeechGate.absMin) -> Features {
             SpeechGate.summarize(frameDbs, seconds: Double(sampleCount) / 16_000, margin: margin, absMin: absMin)
+        }
+
+        /// Meeting-Profil: robuster Sprachpegel eines Fensters vor der Verstärkung (20-ms-Rahmen).
+        /// Ein einzelner Klick oder viele getrennte Impulse öffnen das Gate nicht.
+        package func meetingLevel(in block: Range<Int>, context frames: Range<Int>) -> Float? {
+            // Digitale Stille beim Anlaufen oder Abschalten ist kein Raumrauschen.
+            let window = frameDbs[frames]
+            guard let first = window.firstIndex(where: { $0 > -90 }),
+                  let last = window.lastIndex(where: { $0 > -90 }), last - first + 1 >= 10 else { return nil }
+            let levels = window[first...last]
+            let sorted = levels.sorted()
+            let level = sorted[SpeechGate.percentileIndex(sorted.count, 0.95)]
+            // Durchgehend kräftigen Ton ohne Pause wie bisher unverändert an die Erkennung geben.
+            if sorted[sorted.count / 2] >= -26 { return level }
+            let floor = sorted[SpeechGate.percentileIndex(sorted.count, 0.10)]
+            let threshold = max(floor + 8, -62)
+            // Der Kontext stabilisiert die Schätzung, darf aber keinen Nachbarblock anheben.
+            guard frameDbs[block].contains(where: { $0 > threshold }) else { return nil }
+            var loud = 0, run = 0, longest = 0
+            for db in levels {
+                if db > threshold {
+                    loud += 1
+                    run += 1
+                    longest = max(longest, run)
+                } else {
+                    run = 0
+                }
+            }
+            return loud >= 10 && longest >= 4 ? level : nil
         }
 
         /// Vor der Erkennung: nil = sieht nach Sprache aus, sonst Grund (dann gar nicht erst erkennen).

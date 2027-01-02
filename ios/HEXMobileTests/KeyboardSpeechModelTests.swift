@@ -1,4 +1,5 @@
 import AVFAudio
+import CoreMedia
 import Speech
 import UIKit
 import XCTest
@@ -16,7 +17,6 @@ final class KeyboardSpeechModelTests: DictationControllerTestCase {
             defer { defaults.removePersistentDomain(forName: suite) }
             XCTAssertFalse(CohereNanoSettings(defaults: defaults).isEnabled)
             XCTAssertFalse(KeyboardParakeetSettings(defaults: defaults).isEnabled)
-            XCTAssertFalse(TwoLanguageDictationSettings(defaults: defaults).isEnabled)
             let plan = KeyboardParakeetPlan.current(
                 defaults: defaults,
                 preferred: ["de-DE"],
@@ -37,8 +37,7 @@ final class KeyboardSpeechModelTests: DictationControllerTestCase {
         }
     }
 
-    /// An explicit model opt-in takes the dictation only once that model is ready; Labs ›
-    /// Two-language dictation always hands it to the file pass.
+    /// An explicit model opt-in takes the dictation only once that model is ready.
     func testOptInModelsTakeOverSinglePassOnlyWhenReady() throws {
         let suite = "hex.tests.singlePassOptIn.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
@@ -57,8 +56,6 @@ final class KeyboardSpeechModelTests: DictationControllerTestCase {
         KeyboardParakeetSettings(defaults: defaults).isEnabled = true
         XCTAssertNil(reason(true, false), "Cohere readiness never counts while its opt-in is off")
         XCTAssertEqual(reason(false, true), .keyboardModel)
-        TwoLanguageDictationSettings(defaults: defaults).isEnabled = true
-        XCTAssertEqual(reason(false, false), .twoLanguage)
     }
 
     func testAMultilingualParakeetLoadThatEndedHexIsKeptApartFromV2s() {
@@ -262,5 +259,44 @@ final class KeyboardSpeechModelTests: DictationControllerTestCase {
         XCTAssertFalse(KeyboardParakeetSettings.isPreciseDenglischEnabled(defaults: defaults, physicalMemory: 8 << 30))
         KeyboardParakeetSettings.setPreciseDenglisch(true, defaults: defaults)
         XCTAssertTrue(KeyboardParakeetSettings.isPreciseDenglischEnabled(defaults: defaults, physicalMemory: 8 << 30))
+    }
+}
+
+/// Apple Speech's timed words, which the check for invented words reads.
+final class AppleSpeechWordTests: XCTestCase {
+    @available(iOS 26.0, *)
+    func testWordsKeepRunsSpacingAndAttachPunctuation() {
+        var text = AttributedString("“")
+        text += timed(" Hello", 0, 0.5, 0.9)
+        text += timed(" world", 0.5, 1.0, 0.8)
+        text += timed(".", 0.95, 1.05, 0.3)
+        text += AttributedString("!")
+        text += timed(" again", 1.0, 1.5, 0.7)
+
+        let words = AppleSpeechWord.words(in: text)
+        XCTAssertEqual(words.count, 3)
+        XCTAssertEqual(words.map(\.text), ["“ Hello", " world.!", " again"])
+        XCTAssertEqual(words[0].start, 0, accuracy: 0.0001)
+        XCTAssertEqual(words[1].end, 1.05, accuracy: 0.0001)
+        XCTAssertEqual(words[1].confidence, 0.8, accuracy: 0.0001)
+        XCTAssertEqual(words[2].start, 1.0, accuracy: 0.0001)
+    }
+
+    @available(iOS 26.0, *)
+    private func timed(
+        _ text: String,
+        _ start: Double,
+        _ end: Double,
+        _ confidence: Double
+    ) -> AttributedString {
+        var attributes = AttributeContainer()
+        attributes[AttributeScopes.SpeechAttributes.TimeRangeAttribute.self] = CMTimeRange(
+            start: CMTime(seconds: start, preferredTimescale: 600),
+            duration: CMTime(seconds: end - start, preferredTimescale: 600)
+        )
+        attributes[AttributeScopes.SpeechAttributes.ConfidenceAttribute.self] = confidence
+        var piece = AttributedString(text)
+        piece.mergeAttributes(attributes)
+        return piece
     }
 }

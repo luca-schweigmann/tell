@@ -44,6 +44,28 @@ fn filler_regex() -> &'static Regex {
     })
 }
 
+/// Ein alleinstehendes kleingeschriebenes „ä“/„ö“ am Satzanfang vor einem großgeschriebenen Wort („ä Wieso …“, „ä, Wieso …“)
+/// oder zwischen zwei Kommas („Wieso, ä, nicht“). Echte Buchstaben-Erwähnungen („mit ä und ö“, „das ä in Käse“) bleiben.
+fn remove_bare_umlaut_fillers(text: &str) -> String {
+    static START: OnceLock<Regex> = OnceLock::new();
+    static COMMAS: OnceLock<Regex> = OnceLock::new();
+    if !text.contains(['ä', 'ö']) {
+        return text.to_string();
+    }
+    let start = START.get_or_init(|| Regex::new(r"((?:^|[.!?…]|\n)[ \t]*)[äö](?:[ \t]*[,;:])?[ \t]*(?=\p{Lu})").expect("Umlaut-Muster"));
+    let commas = COMMAS.get_or_init(|| Regex::new(r",[ \t]*[äö][ \t]*,").expect("Umlaut-Muster"));
+    commas.replace_all(&start.replace_all(text, "$1"), ",").into_owned()
+}
+
+/// „3,,50 €“ → „3,50 €“: mehrfache Kommas nur unmittelbar zwischen Ziffern
+fn collapse_repeated_digit_commas(text: &str) -> String {
+    static R: OnceLock<Regex> = OnceLock::new();
+    if !text.contains(",,") {
+        return text.to_string();
+    }
+    R.get_or_init(|| Regex::new(r"(?<=\d),{2,}(?=\d)").expect("Komma-Muster")).replace_all(text, ",").into_owned()
+}
+
 /// Zögerlaute raus, dann Leerraum aufräumen wie früher der Daemon (`strip_fillers`): doppelte Leerzeichen der Erkennung zu
 /// einem, kein Leerzeichen vor Satzzeichen, kein verwaistes „. “ am Anfang. Absätze (`\n\n`) und „.NET“ bleiben erhalten.
 pub fn strip_fillers(text: &str) -> String {
@@ -52,7 +74,7 @@ pub fn strip_fillers(text: &str) -> String {
 
 /// Läufe aus Leerzeichen/Tabs → ein Leerzeichen; Leerzeichen vor `, . ! ?` weg, wenn danach Leerraum oder Ende kommt
 pub(crate) fn tidy_spaces(text: &str) -> String {
-    let mut dirty = false;
+    let mut dirty = text.contains(",,");
     let mut prev_space = false;
     for b in text.bytes() {
         let space = b == 0x20 || b == 0x09;
@@ -95,7 +117,7 @@ pub(crate) fn tidy_spaces(text: &str) -> String {
         out.push(c);
         i += 1;
     }
-    out
+    collapse_repeated_digit_commas(&out)
 }
 
 fn remove_fillers(text: &str) -> String {
@@ -112,11 +134,20 @@ fn remove_fillers(text: &str) -> String {
                     return false; // „500 hm“ sind Höhenmeter
                 }
             }
-            !(word.chars().count() > 1 && word.chars().all(is_upper)) // „HM“ ist eine Abkürzung, kein Zögern
+            if word.chars().count() > 1 && word.chars().all(is_upper) {
+                return false; // „HM“ ist eine Abkürzung, kein Zögern
+            }
+            // Großgeschriebene ASCII-Formen können Namen sein („Frau Ehm“). Nur „Ähm“/„Öhm“ dürfen am Satzanfang groß sein.
+            if word.starts_with(|c: char| c.is_ascii_uppercase()) {
+                return false;
+            }
+            // „hm+tag@example.com“, „ähm/notiz“, „example.ähm.de“
+            let token = &text[token_range(text, m.start(), m.end())];
+            !token.contains(['@', '+']) && !inside_address(text, m.start(), m.end())
         })
         .collect();
     if matches.is_empty() {
-        return text.to_string();
+        return remove_bare_umlaut_fillers(text);
     }
 
     let mut out = String::new();
@@ -216,7 +247,7 @@ fn remove_fillers(text: &str) -> String {
     if cursor < text.len() {
         append(&mut out, &mut capitalize_next, &text[cursor..]);
     }
-    trim_whitespace_newlines(&out).to_string()
+    remove_bare_umlaut_fillers(trim_whitespace_newlines(&out))
 }
 
 /// Verwaiste Satzzeichen am Anfang („. Warte“, „, und dann“) aus der Erkennung weg; „.NET“ und „…“ vor einem Wort bleiben
@@ -312,8 +343,8 @@ pub fn snap_terms(text: &str, terms: &[String], aliases: &BTreeMap<String, Strin
     out
 }
 
-/// Steckt der Treffer in einem größeren Pfad, einer URL, Adresse oder einem Dateinamen („github.com“, „a/b“)?
-fn inside_address(text: &str, start: usize, end: usize) -> bool {
+/// Der Bereich bis zum nächsten Leerraum auf beiden Seiten
+fn token_range(text: &str, start: usize, end: usize) -> std::ops::Range<usize> {
     let is_ws = is_whitespace_or_newline;
     let mut s = start;
     while let Some(c) = text[..s].chars().next_back() {
@@ -329,7 +360,12 @@ fn inside_address(text: &str, start: usize, end: usize) -> bool {
         }
         e += c.len_utf8();
     }
-    let token = text[s..e].trim_matches(|c| ".,;:!?…()[]{}\"'„“”‚‘’»«".contains(c));
+    s..e
+}
+
+/// Steckt der Treffer in einem größeren Pfad, einer URL, Adresse oder einem Dateinamen („github.com“, „a/b“)?
+fn inside_address(text: &str, start: usize, end: usize) -> bool {
+    let token = text[token_range(text, start, end)].trim_matches(|c| ".,;:!?…()[]{}\"'„“”‚‘’»«".contains(c));
     if token.to_lowercase() == text[start..end].to_lowercase() {
         return false;
     }
@@ -403,29 +439,128 @@ pub fn collapse_loops(text: &str) -> (String, usize) {
     (out, count)
 }
 
+// MARK: Hybrid-Zahlen
+
+const TENS: &str = "zwanzig|dreißig|dreissig|vierzig|fünfzig|fuenfzig|sechzig|siebzig|achtzig|neunzig";
+
+fn tens_value(word: &str) -> Option<i64> {
+    Some(match word.to_lowercase().as_str() {
+        "zwanzig" => 20,
+        "dreißig" | "dreissig" => 30,
+        "vierzig" => 40,
+        "fünfzig" | "fuenfzig" => 50,
+        "sechzig" => 60,
+        "siebzig" => 70,
+        "achtzig" => 80,
+        "neunzig" => 90,
+        _ => return None,
+    })
+}
+
+fn ones_value(word: &str) -> Option<i64> {
+    Some(match word.to_lowercase().as_str() {
+        "ein" | "eins" => 1,
+        "zwei" | "zwo" => 2,
+        "drei" => 3,
+        "vier" => 4,
+        "fünf" | "fuenf" => 5,
+        "sechs" => 6,
+        "sieben" => 7,
+        "acht" => 8,
+        "neun" => 9,
+        digit => return digit.parse().ok(),
+    })
+}
+
+/// Tausenderpunkt ab vier Stellen
+fn format_german(value: i64) -> String {
+    let digits = value.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push('.');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Steckt die Zahl in einer E-Mail-Adresse, URL, einem Pfad, einer Domäne oder einem Dateinamen? Anders als bei `inside_address`
+/// zählt nur, was außerhalb des Treffers steht, und ein Punkt zwischen Ziffern ist keine Adresse („15.800 achtundzwanzig€“).
+fn number_inside_address(text: &str, start: usize, end: usize) -> bool {
+    static DOT: OnceLock<Regex> = OnceLock::new();
+    let token = token_range(text, start, end);
+    if text[token.start..start].contains(['@', '/', '\\']) || text[end..token.end].contains(['@', '/', '\\']) {
+        return true;
+    }
+    let dot = DOT.get_or_init(|| Regex::new(r"(?<=\p{L})\.(?=[\p{L}\p{N}])|(?<=\p{N})\.(?=\p{L})").expect("Punkt-Muster"));
+    let found = dot.find_iter(&text[token.clone()]).flatten().any(|m| !(start..end).contains(&(token.start + m.start())));
+    found
+}
+
+/// Kaputte Mischungen aus Ziffern und Zahlwörtern („8undzwanzig“ → 28, „15.800 achtundzwanzig“ → 15.828, „15tausend“ →
+/// 15.000), wie `GermanHybridNumberRepair` ohne Live-Vorschau. Mehrdeutiges („15.8undzwanzig“) bleibt unangetastet,
+/// ebenso Adressen, URLs und Pfade („info@2hundert.de“).
+pub fn repair_hybrid_numbers(text: &str) -> String {
+    static R: OnceLock<[Regex; 3]> = OnceLock::new();
+    if !text.bytes().any(|b| b.is_ascii_digit()) {
+        return text.to_string();
+    }
+    let [base_and_tens, magnitude, ones_and_tens] = R.get_or_init(|| {
+        [
+            format!(
+                r"(?i)(?<![\p{{L}}\p{{N}}])(\d{{1,3}})\.(\d)00[ \t]+([1-9]|ein|eins|zwei|zwo|drei|vier|fünf|fuenf|sechs|sieben|acht|neun)und({TENS})(?![\p{{L}}\p{{N}}])"
+            ),
+            r"(?i)(?<![\p{L}\p{N}.,])(\d+)(hundert|tausend)(?![\p{L}\p{N}])".to_string(),
+            format!(r"(?i)(?<![\p{{L}}\p{{N}}.,])([1-9])und({TENS})(?![\p{{L}}\p{{N}}])"),
+        ]
+        .map(|p| Regex::new(&p).expect("Zahlen-Muster"))
+    });
+    let replace = |re: &Regex, text: &str, value: &dyn Fn(&fancy_regex::Captures<'_>) -> Option<i64>| {
+        re.replace_all(text, |c: &fancy_regex::Captures<'_>| {
+            let m = c.get(0).expect("Gruppe 0");
+            let value = if number_inside_address(text, m.start(), m.end()) { None } else { value(c) };
+            value.map_or_else(|| m.as_str().to_string(), format_german)
+        })
+        .into_owned()
+    };
+    let t = replace(base_and_tens, text, &|c| {
+        Some(format!("{}{}00", &c[1], &c[2]).parse::<i64>().ok()? + ones_value(&c[3])? + tens_value(&c[4])?)
+    });
+    let t = replace(magnitude, &t, &|c| {
+        c[1].parse::<i64>().ok()?.checked_mul(if c[2].eq_ignore_ascii_case("hundert") { 100 } else { 1_000 })
+    });
+    replace(ones_and_tens, &t, &|c| Some(ones_value(&c[1])? + tens_value(&c[2])?))
+}
+
 // MARK: Ganzer Weg
 
-/// Glossar-Begriffe plus höchstens 12 gültige, neue Bildschirm-Begriffe (wie `server.context_terms`).
-/// Gibt (bekannte Begriffe, neue Bildschirm-Begriffe) zurück.
+/// Glossar-Begriffe plus höchstens 18 gültige, neue Bildschirm-Begriffe. Das Glossar bestimmt die Schreibweise, der Bildschirm
+/// liefert nur Belege. Gibt (bekannte Begriffe, auf dem Bildschirm belegte Begriffe) zurück.
 pub fn known_terms(glossary: &[String], screen: &[String]) -> (Vec<String>, Vec<String>) {
-    let low: HashSet<String> = glossary.iter().map(|t| t.to_lowercase()).collect();
-    let mut seen: HashSet<&str> = HashSet::new();
-    let mut extra: Vec<String> = Vec::new();
-    for t in screen {
-        if !seen.insert(t.as_str()) {
-            continue;
-        }
-        if !valid_term(t) || low.contains(&t.to_lowercase()) {
-            continue;
-        }
-        extra.push(t.clone());
-        if extra.len() == 12 {
-            break;
-        }
+    if screen.is_empty() {
+        return (glossary.to_vec(), Vec::new());
+    }
+    let mut canonical: BTreeMap<String, &String> = BTreeMap::new();
+    for g in glossary {
+        canonical.entry(g.to_lowercase()).or_insert(g);
     }
     let mut known = glossary.to_vec();
-    known.extend(extra.iter().cloned());
-    (known, extra)
+    let mut evidence: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for t in screen.iter().filter(|t| valid_term(t)) {
+        let key = t.to_lowercase();
+        if !seen.insert(key.clone()) {
+            continue;
+        }
+        if let Some(term) = canonical.get(&key) {
+            evidence.push(term.to_string());
+        } else if known.len() < glossary.len() + 18 {
+            known.push(t.clone());
+            evidence.push(t.clone());
+        }
+    }
+    (known, evidence)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -438,14 +573,14 @@ pub struct PostprocessResult {
 }
 
 /// Der ganze deterministische Weg, wie früher der Roh-Modus des Daemons: gelernte Aliase → Zögerlaute raus →
-/// Stotter-Schleifen (ab 4×) → Kontext-Disambiguierung (Claude/Cloud …) → Begriffe einrasten (Glossar + Bildschirm).
+/// Hybrid-Zahlen → Stotter-Schleifen (ab 4×) → Kontext-Disambiguierung (Claude/Cloud …) → Begriffe einrasten (Glossar + Bildschirm).
 pub fn run(text: &str, terms: &[String], aliases: &BTreeMap<String, String>, screen_terms: &[String]) -> PostprocessResult {
     let (known, screen) = known_terms(terms, screen_terms);
-    let mut t = strip_fillers(&apply_aliases(text, aliases));
+    let mut t = repair_hybrid_numbers(&strip_fillers(&apply_aliases(text, aliases)));
     let (collapsed, loops) = collapse_loops(&t);
     t = collapsed;
     let d = context::apply(&t, &screen);
-    let s = term_snapper::snap(&d.text, &known, &screen);
+    let s = term_snapper::snap_with_glossary(&d.text, &known, &screen, terms, aliases);
     t = s.text;
     // Begriffe mit Punkt („Next.js“) kann das Wort-Snapping nicht treffen: exakte Schreibweise wie bisher
     let dotted: Vec<String> = known.iter().filter(|k| k.contains('.')).cloned().collect();
@@ -470,7 +605,7 @@ pub fn process(text: &str, terms: &[String], aliases: &BTreeMap<String, String>,
 pub fn run_light(text: &str, terms: &[String], aliases: &BTreeMap<String, String>, screen_terms: &[String]) -> PostprocessResult {
     let (known, screen) = known_terms(terms, screen_terms);
     let mut t = tidy_spaces(&apply_aliases(text, aliases));
-    let s = term_snapper::snap(&t, &known, &screen);
+    let s = term_snapper::snap_with_glossary(&t, &known, &screen, terms, aliases);
     t = s.text;
     let dotted: Vec<String> = known.iter().filter(|k| k.contains('.')).cloned().collect();
     if !dotted.is_empty() {
@@ -593,6 +728,14 @@ pub fn strip_words(text: &str, words: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bewusste Abweichung von Swift, siehe `contract/README.md`: Dort rastet „LUMA“ nicht mehr ein, sobald es auf dem Bildschirm steht.
+    #[test]
+    fn own_caps_term_still_snaps_when_it_is_on_screen() {
+        let luma = ["LUMA".to_string()];
+        assert_eq!(process("Wir nutzen luma heute", &luma, &BTreeMap::new(), &[]), "Wir nutzen LUMA heute");
+        assert_eq!(process("Wir nutzen luma heute", &luma, &BTreeMap::new(), &luma), "Wir nutzen LUMA heute");
+    }
 
     #[test]
     fn self_correction_resolves_typed_spoken_fixes() {

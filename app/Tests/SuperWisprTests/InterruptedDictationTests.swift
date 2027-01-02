@@ -21,7 +21,7 @@ final class InterruptedDictationTests: XCTestCase {
             req.incognito = true
             req.appAtKeyUp = req.app
             p.frontApp = { secure ? "x" : "test.call" }
-            p.secureNow = { secure }
+            p.fieldSafetyNow = { secure ? .sensitive : .safe }
             p.rescue = { buffer.keep($0, isPrivate: $1, reason: $2) }
             let result = await p.run(samples: [], req, recognized: (token, 0))
             XCTAssertTrue(result.kind == .rescued(secure ? .secureField : .appSwitched))

@@ -272,8 +272,16 @@ fn active_app_on(display: Option<&str>) -> Option<String> {
     let X11Hotkey { conn, root, .. } = X11Hotkey::connect_to(display).ok()?;
     let active = conn.intern_atom(true, b"_NET_ACTIVE_WINDOW").ok()?.reply().ok()?.atom;
     let window = conn.get_property(false, root, active, AtomEnum::WINDOW, 0, 1).ok()?.reply().ok()?.value32()?.next().filter(|w| *w != 0)?;
-    let class = conn.get_property(false, window, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 256).ok()?.reply().ok()?.value;
-    class_of(&class)
+    class_on(&conn, window)
+}
+
+/// Programm eines bestimmten Fensters
+pub fn window_class(window: Window) -> Option<String> {
+    class_on(&X11Hotkey::connect().ok()?.conn, window)
+}
+
+fn class_on(conn: &RustConnection, window: Window) -> Option<String> {
+    class_of(&conn.get_property(false, window, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 256).ok()?.reply().ok()?.value)
 }
 
 pub struct X11Hotkey {

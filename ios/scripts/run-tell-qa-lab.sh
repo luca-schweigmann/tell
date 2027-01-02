@@ -4,6 +4,7 @@
 #
 #   run-tell-qa-lab.sh --simulator          iPhone 17 simulator; shut down again on exit
 #   run-tell-qa-lab.sh --device <UDID>      physical iPhone via xcodebuild + devicectl (no debugger attached)
+#   Append --strict for one attempt, no skipped tests (hardware-only cases stay open on Simulator).
 #   run-tell-qa-lab.sh --self-test-parser   verify JetsamEvent body parsing & missing-telemetry gating
 #
 # Exit 0 only if every gate passed, telemetry collection succeeded, and no Tell / TellKeyboard /
@@ -148,10 +149,15 @@ PY
 fi
 
 case "$MODE" in
-  --simulator) DEST_ID="$SIM_UDID" ;;
-  --device) [[ -n "${2:-}" ]] || usage; DEST_ID="$2" ;;
+  --simulator) DEST_ID="$SIM_UDID"; shift ;;
+  --device) [[ -n "${2:-}" && $2 != --* ]] || usage; DEST_ID="$2"; shift 2 ;;
   *) usage ;;
 esac
+STRICT=0
+RETRIES=(-retry-tests-on-failure -test-iterations 3)
+if [[ ${1:-} == --strict ]]; then STRICT=1; RETRIES=(); shift; fi
+[[ $# == 0 && -n $DEST_ID ]] || usage
+TIMEOUTS=(-collect-test-diagnostics never -test-timeouts-enabled YES -parallel-testing-enabled NO)
 
 rm -rf "$OUT"
 TELL_ON_IPHONE="$(cd "$(dirname "$0")" && pwd)/tell-on-iphone.sh"
@@ -186,6 +192,7 @@ if [[ "$MODE" == "--device" ]]; then  # this test run installs Tell
 fi
 set +e
 xcb test-without-building -scheme TellIOS -testLanguage en -testRegion US \
+  "${TIMEOUTS[@]}" -default-test-execution-time-allowance 60 -maximum-test-execution-time-allowance 60 \
   -resultBundlePath "$OUT/unit.xcresult" > "$OUT/logs/unit.log" 2>&1
 UNIT_EXIT=$?
 set -e
@@ -211,7 +218,8 @@ fi
 step "UI scenarios (TellQAHostUITests)"
 set +e
 TEST_RUNNER_TELL_QA_TELL_INSTALLED=1 xcb test-without-building -scheme TellQAHost -testLanguage de -testRegion DE \
-  -retry-tests-on-failure -test-iterations 3 \
+  "${TIMEOUTS[@]}" -default-test-execution-time-allowance 180 -maximum-test-execution-time-allowance 180 \
+  ${RETRIES[@]+"${RETRIES[@]}"} \
   -resultBundlePath "$OUT/ui.xcresult" > "$OUT/logs/ui.log" 2>&1
 UI_EXIT=$?
 set -e
@@ -249,7 +257,7 @@ for bundle in unit ui; do
 done
 
 # 6. Report ---------------------------------------------------------------------------------------------
-python3 -I - "$OUT" "$MODE" "$DEST_ID" "$START_EPOCH" "$UNIT_EXIT" "$UI_EXIT" "$PROBE_COLLECT_OK" "$CRASH_COLLECT_OK" <<PY
+python3 -I - "$OUT" "$MODE" "$DEST_ID" "$START_EPOCH" "$UNIT_EXIT" "$UI_EXIT" "$PROBE_COLLECT_OK" "$CRASH_COLLECT_OK" "$STRICT" <<PY
 $(parse_crashes_py)
 
 out = sys.argv[1]
@@ -260,6 +268,7 @@ unit_exit = int(sys.argv[5])
 ui_exit = int(sys.argv[6])
 probe_collect_ok = sys.argv[7] == "1"
 crash_collect_ok = sys.argv[8] == "1"
+strict = sys.argv[9] == "1"
 
 def cases(path):
     try:
@@ -322,6 +331,8 @@ is_device = mode == "--device"
 
 telemetry_ok = crash_collect_ok and (not is_device or (probe_collect_ok and probe_fresh))
 device_scenarios_complete = (not is_device) or (skipped_ui == 0)
+if strict:
+    device_scenarios_complete = all(t["result"] == "Passed" and t["attempts"] == 1 for t in unit + ui)
 
 ok = (
     failed == 0
@@ -338,6 +349,7 @@ verdict = "PASS" if ok else ("NOT_VERIFIED" if (not telemetry_ok or not device_s
 report = {
     "verdict": verdict,
     "mode": mode.lstrip("-"),
+    "strict": strict,
     "destination": dest,
     "startedAt": datetime.datetime.fromtimestamp(start).isoformat(timespec="seconds"),
     "runtimeUnit": {"passed": count(unit, "Passed"), "failed": count(unit, "Failed"), "skipped": count(unit, "Skipped"), "xcodebuildExit": unit_exit},

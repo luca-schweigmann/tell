@@ -484,7 +484,7 @@ final class SpeculativeASR {
         guard let r = result, let finalCut, r.cut == finalCut, r.cut <= samples.count,
               // Entscheidend ist das tatsächliche Ergebnis, auch bei Parakeet-Rückfall unter Cohere.
               r.terms == terms || r.output.engine == CohereBackend.metal.statusName || r.output.engine == CohereBackend.coreML.statusName,
-              !r.output.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+              r.output.status == .notUnderstood || !r.output.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
         used += 1
         NSLog("SuperWispr: Vor-Erkennung verwendet (%d verwendet, %d verworfen)", used, discarded)
         return Hit(output: r.output, samples: r.cut)

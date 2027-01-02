@@ -184,7 +184,7 @@ nonisolated final class TypingDecoderModel: @unchecked Sendable {
     /// Complete a short prefix with the word frequencies, backed by the previous word's
     /// bigrams when available. Word indices and each bigram row have the same sort order:
     /// walk only the matching prefix range, creating strings only for contenders.
-    func completions(of prefix: String, after previous: String?, allowing: (String) -> Bool) -> [String] {
+    func completions(of prefix: String, after previous: String?, suffixCost: Int = 0, allowing: (String) -> Bool) -> [String] {
         guard let codes = encode(prefix), (1...6).contains(codes.count) else { return [] }
         var lo = 0, hi = wordCount
         for (depth, code) in codes.enumerated() {
@@ -212,7 +212,7 @@ nonisolated final class TypingDecoderModel: @unchecked Sendable {
                 link += 1
                 next = link < end ? follower(link) : hi
             }
-            let rank = cost * 256 + unigram
+            let rank = (cost + suffixCost * (length(i) - codes.count)) * 256 + unigram
             guard length(i) > codes.count, length(i) <= codes.count + 8,
                   best.count < 2 || rank < best[1].rank else { continue }
             let text = word(i)
@@ -373,10 +373,16 @@ nonisolated struct TypingDecoder {
         var mergeReach = 3.0
         var maxEdits = 1
         var beam = 48
+        /// Widened beam used only for strip-only near-misses when `beam` yields no candidate for
+        /// an unknown multi-slip token (`tversikn` -> `version`).
+        var nearMissBeam = 96
         /// Nats the best reading must beat what you typed by to replace it on space.
         var autoMargin = 2.0
         /// The same when what you typed is itself a word.
         var validMargin = 7.0
+        /// Only an attested English pair plus ambiguous substitution taps can use this
+        /// (`contextualMargin`).
+        var contextualValidMargin = 5.5
         /// Language-model cost of a word the model lacks that the dictionary, your learned
         /// words or the shorthand list accept, and of one nothing accepts.
         var unknownValidCost = 15.0
@@ -393,12 +399,22 @@ nonisolated struct TypingDecoder {
         /// The margin when the best reading only adds or moves accents on what you typed
         /// ("esta" -> "está"); ñ for n isn't one ("ano", "año").
         var accentMargin = 2.0
+        /// Extra nats required to rewrite a lowercase typed token into a strongly capitalised
+        /// proper noun (`strongProperNounShare`), unless the word is in `userWords`.
+        var properNounPenalty = 3.5
+        /// Nats above `literalCost` within which single-word candidates for an unknown token are
+        /// still surfaced in `Decision.nearMisses` for the suggestion strip (never auto-replaced).
+        var nearMissSlack = 8.0
 
         /// The settings tuned for a language's model on the benchmark's dev sentences: English
         /// leans more on the word before (Google Books' English pairs are richer).
         static func tuned(for language: String) -> Parameters {
             var p = Parameters()
             if language == "en" { p.lmWeight = 1.5 }
+            if language == "de" {
+                p.deletionCost = 6.0
+                p.transpositionCost = 4.0
+            }
             // Spanish's many one- and two-letter words ("a", "es", "va") make a letter read as
             // a space too cheap a split ("vaxes" -> "va es"): there, only below the row's centre.
             if language == "es" { p.spaceTapCost = .infinity }
@@ -478,6 +494,9 @@ nonisolated struct TypingDecoder {
         /// missed-space fallback that costs more than the flat cost of a word nothing knows.
         var readings: [Reading]
         var literalCost: Double
+        /// Single-word near-misses for an unknown token (`cost >= literalCost`, within
+        /// `nearMissSlack`): tappable strip suggestions only, never auto-replaced.
+        var nearMisses: [Reading] = []
     }
 
     /// Model words and two-word readings never offered (`OffensiveWords`): still scored as
@@ -523,6 +542,11 @@ nonisolated struct TypingDecoder {
     var userWords = UserWords()
     /// Words never offered; set by `AutocorrectEngine` for the language and Suggest swear words.
     var neverSuggest = NeverSuggest()
+    /// Minimum `en.names` capitalisation share (percent) counted as a strong proper noun.
+    static let strongProperNounShare = 90
+    /// Mapped `en.names`, set for lowercase tokens so rewrites into strongly capitalised proper
+    /// nouns need extra evidence; nil otherwise.
+    var properNouns: HexWordList?
 
     /// Learn how I type's average tap offsets (in keycap widths and heights) as points, for
     /// letters with 20 taps or more, shrunk toward the centre while there are few.
@@ -546,14 +570,26 @@ nonisolated struct TypingDecoder {
         self.parameters = parameters ?? Parameters.tuned(for: model.language)
     }
 
+    /// `Parameters.properNounPenalty` when `word` is a strong proper noun that isn't yours, else 0.
+    /// The same letters in another order are evidence enough ("mray" -> "Mary", not "may").
+    private func properNounCost(for word: String, typed: String) -> Double {
+        guard parameters.properNounPenalty > 0, let properNouns else { return 0 }
+        let lower = word.lowercased()
+        if lower.count == typed.count, lower.sorted() == typed.sorted() { return 0 }
+        if let codes = model.encode(lower), userWords.index(of: codes) != nil { return 0 }
+        guard let share = properNouns.value(of: lower), share >= Self.strongProperNounShare else { return 0 }
+        return parameters.properNounPenalty
+    }
+
     /// `typed` is the lowercase letters the keys resolved, one per tap. Nil when the model
     /// can't read it (a letter it lacks, or taps that don't match).
-    func decide(taps: [CGPoint], typed: String, previous: String?, literalIsValid: Bool, keys: Keys) -> Decision? {
+    func decide(
+        taps: [CGPoint], typed: String, previous: String?, literalIsValid: Bool, keys: Keys,
+        personalBoost: (String) -> Double = { _ in 0 }
+    ) -> Decision? {
         guard taps.count == typed.count, !typed.isEmpty, let letters = model.encode(typed),
               !letters.contains(where: { $0 == model.apostropheCode }) else { return nil }
-        let centres = codeCentres(keys)
-        let spreads = codeSpreads(keys)
-        let costs = taps.map { tapCosts($0, centres: centres, spreads: spreads, keys: keys) }
+        let costs = tapCosts(taps, keys: keys)
         let prev = previous.flatMap { model.index(of: $0) }
 
         var literalCost = 0.0
@@ -569,21 +605,30 @@ nonisolated struct TypingDecoder {
         )
         literalCost += parameters.lmWeight * literalLM
 
+        let choices = letterChoices(costs)
         var readings: [Reading] = []
-        for (word, spatial) in search(model, costs, range: 0..<costs.count, limit: 5, maxEdits: parameters.maxEdits, skipping: neverSuggest.words)
+        for (word, spatial) in search(model, choices, range: 0..<costs.count, limit: 5, maxEdits: parameters.maxEdits, skipping: neverSuggest.words)
         where word != literalIndex && !neverSuggest.follows(word, after: prev) {
-            readings.append(Reading(text: model.word(word), cost: spatial + parameters.lmWeight * lmCost(word, after: prev)))
+            readings.append(modelReading(word, spatial: spatial, after: prev, typed: typed))
         }
         if !userWords.isEmpty {
-            for (word, spatial) in search(userWords, costs, range: 0..<costs.count, limit: 3, maxEdits: parameters.maxEdits)
+            for (word, spatial) in search(userWords, choices, range: 0..<costs.count, limit: 3, maxEdits: parameters.maxEdits)
             where userWords.codes[word] != letters {
                 readings.append(Reading(text: userWords.texts[word], cost: spatial + parameters.lmWeight * parameters.userWordCost))
             }
         }
         if parameters.splits, letters.count >= 3 {
-            readings += splitReadings(costs, taps: taps, letters: letters, keys: keys, prev: prev)
+            readings += splitReadings(costs, choices: choices, taps: taps, letters: letters, keys: keys, prev: prev)
+        }
+        // Personal frequency breaks close ties for unknown spellings only.
+        let isKnownWord = literalIsValid || literalIsYours || trustsLiteral(literalIndex, cost: literalLM)
+        if !isKnownWord {
+            for i in readings.indices {
+                readings[i].cost -= parameters.lmWeight * personalBoost(readings[i].text.lowercased())
+            }
         }
         readings.sort { $0.cost < $1.cost }
+        let found = readings
         var seen = Set<String>()
         readings = readings.filter {
             $0.text.lowercased() != typed && $0.cost < literalCost && seen.insert($0.text.lowercased()).inserted
@@ -591,9 +636,12 @@ nonisolated struct TypingDecoder {
 
         var replacement: String?
         if let best = readings.first {
-            let isKnownWord = literalIndex != nil || literalIsValid || literalIsYours
             let accentOnly = Self.withoutAccents(best.text.lowercased()) == Self.withoutAccents(typed)
             var margin = isKnownWord ? parameters.validMargin : parameters.autoMargin
+            if isKnownWord, !literalIsYours {
+                margin = contextualMargin(margin, typed: typed, reading: best.text, previous: previous,
+                                          literalLM: literalLM, costs: costs, taps: taps, keys: keys)
+            }
             if accentOnly {
                 margin = min(margin, parameters.accentMargin)
             } else if isKnownWord, readings.count >= 2, readings[1].cost - best.cost < 0.75 {
@@ -607,9 +655,9 @@ nonisolated struct TypingDecoder {
         // words run together. Never second-guess a dictionary word, one of yours, or a
         // likelier reading that only missed the margin. German is left out: its model is
         // lowercase and its nouns take their capital in the single-word path.
-        if replacement == nil, literalIndex == nil, !literalIsValid, !literalIsYours,
+        if replacement == nil, !isKnownWord,
            model.language != "de", parameters.splits, letters.count >= 5,
-           let fallback = missedSpaceReading(costs: costs, letters: letters, prev: prev, literalCost: literalCost) {
+           let fallback = missedSpaceReading(costs: costs, choices: choices, letters: letters, prev: prev, literalCost: literalCost) {
             let best = readings.first
             if best == nil || fallback.cost <= best!.cost
                 || best!.text.lowercased() == fallback.text.lowercased() {
@@ -618,7 +666,11 @@ nonisolated struct TypingDecoder {
                 readings.insert(fallback, at: 0)
             }
         }
-        return Decision(replacement: replacement, readings: Array(readings.prefix(3)), literalCost: literalCost)
+        let near = isKnownWord ? [] : nearMisses(
+            found: found, readings: readings, typed: typed, literalIndex: literalIndex, literalCost: literalCost,
+            choices: choices, prev: prev
+        )
+        return Decision(replacement: replacement, readings: Array(readings.prefix(3)), literalCost: literalCost, nearMisses: near)
     }
 
     /// The text with acute, grave, circumflex and diaeresis marks removed (é -> e, ü -> u),
@@ -630,11 +682,47 @@ nonisolated struct TypingDecoder {
         return String(String.UnicodeScalarView(scalars)).precomposedStringWithCanonicalMapping
     }
 
+    /// A model word read from the taps at `spatial` nats, scored after `prev`.
+    private func modelReading(_ word: Int, spatial: Double, after prev: Int?, typed: String) -> Reading {
+        let text = model.word(word)
+        return Reading(text: text, cost: spatial + parameters.lmWeight * lmCost(word, after: prev) + properNounCost(for: text, typed: typed))
+    }
+
+    /// Single words for the strip when what you typed is no word at all: `found` that the literal
+    /// beat by at most `nearMissSlack`, or, when there is none and no better reading either, what
+    /// a wider beam finds. At most two, never one of `readings`.
+    private func nearMisses(
+        found: [Reading], readings: [Reading], typed: String, literalIndex: Int?, literalCost: Double,
+        choices: [[(Int, Double)]], prev: Int?
+    ) -> [Reading] {
+        let limit = literalCost + parameters.nearMissSlack
+        func isNear(_ reading: Reading) -> Bool { !reading.text.contains(" ") && reading.cost <= limit }
+        var pool = found.filter(isNear)
+        if readings.isEmpty, pool.isEmpty, parameters.nearMissBeam > parameters.beam {
+            pool = search(
+                model, choices, range: 0..<choices.count, limit: 5, maxEdits: parameters.maxEdits,
+                skipping: neverSuggest.words, beam: parameters.nearMissBeam
+            )
+            .filter { $0.0 != literalIndex && !neverSuggest.follows($0.0, after: prev) }
+            .map { modelReading($0.0, spatial: $0.1, after: prev, typed: typed) }
+            .filter(isNear)
+        }
+        var seen = Set(readings.map { $0.text.lowercased() })
+        seen.insert(typed)
+        return Array(pool.sorted { $0.cost < $1.cost }.filter { seen.insert($0.text.lowercased()).inserted }.prefix(2))
+    }
+
     /// -ln P(word | previous) with stupid backoff (0.4) to the unigram.
     private func lmCost(_ word: Int, after prev: Int?) -> Double {
         let backoff = 0.92 + model.unigramCost(word)
         guard let prev, let bigram = model.bigramCost(prev, word) else { return backoff }
         return min(bigram, backoff)
+    }
+
+    /// Very rare lowercase German entries include typos. They only get the
+    /// valid-word margin with dictionary, personal or strong bigram evidence.
+    private func trustsLiteral(_ index: Int?, cost: Double) -> Bool {
+        index != nil && (model.language != "de" || cost < 14)
     }
 
     /// Language-model cost of what was literally typed. A valid dictionary word of four or more
@@ -708,6 +796,13 @@ nonisolated struct TypingDecoder {
         return out
     }
 
+    /// Every tap's letter costs, one row per tap.
+    func tapCosts(_ taps: [CGPoint], keys: Keys) -> [[Double]] {
+        let centres = codeCentres(keys)
+        let spreads = codeSpreads(keys)
+        return taps.map { tapCosts($0, centres: centres, spreads: spreads, keys: keys) }
+    }
+
     /// Each letter code's cost for one tap, in nats above the likeliest letter's. An accented
     /// letter costs at most its base letter's plus `accentCost` (é on an English or Spanish
     /// layout, ñ typed with n); one with neither key is impossible (infinity).
@@ -746,6 +841,9 @@ nonisolated struct TypingDecoder {
         return out
     }
 
+    /// The most letters a word of the bundled models has (`max_word_len` in en and de.hextm).
+    private static let longestWord = 31
+
     private struct State {
         var lo: Int32
         var hi: Int32
@@ -754,20 +852,32 @@ nonisolated struct TypingDecoder {
         var cost: Float
     }
 
-    /// The best words of `words` for `costs[range]`, as (word index, spatial cost incl. edits),
-    /// leaving out `skipping` (searched through, never found).
+    /// Each tap's letters within `maxTapCost`, likeliest first: made once a key press and
+    /// shared by all of its searches, never again for each split.
+    private func letterChoices(_ costs: [[Double]]) -> [[(Int, Double)]] {
+        costs.map { tap in
+            tap.enumerated().filter { $0.offset > 0 && $0.element <= parameters.maxTapCost }
+                .sorted { $0.element < $1.element }.map { ($0.offset, $0.element) }
+        }
+    }
+
+    /// The best words of `words` for the taps `choices[range]` (`letterChoices`), as (word
+    /// index, spatial cost incl. edits), leaving out `skipping` (searched through, never found).
+    /// The `limit` nearest come first; the `limit` nearest with a letter for every tap follow
+    /// when one-edit words crowded them out ("js" is still read as "is").
     private func search<Words: TypingDecoderWords>(
-        _ words: Words, _ costs: [[Double]], range: Range<Int>, limit: Int, maxEdits: Int, skipping: Set<Int> = []
+        _ words: Words, _ choices: [[(Int, Double)]], range: Range<Int>, limit: Int, maxEdits: Int, skipping: Set<Int> = [],
+        beam: Int? = nil
     ) -> [(Int, Double)] {
+        let beam = beam ?? parameters.beam
         let n = range.count
         let maxDepth = n + maxEdits + 2
         var layers = [[State]](repeating: [], count: maxDepth + 2)
         layers[0] = [State(lo: 0, hi: Int32(words.wordCount), tap: 0, edits: 0, cost: 0)]
         var found: [Int: Double] = [:]
-        let letterChoices: [[(Int, Double)]] = range.map { i in
-            costs[i].enumerated().filter { $0.offset > 0 && $0.element <= parameters.maxTapCost }
-                .sorted { $0.element < $1.element }.map { ($0.offset, $0.element) }
-        }
+        var sameLength: [Int: Double] = [:]
+        let letterChoices = choices[range]
+        let first = range.lowerBound
         // Dropping a clearly aimed, distinct tap needs more evidence than dropping an
         // accidental repeat or a tap between keys. Accents share their physical key.
         let extraTapCosts: [Double] = maxEdits == 0 ? [] : letterChoices.indices.map { tap in
@@ -785,9 +895,9 @@ nonisolated struct TypingDecoder {
         let allCodes = (1..<model.characters.count).filter { $0 != apostrophe }
         for depth in 0...maxDepth {
             var layer = layers[depth]
-            if layer.count > parameters.beam {
+            if layer.count > beam {
                 layer.sort { $0.cost < $1.cost }
-                layer.removeLast(layer.count - parameters.beam)
+                layer.removeLast(layer.count - beam)
             }
             var k = 0
             while k < layer.count {
@@ -797,6 +907,7 @@ nonisolated struct TypingDecoder {
                 if tap == n, words.length(lo) == depth, !skipping.contains(lo) {
                     let c = Double(s.cost)
                     if c < found[lo] ?? .infinity { found[lo] = c }
+                    if maxEdits > 0, s.edits == 0, c < sameLength[lo] ?? .infinity { sameLength[lo] = c }
                 }
                 guard depth < maxDepth else { continue }
                 func push(_ code: Int, tap nextTap: Int, edits: Int8, cost: Double) {
@@ -806,7 +917,7 @@ nonisolated struct TypingDecoder {
                 }
                 let base = Double(s.cost)
                 if tap < n {
-                    for (code, c) in letterChoices[tap] {
+                    for (code, c) in letterChoices[first + tap] {
                         push(code, tap: tap + 1, edits: s.edits, cost: base + c)
                     }
                 }
@@ -824,36 +935,47 @@ nonisolated struct TypingDecoder {
                 }
                 // Two letters typed in the wrong order.
                 if tap + 1 < n, depth + 2 <= maxDepth {
-                    for (a, ca) in letterChoices[tap + 1].prefix(3) {
+                    let initial = tap == 0 && model.language == "de" ? 1.0 : 0
+                    for (a, ca) in letterChoices[first + tap + 1].prefix(3) {
                         let (lo2, hi2) = words.narrow(lo, hi, depth: depth, byte: a)
                         guard lo2 < hi2 else { continue }
-                        for (b, cb) in letterChoices[tap].prefix(3) where b != a {
+                        for (b, cb) in letterChoices[first + tap].prefix(3) where b != a {
                             let (lo3, hi3) = words.narrow(lo2, hi2, depth: depth + 1, byte: b)
                             guard lo3 < hi3 else { continue }
                             layers[depth + 2].append(State(
                                 lo: Int32(lo3), hi: Int32(hi3), tap: Int16(tap + 2), edits: e,
-                                cost: Float(base + ca + cb + parameters.transpositionCost)
+                                cost: Float(base + ca + cb + parameters.transpositionCost + initial)
                             ))
                         }
                     }
                 }
             }
         }
-        return found.sorted { $0.value < $1.value }.prefix(limit).map { ($0.key, $0.value) }
+        func nearest(_ entries: [Int: Double]) -> [(Int, Double)] {
+            entries.sorted { $0.value == $1.value ? $0.key < $1.key : $0.value < $1.value }
+                .prefix(limit).map { ($0.key, $0.value) }
+        }
+        let top = nearest(found)
+        let kept = Set(top.map(\.0))
+        return top + nearest(sameLength).filter { !kept.contains($0.0) }.map { ($0.0, found[$0.0] ?? $0.1) }
     }
 
     /// Two words where the taps had no space, or one meant for space ("seehow", "seenhow").
     /// Each half is read with substitutions only, which keeps this cheap; around a tap on
     /// the bottom row's upper half read as a space ("ofbthe"), only as the letters typed, so
-    /// a name's middle letter ("rima") is never a space with slips around it.
-    private func splitReadings(_ costs: [[Double]], taps: [CGPoint], letters: [UInt8], keys: Keys, prev: Int?) -> [Reading] {
+    /// a name's middle letter ("rima") is never a space with slips around it. Taps too many for
+    /// two words of the model have none, so a long run without a space costs nothing here.
+    private func splitReadings(
+        _ costs: [[Double]], choices: [[(Int, Double)]], taps: [CGPoint], letters: [UInt8], keys: Keys, prev: Int?
+    ) -> [Reading] {
         let n = costs.count
+        guard n <= 2 * Self.longestWord + 2 else { return [] }
         var out: [Reading] = []
         func pair(left: Range<Int>, right: Range<Int>, extra: Double, exact: Bool = false) {
             guard !left.isEmpty, !right.isEmpty else { return }
             let never = neverSuggest
             func halves(_ range: Range<Int>) -> [(Int, Double)] {
-                guard exact else { return search(model, costs, range: range, limit: 3, maxEdits: 0, skipping: never.words) }
+                guard exact else { return search(model, choices, range: range, limit: 3, maxEdits: 0, skipping: never.words) }
                 guard let word = model.index(ofCodes: Array(letters[range])), !never.words.contains(word) else { return [] }
                 return [(word, range.reduce(0) { $0 + costs[$1][Int(letters[$1])] })]
             }
@@ -863,12 +985,19 @@ nonisolated struct TypingDecoder {
             for (l, ls) in lefts {
                 let lcost = ls + parameters.lmWeight * lmCost(l, after: prev)
                 for (r, rs) in rights where !never.follows(r, after: l) {
-                    let cost = lcost + rs + parameters.lmWeight * lmCost(r, after: l) + extra
+                    var cost = lcost + rs + parameters.lmWeight * lmCost(r, after: l) + extra
+                    // Prefer an attested German phrase missing just its space over
+                    // a second interpretation that also discards or changes a letter.
+                    if model.language == "de", left.upperBound == right.lowerBound,
+                       model.bigramCost(l, r) != nil,
+                       model.index(ofCodes: letters[left]) == l, model.index(ofCodes: letters[right]) == r {
+                        cost -= 2
+                    }
                     out.append(Reading(text: model.word(l) + " " + model.word(r), cost: cost))
                 }
             }
         }
-        for k in 1..<n {
+        for k in 1..<min(n, Self.longestWord + 1) {
             pair(left: 0..<k, right: k..<n, extra: parameters.spaceOmissionCost)
             guard k < n - 1 else { continue }
             if taps[k].y > keys.bottomRowY {
@@ -919,9 +1048,8 @@ nonisolated struct TypingDecoder {
               let firstCodes = model.encode(first.lowercased()), let secondCodes = model.encode(second.lowercased()),
               let reach = rowCost(of: space, keys: keys), reach <= parameters.mergeReach else { return nil }
         let taps = firstTaps + [space] + secondTaps
-        let centres = codeCentres(keys)
-        let spreads = codeSpreads(keys)
-        let costs = taps.map { tapCosts($0, centres: centres, spreads: spreads, keys: keys) }
+        let costs = tapCosts(taps, keys: keys)
+        let choices = letterChoices(costs)
         let prev = previous.flatMap { model.index(of: $0) }
         // The two words as space would leave them: each as typed or its likeliest reading
         // ("i dkdnt" is "I didn't", never "obedient").
@@ -931,7 +1059,7 @@ nonisolated struct TypingDecoder {
             for (i, code) in codes.enumerated() { spatial += costs[range.lowerBound + i][Int(code)] }
             var best = (cost: spatial + parameters.lmWeight * (typed.map { lmCost($0, after: before) }
                 ?? (valid ? parameters.unknownValidCost : parameters.unknownCost)), word: typed)
-            for (word, s) in search(model, costs, range: range, limit: 3, maxEdits: parameters.maxEdits, skipping: neverSuggest.words) {
+            for (word, s) in search(model, choices, range: range, limit: 3, maxEdits: parameters.maxEdits, skipping: neverSuggest.words) {
                 let cost = s + parameters.lmWeight * lmCost(word, after: before)
                 if cost < best.cost { best = (cost, word) }
             }
@@ -943,7 +1071,7 @@ nonisolated struct TypingDecoder {
         let split = firstReading.cost + secondReading.cost
         guard split.isFinite else { return nil }
         var best: (word: Int, cost: Double)?
-        for (word, spatial) in search(model, costs, range: 0..<costs.count, limit: 3, maxEdits: parameters.maxEdits, skipping: neverSuggest.words)
+        for (word, spatial) in search(model, choices, range: 0..<costs.count, limit: 3, maxEdits: parameters.maxEdits, skipping: neverSuggest.words)
         where model.length(word) > max(first.count, second.count) && !neverSuggest.follows(word, after: prev) {
             let cost = spatial + parameters.lmWeight * lmCost(word, after: prev) + reach
             if cost < best?.cost ?? .infinity { best = (word, cost) }
@@ -965,8 +1093,10 @@ nonisolated struct TypingDecoder {
     /// word or three are likelier than a spelling nobody knows. The missed spaces are the
     /// hypothesis, not evidence: a reading is taken only when its words, without them, cost
     /// no more than the run nothing knows does.
-    private func missedSpaceReading(costs: [[Double]], letters: [UInt8], prev: Int?, literalCost: Double) -> Reading? {
-        let slipped = slippedSecondWord(costs, letters: letters, prev: prev)
+    private func missedSpaceReading(
+        costs: [[Double]], choices: [[(Int, Double)]], letters: [UInt8], prev: Int?, literalCost: Double
+    ) -> Reading? {
+        let slipped = slippedSecondWord(costs, choices: choices, letters: letters, prev: prev)
         let segmented = exactSegmentation(costs, letters: letters, prev: prev)
         func affordable(_ reading: Reading?) -> Reading? {
             guard let reading else { return nil }
@@ -986,10 +1116,13 @@ nonisolated struct TypingDecoder {
     /// one slip from a word and clears the margin it would get typed after that first word
     /// ("specialchsracter" -> "special character"). A rest that is already a word is left to
     /// `splitReadings`: there is nothing there to fix. The first word is at least two letters:
-    /// a lone "i" with a slip after it would read almost any run as two words.
-    private func slippedSecondWord(_ costs: [[Double]], letters: [UInt8], prev: Int?) -> Reading? {
+    /// a lone "i" with a slip after it would read almost any run as two words. As long a run as
+    /// `exactSegmentation` reads, no longer.
+    private func slippedSecondWord(
+        _ costs: [[Double]], choices: [[(Int, Double)]], letters: [UInt8], prev: Int?
+    ) -> Reading? {
         let n = letters.count
-        guard n >= 5 else { return nil }
+        guard n >= 5, n <= 32 else { return nil }
         var best: Reading?
         for k in 2...(n - 3) {
             guard let left = model.index(ofCodes: Array(letters[0..<k])),
@@ -1001,7 +1134,7 @@ nonisolated struct TypingDecoder {
             for i in k..<n { rightLiteral += costs[i][Int(letters[i])] }
             rightLiteral += parameters.lmWeight * parameters.unknownCost
             let leftCost = leftSpatial + parameters.lmWeight * lmCost(left, after: prev)
-            for (right, spatial) in search(model, costs, range: k..<n, limit: 5, maxEdits: parameters.maxEdits, skipping: neverSuggest.words)
+            for (right, spatial) in search(model, choices, range: k..<n, limit: 5, maxEdits: parameters.maxEdits, skipping: neverSuggest.words)
             where !neverSuggest.follows(right, after: left) {
                 let rightCost = spatial + parameters.lmWeight * lmCost(right, after: left)
                 guard rightLiteral - rightCost >= parameters.autoMargin else { continue }
@@ -1078,16 +1211,13 @@ nonisolated struct TypingDecoder {
 extension TypingDecoder {
     /// Whether `decide` with `keys` would put `reading` (one word) in place of what you typed:
     /// it beats the literal by the margin. Nil for a two-word reading, which only `decide` can
-    /// tell. Adaptive touch asks with the centres read without it, so a correction it applies
-    /// is one the keyboard would apply anyway.
+    /// tell.
     func replaces(with reading: String, taps: [CGPoint], typed: String, previous: String?, literalIsValid: Bool, keys: Keys) -> Bool? {
         guard !reading.contains(" ") else { return nil }
         guard taps.count == typed.count, !typed.isEmpty, let letters = model.encode(typed),
               !letters.contains(where: { $0 == model.apostropheCode }),
               let codes = model.encode(reading.lowercased()) else { return false }
-        let centres = codeCentres(keys)
-        let spreads = codeSpreads(keys)
-        let costs = taps.map { tapCosts($0, centres: centres, spreads: spreads, keys: keys) }
+        let costs = tapCosts(taps, keys: keys)
         let prev = previous.flatMap { model.index(of: $0) }
         var literalCost = 0.0
         for (i, code) in letters.enumerated() {
@@ -1108,17 +1238,23 @@ extension TypingDecoder {
         }
         if userWords.index(of: codes) != nil { readingLM = min(readingLM, parameters.userWordCost) }
         guard readingLM.isFinite else { return false }
-        var margin = (literalIndex != nil || literalIsValid || literalIsYours) ? parameters.validMargin : parameters.autoMargin
+        let known = literalIsValid || literalIsYours || trustsLiteral(literalIndex, cost: literalLM)
+        var margin = known ? parameters.validMargin : parameters.autoMargin
+        if known, !literalIsYours {
+            margin = contextualMargin(margin, typed: typed, reading: reading, previous: previous,
+                                      literalLM: literalLM, costs: costs, taps: taps, keys: keys)
+        }
         if margin > parameters.accentMargin, Self.withoutAccents(reading.lowercased()) == Self.withoutAccents(typed) {
             margin = parameters.accentMargin
         }
+        let namePenalty = properNounCost(for: reading, typed: typed)
         // Usually one alignment the search would also try already clears it: no search then.
-        if let bound = alignedCost(codes, costs), literalCost - (bound + parameters.lmWeight * readingLM) >= margin {
+        if let bound = alignedCost(codes, costs), literalCost - (bound + parameters.lmWeight * readingLM + namePenalty) >= margin {
             return true
         }
-        guard let spatial = search(OneWord(codes: codes), costs, range: 0..<costs.count, limit: 1, maxEdits: parameters.maxEdits).first?.1
+        guard let spatial = search(OneWord(codes: codes), letterChoices(costs), range: 0..<costs.count, limit: 1, maxEdits: parameters.maxEdits).first?.1
         else { return false }
-        return literalCost - (spatial + parameters.lmWeight * readingLM) >= margin
+        return literalCost - (spatial + parameters.lmWeight * readingLM + namePenalty) >= margin
     }
 
     /// The cost of `codes` read letter for letter from the taps, or with one letter you didn't

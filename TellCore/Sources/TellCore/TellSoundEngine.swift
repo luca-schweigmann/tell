@@ -6,13 +6,16 @@ import Foundation
 import AVFoundation
 #endif
 
-public enum TellSound: Int, CaseIterable, Sendable { case recordStart, recordStop, polishDone, rewriteDone, pasteTick }
+public enum TellSound: Int, CaseIterable, Sendable {
+    // Die Werte bestimmen Tabellenplatz und Zufallsfolge. Platz 3 bleibt frei.
+    case recordStart = 0, recordStop = 1, polishDone = 2, pasteTick = 4
+}
 public enum TellTheme: Int, CaseIterable, Sendable { case studio, ceramic, timber }
 
 public enum TellDSP {
     public static let sampleRate = 44100.0
-    public static let lengths = [5292, 6174, 10584, 12348, 3528]
-    static let levels = [-6.0, -7.0, -8.0, -8.0, -10.0]
+    public static let lengths = [5292, 6174, 10584, 0, 3528]
+    static let levels = [-6.0, -7.0, -8.0, 0, -10.0]
     // base Hz, ratios, amps, T60 s, body Hz, body T60, body gain, pulse width, noise gain, noise len, click gain
     typealias Theme = (f: Double, r: [Double], a: [Double], t: [Double], bf: Double, bt: Double, bg: Double, w: Double, ng: Double, nl: Double, cg: Double)
     static let themes: [Theme] = [
@@ -25,7 +28,7 @@ public enum TellDSP {
         [(0, 0, 1, 1), (794, 7, 0.45, 0.8)],
         [(0, 5, 0.4, 0.8), (794, -2, 1, 1)],
         [(0, 12, 0.8, 2), (3749, 15, 0.7, 2.4)],
-        [(8379, 10, 1, 1.2), (8732, 17, 0.3, 0.6)],
+        [],
         [(0, 19, 1, 0.35)],
     ]
     static let pi = 3.141592653589793, lnT60 = 6.907755278982137, db = 0.11512925464970229, semi = 0.05776226504666211
@@ -88,21 +91,6 @@ public enum TellDSP {
         let st = sound.rawValue, n = lengths[st], th = themes[theme.rawValue]
         var buf = [Double](repeating: 0, count: n)
         var rng = Rng(x: UInt32(0x1234567 + 7919 * (st * 3 + theme.rawValue + 1)))
-        if st == 3 {
-            let len = 7500, r = ex(-lnT60 / (0.004 * sampleRate))
-            let c0 = cs(2.0 * pi * 600.0 / sampleRate), c1 = cs(2.0 * pi * 3200.0 / sampleRate)
-            var y1 = 0.0, y2 = 0.0
-            for k in 0..<(len + 400) {
-                let u = Double(min(k, len)) / Double(len)
-                let c = c0 + (c1 - c0) * u
-                var env = 4.0 * u * (1.0 - u)
-                env *= env
-                let xin = rng.next() * env * 0.15 * (1.0 - c * c).squareRoot()
-                let y = xin + 2.0 * r * c * y1 - r * r * y2
-                y2 = y1; y1 = y
-                buf[k] += y
-            }
-        }
         for (off, sm, gain, dm) in taps[st] {
             let el = Int(max(th.w, th.nl))
             var noise = [Double](repeating: 0, count: el), exc = noise
@@ -165,7 +153,7 @@ public final class TellSoundEngine: @unchecked Sendable {
     private lazy var engine = AVAudioEngine()
     private lazy var format = AVAudioFormat(standardFormatWithSampleRate: TellDSP.sampleRate, channels: 1)!
     private var players: [AVAudioPlayerNode] = []
-    private var cache: [TellTheme: [AVAudioPCMBuffer]] = [:]
+    private var cache: [TellTheme: [TellSound: AVAudioPCMBuffer]] = [:]
     private var next = 0
     private var observer: NSObjectProtocol?
     private var idleWork: DispatchWorkItem?
@@ -261,14 +249,14 @@ public final class TellSoundEngine: @unchecked Sendable {
         stopPlayback()
     }
 
-    private func buffers(_ t: TellTheme) -> [AVAudioPCMBuffer] {
-        TellSound.allCases.map { s in
+    private func buffers(_ t: TellTheme) -> [TellSound: AVAudioPCMBuffer] {
+        Dictionary(uniqueKeysWithValues: TellSound.allCases.map { s in
             let x = TellDSP.render(s, t, timecode: timecode)
             let b = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(x.count))!
             b.frameLength = b.frameCapacity
             x.withUnsafeBufferPointer { b.floatChannelData![0].update(from: $0.baseAddress!, count: x.count) }
-            return b
-        }
+            return (s, b)
+        })
     }
 
     public func play(_ s: TellSound) {
@@ -277,7 +265,7 @@ public final class TellSoundEngine: @unchecked Sendable {
             playback.async { [self, selectedTheme, level] in
                 guard observer != nil || prepareOutput() else { return }
                 if cache[selectedTheme] == nil { cache[selectedTheme] = buffers(selectedTheme) }
-                guard let buffer = cache[selectedTheme]?[s.rawValue] else { return }
+                guard let buffer = cache[selectedTheme]?[s] else { return }
                 engine.mainMixerNode.outputVolume = level
                 do { if !engine.isRunning { try engine.start() } } catch { stopPlayback(); return }
                 active = true

@@ -1,6 +1,7 @@
 @preconcurrency import AVFoundation
 import AppKit
 import ApplicationServices
+import Combine
 import SwiftUI
 
 /// Freigaben fürs Onboarding: Pflicht sind Mikrofon und Bedienungshilfen. Mit Bedienungshilfen läuft der Auslöser als
@@ -21,6 +22,10 @@ final class PermissionsModel: ObservableObject {
     private var distributedObserver: NSObjectProtocol?
     private var appNapActivity: NSObjectProtocol?
     private var requestedAccessibility = false
+    /// Erster Klick: Eintrag zurücksetzen, neu anmelden, Liste öffnen (Tests setzen Attrappen ein)
+    var registerAccessibility: () -> Void = { ScreenCaptureAccess.requestAccessibilityAndOpenSettings() }
+    /// Jeder weitere Klick: nur die Liste öffnen
+    lazy var openAccessibilityList: () -> Void = { [weak self] in self?.open("Privacy_Accessibility") }
 
     init() {
         preview = false
@@ -116,10 +121,15 @@ final class PermissionsModel: ObservableObject {
             open("Privacy_Microphone")
         }
     }
-    /// Registriert Tell bei macOS (erscheint damit in der Liste) und öffnet genau die passende Seite.
+    /// Registriert Tell bei macOS (erscheint damit in der Liste) und öffnet genau die passende Seite. Ein zweiter Klick
+    /// öffnet nur noch die Liste: Den Schalter könnte der Nutzer gerade umgelegt haben.
     func requestAccessibility() {
-        requestedAccessibility = true
-        ScreenCaptureAccess.requestAccessibilityAndOpenSettings()
+        if requestedAccessibility {
+            openAccessibilityList()
+        } else {
+            requestedAccessibility = true
+            registerAccessibility()
+        }
         refresh()
     }
     private func open(_ pane: String) {
@@ -189,11 +199,14 @@ final class PermissionsWindowController: NSObject, NSWindowDelegate {
     private weak var boundState: AppState?
     private let model = PermissionsModel()
     private let flow = OnboardingModel()
+    private var stepObservation: AnyCancellable?
+    /// Tell endet gerade: Schließt dabei auch das Fenster, bleibt der offene Schritt für den nächsten Start gespeichert.
+    private var preserveOpenStepOnClose = false
 
-    /// Öffnet das Onboarding beim ersten fehlenden Pflicht-Recht (erster Start: vorn) und startet sofort still die
+    /// Öffnet das Onboarding beim ersten fehlenden Pflicht-Recht (erster Start: vorn, nach einem Neustart: offener Schritt) und startet sofort still die
     /// Vorbereitung des Sprachmodells, damit es beim Live-Diktat in Schritt 3 schon warm ist.
     func show(state: AppState, onDone: @escaping () -> Void, onRelaunch: @escaping () -> Void) {
-        boundState = state
+        bind(state)
         model.onAccessibilityGranted = { [weak self] in
             self?.boundState?.onPermissionsChanged()
             if self?.window?.isVisible == true {
@@ -212,7 +225,7 @@ final class PermissionsWindowController: NSObject, NSWindowDelegate {
                     self?.window?.close()
                     onDone()
                 },
-                onRelaunch: onRelaunch
+                onRelaunch: { [weak self] in self?.relaunch(onRelaunch) }
             )
             let w = NSWindow(contentViewController: NSHostingController(rootView: root))
             PermissionsWindowController.style(w)
@@ -222,12 +235,31 @@ final class PermissionsWindowController: NSObject, NSWindowDelegate {
             window = w
         }
         if window?.isVisible != true {
-            let start = OnboardingStep.start(mic: model.mic == .authorized, accessibility: model.accessibility)
+            let start = OnboardingStep.start(mic: model.mic == .authorized, accessibility: model.accessibility,
+                                             resume: state.settings.onboardingOpenStep)
             flow.flow.go(to: start)
+        }
+        stepObservation = flow.$flow.map(\.step).removeDuplicates().sink { [weak state] step in
+            state?.settings.onboardingOpenStep = step
         }
         model.startPolling()
         if let window { DockPresence.shared.show(window) }
     }
+
+    /// Neues Anzeigen: Ab hier beendet Schließen das Onboarding wieder.
+    func bind(_ state: AppState) {
+        boundState = state
+        preserveOpenStepOnClose = false
+    }
+
+    /// Kehrt `action` zurück, wurde das Beenden abgebrochen. Dann gilt Schließen wieder als Ende des Onboardings.
+    func relaunch(_ action: () -> Void) {
+        preserveOpenStepOnClose = true
+        defer { preserveOpenStepOnClose = false }
+        action()
+    }
+
+    func preserveOpenStepForTermination() { preserveOpenStepOnClose = true }
 
     func close() {
         stopActiveTasks()
@@ -250,6 +282,8 @@ final class PermissionsWindowController: NSObject, NSWindowDelegate {
 
     func windowWillClose(_ notification: Notification) {
         stopActiveTasks()
+        stepObservation = nil
+        if !preserveOpenStepOnClose { boundState?.settings.onboardingOpenStep = nil }
         if let window { DockPresence.shared.closed(window) }
     }
 

@@ -1,6 +1,6 @@
 //! Parakeet im Hintergrunddienst. Ein zweites Diktat im Warmfenster nutzt dasselbe Modell.
 
-use super::{AsrEngine, AsrError, SharedEngine};
+use super::{AsrEngine, AsrError, LanguageSelection, SharedEngine};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex, Weak};
@@ -13,6 +13,7 @@ struct Idle {
     wake: SyncSender<()>,
     name: String,
     segment: Option<f32>,
+    languages: LanguageSelection,
 }
 
 pub(super) fn load(
@@ -28,6 +29,7 @@ pub(super) fn load(
         wake,
         name: first.name(),
         segment: first.max_segment_seconds(),
+        languages: first.languages(),
     });
     let owner = Arc::downgrade(&service);
     if std::thread::Builder::new().name("tell-asr-idle".into()).spawn(move || Idle::run(owner, requests, timeout)).is_err() {
@@ -78,6 +80,10 @@ impl Idle {
 impl AsrEngine for Idle {
     fn name(&self) -> String {
         self.name.clone()
+    }
+
+    fn languages(&self) -> LanguageSelection {
+        self.languages.clone()
     }
 
     fn max_segment_seconds(&self) -> Option<f32> {

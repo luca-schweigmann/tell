@@ -135,7 +135,7 @@ nonisolated struct TellHistoryStore: Sendable {
     }
 
     private func saveLocked(_ entries: [TellHistoryEntry]) throws {
-        let bounded = Array(entries.sorted { $0.createdAt > $1.createdAt }.prefix(Self.maxEntries))
+        let bounded = Self.newestFirst(entries)
         let url = url
         try TellBackgroundWriter.shared.perform {
             try Self.writeEntries(bounded, to: url)
@@ -144,19 +144,26 @@ nonisolated struct TellHistoryStore: Sendable {
         cache.stamp = Self.fileStamp(of: url)
     }
 
+    /// Newest first, at most `maxEntries`; equal times keep their order. Sorts only what isn't in order yet.
+    private static func newestFirst(_ entries: [TellHistoryEntry]) -> [TellHistoryEntry] {
+        let isOrdered = zip(entries, entries.dropFirst()).allSatisfy { $0.createdAt >= $1.createdAt }
+        let ordered = isOrdered ? entries : entries.sorted { $0.createdAt > $1.createdAt }
+        return ordered.count > maxEntries ? Array(ordered.prefix(maxEntries)) : ordered
+    }
+
+    /// `entries` come from `newestFirst`.
     private static func writeEntries(_ entries: [TellHistoryEntry], to url: URL) throws {
         try FileManager.default.createDirectory(
             at: url.deletingLastPathComponent(),
             withIntermediateDirectories: true
         )
-        let bounded = Array(entries.sorted { $0.createdAt > $1.createdAt }.prefix(Self.maxEntries))
-        try JSONEncoder.tell.encode(bounded).write(to: url, options: [.atomic])
+        try JSONEncoder.tell.encode(entries).write(to: url, options: [.atomic])
     }
 
     /// Non-blocking update for bursts of edits: coalesces to the newest array per archive.
     func saveCoalesced(_ entries: [TellHistoryEntry]) {
         let url = url
-        let bounded = Array(entries.sorted { $0.createdAt > $1.createdAt }.prefix(Self.maxEntries))
+        let bounded = Self.newestFirst(entries)
         cache.lock.withLock {
             cache.entries = bounded
             // Let the next read notice the written file's new stamp (or reload after flush).
@@ -226,10 +233,12 @@ nonisolated struct TellHistoryStore: Sendable {
         }
     }
 
+    /// A stored entry wins over an incoming one with the same `id`. At equal times the incoming one comes first, so a
+    /// full history never drops a dictation that just arrived.
     static func merge(existing: [TellHistoryEntry], incoming: [TellHistoryEntry]) -> [TellHistoryEntry] {
-        var byID: [String: TellHistoryEntry] = [:]
-        for item in existing { byID[item.id] = item }
-        for item in incoming where byID[item.id] == nil { byID[item.id] = item }
-        return Array(byID.values.sorted { $0.createdAt > $1.createdAt }.prefix(maxEntries))
+        var seen = Set<String>(minimumCapacity: existing.count + incoming.count)
+        let stored = existing.reversed().filter { seen.insert($0.id).inserted }     // the last copy of an ID counts
+        let added = incoming.filter { seen.insert($0.id).inserted }
+        return newestFirst(added + stored.reversed())
     }
 }

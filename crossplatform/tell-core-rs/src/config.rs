@@ -14,6 +14,8 @@ pub enum ValueType {
     Bool,
     Int { min: i64, max: i64 },
     Enum { values: Vec<&'static str> },
+    /// Einer oder mehrere Werte, mit Komma getrennt gespeichert (`de,en`). `auto` steht allein; jeder frühere Einzelwert gilt weiter.
+    List { values: Vec<&'static str> },
     String,
     Chord,
 }
@@ -24,6 +26,7 @@ impl ValueType {
             ValueType::Bool => "bool".into(),
             ValueType::Int { min, max } => format!("int {min}..{max}"),
             ValueType::Enum { values } => format!("enum {}", values.join("|")),
+            ValueType::List { values } => format!("list {}", values.join("|")),
             ValueType::String => "string".into(),
             ValueType::Chord => "chord".into(),
         }
@@ -59,7 +62,7 @@ pub fn defs() -> Vec<KeyDef> {
         KeyDef { key: "model-dir", ty: ValueType::String, default: json!(""), description: "Modellordner (leer = <home>/models/<model>)" },
         KeyDef { key: "asr-engine", ty: ValueType::Enum { values: vec![crate::asr::ENGINE_PARAKEET, crate::asr::ENGINE_COHERE] }, default: json!(crate::asr::ENGINE_PARAKEET), description: "Erkennung: parakeet oder cohere-nano (fehlt Cohere, übernimmt Parakeet)" },
         KeyDef { key: "cohere-mode", ty: ValueType::Enum { values: vec!["clean", "verbatim"] }, default: json!("clean"), description: "Cohere: clean (ohne Versprecher) oder verbatim (wie gesprochen)" },
-        KeyDef { key: "cohere-language", ty: ValueType::Enum { values: crate::asr::COHERE_LANGUAGES.to_vec() }, default: json!("auto"), description: "Cohere: Sprache (auto oder ISO-Code)" },
+        KeyDef { key: "cohere-language", ty: ValueType::List { values: crate::asr::COHERE_LANGUAGES.to_vec() }, default: json!(crate::asr::LANGUAGE_AUTO), description: "Diktiersprachen: auto, eine oder mehrere mit Komma (de,en). Text in anderer Schrift gilt als nicht verstanden; Cohere bekommt eine einzelne Sprache fest" },
         KeyDef { key: "num-threads", ty: ValueType::Int { min: 0, max: 64 }, default: json!(0), description: "CPU-Threads der Erkennung (0 = automatisch: physische Kerne, höchstens 8)" },
         KeyDef { key: "mic", ty: ValueType::String, default: json!(""), description: "Gewähltes Mikrofon (leer = automatisch)" },
         KeyDef { key: "paste-chord", ty: ValueType::Enum { values: vec!["ctrl-v", "ctrl-shift-v", "shift-insert"] }, default: json!("ctrl-v"), description: "Einfügen-Taste (Linux/Wayland)" },
@@ -118,6 +121,15 @@ pub fn parse_value(d: &KeyDef, raw: &str) -> Result<Value, ConfigError> {
             .find(|v| normalize(v) == normalize(raw.trim()))
             .map(|v| Value::String(v.to_string()))
             .ok_or_else(|| bad(format!("eines von {}", values.join(", ")))),
+        ValueType::List { values } => {
+            let expected = || format!("auto oder eines oder mehrere von {}, mit Komma getrennt", values[1..].join(", "));
+            let items: Vec<String> = raw.split(',').map(|s| s.trim().to_lowercase()).collect();
+            let auto_mixed = items.len() > 1 && items.iter().any(|i| i == crate::asr::LANGUAGE_AUTO);
+            if auto_mixed || !items.iter().all(|i| values.contains(&i.as_str())) {
+                return Err(bad(expected()));
+            }
+            Ok(Value::String(crate::asr::LanguageSelection::new(&items).stored()))
+        }
         ValueType::String => Ok(Value::String(raw.trim().to_string())),
         ValueType::Chord => {
             let t = raw.trim();
@@ -215,6 +227,7 @@ fn type_ok(ty: &ValueType, v: &Value) -> bool {
         ValueType::Bool => v.is_boolean(),
         ValueType::Int { min, max } => v.as_i64().map(|n| (*min..=*max).contains(&n)).unwrap_or(false),
         ValueType::Enum { values } => v.as_str().map(|s| values.contains(&s)).unwrap_or(false),
+        ValueType::List { values } => v.as_str().map(|s| s.split(',').all(|i| values.contains(&i))).unwrap_or(false),
         ValueType::String | ValueType::Chord => v.is_string(),
     }
 }
@@ -511,6 +524,29 @@ mod tests {
         assert!(c.set("asr-engine", "whisper").is_err());
         let again = Config::load(&p);
         assert_eq!((again.string("asr-engine").as_str(), again.int("num-threads")), ("cohere-nano", 4));
+    }
+
+    #[test]
+    fn dictation_languages_take_the_old_single_value_and_a_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("config.json");
+        // Datei einer älteren Version: jeder frühere Wert gilt unverändert weiter
+        for old in crate::asr::COHERE_LANGUAGES {
+            std::fs::write(&p, serde_json::json!({"cohere-language": old}).to_string()).unwrap();
+            let c = Config::load(&p);
+            assert_eq!(c.string("cohere-language"), old);
+            assert_eq!(crate::asr::LanguageSelection::parse(&c.string("cohere-language")).engine_language(), old);
+        }
+        let mut c = Config::load(&p);
+        for (raw, stored) in [("de,en", "de,en"), (" EN , de, en", "en,de"), ("de", "de"), ("auto", "auto"), (&crate::asr::COHERE_LANGUAGES[1..].join(","), "auto")] {
+            assert_eq!(c.set("cohere-language", raw).unwrap().value, stored, "{raw}");
+            assert_eq!(Config::load(&p).string("cohere-language"), stored, "{raw}");
+        }
+        for bad in ["", "xx", "de,xx", "de,,en", "auto,de"] {
+            assert!(c.set("cohere-language", bad).is_err(), "{bad}");
+        }
+        std::fs::write(&p, r#"{"cohere-language": "de,klingonisch"}"#).unwrap();
+        assert_eq!(Config::load(&p).string("cohere-language"), "auto", "kaputter Wert zählt als nicht gesetzt");
     }
 
     #[test]

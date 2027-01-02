@@ -1,0 +1,49 @@
+{
+  "format": "tell-learning-vectors",
+  "version": 1,
+  "extract": [
+    {"name": "Satzpunkt am Ende bringt nichts bei", "raw": "Das läuft auf super base und oben steht eine kurze Nachricht.", "corrected": "Das läuft auf super base und oben steht eine kurze Nachricht.", "expected": []},
+    {"name": "Satzpunkt am Ende, Korrektur weiter vorn", "raw": "Das läuft auf super base und oben steht eine kurze Nachricht.", "corrected": "Das läuft auf Supabase und oben steht eine kurze Nachricht.", "expected": [{"heard": "super base", "canonical": "Supabase", "strong": false}]},
+    {"name": "Satzpunkt nur in der Erkennung", "raw": "Schick mir die Nachricht.", "corrected": "Schick mir die Nachricht", "expected": []},
+    {"name": "Satzpunkt nur in der Korrektur", "raw": "Schick mir die Nachricht", "corrected": "Schick mir die Nachricht.", "expected": []},
+    {"name": "Auslassungspunkte am Ende", "raw": "Schick mir die Nachricht...", "corrected": "Schick mir die Nachricht.", "expected": []},
+    {"name": "korrigiertes letztes Wort ohne Satzpunkt gelernt", "raw": "Wir nutzen Fussel.", "corrected": "Wir nutzen Vercel.", "expected": [{"heard": "fussel", "canonical": "Vercel", "strong": false}]},
+    {"name": "Punkt mitten im Text", "raw": "Schick die Nachricht. Danach weiter.", "corrected": "Schick die Nachricht. Danach weiter.", "expected": []},
+    {"name": "Kleinschreibung allein ist kein neuer Begriff", "raw": "das ist gut.", "corrected": "Das ist gut.", "expected": []},
+    {"name": "neuer Text ohne Bezug", "raw": "Bis morgen.", "corrected": "Bis morgen. Ruf Vercel an.", "expected": []},
+    {"name": "leere Erkennung", "raw": "", "corrected": "Supabase", "expected": []},
+    {"name": "leere Korrektur", "raw": "Supabase", "corrected": "", "expected": []},
+    {"name": "beides nur Satzzeichen", "raw": ".", "corrected": ".", "expected": []}
+  ],
+  "changedWords": [
+    {"name": "Satzpunkt entfernt zählt hier als berührtes Wort (extract lernt trotzdem nichts)", "polished": "Eine kurze Nachricht.", "corrected": "Eine kurze Nachricht", "expected": ["nachricht"]},
+    {"name": "ganz gleich", "polished": "Eine kurze Nachricht.", "corrected": "Eine kurze Nachricht.", "expected": []},
+    {"name": "ein Wort geändert", "polished": "Wir nutzen Fussel.", "corrected": "Wir nutzen Vercel.", "expected": ["vercel"]},
+    {"name": "nur Groß/Klein geändert", "polished": "wir nutzen github", "corrected": "wir nutzen GitHub", "expected": []}
+  ],
+  "learnStrength": [
+    {"heard": "super base", "fixed": "Supabase", "expected": false},
+    {"heard": "github", "fixed": "GitHub", "expected": true},
+    {"heard": "nachricht", "fixed": "Nachricht", "expected": null},
+    {"heard": "gemma vier", "fixed": "Gemma 4", "expected": true},
+    {"heard": "field notes", "fixed": "FIELD-Notes", "expected": true},
+    {"heard": "trail map", "fixed": "Trail Map", "expected": null},
+    {"heard": "treil mep", "fixed": "Trail Map", "expected": true},
+    {"heard": "fussel", "fixed": "Vercel", "expected": false},
+    {"heard": "tisch", "fixed": "Vercel", "expected": null},
+    {"heard": "und", "fixed": "und", "expected": null},
+    {"heard": "dass", "fixed": "das", "expected": null},
+    {"heard": "sagt", "fixed": "sagte", "expected": null},
+    {"heard": "a", "fixed": "eins zwei drei vier fünf", "expected": null},
+    {"heard": "x", "fixed": "", "expected": null}
+  ],
+  "store": [
+    {"name": "Satzpunkt lernt auch über den Speicher nichts", "steps": [{"correct": {"raw": "Das läuft auf super base und oben steht eine kurze Nachricht.", "polished": "Das läuft auf super base und oben steht eine kurze Nachricht.", "corrected": "Das läuft auf super base und oben steht eine kurze Nachricht."}}], "terms": [], "aliases": {}},
+    {"name": "schwaches Paar: Begriff sofort, Alias beim ersten Mal nicht", "steps": [{"correct": {"raw": "Wir nutzen Fussel.", "polished": "Wir nutzen Fussel.", "corrected": "Wir nutzen Vercel."}}], "terms": ["Vercel"], "aliases": {}},
+    {"name": "schwaches Paar: Alias beim zweiten Mal, mit und ohne Satzpunkt dasselbe Paar", "steps": [{"correct": {"raw": "Wir nutzen Fussel.", "polished": "Wir nutzen Fussel.", "corrected": "Wir nutzen Vercel."}}, {"correct": {"raw": "Fussel läuft wieder", "polished": "Fussel läuft wieder", "corrected": "Vercel läuft wieder"}}], "terms": ["Vercel"], "aliases": {"fussel": "Vercel"}},
+    {"name": "markenartige Schreibweise wird sofort Alias", "steps": [{"learn": [["git hub", "GitHub"]]}], "terms": ["GitHub"], "aliases": {"git hub": "GitHub"}},
+    {"name": "nur vom Nutzer geänderte Wörter", "steps": [{"correct": {"raw": "Fussel und super base", "polished": "Fussel und Supabase", "corrected": "Vercel und Supabase", "onlyUserChanges": true}}], "terms": ["Vercel"], "aliases": {}},
+    {"name": "Rückgängig nimmt Begriff, Alias und Zähler zurück", "steps": [{"learn": [["git hub", "GitHub"], ["fussel", "Vercel"]]}, {"unlearnLast": true}, {"learn": [["fussel", "Vercel"]]}], "terms": ["Vercel"], "aliases": {}},
+    {"name": "Rückgängig lässt vorher vorhandene Begriffe stehen", "steps": [{"addTerm": "GitHub"}, {"learn": [["git hub", "GitHub"]]}, {"unlearnLast": true}], "terms": ["GitHub"], "aliases": {}}
+  ]
+}

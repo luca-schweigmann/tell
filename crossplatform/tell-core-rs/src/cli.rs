@@ -592,6 +592,7 @@ fn engine_spec(ctx: &Ctx, cfg: &Config, paths: &Paths) -> crate::asr::EngineSpec
         runtime: runtime_path(ctx, paths),
         threads: crate::asr::auto_threads(cfg.int("num-threads")),
         language: cfg.string("cohere-language"),
+        config: Some(paths.config()),
         mode: crate::asr::CohereMode::parse(&cfg.string("cohere-mode")),
     }
 }
@@ -890,9 +891,9 @@ fn check_label(id: &str) -> &'static str {
 const FEATURES: &[&str] = &[
     "Überall diktieren: lokal sprechen, Text ins aktive Feld einfügen.",
     "Wörter & Snippets: eigene Schreibweisen lernen und Textbausteine abrufen.",
-    "Meetings & Clips: aufnehmen, wiederfinden und gezielt teilen (noch nicht im Linux/Rust-Kern).",
-    "Geräte-Sync: Tell auf mehreren Geräten nutzen (noch nicht im Linux/Rust-Kern).",
-    "Agent-Verbindung: tell mcp-config für Claude Code, Codex, Cursor und Antigravity.",
+    "Meetings & Clips: Meetings mit Einverständnis aufnehmen, Mikrofon und Call-Ton getrennt, auf Wunsch nur Text ohne Audiodatei. Unter Linux in tell ui über PipeWire; Clips gibt es dort noch nicht.",
+    "Geräte-Sync: Tell auf mehreren Geräten nutzen, Ende-zu-Ende verschlüsselt und ohne Konto. Unter Linux in tell ui.",
+    "Agent-Verbindung: tell mcp-config für Claude Code, Codex, Cursor und Antigravity. Der lokale MCP-Server hat unter Linux 18 Werkzeuge.",
 ];
 const MAURITZ_PROMPT: &str = "Wie heißt du — oder welches Wort schreibt jede App bei dir falsch?";
 const GEMERKT: &str = "Gemerkt — weitere Wörter jederzeit mit `tell dictionary add` oder `tell correct`.";
@@ -935,7 +936,7 @@ fn prompt(input: &mut dyn BufRead, output: &mut dyn Write, question: &str) -> io
 fn interactive_setup(input: &mut dyn BufRead, output: &mut dyn Write, cfg: &Config, ctx: &Ctx) -> io::Result<SetupArgs> {
     writeln!(output, "Schritt 1 · Start-Check & Einstellungen\n{}", readiness(&doctor_snapshot(ctx), cfg))?;
     let hotkey = prompt(input, output, &format!("Diktat-Taste [{}] (Enter behält sie):", cfg.string("trigger.primary")))?;
-    let style = prompt(input, output, &format!("Stilpräferenz auto/light/raw [{}] (Enter behält sie; noch ohne Laufzeitwirkung):", cfg.string("style")))?;
+    let style = prompt(input, output, &format!("Stilpräferenz auto/light/raw [{}] (Enter behält sie; gilt ab dem nächsten Diktat):", cfg.string("style")))?;
     writeln!(output, "\nSchritt 2 · Der Mauritz-Moment")?;
     let word = prompt(input, output, MAURITZ_PROMPT)?;
     let alias = if word.is_some() {
@@ -1036,7 +1037,7 @@ fn setup(args: &SetupArgs, ctx: &Ctx, out: &mut Out) {
         let mut steps = if interactive {
             String::new()
         } else {
-            format!("Schritt 1 · Start-Check & Einstellungen\n{}\nTaste: {} · Stilpräferenz: {} (noch ohne Laufzeitwirkung)",
+            format!("Schritt 1 · Start-Check & Einstellungen\n{}\nTaste: {} · Stilpräferenz: {} (gilt ab dem nächsten Diktat)",
                 readiness(&snapshot, &cfg), cfg.string("trigger.primary"), cfg.string("style"))
         };
         if hotkey.is_some() {
@@ -1218,6 +1219,9 @@ fn core_mcp_call(params: &Value, ctx: &Ctx) -> Result<Value, (i32, &'static str)
     if name != "dictionary_add" && !arguments.is_empty() {
         return Err((-32602, "Tool erwartet keine Argumente"));
     }
+    if matches!(name, "dictionary_list" | "dictionary_add" | "snippets_list") && !crate::history::Access::load(&ctx.home()).words() {
+        return Ok(json!({"content": [{"type": "text", "text": crate::history::WORDS_OFF_HINT}], "isError": true}));
+    }
     let mut o = Out::new(true);
     match name {
         "status" => status(ctx, &mut o),
@@ -1337,6 +1341,10 @@ fn type_json(e: &Entry) -> Value {
         ValueType::Enum { values } => {
             m.insert("values".into(), json!(values));
             "enum"
+        }
+        ValueType::List { values } => {
+            m.insert("values".into(), json!(values));
+            "list"
         }
         ValueType::String => "string",
         ValueType::Chord => "chord",
@@ -1672,11 +1680,11 @@ fn postprocess_cmd(text: &str, no_glossary: bool, no_snippets: bool, ctx: &Ctx, 
 
 #[cfg(any(feature = "sherpa", feature = "cohere-onnx"))]
 fn transcribe_cmd(wav_path: &str, threads: Option<i32>, ctx: &Ctx, out: &mut Out) {
-    use crate::asr::transcribe_long;
+    use crate::asr::{transcribe_long, AsrOutcome, Watchdog};
     let cfg = load_config(ctx);
     let mut spec = engine_spec(ctx, &cfg, &ctx.paths());
     spec.threads = threads.unwrap_or(spec.threads);
-    let pcm = match crate::wav::read_pcm16(Path::new(wav_path)) {
+    let pcm = match crate::wav::read_f32(Path::new(wav_path)) {
         Ok(p) => p,
         Err(e) => return out.fail("bad_wav", e.to_string(), 2),
     };
@@ -1690,13 +1698,17 @@ fn transcribe_cmd(wav_path: &str, threads: Option<i32>, ctx: &Ctx, out: &mut Out
     };
     let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
     let (engine, fallback) = (loaded.engine, loaded.fallback);
-    let samples = crate::wav::to_f32(&pcm.samples);
+    let samples = pcm.samples;
     let t0 = std::time::Instant::now();
-    match transcribe_long(&*engine, &samples, 16_000) {
-        Ok(text) => {
+    // wie ein Diktat: mit zweitem Lauf an den Sprechpausen und Schrift-Sperre
+    let dog = Watchdog::new(engine.clone(), std::time::Duration::from_secs(600));
+    match transcribe_long(&dog, &samples, 16_000) {
+        Ok(raw) => {
+            let AsrOutcome { text, confidence, status, reason } = AsrOutcome::judge(Ok(&raw), &engine.languages(), || crate::asr::has_speech(&samples, 16_000));
             let ms = t0.elapsed().as_secs_f64() * 1000.0;
             let seconds = samples.len() as f64 / 16_000.0;
-            out.ok(json!({"text": text, "seconds": seconds, "load_ms": load_ms, "elapsed_ms": ms, "rtf": if seconds > 0.0 { ms / 1000.0 / seconds } else { 0.0 }, "threads": spec.threads, "engine": engine.name(), "fallback": fallback}), || text.clone());
+            out.ok(json!({"text": text, "seconds": seconds, "load_ms": load_ms, "elapsed_ms": ms, "rtf": if seconds > 0.0 { ms / 1000.0 / seconds } else { 0.0 }, "threads": spec.threads, "engine": engine.name(), "fallback": fallback,
+                          "status": status.as_str(), "reason": reason, "confidence": confidence}), || text.clone());
         }
         Err(e) => out.fail("transcribe_failed", e.to_string(), 1),
     }
@@ -1713,7 +1725,7 @@ fn recover_cmd(ctx: &Ctx, out: &mut Out) {
         Ok(pending) => {
             let items: Vec<Value> = pending
                 .iter()
-                .map(|p| json!({"id": p.id, "state": p.state, "wav": p.wav.display().to_string(), "seconds": p.seconds, "text": p.text, "partial": p.partial, "quarantined": p.quarantined}))
+                .map(|p| json!({"id": p.id, "state": p.state, "wav": p.wav.display().to_string(), "seconds": p.seconds, "text": p.text, "partial": p.partial, "quarantined": p.quarantined, "notUnderstood": p.not_understood}))
                 .collect();
             out.ok(json!({"count": pending.len(), "sessions": items}), || {
                 if pending.is_empty() {
@@ -1722,7 +1734,7 @@ fn recover_cmd(ctx: &Ctx, out: &mut Out) {
                     pending
                         .iter()
                         .map(|p| {
-                            let note = if p.quarantined { " (Erkennung hing hier, kommt nur ausdrücklich dran)" } else if p.partial { " (unvollständig)" } else { "" };
+                            let note = if p.quarantined { " (Erkennung hing hier, kommt nur ausdrücklich dran)" } else if p.not_understood { " (nicht verstanden, kommt nur ausdrücklich dran)" } else if p.partial { " (unvollständig)" } else { "" };
                             format!("{}  {:.1} s{note}  {}", p.id, p.seconds, p.text.as_deref().map(|t| format!("Text gesichert: {t}")).unwrap_or_else(|| "nur Audio".into()))
                         })
                         .collect::<Vec<_>>()

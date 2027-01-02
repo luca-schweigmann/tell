@@ -36,7 +36,7 @@ extension FullKeyboardEngine {
         var claimed = false
         /// When the finger went down (UIKit timestamp, or the test clock), so a space swipe can require a quick path.
         var startedAt: TimeInterval = 0
-        /// Where the finger went down, before a strip touch moved onto row 1 (Adaptive touch).
+        /// Where the finger went down, before a strip touch moved onto row 1.
         var downPoint: CGPoint = .zero
         /// A docked iPad key pulled down (`KeyboardFlicks`): how far its character has come, 0 to 1;
         /// nil until the finger goes down more than across.

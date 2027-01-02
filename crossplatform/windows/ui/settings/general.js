@@ -4,29 +4,50 @@
    ====================================================================== */
 [
   ["theme", "Erscheinungsbild", ["Hell", "Dunkel", "Design", "Theme"]],
+  ["open-source", "Open Source & kostenlos", ["GitHub", "Quelltext", "Lizenz"]],
   ["onboarding", "Einrichtung", ["Einführung", "Diktatprobe"]],
   ["autostart", "Mit Windows starten", ["Autostart", "Anmeldung"]],
   ["sync", "Geräte-Sync", ["Synchronisieren", "Ende-zu-Ende"]],
   ["updates", "Nach Updates suchen", ["Version", "Aktualisieren", "Updates"]],
-  ["open-source", "Open Source & kostenlos", ["GitHub", "Quelltext", "Lizenz"]],
   ["support", "Tell unterstützen", ["Spenden", "Kaffee"]],
 ].forEach(([id, title, keywords]) => registerSetting({ tab: "allgemein", id, title, keywords }));
 /* Diese Zeilen gibt es nur mit der Fähigkeit; die Suche führt sonst ins Leere */
-const SETTING_NEEDS = { autostart: "autostart", sync: "sync", "avoid-bluetooth": "mics", feedback: "feedback" };
+const SETTING_NEEDS = {
+  autostart: "autostart", sync: "sync", "avoid-bluetooth": "mics", "agents-meetings": "meetings", "agents-clips": "clips",
+  "meeting-import": "meetings", "meeting-privacy": "meetings", "video-privacy": "clips", "video-key": "clips", "appshot-locked": "clips", "appshot-t3": "agentShots",
+  "pill-position": "pill", "pill-style": "pill", "pill-test": "pill", "appshot-agent": "agentShots",
+};
 [
   ["hotkey", "Taste zum Diktieren", ["Hotkey", "Tastenkürzel", "AltGr", "Kurzbefehl"]],
   ["activation-mode", "Tastenmodus", ["Halten", "Umschalten", "Drücken"]],
+  ["languages", "Diktiersprachen", ["Sprache", "Deutsch", "Englisch", "Schrift", "Mehrsprachig"]],
   ["mic", "Mikrofon", ["Eingabe", "Pegel", "Audio"]],
   ["style", "Nachbearbeitung", ["Füllwörter", "Satzzeichen", "Wörtlich"]],
   ["avoid-bluetooth", "Bluetooth-Mikrofone meiden", ["Headset", "AirPods"]],
 ].forEach(([id, title, keywords]) => registerSetting({ tab: "diktieren", id, title, keywords }));
 
+function settingsPages(rows, limit, render, start = 0) {
+  const last = Math.max(0, Math.ceil(rows.length / limit) - 1);
+  function show(page) {
+    const controls = [];
+    if (last) {
+      const prev = btnI(null, "Zurück", "sm", () => show(page - 1));
+      const next = btnI(null, "Weiter", "sm", () => show(page + 1));
+      prev.disabled = !page;
+      next.disabled = page === last;
+      controls.push(prev, `${page + 1} / ${last + 1}`, next);
+    }
+    render(rows.slice(page * limit, (page + 1) * limit), controls, page);
+  }
+  show(Math.min(start, last));
+}
+
 async function pageSettings(root) {
   const cp = platformCaps();
   /* Unterseiten bleiben in der Einstellungsansicht; links bleibt ihr Reiter gewählt */
   const subs = { unterstuetzen: ["allgemein", supportView], webhooks: ["agents", webhookView], ...(cp.sync ? { sync: ["allgemein", pageSync] } : {}) };
-  const render = { allgemein: tabGeneral, diktieren: tabDictation, aufnehmen: tabPill, agents: tabPrivacy, erweitert: tabAdvanced };
-  const visible = SETTINGS_TABS.filter(([id]) => id !== "aufnehmen" || cp.pill);
+  const render = { allgemein: tabGeneral, diktieren: tabDictation, aufnehmen: tabPill, agents: tabAgents, erweitert: tabAdvanced };
+  const visible = SETTINGS_TABS.filter(([id]) => id !== "aufnehmen" || cp.pill || cp.clips || cp.meetings);
   /* Unterseite nur bis zum ersten Reiterwechsel: danach zeigt der späte Ladeabschluss den Reiter, nicht mehr die Unterseite */
   let sub = subs[S.sub];
   let tab = sub ? sub[0] : settingsTab(S.sub);
@@ -55,20 +76,24 @@ async function pageSettings(root) {
   const paintTabs = () => tabBtns.forEach(b => { const on = b.dataset.v === tab; b.setAttribute("aria-selected", String(on)); b.tabIndex = on ? 0 : -1; });
   paintTabs();
 
-  let mics = null;
+  let mics = null, pendingHit;
   function select(id, reveal) {
     if (search.value) search.value = "";
     history.replaceState(null, "", `#/einstellungen/${id}`); S.sub = tab = id; sub = null;
-    stopPagePolls(); paintTabs(); show(reveal);
+    pendingHit = reveal;
+    stopPagePolls(); paintTabs(); show();
   }
-  function show(reveal) {
+  function show() {
     if (!root.isConnected) return;
-    if (search.value.trim()) return showHits();
+    if (search.value.trim()) { stopPagePolls(); return showHits(); }
     const head = el("div", { class: "head" }, el("div", { class: "grow" }, el("h1", null, settingsTabLabel(tab))));
-    if (!mics) { detail.replaceChildren(head, el("div", { class: "settings-body" }, el("div", { class: "skel", style: "height:160px" }))); return; }
-    const body = el("div", { class: "settings-body" }, ...render[tab](mics));
+    if (!mics) { detail.replaceChildren(head, el("div", { class: "settings-body" }, el("div", { class: "skel tall" }))); return; }
+    const reveal = pendingHit;
+    pendingHit = null;
+    if (tab === "allgemein") head.append(btnI("wave", "Einrichtung öffnen", "sm reopen", () => onboarding()));
+    const body = el("div", { class: "settings-body" }, ...render[tab](mics, reveal));
     detail.replaceChildren(head, body);
-    if (reveal) revealSetting(body, reveal);
+    if (reveal) revealSetting(detail, reveal.title);
   }
   function showSub() {
     detail.replaceChildren();
@@ -85,12 +110,14 @@ async function pageSettings(root) {
       b.append(iconNode("arrowRight"));
       return b;
     });
-    detail.replaceChildren(el("div", { class: "head" }, el("div", { class: "grow" }, el("h1", null, "Suchergebnisse"))),
-      list.length ? el("div", { class: "card set-results", role: "list" }, ...list)
-        : emptyState("search", "Keine Einstellung gefunden", `Nichts passt zu „${search.value.trim()}“.`));
+    settingsPages(list, 6, (rows, controls) => {
+      detail.replaceChildren(el("div", { class: "head" }, el("div", { class: "grow" }, el("h1", null, "Suchergebnisse")), ...controls),
+        rows.length ? el("div", { class: "card set-results", role: "list" }, ...rows)
+          : emptyState("search", "Keine Einstellung gefunden", `Nichts passt zu „${search.value.trim()}“.`));
+    });
   }
   function openHit(e) {
-    if (e.anchor === `#/einstellungen/${e.tab}`) select(e.tab, e.title);
+    if (e.anchor === `#/einstellungen/${e.tab}`) select(e.tab, e);
     else { search.value = ""; go(e.anchor); }
   }
   search.addEventListener("input", () => sub && !search.value.trim() ? showSub() : show());
@@ -101,10 +128,9 @@ async function pageSettings(root) {
 
   if (sub) showSub(); else show();
   try {
-    const [cfg, m] = await Promise.all([GET("/api/config"), cp.mics ? GET("/api/mics").catch(() => null) : null]);
+    const [, m] = await Promise.all([loadConfig(), cp.mics ? GET("/api/mics").catch(() => null) : null]);
     if (!root.isConnected) return;
-    S.config = { ...(S.config || {}), ...(cfg.config || cfg) }; mics = m?.mics || [];
-    if (S.config.theme) applyTheme(S.config.theme);
+    mics = m?.mics || [];
     if (!sub) show();
   } catch (e) {
     if (!sub) detail.replaceChildren(emptyState("warn", "Einstellungen laden nicht", e.message));
@@ -130,7 +156,7 @@ function keepInView(target, scope) {
 /* Treffer der Einstellungssuche: Zeile mit diesem Titel aufklappen, in die Mitte scrollen und kurz hervorheben */
 function revealSetting(scope, title) {
   const want = settingsFold(title);
-  const nodes = $$(".row .t, .anchor-side .t, .disclose, .sect", scope);
+  const nodes = $$(".head .reopen, .row .t, .anchor-side .t, .anchor-side button, .disclose, .sect", scope);
   const text = n => settingsFold(n.firstChild?.textContent || n.textContent);
   const hit = nodes.find(n => text(n) === want) || nodes.find(n => text(n).startsWith(want)) || nodes.find(n => settingsFold(n.textContent).includes(want));
   if (!hit) return null;
@@ -161,7 +187,7 @@ function browserLink(e) {
 function supportView(root) {
   const support = "https://usetell.app/support#unterstuetzen";
   root.append(backHead("Tell unterstützen", "#/einstellungen", "Zurück zu Einstellungen"),
-    el("div", { class: "support" }, artwork(), el("h2", null, "Danke für deinen Rückhalt."),
+    el("div", { class: "support" }, signet(), el("h2", null, "Danke für deinen Rückhalt."),
       el("p", { class: "lead" }, "Tell bleibt kostenlos und Open Source. Mit deinem Beitrag hilfst du mir, Tell weiterzuentwickeln."),
       el("a", { class: "btn primary", href: support, target: "_blank", rel: "noopener noreferrer", onclick: browserLink }, iconNode("heart"), "Kaffee spendieren ↗"),
       btnI("copy", "Link kopieren", "ghost", async e => {
@@ -172,14 +198,50 @@ function supportView(root) {
 }
 
 
-function tabDictation(mics) {
+/* Reihenfolge wie auf dem Mac; gespeichert wird `auto`, `de` oder `de,en` (`cohere-language`) */
+const LANGUAGES = [["de", "Deutsch"], ["en", "Englisch"], ["fr", "Französisch"], ["es", "Spanisch"], ["it", "Italienisch"], ["pt", "Portugiesisch"], ["nl", "Niederländisch"], ["pl", "Polnisch"], ["el", "Griechisch"], ["ar", "Arabisch"], ["vi", "Vietnamesisch"], ["zh", "Chinesisch"], ["ja", "Japanisch"], ["ko", "Koreanisch"]];
+const chosenLanguages = () => { const all = String(S.config?.languages || "auto").split(","); return LANGUAGES.filter(([id]) => all.includes(id)).map(([id]) => id); };
+function languagesLabel() {
+  const names = chosenLanguages().map(id => LANGUAGES.find(l => l[0] === id)[1]);
+  return !names.length ? "Automatisch" : names.length > 2 ? `${names.length} Sprachen` : names.join(", ");
+}
+function languageRow() {
+  const button = btnI(null, languagesLabel(), "", () => setupPanel("Diktiersprachen", list, hint));
+  button.id = "dictationLanguages";
+  button.setAttribute("aria-haspopup", "dialog");
+  const list = el("div", { class: "caps", role: "group", "aria-label": "Diktiersprachen" });
+  const hint = el("div", { class: "caps-hint" }, "Wähle alle Sprachen, die du sprichst. Text in einer anderen Schrift gilt als nicht verstanden: Tell fügt nichts ein, die Aufnahme bleibt im Verlauf.");
+  const caps = [["auto", "Automatisch"], ...LANGUAGES].map(([id, name]) => el("button", { type: "button", class: "cap", role: "checkbox", "data-lang": id, onclick: () => toggle(id) }, name));
+  const paint = () => {
+    const chosen = chosenLanguages();
+    for (const cap of caps) cap.setAttribute("aria-checked", String(cap.dataset.lang === "auto" ? !chosen.length : chosen.includes(cap.dataset.lang)));
+    button.textContent = languagesLabel();
+  };
+  async function toggle(id) {
+    if (list.getAttribute("aria-busy") === "true") return;
+    list.setAttribute("aria-busy", "true");
+    const now = chosenLanguages();
+    const next = id === "auto" ? [] : now.includes(id) ? now.filter(l => l !== id) : [...now, id];
+    /* Alle gewählt heißt dasselbe wie automatisch; der Server speichert es genauso */
+    await saveConfig({ languages: next.length && next.length < LANGUAGES.length ? next.join(",") : "auto" });
+    list.removeAttribute("aria-busy");
+    paint();
+  }
+  list.append(...caps); paint();
+  return row("Diktiersprachen", "Eine Sprache gilt fest, bei mehreren erkennt Tell sie selbst.", button);
+}
+function dictationInput(mics) {
   const c = S.config || {}, st = S.status || {}, cp = platformCaps();
   /* Auslöser: Tasten und Maustasten als Keycaps, plus eigene Kombination */
   const hk = c.hotkey || st.hotkey || "rightalt";
   const caps = el("div", { class: "caps", role: "radiogroup", "aria-label": "Diktier-Auslöser" });
   const custom = el("button", { type: "button", class: "cap", role: "radio" });
   const hint = el("div", { class: "caps-hint" });
-  const paintHint = k => hint.textContent = /^mouse/.test(k) ? `${hotkeyName(k)} halten zum Sprechen. Die Taste geht dann nicht mehr an Browser oder Apps.` : `${hotkeyName(k)} halten zum Sprechen, loslassen zum Einfügen.`;
+  let mode = activationMode(c.activationMode)[0];
+  const paintHint = k => {
+    const warning = /^mouse/.test(k) ? " Die Taste geht dann nicht mehr an Browser oder Apps." : "";
+    hint.textContent = `${hotkeyName(k)} · ${activationMode(mode)[3]}${warning}`;
+  };
   const select = async (k, node) => {
     if (caps.getAttribute("aria-busy") === "true") return;
     caps.setAttribute("aria-busy", "true");
@@ -213,13 +275,12 @@ function tabDictation(mics) {
   };
   caps.append(...capBtns, custom); paint(hk);
 
-  const keyButton = btnI("keyboard", hotkeyName(hk), "hotkey-btn", () => setupPanel("Taste zum Diktieren", caps, hint));
+  const keyButton = btnI("keyboard", hotkeyName(hk), "hotkey-btn", () => {
+    paintHint(S.config?.hotkey || hk);
+    setupPanel("Taste zum Diktieren", caps, hint);
+  });
   keyButton.setAttribute("aria-haspopup", "dialog");
   keyButton.setAttribute("aria-label", "Taste zum Diktieren ändern");
-  const styleSel = selectEl(STYLES.some(x => x[0] === c.style) ? STYLES : [...STYLES, [c.style, c.style]], c.style || "auto", "Nachbearbeitung", async v => {
-    if (!await saveConfig({ style: v })) styleSel.value = S.config.style || "auto";
-  });
-  let mode = activationMode(c.activationMode)[0];
   const modeHint = el("div", { class: "s", "data-mode-hint": "" }, activationMode(mode)[2]);
   const keyHint = el("div", { class: "s", "data-key-hint": "" }, activationMode(mode)[3]);
   const showMode = v => { modeHint.textContent = activationMode(v)[2]; keyHint.textContent = activationMode(v)[3]; };
@@ -243,8 +304,8 @@ function tabDictation(mics) {
   return [el("div", { class: "card" },
     row("Taste zum Diktieren", keyHint, keyButton),
     row("Tastenmodus", modeHint, modeSeg),
+    languageRow(),
     mic, cp.mics && !mics.length && row("Kein Mikrofon gefunden", "Prüfe den Zugriff in Windows.", btnI("mic", "Zugriff prüfen", "", openMicSettings)),
-    row("Nachbearbeitung", "„Automatisch“ entfernt auch Füllwörter.", styleSel),
     cp.mics && row("Bluetooth-Mikrofone meiden", null, switchEl(c.avoidBluetooth !== false, async (v, b) => {
       if (!await saveConfig({ avoidBluetooth: v })) b.setAttribute("aria-checked", String(!v));
     }, "Bluetooth-Mikrofone meiden")))];
@@ -273,25 +334,23 @@ function tabGeneral(mics) {
     applyTheme(v);
     if (!await saveConfig({ theme: v }, true)) { applyTheme(prev); themeSeg.set(prev); toast("Darstellung konnte nicht gespeichert werden.", "err"); }
   }, "Erscheinungsbild", "sm");
-  const lookCard = el("div", { class: "card" }, row("Erscheinungsbild", null, themeSeg),
-    row("Einrichtung", "Teste deine Taste mit einem Diktat.", btnI("wave", "Erneut öffnen", "reopen", () => onboarding())));
+  const lookCard = el("div", { class: "card" }, row("Erscheinungsbild", null, themeSeg));
 
-  const startRows = [];
+  const sysRows = [];
   if (cp.autostart) {
-    startRows.push(row("Mit Windows starten", "Tell liegt nach der Anmeldung im Infobereich bereit.", switchEl(!!(c.autostart ?? st.autostart), v => saveConfig({ autostart: v }), "Mit Windows starten")));
+    sysRows.push(row("Mit Windows starten", "Tell liegt nach der Anmeldung im Infobereich bereit.", switchEl(!!(c.autostart ?? st.autostart), v => saveConfig({ autostart: v }), "Mit Windows starten")));
   } else {
-    startRows.push(row("Automatischer Start", "Unter Linux startet Tell über den systemd-Dienst nach der Anmeldung."));
+    sysRows.push(row("Automatischer Start", "Unter Linux startet Tell über den systemd-Dienst nach der Anmeldung."));
   }
   /* Wie Mac 5.11: Geräte-Sync und Updates in einer Karte, danach „Tell unterstützen“ */
-  const sysRows = [...startRows];
   if (cp.sync) sysRows.push(syncRow());
   sysRows.push(updateRow());
   const sysCard = el("div", { class: "card" }, ...sysRows);
   const supportCard = el("div", { class: "card" },
     row("Open Source & kostenlos", "Tell läuft komplett lokal auf deinem Gerät — ohne Abo, ohne Konto und ohne Werbung.",
-      el("a", { class: "btn", href: "https://github.com/luca-schweigmann/tell", target: "_blank", rel: "noopener noreferrer", onclick: browserLink, style: "text-decoration:none" }, "GitHub öffnen ↗")),
+      el("a", { class: "btn", href: "https://github.com/luca-schweigmann/tell", target: "_blank", rel: "noopener noreferrer", onclick: browserLink }, "GitHub öffnen ↗")),
     row("Tell unterstützen", "Tell ist kostenlos und Open Source. Wenn es dir hilft, spendier gern einen Kaffee.",
-      el("a", { class: "btn", href: "https://usetell.app/support#unterstuetzen", target: "_blank", rel: "noopener noreferrer", onclick: browserLink, style: "text-decoration:none" }, "Kaffee spendieren ↗")));
+      el("a", { class: "btn", href: "https://usetell.app/support#unterstuetzen", target: "_blank", rel: "noopener noreferrer", onclick: browserLink }, "Kaffee spendieren ↗")));
   return [el("div", { class: "sect" }, "Darstellung"), lookCard,
     el("div", { class: "sect" }, "Start und Updates"), sysCard,
     el("div", { class: "sect" }, "Open Source"), supportCard];

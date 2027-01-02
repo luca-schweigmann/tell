@@ -655,6 +655,11 @@ impl RetryPolicy {
     pub fn none() -> Self {
         Self { attempts: 1, backoff: Duration::ZERO, max_backoff: Duration::ZERO }
     }
+
+    /// Wartezeit nach dem `attempt`-ten Versuch (ab 1)
+    pub(crate) fn wait_after(&self, attempt: u32) -> Duration {
+        self.backoff.saturating_mul(1 << (attempt - 1).min(16)).min(self.max_backoff)
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -795,7 +800,7 @@ impl ModelDownloader {
                     }
                 }
             }
-            let wait = self.retry.backoff.saturating_mul(1 << (attempt - 1).min(16)).min(self.retry.max_backoff);
+            let wait = self.retry.wait_after(attempt);
             attempt += 1;
             if self.sleep_unless_cancelled(wait) {
                 // Abbruch während der Wartezeit: der letzte Fehler bleibt sichtbar, kein neuer Versuch

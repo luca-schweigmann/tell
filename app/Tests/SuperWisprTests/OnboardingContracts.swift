@@ -77,7 +77,8 @@ enum OnboardingContracts {
         let cmd = CGEventFlags.maskCommand.rawValue
         let base = TriggerConfig()
         let opt = OnboardingKey.apply(.rightOption, to: base)
-        let caret = OnboardingKey.apply(OnboardingKey.caret.trigger(), to: base)
+        let caret = OnboardingKey.apply(OnboardingKey.caret.trigger(ansi: false), to: base)
+        let grave = OnboardingKey.apply(OnboardingKey.caret.trigger(ansi: true), to: base)
         let mouse = OnboardingKey.apply(.mouse(button: 4, modifiers: 0), to: base)
         let blocked = OnboardingKey.apply(.modifierOnly(keyCode: 54), to: base)   // rechte ⌘ gehört Talk-to-Mac
         let ok = opt?.primary == DictationBinding(trigger: .rightOption, mode: .hold) && opt?.t3Quick?.trigger == TriggerConfig.defaultT3Quick.trigger
@@ -85,7 +86,14 @@ enum OnboardingContracts {
             && mouse?.primary == DictationBinding(trigger: .mouse(button: 4, modifiers: 0), mode: .auto)
             && mouse?.t3Quick?.trigger == .mouse(button: 4, modifiers: cmd) && blocked == nil
             && OnboardingKey.of(.rightOption) == .rightOption && OnboardingKey.of(.mouse(button: 5, modifiers: 0)) == .mouse
-            && OnboardingKey.of(.key(keyCode: 10, modifiers: 0)) == .caret
+            && OnboardingKey.of(.key(keyCode: 10, modifiers: 0), ansi: false) == .caret
+            && grave?.primary.trigger == .key(keyCode: 50, modifiers: 0) && grave?.t3Quick?.trigger == .key(keyCode: 50, modifiers: cmd)
+            && OnboardingKey.of(.key(keyCode: 50, modifiers: 0), ansi: true) == .caret
+            // ISO: 50 ist „<“ neben Shift. ANSI: Code 10 gibt es nicht.
+            && OnboardingKey.of(.key(keyCode: 50, modifiers: 0), ansi: false) == nil
+            && OnboardingKey.of(.key(keyCode: 10, modifiers: 0), ansi: true) == nil
+            && OnboardingKey.caret.glyph(ansi: false) == "^" && OnboardingKey.caret.glyph(ansi: true) == "`"
+            && OnboardingKey.caret.glyph(caretChar: "§", ansi: true) == "§"
         report("Trigger und Kollision", ok, "")
     }
     /// „Mauritz-Moment“: Begriff und „gehört als“ landen im echten Glossar-Format, über AppState im selben Store wie

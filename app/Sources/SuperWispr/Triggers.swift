@@ -60,6 +60,9 @@ enum Trigger: Codable, Hashable, Sendable {
         return "Taste \(k)"
     }
 
+    /// Bauform der zuletzt benutzten Tastatur (unabhängig vom eingestellten Layout): ANSI, sonst ISO oder JIS
+    static var keyboardIsANSI: Bool { UInt32(KBGetLayoutType(Int16(LMGetKbdType()))) == UInt32(kKeyboardANSI) }
+
     /// Zeichen der Taste im aktuellen Tastaturlayout (z. B. Keycode 10 = „^“ bzw. „§“).
     static func layoutCharacter(_ keyCode: Int) -> String? {
         guard let src = TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue(),
@@ -148,12 +151,6 @@ struct TriggerConfig: Codable, Equatable, Sendable {
     var secondaryMode: ActivationMode {
         get { secondary?.mode ?? .auto }
         set { secondary?.mode = newValue }
-    }
-
-    /// Verhalten von „Direkt an T3“ (Picker-Bindung; ohne Auslöser wirkungslos)
-    var t3QuickMode: ActivationMode {
-        get { t3Quick?.mode ?? .toggle }
-        set { t3Quick?.mode = newValue }
     }
 
     enum Role: Equatable { case primary, secondary, send, t3Quick, video }

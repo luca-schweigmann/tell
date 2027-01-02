@@ -10,7 +10,7 @@ App, Tastatur, geteiltes Framework und Tests, erzeugt mit XcodeGen aus `project.
 | `TellKeyboard` | `UIInputViewController`: deutsche QWERTZ-Tastatur mit VoiceBar, Diktat ohne App-Wechsel |
 | `TellIOSTests` | Swift Testing: Tipp-Engine, Diktat-Undo, Wörterbuch, Apfel-Zustände, Atem, Wellenform, Inbox, Meetings, Suche, Snippets |
 
-`Shared/` geht in App und Tastatur. Die App liest den Activity-Payload von Build 5, um eine alte Live Activity beim Öffnen zu beenden.
+`HEXShared/` geht in App und Tastatur. Die App liest den Activity-Payload von Build 5, um eine alte Live Activity beim Öffnen zu beenden.
 
 ## Der Apfel ist der Zustand (Fable T1)
 
@@ -37,10 +37,14 @@ Tinte ist Elfenbein in der Einrichtungskarte und Labelfarbe auf der Tastatur. `T
 cd ios
 xcodegen generate
 xcodebuild -project TellIOS.xcodeproj -scheme TellIOS \
-  -destination 'platform=iOS Simulator,name=iPhone 17' -derivedDataPath .build \
+  -destination 'platform=iOS Simulator,name=iPhone 16 Pro' -derivedDataPath .build/gate \
+  -parallel-testing-enabled NO -collect-test-diagnostics never -test-timeouts-enabled YES \
+  -default-test-execution-time-allowance 60 -maximum-test-execution-time-allowance 60 \
   -testLanguage en -testRegion US -only-testing:TellIOSTests test
 node --test scripts/test-*.mjs
 ```
+
+Für das eingerichtete QA Lab erzwingt `scripts/run-tell-qa-lab.sh --simulator --strict` genau einen Versuch je Test. Ausgelassene Tests ergeben `NOT_VERIFIED` und Exit 1. Das gilt auch für Fälle, die ein echtes Gerät brauchen.
 
 ## Tipp-Craft (nach Hex)
 
@@ -54,7 +58,7 @@ node --test scripts/test-*.mjs
 | Diktat-Undo | Nach jedem Diktat 8 s „Rückgängig“ in der Leiste; nimmt nur genau das Diktat zurück, sonst nichts | `DictationUndo` (Hex, MIT) |
 | Wortleiste | Drei Slots, das Beste in der Mitte: Wörterbuch zuerst, dann `UITextChecker` (de_DE); gleiche Höhe wie die Aufnahme-Leiste | `Suggester` |
 | Wörterbuch-Korrektur | Leertaste schreibt kleingetippte Wörterbuch-Begriffe richtig („github“ → „GitHub“), „github“ steht danach zum Zurücknehmen in der Leiste | `KeyboardEngine.space` |
-| Tell-Logo | Kein roter Punkt (D-008): Apfel grau und still bis zum ersten echten Audio-Block, dann rot und atmend | `RecordingMark`, `TellMarkView` |
+| Tell-Logo | Kein roter Punkt (D-008): Apfel grau und still bis zum ersten echten Audio-Block, dann rot und atmend | `TellMarkView` |
 | Haptik | Eine vorgewärmte `CHHapticEngine` (Reset/Stopp-Handler, UIKit-Ersatz im Simulator, ohne Taptic Engine und im Stromsparmodus), keine Generatoren pro Taste. Sechs Signaturen: Buchstabe (knackig), Funktion (satt), Leerzeichen/Return (warm), Ratsche (Delete-Slide, Trackpad, Akzente; mit dem Tempo), „Tell hört zu“ erst mit dem ersten echten Audio-Block (D-008), Pfeil-Treffer (Abschuss + Treffer 55 ms später, synchron zur Apfel-Animation) | `HapticSignature`, `TellHaptics` |
 | Deutscher Treffer-Bias | Auf der Linie zwischen zwei Buchstaben gewinnt der im Deutschen wahrscheinlichere (sch, ck, qu, für …); Bigramme aus dem Kernwortschatz, Linie höchstens 18 % verschoben, Tastenmitte tippt immer die Taste | `GermanHitBias`, `GermanLexicon` |
 | 123-Quick-Slide | 123 runter, Zahlen sind sofort da, auf `?` `!` `@` `€` `:` ziehen und loslassen: Zeichen tippt, zurück zu ABC; kurzer Tipp schaltet nur um | `PageQuickSlide` |
@@ -66,13 +70,12 @@ node --test scripts/test-*.mjs
 Schreibweisen („Gehört → Geschrieben“) liegen in `glossary.json`. Sie gelten beim
 Tippen und Diktieren und werden mit dem Wörterbuch abgeglichen.
 
-**Screenshots ohne synthetische Taps:** Im Simulator öffnet `-TellDemo <zustand>` die Tastatur in
-einem echten Zustand (`words`, `correction`, `undo`, `deleting`, `accents:a`, `accents:.`,
-`recording`, `waiting`, `ready`). `-TellDemoData` legt Beispiel-Diktate, Meetings, Wörter und Snippets
-an, `-TellDemoReady` macht Tell beim Start bereit, `-TellTab meetings|words|search`,
-`-TellShowSettings`, `-TellTry` (Ausprobieren mit Tastatur). Nur im Simulator kompiliert (`DemoLaunch`).
+**Screenshots ohne synthetische Taps:** Im Simulator öffnet `--snap-state <szene>` einen festen Zustand, zum
+Beispiel `ready`, `recording`, `build13-verlauf-light`, `build13-meetings`, `settings-start`, `onboarding-speak`
+oder `recording-tour`. Die Szenen stehen in `DictationController+LaunchFixtures.swift`, `TellBuild13Fixtures.swift`,
+`SettingsComponents.swift` und `OnboardingProgress.swift`.
 
-**App-Icon:** `swift scripts/make-ios-icon.swift TellIOS/Assets.xcassets/AppIcon.appiconset/icon-1024.png`
+**App-Icon:** `swift scripts/make-ios-icon.swift HEXMobile/Assets.xcassets/AppIcon.appiconset/icon-1024.png`
 (vollflächig, ohne Alpha; iOS rundet selbst).
 
 ## TestFlight
@@ -168,7 +171,7 @@ ein geeignetes Gerät und den vollständigen vorkompilierten Cache in der App Gr
 
 - Apple-Layout Deutsch: `qwertzuiopü`, `asdfghjklöä`, `yxcvbnm`; Seiten 123 und #+=; Globus nur,
   wenn iOS ihn verlangt (`needsInputModeSwitchKey`).
-- Langdruck (0,36 s) für Akzente, `ß` auf s, `ẞ` in Großschrift, „ “ auf ", … auf Punkt.
+- Langdruck (0,36 s) für Akzente, `ß` auf s, `ẞ` in Großschrift, „ “ auf ", ?, ! und … auf Punkt.
 - Ballon über der Taste, Rollover beim schnellen Tippen, Umschalt einmal oder doppelt für Feststellen.
 - Großschreibung am Satzanfang, Doppel-Leerzeichen setzt Punkt, Leerzeichen auf 123 springt zurück.
 - Leertaste 0,35 s halten: Trackpad, Cursor mit geschwindigkeitsabhängiger Verstärkung (wie Hex,
@@ -188,8 +191,6 @@ entfernt Zögerlaute und kürzt Stotter-Schleifen.
 
 ## Simulator
 
-Für Screenshots startet die App mit `-TellSimulatedCapture`: Nur in Simulator-Builds zeigt die
-Tastatur dann einen Ersatzpegel und fügt einen festen Satz ein (`#if targetEnvironment(simulator)`).
 Echte Aufnahme, Musik und AirPods prüft nur das iPhone.
 
 ## Gerätetest (Luca)

@@ -32,13 +32,17 @@ use tell_core::{
         parec_args, CommandRunner, MicError, MicSource, PactlMicSource, RunOptions,
     },
 };
-use tell_desktop::meetings::{Meeting, MeetingSession, Speaker, SAMPLE_RATE};
+use tell_desktop::meetings::{dbfs, LiveShared, Meeting, MeetingError, MeetingSession, Speaker, TrackHealth, SAMPLE_RATE, SILENCE_DBFS};
 
 const TICK: Duration = Duration::from_millis(20);
 const DEVICE_CHECK: Duration = Duration::from_secs(2);
 const LEVEL_HOLD: Duration = Duration::from_millis(150);
 /// Ein Programm, das läuft, aber so lange nichts liefert, hängt: neu starten
-const STALLED: Duration = Duration::from_secs(5);
+pub(crate) const STALLED: Duration = Duration::from_secs(5);
+/// So lange darf ein Programm beim Fortsetzen ohne Ton laufen, bis es als offene Spur gilt
+const WARM_UP: Duration = Duration::from_secs(1);
+/// So viel digitale Stille am Stück heißt: Mikrofon stummgeschaltet (wie `AudioWatchdog` beim Diktat, DESIGN.md §6B)
+const MUTED_AFTER: u64 = SAMPLE_RATE as u64 * 12 / 10;
 /// Kleinere Abweichungen sind Schwankungen beim Lesen, keine Lücke in der Aufnahme
 const JITTER: u64 = SAMPLE_RATE as u64 / 4;
 
@@ -99,6 +103,12 @@ impl CommandRunner for CLocale {
 pub fn plan(runner: &Arc<dyn CommandRunner>, config: &Config) -> Plan {
     let locale: Arc<dyn CommandRunner> = Arc::new(CLocale(runner.clone()));
     Plan { mic: mic_command(&locale, config), system: system_command(&*locale) }
+}
+
+/// Nur das Mikrofon, für Videos
+pub(crate) fn mic_plan(runner: &Arc<dyn CommandRunner>, home: &Path) -> Result<CaptureCommand, Unavailable> {
+    let locale: Arc<dyn CommandRunner> = Arc::new(CLocale(runner.clone()));
+    mic_command(&locale, &load_config(home))
 }
 
 fn mic_command(runner: &Arc<dyn CommandRunner>, config: &Config) -> Result<CaptureCommand, Unavailable> {
@@ -179,39 +189,45 @@ fn load_config(home: &Path) -> Config {
 
 // MARK: Ein Aufnahmeprogramm
 
-enum Event {
+pub(crate) enum Event {
     Pcm { speaker: Speaker, track: u64, at: Instant, pcm: Vec<i16> },
     Ended { speaker: Speaker, track: u64 },
     Plan(Plan),
+    /// Alles, was die geschlossenen Programme noch geliefert hatten, ist jetzt einsortiert
+    Paused(mpsc::SyncSender<Result<(), String>>),
+    Pause(mpsc::SyncSender<Result<(), String>>),
     Command(SessionCommand, mpsc::SyncSender<Result<(), String>>),
 }
 
-enum SessionCommand {
+pub(crate) enum SessionCommand {
     Mark(String),
     Note(Option<String>, String, f64),
+    Resume,
 }
 
-struct Track {
-    id: u64,
+pub(crate) struct Track {
+    pub(crate) id: u64,
     command: CaptureCommand,
     child: Child,
     reader: Option<JoinHandle<()>>,
+    /// Das Gerät hat schon geliefert, auch wenn der Ton noch in der Schlange wartet
+    delivered: Arc<AtomicBool>,
     /// Letzte Daten, anfangs der Start
-    alive: Instant,
-    heard: bool,
+    pub(crate) alive: Instant,
+    pub(crate) heard: bool,
     ended: bool,
 }
 
 impl Track {
-    fn open(audio: &Audio, speaker: Speaker, id: u64, command: &CaptureCommand, inbox: &mpsc::Sender<Event>) -> io::Result<Self> {
+    pub(crate) fn open(audio: &Audio, speaker: Speaker, id: u64, command: &CaptureCommand, inbox: &mpsc::Sender<Event>) -> io::Result<Self> {
         let mut process = guard_command((audio.launch)(command));
         process.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).process_group(0);
         die_with_parent(&mut process);
         let child = process.spawn()?;
         // Ab hier räumt `Drop` auf, auch wenn der Lese-Thread nicht startet
-        let mut track = Self { id, command: command.clone(), child, reader: None, alive: Instant::now(), heard: false, ended: false };
+        let mut track = Self { id, command: command.clone(), child, reader: None, delivered: Arc::default(), alive: Instant::now(), heard: false, ended: false };
         let mut out = track.child.stdout.take().ok_or_else(|| io::Error::other("keine Ausgabe"))?;
-        let inbox = inbox.clone();
+        let (inbox, delivered) = (inbox.clone(), track.delivered.clone());
         let read = move || {
             // Ein voller Pipe-Puffer am Stück: der Zeitpunkt gehört dann zur letzten Probe
             let mut buffer = vec![0u8; 64 << 10];
@@ -226,7 +242,11 @@ impl Track {
                 let pcm: Vec<i16> = buffer[..n].as_chunks().0.iter().map(|b| i16::from_le_bytes(*b)).collect();
                 odd = n % 2;
                 buffer[0] = buffer[n - 1]; // nur bei `odd` von Belang
-                if !pcm.is_empty() && inbox.send(Event::Pcm { speaker, track: id, at: Instant::now(), pcm }).is_err() {
+                if pcm.is_empty() {
+                    continue;
+                }
+                delivered.store(true, Ordering::Release);
+                if inbox.send(Event::Pcm { speaker, track: id, at: Instant::now(), pcm }).is_err() {
                     break;
                 }
             }
@@ -236,8 +256,16 @@ impl Track {
         Ok(track)
     }
 
+    fn delivered(&self) -> bool {
+        self.delivered.load(Ordering::Acquire)
+    }
+    /// Beendet, ohne je etwas zu liefern: Das Programm kam nicht ans Gerät.
+    fn refused(&self) -> bool {
+        self.reader.as_ref().is_none_or(JoinHandle::is_finished) && !self.delivered()
+    }
+
     /// Programm beenden, abholen und den Rest seiner Ausgabe einlesen. Danach ist seine Nummer frei: nie zweimal.
-    fn end(&mut self) {
+    pub(crate) fn end(&mut self) {
         if std::mem::replace(&mut self.ended, true) {
             return;
         }
@@ -258,13 +286,21 @@ impl Drop for Track {
 
 /// Die ganze Gruppe: Steckt `pw-record` in einem Startskript, hielte sonst dessen Kind das Mikrofon offen. Vor dem Abholen
 /// aufrufen, solange gehört die Nummer sicher noch diesem Prozess.
-fn kill_group(pid: u32) {
+pub(crate) fn kill_group(pid: u32) {
+    signal(-(pid as i32), 9);
+}
+
+/// `SIGTERM` nur an den Wächter aus [`guarded_by`]. Was die Gruppe davon erfährt, entscheidet sein Skript.
+pub(crate) fn ask_guard_to_end(pid: u32) {
+    signal(pid as i32, 15);
+}
+
+fn signal(target: i32, signal: i32) {
     extern "C" {
         fn kill(pid: i32, signal: i32) -> i32;
     }
-    const SIGKILL: i32 = 9;
-    // SAFETY: einfacher Systemaufruf ohne Zeiger; `pid` ist die Gruppe des eigenen, noch nicht abgeholten Kindes.
-    unsafe { kill(-(pid as i32), SIGKILL) };
+    // SAFETY: einfacher Systemaufruf ohne Zeiger; `target` ist das eigene, noch nicht abgeholte Kind oder seine Gruppe.
+    unsafe { kill(target, signal) };
 }
 
 /// Hüllt das Aufnahmeprogramm in einen winzigen Gruppenwächter (`/bin/sh`), der bei `SIGTERM` (von `PR_SET_PDEATHSIG`
@@ -272,8 +308,14 @@ fn kill_group(pid: u32) {
 /// Enkelprozess hinter einem Startskript ohne `exec` nicht. Argumente laufen unverändert über `"$@"`.
 #[cfg(target_os = "linux")]
 fn guard_command(inner: Command) -> Command {
+    guarded_by(r#"trap 'kill -9 -$$' TERM; "$@" & pid=$!; wait "$pid"; kill -9 -$$"#, inner)
+}
+
+/// `inner` unter einem eigenen Wächter-Skript, das es als `"$@"` bekommt
+#[cfg(target_os = "linux")]
+pub(crate) fn guarded_by(script: &str, inner: Command) -> Command {
     let mut cmd = Command::new("/bin/sh");
-    cmd.args(["-c", r#"trap 'kill -9 -$$' TERM; "$@" & pid=$!; wait "$pid"; kill -9 -$$"#, "_"]);
+    cmd.args(["-c", script, "_"]);
     cmd.arg(inner.get_program());
     cmd.args(inner.get_args());
     if let Some(dir) = inner.get_current_dir() {
@@ -295,11 +337,15 @@ fn guard_command(inner: Command) -> Command {
 fn guard_command(inner: Command) -> Command {
     inner
 }
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn guarded_by(_: &str, inner: Command) -> Command {
+    inner
+}
 
 /// Stirbt Tell (auch durch SIGKILL), weckt der Kernel den Gruppenwächter mit `SIGTERM`, der sofort `kill -9 -$$` an die
 /// gesamte Prozessgruppe schickt. Hängt am startenden Thread: Der Aufnahme-Thread lebt länger als jede Spur.
 #[cfg(target_os = "linux")]
-fn die_with_parent(command: &mut Command) {
+pub(crate) fn die_with_parent(command: &mut Command) {
     extern "C" {
         fn prctl(option: i32, ...) -> i32;
         fn getppid() -> i32;
@@ -322,7 +368,28 @@ fn die_with_parent(command: &mut Command) {
     }
 }
 #[cfg(not(target_os = "linux"))]
-fn die_with_parent(_: &mut Command) {}
+pub(crate) fn die_with_parent(_: &mut Command) {}
+
+// MARK: Stille
+
+/// Erkennt ein stummgeschaltetes Mikrofon: Es liefert weiter Proben, aber nur digitale Stille (≤ −80 dBFS). Gezählt werden
+/// Proben, nicht Zeit: Ein Rückstau beim Lesen warnt nie, und Raumrauschen (um −46 dBFS) setzt den Zähler zurück.
+#[derive(Debug, Default)]
+struct Silence {
+    quiet: u64,
+}
+
+impl Silence {
+    /// In 20-ms-Stücken, denn ein Block kann Sekunden lang sein: Ein kurzer Laut geht in seinem Mittelwert nicht unter.
+    fn observe(&mut self, pcm: &[i16]) {
+        for piece in pcm.chunks(SAMPLE_RATE as usize / 50) {
+            self.quiet = if dbfs(piece) > SILENCE_DBFS { 0 } else { self.quiet + piece.len() as u64 };
+        }
+    }
+    fn muted(&self) -> bool {
+        self.quiet >= MUTED_AFTER
+    }
+}
 
 // MARK: Beide Spuren
 
@@ -331,14 +398,19 @@ struct Lane {
     speaker: Speaker,
     track: Option<Track>,
     notice: Option<String>,
+    silence: Silence,
 }
 
 impl Lane {
     fn new(speaker: Speaker) -> Self {
-        Self { speaker, track: None, notice: None }
+        Self { speaker, track: None, notice: None, silence: Silence::default() }
+    }
+    fn both() -> [Self; 2] {
+        [Self::new(Speaker::Du), Self::new(Speaker::Gegenüber)]
     }
     fn lost(&mut self, why: &str) {
         self.track = None;
+        self.silence = Silence::default();
         self.notice = Some(match self.speaker {
             Speaker::Du => format!("Mikrofon {why} Tell verbindet neu, sobald es wieder da ist."),
             Speaker::Gegenüber => format!("Call-Ton {why} Tell verbindet neu."),
@@ -349,6 +421,7 @@ impl Lane {
             Ok(command) if self.track.as_ref().is_some_and(|t| t.command == command) => {}
             Ok(command) => {
                 self.track = None; // erst schließen, dann öffnen
+                self.silence = Silence::default();
                 match Track::open(audio, self.speaker, id, &command, inbox) {
                     Ok(track) => self.track = Some(track),
                     Err(_) => self.lost("geht nicht auf."),
@@ -356,6 +429,7 @@ impl Lane {
             }
             Err(why) if why.certain || self.track.is_none() => {
                 self.track = None;
+                self.silence = Silence::default();
                 self.notice = Some(why.notice);
             }
             Err(_) => {}
@@ -369,7 +443,7 @@ impl Lane {
 /// Wo ein Block auf der gemeinsamen Zeitachse beginnt (in Proben). Beide Programme starten verschieden schnell und melden keine
 /// Zeitstempel: Der erste Block einer Aufnahme richtet sich nach der Ankunft, danach zählen die Proben. Erst eine echte Lücke
 /// (Gerät weg, Rechner überlastet) rückt den Block weiter, die Sitzung füllt sie mit Stille.
-fn place(current: u64, arrived: u64, len: u64, first: bool) -> u64 {
+pub(crate) fn place(current: u64, arrived: u64, len: u64, first: bool) -> u64 {
     let start = arrived.saturating_sub(len);
     if start > current && (first || start - current > JITTER) { start } else { current }
 }
@@ -383,6 +457,9 @@ pub struct CaptureStatus {
     pub received: [u64; 2],
     /// Laufende Aufnahmeprogramme `[Mikrofon, Call-Ton]`
     pub recording: [bool; 2],
+    /// Das Mikrofon läuft, liefert aber nur digitale Stille. Nur für die Anzeige: Wer sich im Call selbst stummschaltet,
+    /// bekommt dafür keinen Vermerk im fertigen Meeting.
+    pub muted: bool,
 }
 
 struct Recorder {
@@ -396,7 +473,12 @@ struct Recorder {
     /// Eine Spur fehlt: Der Geräte-Thread wählt bei der nächsten Prüfung auch ohne Änderung neu
     missing: Arc<AtomicBool>,
     status: Arc<Mutex<CaptureStatus>>,
+    /// Pausiert oder gerade dabei: kein Programm öffnen, kein Ende als Ausfall melden
+    paused: Arc<AtomicBool>,
 }
+
+/// Ton einer Spur, der noch einzusortieren ist: Aufnahme-Nummer, Zeitpunkt des letzten Blocks, Proben
+type Heard = (u64, Instant, Vec<i16>);
 
 impl Recorder {
     fn apply(&mut self, plan: Plan) {
@@ -408,7 +490,7 @@ impl Recorder {
 
     /// Alles, was wartet, auf einmal: mehrere Blöcke einer Spur werden einer, sein Zeitpunkt ist der letzte
     fn handle(&mut self, events: impl Iterator<Item = Event>) {
-        let mut heard: [Option<(u64, Instant, Vec<i16>)>; 2] = [None, None];
+        let mut heard: [Option<Heard>; 2] = [None, None];
         for event in events {
             match event {
                 Event::Pcm { speaker, track, at, pcm } => {
@@ -426,33 +508,53 @@ impl Recorder {
                 }
                 Event::Ended { speaker, track } => {
                     let i = index(speaker);
-                    if self.lanes[i].track.as_ref().is_some_and(|t| t.id == track) {
+                    if !self.paused.load(Ordering::Acquire) && self.lanes[i].track.as_ref().is_some_and(|t| t.id == track) {
                         self.store(i, heard[i].take());
                         self.lanes[i].lost("wurde getrennt.");
                     }
                 }
+                Event::Plan(_) if self.paused.load(Ordering::Acquire) => {} // der öffnete das Mikrofon wieder
                 Event::Plan(plan) => {
-                    for (i, block) in heard.iter_mut().enumerate() {
-                        let block = block.take();
-                        self.store(i, block);
-                    }
+                    self.store_all(&mut heard);
                     self.apply(plan);
+                }
+                Event::Paused(reply) => {
+                    self.store_all(&mut heard);
+                    let warning = self.warning();
+                    self.lanes = Lane::both();
+                    self.session.pause(warning);
+                    self.turn();
+                    let _ = reply.send(Ok(()));
+                }
+                Event::Pause(reply) => {
+                    // Erst zu, dann den Rest einsortieren: `Paused` steht hinter allem, was die Programme noch geliefert haben.
+                    if !self.paused.swap(true, Ordering::AcqRel) {
+                        self.close();
+                        let _ = self.inbox.send(Event::Paused(reply));
+                    } else {
+                        let _ = reply.send(Ok(()));
+                    }
                 }
                 Event::Command(command, reply) => {
                     let result = match command {
-                        SessionCommand::Mark(text) => self.session.mark(self.origin.elapsed().as_secs_f64(), text),
+                        SessionCommand::Mark(text) => self.session.mark_now(text),
                         SessionCommand::Note(id, text, anchor) => self.session.write_note(id.as_deref(), &text, anchor).map(|_| ()),
+                        SessionCommand::Resume => self.resume(),
                     };
                     let _ = reply.send(result.map_err(|e| e.to_string()));
                 }
             }
         }
-        for (i, block) in heard.into_iter().enumerate() {
-            self.store(i, block);
+        self.store_all(&mut heard);
+    }
+
+    fn store_all(&mut self, heard: &mut [Option<Heard>; 2]) {
+        for (i, block) in heard.iter_mut().enumerate() {
+            self.store(i, block.take());
         }
     }
 
-    fn store(&mut self, i: usize, block: Option<(u64, Instant, Vec<i16>)>) {
+    fn store(&mut self, i: usize, block: Option<Heard>) {
         let (Some((_, at, pcm)), Some(track)) = (block, self.lanes[i].track.as_mut()) else { return };
         let speaker = self.lanes[i].speaker;
         let arrived = (at.saturating_duration_since(self.origin).as_secs_f64() * SAMPLE_RATE as f64) as u64;
@@ -460,9 +562,56 @@ impl Recorder {
         (track.alive, track.heard) = (at, true);
         self.received[i] += pcm.len() as u64;
         self.lanes[i].notice = None;
+        self.lanes[i].silence.observe(&pcm);
         if let Err(e) = self.session.push_at(speaker, start, &pcm) {
             self.lanes[i].lost(&format!("lässt sich nicht speichern ({e})."));
         }
+    }
+
+    /// Ein gestartetes Programm ist noch keine offene Spur: Ob es ans Gerät kommt, zeigt erst der Ton oder sein schnelles Ende.
+    /// Wartet auf den ersten Ton einer Spur, das Ende aller oder [`WARM_UP`].
+    fn warm_up(&mut self) {
+        let started = Instant::now();
+        let tracks = || self.lanes.iter().filter_map(|l| l.track.as_ref());
+        while !tracks().any(Track::delivered) && !tracks().all(Track::refused) && started.elapsed() < WARM_UP {
+            thread::sleep(Duration::from_millis(5));
+        }
+        for lane in &mut self.lanes {
+            if lane.track.as_ref().is_some_and(Track::refused) {
+                lane.lost("geht nicht auf.");
+            }
+        }
+    }
+
+    /// Erst öffnen, dann die Pause verlassen: Geht keine Spur auf, bleibt alles, wie es in der Pause war.
+    fn resume(&mut self) -> Result<(), MeetingError> {
+        if !self.session.paused() {
+            return Ok(());
+        }
+        let config = load_config(self.session.home());
+        self.apply(plan(&self.audio.runner, &config));
+        self.warm_up();
+        let opened = if self.lanes.iter().any(|l| l.track.is_some()) { Ok(()) } else { Err(self.warning().unwrap_or_default()) };
+        match self.session.resume(opened) {
+            Ok(at) => {
+                let recorded = Duration::from_secs_f64(at.unwrap_or(0) as f64 / SAMPLE_RATE as f64);
+                self.origin = Instant::now().checked_sub(recorded).unwrap_or(self.origin);
+                self.paused.store(false, Ordering::Release);
+                self.turn();
+                Ok(())
+            }
+            Err(e) => {
+                self.lanes = Lane::both();
+                Err(e)
+            }
+        }
+    }
+
+    fn warning(&self) -> Option<String> {
+        let [mic, sys] = &self.lanes;
+        let call = sys.notice.as_ref().map(|n| if mic.track.is_some() { format!("{n} Das Mikrofon läuft weiter.") } else { n.clone() });
+        // Das Mikrofon zuerst: ein fehlendes Ausgabegerät verdeckt es nie
+        [mic.notice.clone(), call].into_iter().flatten().reduce(|a, b| format!("{a} {b}"))
     }
 
     fn turn(&mut self) {
@@ -474,14 +623,13 @@ impl Recorder {
         self.session.tick();
         self.missing.store(self.lanes.iter().any(|l| l.track.is_none()), Ordering::Release);
         let [mic, sys] = &self.lanes;
-        let call = sys.notice.as_ref().map(|n| if mic.track.is_some() { format!("{n} Das Mikrofon läuft weiter.") } else { n.clone() });
         *lock(&self.status) = CaptureStatus {
             mic_level: mic.level(self.session.mic_level),
             sys_level: sys.level(self.session.sys_level),
-            // Das Mikrofon zuerst: ein fehlendes Ausgabegerät verdeckt es nie
-            warning: [mic.notice.clone(), call].into_iter().flatten().reduce(|a, b| format!("{a} {b}")),
+            warning: self.warning(),
             received: self.received,
             recording: [mic.track.is_some(), sys.track.is_some()],
+            muted: mic.silence.muted(),
         };
     }
 }
@@ -498,8 +646,11 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 /// Fragt alle 2 s nach Geräten, abseits des Aufnahme-Threads: Ein hängendes `pactl` darf weder Ton noch Stille-Warnung aufhalten.
-fn watch_devices(audio: Audio, home: PathBuf, mut seen: String, missing: Arc<AtomicBool>, inbox: mpsc::Sender<Event>, quit: mpsc::Receiver<()>) {
+fn watch_devices(audio: Audio, home: PathBuf, mut seen: String, missing: Arc<AtomicBool>, paused: Arc<AtomicBool>, inbox: mpsc::Sender<Event>, quit: mpsc::Receiver<()>) {
     while quit.recv_timeout(DEVICE_CHECK) == Err(mpsc::RecvTimeoutError::Timeout) {
+        if paused.load(Ordering::Acquire) {
+            continue; // Fortsetzen wählt selbst neu
+        }
         let config = load_config(&home);
         let now = fingerprint(&audio.runner, &config);
         if now != seen || missing.load(Ordering::Acquire) {
@@ -523,6 +674,7 @@ pub struct LinuxCapture {
     cancel: Arc<AtomicBool>,
     inbox: mpsc::Sender<Event>,
     status: Arc<Mutex<CaptureStatus>>,
+    live: Arc<LiveShared>,
     thread: Option<JoinHandle<MeetingSession>>,
 }
 
@@ -530,17 +682,18 @@ impl LinuxCapture {
     pub fn start(session: MeetingSession, audio: Audio) -> Result<Self, String> {
         let (inbox, events) = mpsc::channel();
         let (ready, opened) = mpsc::sync_channel(1);
-        let (stop, cancel, status) = (Arc::new(AtomicBool::new(false)), session.cancel_handle(), Arc::default());
+        let (stop, cancel, live, status) = (Arc::new(AtomicBool::new(false)), session.cancel_handle(), session.live(), Arc::default());
         let mut recorder = Recorder {
             audio,
             session,
             origin: Instant::now(),
-            lanes: [Lane::new(Speaker::Du), Lane::new(Speaker::Gegenüber)],
+            lanes: Lane::both(),
             received: [0; 2],
             tracks_opened: 0,
             inbox: inbox.clone(),
             missing: Arc::default(),
             status: Arc::clone(&status),
+            paused: Arc::default(),
         };
         let stopped = stop.clone();
         let run = move || {
@@ -551,10 +704,10 @@ impl LinuxCapture {
             recorder.apply(first);
             recorder.turn();
             let (quit, quitting) = mpsc::channel();
-            let (audio, missing, plans) = (recorder.audio.clone(), recorder.missing.clone(), recorder.inbox.clone());
+            let (audio, missing, paused, plans) = (recorder.audio.clone(), recorder.missing.clone(), recorder.paused.clone(), recorder.inbox.clone());
             let watcher = thread::Builder::new()
                 .name("tell-meeting-devices".into())
-                .spawn(move || watch_devices(audio, home, seen, missing, plans, quitting));
+                .spawn(move || watch_devices(audio, home, seen, missing, paused, plans, quitting));
             let _ = ready.send(());
             while !stopped.load(Ordering::Acquire) {
                 if let Ok(event) = events.recv_timeout(TICK) {
@@ -563,7 +716,9 @@ impl LinuxCapture {
                 recorder.turn();
             }
             // Mikrofon zuerst zu, dann den Rest einsortieren, der schon gelesen war
-            let rest = recorder.close(&events);
+            recorder.close();
+            // Kein `Plan` mehr: der öffnete das Mikrofon wieder. Kein `Ended`: das war Absicht, kein Ausfall.
+            let rest: Vec<_> = events.try_iter().filter(|e| !matches!(e, Event::Plan(_) | Event::Ended { .. })).collect();
             drop(quit);
             if let Ok(watcher) = watcher {
                 let _ = watcher.join();
@@ -573,7 +728,7 @@ impl LinuxCapture {
         };
         let thread = thread::Builder::new().name("tell-meeting-capture".into()).spawn(run).map_err(|e| e.to_string())?;
         opened.recv().map_err(|_| "Die Aufnahme ist beim Start abgestürzt.".to_string())?;
-        Ok(Self { stop, cancel, inbox, status, thread: Some(thread) })
+        Ok(Self { stop, cancel, inbox, status, live, thread: Some(thread) })
     }
 
     pub fn mark(&self, text: String) -> Result<(), String> {
@@ -583,14 +738,28 @@ impl LinuxCapture {
     pub fn write_note(&self, note_id: Option<String>, text: String, anchor_sec: f64) -> Result<(), String> {
         self.command(SessionCommand::Note(note_id, text, anchor_sec))
     }
+    /// Beide Programme sind beendet, wenn das zurückkommt; das Meeting bleibt offen.
+    pub fn pause(&self) -> Result<(), String> {
+        self.request(Event::Pause)
+    }
+    pub fn resume(&self) -> Result<(), String> {
+        self.command(SessionCommand::Resume)
+    }
     fn command(&self, command: SessionCommand) -> Result<(), String> {
+        self.request(|reply| Event::Command(command, reply))
+    }
+    fn request(&self, event: impl FnOnce(mpsc::SyncSender<Result<(), String>>) -> Event) -> Result<(), String> {
         let over = || "Aufnahme läuft nicht mehr".to_string();
         let (reply, result) = mpsc::sync_channel(1);
-        self.inbox.send(Event::Command(command, reply)).map_err(|_| over())?;
+        self.inbox.send(event(reply)).map_err(|_| over())?;
         result.recv().map_err(|_| over())?
     }
     pub fn status(&self) -> CaptureStatus {
         lock(&self.status).clone()
+    }
+    /// Mikrofon stumm, solange die Sitzung das nicht selbst meldet: Nach 2 s übernimmt ihre Spurwarnung und nennt die Dauer
+    pub fn newly_muted(&self) -> bool {
+        self.status().muted && self.live.view().tracks[0].health == TrackHealth::Ok
     }
     /// Geteilter Zustand, auch nach dem Ende lesbar
     pub fn status_handle(&self) -> Arc<Mutex<CaptureStatus>> {
@@ -601,8 +770,10 @@ impl LinuxCapture {
     /// ist das Mikrofon schon zu.
     pub fn stop(mut self, engine: impl FnOnce() -> Option<SharedEngine>) -> Result<(Meeting, Option<String>), String> {
         let warning = self.status().warning;
-        let session = self.end().ok_or("Die Aufnahme ist abgestürzt. Gesicherter Ton bleibt erhalten.")?;
-        let meeting = session.finish_with_warning(engine().as_ref(), warning.clone()).map_err(|e| e.to_string())?;
+        let mut session = self.end().ok_or("Die Aufnahme ist abgestürzt. Gesicherter Ton bleibt erhalten.")?;
+        session.close();
+        let meeting = session.finish_with_warning(engine().as_ref(), warning).map_err(|e| e.to_string())?;
+        let warning = meeting.capture_warning.clone();
         Ok((meeting, warning))
     }
 
@@ -613,13 +784,11 @@ impl LinuxCapture {
 }
 
 impl Recorder {
-    /// Beendet beide Programme und gibt zurück, was sie noch geliefert hatten
-    fn close(&mut self, events: &mpsc::Receiver<Event>) -> Vec<Event> {
+    /// Beendet beide Programme. Was sie noch geliefert hatten, wartet danach in der Schlange.
+    fn close(&mut self) {
         for track in self.lanes.iter_mut().filter_map(|l| l.track.as_mut()) {
             track.end();
         }
-        // Kein `Plan` mehr: der öffnete das Mikrofon wieder. Kein `Ended`: das war Absicht, kein Ausfall.
-        events.try_iter().filter(|e| matches!(e, Event::Pcm { .. } | Event::Command(..))).collect()
     }
 }
 
@@ -650,5 +819,28 @@ mod tests {
         assert_eq!(place(4800, 32_000, 1600, false), 30_400);
         // Neu geöffnetes Gerät schließt auch eine kleine Lücke
         assert_eq!(place(4800, 8000, 1600, true), 6400);
+    }
+
+    #[test]
+    fn only_digital_silence_counts_as_muted() {
+        let ms = |n: usize| n * SAMPLE_RATE as usize / 1000;
+        let level = |db: f64, n: usize| -> Vec<i16> {
+            let peak = 32_768. * 10f64.powf(db / 20.);
+            (0..n).map(|i| if i % 2 == 0 { peak as i16 } else { -peak as i16 }).collect()
+        };
+        let mut s = Silence::default();
+        s.observe(&vec![0; ms(1_199)]);
+        assert!(!s.muted(), "noch keine 1,2 s");
+        s.observe(&vec![0; ms(1)]);
+        assert!(s.muted());
+        s.observe(&level(-46., ms(20)));
+        assert!(!s.muted(), "Raumrauschen hebt es sofort auf");
+        s.observe(&level(-46., ms(60_000)));
+        assert!(!s.muted(), "Raumrauschen warnt nie");
+        // Ein großer Block, in dem nur kurz etwas zu hören ist
+        let mut block = vec![0; ms(2_000)];
+        block[ms(1_000)..ms(1_020)].copy_from_slice(&level(-46., ms(20)));
+        s.observe(&block);
+        assert!(!s.muted(), "nach dem Laut sind erst 0,98 s still");
     }
 }

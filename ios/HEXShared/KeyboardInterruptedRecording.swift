@@ -241,7 +241,7 @@ nonisolated struct KeyboardInterruptedRecording: Codable, Equatable, Sendable {
     }
 
     /// Every recording left, oldest first. Migrates legacy single/array entries into per-job keys once.
-    static func loadAll(defaults: UserDefaults? = UserDefaults(suiteName: KeyboardBridge.appGroup)) -> [Self] {
+    static func loadAll(defaults: UserDefaults? = TellAppGroup.sharedGroupDefaults) -> [Self] {
         guard let defaults else { return [] }
         migrateLegacyIfNeeded(defaults: defaults)
         var list: [Self] = []
@@ -256,12 +256,12 @@ nonisolated struct KeyboardInterruptedRecording: Codable, Equatable, Sendable {
     }
 
     /// The oldest recording left, if any.
-    static func load(defaults: UserDefaults? = UserDefaults(suiteName: KeyboardBridge.appGroup)) -> Self? {
+    static func load(defaults: UserDefaults? = TellAppGroup.sharedGroupDefaults) -> Self? {
         loadAll(defaults: defaults).first
     }
 
     /// Adds this recording to the queue, or updates only its own entry (never rewrites other jobs).
-    func save(defaults: UserDefaults? = UserDefaults(suiteName: KeyboardBridge.appGroup)) {
+    func save(defaults: UserDefaults? = TellAppGroup.sharedGroupDefaults) {
         guard let defaults else { return }
         if let data = try? JSONEncoder().encode(self) {
             defaults.set(data, forKey: Self.itemKey(for: jobID))
@@ -269,14 +269,14 @@ nonisolated struct KeyboardInterruptedRecording: Codable, Equatable, Sendable {
     }
 
     /// Forgets `jobID`'s entry and leaves its file and every other job's entry untouched.
-    static func forget(jobID: String, defaults: UserDefaults? = UserDefaults(suiteName: KeyboardBridge.appGroup)) {
+    static func forget(jobID: String, defaults: UserDefaults? = TellAppGroup.sharedGroupDefaults) {
         guard let defaults else { return }
         migrateLegacyIfNeeded(defaults: defaults)
         defaults.removeObject(forKey: itemKey(for: jobID))
     }
 
     /// Forgets `jobID`'s recording and deletes its file; every other job's is left alone.
-    static func clear(jobID: String, defaults: UserDefaults? = UserDefaults(suiteName: KeyboardBridge.appGroup)) {
+    static func clear(jobID: String, defaults: UserDefaults? = TellAppGroup.sharedGroupDefaults) {
         guard let defaults else { return }
         guard let record = loadItem(jobID: jobID, defaults: defaults) else { return }
         try? FileManager.default.removeItem(at: record.url)
@@ -288,7 +288,7 @@ nonisolated struct KeyboardInterruptedRecording: Codable, Equatable, Sendable {
         jobID: String,
         delivered: Bool = false,
         at now: TimeInterval = Date().timeIntervalSince1970,
-        defaults: UserDefaults? = UserDefaults(suiteName: KeyboardBridge.appGroup)
+        defaults: UserDefaults? = TellAppGroup.sharedGroupDefaults
     ) {
         guard let defaults, var record = loadItem(jobID: jobID, defaults: defaults) else { return }
         record.inProgress = false
@@ -305,7 +305,7 @@ nonisolated struct KeyboardInterruptedRecording: Codable, Equatable, Sendable {
     static func keepForTell(
         jobID: String,
         at now: TimeInterval = Date().timeIntervalSince1970,
-        defaults: UserDefaults? = UserDefaults(suiteName: KeyboardBridge.appGroup)
+        defaults: UserDefaults? = TellAppGroup.sharedGroupDefaults
     ) {
         guard let defaults, var record = loadItem(jobID: jobID, defaults: defaults) else { return }
         record.inProgress = false
@@ -319,7 +319,7 @@ nonisolated struct KeyboardInterruptedRecording: Codable, Equatable, Sendable {
     static func beginTry(
         jobID: String,
         at now: TimeInterval = Date().timeIntervalSince1970,
-        defaults: UserDefaults? = UserDefaults(suiteName: KeyboardBridge.appGroup)
+        defaults: UserDefaults? = TellAppGroup.sharedGroupDefaults
     ) {
         guard let defaults, var record = loadItem(jobID: jobID, defaults: defaults) else { return }
         if record.tryStartedAt != nil { record.attempts = record.triesSoFar }
@@ -331,7 +331,7 @@ nonisolated struct KeyboardInterruptedRecording: Codable, Equatable, Sendable {
     /// nothing about the recording, so it doesn't count.
     static func dropTry(
         jobID: String,
-        defaults: UserDefaults? = UserDefaults(suiteName: KeyboardBridge.appGroup)
+        defaults: UserDefaults? = TellAppGroup.sharedGroupDefaults
     ) {
         guard let defaults, var record = loadItem(jobID: jobID, defaults: defaults) else { return }
         record.tryStartedAt = nil
@@ -345,7 +345,7 @@ nonisolated struct KeyboardInterruptedRecording: Codable, Equatable, Sendable {
     static func nextDue(
         now: TimeInterval,
         excluding busy: Set<String>,
-        defaults: UserDefaults? = UserDefaults(suiteName: KeyboardBridge.appGroup)
+        defaults: UserDefaults? = TellAppGroup.sharedGroupDefaults
     ) -> Self? {
         for record in loadAll(defaults: defaults) where !busy.contains(record.jobID) {
             guard FileManager.default.fileExists(atPath: record.url.path) else {
@@ -363,58 +363,11 @@ nonisolated struct KeyboardInterruptedRecording: Codable, Equatable, Sendable {
     /// them into its recovery list, where the person retries or discards them.
     static func pausedForManualRecovery(
         now: TimeInterval,
-        defaults: UserDefaults? = UserDefaults(suiteName: KeyboardBridge.appGroup)
+        defaults: UserDefaults? = TellAppGroup.sharedGroupDefaults
     ) -> [Self] {
         loadAll(defaults: defaults).filter {
             $0.isAutoRetryPaused(at: now) && FileManager.default.fileExists(atPath: $0.url.path)
         }
-    }
-
-    // MARK: - Type as I speak's segments
-
-    /// A new segment of one capture (Type as I speak sent the words so far): its own job ID and
-    /// file, queued before its first audio like any recording.
-    static func beginSegment(
-        document: UUID?,
-        at now: TimeInterval = Date().timeIntervalSince1970,
-        defaults: UserDefaults? = UserDefaults(suiteName: KeyboardBridge.appGroup)
-    ) -> Self {
-        let jobID = UUID().uuidString
-        let record = Self(
-            jobID: jobID,
-            fileName: recordingURL(for: jobID).lastPathComponent,
-            document: document,
-            seconds: 0,
-            cutShort: true,
-            at: now,
-            inProgress: true
-        )
-        record.save(defaults: defaults)
-        return record
-    }
-
-    /// A sent segment is finished: its words already went into the field, so it stays queued as
-    /// delivered and a later try stores its text in Verlauf only. A segment with no audio goes.
-    static func finishSentSegment(
-        jobID: String,
-        fileName: String,
-        document: UUID?,
-        seconds: TimeInterval,
-        framesWritten: Int64,
-        at now: TimeInterval = Date().timeIntervalSince1970,
-        defaults: UserDefaults? = UserDefaults(suiteName: KeyboardBridge.appGroup)
-    ) {
-        guard framesWritten > 0 else {
-            clear(jobID: jobID, defaults: defaults)
-            return
-        }
-        var record = defaults.flatMap { loadItem(jobID: jobID, defaults: $0) }
-            ?? Self(jobID: jobID, fileName: fileName, document: document, seconds: seconds, cutShort: false, at: now)
-        record.seconds = seconds
-        record.cutShort = false
-        record.inProgress = false
-        record.delivered = true
-        record.save(defaults: defaults)
     }
 
     /// Stores a keyboard dictation's text in the App Group spool. With `delivered: true` the
@@ -430,7 +383,7 @@ nonisolated struct KeyboardInterruptedRecording: Codable, Equatable, Sendable {
         jobID: String,
         delivered: Bool,
         spool: TellDictationSpool = .shared,
-        defaults: UserDefaults? = UserDefaults(suiteName: KeyboardBridge.appGroup)
+        defaults: UserDefaults? = TellAppGroup.sharedGroupDefaults
     ) -> Bool {
         if spool.enqueue(entry) {
             if delivered {
@@ -463,7 +416,7 @@ nonisolated struct KeyboardInterruptedRecording: Codable, Equatable, Sendable {
     @discardableResult
     static func markDelivered(
         jobID: String,
-        defaults: UserDefaults? = UserDefaults(suiteName: KeyboardBridge.appGroup)
+        defaults: UserDefaults? = TellAppGroup.sharedGroupDefaults
     ) -> Bool {
         guard let defaults else { return false }
         guard var record = loadItem(jobID: jobID, defaults: defaults) else { return true }
@@ -483,7 +436,7 @@ nonisolated struct KeyboardInterruptedRecording: Codable, Equatable, Sendable {
     static func completeDelivery(
         of draft: KeyboardHeldDictation,
         spool: TellDictationSpool = .shared,
-        defaults: UserDefaults? = UserDefaults(suiteName: KeyboardBridge.appGroup)
+        defaults: UserDefaults? = TellAppGroup.sharedGroupDefaults
     ) {
         guard let recordingID = draft.recordingID else { return }
         let entry = historyEntry(

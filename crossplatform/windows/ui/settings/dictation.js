@@ -54,7 +54,7 @@ const appText = a => listText((a || []).map(x => onLinux() ? x.replace(/\.exe$/i
 const appHint = names => `z. B. ${names.map(n => onLinux() ? n : `${n}.exe`).join(", ")}`;
 [
   ["profiles", "Diktierprofile", ["Profil", "App", "Füllwörter", "Formatierung", "Chamäleon"]],
-  ["incognito", "Inkognito", ["Verlauf", "Privat", "Nicht speichern"]],
+  ["incognito", "Ohne Verlauf", ["Inkognito", "Privat", "Nicht speichern"]],
   ["self-correction", "Selbstkorrektur", ["nein", "ich meine", "Korrektur"]],
   ["chameleon", "Chamäleon", ["Format", "App", "Stil"]],
   ["excluded-apps", "Ausgeschlossene Apps", ["Passwort", "Sperre", "Privat"]],
@@ -97,7 +97,8 @@ function profileDialog(p) {
 }
 
 function dictationProfilesCard() {
-  const card = el("div", { class: "card profiles" }, el("div", { class: "skel", style: "height:44px" }));
+  const card = el("div", { class: "card profiles" }, el("div", { class: "skel" }));
+  let page = 0;
   const add = btnI("plus", "Profil anlegen", "sm profile-add", async () => { if (await profileDialog(null)) load(); });
   async function load() {
     let items;
@@ -113,7 +114,11 @@ function dictationProfilesCard() {
       r.dataset.profile = p.id;
       return r;
     });
-    card.replaceChildren(row("Standard", "Für alle anderen Apps, mit den Einstellungen oben."), ...rows, row("Eigenes Profil", "Name, Apps, Füllwörter und Formatierung.", add));
+    settingsPages(rows, 4, (visible, controls, index) => {
+      page = index;
+      card.replaceChildren(row("Standard", "Gilt für alle Apps ohne eigenes Profil.", ...controls),
+        ...visible, row("Eigenes Profil", "Name, Apps, Füllwörter und Formatierung.", add));
+    }, page);
   }
   load();
   return card;
@@ -121,6 +126,9 @@ function dictationProfilesCard() {
 
 function dictationPrivacyCard() {
   const c = S.config || {};
+  const styleSel = selectEl(STYLES.some(x => x[0] === c.style) ? STYLES : [...STYLES, [c.style, c.style]], c.style || "auto", "Nachbearbeitung", async v => {
+    if (!await saveConfig({ style: v })) styleSel.value = S.config.style || "auto";
+  });
   const sw = (key, label) => switchEl(c[key] === true, async (v, b) => {
     if (!await saveConfig({ [key]: v })) b.setAttribute("aria-checked", String(!v));
   }, label);
@@ -128,17 +136,24 @@ function dictationPrivacyCard() {
   const saveExcluded = btnI(null, "Sichern", "sm", () => saveConfig({ excludedApps: excluded.value.trim() }));
   excluded.addEventListener("keydown", e => { if (e.key === "Enter") saveExcluded.click(); });
   return el("div", { class: "card dict-privacy" },
-    row("Inkognito", "Diktate landen nicht im Verlauf, Tell lernt nichts daraus.", sw("incognito", "Inkognito")),
+    row("Ohne Verlauf", "Diktate landen nicht im Verlauf, Tell lernt nichts daraus.", sw("incognito", "Ohne Verlauf")),
+    row("Nachbearbeitung", "„Automatisch“ entfernt auch Füllwörter.", styleSel),
     row("Selbstkorrektur", "„Um drei, nein vier“ wird zu „Um vier“.", sw("selfCorrection", "Selbstkorrektur")),
     row("Chamäleon", "Formatiert passend zur App: Chat, E-Mail, Code, Terminal.", sw("chameleon", "Chamäleon")),
     row("Ausgeschlossene Apps", "Hier diktiert Tell nie und liest nichts mit. Mehrere mit Komma trennen.", excluded, saveExcluded));
 }
 
-{
-  const dictationBase = tabDictation;
-  tabDictation = function (mics) {
-    const base = dictationBase(mics);
-    return [...base, el("div", { class: "sect" }, "Diktierprofile"), dictationProfilesCard(),
-      el("div", { class: "sect" }, "Privatsphäre beim Diktieren"), dictationPrivacyCard()];
-  };
+function tabDictation(mics, reveal) {
+  const page = reveal?.id === "profiles" ? "profiles"
+    : ["incognito", "style", "self-correction", "chameleon", "excluded-apps"].includes(reveal?.id) ? "text" : "input";
+  const body = el("div");
+  function show(id) {
+    stopPagePolls();
+    if (id === "profiles") body.replaceChildren(el("div", { class: "sect" }, "Diktierprofile"), dictationProfilesCard());
+    else if (id === "text") body.replaceChildren(dictationPrivacyCard());
+    else body.replaceChildren(...dictationInput(mics));
+  }
+  const pages = seg([["input", "Eingabe"], ["text", "Text & Datenschutz"], ["profiles", "Profile"]], page, show, "Diktieren", "tabs sm dict-pages");
+  show(page);
+  return [pages, body];
 }

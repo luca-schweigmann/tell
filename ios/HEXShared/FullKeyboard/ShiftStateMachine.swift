@@ -12,7 +12,7 @@ nonisolated enum ShiftState: Equatable, Sendable {
 /// Shift as a pure state machine. Shift changes on touch-down so a left-thumb chord
 /// (shift down, letter down) types a capital; a quick double tap locks.
 nonisolated struct ShiftStateMachine: Equatable, Sendable {
-    static let doubleTapWindow: TimeInterval = 0.3
+    static let doubleTapWindow: TimeInterval = 0.35
 
     private(set) var state: ShiftState = .off
     private(set) var isHeld = false
@@ -81,15 +81,6 @@ nonisolated struct ShiftStateMachine: Equatable, Sendable {
         lastTapDown = nil
     }
 
-    /// Call after a key in a layout without capitals (Hangul) commits: shift is one key's,
-    /// and a lock lifts with it.
-    mutating func didTypeOneShot() {
-        didType()
-        if state == .locked {
-            state = .off
-        }
-    }
-
     /// Auto-capitalization after an edit or a field change. Leaves caps lock, a held shift and a
     /// shift you turned on yourself alone.
     mutating func refreshAutoCapitalization(_ shouldCapitalize: Bool) {
@@ -127,7 +118,8 @@ nonisolated enum AutoCapitalization {
     }
 
     private static let sentenceEnders: Set<Character> = [".", "!", "?"]
-    private static let closers: Set<Character> = ["\"", "'", ")", "]", "\u{201D}", "\u{2019}"]
+    /// Closing marks a sentence can end behind. The double-space period fires after these too.
+    static let closers: Set<Character> = ["\"", "'", ")", "]", "\u{201D}", "\u{2019}"]
 
     /// Whether the next letter should be a capital. `before` is the text before the cursor,
     /// which web views sometimes report as `nil` even when the field has text: only the
@@ -162,12 +154,13 @@ nonisolated enum AutoCapitalization {
     }
 }
 
-/// Two spaces in a row after a word become ". ".
+/// Two spaces in a row after a word or a closing mark become ". ".
 nonisolated enum DoubleSpacePeriod {
     static let window: TimeInterval = 0.35
 
     /// `lastSpaceAt` is when this keyboard typed the space now before the cursor (nil if
-    /// anything else happened since). Requires a letter or digit right before that space.
+    /// anything else happened since). Requires a letter, digit or closing mark right before
+    /// that space; German closes a quotation with \u{201C}, which English opens one with.
     static func shouldReplace(
         before: String?,
         lastSpaceAt: TimeInterval?,
@@ -180,6 +173,7 @@ nonisolated enum DoubleSpacePeriod {
         guard before.last == " " else { return false }
         guard let previous = before.dropLast().last else { return false }
         return previous.isLetter || previous.isNumber
+            || AutoCapitalization.closers.contains(previous) || previous == "\u{201C}"
     }
 }
 

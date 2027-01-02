@@ -23,11 +23,6 @@ struct TellMeetingsView: View {
         NavigationStack {
             ScrollView(.vertical) {
                 LazyVStack(alignment: .leading, spacing: 16) {
-                    // First visit: what a meeting does, right above the card's „Start“.
-                    if companion.meetings.isEmpty && !meetingRecorder.isMeetingActive {
-                        TellMeetingsIntro()
-                    }
-
                     TellMeetingCaptureCard(
                         dictation: dictation,
                         recorder: meetingRecorder,
@@ -250,7 +245,7 @@ private struct TellMeetingCaptureCard: View {
     private var calendarRow: some View {
         if let event = calendar.suggestion {
             let isApplied = recorder.prefill?.id == event.id
-            HStack(spacing: 8) {
+            rowLayout {
                 Image(systemName: "calendar")
                     .font(.caption.weight(.medium))
                     .foregroundStyle(HexTheme.textMuted)
@@ -259,11 +254,11 @@ private struct TellMeetingCaptureCard: View {
                         .font(.footnote.weight(.semibold))
                         .foregroundStyle(HexTheme.textBase)
                     Text(([event.start.formatted(date: .omitted, time: .shortened), TellMeetingPeople.summary(event.people)].compactMap { $0 }).joined(separator: ", "))
-                        .font(.footnote)
+                        .font(.footnote.monospacedDigit())
                         .foregroundStyle(HexTheme.textMuted)
                 }
-                .lineLimit(1)
-                Spacer(minLength: 4)
+                .lineLimit(typeSize.isAccessibilitySize ? nil : 1)
+                if !typeSize.isAccessibilitySize { Spacer(minLength: 4) }
                 calendarButton(isApplied ? String(localized: "Applied") : String(localized: "Use")) {
                     recorder.prefill = isApplied ? nil : event
                 }
@@ -334,13 +329,28 @@ private struct TellMeetingCaptureCard: View {
             : String(localized: "Syncs encrypted with your paired devices.")
     }
 
+    private var retentionHours: Int {
+        let profile: MeetingPrivacyProfile = recorder.isLocalOnly && recorder.localLabel.lowercased().contains("point") ? .point : .kunde
+        return Int(profile.capabilities.audioRetention / 3600)
+    }
+
     private var idleCaptureContent: some View {
         VStack(alignment: .leading, spacing: 12) {
             rowLayout {
-                Text("Record meeting")
-                    .font(.body.weight(.semibold))
-                    .foregroundStyle(HexTheme.textBase)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                if recorder.isLocalOnly {
+                    TextField("Name", text: $recorder.localLabel)
+                        .font(.body.weight(.medium))
+                        .foregroundStyle(HexTheme.textBase)
+                        .submitLabel(.done)
+                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                        .accessibilityLabel("Name of the local meeting")
+                        .accessibilityIdentifier("meeting-local-label")
+                } else {
+                    Text(recorder.prefill?.title ?? String(localized: "Record meeting"))
+                        .font(.body.weight(.medium))
+                        .foregroundStyle(HexTheme.textBase)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
 
                 Button {
                     _ = recorder.startMeeting()
@@ -370,31 +380,16 @@ private struct TellMeetingCaptureCard: View {
                 }
                 .pickerStyle(.segmented)
 
-                // The local meeting's name (`localLabel`, e.g. a customer). A labelled field of its own,
-                // so it never reads as a third, disabled segment.
-                if recorder.isLocalOnly {
-                    HStack(spacing: 10) {
-                        Text("Name")
-                            .font(.subheadline)
-                            .foregroundStyle(HexTheme.textMuted)
-                            .accessibilityHidden(true)
-                        TextField("Customer", text: $recorder.localLabel)
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(HexTheme.textBase)
-                            .submitLabel(.done)
-                            .accessibilityLabel("Name of the local meeting")
-                    }
-                    .padding(.horizontal, 12)
-                    .frame(minHeight: 44)
-                    .background(HexTheme.surfaceSubtle, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    .accessibilityIdentifier("meeting-local-label")
-                }
                 Text(privacyExplanation)
                     .font(.footnote)
                     .foregroundStyle(HexTheme.textMuted)
                     .fixedSize(horizontal: false, vertical: true)
                     .contentTransition(.opacity)
                     .accessibilityIdentifier("meeting-privacy-explanation")
+                Text("After a complete transcript is saved, Tell deletes the audio when you reopen the app after \(retentionHours) hours. Recordings with unresolved errors stay on this iPhone for recovery.")
+                    .font(.footnote)
+                    .foregroundStyle(HexTheme.textMuted)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
             if recorder.isLocalOnly {
@@ -404,7 +399,7 @@ private struct TellMeetingCaptureCard: View {
                     action: copiedNotice ? String(localized: "Copied") : String(localized: "Copy notice"),
                     identifier: "meeting-copy-201-notice"
                 ) {
-                    UIPasteboard.general.string = ConsentNotice.chatText(mode: .consentAudio, profile: .point)
+                    UIPasteboard.general.string = "Ich würde das Gespräch gern mit diesem iPhone aufnehmen und mitschreiben. Alles bleibt lokal. Nach vollständiger Transkription löscht Tell die Aufnahme nach \(retentionHours) Stunden beim nächsten Öffnen. Bei Aufnahmefehlern bleibt sie zur Wiederherstellung auf diesem iPhone. Ist das für dich in Ordnung?"
                     copiedNotice = true
                     Task {
                         try? await Task.sleep(for: .seconds(1.5))
@@ -412,8 +407,6 @@ private struct TellMeetingCaptureCard: View {
                     }
                 }
             }
-
-            SettingsDivider(leading: 0)
 
             // Move 37 visible Warm-Buffer state (`D-009`): strictly RAM-only until Meeting is tapped.
             // Meetings start "from now" by default. Keeping the minute before is a separate,
@@ -431,7 +424,7 @@ private struct TellMeetingCaptureCard: View {
                             .fixedSize(horizontal: false, vertical: true)
                     }
                 }
-                .tint(HexTheme.warmMic)
+                .tint(nil)
                 .disabled(recorder.bufferedPreRollSeconds == 0)
                 .frame(minHeight: 44)
                 .accessibilityIdentifier("meeting-preroll-toggle")
@@ -471,7 +464,7 @@ private struct TellMeetingCaptureCard: View {
                 TellMarkView(
                     size: 12,
                     color: HexTheme.textBase,
-                    coreColor: recorder.isInterrupted ? Color.orange : HexTheme.warmMic
+                    coreColor: recorder.isPaused ? nil : recorder.isInterrupted ? Color.orange : HexTheme.warmMic
                 )
 
                 Text(HexTheme.formatClock(recorder.elapsedSeconds))
@@ -515,61 +508,93 @@ private struct TellMeetingCaptureCard: View {
             }
 
             HStack(spacing: 6) {
-                Text(recorder.isInterrupted ? String(localized: "Recording paused") : String(localized: "Recording in progress"))
+                Text(captureStatus)
                     .font(.footnote.weight(.medium))
                     .foregroundStyle(recorder.isInterrupted ? HexTheme.danger : HexTheme.textMuted)
 
-                if !recorder.markers.isEmpty {
-                    Text(String(format: String(localized: "· %lld Marker"), Int64(recorder.markers.count)))
+                if recorder.markers.highlightCount > 0 {
+                    Text(String(format: String(localized: "· %lld Marker"), Int64(recorder.markers.highlightCount)))
                         .font(.footnote.monospacedDigit())
                         .foregroundStyle(HexTheme.textMuted)
                 }
             }
 
-            HStack(spacing: 8) {
-                Button {
-                    _ = recorder.addMarker()
-                } label: {
-                    Label("Marker", systemImage: "bookmark.fill")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(HexTheme.textBase)
-                        .frame(maxWidth: .infinity, minHeight: 44)
-                        .background(HexTheme.surfaceMuted, in: Capsule())
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .contentShape(Rectangle())
-                .accessibilityIdentifier("meeting-marker")
+            captureActions
+        }
+    }
 
-                if recorder.isInterrupted {
-                    Button {
-                        _ = recorder.resumeAfterInterruption()
-                    } label: {
-                        Label("Continue", systemImage: "play.fill")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(HexTheme.textContrast)
-                            .frame(maxWidth: .infinity, minHeight: 44)
-                            .background(HexTheme.bgContrast, in: Capsule())
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .contentShape(Rectangle())
-                }
+    private var captureStatus: String {
+        if recorder.isPaused { return String(localized: "Paused") }
+        return recorder.isInterrupted ? String(localized: "Recording paused") : String(localized: "Recording in progress")
+    }
 
-                Button {
-                    Task { await recorder.stopMeeting() }
-                } label: {
-                    Text("Stop")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.white)
-                        .frame(maxWidth: .infinity, minHeight: 44)
-                        .background(HexTheme.signalVermilionFill, in: Capsule())
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .contentShape(Rectangle())
-                .accessibilityIdentifier("meeting-stop")
+    @ViewBuilder
+    private var captureActions: some View {
+        let layout = typeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(spacing: 8)) : AnyLayout(HStackLayout(spacing: 8))
+        let buttons = layout {
+            if recorder.isRecording {
+                CaptureButton(title: String(localized: "Marker"), symbol: "bookmark.fill") { recorder.addMarker() }
+                    .accessibilityIdentifier("meeting-marker-button")
+                CaptureButton(title: String(localized: "Pause"), symbol: "pause.fill") { recorder.pauseMeeting() }
+                    .accessibilityIdentifier("meeting-pause-button")
+            } else {
+                CaptureButton(
+                    title: recorder.isPaused ? String(localized: "Resume") : String(localized: "Continue"),
+                    symbol: "play.fill",
+                    fill: HexTheme.bgContrast,
+                    text: HexTheme.textContrast
+                ) { recorder.resumeMeeting() }
+                    .accessibilityIdentifier("meeting-resume-button")
             }
+
+            // Signal Vermilion belongs to the running recording.
+            CaptureButton(
+                title: String(localized: "Stop"),
+                fill: recorder.isRecording ? HexTheme.signalVermilionFill : nil,
+                text: recorder.isRecording ? .white : HexTheme.textBase
+            ) { Task { await recorder.stopMeeting() } }
+                .accessibilityIdentifier("meeting-stop-button")
+        }
+        if #available(iOS 26, *) {
+            GlassEffectContainer(spacing: 8) { buttons }
+        } else {
+            buttons
+        }
+    }
+}
+
+/// A control of the running meeting in native Liquid Glass, filled only for the action that matters now.
+private struct CaptureButton: View {
+    let title: String
+    var symbol: String?
+    var fill: Color?
+    var text = HexTheme.textBase
+    let action: () -> Void
+
+    var body: some View {
+        let button = Button(action: action) {
+            HStack(spacing: 6) {
+                if let symbol { Image(systemName: symbol).accessibilityHidden(true) }
+                Text(title)
+            }
+            .font(.subheadline.weight(.semibold))
+            .lineLimit(1)
+            .minimumScaleFactor(0.8)
+            .foregroundStyle(text)
+            .frame(maxWidth: .infinity, minHeight: 32)
+        }
+        .buttonBorderShape(.capsule)
+        if #available(iOS 26, *) {
+            if let fill {
+                button.buttonStyle(.glassProminent).tint(fill)
+            } else {
+                button.buttonStyle(.glass)
+            }
+        } else if let fill {
+            button.buttonStyle(.borderedProminent).tint(fill)
+        } else {
+            button.buttonStyle(.bordered)
         }
     }
 }
@@ -633,12 +658,13 @@ struct TellMeetingRow: View {
             HStack(spacing: 6) {
                 TellPrivacyBadge(meeting: meeting)
                     .fixedSize()
+                let markers = meeting.markers.highlightCount
                 let meta = [
                     meeting.start.formatted(date: .omitted, time: .shortened),
-                    meeting.markers.isEmpty ? nil : (
-                        meeting.markers.count == 1
+                    markers == 0 ? nil : (
+                        markers == 1
                             ? String(localized: "1 marker")
-                            : String(format: String(localized: "%lld markers"), Int64(meeting.markers.count))
+                            : String(format: String(localized: "%lld markers"), Int64(markers))
                     ),
                     meeting.subtitle.isEmpty ? nil : meeting.subtitle,
                 ]
@@ -714,6 +740,7 @@ struct TellMeetingDetailView: View {
     @State private var confirmsDelete = false
     @State private var deleteFailed = false
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     init(meeting: TellMeeting, companion: TellCompanionStore, focusTurnID: String? = nil) {
         self.meeting = meeting
@@ -835,7 +862,7 @@ struct TellMeetingDetailView: View {
             // Let the transcript rows lay out before scrolling to the matched turn.
             try? await Task.sleep(for: .milliseconds(80))
             guard !Task.isCancelled else { return }
-            withAnimation(.easeInOut(duration: 0.25)) {
+            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.25)) {
                 proxy.scrollTo(highlightedTurnID, anchor: .center)
             }
         }
@@ -1052,9 +1079,9 @@ struct TellMeetingDetailView: View {
                             highlightedTurnID = target
                         } label: {
                         HStack(spacing: 10) {
-                            Image(systemName: markerIcon(for: marker.kind))
+                            Image(systemName: markerIcon(for: marker))
                                 .font(.caption.weight(.semibold))
-                                .foregroundStyle(marker.kind == .interrupted ? HexTheme.danger : HexTheme.textMuted)
+                                .foregroundStyle(marker.timelineMarker.kind == .gap ? HexTheme.danger : HexTheme.textMuted)
                                 .frame(width: 18)
                             Text(marker.formattedTimestamp)
                                 .font(.footnote.weight(.semibold).monospacedDigit())
@@ -1112,20 +1139,37 @@ struct TellMeetingDetailView: View {
         }
     }
 
-    private func markerIcon(for kind: TellMeetingMarker.Kind) -> String {
-        switch kind {
+    private func markerIcon(for marker: TellMeetingMarker) -> String {
+        switch marker.kind {
         case .highlight: "bookmark.fill"
-        case .interrupted: "phone.down.fill"
+        case .interrupted: marker.timelineMarker.isPause ? "pause.fill" : "phone.down.fill"
         case .resumed: "play.fill"
         }
+    }
+
+    /// What follows a pause reads as a new part of the same meeting.
+    private func pauseRow(_ pause: String) -> some View {
+        Label {
+            Text("Paused") + Text(verbatim: " \(pause)")
+        } icon: {
+            Image(systemName: "pause.fill")
+        }
+        .font(.caption.monospacedDigit())
+        .foregroundStyle(HexTheme.textMuted)
+        .padding(.horizontal, 16)
+        .padding(.top, 12)
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("meeting-pause-row")
     }
 
     private var transcriptContent: some View {
         SettingsCard {
             LazyVStack(alignment: .leading, spacing: 0) {
                 let firstID = current.transcript.first?.id
+                let pauses = current.pausesBeforeTurns
                 ForEach(current.transcript) { turn in
                     if turn.id != firstID { SettingsDivider() }
+                    if let pause = pauses[turn.id] { pauseRow(pause) }
                     let focused = turn.id == highlightedTurnID
                     VStack(alignment: .leading, spacing: 4) {
                         HStack {

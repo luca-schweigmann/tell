@@ -21,8 +21,6 @@ final class NeuralEncoder {
 
     private let lock = NSLock()
     private var models: [Int: MLModel] = [:]
-    private var failure: Error?
-    private let loading = DispatchGroup()
 
     init(folder: URL) throws {
         // Tell: Core ML function selection needs macOS 15, the app still builds for macOS 14 (Tell never uses this path).
@@ -33,9 +31,7 @@ final class NeuralEncoder {
         guard FileManager.default.fileExists(atPath: url.path) else {
             throw EngineError.badModel("no encoder.mlmodelc in \(folder.path): run tools/export_coreml.py")
         }
-        loading.enter()
         Thread.detachNewThread { [self] in
-            defer { loading.leave() }
             // First-time Neural Engine compiles don't overlap, so the first function comes alone; warm loads of the rest
             // do overlap (~1.7 s for all seven at once instead of ~4 s one after another).
             load(url, [NeuralEncoder.first])
@@ -61,16 +57,8 @@ final class NeuralEncoder {
                 p[0] = Float(bucket); p[1] = Float(bucket / 2); p[2] = Float(bucket / 4); p[3] = Float(bucket / 8)
                 _ = try m.prediction(from: MLDictionaryFeatureProvider(dictionary: ["mel": mel, "stats": stats, "lens": lens]))
                 lock.withLock { models[bucket] = m }
-            } catch {
-                lock.withLock { failure = failure ?? error }
-            }
+            } catch {}  // `ready` stays false, so clips keep running on the GPU encoder
         }
-    }
-
-    /// Waits until every function has loaded; throws the first load error.
-    func wait() throws {
-        loading.wait()
-        if let failure = lock.withLock({ failure }) { throw failure }
     }
 
     /// True once every function has loaded.

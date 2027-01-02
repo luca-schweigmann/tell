@@ -24,9 +24,11 @@ final class MeetingVideoSession: @unchecked Sendable {
     private var latest: CVPixelBuffer?
     private var lastFrameTime: Double = -1
     private var timer: DispatchSourceTimer?
+    private var sealed = false
     private var finished = false
 
     var framesWritten: Int { queue.sync { writer.videoFrames } }
+    var isStopped: Bool { queue.sync { sealed || finished } }
     var hardwareEncoder: Bool { writer.hardwareRequired }
 
     init(url: URL, withAudio: Bool) throws {
@@ -42,24 +44,34 @@ final class MeetingVideoSession: @unchecked Sendable {
         startTicker()
     }
 
-    var isStarted: Bool { queue.sync { origin != nil } }
-
     func screen(_ buffer: CVPixelBuffer) {
         let box = UncheckedSendableBox(buffer)
-        queue.async { self.latest = box.value }
+        queue.async {
+            guard !self.sealed, !self.finished else { return }
+            self.latest = box.value
+        }
     }
 
     /// 48 kHz, Stereo, Float32 interleaved; `host` = Host-Zeit des ersten Samples
     func audio(_ source: ClipAudioMixer.Source, samples: [Float], host: Double) {
         queue.async {
-            guard !self.finished, let origin = self.origin else { return }
+            guard !self.sealed, !self.finished, let origin = self.origin else { return }
             self.mixer.push(source, samples: samples, at: host - origin)
+        }
+    }
+
+    /// Sperrt Bild und Ton sofort an der Pausengrenze, bevor `source.stop()` zurückkehrt.
+    /// Bereits geschriebene Bilder bleiben erhalten und werden danach mit `finish()` abgeschlossen.
+    func stopReceiving() {
+        queue.sync {
+            timer?.cancel(); timer = nil
+            sealed = true
         }
     }
 
     private func startTicker() {
         queue.sync {
-            guard timer == nil else { return }
+            guard timer == nil, !sealed, !finished else { return }
             let t = DispatchSource.makeTimerSource(flags: .strict, queue: queue)
             t.schedule(deadline: .now(), repeating: 1 / Double(MeetingVideo.fps), leeway: .milliseconds(2))
             t.setEventHandler { [weak self] in self?.renderTick(host: ClipRecordingSession.hostNow()) }
@@ -72,7 +84,7 @@ final class MeetingVideoSession: @unchecked Sendable {
     func tick(host: Double) { queue.sync { renderTick(host: host) } }
 
     private func renderTick(host: Double) {
-        guard !finished, let origin, let index = gate.admit(host - origin), let screen = latest else { return }
+        guard !sealed, !finished, let origin, let index = gate.admit(host - origin), let screen = latest else { return }
         let ft = gate.time(ofFrame: index)
         pump(upTo: host - origin, flush: false)
         if let out = writer.makePixelBuffer() {
@@ -93,6 +105,7 @@ final class MeetingVideoSession: @unchecked Sendable {
     func finish() async throws -> Result {
         let end: Double = queue.sync {
             timer?.cancel(); timer = nil
+            sealed = true
             finished = true
             let end = max(0, lastFrameTime + 1 / Double(MeetingVideo.fps))
             if writer.videoFrames > 0 { pump(upTo: end, flush: true) }
@@ -102,8 +115,10 @@ final class MeetingVideoSession: @unchecked Sendable {
         return queue.sync { Result(duration: end, frames: writer.videoFrames, dropped: writer.droppedVideoFrames + gate.dropped) }
     }
 
+    /// Mehrfach erlaubt. Nur der erste Abbruch löscht die Datei, am selben Ort kann danach schon die nächste liegen.
     func cancel() {
         queue.sync {
+            guard !finished else { return }
             timer?.cancel(); timer = nil
             finished = true
             writer.cancel()
@@ -234,6 +249,7 @@ final class ScreenCaptureWindowSource: MeetingVideoFrameSource {
         sink.onStop = onStop
         let s = SCStream(filter: SCContentFilter(desktopIndependentWindow: w), configuration: config, delegate: sink)
         try s.addStreamOutput(sink, type: .screen, sampleHandlerQueue: screenQueue)
+        try Task.checkCancellation()
         try await s.startCapture()
         stream = s
         self.sink = sink
@@ -257,7 +273,8 @@ final class MeetingVideoRecorder {
     let tapSystem: MeetingVideoAudioTap
     private let session: MeetingVideoSession
     private let source: any MeetingVideoFrameSource
-    private var stopReason: String?
+    private(set) var stopReason: String?
+    private var stopped = false
     /// Quelle beendet die Aufnahme von außen (Fenster zu, macOS stoppt): Grund, Main-Actor
     var onInterrupted: (@MainActor (String) -> Void)?
 
@@ -275,16 +292,41 @@ final class MeetingVideoRecorder {
         session = try MeetingVideoSession(url: directory.appendingPathComponent(MeetingVideo.partialFileName), withAudio: true)
     }
 
+    /// Läuft danach, oder wirft und lässt nichts zurück. Ein Abbruch beendet das Schreiben sofort, auch wenn die Quelle noch
+    /// startet und schon Bilder liefert. Die Ton-Zweige gehören dann vielleicht schon dem nächsten Video.
     func start() async throws {
-        try await source.start(session: session) { [weak self] reason in
-            Task { @MainActor in self?.stopReason = reason; self?.onInterrupted?(reason) }
+        try await withTaskCancellationHandler {
+            try await source.start(session: session) { [weak self, session] reason in
+                guard !session.isStopped else { return }
+                Task { @MainActor in
+                    guard let self, !self.stopped, !session.isStopped else { return }
+                    self.stopReason = reason
+                    self.onInterrupted?(reason)
+                }
+            }
+        } onCancel: { [session] in
+            session.cancel()
         }
-        tapMic.attach(session); tapSystem.attach(session)
+        if Task.isCancelled {
+            stopped = true
+            await source.stop()
+            throw CancellationError()
+        }
+        if !stopped {
+            tapMic.attach(session); tapSystem.attach(session)
+        }
+    }
+
+    /// Sperrt Bild- und Tonaufnahme synchron an der Pausengrenze, bevor `source.stop()` zurückkehrt.
+    func stopReceiving() {
+        stopped = true
+        tapMic.attach(nil); tapSystem.attach(nil)
+        session.stopReceiving()
     }
 
     /// Sauber abschließen: Datei zu, Index vorn, Umbenennen in `video.mp4`. Wirft ohne Bild (nichts bleibt liegen).
     func finish() async throws -> Finished {
-        tapMic.attach(nil); tapSystem.attach(nil)
+        stopReceiving()
         await source.stop()
         let r: MeetingVideoSession.Result
         do { r = try await session.finish() } catch {
@@ -298,8 +340,9 @@ final class MeetingVideoRecorder {
     }
 
     func cancel() async {
+        stopped = true
         tapMic.attach(nil); tapSystem.attach(nil)
-        await source.stop()
         session.cancel()
+        await source.stop()
     }
 }

@@ -116,7 +116,7 @@ enum TellCLI {
     }
 
     @MainActor
-    static func transcribe(_ args: [String], env: Env) async -> Int32 {
+    static func transcribe(_ args: [String], env: Env, recognize: FileTranscription.Recognize = FileTranscription.local) async -> Int32 {
         do {
             let p = try parse(args)
             guard p.words.count == 2, p.words.first == "transcribe",
@@ -133,16 +133,23 @@ enum TellCLI {
             let config = CohereConfig.current(env.defaults)
             await LocalSTT.shared.configure(engine: { config })
             let result = try await FileTranscription.run(URL(fileURLWithPath: p.words[1]), profile: profile,
-                incognito: { env.defaults.bool(forKey: "incognitoMode") })
+                languages: config.languages, incognito: { env.defaults.bool(forKey: "incognitoMode") }, recognize: recognize)
             env.stdout(p.json ? jsonString(["ok": true, "id": result.id, "text": result.text, "source": result.source])
                               : result.text)
             env.notify(["history"])
             return 0
         } catch {
+            var unsaved: String?
+            if case FileTranscription.Failure.history(let text) = error { unsaved = text }
             let failure = error as? Failure ?? Failure(code: "transcription", message: error.localizedDescription, exit: 1)
             if args.contains("--json") {
-                env.stdout(jsonString(["ok": false, "error": ["code": failure.code, "message": failure.message]]))
-            } else { env.stderr("tell: \(failure.message)") }
+                var reply: [String: Any] = ["ok": false, "error": ["code": failure.code, "message": failure.message]]
+                reply["text"] = unsaved
+                env.stdout(jsonString(reply))
+            } else {
+                if let unsaved { env.stdout(unsaved) }
+                env.stderr("tell: \(failure.message)")
+            }
             return failure.exit
         }
     }
@@ -290,7 +297,7 @@ enum TellCLI {
         let modelName = model["name"] as? String
         lines.append("Sprachmodell: \(modelName ?? String("fehlt"))\((model["loaded"] as? Bool) == true ? ", geladen" : "")")
         lines.append("Erkennung: \(asr["engine"] as? String ?? "nicht bereit")\((asr["source"] as? String) == "app" ? "" : " (erwartet)")"
-                     + ((asr["engine"] as? String)?.hasPrefix("cohere-") == true ? ", \(settings.cohereMode.rawValue), Sprache \(settings.cohereLanguage.rawValue)" : ""))
+                     + ((asr["engine"] as? String)?.hasPrefix("cohere-") == true ? ", \(settings.cohereMode.rawValue), Sprache \(settings.languages.stored)" : ""))
         let active = mic["active"] as? [String: Any]
         lines.append("Mikrofon: \(active?["name"] as? String ?? "keins") (\(active?["transport"] as? String ?? "?")), Auswahl \(mic["selection"] as? String ?? "auto")"
                      + ((mic["avoidedBluetooth"] as? Bool) == true ? ", Bluetooth gemieden" : ""))
@@ -351,7 +358,7 @@ enum TellCLI {
         return ["engine": nul(engine), "expected": expected, "ready": nul(live?.modelLoaded),
                 "source": reported != nil || live?.modelLoaded == false ? "app" : "expected",
                 "selected": kebab(settings.asrEngine.rawValue), "mode": settings.cohereMode.rawValue,
-                "language": settings.cohereLanguage.rawValue,
+                "language": settings.languages.stored,
                 "cohereModels": ["metal": paths.metalComplete, "coreml": paths.coreMLComplete]]
     }
 
@@ -489,18 +496,18 @@ enum TellCLI {
     // MARK: config
 
     struct ConfigKey {
-        enum Kind { case bool, int(ClosedRange<Int>), choice([String]) }
+        enum Kind { case bool, int(ClosedRange<Int>), choice([String]), list([String]) }
         var name: String
         var kind: Kind
         var summary: String
         var get: (Settings) -> Any
-        /// Wert ist schon geprüft (Bool, Int oder einer der `choice`-Werte)
+        /// Wert ist schon geprüft (Bool, Int, einer der `choice`-Werte oder mehrere aus `list` mit Komma)
         var set: (Settings, Any) -> Void
         /// auch speichern, wenn der Wert schon gilt (Standard hängt von der Umgebung ab, die Wahl soll bleiben)
         var persistAlways = false
 
         var typeName: String {
-            switch kind { case .bool: return "bool"; case .int: return "int"; case .choice: return "enum" }
+            switch kind { case .bool: return "bool"; case .int: return "int"; case .choice: return "enum"; case .list: return "list" }
         }
     }
 
@@ -551,7 +558,9 @@ enum TellCLI {
             choiceKey("model-polish", "Wer den Text poliert", \.polishEngine),
             persisting(choiceKey("asr-engine", "Wer erkennt (Cohere fällt ohne Modell auf Parakeet zurück)", \.asrEngine)),
             choiceKey("cohere-mode", "Cohere: bereinigt oder wörtlich", \.cohereMode),
-            choiceKey("cohere-language", "Cohere: Sprache, auto erkennt sie selbst", \.cohereLanguage),
+            ConfigKey(name: "cohere-language", kind: .list(CohereLanguage.allCases.map(\.rawValue)),
+                      summary: "Diktiersprachen: auto, eine (de) oder mehrere (de,en)",
+                      get: { $0.languages.stored }, set: { s, v in s.languages = LanguageSelection(v as? String) }),
             boolKey("expressive-voice", "Energie und Dehnung aus der Stimme übernehmen", \.expressiveVoice),
             boolKey("vocabulary-boost", "Fachbegriffe genauer erkennen", \.vocabularyBoost),
             boolKey("incognito", "Kein Verlauf, keine Audio-Dateien", \.incognitoMode),
@@ -597,6 +606,13 @@ enum TellCLI {
                 throw Failure(code: "invalid_value", message: "\(key.name) erwartet \(values.joined(separator: " | ")), nicht \(raw).")
             }
             return v
+        case .list(let values):
+            // `auto` steht allein, wie in tell-core-rs
+            let items = raw.lowercased().split(separator: ",", omittingEmptySubsequences: false).map { $0.trimmingCharacters(in: .whitespaces) }
+            guard items.allSatisfy(values.contains), items.count == 1 || !items.contains(LanguageSelection.auto) else {
+                throw Failure(code: "invalid_value", message: "\(key.name) erwartet \(values.joined(separator: " | ")), mehrere mit Komma, nicht \(raw).")
+            }
+            return LanguageSelection(items).stored
         }
     }
 
@@ -613,7 +629,10 @@ enum TellCLI {
         func entry(_ k: ConfigKey) -> [String: Any] {
             var e: [String: Any] = ["key": k.name, "value": k.get(settings), "default": k.get(defaults), "type": k.typeName,
                                     "description": k.summary]
-            if case .choice(let v) = k.kind { e["values"] = v }
+            switch k.kind {
+            case .choice(let v), .list(let v): e["values"] = v
+            case .bool, .int: break
+            }
             if case .int(let r) = k.kind { e["min"] = r.lowerBound; e["max"] = r.upperBound }
             return e
         }

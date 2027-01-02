@@ -1,16 +1,6 @@
 import SwiftUI
 import UIKit
 
-enum TellMomentFixture {
-    static let name: String = {
-        #if DEBUG && targetEnvironment(simulator)
-        let args = ProcessInfo.processInfo.arguments
-        if let index = args.firstIndex(of: "--snap-state"), index + 1 < args.count { return args[index + 1] }
-        #endif
-        return ""
-    }()
-}
-
 @MainActor
 enum TellMomentFeedback {
     static var allowed: Bool {
@@ -27,15 +17,6 @@ enum TellMomentFeedback {
     static func pulse(_ style: UIImpactFeedbackGenerator.FeedbackStyle) {
         guard haptics else { return }
         UIImpactFeedbackGenerator(style: style).impactOccurred()
-    }
-}
-
-/// The hit apple leading a row: a calm mark, nothing hidden behind taps.
-struct TellAppleTarget: View {
-    var body: some View {
-        TellHit(size: 27)
-            .frame(width: 44, height: 44)
-            .accessibilityHidden(true)
     }
 }
 

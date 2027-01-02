@@ -10,17 +10,23 @@
 //!   I3  Ein Titel, der während der Aufnahme geändert wurde, überlebt den Stopp.
 //!   I4  Das Mikrofon warnt genau dann, wenn es seit über 2 s keine Daten oder nur Stille (< -80 dBFS) liefert;
 //!       der Call-Ton warnt nur, wenn er schon zu hören war und dann ausbleibt. Erholt sich die Spur, ist die Warnung weg.
+//!   I5  In der Pause steht die Uhr, keine Spur warnt, und kein Text liegt in ihr. Die Dauer zählt ohne Pausen, das Ende mit
+//!       ihnen, auch beim Stopp in der Pause.
+//!   I6  Fortsetzen ohne eine einzige offene Spur meldet den Grund und lässt das Meeting pausiert.
 //!
 //! RED→GREEN-Mutationsbeweise: siehe PR-Beschreibung (jede Mutation lässt genau eine Invariante fallen).
 //!
 //! `browser_fixture` (ignoriert) ist der Server für `tests/ui_meetings_parity_e2e.mjs`.
+#[path = "support/fixture_end.rs"]
+mod fixture_end;
+
 use serde_json::{json, Value};
 use std::{
     collections::HashSet,
     fs,
     path::Path,
     sync::{
-        atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering},
         Arc, Condvar, Mutex, PoisonError,
     },
     time::{Duration, Instant},
@@ -82,6 +88,7 @@ struct Handle {
     started: f64,
     slot: Slot,
     engine: SharedEngine,
+    no_device: Arc<AtomicBool>,
 }
 impl ActiveMeetingHandle for Handle {
     fn id(&self) -> &str {
@@ -100,11 +107,17 @@ impl ActiveMeetingHandle for Handle {
         with(&self.slot, |s| (s.mic_level, s.sys_level, None)).unwrap_or((0., 0., None))
     }
     fn mark(&mut self, text: String) -> Result<(), String> {
-        with(&self.slot, |s| {
-            let at = s.live().view().elapsed_sec;
-            s.mark(at, text).map_err(|e| e.to_string())
-        })
-        .unwrap_or_else(|| Err("Sitzung beendet".into()))
+        with(&self.slot, |s| s.mark_now(text).map_err(|e| e.to_string())).unwrap_or_else(|| Err("Sitzung beendet".into()))
+    }
+    fn write_note(&mut self, note_id: &str, text: &str, anchor_sec: f64) -> Result<(), String> {
+        with(&self.slot, |s| s.write_note(Some(note_id), text, anchor_sec).map(|_| ()).map_err(|e| e.to_string())).unwrap_or_else(|| Err("Sitzung beendet".into()))
+    }
+    fn pause(&mut self) -> Result<(), String> {
+        with(&self.slot, |s| s.pause(None)).ok_or("Sitzung beendet".into())
+    }
+    fn resume(&mut self) -> Result<(), String> {
+        let capture = if self.no_device.load(Ordering::SeqCst) { Err("Mikrofon fehlt.".into()) } else { Ok(()) };
+        with(&self.slot, |s| s.resume(capture).map(|_| ()).map_err(|e| e.to_string())).unwrap_or_else(|| Err("Sitzung beendet".into()))
     }
     fn stop(self: Box<Self>) -> Result<(Meeting, Option<String>), String> {
         let session = self.slot.lock().unwrap_or_else(PoisonError::into_inner).take().ok_or("Sitzung beendet")?;
@@ -119,6 +132,7 @@ struct Launcher {
     slot: Slot,
     clock: Option<Arc<AtomicU64>>,
     engine: SharedEngine,
+    no_device: Arc<AtomicBool>,
 }
 impl MeetingLauncher for Launcher {
     fn start(&self, mut session: MeetingSession) -> Result<Box<dyn ActiveMeetingHandle>, String> {
@@ -129,7 +143,7 @@ impl MeetingLauncher for Launcher {
         let engine = self.engine.clone();
         session.set_engine_provider(Arc::new(move || Some(engine.clone())));
         let m = session.meeting();
-        let handle = Handle { id: m.id.clone(), privacy: m.privacy, started: m.started, slot: self.slot.clone(), engine: self.engine.clone() };
+        let handle = Handle { id: m.id.clone(), privacy: m.privacy, started: m.started, slot: self.slot.clone(), engine: self.engine.clone(), no_device: self.no_device.clone() };
         *self.slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(session);
         Ok(Box::new(handle))
     }
@@ -180,6 +194,11 @@ struct Active {
     sys: TrackModel,
     sys_heard: bool,
     offset: usize,
+    paused: bool,
+    /// Uhrzeit außerhalb der Pausen: genau so lang ist das Meeting
+    recorded_ms: u64,
+    /// Uhrzeit seit dem Start
+    elapsed_ms: u64,
 }
 
 struct World {
@@ -200,7 +219,7 @@ impl World {
         let home = dir.path().to_path_buf();
         let clock = Arc::new(AtomicU64::new(1_000_000));
         let engine: SharedEngine = Arc::new(Sentences(AtomicUsize::new(0)));
-        let launcher = Arc::new(Launcher { calls: AtomicUsize::new(0), slot: Arc::default(), clock: Some(clock.clone()), engine });
+        let launcher = Arc::new(Launcher { calls: AtomicUsize::new(0), slot: Arc::default(), clock: Some(clock.clone()), engine, no_device: Arc::default() });
         let ext = MeetingsExtension::new(&home, launcher.clone());
         Self { _dir: dir, home, ext, launcher, clock, active: None, text_ids: HashSet::new(), titles: vec![], meetings: 0 }
     }
@@ -210,8 +229,12 @@ impl World {
     fn now(&self) -> u64 {
         self.clock.load(Ordering::SeqCst)
     }
-    fn advance(&self, ms: u64) {
+    fn advance(&mut self, ms: u64) {
         self.clock.fetch_add(ms, Ordering::SeqCst);
+        if let Some(a) = &mut self.active {
+            a.elapsed_ms += ms;
+            a.recorded_ms += if a.paused { 0 } else { ms };
+        }
     }
     fn session<R>(&self, f: impl FnOnce(&mut MeetingSession) -> R) -> Option<R> {
         with(&self.launcher.slot, f)
@@ -224,6 +247,7 @@ fn start_body(rng: &mut Rng) -> (Value, bool) {
     let fair = rng.below(2) == 0;
     let mode = if fair { *rng.pick(&[Some("text"), Some("audio")]) } else { *rng.pick(&[Some("text"), Some("audio"), None, Some("wav"), Some("")]) };
     let privacy = if fair { *rng.pick(&[Some("local"), Some("standard")]) } else { *rng.pick(&[Some("local"), Some("standard"), None, Some("cloud"), Some("")]) };
+    // Ohne Angabe gilt der gespeicherte Standard: das ist gültig, ein erfundener Speicherort nie
     let consents = [
         Some(json!({"confirmed": true, "by": "verbal"})),
         Some(json!({"confirmed": true, "by": "chat"})),
@@ -238,7 +262,7 @@ fn start_body(rng: &mut Rng) -> (Value, bool) {
     ];
     let consent = if fair { consents[rng.below(3) as usize].clone() } else { rng.pick(&consents).clone() };
     let valid = matches!(mode, Some("text" | "audio"))
-        && matches!(privacy, Some("local" | "standard"))
+        && matches!(privacy, None | Some("local" | "standard"))
         && consent.as_ref().is_some_and(|c| c["confirmed"] == json!(true) && matches!(c["by"].as_str(), Some("verbal" | "chat" | "invitation")));
     let mut body = json!({"title": format!("Call {}", rng.below(1000))});
     if let Some(m) = mode {
@@ -283,6 +307,9 @@ fn step(w: &mut World, rng: &mut Rng, trace: &mut Vec<String>) {
                         sys: TrackModel { data: now, sound: now },
                         sys_heard: false,
                         offset: 0,
+                        paused: false,
+                        recorded_ms: 0,
+                        elapsed_ms: 0,
                     });
                 }
                 Err((code, msg)) => {
@@ -316,6 +343,12 @@ fn step(w: &mut World, rng: &mut Rng, trace: &mut Vec<String>) {
             assert_eq!(r["id"], json!(a.id));
             let saved = w.call("GET", &format!("/api/meetings/{}", a.id), json!({})).unwrap();
             assert_eq!(saved["meeting"]["title"], json!(a.title), "I3: Live-Titel nach dem Stopp verloren");
+            let m = assert_pauses(&w.home, &a.id);
+            // Ohne Ton in den letzten Sekunden endet die Dauer mit dem letzten Ton, sonst mit der Uhr
+            let limit = a.recorded_ms as f64 / 1000. + 1e-3;
+            assert!(m.duration_sec <= limit && (!a.paused || m.duration_sec >= limit - 2e-3), "I5: Dauer {} bei {limit} s ohne Pausen", m.duration_sec);
+            let end = a.elapsed_ms as f64 / 1000.;
+            assert!(!a.paused || (m.end_sec() - end).abs() < 2e-3, "I5: Ende {} statt {end} s beim Stopp in der Pause", m.end_sec());
             w.titles.push((a.id, a.title));
         }
         // Mikrofon oder Call-Ton liefert Daten (Sprache oder digitale Stille)
@@ -328,7 +361,7 @@ fn step(w: &mut World, rng: &mut Rng, trace: &mut Vec<String>) {
             let now = w.now();
             let offset = w.active.as_ref().map_or(0, |a| a.offset);
             let pcm = if loud { speech(ms, offset) } else { vec![0; ms as usize * RATE / 1000] };
-            if let Some(a) = &mut w.active {
+            if let Some(a) = w.active.as_mut().filter(|a| !a.paused) {
                 a.offset += pcm.len();
                 let t = if speaker == Speaker::Du { &mut a.mic } else { &mut a.sys };
                 t.data = now;
@@ -345,7 +378,7 @@ fn step(w: &mut World, rng: &mut Rng, trace: &mut Vec<String>) {
             });
         }
         // Titel live ändern (auch leer: wird abgelehnt)
-        75..=89 => {
+        75..=84 => {
             let Some(a) = &w.active else { return };
             let title = rng.pick(&["Angebot Müller", "  Jour fixe  ", "   ", "Kundencall 2", "Ü-Termin"]).to_string();
             trace.push(format!("title {title:?}"));
@@ -358,6 +391,32 @@ fn step(w: &mut World, rng: &mut Rng, trace: &mut Vec<String>) {
                 w.active.as_mut().unwrap().title = title.trim().into();
             }
         }
+        // Pausieren oder fortsetzen, manchmal doppelt
+        85..=94 => {
+            let pause = w.active.as_ref().is_some_and(|a| a.paused == (rng.below(4) == 0));
+            let path = if pause { "/api/meetings/pause" } else { "/api/meetings/resume" };
+            let no_device = !pause && rng.below(3) == 0;
+            trace.push(format!("{path} ohne Gerät={no_device}"));
+            w.launcher.no_device.store(no_device, Ordering::SeqCst);
+            let r = w.call("POST", path, json!({}));
+            let now = w.now();
+            let Some(a) = &mut w.active else {
+                assert_eq!(r.unwrap_err().0, 409);
+                return;
+            };
+            if no_device && a.paused {
+                let (code, message) = r.expect_err("I6: Fortsetzen ohne Spur meldet Erfolg");
+                assert!(code == 500 && message.contains("bleibt pausiert"), "I6: {code} {message}");
+                return; // `check` prüft, dass die Pause unverändert gilt
+            }
+            let r = r.unwrap();
+            assert_eq!((&r["active"]["id"], &r["active"]["paused"]), (&json!(a.id), &json!(pause)));
+            if a.paused && !pause {
+                (a.mic, a.sys) = (TrackModel { data: now, sound: now }, TrackModel { data: now, sound: now });
+                a.sys_heard = false;
+            }
+            a.paused = pause;
+        }
         // Marker
         _ => {
             let Some(a) = &w.active else { return };
@@ -365,6 +424,22 @@ fn step(w: &mut World, rng: &mut Rng, trace: &mut Vec<String>) {
             w.call("POST", &format!("/api/meetings/{}/marker", a.id), json!({"text": "Wichtiger Moment"})).unwrap();
         }
     }
+}
+
+/// I5: Nichts Gesagtes liegt in einer Pause, und jede Pause steht als Paar im Meeting (nur die letzte darf offen sein).
+fn assert_pauses(home: &Path, id: &str) -> Meeting {
+    let m = MeetingStore::new(home).get_optional(id).unwrap().unwrap();
+    let marks: Vec<_> = m.markers.iter().filter(|k| k.kind.is_some()).collect();
+    for (i, k) in marks.iter().enumerate() {
+        assert_eq!(k.text, ["Pausiert", "Fortgesetzt"][i % 2], "I5: {marks:?}");
+    }
+    for pair in marks.chunks(2) {
+        let (from, to) = (pair[0].ts_sec, pair.get(1).map_or(f64::MAX, |k| k.ts_sec));
+        for s in &m.segments {
+            assert!(s.end_sec.unwrap() <= from + 1e-3 || s.ts_sec >= to - 1e-3, "I5: {s:?} in der Pause {from}–{to}");
+        }
+    }
+    m
 }
 
 fn check(w: &World) {
@@ -387,6 +462,13 @@ fn check(w: &World) {
     assert_eq!(active["id"], json!(a.id));
     assert_eq!(active["title"], json!(a.title), "I3: Live-Titel nicht sichtbar");
     assert_eq!(active["mode"], json!(if a.audio { "audio" } else { "text" }));
+    assert_eq!(active["paused"], json!(a.paused));
+    assert!((active["elapsedSec"].as_f64().unwrap() * 1000. - a.recorded_ms as f64).abs() < 1., "I5: Uhr {} bei {} ms", active["elapsedSec"], a.recorded_ms);
+    assert_pauses(&w.home, &a.id);
+    if a.paused {
+        assert!(active["warning"].is_null() && active["status"] == "Pausiert", "I5: {active}");
+        return;
+    }
     // I4: Spurgesundheit und Warnung folgen dem Modell
     let now = w.now();
     let (mic, sys) = (a.mic.health(now), a.sys.health(now));
@@ -483,6 +565,28 @@ fn start_rejects_string_consent_and_empty_mode_or_privacy() {
     assert_eq!(w.launcher.calls.load(Ordering::SeqCst), 0);
 }
 
+/// Nennt die Anfrage keinen Speicherort, gilt der gespeicherte Standard. Die Oberfläche lässt ihn weg, wenn sie ihn nicht kennt.
+#[test]
+fn a_start_without_a_privacy_takes_the_stored_default() {
+    for (stored, want) in [(Some("local"), "local"), (Some("standard"), "standard"), (None, "standard")] {
+        for missing in [json!({}), json!({"privacy": null})] {
+            let w = World::new();
+            if let Some(stored) = stored {
+                std::fs::write(w.home.join("windows-shell.json"), json!({"meetingPrivacy": stored}).to_string()).unwrap();
+            }
+            let mut body = json!({"mode": "text", "consent": {"confirmed": true, "by": "verbal"}});
+            body.as_object_mut().unwrap().extend(missing.as_object().unwrap().clone());
+            let started = w.call("POST", "/api/meetings/start", body).unwrap_or_else(|e| panic!("{stored:?} {missing}: {e:?}"));
+            assert_eq!(started["active"]["privacy"], want, "{stored:?} {missing}");
+            let mut notice = missing.clone();
+            notice["mode"] = json!("text");
+            let named = json!({"mode": "text", "privacy": want});
+            assert_eq!(w.call("POST", "/api/meetings/notice", notice).unwrap(), w.call("POST", "/api/meetings/notice", named).unwrap());
+            w.call("POST", "/api/meetings/stop", json!({})).unwrap();
+        }
+    }
+}
+
 /// Langsame Erkennung: jeder Aufruf wartet, bis der Test das Tor öffnet (spätestens nach `give_up`).
 struct Gate {
     open: Mutex<bool>,
@@ -498,6 +602,13 @@ impl Gate {
         *self.open.lock().unwrap() = true;
         self.cv.notify_all();
     }
+    /// Wartet, bis eine Erkennung wirklich läuft (und am Tor hängt).
+    fn wait_entered(&self) {
+        let open = self.open.lock().unwrap();
+        let (_open, timeout) =
+            self.cv.wait_timeout_while(open, Duration::from_secs(5), |_| self.calls.load(Ordering::SeqCst) == 0).unwrap();
+        assert!(!timeout.timed_out(), "ASR-Worker hat Gate nicht innerhalb von 5 s erreicht");
+    }
 }
 impl AsrEngine for Gate {
     fn name(&self) -> String {
@@ -506,6 +617,7 @@ impl AsrEngine for Gate {
     fn transcribe(&self, _: &[f32], _: u32) -> Result<String, AsrError> {
         let n = self.calls.fetch_add(1, Ordering::SeqCst);
         let open = self.open.lock().unwrap();
+        self.cv.notify_all();
         drop(self.cv.wait_timeout_while(open, self.give_up, |open| !*open).unwrap());
         Ok(format!("Satz Nummer {n} zum Angebot"))
     }
@@ -572,6 +684,7 @@ fn cancel_and_abort_return_fast_while_asr_hangs() {
         let gate = Gate::new(Duration::from_secs(3));
         let mut session = gated_session(dir.path(), mode, &gate);
         flood(&mut session, 45);
+        gate.wait_entered();
         session.cancel_handle().store(true, Ordering::Release);
         let t0 = Instant::now();
         session.settle();
@@ -609,7 +722,7 @@ fn browser_fixture() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path();
     let engine: SharedEngine = Arc::new(Sentences(AtomicUsize::new(0)));
-    let launcher = Arc::new(Launcher { calls: AtomicUsize::new(0), slot: Arc::default(), clock: None, engine });
+    let launcher = Arc::new(Launcher { calls: AtomicUsize::new(0), slot: Arc::default(), clock: None, engine, no_device: Arc::default() });
     let ext = MeetingsExtension::new(home, launcher.clone());
     let app = App::new(home, Arc::new(Fixture), Extensions { meetings: Some(Arc::new(ext)), ..Default::default() });
     app.route("POST", "/api/config", &json!({"onboardingDone": true})).unwrap();
@@ -670,4 +783,5 @@ fn browser_fixture() {
     mic.store(2, Ordering::SeqCst);
     launcher.slot.lock().unwrap_or_else(PoisonError::into_inner).take();
     feeder.join().unwrap();
+    fixture_end::clean_up_test(dir, "browser_fixture");
 }

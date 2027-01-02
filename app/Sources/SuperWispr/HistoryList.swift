@@ -11,7 +11,7 @@ struct HistoryPane: View {
     @ObservedObject var state: AppState
     @ObservedObject var settings: Settings
     @State private var items: [HistoryItem] = []
-    @State private var unavailable = false
+    @State private var usage: [EarnedInvitation.Sample] = []
     @State private var loaded = false
     @State private var loadTask: Task<Void, Never>?
     @State private var flash: Int?
@@ -33,7 +33,8 @@ struct HistoryPane: View {
     var body: some View {
         VStack(spacing: 0) {
             if #available(macOS 26, *) {
-                if state.dictating || !state.sttReady || (loaded && items.isEmpty && state.previewHistory == nil) {
+                // Die Pille zeigt die Aufnahme. Hier schöbe sie bei jedem Diktat die Liste unter der Maus weg.
+                if !state.sttReady || (loaded && items.isEmpty && state.previewHistory == nil) {
                     status.padding(.horizontal, DS.pageHorizontal).padding(.bottom, DS.History.inset)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
@@ -62,6 +63,9 @@ struct HistoryPane: View {
         .onDisappear { HistoryAudio.shared.stop() }
         .task { reload() }
         .onChange(of: state.historyRevision) { _, _ in reload() }
+        .onChange(of: settings.earnedInviteDismissed) { _, dismissed in
+            if !dismissed { reload() }
+        }
     }
 
     /// Ruhige Fläche beim Ziehen: gestrichelter Rand und ein Satz, was beim Loslassen passiert
@@ -183,7 +187,7 @@ struct HistoryPane: View {
     private var invite: EarnedInvitation.Offer? {
         if let minutes = state.previewEarnedInviteMinutes { return EarnedInvitation.Offer(minutes: minutes, period: .week) }
         guard state.previewHistory == nil, loaded, !items.isEmpty else { return nil }
-        return EarnedInvitation.evaluate(items: items, firstUse: settings.firstUseTimestamp, dismissed: settings.earnedInviteDismissed)
+        return EarnedInvitation.evaluate(items: usage, firstUse: settings.firstUseTimestamp, dismissed: settings.earnedInviteDismissed)
     }
 
     @ViewBuilder private var invitation: some View {
@@ -210,66 +214,51 @@ struct HistoryPane: View {
         return "Ohne Bedienungshilfen kann Tell Text nicht direkt einfügen."
     }
 
+    /// Vor dem ersten Laden leer: „Noch keine Diktate“ stünde sonst bei jedem Öffnen kurz über einem vollen Verlauf.
     @ViewBuilder private var content: some View {
-        if let preview = state.previewHistory {
-            list(preview)
-        } else if unavailable && items.isEmpty {
-            ContentUnavailableView {
-                Label("Verlauf lädt …", systemImage: "clock")
-            } description: {
-                Text("Tell startet gerade. Deine Diktate sind sicher gespeichert.")
-            }
-            .frame(maxHeight: .infinity)
-        } else if items.isEmpty && loaded {
-            ContentUnavailableView {
-                Label("Noch keine Diktate", systemImage: "waveform")
-            } description: {
-                Text(emptyHint)
-            }
-            .frame(maxHeight: .infinity)
+        if let rows = state.previewHistory ?? (loaded ? items : nil) {
+            if rows.isEmpty { empty } else { list(rows) }
         } else {
-            list(items)
+            Color.clear
         }
+    }
+
+    private var empty: some View {
+        ContentUnavailableView {
+            Label("Noch keine Diktate", systemImage: "waveform")
+        } description: {
+            Text(emptyHint)
+        }
+        .frame(maxHeight: .infinity)
     }
 
     private func list(_ items: [HistoryItem]) -> some View {
         let days = HistoryDay.group(items)
-        return Group {
-            if days.isEmpty {
-                ContentUnavailableView {
-                    Label("Noch keine Diktate", systemImage: "waveform")
-                } description: {
-                    Text(emptyHint)
-                }
-                .frame(maxHeight: .infinity)
-            } else {
-                ScrollViewReader { proxy in
-                    TellScrollView {
-                        LazyVStack(alignment: .leading, spacing: 0) {
-                            ForEach(Array(days.enumerated()), id: \.element.id) { index, day in
-                                Text(day.title)
-                                    .font(DS.Typo.dayHeader)
-                                    .foregroundStyle(DS.detail)
-                                    .padding(.leading, DS.History.inset)
-                                    .padding(.top, index == 0 ? 6 : 14)
-                                    .padding(.bottom, DS.History.dayBottom)
-                                    .accessibilityAddTraits(.isHeader)
-                                ForEach(day.items) { item in
-                                    HistoryRow(item: item, state: state, highlighted: flash == item.id)
-                                        .id(item.id)
-                                }
-                            }
+        return ScrollViewReader { proxy in
+            TellScrollView {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    ForEach(Array(days.enumerated()), id: \.element.id) { index, day in
+                        Text(day.title)
+                            .font(DS.Typo.dayHeader)
+                            .foregroundStyle(DS.detail)
+                            .padding(.leading, DS.History.inset)
+                            .padding(.top, index == 0 ? 6 : 14)
+                            .padding(.bottom, DS.History.dayBottom)
+                            .accessibilityAddTraits(.isHeader)
+                        ForEach(day.items) { item in
+                            HistoryRow(item: item, state: state, highlighted: flash == item.id)
+                                .id(item.id)
                         }
-                        .frame(maxWidth: DS.contentMaxWidth)
-                        .padding(.horizontal, DS.pageHorizontal - DS.History.inset)
-                        .padding(.top, DS.History.listTop)
-                        .padding(.bottom, DS.History.listBottom)
-                        .frame(maxWidth: .infinity)
                     }
-                    .onAppear { reveal(state.historyHighlight, proxy) }
-                    .onChange(of: state.historyHighlight) { _, id in reveal(id, proxy) }
                 }
+                .frame(maxWidth: DS.contentMaxWidth)
+                .padding(.horizontal, DS.pageHorizontal - DS.History.inset)
+                .padding(.top, DS.History.listTop)
+                .padding(.bottom, DS.History.listBottom)
+                .frame(maxWidth: .infinity)
             }
+            .onAppear { reveal(state.historyHighlight, proxy) }
+            .onChange(of: state.historyHighlight) { _, id in reveal(id, proxy) }
         }
     }
 
@@ -290,10 +279,15 @@ struct HistoryPane: View {
         loadTask?.cancel()
         loadTask = Task {
             let limit = Self.limit
-            let rows = await Task.detached(priority: .userInitiated) { HistoryItem.linked(DeviceHistory.timeline(limit: limit)) }.value
+            let dismissed = settings.earnedInviteDismissed
+            let (rows, samples) = await Task.detached(priority: .userInitiated) {
+                let rows = HistoryItem.linked(DeviceHistory.timeline(limit: limit))
+                return (rows, dismissed ? [] : rows.map(EarnedInvitation.Sample.init))
+            }.value
             guard !Task.isCancelled else { return }
             HistoryAudio.shared.stopIfMissing(from: rows)
-            items = rows; unavailable = false; loaded = true
+            usage = samples
+            items = rows; loaded = true
         }
     }
 }
@@ -339,6 +333,35 @@ private struct HistoryRecordingStatus: View {
     }
 }
 
+/// Eigene View, damit die Freigaben erst mit dem offenen Menü von der Platte kommen, nicht beim Aufbau jeder Zeile.
+private struct HistoryAgentAccessItem: View {
+    let key: String
+    @ObservedObject var state: AppState
+    @Binding var failed: Bool
+
+    var body: some View {
+        if AgentDictationAccess.isEnabled {
+            let policy = state.loadAgentPrivacy()
+            let permitted = policy.permitsHistory(key)
+            Button(permitted ? "Agent-Zugriff widerrufen" : "Für Agents freigeben") {
+                do {
+                    try AgentPrivacyStore().update {
+                        if permitted {
+                            $0.hiddenDictations.insert(key)
+                            $0.selectedDictations?.remove(key)
+                        } else {
+                            $0.hiddenDictations.remove(key)
+                            $0.selectedDictations?.insert(key)
+                        }
+                    }
+                    state.historyRevision += 1
+                } catch { failed = true }
+            }
+            .disabled(policy.deviceOnly)
+        }
+    }
+}
+
 /// Diktate nach Kalendertagen: `Heute`, `Gestern`, dann das Datum (neueste zuerst, Reihenfolge der Quelle bleibt).
 struct HistoryDay: Identifiable, Equatable {
     var id: String
@@ -347,18 +370,17 @@ struct HistoryDay: Identifiable, Equatable {
 
     static func group(_ items: [HistoryItem], now: Date = Date(), calendar: Calendar = .current) -> [HistoryDay] {
         var days: [HistoryDay] = []
+        var indices: [String: Int] = [:]
         for item in items {
-            let key: String, title: String
-            if let ts = item.ts {
-                let d = Date(timeIntervalSince1970: ts)
-                let start = calendar.startOfDay(for: d)
-                key = "\(Int(start.timeIntervalSince1970))"
-                title = Self.title(for: d, now: now, calendar: calendar)
+            let date = item.ts.map { Date(timeIntervalSince1970: $0) }
+            let key = date.map { String(Int(calendar.startOfDay(for: $0).timeIntervalSince1970)) } ?? "ohne-zeit"
+            if let index = indices[key] {
+                days[index].items.append(item)
             } else {
-                key = "ohne-zeit"; title = "Früher"
+                indices[key] = days.count
+                let title = date.map { Self.title(for: $0, now: now, calendar: calendar) } ?? "Früher"
+                days.append(HistoryDay(id: key, title: title, items: [item]))
             }
-            if let i = days.firstIndex(where: { $0.id == key }) { days[i].items.append(item) }
-            else { days.append(HistoryDay(id: key, title: title, items: [item])) }
         }
         return days
     }
@@ -397,7 +419,6 @@ struct HistoryRow: View {
         guard disclosure.isOpen, canCorrect, !text.isEmpty else { return nil }
         return { openWordFix($0) }
     }
-    private var rowFill: Color { highlighted ? DS.sidebarSelection : (hover ? DS.rowHover : Color.clear) }
     /// Korrigieren lernt ins Glossar (nicht in Render-Beispieldaten)
     private var canCorrect: Bool { state.previewHistory == nil && item.id > 0 }
     /// Aktionen bleiben sichtbar, solange die Korrektur offen ist oder „Kopiert“ bestätigt
@@ -463,42 +484,7 @@ struct HistoryRow: View {
             if !disclosure.isOpen, HistoryAudio.shared.active == item.id { HistoryAudio.shared.stop() }
         }
         .onHover { hover = $0 }
-        .contextMenu {
-            Button("Kopieren", action: copy)
-            if let url = item.audioURL {
-                Button("Aufnahme abspielen") {
-                    if !disclosure.isOpen { disclosure.tap() }
-                    HistoryAudio.shared.toggle(id: item.id, url: url)
-                }
-            }
-            if disclosure.isOpen {
-                Button("Einklappen") {
-                    disclosure.close()
-                    if HistoryAudio.shared.active == item.id { HistoryAudio.shared.stop() }
-                }
-            }
-            if canCorrect { Button("Korrigieren …") { startCorrecting() } }
-            if canCorrect, let ts = item.ts, AgentDictationAccess.isEnabled {
-                let key = AgentPrivacy.historyID(item.id, ts)
-                let policy = AgentPrivacyStore().load()
-                let permitted = policy.permitsHistory(key)
-                Button(permitted ? "Agent-Zugriff widerrufen" : "Für Agents freigeben") {
-                    do {
-                        try AgentPrivacyStore().update {
-                            if permitted {
-                                $0.hiddenDictations.insert(key)
-                                $0.selectedDictations?.remove(key)
-                            } else {
-                                $0.hiddenDictations.remove(key)
-                                $0.selectedDictations?.insert(key)
-                            }
-                        }
-                        state.historyRevision += 1
-                    } catch { permissionError = true }
-                }
-                .disabled(policy.deviceOnly)
-            }
-        }
+        .contextMenu { menu }
         .popover(item: $fixingWord, arrowEdge: .bottom) { selection in
             WordFixPopover(heard: selection.heard, onRemember: { written, heard in
                 applyWordFix(selection, written: written, heard: heard, remember: true)
@@ -512,6 +498,26 @@ struct HistoryRow: View {
             fixingWord = nil
         }
         .alert("Agent-Zugriff konnte nicht geändert werden", isPresented: $permissionError) { Button("OK") {} }
+    }
+
+    @ViewBuilder var menu: some View {
+        Button("Kopieren", action: copy)
+        if let url = item.audioURL {
+            Button("Aufnahme abspielen") {
+                if !disclosure.isOpen { disclosure.tap() }
+                HistoryAudio.shared.toggle(id: item.id, url: url)
+            }
+        }
+        if disclosure.isOpen {
+            Button("Einklappen") {
+                disclosure.close()
+                if HistoryAudio.shared.active == item.id { HistoryAudio.shared.stop() }
+            }
+        }
+        if canCorrect { Button("Korrigieren …") { startCorrecting() } }
+        if canCorrect, let ts = item.ts {
+            HistoryAgentAccessItem(key: AgentPrivacy.historyID(item.id, ts), state: state, failed: $permissionError)
+        }
     }
 
     /// Nach dem Text: Uhrzeit, App und ob der Eintrag nur auf diesem Mac liegt (sichtbar nur als Symbole)

@@ -18,7 +18,7 @@ final class TypingLogger {
 
     /// The one logger this process writes while the experiment is on; nil while it is off.
     static func sharedIfEnabled(settings: TypingLogSettings = TypingLogSettings()) -> TypingLogger? {
-        guard settings.isEnabled else {
+        guard settings.isEnabled, !TypingJournalSettings().incognito else {
             shared?.endSession(reason: "disabled")
             shared = nil
             return nil
@@ -339,8 +339,6 @@ final class TypingLogger {
         session?.candidates = suggestions
     }
 
-    var shownSuggestions: [KeyboardSuggestion] { session?.candidates ?? [] }
-
     private func emitPendingCandidates() {
         guard let current = session, !current.skipped, current.candidates != current.shownCandidates else { return }
         session?.shownCandidates = current.candidates
@@ -454,7 +452,7 @@ final class TypingLogger {
 
     @discardableResult
     private func emit(_ type: String, _ fields: [TypingLogField], detail: TypingLogEvent.Detail? = nil, force: Bool = false) -> Int? {
-        guard var current = session, force || !current.skipped else { return nil }
+        guard var current = session, force || !current.skipped, !TypingJournalSettings().incognito else { return nil }
         current.seq += 1
         let seq = current.seq
         session = current
@@ -569,7 +567,6 @@ extension DictationStages {
         add("fixed", fixed)
         add("spelled", spelled)
         add("tagged", tagged)
-        add("cleaned", cleaned)
         add("translated", translated)
         add("formatted", formatted)
         return fields

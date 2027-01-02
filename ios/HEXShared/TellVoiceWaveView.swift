@@ -2,89 +2,7 @@ import QuartzCore
 import SwiftUI
 import UIKit
 
-// MARK: - Variant & Persistence
-
-/// Tell's three signature voice visualisations (zero Metal / zero IOSurface overhead).
-nonisolated enum TellVoiceWaveStyle: String, CaseIterable, Equatable, Sendable {
-    /// Variante A (Build-13-Standard): 23–27 ultrafeine Kapsel-Balken (Mac-Pille-Schwester).
-    case harmonicBars
-    /// Variante B (Wilhelm-Tell-Signatur): 3 gespannte harmonische Bezier-Saiten.
-    case bowstring
-    /// Variante C (Tell Silben-Band): zweischichtige transluzente Bezier-Tintenwelle.
-    case inkRibbon
-
-    static let defaultStyle: TellVoiceWaveStyle = .harmonicBars
-    static let userDefaultsKey = "tell.voiceWaveStyle"
-
-    var label: String {
-        switch self {
-        case .harmonicBars: return "Balken"
-        case .bowstring: return "Sehne"
-        case .inkRibbon: return "Band"
-        }
-    }
-
-    var detail: String {
-        switch self {
-        case .harmonicBars: return "Tell Präzisions-Balken (Standard)"
-        case .bowstring: return "Wilhelm-Tell-Bogensehne mit 3 harmonischen Saiten"
-        case .inkRibbon: return "Zweischichtiges organisches Tintenband"
-        }
-    }
-
-    /// D-018: Tell uses a single fixed voice-wave signature (Variante A · `.harmonicBars`).
-    /// Any legacy stored preference from Build 13 preview builds is ignored so every device
-    /// renders the unified Tell signature without Settings clutter.
-    static func stored(in defaults: UserDefaults = TellAppGroup.defaults) -> TellVoiceWaveStyle {
-        _ = defaults
-        return defaultStyle
-    }
-
-    static func save(_ style: TellVoiceWaveStyle, to defaults: UserDefaults = TellAppGroup.defaults) {
-        _ = style
-        defaults.removeObject(forKey: userDefaultsKey)
-    }
-
-    /// Returns an explicit launch-argument override if `--tell-wave` or `--snap-state ...tell-wave-a|b|c...` is present.
-    static func launchArgumentOverride(_ args: [String] = ProcessInfo.processInfo.arguments) -> TellVoiceWaveStyle? {
-        if let i = args.firstIndex(of: "--tell-wave"), i + 1 < args.count,
-           let parsed = parseToken(args[i + 1]) {
-            return parsed
-        }
-        if let i = args.firstIndex(of: "--snap-state"), i + 1 < args.count {
-            let state = args[i + 1].lowercased()
-            if state.contains("tell-wave-a") { return .harmonicBars }
-            if state.contains("tell-wave-b") { return .bowstring }
-            if state.contains("tell-wave-c") { return .inkRibbon }
-        }
-        return nil
-    }
-
-    /// Resolves `--snap-state tell-wave-a|b|c` (incl. `full-keyboard-tell-wave-*` / `-dark`)
-    /// or `--tell-wave harmonicBars|bowstring|inkRibbon|a|b|c`, falling back to `.defaultStyle`.
-    static func fromLaunchArguments(_ args: [String] = ProcessInfo.processInfo.arguments) -> TellVoiceWaveStyle {
-        launchArgumentOverride(args) ?? defaultStyle
-    }
-
-    /// Effective style: launch argument overrides App Group preference, defaulting to `.harmonicBars`.
-    static func resolved(
-        args: [String] = ProcessInfo.processInfo.arguments,
-        defaults: UserDefaults = TellAppGroup.defaults
-    ) -> TellVoiceWaveStyle {
-        launchArgumentOverride(args) ?? stored(in: defaults)
-    }
-
-    private static func parseToken(_ raw: String) -> TellVoiceWaveStyle? {
-        switch raw.lowercased() {
-        case "a", "bars", "harmonicbars", "harmonic-bars": return .harmonicBars
-        case "b", "bow", "bowstring": return .bowstring
-        case "c", "ink", "ribbon", "inkribbon", "ink-ribbon": return .inkRibbon
-        default: return TellVoiceWaveStyle(rawValue: raw)
-        }
-    }
-}
-
-/// Motion-trace compatible pose snapshot (mirrors `DotScopePose` keys used in `HexKeyRecordingPanel`).
+/// Motion-trace compatible pose snapshot for the wave's tests.
 nonisolated struct TellVoiceWaveDebugPose: Equatable, Sendable {
     var opacity: Float = 0
     var live: Float = 0
@@ -106,16 +24,10 @@ private final class TellWaveDisplayLinkProxy: NSObject {
 
 // MARK: - UIKit 120 Hz CoreGraphics View
 
-/// Lightweight, 120 Hz CoreGraphics voice wave with drop-in `DotScopeHostView` ergonomics.
+/// Lightweight, 120 Hz CoreGraphics voice wave.
 /// Zero Metal pipelines, zero IOSurfaces, single on-demand `CADisplayLink` paused at rest.
 @MainActor
 final class TellVoiceWaveView: UIView {
-    var style: TellVoiceWaveStyle = TellVoiceWaveStyle.resolved() {
-        didSet {
-            if style != oldValue { setNeedsDisplay() }
-        }
-    }
-
     var phase: DotScopePhase = .hidden {
         didSet {
             guard phase != oldValue else { return }
@@ -203,11 +115,6 @@ final class TellVoiceWaveView: UIView {
         proxy.tickHandler = { [weak self] link in
             self?.tick(timestamp: link.timestamp, targetTimestamp: link.targetTimestamp)
         }
-    }
-
-    convenience init(style: TellVoiceWaveStyle = TellVoiceWaveStyle.resolved()) {
-        self.init(frame: .zero)
-        self.style = style
     }
 
     @available(*, unavailable)
@@ -311,11 +218,6 @@ final class TellVoiceWaveView: UIView {
 
     private func seedForSnapshotIfNeeded() {
         guard useDemoVoice, !hasSeededSnapshot, bounds.width > 8 else { return }
-        let args = ProcessInfo.processInfo.arguments
-        let isMotionRecording = args.contains { arg in
-            arg.hasSuffix("-sequence") || arg.hasSuffix("-sequence-dark") || arg.contains("tell-wave-")
-        }
-        guard !isMotionRecording else { return }
         switch phase {
         case .hidden, .starting: return
         case .idle:
@@ -389,7 +291,7 @@ final class TellVoiceWaveView: UIView {
             rawDT = targetTimestamp - timestamp
         }
         lastTargetTimestamp = targetTimestamp
-        let dt = Float(min(0.05, max(1.0 / 240.0, rawDT))) / Float(MotionDebug.slow)
+        let dt = Float(min(0.05, max(1.0 / 240.0, rawDT)))
 
         let db: Float
         if phase == .recording {
@@ -424,19 +326,12 @@ final class TellVoiceWaveView: UIView {
         ctx.saveGState()
         ctx.setAlpha(CGFloat(engine.opacity))
 
-        switch style {
-        case .harmonicBars:
-            drawHarmonicBars(in: ctx, activeRect: activeRect, colors: colors)
-        case .bowstring:
-            drawBowstring(in: ctx, activeRect: activeRect, colors: colors)
-        case .inkRibbon:
-            drawInkRibbon(in: ctx, activeRect: activeRect, colors: colors)
-        }
+        drawHarmonicBars(in: ctx, activeRect: activeRect, colors: colors)
 
         ctx.restoreGState()
     }
 
-    // MARK: Variante A — Harmonic Bars („Tell Präzisions-Balken“, Mac-Pille-Schwester)
+    // MARK: Harmonic Bars („Tell Präzisions-Balken“, Mac-Pille-Schwester)
 
     private func drawHarmonicBars(in ctx: CGContext, activeRect: CGRect, colors: WavePalette) {
         let isStrip = look == .strip
@@ -575,233 +470,6 @@ final class TellVoiceWaveView: UIView {
         return weight * (isDark ? 0.30 : 0.40)
     }
 
-    // MARK: Variante B — Bowstring („Tell Bogensehne“, Wilhelm-Tell-Signatur)
-
-    private func drawBowstring(in ctx: CGContext, activeRect: CGRect, colors: WavePalette) {
-        let isStrip = look == .strip
-        let x0 = activeRect.minX + 3
-        let x1 = activeRect.maxX - 3
-        let span = x1 - x0
-        guard span > 12 else { return }
-
-        let midY = activeRect.midY
-        let maxAmp = min(activeRect.height * (isStrip ? 0.39 : 0.33), isStrip ? 10.5 : 15.0)
-        let samples = 44
-
-        // Fixed anchor pins at both ends — gives architectural Wilhelm-Tell bowstring tension.
-        let pinRadius: CGFloat = isStrip ? 1.35 : 1.6
-        let pinAlpha = (isDark ? 0.42 : 0.34) * CGFloat(0.65 + 0.35 * engine.live)
-        ctx.setFillColor(colors.ink.withAlphaComponent(pinAlpha).cgColor)
-        ctx.fillEllipse(in: CGRect(x: x0 - pinRadius, y: midY - pinRadius, width: pinRadius * 2, height: pinRadius * 2))
-        ctx.fillEllipse(in: CGRect(x: x1 - pinRadius, y: midY - pinRadius, width: pinRadius * 2, height: pinRadius * 2))
-
-        // Build smooth quadratic-midpoint Bezier curve pinned at x0 and x1.
-        func strokeString(
-            lineWidth: CGFloat,
-            color: UIColor,
-            yAt: (Float, Float) -> CGFloat
-        ) {
-            var pts: [CGPoint] = []
-            pts.reserveCapacity(samples + 1)
-            for i in 0...samples {
-                let s = Float(i) / Float(samples)
-                let pin = pow(sin(.pi * s), 1.32)
-                let x = x0 + CGFloat(s) * span
-                let y = midY + yAt(s, pin)
-                pts.append(CGPoint(x: x, y: y))
-            }
-            let path = CGMutablePath()
-            path.move(to: pts[0])
-            for i in 1..<pts.count - 1 {
-                let mid = CGPoint(x: (pts[i].x + pts[i + 1].x) * 0.5, y: (pts[i].y + pts[i + 1].y) * 0.5)
-                path.addQuadCurve(to: mid, control: pts[i])
-            }
-            if let last = pts.last { path.addLine(to: last) }
-
-            ctx.saveGState()
-            ctx.setStrokeColor(color.cgColor)
-            ctx.setLineWidth(lineWidth)
-            ctx.setLineCap(.round)
-            ctx.setLineJoin(.round)
-            ctx.addPath(path)
-            ctx.strokePath()
-            ctx.restoreGState()
-        }
-
-        let live: Float = phase == .recording ? engine.live : 0
-        let cool = engine.cool
-        let t = reduceMotion ? 0 : engine.time
-        let m1 = engine.mode1.x
-        let m2 = engine.mode2.x
-        let m3 = engine.mode3.x
-        let sustain = engine.bodyEnv
-
-        // Secondary overtone filament #2 (lower harmonics, quiet System Ink depth).
-        let filament2Alpha = CGFloat((0.28 * live + 0.18 * cool) * (0.35 + 0.65 * sustain + 0.35 * cool))
-        if filament2Alpha > 0.015 {
-            strokeString(lineWidth: isStrip ? 0.95 : 1.1, color: colors.ink.withAlphaComponent(filament2Alpha)) { s, pin in
-                let recY = pin * (
-                    sin(2 * .pi * s + 0.9) * m2 * 0.68
-                    + sin(4 * .pi * s - t * 6.2 - 1.1) * sustain * 0.26
-                )
-                let procY = pin * sin(3.0 * .pi * s - t * 3.1 - 1.2) * 0.24
-                return maxAmp * CGFloat(recY * live + procY * cool)
-            }
-        }
-
-        // Upper overtone filament #1 (3rd harmonic, warm Vermilion→Ink resonance).
-        let filament1Alpha = CGFloat((0.46 * live + 0.28 * cool) * (0.30 + 0.70 * sustain + 0.40 * cool))
-        if filament1Alpha > 0.015 {
-            let filament1Color = WavePalette.mix(
-                colors.ink,
-                colors.vermilion,
-                CGFloat(live * (1 - cool) * (1 - engine.fail) * 0.65)
-            )
-            strokeString(lineWidth: isStrip ? 1.2 : 1.35, color: filament1Color.withAlphaComponent(filament1Alpha)) { s, pin in
-                let recY = pin * (
-                    sin(3 * .pi * s + 0.45) * m3 * 0.78
-                    - sin(.pi * s) * m1 * 0.32
-                )
-                let procY = pin * sin(3.0 * .pi * s - t * 3.5 + 0.7) * 0.30
-                return maxAmp * CGFloat(recY * live + procY * cool)
-            }
-        }
-
-        // Primary bowstring: hairline at .idle, taut Signal Vermilion when speaking, traveling sine when .processing.
-        let activeMix = CGFloat(live * (1 - cool) * (1 - engine.fail))
-        let primaryBase = engine.fail > 0.02
-            ? WavePalette.mix(colors.ink, colors.warning, CGFloat(engine.fail))
-            : WavePalette.mix(colors.ink, colors.vermilion, max(activeMix, 0.45 * CGFloat(engine.starting)))
-        let primaryAlpha = CGFloat(
-            0.34 * max(0, 1 - live - cool - engine.starting)
-            + 0.66 * engine.starting
-            + (0.76 + 0.24 * sustain) * live
-            + 0.82 * cool
-        )
-        let primaryWidth: CGFloat = (isStrip ? 1.15 : 1.25)
-            + CGFloat(live) * (isStrip ? 0.85 : 1.0)
-            + CGFloat(live * sustain) * 0.35
-            + CGFloat(cool) * 0.55
-
-        strokeString(lineWidth: primaryWidth, color: primaryBase.withAlphaComponent(min(1, primaryAlpha))) { s, pin in
-            let recY = pin * (
-                sin(.pi * s) * (m1 * 0.92 + sin(t * 9.5) * sustain * 0.14)
-                + sin(2 * .pi * s) * m2 * 0.38
-                + sin(3 * .pi * s) * m3 * 0.20
-            )
-            let procY = pin * sin(3.0 * .pi * s - t * 4.2) * (reduceMotion ? 0.0 : 0.42)
-            return maxAmp * CGFloat(recY * live + procY * cool)
-        }
-    }
-
-    // MARK: Variante C — Ink Ribbon („Tell Silben-Band“)
-
-    private func drawInkRibbon(in ctx: CGContext, activeRect: CGRect, colors: WavePalette) {
-        let isStrip = look == .strip
-        let x0 = activeRect.minX
-        let x1 = activeRect.maxX
-        let span = x1 - x0
-        guard span > 16 else { return }
-
-        let midY = activeRect.midY
-        let maxAmp = min(activeRect.height * (isStrip ? 0.41 : 0.34), isStrip ? 11.0 : 16.0)
-        let samples = 40
-        let t = reduceMotion ? 0 : engine.time
-        let live: Float = phase == .recording ? engine.live : 0
-        let cool = engine.cool
-
-        func sampleCurve(phaseShift: Float, lagScale: Float, ampScale: Float) -> [CGPoint] {
-            var pts: [CGPoint] = []
-            pts.reserveCapacity(samples + 1)
-            for i in 0...samples {
-                let s = Float(i) / Float(samples)
-                let pin = pow(sin(.pi * s), 1.55)
-                let distFromCenter = abs(s - 0.5) * 2.0
-                let histEnergy = engine.historySample(distanceNormalized: distFromCenter * lagScale)
-                let swell = histEnergy * (0.45 + 0.55 * exp(-2.2 * distFromCenter * distFromCenter))
-                let recY = -pin * ampScale * (
-                    swell * (0.68 + 0.32 * sin(2.6 * .pi * s - t * 5.2 + phaseShift))
-                    + engine.fastEnv * 0.18 * sin(5.0 * .pi * s + t * 7.8 + phaseShift)
-                )
-                let procY = -pin * ampScale * (reduceMotion ? 0.08 : 0.34 * sin(2.5 * .pi * s - t * 3.4 + phaseShift))
-                let idleY = -pin * 0.12 * sin(2.0 * .pi * s + phaseShift)
-                let y = midY + maxAmp * CGFloat(recY * live + procY * cool + idleY * max(0, 1 - live - cool - engine.starting))
-                pts.append(CGPoint(x: x0 + CGFloat(s) * span, y: y))
-            }
-            return pts
-        }
-
-        func smoothPath(through pts: [CGPoint]) -> CGMutablePath {
-            let p = CGMutablePath()
-            p.move(to: pts[0])
-            for i in 1..<pts.count - 1 {
-                let mid = CGPoint(x: (pts[i].x + pts[i + 1].x) * 0.5, y: (pts[i].y + pts[i + 1].y) * 0.5)
-                p.addQuadCurve(to: mid, control: pts[i])
-            }
-            if let last = pts.last { p.addLine(to: last) }
-            return p
-        }
-
-        let corePts = sampleCurve(phaseShift: 0, lagScale: 0.72, ampScale: 1.0)
-        let veilPts = sampleCurve(phaseShift: 1.15, lagScale: 1.0, ampScale: 0.76)
-
-        let activeColor = engine.fail > 0.02
-            ? WavePalette.mix(colors.ink, colors.warning, CGFloat(engine.fail))
-            : WavePalette.mix(colors.ink, colors.vermilion, CGFloat(live * (1 - cool)))
-
-        // Layer 1: Translucent ink fill veil under the crest (mirrored gently across midY).
-        let veilStrength = CGFloat(live * (0.20 + 0.80 * engine.slowEnv) + cool * 0.45)
-        if veilStrength > 0.03 {
-            let fillPath = smoothPath(through: veilPts)
-            for pt in veilPts.reversed() {
-                let mirroredY = midY + (midY - pt.y) * 0.45
-                fillPath.addLine(to: CGPoint(x: pt.x, y: mirroredY))
-            }
-            fillPath.closeSubpath()
-
-            let topAlpha: CGFloat = (isDark ? 0.28 : 0.20) * veilStrength
-            let gradColors = [
-                activeColor.withAlphaComponent(topAlpha).cgColor,
-                activeColor.withAlphaComponent(topAlpha * 0.35).cgColor,
-                activeColor.withAlphaComponent(0).cgColor,
-            ] as CFArray
-            if let grad = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: gradColors, locations: [0, 0.55, 1]) {
-                ctx.saveGState()
-                ctx.addPath(fillPath)
-                ctx.clip()
-                ctx.drawLinearGradient(
-                    grad,
-                    start: CGPoint(x: activeRect.midX, y: midY - maxAmp),
-                    end: CGPoint(x: activeRect.midX, y: midY + maxAmp * 0.65),
-                    options: []
-                )
-                ctx.restoreGState()
-            }
-        }
-
-        // Layer 2a: Soft translucent ink counter-line.
-        let counterPath = smoothPath(through: veilPts.map { CGPoint(x: $0.x, y: midY + (midY - $0.y) * 0.55) })
-        ctx.saveGState()
-        ctx.setStrokeColor(colors.ink.withAlphaComponent(CGFloat(0.20 + 0.16 * live + 0.12 * cool)).cgColor)
-        ctx.setLineWidth(isStrip ? 1.0 : 1.15)
-        ctx.setLineCap(.round)
-        ctx.addPath(counterPath)
-        ctx.strokePath()
-        ctx.restoreGState()
-
-        // Layer 2b: Crisp Signal Vermilion core ribbon stroke.
-        let corePath = smoothPath(through: corePts)
-        let coreAlpha = CGFloat(0.36 * max(0, 1 - live - cool) + (0.78 + 0.22 * engine.bodyEnv) * live + 0.78 * cool)
-        ctx.saveGState()
-        ctx.setStrokeColor(activeColor.withAlphaComponent(min(1, coreAlpha)).cgColor)
-        ctx.setLineWidth(isStrip ? 1.95 : 2.2)
-        ctx.setLineCap(.round)
-        ctx.setLineJoin(.round)
-        ctx.addPath(corePath)
-        ctx.strokePath()
-        ctx.restoreGState()
-    }
-
     private func edgeEnvelope(x: CGFloat, minX: CGFloat, maxX: CGFloat) -> CGFloat {
         guard edgeFade > 0.5 else { return 1 }
         let d = min(x - minX, maxX - x)
@@ -860,18 +528,6 @@ private extension TellVoiceWaveView {
         }
     }
 
-    struct HarmonicOscillator {
-        var x: Float = 0
-        var v: Float = 0
-
-        mutating func step(drive: Float, omega: Float, zeta: Float, dt: Float) {
-            let a = (drive - x) * omega * omega - 2 * zeta * omega * v
-            v += a * dt
-            x += v * dt
-            x = max(-1.35, min(1.35, x))
-        }
-    }
-
     struct SignalEngine {
         static let maxBars = 27
         static let historySize = 28
@@ -884,8 +540,6 @@ private extension TellVoiceWaveView {
         static let barDecay: Float = 0.030
         private static let fastAttack: Float = 0.028
         private static let fastDecay: Float = 0.095
-        private static let slowAttack: Float = 0.115
-        private static let slowDecay: Float = 0.320
 
         var time: Float = 0
         var scanPhase: Float = 0
@@ -897,22 +551,17 @@ private extension TellVoiceWaveView {
 
         var fastEnv: Float = 0
         var bodyEnv: Float = 0
-        var slowEnv: Float = 0
 
         var barHeights: [Float] = Array(repeating: 0, count: maxBars)
-        var mode1 = HarmonicOscillator()
-        var mode2 = HarmonicOscillator()
-        var mode3 = HarmonicOscillator()
 
         private var history: [Float] = Array(repeating: 0, count: historySize)
         private var historyCursor = 0
         private var historyAccum: Float = 0
-        private var prevFastEnv: Float = 0
 
         var isHiddenSettled: Bool { opacity < 0.002 }
         var isIdleSettled: Bool {
             opacity > 0.995 && live < 0.005 && cool < 0.005 && fail < 0.005 && starting < 0.005
-                && bodyEnv < 0.005 && abs(mode1.x) < 0.004 && abs(mode1.v) < 0.01
+                && bodyEnv < 0.005 && barHeights.allSatisfy { $0 < 0.005 }
         }
 
         func isPhaseSettled(for phase: DotScopePhase) -> Bool {
@@ -932,15 +581,10 @@ private extension TellVoiceWaveView {
             starting = 0
             fastEnv = 0
             bodyEnv = 0
-            slowEnv = 0
-            prevFastEnv = 0
             barHeights = Array(repeating: 0, count: Self.maxBars)
             history = Array(repeating: 0, count: Self.historySize)
             historyCursor = 0
             historyAccum = 0
-            mode1 = HarmonicOscillator()
-            mode2 = HarmonicOscillator()
-            mode3 = HarmonicOscillator()
         }
 
         /// `.starting` shows at once, not after the phase blend (`phaseTau`).
@@ -957,11 +601,7 @@ private extension TellVoiceWaveView {
             starting = 0
             fastEnv = 0
             bodyEnv = 0
-            slowEnv = 0
             barHeights = Array(repeating: 0, count: Self.maxBars)
-            mode1 = HarmonicOscillator()
-            mode2 = HarmonicOscillator()
-            mode3 = HarmonicOscillator()
         }
 
         /// Natural German speech cadence (brief initial stillness -> syllable peaks -> breath pause -> second phrase)
@@ -1025,7 +665,6 @@ private extension TellVoiceWaveView {
 
             fastEnv = followAsymmetric(fastEnv, target: rawEnergy, attack: Self.fastAttack, decay: Self.fastDecay, dt: dt)
             bodyEnv = followAsymmetric(bodyEnv, target: rawEnergy, attack: Self.bodyAttack, decay: Self.bodyDecay, dt: dt)
-            slowEnv = followAsymmetric(slowEnv, target: rawEnergy, attack: Self.slowAttack, decay: Self.slowDecay, dt: dt)
 
             // Fixed-cadence 60 Hz rolling history for center-outward syllable propagation.
             historyAccum += dt
@@ -1054,18 +693,6 @@ private extension TellVoiceWaveView {
                     dt: dt
                 )
             }
-
-            // Elastic pluck physics for Variante B (bowstring).
-            let transient = max(0, fastEnv - prevFastEnv) * 18.0
-            prevFastEnv = fastEnv
-            let excite = (bodyEnv * 0.78 + min(0.55, transient)) * live
-            let polarity1 = sin(time * 13.5)
-            let polarity2 = cos(time * 19.2 + 0.7)
-            let polarity3 = sin(time * 26.4 - 0.5)
-            let subDT = min(dt, 1.0 / 60.0)
-            mode1.step(drive: excite * polarity1, omega: 24.0, zeta: 0.30, dt: subDT)
-            mode2.step(drive: excite * 0.72 * polarity2, omega: 35.0, zeta: 0.26, dt: subDT)
-            mode3.step(drive: excite * 0.54 * polarity3, omega: 48.0, zeta: 0.24, dt: subDT)
         }
 
         private func follow(_ value: Float, target: Float, tau: Float, dt: Float) -> Float {
@@ -1081,10 +708,9 @@ private extension TellVoiceWaveView {
 
 // MARK: - SwiftUI Wrapper
 
-/// SwiftUI bridge matching `DotScopeView` call sites in `TellVerlaufView`, `ContentView`, and `KeyboardSurfaceView`.
+/// SwiftUI bridge for the call sites in `TellVerlaufView`, `ContentView`, and `KeyboardSurfaceView`.
 struct TellVoiceWaveSwiftUI: UIViewRepresentable {
     var phase: DotScopePhase
-    var style: TellVoiceWaveStyle? = nil
     var look: DotScopeLook = .ios
     var leadingInset: CGFloat = 0
     var trailingInset: CGFloat = 0
@@ -1095,12 +721,8 @@ struct TellVoiceWaveSwiftUI: UIViewRepresentable {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
 
-    private var effectiveStyle: TellVoiceWaveStyle {
-        style ?? TellVoiceWaveStyle.resolved()
-    }
-
     func makeUIView(context: Context) -> TellVoiceWaveView {
-        let view = TellVoiceWaveView(style: effectiveStyle)
+        let view = TellVoiceWaveView()
         view.look = look
         view.leadingInset = leadingInset
         view.trailingInset = trailingInset
@@ -1114,7 +736,6 @@ struct TellVoiceWaveSwiftUI: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: TellVoiceWaveView, context: Context) {
-        uiView.style = effectiveStyle
         uiView.look = look
         uiView.leadingInset = leadingInset
         uiView.trailingInset = trailingInset

@@ -57,9 +57,6 @@ enum DevCommands {
         } else if let i = args.firstIndex(of: "--render-public") {
             guard i + 1 < args.count else { print("Nutzung: --render-public <ordner>"); exit(2) }
             exit(MainActor.assumeIsolated { PublicRenderer.run(dir: args[i + 1]) })
-        } else if let i = args.firstIndex(of: "--e2e-bench"), i + 2 < args.count {
-            Task { @MainActor in exit(await E2EBench.run(clips: args[i + 1], out: args[i + 2])) }
-            dispatchMain()
         } else if let i = args.firstIndex(of: "--residency-probe") {
             guard i + 1 < args.count else { print("Nutzung: --residency-probe <a.wav>"); exit(2) }
             Task { exit(await ResidencyProbe.run(args[i + 1])) }

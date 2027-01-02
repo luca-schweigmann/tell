@@ -35,13 +35,11 @@ public final class Engine {
     let gpu: GPU
     public let model: Model
     public var device: MTLDevice { gpu.device }
-    public var gpuProfile: GPUProfile { gpu.profile }
     let detok: Detokenizer
+    /// `Detokenizer.blockedTokens` on the GPU, one per set of allowed scripts asked for.
+    private var tokenMasks: [Set<String>: MTLBuffer] = [:]
     /// When set, every operation is timed on the GPU (slower; for finding where the time goes).
     public var profiler: Profiler?
-    /// Research opt-in: encoder/decoder layer indices to skip (empty by default -> byte-identical path).
-    public var skipEncLayers: Set<Int> = []
-    public var skipDecLayers: Set<Int> = []
     let cfg: Model.Config
     /// Set when the encoder runs on the Neural Engine (Core ML) instead of the GPU.
     private let neural: NeuralEncoder?
@@ -67,18 +65,10 @@ public final class Engine {
     /// The decoder roles that run at 4 bits; the rest run as int8. For a bundle that stores its decoder matrices already
     /// quantized this is what the bundle holds, whatever `int4` asked for at init.
     public private(set) var int4Roles: Set<Role> = []
-    /// How the bundle stores the encoder blocks' matrices: "fp16", "int8", or "mixed" when it holds both.
-    public var encoderWeights: String {
-        let matrices = ["ff1.gu.w", "ff1.down.w", "attn.qkv.w", "attn.o.w", "conv.pw1.w", "conv.pw2.w", "ff2.gu.w", "ff2.down.w"]
-        let types = Set((0..<cfg.encoder.layers).flatMap { layer in matrices.map { model.entries["enc.\(layer).\($0)"]!.dtype } })
-        return types == ["i8"] ? "int8" : types == ["f16"] ? "fp16" : "mixed"
-    }
     var dec: DecoderRefs!
     var encRefs: EncoderRefs!
     /// The word timestamp heads and their tokenizer, made the first time timestamps are asked for (Engine+Timestamps.swift).
     var alignment: (heads: AlignmentHeads, tokenizer: AlignmentTokenizer)?
-    /// Lazy research state for word-gated micro-beam search (--beam, OFF by default).
-    var beamState: BeamState?
     /// Low-priority background warmup for infrequent M-tile buckets; cancelled on deinit.
     private var backgroundWarmupTask: Task<Void, Never>?
 
@@ -90,7 +80,7 @@ public final class Engine {
     /// and reads 37% fewer bytes per token than int8.
     /// `rows`: rows per simdgroup in a role's matrix-vector product (tuning).
     /// `encoder`: `.neuralEngine` runs the encoder through Core ML (encoder.mlmodelc, from tools/export_coreml.py). It
-    /// loads in the background, and clips run on the GPU encoder until it is ready (see waitForNeuralEngine).
+    /// loads in the background, and clips run on the GPU encoder until it is ready.
     public convenience init(folder: URL = Model.defaultFolder, decoderPrecision: DecoderPrecision,
                             encoder: EncoderBackend = .gpu) throws {
         try self.init(folder: folder, int4: decoderPrecision.int4Roles, encoder: encoder)
@@ -244,6 +234,7 @@ public final class Engine {
         }
         let layers: [Layer]
         let head: Mat
+        let maskedHead: Mat  // `head` skipping the tokens a mask blocks
         let embed, finalNorm: Int
         let prep, selfAttn, selfAttnOne, crossAttn, next, embedRow: MTLComputePipelineState
         let selfAttnThreads, crossAttnThreads, selfAttnOneThreads, selfAttnOneGroups: Int
@@ -321,7 +312,7 @@ public final class Engine {
         // Model.check makes every layer store a role's matrix the same way, so a role is 4-bit in all layers or in none.
         int4Roles = Set(jobs.filter { loc[$0.name]!.four }.map(\.role))
 
-        func mat(_ name: String, _ role: Role) throws -> Mat {
+        func mat(_ name: String, _ role: Role, masked: Bool = false) throws -> Mat {
             let (epi, norm): (Epi, Bool) = switch role {
             case .qkv, .crossQ: (.store, true)
             case .selfO, .crossO, .down: (.residual, false)
@@ -337,7 +328,7 @@ public final class Engine {
                 let threads = rowChoice[role] != nil ? 256 : choice.threads
                 let K = model.entries[name]!.shape[1]
                 let kName = lanes == 32 ? "gemv_q4_r\(r)" : "gemv_q4_l\(lanes)_r\(r)"
-                let pipeline = try gpu.pipeline(kName, ints: [0: epi.rawValue, 7: Int32(K / 32)], bools: [2: true, 4: norm, 5: choice.tgCache, 6: role == .head])
+                let pipeline = try gpu.pipeline(kName, ints: [0: epi.rawValue, 7: Int32(K / 32)], bools: [2: true, 4: norm, 5: choice.tgCache, 6: role == .head, 9: masked])
                 let multiRow = try gpu.pipeline("gemv_q4_r1_rows", ints: [0: epi.rawValue, 7: Int32(K / 32)], bools: [2: true, 4: norm, 5: false, 6: false])
                 let tgBytes = choice.tgCache ? (16 * (K / 32 + 1) + K / 32 + 8) * 4 : 16
                 let perGroup = (threads / 32) * (32 / lanes) * r
@@ -345,7 +336,7 @@ public final class Engine {
                            multiRow: multiRow, multiPerGroup: 8, multiThreads: 256)
             } else {
                 let r = rowChoice[role] ?? (role == .gateUp ? 2 : 4)
-                let pipeline = try gpu.pipeline("gemv_q8_r\(r)", ints: [0: epi.rawValue], bools: [2: true, 4: norm, 6: role == .head])
+                let pipeline = try gpu.pipeline("gemv_q8_r\(r)", ints: [0: epi.rawValue], bools: [2: true, 4: norm, 6: role == .head, 9: masked])
                 let multiRow = try gpu.pipeline("gemv_q8_r1_rows", ints: [0: epi.rawValue], bools: [2: true, 4: norm, 6: false])
                 return Mat(wBuf: info.buf, q: q, s: sc, pipeline: pipeline, perGroup: 8 * r, threads: 256, tgBytes: 16,
                            multiRow: multiRow, multiPerGroup: 8, multiThreads: 256)
@@ -363,7 +354,8 @@ public final class Engine {
                              qNorm: model.offset(o + "self.qn"), kNorm: model.offset(o + "self.kn"), crossQNorm: model.offset(o + "cross.qn"),
                              cache: i * cacheStride, crossKV: i * maxT3 * 2 * dc.dim * 2)
             },
-            head: try mat(headName, .head), embed: model.offset("dec.embed"), finalNorm: model.offset("dec.norm"),
+            head: try mat(headName, .head), maskedHead: try mat(headName, .head, masked: true),
+            embed: model.offset("dec.embed"), finalNorm: model.offset("dec.norm"),
             prep: try gpu.pipeline("dec_prep"), selfAttn: try gpu.pipeline("dec_self_attn"),
             selfAttnOne: try gpu.pipeline("dec_self_attn_one"), crossAttn: try gpu.pipeline("dec_cross_attn"),
             next: try gpu.pipeline("dec_next"), embedRow: try gpu.pipeline("dec_embed"),
@@ -564,22 +556,19 @@ public final class Engine {
 
     // MARK: - public API
 
-    /// With the Neural Engine encoder, waits until it has loaded and throws if it failed to. That takes a few seconds,
-    /// or a few minutes the first time on a Mac while macOS compiles it; until then clips run on the GPU encoder.
-    /// Returns at once on the GPU encoder.
-    public func waitForNeuralEngine() throws {
-        try neural?.wait()
-    }
-
-    /// Transcribes 16 kHz mono samples in [-1, 1).
-    public func transcribe(_ audio: [Float], mode: Mode = .clean, language: String = "en") throws -> (text: String, timing: Timing) {
+    /// Transcribes 16 kHz mono samples in [-1, 1). `allowedScripts`: the scripts the text may use besides Latin
+    /// (`LanguageSelection.scripts`); nil leaves the decoder unrestricted.
+    public func transcribe(_ audio: [Float], mode: Mode = .clean, language: String = "en", allowedScripts: [String]? = nil) throws
+        -> (text: String, timing: Timing) {
         let limit = Int((cfg.mel.max_clip_s - cfg.mel.overlap_s) * 16000)
         let chunks = audio.count <= limit ? [audio[...]] : Engine.split(audio, config: cfg.mel)
-        if let neural, neural.ready, chunks.count > 1 { return try transcribePipelined(chunks, mode: mode, language: language) }
+        if let neural, neural.ready, chunks.count > 1 {
+            return try transcribePipelined(chunks, mode: mode, language: language, allowedScripts: allowedScripts)
+        }
         var timing = Timing()
         var texts: [String] = []
         for chunk in chunks {
-            let (text, t) = try transcribeGuarded(chunk, mode: mode, language: language, depth: 0)
+            let (text, t) = try transcribeGuarded(chunk, mode: mode, language: language, allowedScripts: allowedScripts, depth: 0)
             timing.add(t)
             if !text.isEmpty { texts.append(text) }
         }
@@ -591,7 +580,7 @@ public final class Engine {
     /// transcription is fast when they stop (README, "Latency after idle"). 200 ms (3,200 samples, T >= 2 frames)
     /// is enough for the GPU clock wake-up and is 5× shorter than the old one-second buffer.
     public func keepWarm() throws {
-        _ = try transcribeChunk(Engine.keepWarmSilence[...], mode: .clean, language: "en")
+        _ = try transcribeChunk(Engine.keepWarmSilence[...], mode: .clean, language: "en", allowedScripts: nil)
     }
 
     /// Length of the silence buffer used by `keepWarm()`; above the encoder's minimum of 2 mel frames.
@@ -669,11 +658,12 @@ public final class Engine {
 
     /// One chunk, skipped when silent, and decoded again as two halves (split at the quietest point near the middle)
     /// when the decoder loops or runs to its length cap without an end token.
-    private func transcribeGuarded(_ chunk: ArraySlice<Float>, mode: Mode, language: String, depth: Int) throws -> (String, Timing) {
+    private func transcribeGuarded(_ chunk: ArraySlice<Float>, mode: Mode, language: String, allowedScripts: [String]?, depth: Int) throws
+        -> (String, Timing) {
         guard Self.peakAmplitude(chunk) >= Self.silencePeakThreshold else { return ("", Timing()) }
-        let (text, t, hitCap) = try transcribeChunk(chunk, mode: mode, language: language)
+        let (text, t, hitCap) = try transcribeChunk(chunk, mode: mode, language: language, allowedScripts: allowedScripts)
         if needsRecovery(chunk, text: text, hitCap: hitCap, depth: depth) {
-            return try recover(chunk, mode: mode, language: language, depth: depth, spent: t)
+            return try recover(chunk, mode: mode, language: language, allowedScripts: allowedScripts, depth: depth, spent: t)
         }
         return (text, t)
     }
@@ -683,10 +673,13 @@ public final class Engine {
             && chunk.count >= 2 * Self.minRecoverySplitSamples
     }
 
-    private func recover(_ chunk: ArraySlice<Float>, mode: Mode, language: String, depth: Int, spent: Timing) throws -> (String, Timing) {
+    private func recover(_ chunk: ArraySlice<Float>, mode: Mode, language: String, allowedScripts: [String]?, depth: Int,
+                         spent: Timing) throws -> (String, Timing) {
         let cut = Self.quietMidpoint(chunk, win: cfg.mel.min_energy_window)
-        let (leftText, leftT) = try transcribeGuarded(chunk[chunk.startIndex..<cut], mode: mode, language: language, depth: depth + 1)
-        let (rightText, rightT) = try transcribeGuarded(chunk[cut..<chunk.endIndex], mode: mode, language: language, depth: depth + 1)
+        let (leftText, leftT) = try transcribeGuarded(chunk[chunk.startIndex..<cut], mode: mode, language: language,
+                                                      allowedScripts: allowedScripts, depth: depth + 1)
+        let (rightText, rightT) = try transcribeGuarded(chunk[cut..<chunk.endIndex], mode: mode, language: language,
+                                                        allowedScripts: allowedScripts, depth: depth + 1)
         var total = spent
         total.add(leftT)
         total.add(rightT)
@@ -740,8 +733,8 @@ public final class Engine {
     /// One chunk's text, its timing, and whether the decoder ran to its length cap without an end token.
     /// `heads`: also run the word timestamp heads on this chunk's encoder pass (their outputs are read after it returns).
     /// They read encoder blocks 8 and 18, which only the GPU encoder has, so a chunk with heads always encodes on the GPU.
-    func transcribeChunk(_ audio: ArraySlice<Float>, mode: Mode, language: String, heads: AlignmentHeads? = nil) throws
-        -> (String, Timing, Bool) {
+    func transcribeChunk(_ audio: ArraySlice<Float>, mode: Mode, language: String, allowedScripts: [String]?,
+                         heads: AlignmentHeads? = nil) throws -> (String, Timing, Bool) {
         var timing = Timing()
         let (T, T1, T2, T3) = frames(audio.count)
         guard T >= 2 else { return ("", timing, false) }
@@ -750,7 +743,7 @@ public final class Engine {
             let slot = slots[0]
             let t0 = Date()
             guard let e = try encodeNeural(audio, slot, queue: gpu.queue, profiler: profiler) else { return ("", timing, false) }
-            let d = try decode(T3: T3, cross: slot.enc, mode: mode, language: language) { _ in }
+            let d = try decode(T3: T3, cross: slot.enc, mode: mode, language: language, allowedScripts: allowedScripts) { _ in }
             let crossKV = d.cb.gpuEndTime - d.cb.gpuStartTime
             timing.mel = e.copy
             timing.encoder = e.seconds - e.copy + crossKV
@@ -764,7 +757,7 @@ public final class Engine {
         audio.withUnsafeBytes { _ = memcpy(audioBuf.contents(), $0.baseAddress!, $0.count) }
         timing.mel = Date().timeIntervalSince(t0)  // the copy; the features themselves are made on the GPU
         let t1 = Date()
-        let d = try decode(T3: T3, cross: enc, mode: mode, language: language) { pass in
+        let d = try decode(T3: T3, cross: enc, mode: mode, language: language, allowedScripts: allowedScripts) { pass in
             encodeMel(pass, samples: audio.count, T: T, audio: audioBuf, mel: melBuf, stats: melStats)
             try encodeEncoder(pass, T: T, T1: T1, T2: T2, T3: T3, heads: heads)
             heads?.encode(pass, T: T, T3: T3, mel: melBuf, melStats: melStats)
@@ -807,7 +800,8 @@ public final class Engine {
     /// in the same command buffer (the GPU encoder), then come the cross-attention keys and values, then the steps.
     /// Returns the token ids, the first command buffer, the steps encoded, the CPU time spent encoding the first, and
     /// whether the steps ran out before an end token.
-    private func decode(T3: Int, cross: MTLBuffer, mode: Mode, language: String, prefix: (Pass) throws -> Void) throws
+    private func decode(T3: Int, cross: MTLBuffer, mode: Mode, language: String, allowedScripts: [String]?,
+                        prefix: (Pass) throws -> Void) throws
         -> (ids: [Int], cb: MTLCommandBuffer, steps: Int, cpuEncode: Double, hitCap: Bool) {
         // decoder state
         guard let prompt = cfg.prompts[language]?[mode.rawValue] else {
@@ -832,6 +826,7 @@ public final class Engine {
         // Decoder steps (the first feeds the whole prompt, each later one a token), pipelined in 8-step chunks so the
         // GPU stays fed with zero bubbles while reducing CB overhead and checking unified-memory `st[1]` between chunks.
         let maxSteps = maxLen - prompt.count
+        let mask = allowedScripts.map(tokenMask)
         initIndirectArgs(idle: false)
         var encodedSteps = 0
         var inflight: [MTLCommandBuffer] = [cb]
@@ -841,7 +836,7 @@ public final class Engine {
             let n = min(8, maxSteps - encodedSteps)
             let cbStep = gpu.queue.makeCommandBuffer()!
             let stepPass = Pass(cbStep, profiler: profiler)
-            encodeSteps(stepPass, count: n, S: T3, firstRows: encodedSteps == 0 ? prompt.count : 1)
+            encodeSteps(stepPass, count: n, S: T3, firstRows: encodedSteps == 0 ? prompt.count : 1, tokenMask: mask)
             stepPass.end()
             cbStep.commit()
             inflight.append(cbStep)
@@ -852,6 +847,15 @@ public final class Engine {
         let count = Int(st[0]) + 2
         let ids = (prompt.count..<min(count, maxLen)).map { Int(tok[$0]) }
         return (ids, cb, encodedSteps, cpuEncode, st[1] == 0 && ids.count >= maxSteps)
+    }
+
+    private func tokenMask(_ allowedScripts: [String]) -> MTLBuffer {
+        let key = Set(allowedScripts)
+        if let made = tokenMasks[key] { return made }
+        let blocked = detok.blockedTokens(allowed: allowedScripts, count: cfg.decoder.vocab)
+        let mask = device.makeBuffer(bytes: blocked, length: blocked.count, options: .storageModeShared)!
+        tokenMasks[key] = mask
+        return mask
     }
 
     // MARK: - the Neural Engine path
@@ -900,7 +904,8 @@ public final class Engine {
     /// (its mel on a second command queue) while this thread decodes chunk n on the GPU, with two slots of buffers.
     /// `timing` is wall-clock honest: `encoder` counts only the time spent waiting for the encoder, plus the
     /// cross-attention keys and values.
-    private func transcribePipelined(_ chunks: [ArraySlice<Float>], mode: Mode, language: String) throws -> (text: String, timing: Timing) {
+    private func transcribePipelined(_ chunks: [ArraySlice<Float>], mode: Mode, language: String, allowedScripts: [String]?) throws
+        -> (text: String, timing: Timing) {
         final class Shared {
             var results: [Result<(copy: Double, seconds: Double)?, Error>?]
             var cancelled = false
@@ -937,7 +942,8 @@ public final class Engine {
                 sh.free.signal(); continue
             }
             let t1 = Date()
-            let d = try decode(T3: frames(chunk.count).T3, cross: slots[i % 2].enc, mode: mode, language: language) { _ in }
+            let d = try decode(T3: frames(chunk.count).T3, cross: slots[i % 2].enc, mode: mode, language: language,
+                               allowedScripts: allowedScripts) { _ in }
             sh.free.signal()
             let crossKV = d.cb.gpuEndTime - d.cb.gpuStartTime
             var t = Timing()
@@ -953,7 +959,7 @@ public final class Engine {
         }
         // Every chunk has been encoded by now, so the slots are free for the one-at-a-time path.
         for (i, spent) in redo {
-            let (text, t) = try recover(chunks[i], mode: mode, language: language, depth: 0, spent: spent)
+            let (text, t) = try recover(chunks[i], mode: mode, language: language, allowedScripts: allowedScripts, depth: 0, spent: spent)
             timing.add(t)
             texts[i] = text
         }
@@ -1263,8 +1269,10 @@ public final class Engine {
 
     /// y = W x for `rows` consecutive rows of x (row stride K) into rows of y (stride N). norm: offset of the RMSNorm
     /// weight in front of this matrix (for the pipelines built with NORM). xOffset: byte offset of the first row.
+    /// tokenMask: the blocked tokens (for `maskedHead`, whose pipeline is the only one that reads them).
     func gemv(_ pass: Pass, _ label: String, _ w: Mat, x: MTLBuffer, xOffset: Int = 0, out: MTLBuffer, N: Int, K: Int,
-                      rows: Int, norm: Int = 0, indirectSlot: Int = -1, stateBuf: MTLBuffer? = nil, bound: inout BoundState) {
+                      rows: Int, norm: Int = 0, indirectSlot: Int = -1, stateBuf: MTLBuffer? = nil, tokenMask: MTLBuffer? = nil,
+                      bound: inout BoundState) {
         let e = pass.begin(label)
         if profiler != nil { bound.reset() }
         let multi = rows > 1
@@ -1277,6 +1285,7 @@ public final class Engine {
         bound.bytes(e, &params, length: 20, index: 4)
         bound.bind(e, stateBuf ?? state, offset: 0, index: 5)
         bound.bind(e, model.buffer, offset: norm, index: 6)
+        if let tokenMask { bound.bind(e, tokenMask, offset: 0, index: 7) }
         e.setThreadgroupMemoryLength(multi ? 16 : w.tgBytes, index: 0)
         let th = multi ? w.multiThreads : w.threads
         if indirectSlot >= 0 && !multi {
@@ -1373,10 +1382,6 @@ public final class Engine {
 
         var tBytes = Int32(T3)
         for (i, l) in encRefs.layers.enumerated() {
-            if skipEncLayers.contains(i) {
-                heads?.capture(pass, layer: i, x: x, rows: T3)
-                continue
-            }
             // feed-forward 1 (half step)
             rmsnorm(pass, x: x, wOff: l.normFF1, y: xn, rows: T3, D: D, eps: c.eps)
             try gemm(pass, "gemm swiglu \(F)x\(D)", x: (xn, 0), mat: l.ff1Gu, out: (h, 0), M: T3, N: F, K: D)
@@ -1458,21 +1463,6 @@ public final class Engine {
         }
     }
 
-    public func stepCost(steps: Int, S: Int, idle: Bool) throws -> Double {
-        let tok = tokens.contents().assumingMemoryBound(to: Int32.self)
-        for i in 0..<maxLen { tok[i] = Int32(100 + i) }
-        let st = state.contents().assumingMemoryBound(to: Int32.self)
-        st[0] = 0; st[1] = idle ? 1 : 0; st[2] = 1; st[3] = Int32(maxLen); st[4] = -1
-        initIndirectArgs(idle: idle)
-        let cb = gpu.queue.makeCommandBuffer()!
-        let pass = Pass(cb)
-        encodeSteps(pass, count: steps, S: S, firstRows: 1)
-        pass.end()
-        cb.commit()
-        cb.waitUntilCompleted()
-        return (cb.gpuEndTime - cb.gpuStartTime) * 1000 / Double(steps)
-    }
-
     /// x = embeddings of the prompt's tokens, one row each (later steps load theirs in dec_next).
     func encodeEmbedding(_ pass: Pass, rows: Int) {
         var M = Int32(rows)
@@ -1488,7 +1478,7 @@ public final class Engine {
 
     /// `count` decoder steps, the first feeding `firstRows` tokens (the prompt) and the rest one each. Every kernel reads
     /// the position from `state`, so the CPU needs to know nothing about where decoding has got to.
-    private func encodeSteps(_ pass: Pass, count: Int, S: Int, firstRows: Int) {
+    private func encodeSteps(_ pass: Pass, count: Int, S: Int, firstRows: Int, tokenMask: MTLBuffer?) {
         let dc = cfg.decoder, DD = dc.dim
         let qkvN = (dc.heads + 2 * dc.kv_heads) * dc.head_dim
         var sBytes = Int32(S), eps = Float(dc.eps), maxT3Bytes = Int32(maxT3)
@@ -1502,8 +1492,7 @@ public final class Engine {
             let rows = step == 0 ? firstRows : 1
             var M = Int32(rows)
             let heads = MTLSize(width: dc.heads, height: rows, depth: 1)
-            for (li, l) in dec.layers.enumerated() {
-                if skipDecLayers.contains(li) { continue }
+            for l in dec.layers {
                 gemv(pass, "gemv qkv (norm)", l.qkv, x: xd, out: dqkv, N: qkvN, K: DD, rows: rows, norm: l.inputNorm, indirectSlot: 0, bound: &bound)
                 var e: MTLComputeCommandEncoder
                 if rows == 1 {
@@ -1566,8 +1555,9 @@ public final class Engine {
                 gemv(pass, "gemv down", l.down, x: dh, out: xd, N: DD, K: dc.ffn, rows: rows, indirectSlot: 7, bound: &bound)
             }
             // only the last row's next token matters
-            gemv(pass, "gemv head (norm)", dec.head, x: xd, xOffset: (rows - 1) * DD * 4, out: logits, N: dc.vocab, K: DD, rows: 1,
-                 norm: dec.finalNorm, indirectSlot: (rows == 1 ? 8 : -1), bound: &bound)
+            gemv(pass, "gemv head (norm)", tokenMask == nil ? dec.head : dec.maskedHead, x: xd, xOffset: (rows - 1) * DD * 4,
+                 out: logits, N: dc.vocab, K: DD, rows: 1, norm: dec.finalNorm, indirectSlot: (rows == 1 ? 8 : -1),
+                 tokenMask: tokenMask, bound: &bound)
             let e = pass.begin("dec_next")
             if profiler != nil { bound.reset() }
             e.setComputePipelineState(dec.next)

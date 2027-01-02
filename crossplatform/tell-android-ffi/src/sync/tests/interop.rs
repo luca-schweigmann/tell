@@ -40,10 +40,7 @@ fn actual_desktop_peer_roundtrips_words_aliases_snippets_meetings_markers_and_de
     new.finished = true;
     new.segments
         .push(MeetingSegment::new(0.5, 4., Speaker::Du, "Ergebnis".into()));
-    new.markers.push(MeetingMarker {
-        ts_sec: 3.25,
-        text: "Beschluss".into(),
-    });
+    new.markers.push(MeetingMarker::new(3.25, "Beschluss"));
     meetings.save(&new).unwrap();
     assert!(words.remove_term("Eisvogel"));
     assert!(words.set_alias("wald weg", "WaldWeg"));

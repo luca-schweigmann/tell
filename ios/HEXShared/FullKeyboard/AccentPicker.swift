@@ -12,7 +12,8 @@ nonisolated enum AccentCatalog {
         "$": ["$", "₩", "£", "¢", "€", "¥", "₽"],
         "€": ["€", "$", "£", "¥", "CHF", "¢"],
         "\"": ["\"", "”", "“", "„", "»", "«"],
-        ".": [".", "…"],
+        // Apple's offers only …; ? and ! save the way to their own keys.
+        ".": [".", "?", "!", "…"],
         "?": ["?", "¿"],
         "!": ["!", "¡"],
         "'": ["'", "’", "‘", "`"],
@@ -43,33 +44,13 @@ nonisolated enum AccentCatalog {
         if key == ".", field.offersDomainSuffixes {
             return domainSuffixes(for: language)
         }
+        // An iPad's 123 page in a number field: no sentence ends there.
+        if key == ".", field.isNumberPad { return [".", "…"] }
         guard let list = language.letterHolds(on: language.offered(letters))[key] ?? language.symbolHolds[key] ?? symbols[key] else {
             return nil
         }
         guard list.count > 1 else { return nil }
         return uppercase ? list.map(upper) : list
-    }
-
-    /// Settings › Labs › Quick accents: the accent a held letter picks first, the
-    /// language's most-used one where it has a table for it (`quickAccentPrimaries`, Spanish
-    /// "o" → "ó"), else the first variant after the key's own in its list (German "a" → "à").
-    /// Capitals use the callout's own mapping, and a preferred accent the key doesn't hold falls
-    /// back the same way. Nil when the key holds nothing else.
-    static func primaryVariant(
-        for base: String,
-        uppercase: Bool,
-        language: KeyboardLanguage = .english,
-        letters: KeyboardLetterLayout? = nil,
-        field: KeyboardFieldKind = .text
-    ) -> String? {
-        guard let options = options(for: base, uppercase: uppercase, language: language, letters: letters, field: field) else {
-            return nil
-        }
-        if let preferred = language.quickAccentPrimaries[base.lowercased()] {
-            let shown = uppercase ? upper(preferred) : preferred
-            if options.contains(shown) { return shown }
-        }
-        return options.dropFirst().first
     }
 
     // ẞ, Unicode's capital ß; İ for the dotless ı, as the system keyboard shows it in capitals.
@@ -110,7 +91,7 @@ nonisolated enum AccentCatalog {
         "$": "₽ ¥ € $ ¢ £ ₩",
         "&": "& §",
         "\"": "« » „ “ ” \"",
-        ".": ". …",
+        ".": ". ? ! …",
         "?": "? ¿",
         "!": "! ¡",
         "'": "` ‘ ’ '",
@@ -411,9 +392,7 @@ final class AccentCalloutView: UIView {
         context.setFillColor(palette.bubbleFill.cgColor)
         context.fillPath()
         context.restoreGState()
-        // The system cutout's lightening gradient only makes sense on the system look;
-        // a theme paints its own flat bubble.
-        if palette.theme == .automatic, palette.isDark {
+        if palette.isDark {
             // Apple's dark callout lightens toward its bottom, as its key pop-up does.
             context.saveGState()
             context.addPath(pill.cgPath)

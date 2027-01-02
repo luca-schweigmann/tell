@@ -1,30 +1,6 @@
 import SwiftUI
+import TellShared
 import UIKit
-
-/// Single choice for live dictation feedback on iOS 26+: off or preview in the keyboard.
-/// Live typing into the host field is gone in Build 35; an old "into field" preference
-/// migrates to the safe keyboard preview and the setting is written back to preview/off.
-enum LiveDictationMode: String, CaseIterable {
-    case off
-    case preview
-
-    var label: String {
-        switch self {
-        case .off: String(localized: "Off")
-        case .preview: String(localized: "Preview")
-        }
-    }
-
-    static func read(from settings: LiveDictationSettings = LiveDictationSettings()) -> LiveDictationMode {
-        if settings.showsPreview || settings.legacyTypesIntoField { return .preview }
-        return .off
-    }
-
-    func write(to settings: LiveDictationSettings = LiveDictationSettings()) {
-        settings.showsPreview = self == .preview
-        settings.typesIntoField = false
-    }
-}
 
 private extension DictationBarAutoStart {
     var label: String {
@@ -69,11 +45,74 @@ enum OfflineSpeechModel: CaseIterable {
         cohere ? .cohere : denglisch ? .denglisch : .apple
     }
 
+    /// Both downloads need at least 8 GB of memory (`D-021`); one already on stays.
+    static func availableModels(fitsLargeOffline: Bool, cohere: Bool, denglisch: Bool) -> [OfflineSpeechModel] {
+        allCases.filter { model in
+            switch model {
+            case .apple: true
+            case .denglisch: fitsLargeOffline || denglisch
+            case .cohere: fitsLargeOffline || cohere
+            }
+        }
+    }
+
+    /// Only Apple's fits this iPhone: a line that says why, not a choice of one.
+    static func showsSingleOptionNote(_ models: [OfflineSpeechModel]) -> Bool {
+        models == [.apple]
+    }
+
+    /// Its download status shows only while it is the choice in use, not while it is on as
+    /// the fallback of the best one.
+    static func showsMultilingualStatus(cohere: Bool, denglisch: Bool) -> Bool {
+        current(cohere: cohere, denglisch: denglisch) == .denglisch
+    }
+
+    /// Multilingual stays on as the fallback of the best one only once it is on the iPhone. Still
+    /// downloading, it goes off: its status is hidden then, so nobody could see or stop it.
+    static func keepsMultilingualFallbackWhenChoosingCohere(wasEnabled: Bool, isDownloaded: Bool) -> Bool {
+        wasEnabled && isDownloaded
+    }
+
+    enum ToggleStep: Equatable {
+        case setCohere(Bool)
+        case setMultilingual(Bool)
+    }
+
+    /// What a tap on `choice` changes, off before on: turning Multilingual off drops a load beside
+    /// the engine that dictates (`modelPrepGeneration`), so after Cohere it would drop Cohere's.
+    static func switchSteps(
+        to choice: OfflineSpeechModel,
+        currentCohere: Bool,
+        currentMultilingual: Bool,
+        isMultilingualDownloaded: Bool
+    ) -> [ToggleStep] {
+        let cohere = choice == .cohere
+        let multilingual = switch choice {
+        case .cohere:
+            keepsMultilingualFallbackWhenChoosingCohere(
+                wasEnabled: currentMultilingual,
+                isDownloaded: isMultilingualDownloaded
+            )
+        case .denglisch: true
+        case .apple: false
+        }
+        var steps: [ToggleStep] = []
+        if currentCohere, !cohere { steps.append(.setCohere(false)) }
+        if currentMultilingual, !multilingual { steps.append(.setMultilingual(false)) }
+        if !currentCohere, cohere { steps.append(.setCohere(true)) }
+        if !currentMultilingual, multilingual { steps.append(.setMultilingual(true)) }
+        return steps
+    }
+
+    static var singleOptionNote: String {
+        String(localized: "Ready right away with no download. Higher-accuracy offline recognition needs an iPhone with at least 8 GB of memory.")
+    }
+
     var label: String {
         switch self {
-        case .cohere: String(localized: "Standard (Recommended)")
-        case .denglisch: String(localized: "Multilingual")
-        case .apple: String(localized: "Apple (built in)")
+        case .cohere: String(localized: "Best accuracy (Recommended)")
+        case .denglisch: String(localized: "Mixed languages")
+        case .apple: String(localized: "Apple (ready now)")
         }
     }
 
@@ -82,16 +121,16 @@ enum OfflineSpeechModel: CaseIterable {
         switch self {
         case .cohere:
             String(
-                format: String(localized: "Most accurate on this iPhone · 14 languages, %@"),
+                format: String(localized: "German, English and 12 more languages offline (%@)."),
                 CohereNanoDownload.downloadSize
             )
         case .denglisch:
             String(
-                format: String(localized: "25 languages, even mixed, %@"),
+                format: String(localized: "Mix German and English. 25 languages offline (%@)."),
                 ParakeetUltraTranscriber.downloadSize
             )
         case .apple:
-            String(localized: "No download, ready right away")
+            String(localized: "No download. Less accurate with technical terms.")
         }
     }
 }
@@ -108,11 +147,9 @@ struct AdvancedSettingsPage: View {
     var opensAtTranslation = false
 
     static let translationRow = "translation"
-    static let speechRecognitionRow = "speech-recognition"
 
     private var startRow: String? {
-        if opensAtTranslation { return Self.translationRow }
-        return SettingsSnapshotFixture.startsAtSpeechRecognition ? Self.speechRecognitionRow : nil
+        opensAtTranslation ? Self.translationRow : nil
     }
     /// The Strength row is always there once Haptics is on, also on a fresh install at default Light.
     static func showsHapticStrength(hapticsOn: Bool) -> Bool { hapticsOn }
@@ -120,7 +157,6 @@ struct AdvancedSettingsPage: View {
     /// Read when the page opens, so a row doesn't vanish under the finger that turns it back.
     @State private var changed: [ChangedSetting] = []
     @State private var offersCohereMode = false
-    @State private var offersCohereLanguage = false
     @State private var cohereNano = CohereNanoSettings().isEnabled
     @State private var preciseDenglisch = KeyboardParakeetSettings.normalizeRouteBIfNeeded()
     @State private var emojiHistoryEmpty = EmojiUsageStore().isEmpty
@@ -166,7 +202,6 @@ struct AdvancedSettingsPage: View {
         .onAppear {
             changed = ChangedSetting.changed().filter { $0 != .keyFlicks || Self.runsOnIPad }
             offersCohereMode = CohereNanoSettings().transcriptMode != .clean
-            offersCohereLanguage = CohereNanoSettings().language != nil
             cohereNano = CohereNanoSettings().isEnabled
             preciseDenglisch = KeyboardParakeetSettings.normalizeRouteBIfNeeded()
             emojiHistoryEmpty = EmojiUsageStore().isEmpty
@@ -213,22 +248,6 @@ struct AdvancedSettingsPage: View {
                 .frame(minHeight: 50)
                 .id(Self.translationRow)
 
-            // While the keyboard records by itself (iOS 26 and later).
-            if #available(iOS 26.0, *) {
-                SettingsDivider()
-                let liveMode = { _ = revision; return LiveDictationMode.read() }()
-                SettingsMenuRow(
-                    title: String(localized: "Live words"),
-                    detail: String(localized: "Shows the text while you speak"),
-                    items: LiveDictationMode.allCases,
-                    selected: liveMode,
-                    label: \.label
-                ) { mode in
-                    mode.write()
-                    revision += 1
-                }
-            }
-
             SettingsDivider()
 
             // With a car, headset or headphones connected (`MicrophoneRoute`).
@@ -239,17 +258,6 @@ struct AdvancedSettingsPage: View {
                 selected: dictation.microphone,
                 label: \.label
             ) { dictation.setMicrophone($0) }
-
-            // Always reachable while Tell stays ready, not only for whoever changed it before.
-            if dictation.warmDuration.keepsWarm {
-                SettingsDivider()
-                SettingsMenuRow(
-                    title: String(localized: "Instant start duration"),
-                    items: WarmSessionDuration.allCases.filter(\.keepsWarm),
-                    selected: dictation.warmDuration,
-                    label: \.title
-                ) { dictation.selectWarmDuration($0) }
-            }
         }
     }
 
@@ -335,15 +343,12 @@ struct AdvancedSettingsPage: View {
 
     // MARK: Offline-Modell
 
-    /// Both downloads need at least 8 GB of memory (`D-021`); one already on stays.
     private var offlineModels: [OfflineSpeechModel] {
-        OfflineSpeechModel.allCases.filter { model in
-            switch model {
-            case .apple: true
-            case .denglisch: MultilingualParakeetSettings.fits() || preciseDenglisch
-            case .cohere: MultilingualParakeetSettings.fits() || cohereNano
-            }
-        }
+        OfflineSpeechModel.availableModels(
+            fitsLargeOffline: MultilingualParakeetSettings.fits(),
+            cohere: cohereNano,
+            denglisch: preciseDenglisch
+        )
     }
 
     @ViewBuilder private var multilingualStatus: some View {
@@ -370,42 +375,76 @@ struct AdvancedSettingsPage: View {
 
         // Every choice readable at once, the one in use ticked: no menu value that looks greyed out.
         SettingsSectionHeader(title: "Speech recognition")
-            .id(Self.speechRecognitionRow)
 
         SettingsCard {
             VStack(spacing: 0) {
-                ForEach(Array(offlineModels.enumerated()), id: \.offset) { index, choice in
-                    if index > 0 { SettingsDivider() }
-                    offlineModelRow(choice, isSelected: choice == model)
-                    // A model's status sits right under its own row, never under a neighbour.
-                    if choice == .cohere, cohereNano { cohereRows }
-                    if choice == .denglisch, preciseDenglisch { multilingualStatus }
+                if OfflineSpeechModel.showsSingleOptionNote(offlineModels) {
+                    SettingsRowLabel(title: OfflineSpeechModel.apple.label, detail: OfflineSpeechModel.singleOptionNote)
+                        .frame(maxWidth: .infinity, minHeight: 34, alignment: .leading)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 10)
+                        .accessibilityElement(children: .combine)
+                } else {
+                    ForEach(Array(offlineModels.enumerated()), id: \.offset) { index, choice in
+                        if index > 0 { SettingsDivider() }
+                        offlineModelRow(choice, isSelected: choice == model)
+                        // Only the choice in use has a status, right under its own row.
+                        if choice == .cohere, model == .cohere { cohereRows }
+                        if choice == .denglisch,
+                           OfflineSpeechModel.showsMultilingualStatus(cohere: cohereNano, denglisch: preciseDenglisch) {
+                            multilingualStatus
+                        }
+                    }
                 }
             }
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("settings-offline-model")
         }
+        // For the status rows' Turn off; after `selectOfflineModel` both find nothing left to do.
         .onChange(of: preciseDenglisch) { _, enabled in
-            let currentEffective = KeyboardParakeetSettings.isPreciseDenglischEnabled()
-            let currentUltra = MultilingualParakeetSettings().isEnabled
-            let currentKbd = KeyboardParakeetSettings().isEnabled
-            guard enabled != currentEffective || enabled != currentUltra || enabled != currentKbd else { return }
-            SpeechModelDownloadNetwork.shared.forgetMobileData()
-            KeyboardParakeetSettings.setPreciseDenglisch(enabled)
-            KeyboardParakeetSettings().setKeyboardState(nil)
-            dictation.multilingualParakeetChanged()
+            applyPreciseDenglisch(enabled)
         }
         .onChange(of: cohereNano) { _, enabled in
             dictation.setCohereNano(enabled: enabled)
         }
     }
 
+    private func applyPreciseDenglisch(_ enabled: Bool) {
+        let currentEffective = KeyboardParakeetSettings.isPreciseDenglischEnabled()
+        let currentUltra = MultilingualParakeetSettings().isEnabled
+        let currentKbd = KeyboardParakeetSettings().isEnabled
+        guard enabled != currentEffective || enabled != currentUltra || enabled != currentKbd else { return }
+        // Its row also offers mobile data for the keyboard's model, kept as `.english`.
+        SpeechModelDownloadNetwork.shared.forgetMobileData(for: .multilingual)
+        SpeechModelDownloadNetwork.shared.forgetMobileData(for: .english)
+        KeyboardParakeetSettings.setPreciseDenglisch(enabled)
+        KeyboardParakeetSettings().setKeyboardState(nil)
+        dictation.multilingualParakeetChanged()
+    }
+
+    /// Applies each step right away: SwiftUI doesn't promise the order of two `onChange`.
+    private func selectOfflineModel(_ choice: OfflineSpeechModel) {
+        let steps = OfflineSpeechModel.switchSteps(
+            to: choice,
+            currentCohere: cohereNano,
+            currentMultilingual: preciseDenglisch,
+            isMultilingualDownloaded: ParakeetUltraModel.isDownloaded()
+        )
+        for step in steps {
+            switch step {
+            case .setCohere(let enabled):
+                cohereNano = enabled
+                dictation.setCohereNano(enabled: enabled)
+            case .setMultilingual(let enabled):
+                preciseDenglisch = enabled
+                applyPreciseDenglisch(enabled)
+            }
+        }
+    }
+
     private func offlineModelRow(_ choice: OfflineSpeechModel, isSelected: Bool) -> some View {
         Button {
-            cohereNano = choice == .cohere
-            // The standard offline model keeps the multilingual fallback where it was:
-            // it dictates what the standard model can't.
-            if choice != .cohere { preciseDenglisch = choice == .denglisch }
+            selectOfflineModel(choice)
         } label: {
             HStack(spacing: 12) {
                 SettingsRowLabel(title: choice.label, detail: choice.detail)
@@ -441,21 +480,8 @@ struct AdvancedSettingsPage: View {
             }
         }
 
-        if offersCohereLanguage {
-            SettingsDivider()
-            SettingsMenuRow(
-                title: String(localized: "Language"),
-                items: [nil] + CohereLanguage.allCases.map(Optional.some),
-                selected: cohere.language,
-                label: \.settingsName
-            ) { language in
-                // The language also names the one the steps after recognition use, so Tell
-                // gets ready anew.
-                CohereNanoSettings().language = language
-                revision += 1
-                dictation.cohereLanguageChanged()
-            }
-        }
+        SettingsDivider()
+        SpokenLanguagesRow(dictation: dictation)
 
         MultilingualModelStatus(
             download: dictation.cohereDownload.transfer,
@@ -468,11 +494,5 @@ struct AdvancedSettingsPage: View {
         )
         .padding(.horizontal, 12)
         .padding(.bottom, 12)
-    }
-}
-
-private extension Optional where Wrapped == CohereLanguage {
-    var settingsName: String {
-        self?.displayName ?? String(localized: "Automatic")
     }
 }

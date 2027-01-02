@@ -107,10 +107,10 @@ final class ClipboardPathTests: XCTestCase {
             delivery.wire(&p, rescues: rescues)
             p.speechGate = false
             p.frontApp = { [unowned self] in other ?? self.app.bundleID }
-            p.secureNow = { secure }
+            p.fieldSafetyNow = { secure ? .sensitive : .safe }
             p.excludedApps = excluded ? [app.bundleID!] : []
             let req = DictationRequest(mode: .default, app: app.bundleID, ctx: DictationContext(bundleID: app.bundleID), terms: [], rawMode: true,
-                                       rewrite: false, boostTerms: [], sendEnter: false, incognito: incognito, appAtKeyUp: app.bundleID)
+                                       boostTerms: [], sendEnter: false, incognito: incognito, appAtKeyUp: app.bundleID)
             let out = await p.run(samples: [Int16](repeating: 0, count: 16_000), req)
             if let m = Paster.lastInsertMethod { methods.append(m) }
             for _ in 0..<max(1, settle / 20) { watch(); try? await Task.sleep(for: .milliseconds(20)) }
@@ -341,7 +341,7 @@ final class ClipboardPathTests: XCTestCase {
                 return .pasted
             }
             let request = DictationRequest(mode: .chat, app: nil, ctx: .init(), terms: [], rawMode: true,
-                                           rewrite: false, boostTerms: [], sendEnter: false, incognito: incognito)
+                                           boostTerms: [], sendEnter: false, incognito: incognito)
             let out = await pipeline.run(samples: [Int16](repeating: 0, count: 16_000), request)
             XCTAssertEqual(out.privacy != nil, incognito)
             XCTAssertEqual(out.kind, .pasted(.pasted))

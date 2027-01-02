@@ -65,11 +65,15 @@ struct FoundationModelsGroundingTests {
     @Test("Das Modell setzt „Beschluss:“ auch vor Fakten (kind fact): Etikett entfällt; Zwei-Wort-Aussagen ohne Zahl fallen weg, mit Zahl bleiben")
     func labelOnFactsAndShortClaims() async throws {
         let konten = seg("s002", 10, "Wir haben aktuell 1.850 aktive Konten, und 31 Prozent davon melden sich nie wieder an.")
-        let claims = try await enrich([
+        let drafts: [FoundationModelsEnricher.Draft] = [
             .init(text: "Beschluss: 1.850 aktive Konten sind vorhanden.", kind: .fact, segmentId: "s002", quote: "Wir haben aktuell 1.850 aktive Konten"),
             .init(text: "Konten gewachsen.", kind: .fact, segmentId: "s002", quote: "Wir haben aktuell 1.850 aktive Konten"),
             .init(text: "1.850 Konten", kind: .fact, segmentId: "s002", quote: "Wir haben aktuell 1.850 aktive Konten"),
-        ], note: "Aktive Konten", evidence: [konten])
+        ]
+        let original = try await enrich(drafts, note: "Aktive Konten", evidence: [konten])
+        #expect(original == [.init(text: konten.text, kind: .fact, evidence: [.init(segment: konten, quote: konten.text)])])
+        let affirmative = seg("s002", 10, "Wir haben aktuell 1.850 aktive Konten.")
+        let claims = try await enrich(drafts, note: "Aktive Konten", evidence: [affirmative])
         #expect(claims.map(\.text) == ["1.850 aktive Konten sind vorhanden.", "1.850 Konten"], "\(claims.map(\.text))")
         #expect(claims.allSatisfy { $0.kind == .fact })
     }
@@ -108,8 +112,9 @@ struct FoundationModelsGroundingTests {
             .init(text: "Verpflegung wird nicht erwähnt.", kind: .fact, segmentId: "s030", quote: tag.text),
             .init(text: "Raummiete 350 €", kind: .fact, segmentId: "s030", quote: tag.text),
         ], note: "Raummiete", evidence: all)
-        #expect(claims.map(\.text) == ["Raummiete 350 €"], "\(claims.map(\.text))")
-        #expect(NumberGuard.verify(claims[0], segments: all).isEmpty)
+        #expect(claims == [.init(text: tag.text, kind: .fact, evidence: [.init(segment: tag, quote: tag.text)])])
+        let claim = try #require(claims.first)
+        #expect(NumberGuard.verify(claim, segments: all).isEmpty)
     }
 
     @Test("Falsches Zitat bleibt sichtbar: wandert hinter die guten Vorschläge, belegt keinen Platz und landet unter „unsicher“")

@@ -305,8 +305,12 @@ struct OnboardingView: View {
     private static let sampleResult = FirstSentence.clean(OnboardingCopy.sampleSpoken)
 
     private var queuedHint: String {
-        preview == nil && !state.sttLoading && !state.sttReady ? OnboardingCopy.trialOffline : OnboardingCopy.trialQueued
+        guard preview == nil, !state.sttLoading, !state.sttReady else { return OnboardingCopy.trialQueued }
+        return state.modelRetryPlanned ? OnboardingCopy.modelRetrying : OnboardingCopy.trialOffline
     }
+
+    private var modelReady: Bool { preview?.warmup.map { $0 == .ready } ?? state.sttReady }
+    private var actions: WelcomeActions { welcomeActions(phase: trial, ready: modelReady, mic: micGranted) }
 
     private var trialPanel: some View {
         TellCard {
@@ -315,17 +319,19 @@ struct OnboardingView: View {
                 case .idle:
                     HStack(spacing: DS.Onboard.gapM) {
                         VStack(alignment: .leading, spacing: DS.Onboard.gapXS) {
-                            Text(micGranted ? OnboardingCopy.micHint : OnboardingCopy.sampleLabel)
+                            Text(actions.offersTrial ? OnboardingCopy.micHint : OnboardingCopy.sampleLabel)
                                 .font(DS.Onboard.rowTitle)
                             Text(OnboardingCopy.sampleSpoken).font(DS.Onboard.subtitle).foregroundStyle(DS.detail)
-                            if !micGranted {
+                            if !actions.offersTrial {
                                 Label(Self.sampleResult, systemImage: "arrow.turn.down.right").font(DS.Onboard.field)
                             }
                         }
                         Spacer(minLength: 0)
                     }
-                    if micGranted {
+                    if actions.offersTrial {
                         Text(OnboardingCopy.trialLocal).font(DS.Onboard.rowDetail).foregroundStyle(DS.detail)
+                    } else if preview == nil, state.modelRetryPlanned, !state.sttLoading {
+                        Text(OnboardingCopy.modelRetrying).font(DS.Onboard.rowDetail).foregroundStyle(DS.detail)
                     }
                 case .listening:
                     Text(OnboardingCopy.trialListening).font(DS.Onboard.rowTitle)
@@ -369,9 +375,11 @@ struct OnboardingView: View {
         HStack(spacing: DS.Onboard.gapS) {
             Text(hint).font(DS.Onboard.rowDetail).foregroundStyle(DS.detail)
             Spacer(minLength: 0)
-            Button(button) { firstSentence.start() }
-                .buttonStyle(TellSecondaryButtonStyle(height: 30))
-                .fixedSize()
+            if actions.offersTrial {
+                Button(button) { firstSentence.start() }
+                    .buttonStyle(TellSecondaryButtonStyle(height: 30))
+                    .fixedSize()
+            }
         }
     }
 
@@ -531,7 +539,7 @@ struct OnboardingView: View {
             HStack(spacing: DS.Onboard.gapM) {
                 ForEach(OnboardingKey.allCases) { k in
                     Button { choose(k) } label: {
-                        Keycap(key: k, caret: Trigger.layoutCharacter(OnboardingKey.caretKeyCode),
+                        Keycap(key: k, caret: Trigger.layoutCharacter(OnboardingKey.caretKeyCode()),
                                mouseButton: k == .mouse ? mouseButton : nil, selected: selectedKey == k,
                                lit: selectedKey == k && dictating, waiting: k == .mouse && flow.recordingMouse)
                     }
@@ -588,7 +596,9 @@ struct OnboardingView: View {
         if !model.allGranted { return OnboardingCopy.grantMissing }
         if let preview { return preview.warmup?.label ?? OnboardingCopy.modelMissing }
         if needsRestart { return OnboardingCopy.restartDetail }
-        if !state.sttReady && !state.sttLoading { return OnboardingCopy.modelMissing }
+        if !state.sttReady && !state.sttLoading {
+            return state.modelRetryPlanned ? OnboardingCopy.modelRetrying : OnboardingCopy.modelMissing
+        }
         return OnboardingCopy.waiting(granted: model.allGranted, hotkey: state.hotkeyActive)
     }
 
@@ -814,11 +824,13 @@ struct OnboardingView: View {
                 if restartShown {
                     Button(OnboardingCopy.later) { go(.done) }.buttonStyle(TellSecondaryButtonStyle(height: 30))
                 }
-                if step == .welcome && micGranted && trial == .idle {
-                    Button(OnboardingCopy.trialSkip) { go(.permissions) }
-                        .buttonStyle(TellSecondaryButtonStyle(height: 30)).fixedSize()
-                } else if step == .welcome && (trial == .listening || trial.hasResult) {
-                    discardTrial
+                if step == .welcome, let secondary = actions.secondary {
+                    if secondary == .skip {
+                        Button(OnboardingCopy.trialSkip) { go(.permissions) }
+                            .buttonStyle(TellSecondaryButtonStyle(height: 30)).fixedSize()
+                    } else {
+                        discardTrial
+                    }
                 }
                 primaryButton.fixedSize()
             }
@@ -837,17 +849,18 @@ struct OnboardingView: View {
     @ViewBuilder private var primaryButton: some View {
         switch step {
         case .welcome:
-            if trial == .listening {
+            switch actions.primary {
+            case .stop:
                 Button(OnboardingCopy.trialStop) {
                     firstSentence.finish(ready: state.sttReady)
                 }.buttonStyle(TellPrimaryButtonStyle()).keyboardShortcut(.defaultAction)
-            } else if trial == .waiting || trial == .recognizing || trial == .failed {
+            case .discard:
                 discardTrial
-            } else if micGranted && trial == .idle {
+            case .start:
                 Button(OnboardingCopy.trialStart) { firstSentence.start() }.buttonStyle(TellPrimaryButtonStyle())
-            } else if micGranted {
-                Button(trial.hasResult ? OnboardingCopy.trialContinue : OnboardingCopy.next) { go(.permissions) }.buttonStyle(TellPrimaryButtonStyle()).keyboardShortcut(.defaultAction)
-            } else {
+            case .next, .skip, .finish:
+                Button(actions.primary == .finish ? OnboardingCopy.trialContinue : OnboardingCopy.next) { go(.permissions) }.buttonStyle(TellPrimaryButtonStyle()).keyboardShortcut(.defaultAction)
+            case .allowMic:
                 Button(model.mic == .notDetermined ? OnboardingCopy.micAllow : OnboardingCopy.openSettings) { model.requestMic() }
                     .buttonStyle(TellPrimaryButtonStyle()).keyboardShortcut(.defaultAction)
             }

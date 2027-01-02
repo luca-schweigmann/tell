@@ -14,5 +14,10 @@
     "typescript": "6.0.3",
     "vitest": "4.1.12",
     "wrangler": "4.170.0"
+  },
+  "overrides": {
+    "miniflare": {
+      "ws": "8.23.4"
+    }
   }
 }

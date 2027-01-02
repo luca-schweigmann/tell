@@ -41,6 +41,9 @@ final class AppContractTests: XCTestCase {
 }
 
 final class FakeMeetingCapture: MeetingCapture {
+    var systemUnavailableReason: String?
+    var restarted: [CaptureRouteEvent.Track] = []
+    func restartStalledTrack(_ track: CaptureRouteEvent.Track) { restarted.append(track) }
     var started = 0, stopped = 0
     let mic: any TrackSink, system: any TrackSink
     init(mic: any TrackSink, system: any TrackSink) { self.mic = mic; self.system = system }
@@ -48,7 +51,9 @@ final class FakeMeetingCapture: MeetingCapture {
         guard session.isRecording else { throw MeetingSessionState.StartError.consentMissing }
         started += 1
     }
-    func stop() { stopped += 1 }
+    /// läuft mitten im Abschalten, wie ein letzter Callback des Geräts
+    var onStop: () -> Void = {}
+    func stop() { stopped += 1; onStop() }
     var markers: [TimelineMarker] { [] }
     var onRouteEvent: (@Sendable (CaptureRouteEvent) -> Void)?
 }

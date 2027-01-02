@@ -27,17 +27,19 @@ enum DeliveryContracts {
                    && out.literal == "Hier ist mein Kalender-Link, buch dir was." && at?.location == 7 && changed == nil,
                    "'\(inserted)' literal='\(out.literal ?? "-")'")
         }
-        // Text markiert + „Speicher das als Snippet Signatur“: angelegt, nichts eingefügt, nichts umgeschrieben
+        // Text markiert + „Speicher das als Snippet Signatur“: angelegt, nichts eingefügt
         do {
             let r = PipelineContracts.Rig()
             var saved: [(String, String)] = []
             var p = r.pipeline(local: { _, _ in LocalSTT.Output(text: "Speicher das als Snippet Signatur", ms: 5) })
+            let model = FakePolishModel()
+            p.polisher = LocalPolisher(engine: .appleIntelligence, model: model)
             p.saveSnippet = { t, x in saved.append((t, x)); return .added(Snippet(id: "s1", trigger: t, text: x, rev: 1, device: "t", updated: 0)) }
             var ctx = DictationContext(bundleID: "com.apple.mail"); ctx.selectedText = "Viele Grüße\nAlex"
-            let out = await p.run(samples: samples, r.req("com.apple.mail", ctx: ctx, rewrite: true))
+            let out = await p.run(samples: samples, r.req("com.apple.mail", ctx: ctx))
             report("Snippets per Stimme: markierter Text + „Speicher das als Snippet Signatur“ → angelegt, Auswahl unverändert",
                    out.kind == .snippetSaved(trigger: "Signatur", id: "s1") && saved.first?.0 == "Signatur"
-                   && saved.first?.1 == "Viele Grüße\nAlex" && r.pasted.isEmpty && r.history.count() == 0,
+                   && model.calls == 0 && saved.count == 1 && saved.first?.1 == "Viele Grüße\nAlex" && r.pasted.isEmpty && r.history.count() == 0,
                    "\(out.kind) verlauf=\(r.history.count())")
         }
         // Passwortfeld: Snippets werden nie expandiert (und nichts eingefügt)
@@ -95,7 +97,7 @@ enum DeliveryContracts {
         // 3) Inkognito + Secure Input erst beim Einfügen: ebenso nie Zwischenablage
         do {
             let (r, p0, sink) = rig()
-            var p = p0; p.secureNow = { true }
+            var p = p0; p.fieldSafetyNow = { .sensitive }
             var q = r.req("com.apple.Notes", raw: true); q.incognito = true
             let out = await p.run(samples: samples, q)
             report("Rettung: Inkognito + Secure Input beim Einfügen → Puffer, nie Zwischenablage",

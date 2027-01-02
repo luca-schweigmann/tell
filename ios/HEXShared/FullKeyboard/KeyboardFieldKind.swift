@@ -22,7 +22,7 @@ nonisolated extension KeyboardFieldKind {
     /// difference is its `.` key. URL and email fields type addresses.
     var takesWords: Bool { self == .text || self == .webSearch }
 
-    /// Fields where long-pressing `.` offers top-level domain suffixes instead of `…`.
+    /// Fields where long-pressing `.` offers top-level domain suffixes instead of `AccentCatalog`'s marks.
     var offersDomainSuffixes: Bool { self == .url || self == .email || self == .webSearch }
 
     var isNumberPad: Bool { self == .numberPad || self == .decimalPad }

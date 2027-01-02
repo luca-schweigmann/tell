@@ -1,7 +1,7 @@
 //! 16-bit-PCM-WAV (RIFF, 44-Byte-Kopf) schreiben, lesen und reparieren. Das Format ist das von `WavWriter.swift`.
 
 use std::fs::File;
-use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 pub const HEADER_LEN: u64 = 44;
@@ -111,15 +111,38 @@ fn info_of(f: &mut File) -> io::Result<Option<Info>> {
     }))
 }
 
+fn plausible(rate: u32) -> bool {
+    (8_000..=192_000).contains(&rate)
+}
+
+/// Abtastrate aus dem Kopf einer liegengebliebenen Aufnahme. Ist die Kennung zerstört, zählen die Format-Felder, solange sie
+/// zu unserem Kopf passen (PCM, mono, 16 bit). `None`: unlesbar oder keine Rate, die es gibt.
+pub fn recorded_rate(f: &mut File) -> io::Result<Option<u32>> {
+    f.seek(SeekFrom::Start(0))?;
+    if let Some(info) = info_of(f)? {
+        return Ok(Some(info.sample_rate).filter(|rate| plausible(*rate)));
+    }
+    let mut buf = [0u8; HEADER_LEN as usize];
+    f.seek(SeekFrom::Start(0))?;
+    if f.read_exact(&mut buf).is_err() {
+        return Ok(None);
+    }
+    let rate = u32::from_le_bytes([buf[24], buf[25], buf[26], buf[27]]);
+    Ok((plausible(rate) && buf[20..36] == header(0, rate, 1)[20..36]).then_some(rate))
+}
+
 /// Eine Aufnahme ohne `finish` (Absturz): Kopf aus der Dateigröße neu setzen. Gibt die Zahl der Samples zurück.
+/// `fallback_rate` gilt nur, wenn im Kopf keine brauchbare Rate steht ([`recorded_rate`]).
 pub fn repair(f: &mut File, fallback_rate: u32) -> io::Result<u64> {
-    let info = info_of(f)?;
+    let rate = recorded_rate(f)?;
+    f.seek(SeekFrom::Start(0))?;
+    let info = info_of(f)?.filter(|info| plausible(info.sample_rate));
     let size = f.metadata()?.len();
     let data_bytes = size.saturating_sub(HEADER_LEN) & !1;
     if info.is_none() {
         // Kopf kaputt oder nie geschrieben: Standard-Kopf voranstellen (die ersten 44 Byte sind ohnehin Kopf-Platz)
         f.seek(SeekFrom::Start(0))?;
-        f.write_all(&header(data_bytes as u32, fallback_rate, 1))?;
+        f.write_all(&header(data_bytes as u32, rate.unwrap_or(fallback_rate), 1))?;
     } else {
         patch_sizes(f, data_bytes)?;
     }
@@ -128,62 +151,33 @@ pub fn repair(f: &mut File, fallback_rate: u32) -> io::Result<u64> {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct Pcm {
-    pub samples: Vec<i16>,
+pub struct Pcm<T = i16> {
+    pub samples: Vec<T>,
     pub sample_rate: u32,
     pub channels: u16,
 }
 
 /// 16-bit-PCM lesen, nachsichtig: steht im Kopf 0 oder mehr als in der Datei liegt, zählt der Rest der Datei.
 pub fn read_pcm16(path: &Path) -> io::Result<Pcm> {
-    let d = std::fs::read(path)?;
-    let bad = |m: &str| io::Error::new(io::ErrorKind::InvalidData, format!("{m}: {}", path.display()));
-    if d.len() < 12 || &d[0..4] != b"RIFF" || &d[8..12] != b"WAVE" {
-        return Err(bad("kein RIFF/WAV"));
-    }
-    let u16_at = |o: usize| u16::from_le_bytes([d[o], d[o + 1]]);
-    let u32_at = |o: usize| u32::from_le_bytes([d[o], d[o + 1], d[o + 2], d[o + 3]]);
-    let (mut rate, mut channels, mut bits) = (16_000u32, 1u16, 16u16);
-    let mut i = 12usize;
-    while i + 8 <= d.len() {
-        let id = &d[i..i + 4];
-        let size = u32_at(i + 4) as usize;
-        if id == b"fmt " && i + 24 <= d.len() {
-            channels = u16_at(i + 10);
-            rate = u32_at(i + 12);
-            bits = u16_at(i + 22);
-        }
-        if id == b"data" {
-            if bits != 16 {
-                return Err(bad(&format!("{bits} bit statt 16")));
-            }
-            let start = i + 8;
-            let remaining = d.len() - start;
-            let n = if size == 0 || size > remaining { remaining } else { size } & !1;
-            let samples = d[start..start + n].chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect();
-            return Ok(Pcm { samples, sample_rate: rate, channels });
-        }
-        i += 8 + size + (size & 1);
-    }
-    Err(bad("kein data-Chunk"))
+    read_samples(path, std::convert::identity)
+}
+
+pub(crate) fn normalized(sample: i16) -> f32 {
+    sample as f32 / 32768.0
 }
 
 pub fn to_f32(samples: &[i16]) -> Vec<f32> {
-    samples.iter().map(|s| *s as f32 / 32768.0).collect()
+    samples.iter().copied().map(normalized).collect()
 }
 
-/// Gleitkomma-PCM, blockweise aus der WAV-Datei gelesen (kein voller i16-Zwischenpuffer: spart bei 20 Minuten
-/// Aufnahmen den 38–115 MB großen Speicher-Peak von `read_pcm16` + `to_f32`).
-#[derive(Debug, Clone, PartialEq)]
-pub struct PcmF32 {
-    pub samples: Vec<f32>,
-    pub sample_rate: u32,
-    pub channels: u16,
-}
+pub type PcmF32 = Pcm<f32>;
 
-/// 16-bit-PCM blockweise lesen und direkt in `-1.0..=1.0` wandeln. Verhält sich tolerant wie `read_pcm16`:
-/// Kopfangaben jenseits des Dateiendes zählen nur bis zum tatsächlichen Ende, fehlende/übergroße Längen werden geklemmt.
+/// Direkt in Gleitkomma-PCM wandeln, ohne einen zweiten, vollständigen i16-Puffer.
 pub fn read_f32(path: &Path) -> io::Result<PcmF32> {
+    read_samples(path, normalized)
+}
+
+fn read_samples<T>(path: &Path, convert: impl Fn(i16) -> T) -> io::Result<Pcm<T>> {
     let mut f = BufReader::with_capacity(64 << 10, File::open(path)?);
     let bad = |m: &str| io::Error::new(io::ErrorKind::InvalidData, format!("{m}: {}", path.display()));
     let mut head = [0u8; 12];
@@ -202,7 +196,7 @@ pub fn read_f32(path: &Path) -> io::Result<PcmF32> {
             if size < 16 {
                 return Err(bad("fmt-Chunk zu kurz"));
             }
-            let mut fmt = vec![0u8; 16];
+            let mut fmt = [0u8; 16];
             f.read_exact(&mut fmt)?;
             channels = u16::from_le_bytes([fmt[2], fmt[3]]);
             rate = u32::from_le_bytes([fmt[4], fmt[5], fmt[6], fmt[7]]);
@@ -217,41 +211,35 @@ pub fn read_f32(path: &Path) -> io::Result<PcmF32> {
             if bits != 16 {
                 return Err(bad(&format!("{bits} bit statt 16")));
             }
-            let declared = (size > 0).then_some(size);
-            let mut remaining = declared;
-            let mut samples = Vec::with_capacity(declared.unwrap_or(16_000).min(1 << 20) as usize / 2);
-            let mut buf = [0u8; 64 * 1024];
-            let mut carry: Option<u8> = None;
-            loop {
-                let want = remaining.map(|r| r.min(buf.len() as u64) as usize).unwrap_or(buf.len());
-                if want == 0 {
-                    break;
-                }
-                let n = f.read(&mut buf[..want])?;
-                if n == 0 {
-                    break;
-                }
-                let mut data = &buf[..n];
-                if let Some(lo) = carry.take() {
-                    samples.push(i16::from_le_bytes([lo, data[0]]) as f32 / 32768.0);
-                    data = &data[1..];
-                }
-                let chunks = data.chunks_exact(2);
-                let rem = chunks.remainder().first().copied();
-                samples.extend(chunks.map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0));
-                carry = rem;
-                if let Some(r) = remaining.as_mut() {
-                    *r = r.saturating_sub(n as u64);
-                    if *r == 0 {
-                        if size & 1 == 1 {
-                            let mut pad = [0u8; 1];
-                            let _ = f.read(&mut pad);
-                        }
-                        break;
-                    }
-                }
+            // Nur tatsächlich vorhandene Bytes reservieren, auch bei unvollständigem WAV-Kopf.
+            let mut samples = Vec::new();
+            let meta = f.get_ref().metadata()?;
+            if meta.is_file() {
+                let available = meta.len().saturating_sub(f.stream_position()?);
+                let bytes = if size == 0 { available } else { size.min(available) };
+                let count = usize::try_from(bytes / 2).map_err(|_| bad("WAV-Datei zu groß"))?;
+                samples.try_reserve_exact(count).map_err(|_| io::ErrorKind::OutOfMemory)?;
             }
-            return Ok(PcmF32 { samples, sample_rate: rate, channels });
+            let mut data = f.take(if size == 0 { u64::MAX } else { size });
+            let mut carry = None;
+            loop {
+                let block = data.fill_buf()?;
+                if block.is_empty() {
+                    break;
+                }
+                let n = block.len();
+                let bytes = if let Some(lo) = carry {
+                    samples.push(convert(i16::from_le_bytes([lo, block[0]])));
+                    &block[1..]
+                } else {
+                    block
+                };
+                let (pairs, rest) = bytes.as_chunks::<2>();
+                samples.extend(pairs.iter().map(|&pair| convert(i16::from_le_bytes(pair))));
+                carry = rest.first().copied();
+                data.consume(n);
+            }
+            return Ok(Pcm { samples, sample_rate: rate, channels });
         }
         let skip = size + (size & 1);
         f.seek(SeekFrom::Current(skip as i64))?;
@@ -261,6 +249,23 @@ pub fn read_f32(path: &Path) -> io::Result<PcmF32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Auch ein heiler RIFF-Kopf zählt nur mit einer Abtastrate, die es gibt. `repair` ersetzt sie dann durch die Ausweich-Rate.
+    #[test]
+    fn an_intact_header_with_an_absurd_rate_counts_as_unreadable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rate.wav");
+        for (rate, plausible) in [(0u32, false), (7_999, false), (8_000, true), (48_000, true), (192_000, true), (192_001, false), (4_000_000_000, false)] {
+            let mut wav = encode(&[1, 2, 3], 16_000);
+            wav[24..28].copy_from_slice(&rate.to_le_bytes());
+            std::fs::write(&path, wav).unwrap();
+            let mut file = std::fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
+            assert_eq!(recorded_rate(&mut file).unwrap(), plausible.then_some(rate), "{rate}");
+            assert_eq!(repair(&mut file, 16_000).unwrap(), 3, "{rate}");
+            let pcm = read_pcm16(&path).unwrap();
+            assert_eq!((pcm.sample_rate, pcm.samples), (if plausible { rate } else { 16_000 }, vec![1, 2, 3]), "{rate}");
+        }
+    }
 
     #[test]
     fn encode_read_roundtrip() {
@@ -287,6 +292,27 @@ mod tests {
         let truncated = dir.path().join("t.wav");
         std::fs::write(&truncated, &std::fs::read(&p).unwrap()[..44 + 4000]).unwrap();
         assert_eq!(read_f32(&truncated).unwrap().samples.len(), 2000);
+    }
+
+    #[test]
+    fn both_readers_skip_padded_chunks_and_obey_the_audio_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chunks.wav");
+        let samples: Vec<_> = (0..65_537).map(|i| i as i16).collect();
+        let mut wav = encode(&samples, 48_000);
+        wav[22..24].copy_from_slice(&2u16.to_le_bytes());
+        wav.splice(36..36, *b"JUNK\x03\0\0\0abc\0");
+        wav.push(0xff);
+        for (declared, len) in [(0, samples.len()), (u32::MAX, samples.len()), (65_537, 32_768), (2, 1)] {
+            wav[52..56].copy_from_slice(&declared.to_le_bytes());
+            std::fs::write(&path, &wav).unwrap();
+            let pcm = read_pcm16(&path).unwrap();
+            assert_eq!((pcm.sample_rate, pcm.channels), (48_000, 2));
+            assert_eq!(pcm.samples, samples[..len]);
+            let floats = read_f32(&path).unwrap();
+            assert_eq!((floats.sample_rate, floats.channels), (48_000, 2));
+            assert_eq!(floats.samples, to_f32(&samples[..len]));
+        }
     }
 
     #[test]

@@ -94,7 +94,7 @@ const AUDIO_ACCEPT = ".wav,.mp3,.m4a,.mp4,.wma,.aac,.flac,.ogg,.webm,.mov,audio/
    VERLAUF  (dichte Liste nach Tagen, echtes App-Icon, Hover-Aktionen)
    ====================================================================== */
 function pageVerlauf(root) {
-  let items = null, sig = "", fixing = 0, rescueSig = "";
+  let items = null, sig = "", fixing = 0, rescueSig = "", rescueCard;
   const banner = el("div");
   /* Rettungskarte: Diktat, das nicht im Feld ankam (oben im Verlauf) */
   const rescueSlot = el("div", { class: "rescue-slot" });
@@ -103,15 +103,21 @@ function pageVerlauf(root) {
   const list = el("div", null, el("div", { class: "skel" }), el("div", { class: "skel" }), el("div", { class: "skel" }));
   const head = el("div", { class: "head" }, el("div", { class: "grow" }, el("h1", null, "Verlauf")));
   const isLinux = platformCaps().platform === "linux";
-  const practice = btnI("wave", "Diktat üben", "ghost practice", () => onboarding(2));
-  practice.hidden = true;
-  head.append(practice);
-  let insertLastBtn = null;
+  const actions = [{ icon: "wave", label: "Diktat üben", cls: "practice", onclick: () => onboarding(2) }];
   /* Unter Linux fügt Tell am Cursor ein, und der steht nach dem Klick in diesem Fenster. Erst wenn der Nutzer ins Zielfeld
-     gewechselt ist, geht der Auftrag raus, sonst landete der Text in Tell und gälte als eingefügt. */
+     gewechselt ist, geht der Auftrag raus, sonst landete der Text in Tell und gälte als eingefügt. Andere Seite, andere
+     oder verworfene Karte: das Warten endet sofort, und es wird nichts eingefügt. */
+  let waiting = null;
+  const stopWaiting = () => { waiting?.abort(); waiting = null; };
+  polls.push({ stop: stopWaiting });
   async function targetWindow() {
     if (!isLinux) return;
-    const pause = ms => new Promise(r => setTimeout(r, ms));
+    stopWaiting();
+    const { signal } = waiting = new AbortController();
+    const pause = ms => new Promise((done, stop) => {
+      const t = setTimeout(done, ms);
+      signal.addEventListener("abort", () => { clearTimeout(t); stop(Object.assign(new Error("Nicht eingefügt."), { cancelled: true })); }, { once: true });
+    });
     const focused = () => document.hasFocus();
     if (focused()) toast("Klick jetzt in das Feld für deinen Text.");
     for (const end = Date.now() + 15000; focused() && Date.now() < end;) await pause(100);
@@ -120,22 +126,18 @@ function pageVerlauf(root) {
   }
   async function insertLast(btn) {
     if (!btn || btn.disabled) return;
-    const label = btn.textContent;
-    btn.disabled = true; btn.textContent = "Fügt ein …";
+    btn.disabled = true;
     try { await targetWindow(); await POST("/api/history/last/insert"); toast("Letztes Diktat eingefügt"); }
-    catch (e) { fail(e); }
-    finally { btn.disabled = false; btn.textContent = label; }
+    catch (e) { if (!e.cancelled) fail(e); }
+    finally { btn.disabled = false; }
   }
-  if (isLinux) {
-    insertLastBtn = btnI("arrowRight", "Letztes Diktat hier einfügen", "sm", e => insertLast(e.currentTarget));
-    insertLastBtn.hidden = true;
-    head.append(insertLastBtn);
-  }
+  if (isLinux) actions.push({ icon: "arrowRight", label: "Letztes Diktat hier einfügen", cls: "insert-last", onclick: e => insertLast(e.currentTarget) });
   const canImport = !isLinux;
   if (canImport) {
     const picker = el("input", { type: "file", accept: AUDIO_ACCEPT, hidden: true, "aria-label": "Audiodatei wählen" });
     picker.onchange = () => { const f = picker.files?.[0]; picker.value = ""; if (f) importFile(f); };
-    head.append(picker, btnI("plus", "Datei transkribieren", "sm import-file", () => picker.click()));
+    head.append(picker);
+    actions.push({ icon: "plus", label: "Datei transkribieren", cls: "import-file", onclick: () => picker.click() });
     root.addEventListener("dragover", e => { if ([...(e.dataTransfer?.types || [])].includes("Files")) { e.preventDefault(); root.classList.add("dropping"); } });
     root.addEventListener("dragleave", e => { if (e.target === root) root.classList.remove("dropping"); });
     root.addEventListener("drop", e => {
@@ -153,14 +155,19 @@ function pageVerlauf(root) {
       await api("POST", `/api/history/transcribe?name=${encodeURIComponent(file.name)}`, undefined, { raw: file, timeoutMs: 300000 });
     } catch (e) { fail(e); }
   }
+  const more = moreMenu(actions), practice = $(".practice", more), insertLastBtn = $(".insert-last", more);
+  head.append(more);
+  refreshActions();
   root.append(head, rescueSlot, learnSlot, banner, list);
 
   function renderRescue(r) {
     const nsig = r ? JSON.stringify([r.cardId, r.text, r.inserting]) : "";
     if (nsig === rescueSig) return;
     rescueSig = nsig;
+    if (r?.cardId !== rescueCard) stopWaiting();
+    rescueCard = r?.cardId;
     if (!r) { rescueSlot.replaceChildren(); return; }
-    const gone = () => { rescueSig = ""; rescueSlot.replaceChildren(); };
+    const gone = () => { stopWaiting(); rescueSig = ""; rescueCard = undefined; rescueSlot.replaceChildren(); };
     /* 409: seit der Anzeige kam ein neueres Diktat. Der Klick galt der alten Karte, also jetzt die aktuelle zeigen. */
     const failed = e => { if (e.status === 409 && e.data && "rescue" in e.data) renderRescue(e.data.rescue); fail(e); };
     const copyB = btnI("copy", "Kopieren", "sm rescue-copy", async () => {
@@ -170,7 +177,7 @@ function pageVerlauf(root) {
     const insertB = btnI("arrowRight", "Einfügen", "sm primary rescue-insert", async () => {
       insertB.disabled = true;
       try { await targetWindow(); await POST("/api/history/last/insert", { id: r.cardId }); gone(); toast("Eingefügt"); }
-      catch (e) { insertB.disabled = false; failed(e); }
+      catch (e) { insertB.disabled = false; if (!e.cancelled) failed(e); }
     });
     if (!isLinux) insertB.title = "Strg+Alt+V";
     if (r.inserting) insertB.disabled = true;
@@ -179,9 +186,10 @@ function pageVerlauf(root) {
     card.append(
       el("div", { class: "lab" },
         el("div", { class: "t" }, `Nicht eingefügt – ${r.detail && r.detail !== "Nicht eingefügt" ? r.detail : "gesichert"}`),
-        el("div", { class: "s rescue-text", style: "white-space:pre-wrap;overflow-wrap:anywhere;max-height:4.5em;overflow:hidden" }, r.text)),
+        el("div", { class: "s rescue-text" }, r.text)),
       copyB, insertB,
       iconBtn("x", "Verwerfen", async () => {
+        stopWaiting();
         try { await POST("/api/rescue/dismiss", { id: r.cardId }); gone(); } catch (e) { failed(e); }
       }, "sm rescue-dismiss"));
     rescueSlot.replaceChildren(card);
@@ -204,17 +212,19 @@ function pageVerlauf(root) {
       iconBtn("x", "Hinweis ausblenden", () => learnSlot.replaceChildren(), "sm"));
     learnSlot.replaceChildren(note);
   }
-  function refreshInsert() {
+  function refreshActions() {
     practice.hidden = !items?.length || !!S.status?.recording || !!S.status?.busy;
-    if (!insertLastBtn) return;
+    if (!insertLastBtn) return more.refresh();
     const n = S.status?.pending || 0;
     const salvage = (items || []).some(i => i.status === "pending" || i.status === "failed" || i.quarantined);
     insertLastBtn.hidden = !(n > 0 || salvage || (items && items.length > 0));
+    more.refresh();
   }
 
   function renderBanner() {
-    const n = S.status?.pending || 0;
-    refreshInsert();
+    /* Nicht Verstandenes wartet nicht auf Text: es steht mit eigenem Hinweis in der Liste */
+    const n = Math.max(0, (S.status?.pending || 0) - (S.status?.notUnderstood || 0));
+    refreshActions();
     const first = $(".first-use", list);
     if (first) explainFirstUse(first);
     if (!n) { banner.replaceChildren(); delete banner.dataset.n; localStorage.removeItem("tell.pendingHidden"); return; }
@@ -256,9 +266,9 @@ function pageVerlauf(root) {
 
   function render() {
     if (!items) return;
-    refreshInsert();
+    refreshActions();
     if (!items.length) {
-      const first = el("div", { class: "first-use" }, artwork(), el("h2"), el("p"),
+      const first = el("div", { class: "first-use" }, signet(), el("h2"), el("p"),
         btnI("copy", START_COMMAND, "start-service", async e => {
           const button = e.currentTarget;
           if (await copyText(START_COMMAND)) flashCopied(button, "Befehl kopiert");
@@ -288,9 +298,28 @@ function pageVerlauf(root) {
     $(".h-main", wrap).setAttribute("aria-expanded", String(o));
   }
 
+  /* Nur auf Klick: dieselbe Sprachwahl führt zum selben Ergebnis, von selbst versucht Tell es nicht noch einmal */
+  async function convertAgain(btn) {
+    btn.disabled = true; btn.textContent = "Wandelt um …";
+    try {
+      await POST("/api/history/recover");
+      toast("Wird erneut umgewandelt");
+      const waiting = () => items?.some(i => i.id === btn.dataset.again && i.notUnderstood);
+      for (let i = 0; i < 20 && btn.isConnected && waiting(); i++) {
+        await new Promise(r => setTimeout(r, 1000));
+        if (!fixing) await load();
+      }
+    } catch (e) { fail(e); }
+    btn.disabled = false; btn.textContent = "Erneut umwandeln";
+  }
+
   function histItem(it) {
     const d = toDate(it.timestamp);
-    const pending = it.status === "pending";
+    /* Offen, aber schon erkannt, in einer Schrift, die keine gewählte Sprache benutzt */
+    const missed = !!it.notUnderstood;
+    /* Abgebrochen oder dauerhaft gescheitert: Das Audio bleibt, aber von selbst kommt kein Text mehr */
+    const stuck = !it.text && (it.aborted ? "Abgebrochen" : it.quarantined ? "Nicht umgewandelt" : "");
+    const pending = it.status === "pending" && !missed && !stuck;
     const wrap = el("div", { class: "h-item", role: "listitem", "data-id": it.id });
     const text = el("div", { class: "h-text" + (it.text ? "" : " wait") });
     const main = el("div", { role: "button", tabindex: "0", class: "h-main", "aria-expanded": "false" }, appIcon(pick(it, "iconKey", "appExe"), it.app), text);
@@ -317,7 +346,7 @@ function pageVerlauf(root) {
       if (it.text) {
         paintWords(text, it.text, word => fixWord(word));
         if (markFixed) markFixedWords(it.text, markFixed);
-      } else text.textContent = pending ? "Wird noch umgewandelt" : "Kein Text";
+      } else text.textContent = stuck ? stuck : missed ? "Nicht verstanden" : pending ? "Wird noch umgewandelt" : "Kein Text";
       text.classList.toggle("wait", !it.text);
     }
     async function fixWord(heard) {
@@ -365,7 +394,7 @@ function pageVerlauf(root) {
       const del = btnI("trash", "Löschen", "ghost sm danger", async () => {
         try { await DEL(`/api/history/${encodeURIComponent(it.id)}`); items = items.filter(x => x.id !== it.id); sig = ""; render(); toast("Diktat gelöscht"); } catch (err) { fail(err); }
       });
-      if (pending) del.disabled = true;
+      del.disabled = !(it.deletable ?? !pending);   // läuft noch oder wartet auf Text
       const edit = btnI("pencil", "Text bearbeiten", "ghost sm edit-text", () => showEditor());
       if (!it.text) edit.disabled = true;
       const literal = it.hasLiteral ? btnI("quote", "Wörtlich", "ghost sm literal", async () => {
@@ -377,9 +406,12 @@ function pageVerlauf(root) {
       }) : null;
       if (literal) literal.title = "Snippet rückgängig: so einsetzen, wie gesprochen";
       const meta = [it.app, it.durationSec ? `${fmtDur(it.durationSec)} gesprochen` : null, d ? fmtDate(d) : null].filter(Boolean).join(", ");
+      const again = missed ? btnI(null, "Erneut umwandeln", "sm again", e => convertAgain(e.currentTarget)) : null;
+      if (again) again.dataset.again = it.id;
       more.replaceChildren(
-        it.rawText && it.rawText !== it.text ? el("div", { class: "raw" }, el("span", null, "Gesprochen: "), it.rawText) : "",
-        el("div", { class: "acts num" }, el("span", null, meta), el("span", { class: "sp" }), literal, edit, del));
+        missed ? el("div", { class: "raw missed" }, "Der erkannte Text passt zu keiner deiner Diktiersprachen. Prüfe sie unter Einstellungen › Diktieren und wandle die Aufnahme dann erneut um.") : "",
+        it.rawText && it.rawText !== it.text ? el("div", { class: "raw" }, el("span", null, missed ? "Erkannt: " : "Gesprochen: "), it.rawText) : "",
+        el("div", { class: "acts num" }, el("span", null, meta), el("span", { class: "sp" }), again, literal, missed ? null : edit, del));
     }
     /* Volltext-Korrektur: ganzen Text ändern, Tell lernt daraus; Zeitstempel bleibt der der Aufnahme */
     function showEditor() {
@@ -438,7 +470,7 @@ function pageVerlauf(root) {
       const r = await GET("/api/history");
       renderRescue(r.rescue || null);
       const next = r.items || [];
-      const nsig = JSON.stringify(next.map(i => [i.id, i.status, i.text, i.hasLiteral]));
+      const nsig = JSON.stringify(next.map(i => [i.id, i.status, i.text, i.hasLiteral, i.notUnderstood, i.quarantined, i.aborted, i.deletable]));
       if (nsig === sig && !force) return; sig = nsig; items = next; render();
     } catch (e) { if (!items) list.replaceChildren(emptyState("warn", "Verlauf lädt nicht", e.message)); }
   }

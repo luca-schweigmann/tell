@@ -35,7 +35,6 @@ extension FullKeyboardEngine {
             before: target.documentContextBeforeInput,
             after: target.documentContextAfterInput,
             hasText: target.hasText,
-            hapticsEnabled: trackpadSelectionState.hapticsEnabled,
             wrapWidth: TrackpadCursor.wrapWidth(forWidth: width),
             lineHeight: Self.trackpadFont().lineHeight,
             width: Self.trackpadWidth
@@ -44,7 +43,7 @@ extension FullKeyboardEngine {
         var fields = [TypingLogField("id", .int(id))]
         if hold { fields.append(TypingLogField("hold", .bool(true))) }
         typingLog?.ui("trackpad_start", fields)
-        trackpadSelectionState.onHaptic?(TrackpadHapticEvent(kind: .latch, timestamp: startTime))
+        onTrackpadLatch?()
         onChange?()
     }
 
@@ -56,7 +55,6 @@ extension FullKeyboardEngine {
         let sample = TrackpadCursor.Sample(time: time, point: point)
         touch.trackpadPath = time > last.time ? touch.trackpadPath.suffix(7) + [sample] : [sample]
         guard var state = touch.trackpad else { return 0 }
-        state.setBoundaryHapticsEnabled(trackpadSelectionState.hapticsEnabled)
         var preOffset = 0
         if state.nearsEdge, catchUp(&state) { preOffset = state.settle(at: time) }
         let gain = TrackpadCursor.gain(speed: TrackpadCursor.speed(along: touch.trackpadPath))
@@ -64,15 +62,7 @@ extension FullKeyboardEngine {
         let vertical = touch.trackpadPath.count > 1 ? TrackpadCursor.isVertical(touch.trackpadPath) : abs(dy) > abs(dx)
         var offset = preOffset + state.move(by: CGVector(dx: dx * gain, dy: dy * gain), at: time, vertical: vertical)
         if state.nearsEdge, catchUp(&state) { offset += state.settle(at: time) }
-        let events = state.drainHapticEvents()
         touch.trackpad = state
-        if !events.isEmpty {
-            for event in events {
-                trackpadSelectionState.onHaptic?(event)
-            }
-        } else if trackpadSelectionState.hapticsEnabled, dx != 0 || dy != 0 {
-            trackpadSelectionState.onMovementKeepWarm?(time)
-        }
         return offset
     }
 
@@ -85,7 +75,6 @@ extension FullKeyboardEngine {
     /// It may show more of the text, or that the cursor is at the text's start or a line's end,
     /// so the cursor goes where the point is once more.
     func trackpadFieldChanged() {
-        guard trackpadSelectionState.session == nil else { return }
         guard let (id, found) = touches.first(where: { $0.value.isTrackpad }), var state = found.trackpad else { return }
         var touch = found
         if state.nearsEdge { _ = catchUp(&state) }
@@ -95,13 +84,10 @@ extension FullKeyboardEngine {
     }
 
     /// The trackpad finger lifts: the cursor goes where the point is, among the rows known.
-    /// `movingCursor` false settles the state without moving the host: the two-thumb
-    /// selection has taken over the anchor the host should stay on.
-    func liftTrackpad(_ touch: inout ActiveTouch, movingCursor: Bool = true) {
+    func liftTrackpad(_ touch: inout ActiveTouch) {
         guard var state = touch.trackpad else { return }
         let offset = state.settle(at: clock(), lifting: true)
         touch.trackpad = state
-        guard movingCursor else { return }
         log(&touch, offset)
         if offset != 0 { trackpadMovedCursor(by: offset) }
     }

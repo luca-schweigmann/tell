@@ -3,7 +3,7 @@ import UIKit
 
 /// Settings › Keyboard › Swipe typing: slide from a letter through the letters of a word and lift,
 /// and the word goes in, as with Apple's QuickPath and Gboard's glide typing. English and
-/// Spanish, and with Settings › Labs › Swipe typing in more languages on every layout
+/// Spanish, and with Swipe typing in more languages on every layout
 /// with a typing model (French (France), Polish, and German while its model is chosen); every
 /// other layout keeps a drag as a slide to another key.
 ///
@@ -26,6 +26,9 @@ final class SwipeTyping {
     struct Stroke {
         var points: [CGPoint] = []
         var times: [TimeInterval] = []
+        /// Whether it began inside a word typed key by key (`FullKeyboardEngine.isMidTappedWord`):
+        /// a rolling thumb has to go further there before it is a swipe.
+        var wasMidWord = false
 
         mutating func add(_ point: CGPoint, at time: TimeInterval) {
             let clamped = max(time, times.last ?? time)
@@ -74,7 +77,12 @@ final class SwipeTyping {
     /// nor does any in English, whose model holds SCOWL's names at their own counts: there the
     /// 4 nats let "clause" beat a swiped "Claude" half the time to save 9 of the benchmark's
     /// 12,515 typical swipes (`android/benchmark/typing/README.md` › Swipe typing).
+    /// English has `englishLowercaseNameCost` instead.
     var nameCost = 4.0
+    /// The gentler cost of a rare, strongly capitalised English name (`en.names` share of
+    /// `TypingDecoder.strongProperNounShare` or more) in a lowercase swipe mid-sentence, so a
+    /// loose "lots" isn't read as "Lakers" and a deliberate name still wins.
+    static let englishLowercaseNameCost = 2.5
     /// The model's cost (-ln p) past which such a word counts as rare: about its 2,500th word.
     static let commonNameCost = 10.0
 
@@ -125,7 +133,7 @@ final class SwipeTyping {
     func began(id: Int, at point: CGPoint, time: TimeInterval? = nil) {
         guard engine.allowsSwipes, let touch = engine.touches[id], !touch.committed,
               touch.key.character?.first?.isLetter == true else { return }
-        var stroke = Stroke()
+        var stroke = Stroke(wasMidWord: engine.isMidTappedWord)
         stroke.add(point, at: time ?? clock())
         pending[id] = stroke
     }
@@ -133,30 +141,28 @@ final class SwipeTyping {
     /// Records intermediate 240 Hz coalesced sub-frame samples into the active or pending
     /// swipe stroke so fast corners and double-letter loops aren't clipped to frame rate.
     func recordCoalesced(id: Int, point: CGPoint, time: TimeInterval) {
-        if var swipe = active, swipe.id == id {
-            guard swipe.stroke.acceptsCoalesced(point, at: time) else { return }
-            swipe.stroke.add(point, at: time)
-            active = swipe
+        // Mutate in place. A local copy would duplicate both arrays for every sample.
+        if active?.id == id {
+            guard active?.stroke.acceptsCoalesced(point, at: time) == true else { return }
+            active?.stroke.add(point, at: time)
             trail.appendCoalesced(point)
             return
         }
-        guard var stroke = pending[id], stroke.acceptsCoalesced(point, at: time) else { return }
-        stroke.add(point, at: time)
-        pending[id] = stroke
+        guard pending[id]?.acceptsCoalesced(point, at: time) == true else { return }
+        pending[id]?.add(point, at: time)
     }
 
     /// True when the touch is a swipe (now or already): the plane leaves it to this.
     func moved(id: Int, to point: CGPoint, time: TimeInterval? = nil) -> Bool {
-        if var swipe = active, swipe.id == id {
-            swipe.stroke.add(point, at: time ?? clock())
-            active = swipe
+        let timestamp = time ?? clock()
+        if active?.id == id {
+            active?.stroke.add(point, at: timestamp)
             trail.add(point)
             schedulePreview()
             return true
         }
-        guard var stroke = pending[id] else { return false }
-        stroke.add(point, at: time ?? clock())
-        pending[id] = stroke
+        pending[id]?.add(point, at: timestamp)
+        guard let stroke = pending[id] else { return false }
         // A touch the keys moved off a character key (row 2 slid onto the space bar) can no
         // longer become a swipe: forget the stroke rather than read its letters as a word.
         // A punctuation mark or digit under the finger is still a character key: a swipe that
@@ -165,7 +171,8 @@ final class SwipeTyping {
             pending[id] = nil
             return false
         }
-        guard let first = stroke.points.first, hypot(point.x - first.x, point.y - first.y) > threshold,
+        let promotion = stroke.wasMidWord ? threshold * 1.65 : threshold
+        guard let first = stroke.points.first, hypot(point.x - first.x, point.y - first.y) > promotion,
               !touch.committed, engine.activeAccentMenu == nil,
               touch.flick == nil, engine.allowsSwipes else { return false }
         pending[id] = nil
@@ -189,9 +196,10 @@ final class SwipeTyping {
 
     /// The swipe's finger lifted: its word goes in.
     func ended(id: Int, at point: CGPoint, time: TimeInterval? = nil) {
-        guard var swipe = active, swipe.id == id else { return }
-        swipe.stroke.add(point, at: time ?? clock())
-        finish(id, stroke: swipe.stroke)
+        guard active?.id == id else { return }
+        let timestamp = time ?? clock()
+        active?.stroke.add(point, at: timestamp)
+        if let swipe = active { finish(id, stroke: swipe.stroke) }
     }
 
     /// The system cancelled the swipe's touch: nothing goes in.
@@ -247,9 +255,11 @@ final class SwipeTyping {
             return
         }
         if isMicroRoll(stroke, layout: layout), let start = stroke.points.first,
-           let first = words.first, isRareMicroRollWord(first) {
+           stroke.wasMidWord || words.first.map(isRareMicroRollWord) == true {
             // Two adjacent keys and a couple of frames are a thumb rolling, not a swipe: type
-            // the letter it went down on rather than a rare reading the path happened to spell.
+            // the letter it went down on. Inside a word typed key by key that holds for common
+            // readings too ("rea" then a roll off i is "reai", not "rea up"); at a word's start
+            // only for a rare reading the path happened to spell.
             engine.endSwipe(typing: [], points: stroke.points.count, decodeTime: elapsed)
             engine.touchBegan(id: id, at: start)
             engine.touchEnded(id: id, at: start)
@@ -289,16 +299,16 @@ final class SwipeTyping {
     /// A short, quick stroke across one or two letters: the shape a thumb makes rolling off a
     /// key, not the deliberate path through a word's letters.
     private func isMicroRoll(_ stroke: Stroke, layout: KeyboardLayout) -> Bool {
-        guard distinctLetterKeys(stroke, layout: layout).count <= Self.microRollKeyReach,
-              let first = stroke.times.first, let last = stroke.times.last, last >= first,
-              last - first < 0.18, let start = stroke.points.first else { return false }
+        guard let first = stroke.times.first, let last = stroke.times.last, last >= first,
+              last - first < 0.18, let start = stroke.points.first,
+              distinctLetterKeys(stroke, layout: layout).count <= Self.microRollKeyReach else { return false }
         var length: CGFloat = 0
         var previous = start
         for point in stroke.points.dropFirst() {
             length += hypot(point.x - previous.x, point.y - previous.y)
             previous = point
         }
-        return length < threshold * 1.6
+        return length < threshold * (stroke.wasMidWord ? 1.95 : 1.6)
     }
 
     /// Whether a micro-roll's reading is junk rather than common prose. Your own words stay.
@@ -336,15 +346,26 @@ final class SwipeTyping {
         return word.count > 1 && base(word.first) == letter && base(word.last) == letter
     }
 
-    /// The readings best first once a rare name or abbreviation costs `nameCost` more.
+    /// The readings best first once a rare name or abbreviation costs `nameCost` more (in
+    /// English `englishLowercaseNameCost`, and only mid-sentence without a capital).
     func ranked(_ candidates: [SwipeDecoder.Candidate]) -> [String] {
         let model = decoder.model
-        func rareName(_ text: String) -> Bool {
-            guard model.language != KeyboardLanguage.english.rawValue, engine.swipeReadsAsName(text) else { return false }
-            return model.index(of: text).map { model.unigramCost($0) > Self.commonNameCost } ?? true
+        let isEnglish = model.language == KeyboardLanguage.english.rawValue
+        let englishNames = isEnglish && !engine.isUppercase && !engine.swipeStartsSentence
+            ? HexWordList.bundled("en", "names") : nil
+        func isRare(_ text: String) -> Bool? {
+            model.index(of: text).map { model.unigramCost($0) > Self.commonNameCost }
+        }
+        func penalty(for text: String) -> Double {
+            guard isEnglish else { return engine.swipeReadsAsName(text) && isRare(text) ?? true ? nameCost : 0 }
+            let lower = text.lowercased()
+            guard let share = englishNames?.value(of: lower), share >= TypingDecoder.strongProperNounShare,
+                  isRare(lower) == true,
+                  !engine.autocorrect.ownWords.contains(where: { $0.lowercased() == lower }) else { return 0 }
+            return Self.englishLowercaseNameCost
         }
         return candidates
-            .map { ($0.text, $0.cost + (rareName($0.text) ? nameCost : 0)) }
+            .map { ($0.text, $0.cost + penalty(for: $0.text)) }
             .enumerated()
             .sorted { $0.element.1 != $1.element.1 ? $0.element.1 < $1.element.1 : $0.offset < $1.offset }
             .map(\.element.0)
@@ -441,7 +462,7 @@ final class SwipeTrailView: UIView {
 
     static func color(_ palette: FullKeyboardPalette) -> UIColor {
         // The trail is drawn over the keys, so it follows them, not the glass.
-        palette.keysAreDark ? UIColor(white: 1, alpha: 0.5) : palette.actionFill.withAlphaComponent(0.42)
+        palette.isDark ? UIColor(white: 1, alpha: 0.5) : palette.actionFill.withAlphaComponent(0.42)
     }
 
     override func layoutSubviews() {

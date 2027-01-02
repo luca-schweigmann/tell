@@ -23,13 +23,14 @@ extension Engine {
 
     /// Transcribes 16 kHz mono samples in [-1, 1) and, with `timestamps`, times every word with the model's own word
     /// timestamp heads, as transformers' `align_word_timestamps` does. Without timestamps this is exactly
-    /// `transcribe(_:mode:language:)`. With them every chunk encodes on the GPU (the heads read two of its blocks, which
+    /// `transcribe(_:mode:language:allowedScripts:)`. With them every chunk encodes on the GPU (the heads read two of its blocks, which
     /// the Neural Engine encoder doesn't give back), the same pass feeds the two small heads, and each chunk's words are
     /// aligned on the CPU. Silent chunks are skipped and looping ones decoded again as halves, as without timestamps.
     /// Chinese and Japanese, which transformers times token by token rather than word by word, aren't supported yet.
-    public func transcribe(_ audio: [Float], mode: Mode = .clean, language: String = "en", timestamps: Bool) throws -> Transcript {
+    public func transcribe(_ audio: [Float], mode: Mode = .clean, language: String = "en", allowedScripts: [String]? = nil,
+                           timestamps: Bool) throws -> Transcript {
         guard timestamps else {
-            let (text, timing) = try transcribe(audio, mode: mode, language: language)
+            let (text, timing) = try transcribe(audio, mode: mode, language: language, allowedScripts: allowedScripts)
             return Transcript(text: text, words: [], timing: timing, alignSeconds: 0, alignmentError: nil)
         }
         guard language != "zh" && language != "ja" else {
@@ -45,7 +46,7 @@ extension Engine {
         // Each chunk's times start where the frames of the chunks before it end, as transformers offsets them.
         var offset = 0
         for chunk in chunks {
-            try timeChunk(chunk, mode: mode, language: language, offset: offset, depth: 0, into: &out)
+            try timeChunk(chunk, mode: mode, language: language, allowedScripts: allowedScripts, offset: offset, depth: 0, into: &out)
             offset += chunk.count / mel.hop
         }
         return Transcript(text: out.texts.joined(separator: Engine.separator(language)), words: out.words, timing: out.timing,
@@ -89,17 +90,18 @@ extension Engine {
 
     /// One chunk starting `offset` frames into the audio: skipped when silent, split in two at its quietest point near
     /// the middle when the decoder loops or runs out of steps (each half then timed on its own), otherwise aligned.
-    private func timeChunk(_ chunk: ArraySlice<Float>, mode: Mode, language: String, offset: Int, depth: Int,
-                           into out: inout Timed) throws {
+    private func timeChunk(_ chunk: ArraySlice<Float>, mode: Mode, language: String, allowedScripts: [String]?, offset: Int,
+                           depth: Int, into out: inout Timed) throws {
         guard Engine.peakAmplitude(chunk) >= Engine.silencePeakThreshold else { return }
         let (heads, tokenizer) = alignment!
         let hop = model.config.mel.hop
-        let (text, t, hitCap) = try transcribeChunk(chunk, mode: mode, language: language, heads: heads)
+        let (text, t, hitCap) = try transcribeChunk(chunk, mode: mode, language: language, allowedScripts: allowedScripts, heads: heads)
         out.timing.add(t)
         if needsRecovery(chunk, text: text, hitCap: hitCap, depth: depth) {
             let cut = Engine.quietMidpoint(chunk, win: model.config.mel.min_energy_window)
-            try timeChunk(chunk[chunk.startIndex..<cut], mode: mode, language: language, offset: offset, depth: depth + 1, into: &out)
-            try timeChunk(chunk[cut..<chunk.endIndex], mode: mode, language: language,
+            try timeChunk(chunk[chunk.startIndex..<cut], mode: mode, language: language, allowedScripts: allowedScripts,
+                          offset: offset, depth: depth + 1, into: &out)
+            try timeChunk(chunk[cut..<chunk.endIndex], mode: mode, language: language, allowedScripts: allowedScripts,
                           offset: offset + (cut - chunk.startIndex) / hop, depth: depth + 1, into: &out)
             return
         }

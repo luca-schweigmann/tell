@@ -194,6 +194,47 @@ final class DebugAudioInputTests: XCTestCase {
         XCTAssertFalse(SpeechCheck.isOnlyPunctuation("  "))
     }
 
+    func testOnDeviceSpeechEmptyResultKeepsNonSilentAudioAndDeletesTrueSilence() async throws {
+        let speechURL = folder.appendingPathComponent("legacy-speech.wav")
+        try write(syllables(seconds: 2, level: -18), to: speechURL)
+        do {
+            _ = try await OnDeviceSpeechTranscriber.validateTranscript("   ", for: speechURL)
+            XCTFail("expected error for empty transcript")
+        } catch {
+            XCTAssertTrue(error is SpeechCheck.NotUnderstood, "\(error)")
+            XCTAssertFalse(EmptyCapture.deletesRecording(after: error, cancelledByUser: false))
+        }
+
+        let silentURL = folder.appendingPathComponent("legacy-silence.wav")
+        try write([Float](repeating: 0, count: 2 * 48_000), to: silentURL)
+        do {
+            _ = try await OnDeviceSpeechTranscriber.validateTranscript("", for: silentURL)
+            XCTFail("expected error for silent audio")
+        } catch {
+            XCTAssertTrue(EmptyCapture.meansNoSpeech(error), "\(error)")
+            XCTAssertTrue(EmptyCapture.deletesRecording(after: error, cancelledByUser: false))
+        }
+    }
+
+    func testMeetingRecorderMapsSilentChunkToEmptyStringAndKeepsForeignScript() async throws {
+        let url = folder.appendingPathComponent("chunk-000.wav")
+        let silentResult = await TellMeetingRecorder.transcribeChunk(url) { _ in
+            throw Nothing()
+        }
+        XCTAssertEqual(silentResult, "", "recognized silence completes the meeting chunk instead of stalling")
+
+        let foreignResult = await TellMeetingRecorder.transcribeChunk(url) { _ in
+            throw SpeechCheck.ForeignScript(text: "こんにちは", description: "fremde Schrift")
+        }
+        XCTAssertEqual(foreignResult, "こんにちは")
+
+        struct TransientFailure: Error {}
+        let failedResult = await TellMeetingRecorder.transcribeChunk(url) { _ in
+            throw TransientFailure()
+        }
+        XCTAssertNil(failedResult, "real transcription failures still return nil so the chunk retries")
+    }
+
     private struct Nothing: NoSpeechError { var meansNoSpeech: Bool { true } }
 
     /// 0.2 s tones of two changing pitches with 0.1 s between, over a quiet room's noise.

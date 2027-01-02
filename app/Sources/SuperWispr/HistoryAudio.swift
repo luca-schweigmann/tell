@@ -5,9 +5,10 @@ import UniformTypeIdentifiers
 
 extension HistoryItem {
     static func linked(_ rows: [DictationHistory.Row]) -> [HistoryItem] {
-        let normal = DictationStore.shared.all()
-        let local = DeviceHistory.backup.all()
-        let recordings = Dictionary(grouping: DeviceHistory.recordings, by: { $0.url.lastPathComponent })
+        // Nur alte Zeilen ohne Dateinamen brauchen die JSONL-Sicherung.
+        lazy var normal = DictationStore.shared.all()
+        lazy var local = DeviceHistory.backup.all()
+        lazy var recordings = Dictionary(grouping: DeviceHistory.recordings, by: { $0.url.lastPathComponent })
         return rows.map { row in
             var item = HistoryItem(row)
             if item.recording == nil {
@@ -114,13 +115,14 @@ final class HistoryAudio: ObservableObject {
                 do {
                     guard !state.settings.incognitoMode else { throw FileTranscription.Failure.privateMode }
                     let result = try await FileTranscription.run(url, profile: profile, original: item,
-                        incognito: { state.settings.incognitoMode })
+                        languages: state.settings.languages, incognito: { state.settings.incognitoMode })
                     state.historyRevision += 1
                     state.historyHighlight = result.id
                 } catch is CancellationError {
                     break
                 } catch {
                     if Task.isCancelled { break }
+                    if case FileTranscription.Failure.history(let text) = error { state.onRescueUnsaved(text) }
                     problem = Self.failure(file: url.lastPathComponent, error)
                 }
             }

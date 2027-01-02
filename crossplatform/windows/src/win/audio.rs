@@ -7,7 +7,7 @@
 //! COM-Objekte leben in einem eigenen Thread. Die Gerätewahl (alle Geräte samt Eigenschaften) läuft nicht bei jedem
 //! Tastendruck, sondern nur, wenn sich Einstellung, Standardgerät oder Geräteliste ändern oder ein Gerät versagt hat.
 
-use crate::audio_queue::{drain_all, flush_queue, AudioSink, QUEUE_PREFILL_BYTES};
+use crate::audio_queue::{flush_queue, front_samples, AudioSink, QUEUE_PREFILL_BYTES};
 use crate::power::{self, PreRollPolicy};
 use crate::session::{is_bluetooth_enumerator, MicCapture, SAMPLE_RATE};
 use std::collections::VecDeque;
@@ -249,11 +249,6 @@ fn ensure<'a>(dev: &'a mut Option<Open>, enumerator: &DeviceEnumerator, want: &W
     Ok(dev.as_ref().expect("gerade gesetzt"))
 }
 
-fn samples(bytes: impl Iterator<Item = u8>) -> Vec<i16> {
-    let bytes: Vec<u8> = bytes.collect();
-    bytes.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect()
-}
-
 /// RMS und Spitzenwert der Bytes ab `from` (16 Bit little endian, ohne Allokation)
 fn level_of(queue: &VecDeque<u8>, from: usize) -> (f32, i16) {
     let from = from & !1;
@@ -288,7 +283,8 @@ fn idle(open: &Open, warm: &mut Warm) -> Result<(), String> {
     if open.event.wait_for_event(100).is_ok() {
         drain(open, &mut warm.queue)?;
         let n = warm.queue.len() & !1;
-        warm.ring.push(&samples(warm.queue.drain(..n)));
+        warm.ring.push(&front_samples(&warm.queue, n));
+        warm.queue.drain(..n);
     }
     Ok(())
 }
@@ -307,7 +303,7 @@ fn drain(open: &Open, queue: &mut VecDeque<u8>) -> Result<(), String> {
 
 /// Läuft, bis das Stop-Ereignis signalisiert wird; WASAPI- und Stop-Ereignis werden gemeinsam abgewartet. Liefert einen
 /// Hinweis, wenn die Aufnahme vorher abbrach; was bis dahin kam, ist geschrieben.
-fn pump(open: &Open, recorder: &mut SafeRecorder, tap: Option<&Sender<Vec<i16>>>, stop: HANDLE, cancel: &AtomicBool) -> Option<String> {
+fn pump(open: &Open, recorder: &mut SafeRecorder, tap: Option<&Sender<Vec<i16>>>, stop: HANDLE) -> Option<String> {
     let mut queue = VecDeque::with_capacity(QUEUE_PREFILL_BYTES);
     let mut silent_waits = 0;
     let mut warning = None;
@@ -357,11 +353,10 @@ fn pump(open: &Open, recorder: &mut SafeRecorder, tap: Option<&Sender<Vec<i16>>>
     // Nach einem Schreibfehler den nicht bestätigten Block nicht erneut senden (SafeRecorder hat ihn womöglich schon
     // gezählt); sonst den Rest ohne doppeltes fsync schreiben, `finish()` synchronisiert genau einmal.
     if !write_failed {
-        if let Err(e) = drain_all(&mut queue, recorder, tap, true) {
+        if let Err(e) = flush_queue(&mut queue, recorder, tap, true) {
             warning.get_or_insert(e);
         }
     }
-    let _ = cancel;
     warning
 }
 
@@ -540,6 +535,7 @@ fn capture_thread(commands: Receiver<Msg>, prefs: MicPrefs) {
             }
         }
         let open = dev.as_ref().expect("gerade geöffnet");
+        let prefix_len = prefix.len() as u64;
         if !prefix.is_empty() {
             if let Err(err) = AudioSink::write_block(&mut recorder, &prefix) {
                 if !halt(open) {
@@ -550,11 +546,11 @@ fn capture_thread(commands: Receiver<Msg>, prefs: MicPrefs) {
                 continue;
             }
             if let Some(tap) = &tap {
-                let _ = tap.send(prefix.clone());
+                let _ = tap.send(prefix);
             }
         }
-        let _ = started.send(Ok(prefix.len() as u64));
-        let warning = pump(open, &mut recorder, tap.as_ref(), stop.0, &cancel);
+        let _ = started.send(Ok(prefix_len));
+        let warning = pump(open, &mut recorder, tap.as_ref(), stop.0);
         unsafe { CloseHandle(stop.0) };
         let cancelled = cancel.load(Ordering::SeqCst);
         drop(tap); // Ende der Aufnahme für die Vorab-Erkennung

@@ -1249,7 +1249,6 @@ struct KeyboardSurfaceView: View {
 
             TellVoiceWaveSwiftUI(
                 phase: model.dotScopePhase,
-                style: TellVoiceWaveStyle.resolved(),
                 look: .ios,
                 leadingInset: CGFloat(leadInset),
                 trailingInset: CGFloat(trailInset),

@@ -9,7 +9,6 @@ import Foundation
 /// it's ready, Hex dictates as it would with the experiment off.
 nonisolated struct MultilingualParakeetSettings {
     static let enabledKey = "experiments.multilingualParakeet"
-    static let launchArgument = "--experiment-multilingual-parakeet"
 
     /// Parakeet Ultra's languages (ISO 639-1), those of NVIDIA Parakeet TDT 0.6B v3.
     static let languages: Set<String> = [
@@ -24,7 +23,7 @@ nonisolated struct MultilingualParakeetSettings {
 
     private let defaults: UserDefaults?
 
-    init(defaults: UserDefaults? = UserDefaults(suiteName: KeyboardBridge.appGroup)) {
+    init(defaults: UserDefaults? = TellAppGroup.sharedGroupDefaults) {
         self.defaults = defaults
     }
 
@@ -68,12 +67,5 @@ nonisolated struct MultilingualParakeetSettings {
         guard isEnabled, Self.fits(physicalMemory: physicalMemory) else { return nil }
         guard let wanted = set ?? keyboard ?? preferred.first else { return nil }
         return Self.supports(wanted) ? wanted : nil
-    }
-
-    /// Simulator scenes pass `--experiment-multilingual-parakeet` to turn the experiment on.
-    func applyLaunchArguments(_ arguments: [String] = ProcessInfo.processInfo.arguments) {
-        if arguments.contains(Self.launchArgument) {
-            isEnabled = true
-        }
     }
 }

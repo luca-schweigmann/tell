@@ -12,6 +12,7 @@ private enum HistoryLayout {
 /// followed by Tell's chronological day-grouped dictation history (keyboard spool + app + Mac)
 /// with 1-tap Copy and a quiet gear icon opening the Settings sheet.
 struct TellVerlaufView: View {
+    @Environment(\.scenePhase) private var scenePhase
     @Environment(\.openURL) private var openURL
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -22,11 +23,7 @@ struct TellVerlaufView: View {
     var keyboardSpeech: KeyboardSpeechPreparation
     let onOpenSetup: () -> Void
     let onOpenSettings: () -> Void
-    /// „Tell kennenlernen“: the start card for new users (nil hides it, as in tests).
-    var intro: TellIntroChecklist?
-    var onIntro: (TellIntroStation) -> Void = { _ in }
-
-    @Environment(\.dynamicTypeSize) private var typeSize
+    @State private var held: KeyboardHeldDictation?
     @State private var selectedID: String?
     @State private var sharing: TellHistoryEntry?
     @State private var deleting: TellHistoryEntry?
@@ -40,23 +37,23 @@ struct TellVerlaufView: View {
 
     private var stageMode: TellStageMode { TellStageMode(dictation.phase) }
 
-    /// The status row (instant start, setup) sits in its own card, as on the other tabs' cards.
-    /// A cold start only loads the model (the bar below says so): no empty card up here.
-    private var showsStatusCard: Bool {
-        stageMode != .recording && stageMode != .transcribing
-            && !TellVerlaufStatusPillBar.isQuiet(dictation: dictation, setupMonitor: setupMonitor,
-                                                 keyboardSpeech: keyboardSpeech)
-    }
-
     var body: some View {
+        let notice = priorityNotice
         NavigationStack {
             List {
-                if showsStatusCard {
+                if let notice {
                     Section {
-                        status
+                        banner(notice)
                             .listRowInsets(EdgeInsets())
-                            .listRowBackground(HexTheme.bgBase)
+                            .listRowBackground(Color.clear)
+                            .listRowSeparator(.hidden)
                     }
+                }
+
+                if showsInstantStart {
+                    HistoryInstantStart(dictation: dictation)
+                        .listRowInsets(EdgeInsets())
+                        .listRowBackground(Color.clear)
                 }
 
                 if !companion.sync.profiles.isEmpty {
@@ -78,54 +75,52 @@ struct TellVerlaufView: View {
                     }
                 }
 
-                if let intro, showsIntro {
-                    Section {
-                        TellIntroCard(checklist: intro, onOpen: onIntro)
-                            .listRowInsets(EdgeInsets())
-                            .listRowBackground(HexTheme.bgBase)
-                    }
-                }
-
                 if #unavailable(iOS 26) {
                     Section {
-                        TellVerlaufStageBar(dictation: dictation)
+                        TellVerlaufStageBar(dictation: dictation, openSetup: openRemainingSetup)
                             .listRowInsets(EdgeInsets())
                             .listRowBackground(Color.clear)
-                    }
-                }
-
-                if hasTopContent {
-                    Section {
-                        VStack(spacing: 16) {
-                            priorityNotice
-                        }
-                        .animation(HexMotion.settleAnimation(reduceMotion: reduceMotion), value: showsWarmOrangeDotHint)
-                        .listRowInsets(EdgeInsets())
-                        .listRowBackground(Color.clear)
-                        .listRowSeparator(.hidden)
                     }
                 }
 
                 historySection
             }
             .animation(HexMotion.stageAnimation(reduceMotion: reduceMotion), value: stageMode)
-            .animation(HexMotion.settleAnimation(reduceMotion: reduceMotion), value: intro?.isVisible)
-            .animation(HexMotion.settleAnimation(reduceMotion: reduceMotion), value: copiedEntryID)
+            .task(id: copiedEntryID) {
+                guard copiedEntryID != nil else { return }
+                do { try await Task.sleep(for: .seconds(1.5)) } catch { return }
+                copiedEntryID = nil
+            }
             .tellCopiedFeedback(copiedEntryID) { $0 != nil }
             .tellCopiedFeedback(dictation.copied) { $0 }
-            .modifier(HistoryRecordingEdge(dictation: dictation, fadesContent: !companion.history.isEmpty))
+            .modifier(HistoryRecordingEdge(dictation: dictation, fadesContent: !companion.history.isEmpty,
+                                           openSetup: openRemainingSetup))
             .contentMargins(.top, 4, for: .scrollContent)
             .listSectionSpacing(16)
             .scrollContentBackground(.hidden)
             .scrollDismissesKeyboard(.interactively)
             .refreshable {
                 companion.drainKeyboardSpool()
+                refreshHeldDictation()
                 setupMonitor.refresh()
             }
             .background(HexTheme.bgDeep.ignoresSafeArea())
             .navigationTitle("History")
             .navigationBarTitleDisplayMode(.large)
-            .onChange(of: dictation.phase) { _, _ in dismissedFailure = nil }
+            .onChange(of: dictation.phase) { _, _ in
+                dismissedFailure = nil
+                refreshHeldDictation()
+            }
+            .onChange(of: scenePhase, initial: true) { _, phase in
+                if phase == .active { refreshHeldDictation() }
+            }
+            .task(id: held?.id) {
+                guard let held, held.recordingID == nil else { return }
+                let expiry = held.finishedAt + KeyboardHeldDictation.offerWindow
+                do { try await Task.sleep(for: .seconds(max(0, expiry - Date().timeIntervalSince1970))) }
+                catch { return }
+                refreshHeldDictation()
+            }
             .onChange(of: companion.history.first?.id) { old, new in
                 guard let new, old != nil, new != old else { return }
                 freshEntryID = new
@@ -137,6 +132,22 @@ struct TellVerlaufView: View {
                 withAnimation(HexMotion.settleAnimation(reduceMotion: reduceMotion)) { freshEntryID = nil }
             }
             .toolbar {
+                if setupMonitor.keyboardWentMissing {
+                    // A persistent speech error or a recovery must not block keyboard repair.
+                    if notice != .missingKeyboard {
+                        ToolbarItem(placement: .topBarLeading) {
+                            Button(LocalizedStringKey(OnboardingCopy.setupActionKey), action: onOpenSetup)
+                                .accessibilityIdentifier("keyboard-missing-open-settings")
+                        }
+                    }
+                } else if HistorySetup.showsSetupRow(stepsLeft: stepsLeft, sessionOn: dictation.keyboardSessionEnabled,
+                                                     buttonSetsUp: dictation.primaryActionPreparesModel),
+                          stageMode != .recording, stageMode != .transcribing {
+                    ToolbarItem(placement: .topBarLeading) {
+                        Button("Set up", action: onOpenSetup)
+                            .accessibilityLabel(Text("Finish setup, \(stepsLeft) left"))
+                    }
+                }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
                         onOpenSettings()
@@ -164,9 +175,25 @@ struct TellVerlaufView: View {
         }
     }
 
-    private var status: some View {
-        TellVerlaufStatusPillBar(dictation: dictation, setupMonitor: setupMonitor,
-                                 keyboardSpeech: keyboardSpeech, onOpenSetup: onOpenSetup)
+    private var showsInstantStart: Bool {
+        switch stageMode {
+        case .recording, .transcribing: false
+        case .preparing, .permission: dictation.keyboardSessionEnabled
+        case .idle, .failed: dictation.keyboardSessionEnabled || !dictation.primaryActionPreparesModel
+        }
+    }
+
+    private var stepsLeft: Int {
+        setupMonitor.stepsLeft(modelReady: dictation.setupModelReady(keyboard: keyboardSpeech))
+    }
+
+    private func refreshHeldDictation() {
+        held = HistoryNotice.uninserted(in: dictation.keyboardBridge, at: Date().timeIntervalSince1970)
+    }
+
+    /// Set up on the button below prepares the model itself; the sheet is for the steps besides it.
+    private func openRemainingSetup() {
+        if setupMonitor.stepsLeft(modelReady: true) > 0 { onOpenSetup() }
     }
 
     private var missingKeyboard: some View {
@@ -175,55 +202,59 @@ struct TellVerlaufView: View {
         }
     }
 
-    /// A model error can persist until a language becomes available. Keep the
-    /// independent route to re-enable a missing keyboard visible in that case.
+    private var priorityNotice: HistoryNotice? {
+        var failure: String?
+        if case .failed(let message) = dictation.phase, dismissedFailure != message { failure = message }
+        return HistoryNotice.first(
+            recoveries: dictation.pendingRecoveries.count, held: held, partial: dictation.recordingNotice,
+            failure: failure, missingKeyboard: setupMonitor.keyboardWentMissing,
+            needsPaste: setupMonitor.needsAllowPasteSetting, downloading: dictation.multilingualDownload.status != nil,
+            language: dictation.languageNotice, warmHint: showsWarmOrangeDotHint
+        )
+    }
+
     @ViewBuilder
-    private var priorityNotice: some View {
-        // An open recording comes first: its words are only safe once restored. No setup hint pushes it away.
-        if !dictation.pendingRecoveries.isEmpty {
-            recoveryBanner(count: dictation.pendingRecoveries.count)
-        }
-        if case .failed(let message) = dictation.phase, dismissedFailure != message {
+    private func banner(_ notice: HistoryNotice) -> some View {
+        switch notice {
+        case .recovery(let count):
+            recoveryBanner(count: count)
+        case .uninserted(let draft):
+            TellNotice(
+                icon: "doc.on.clipboard",
+                detail: Text("Dictation not inserted"),
+                action: .init(title: Text(copiedEntryID == draft.id ? "Copied" : "Copy")) {
+                    refreshHeldDictation()
+                    guard let held, held.id == draft.id else { return }
+                    copy(id: held.id, text: held.text)
+                }
+            )
+            .accessibilityIdentifier("history-uninserted")
+        case .failure(let message):
             errorBanner(
                 dictation.languageOffer == nil ? message : dictation.languageOfferLine ?? message,
                 offer: dictation.languageOffer
             )
-            if setupMonitor.keyboardWentMissing { missingKeyboard }
-        } else if setupMonitor.keyboardWentMissing {
+        case .missingKeyboard:
             missingKeyboard
-        } else if !dictation.pendingRecoveries.isEmpty {
-            EmptyView()
-        } else if setupMonitor.needsAllowPasteSetting {
+        case .allowPaste:
             AllowPasteBanner(
                 openSettings: {
                     if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
                 },
                 dismiss: { setupMonitor.dismissAllowPasteSetting() }
             )
-        } else if dictation.multilingualDownload.status != nil {
+        case .download:
             MultilingualModelStatus(
                 download: dictation.multilingualDownload,
                 retry: { dictation.retryMultilingualParakeet() },
                 turnOff: { dictation.turnOffMultilingualParakeet() },
                 useMobileData: { dictation.useMobileDataForMultilingualParakeet() }
             )
-        } else if let notice = dictation.recordingNotice ?? dictation.languageNotice {
-            noticeBanner(notice)
-        } else if showsWarmOrangeDotHint {
+        case .message(let message):
+            noticeBanner(message)
+        case .warmHint:
             warmOrangeDotHint
-                .transition(.opacity)
         }
-    }
-
-    /// Mirrors `priorityNotice`, so an empty section never leaves a gap above the history.
-    private var hasTopContent: Bool {
-        if case .failed(let message) = dictation.phase, dismissedFailure != message { return true }
-        return setupMonitor.keyboardWentMissing
-            || !dictation.pendingRecoveries.isEmpty
-            || setupMonitor.needsAllowPasteSetting
-            || dictation.multilingualDownload.status != nil
-            || (dictation.recordingNotice ?? dictation.languageNotice) != nil
-            || showsWarmOrangeDotHint
     }
 
     private var showsWarmOrangeDotHint: Bool {
@@ -231,11 +262,11 @@ struct TellVerlaufView: View {
             && stageMode != .recording && stageMode != .transcribing
     }
 
-    /// Shown once: what the orange dot in the status bar means and how to end it.
+    /// Shown once to explain the system microphone indicator.
     private var warmOrangeDotHint: some View {
         TellNotice(
             icon: "bolt.fill",
-            detail: Text("So Tell is ready now, it keeps the microphone open. That is the orange dot at the top. Turn off Ready now above to release it."),
+            detail: Text("Instant start keeps the microphone open. The orange dot shows when it’s on."),
             action: .init(title: Text("Got it"), identifier: "warm-orange-dot-hint-done") {
                 withAnimation(HexMotion.settleAnimation(reduceMotion: reduceMotion)) {
                     warmOrangeDotHintSeen = true
@@ -247,24 +278,12 @@ struct TellVerlaufView: View {
 
     // MARK: - Chronological Dictation History
 
-    /// The start card shows, except while a dictation records or transcribes.
-    private var showsIntro: Bool {
-        intro?.isVisible == true && stageMode != .recording && stageMode != .transcribing
-    }
-
     @ViewBuilder
     private var historySection: some View {
         if companion.history.isEmpty {
-            // While the first dictation records, the calm empty state stays as the anchor.
-            // Beside the start card it doesn't: the card already says what to do, „Ready now“
-            // and Dictate already carry the apple, and below the card the empty state's apple
-            // was cut by the recorder's edge with its sentence hidden behind Dictate (Astra
-            // audit, Build 47). It comes back once the card is done or hidden.
-            if !showsIntro {
-                emptyState
-                    .listRowBackground(Color.clear)
-                    .listRowSeparator(.hidden)
-            }
+            emptyState
+                .listRowBackground(Color.clear)
+                .listRowSeparator(.hidden)
         } else {
             ForEach(companion.historyGroups) { group in
                 Section {
@@ -272,8 +291,8 @@ struct TellVerlaufView: View {
                         historyRow(entry)
                             .listRowBackground(entry.id == freshEntryID ? HexTheme.warmMic.opacity(0.10) : HexTheme.bgBase)
                             .accessibilityIdentifier(entry.id == freshEntryID ? "history-row-fresh" : "history-row")
-                            .listRowInsets(EdgeInsets(top: 12, leading: HistoryLayout.margin,
-                                                      bottom: 2, trailing: 6))
+                            .listRowInsets(EdgeInsets(top: 10, leading: HistoryLayout.margin,
+                                                      bottom: 10, trailing: 6))
                             .listRowSeparatorTint(HexTheme.borderWeak)
                     }
                 } header: {
@@ -318,18 +337,18 @@ struct TellVerlaufView: View {
 
     private func historyRow(_ entry: TellHistoryEntry) -> some View {
         let copied = copiedEntryID == entry.id
-        return VStack(alignment: .leading, spacing: 2) {
+        return HStack(spacing: 8) {
             Button { selectedID = entry.id } label: {
-                VStack(alignment: .leading, spacing: 5) {
+                VStack(alignment: .leading, spacing: 4) {
                     Text(verbatim: entry.text)
                         .font(.body)
-                        .lineSpacing(2)
                         .foregroundStyle(HexTheme.textBase)
-                        // Large text needs more lines, or the preview stops after a few words.
-                        .lineLimit(typeSize.isAccessibilitySize ? 8 : 3)
+                        .lineLimit(2)
+                    Text(entry.createdAt, style: .time)
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(HexTheme.textMuted)
                 }
                 .multilineTextAlignment(.leading)
-                .padding(.trailing, 10)
                 .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                 .contentShape(Rectangle())
             }
@@ -339,26 +358,16 @@ struct TellVerlaufView: View {
                 historyActions(entry)
             }
 
-            HStack(spacing: 0) {
-                Text(entry.createdAt, style: .time)
-                    .font(.footnote.monospacedDigit())
-                    .foregroundStyle(HexTheme.textMuted)
-                Spacer()
-                Button { copy(entry) } label: {
-                    Image(systemName: copied ? "checkmark" : "doc.on.doc")
-                        .contentTransition(.symbolEffect(.replace))
-                        .foregroundStyle(copied ? HexTheme.textBase : HexTheme.textMuted)
-                        .frame(width: 44, height: 44).contentShape(Rectangle())
-                }
-                .accessibilityLabel(copied ? String(localized: "Copied") : String(localized: "Copy"))
-                Button { sharing = entry } label: {
-                    Image(systemName: "square.and.arrow.up")
-                        .frame(width: 44, height: 44).contentShape(Rectangle())
-                }
-                .accessibilityLabel("Share")
+            Button { copy(entry) } label: {
+                Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                    .font(.subheadline)
+                    .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: copied)
+                    .foregroundStyle(copied ? HexTheme.textBase : HexTheme.textMuted)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
             }
-            .font(.body)
-            .foregroundStyle(HexTheme.textMuted)
+            .accessibilityLabel(copied ? String(localized: "Copied") : String(localized: "Copy"))
         }
         .buttonStyle(.plain)
         .contextMenu {
@@ -379,12 +388,13 @@ struct TellVerlaufView: View {
     }
 
     private func copy(_ entry: TellHistoryEntry) {
-        companion.copyHistoryText(entry.text)
-        copiedEntryID = entry.id
+        copy(id: entry.id, text: entry.text)
+    }
+
+    private func copy(id: String, text: String) {
+        companion.copyHistoryText(text)
+        copiedEntryID = id
         UIAccessibility.post(notification: .announcement, argument: String(localized: "Copied"))
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) {
-            if copiedEntryID == entry.id { copiedEntryID = nil }
-        }
     }
 
     /// Text first, the one action under it. A language Tell can't use yet is a hint with a way
@@ -401,7 +411,7 @@ struct TellVerlaufView: View {
             error: offer == nil,
             detail: Text(message),
             action: action,
-            dismiss: dictation.pendingRecoveries.isEmpty ? nil : {
+            dismiss: {
                 if case .failed(let message) = dictation.phase { dismissedFailure = message }
             }
         )
@@ -534,6 +544,33 @@ enum TellStageMode: Equatable {
     }
 }
 
+/// The list has one notice slot. Never acknowledge a keyboard draft just by displaying or copying it.
+enum HistoryNotice: Equatable {
+    case recovery(Int), uninserted(KeyboardHeldDictation), message(String), failure(String)
+    case missingKeyboard, allowPaste, download, warmHint
+
+    @MainActor static func uninserted(in bridge: KeyboardBridge, at now: TimeInterval) -> KeyboardHeldDictation? {
+        guard let held = bridge.heldDictation, !bridge.hasDelivered(held.id),
+              held.delivery(in: nil, at: now) == .offer else { return nil }
+        return held
+    }
+
+    static func first(
+        recoveries: Int, held: KeyboardHeldDictation?, partial: String?, failure: String?,
+        missingKeyboard: Bool, needsPaste: Bool, downloading: Bool, language: String?, warmHint: Bool
+    ) -> Self? {
+        if recoveries > 0 { return .recovery(recoveries) }
+        if let held { return .uninserted(held) }
+        if let partial { return .message(partial) }
+        if let failure { return .failure(failure) }
+        if missingKeyboard { return .missingKeyboard }
+        if needsPaste { return .allowPaste }
+        if downloading { return .download }
+        if let language { return .message(language) }
+        return warmHint ? .warmHint : nil
+    }
+}
+
 /// What instant start is doing now, in the same words on the Verlauf and in Settings.
 @MainActor
 enum InstantStartStatus {
@@ -550,141 +587,48 @@ enum InstantStartStatus {
         return String(localized: "Off")
     }
 
-    /// History's line under „Jetzt bereit“: a bare „Aus“ says nothing to a new user, so off
-    /// names what the switch is for. Settings keeps the short line beside its own label.
+    static let offKey = "Music keeps playing. Dictation starts instantly."
     static func verlaufLine(_ dictation: DictationController) -> String {
         dictation.keyboardSessionEnabled
             ? line(dictation)
-            : String(localized: String.LocalizationValue(TellIntroCopy.readyNowOffKey))
+            : String(localized: String.LocalizationValue(offKey))
     }
 }
 
-/// The Verlauf's status row: instant start as a real switch, or the setup and loading states.
-/// Its own view, so the per-second countdown never redraws the history list.
-struct TellVerlaufStatusPillBar: View {
+enum HistorySetup {
+    static func showsSetupRow(stepsLeft: Int, sessionOn: Bool, buttonSetsUp: Bool) -> Bool {
+        stepsLeft > 0 && !sessionOn && !buttonSetsUp
+    }
+}
+
+/// The live session is independent of the default duration in Settings.
+private struct HistoryInstantStart: View {
+    let dictation: DictationController
     @State private var warmTap = false
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    var dictation: DictationController
-    var setupMonitor: KeyboardSetupMonitor
-    var keyboardSpeech: KeyboardSpeechPreparation
-    let onOpenSetup: () -> Void
-
-    @ScaledMetric(relativeTo: .body) private var iconWidth: CGFloat = 24
-    @ScaledMetric(relativeTo: .body) private var rowHeight: CGFloat = 54
-    @Environment(\.dynamicTypeSize) private var typeSize
-
-    private var stageMode: TellStageMode { TellStageMode(dictation.phase) }
-
-    private var setupStepsLeft: Int {
-        setupMonitor.stepsLeft(modelReady: dictation.setupModelReady(keyboard: keyboardSpeech))
-    }
-
-    /// Loading a model that is already here, with no setup step open: one calm loading state
-    /// (the bar below), so the row has nothing to say.
-    static func isQuiet(dictation: DictationController, setupMonitor: KeyboardSetupMonitor,
-                        keyboardSpeech: KeyboardSpeechPreparation) -> Bool {
-        let setupOpen = setupMonitor.stepsLeft(modelReady: dictation.setupModelReady(keyboard: keyboardSpeech)) > 0
-            && !dictation.keyboardSessionEnabled
-        return TellStageMode(dictation.phase) == .preparing && dictation.isLoadingModelLocally && !setupOpen
-    }
 
     var body: some View {
-        HStack(spacing: 0) {
-            if stageMode == .recording {
-                HStack(spacing: 8) {
-                    mark
-                    Text(HexTheme.formatClock(TimeInterval(dictation.recordingWholeSeconds)))
-                        .contentTransition(reduceMotion ? .identity : .numericText())
-                    Spacer(minLength: 0)
-                }
-                .accessibilityElement(children: .combine)
-                .accessibilityLabel("Recording")
-                .accessibilityValue(HexTheme.formatClock(TimeInterval(dictation.recordingWholeSeconds)))
-            } else if stageMode == .transcribing {
-                HStack(spacing: 8) {
-                    mark
-                    Text("Transcribing…")
-                    Spacer(minLength: 0)
-                }
-            } else if setupStepsLeft > 0, !dictation.keyboardSessionEnabled {
-                TellAppleTarget()
-                Button(action: onOpenSetup) {
-                    HStack(spacing: 12) {
-                        Text("Set up")
-                            .foregroundStyle(HexTheme.textBase)
-                        Spacer(minLength: 8)
-                        Image(systemName: "chevron.right")
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(HexTheme.textMuted)
-                            .accessibilityHidden(true)
-                    }
-                    .frame(maxWidth: .infinity, minHeight: rowHeight - 16, alignment: .leading)
-                    .contentShape(Rectangle())
-                }
-                .accessibilityLabel(Text("Finish setup, \(setupStepsLeft) left"))
-            } else if Self.isQuiet(dictation: dictation, setupMonitor: setupMonitor, keyboardSpeech: keyboardSpeech) {
-                // Not shown: the Verlauf drops the card while the model only loads.
-                EmptyView()
-            } else if !dictation.keyboardSessionEnabled && (stageMode == .preparing || stageMode == .permission) {
-                HStack(spacing: 12) {
-                    mark.frame(width: iconWidth)
-                    Text("Preparing")
-                    Spacer(minLength: 0)
-                }
-            } else {
-                // At accessibility sizes „Jetzt bereit“ needs the whole width, or it breaks mid-word.
-                if !typeSize.isAccessibilitySize { TellAppleTarget() }
-                readinessToggle
-            }
-        }
-        .font(.body)
-        .foregroundStyle(HexTheme.textBase)
-        .buttonStyle(.plain)
-        .monospacedDigit()
-        .padding(.horizontal, 16)
-        .padding(.vertical, 8)
-        .frame(minHeight: rowHeight)
-        .sensoryFeedback(.selection, trigger: warmTap)
-    }
-
-    private var mark: some View {
-        TellMarkView(size: 21, color: HexTheme.textBase,
-                     coreColor: stageMode == .recording ? HexTheme.warmMic : nil)
-            .accessibilityHidden(true)
-    }
-
-    /// A real switch: the state is what it shows, not a command to read.
-    private var readinessToggle: some View {
-        let warm = dictation.keyboardSessionEnabled
-        return Toggle(isOn: Binding(
+        Toggle(isOn: Binding(
             get: { dictation.keyboardSessionEnabled },
             set: { on in
                 guard on != dictation.keyboardSessionEnabled else { return }
                 if FullKeyboardSettings().haptics { warmTap.toggle() }
-                withAnimation(HexMotion.settleAnimation(reduceMotion: reduceMotion)) {
-                    dictation.toggleWarmSession()
-                }
+                dictation.toggleWarmSession()
             }
         )) {
-            HStack(spacing: 12) {
-                // `TellAppleTarget` leads the row; no second symbol beside it.
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Ready now")
-                        .font(.body)
-                        .foregroundStyle(HexTheme.textBase)
-                    Text(InstantStartStatus.verlaufLine(dictation))
-                        .font(.footnote)
-                        .foregroundStyle(HexTheme.textMuted)
-                        // Build 45 (Spec §3): the full purpose wraps (two lines at 375 pt), never cut with „…“.
-                        .lineLimit(nil)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .contentTransition(reduceMotion ? .identity : .numericText())
-                        .accessibilityIdentifier("warm-toggle-subtitle")
-                }
+            Text("Instant start")
+                .font(.subheadline.weight(.medium))
+            if dictation.keyboardSessionEnabled {
+                Text(InstantStartStatus.line(dictation))
+                    .font(.footnote.monospacedDigit())
+                    .foregroundStyle(HexTheme.textMuted)
+                    .accessibilityIdentifier("warm-toggle-subtitle")
             }
         }
-        .tint(HexTheme.success)
-        .accessibilityHint(warm ? String(localized: "Releases the microphone.") : String(localized: "Keeps the microphone ready for the Tell keyboard."))
+        .tint(nil)
+        .frame(minHeight: 44)
+        .sensoryFeedback(.selection, trigger: warmTap)
+        .accessibilityHint(dictation.keyboardSessionEnabled
+            ? String(localized: "Releases the microphone.") : InstantStartStatus.verlaufLine(dictation))
         .accessibilityIdentifier("warm-toggle")
     }
 }
@@ -694,6 +638,7 @@ private struct HistoryRecordingEdge: ViewModifier {
     /// Only scrolling history fades into the recorder. A resting empty state keeps full
     /// contrast, even where its last line sits just above the recorder.
     let fadesContent: Bool
+    let openSetup: () -> Void
     /// Grows with the text size, as the Dictate button does, so no text shows through it.
     @ScaledMetric(relativeTo: .headline) private var recorderHeight: CGFloat = HistoryLayout.recorderHeight
 
@@ -715,7 +660,7 @@ private struct HistoryRecordingEdge: ViewModifier {
                     .ignoresSafeArea(edges: .top)
                 }
                 .safeAreaBar(edge: .bottom, spacing: 0) {
-                    HistoryRecorder(dictation: dictation)
+                    HistoryRecorder(dictation: dictation, openSetup: openSetup)
                         .frame(maxWidth: .infinity)
                         .padding(.horizontal, HistoryLayout.margin)
                         .padding(.top, 8)
@@ -730,6 +675,7 @@ private struct HistoryRecordingEdge: ViewModifier {
 @available(iOS 26, *)
 struct HistoryRecorder: View {
     let dictation: DictationController
+    var openSetup: () -> Void = {}
     @Environment(\.dynamicTypeSize) private var size
     @Environment(\.accessibilityReduceMotion) private var still
     @Environment(\.accessibilityReduceTransparency) private var opaque
@@ -750,7 +696,7 @@ struct HistoryRecorder: View {
             switch releasing && mode == .transcribing ? .recording : mode {
             case .idle, .failed:
                 let setup = dictation.primaryActionPreparesModel
-                Button { dictation.performPrimaryAction() } label: {
+                Button { dictation.performPrimaryAction(openSetup: openSetup) } label: {
                     HStack(spacing: 8) {
                         if setup {
                             Image(systemName: "arrow.down.circle")
@@ -813,7 +759,7 @@ struct HistoryRecorder: View {
                     .glassEffect(solid ? .identity : .regular, in: .capsule)
                     .transition(HistoryRecorder.swap)
             case .preparing, .permission:
-                TellVerlaufStageBar(dictation: dictation)
+                TellVerlaufStageBar(dictation: dictation, openSetup: openSetup)
                     .transition(HistoryRecorder.swap)
             }
         }
@@ -895,6 +841,7 @@ struct TellVerlaufStageBar: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     var dictation: DictationController
+    var openSetup: () -> Void = {}
 
     @ScaledMetric(relativeTo: .body) private var stageWellHeight: CGFloat = TellRecordingCapsule.height
     @ScaledMetric(relativeTo: .body) private var stageControlHeight: CGFloat = TellRecordingCapsule.control
@@ -924,10 +871,6 @@ struct TellVerlaufStageBar: View {
         dictation.primaryActionPreparesModel ? "arrow.down.circle" : "mic.fill"
     }
 
-    private var activeWaveStyle: TellVoiceWaveStyle {
-        TellVoiceWaveStyle.resolved()
-    }
-
     var body: some View {
         let mode = stageMode
         let showScope = stageScopePhase != .hidden
@@ -954,7 +897,6 @@ struct TellVerlaufStageBar: View {
 
             TellVoiceWaveSwiftUI(
                 phase: stageScopePhase,
-                style: activeWaveStyle,
                 look: .ios,
                 leadingInset: CGFloat(leadInset),
                 trailingInset: CGFloat(trailInset),
@@ -1052,7 +994,7 @@ struct TellVerlaufStageBar: View {
 
             Button {
                 withAnimation(HexMotion.stageAnimation(reduceMotion: reduceMotion)) {
-                    dictation.performPrimaryAction()
+                    dictation.performPrimaryAction(openSetup: openSetup)
                 }
             } label: {
                 HStack(spacing: 0) {

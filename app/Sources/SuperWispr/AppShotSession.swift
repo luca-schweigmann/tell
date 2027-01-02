@@ -62,7 +62,7 @@ final class AppShotSession {
         var mouse: @MainActor () -> CGPoint? = { ContextCapture.currentMouseCGPoint() }
         var isDark: @MainActor () -> Bool = { NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua }
         var photo: @Sendable (AppShotPhoto.Target, [String]) async -> Result<AppShotPhoto, AppShotPhoto.Failure> = { await AppShotPhoto.take($0, excluded: $1) }
-        var secure: @Sendable (FrontApp?) async -> Bool = { await ContextCapture.secureNow(pid: $0?.pid, bundleID: $0?.bundleID) }
+        var fieldSafety: @Sendable (FrontApp?) async -> FieldSafety = { await ContextCapture.fieldSafetyNow(pid: $0?.pid, bundleID: $0?.bundleID) }
         var facts: @Sendable (FrontApp?, CGPoint?, AppShotPhoto.Target?, Bool) async -> AppShotFacts = { app, mouse, target, dark in
             await AppShotContext.read(app: app, mouse: mouse, bounds: target?.bounds, isDark: dark, windowID: target?.window)
         }
@@ -269,7 +269,7 @@ final class AppShotSession {
 
     private func shoot(_ front: FrontApp?) -> Frame {
         let target = system.target(front, options.wholeDisplay), excluded = options.excluded
-        let take = system.photo, secure = system.secure
+        let take = system.photo, fieldSafety = system.fieldSafety
         let task = Task.detached(priority: .userInitiated) { () -> Result<AppShotPhoto, AppShotPhoto.Failure> in
             // Passwortfeld vor UND nach dem Foto prüfen: dazwischen kann der Fokus springen
             if front?.pid == getpid() {
@@ -277,11 +277,12 @@ final class AppShotSession {
                 let result = await take(target, excluded)
                 return await ContextCapture.OwnWindows.secureFocus(windowID: target.window) ? .failure(.secure) : result
             }
-            async let before = secure(front)
+            async let before = fieldSafety(front)
             let r = await take(target, excluded)
             guard case .success = r else { return r }
-            if await before { return .failure(.secure) }
-            return await secure(front) ? .failure(.secure) : r
+            if let block = await before.photoBlock { return .failure(block) }
+            if let block = await fieldSafety(front).photoBlock { return .failure(block) }
+            return r
         }
         let f = Frame(id: nextID, front: front, mouse: system.mouse(), drawing: AppShotDrawing(numbersAll: true), from: system.now(), photo: task)
         nextID += 1
@@ -297,8 +298,8 @@ final class AppShotSession {
         }
         Task { [weak self] in self?.arrived(f, await task.value) }
         Task { [weak self] in
-            guard let facts = await f.facts?.value, facts.ctx.secure else { return }
-            self?.drop(f, "Passwortfeld", "Passwortfeld, kein Bild")
+            guard let block = await f.facts?.value.ctx.fieldSafety.photoBlock else { return }
+            self?.drop(f, block.reason, block.reason + ", kein Bild")
         }
         return f
     }
@@ -314,12 +315,19 @@ final class AppShotSession {
             readText(f)
             if f !== current { prepare(f) }
             if !finished { onChange?(); schedulePrerender() }
-        case .failure(.secure): drop(f, "Passwortfeld", "Passwortfeld, kein Bild")
-        case .failure(.excluded): drop(f, "ausgeschlossene App", "Ausgeschlossene App, kein Bild")
-        case .failure(.denied): denied = true; drop(f, "Freigabe fehlt", "Ohne Bild, Freigabe fehlt")
-        case .failure(.failed(let e)):
-            NSLog("Tell: Foto fehlgeschlagen: %@", e)
-            drop(f, "Foto fehlgeschlagen", "Foto hat nicht geklappt, ⌘ für ein neues")
+        case .failure(let failure):
+            let hint: String
+            switch failure {
+            case .secure, .unreadable: hint = failure.reason + ", kein Bild"
+            case .excluded: hint = "Ausgeschlossene App, kein Bild"
+            case .denied:
+                denied = true
+                hint = "Ohne Bild, Freigabe fehlt"
+            case .failed(let e):
+                NSLog("Tell: Foto fehlgeschlagen: %@", e)
+                hint = "Foto hat nicht geklappt, ⌘ für ein neues"
+            }
+            drop(f, failure.reason, hint)
         }
     }
 
@@ -460,13 +468,7 @@ final class AppShotSession {
                 case .success(let p): if f.photo == nil { f.photo = p }
                 case .failure(let e):
                     if e == .denied { self.denied = true }
-                    let reason = switch e {
-                    case .secure: "Passwortfeld"
-                    case .excluded: "ausgeschlossene App"
-                    case .denied: "Freigabe fehlt"
-                    case .failed: "Foto fehlgeschlagen"
-                    }
-                    drop(f, reason, "")
+                    drop(f, e.reason, "")
                 }
             }
             if let last, frames.count > 1, let i = frames.firstIndex(where: { $0 === last }), i > 0,

@@ -1,12 +1,19 @@
-# Authenticode signing with SignPath Foundation (optional / currently inactive)
+# Windows signing and distribution
 
-> **Status (2026-12-10):** SignPath Foundation declined the initial free OSS application due to early public repository visibility. Windows releases currently remain unsigned unless `SIGNPATH_ORGANIZATION_ID` or an alternative signing backend is configured.
+The **Microsoft Store (MSIX)** is the primary distribution channel for signed Windows builds.
+[`package-msix.ps1`](package-msix.ps1) builds an unsigned upload package with the Partner Center identity.
+Microsoft signs the package after acceptance. The GitHub Setup and portable ZIP remain unsigned previews.
 
-`.github/workflows/windows-release.yml` signs the Windows release through
-[SignPath Foundation](https://signpath.org) as soon as the repository variable `SIGNPATH_ORGANIZATION_ID` is set.
-Without it all signing steps are skipped, so forks and contributors need no setup.
+## Optional Authenticode signing for GitHub previews (inactive)
 
-## 1. SignPath portal
+SignPath Foundation declined the initial free OSS application due to early public repository visibility.
+Store signing does not require SignPath.
+
+For builds that include Setup and the portable ZIP, `.github/workflows/windows-release.yml` requests
+[SignPath](https://signpath.org) signing when the repository variable `SIGNPATH_ORGANIZATION_ID` is set.
+Store-only builds skip these steps.
+
+### 1. SignPath portal
 
 | Setting | Value |
 | --- | --- |
@@ -24,7 +31,7 @@ files. The workflow passes `productVersion` from `Cargo.toml`. Upload the XML ag
 All team members need MFA enabled, and the
 [code signing policy](../../../README.md#code-signing-policy) must stay on the project home page.
 
-## 2. Activate (once)
+### 2. Activate (once)
 
 Set the secret first, because the organization variable switches signing on. Both commands prompt for the value,
 so it does not end up in the shell history.
@@ -44,7 +51,7 @@ gh variable set SIGNPATH_ARTIFACT_CONFIG_SLUG -R luca-schweigmann/tell --body "t
 
 To switch signing off again: `gh variable delete SIGNPATH_ORGANIZATION_ID -R luca-schweigmann/tell`.
 
-## 3. Run and verify
+### 3. Run and verify
 
 ```sh
 gh workflow run windows-release.yml -R luca-schweigmann/tell
@@ -64,7 +71,7 @@ To check a downloaded file on Windows:
 Get-AuthenticodeSignature .\Tell-win-x64-Setup.exe | Format-List Status, SignerCertificate, TimeStamperCertificate
 ```
 
-## Scope
+### Scope
 
 One approval signs `Tell-win-x64-Setup.exe` and `current/tell.exe` inside `Tell-win-x64-portable.zip`.
 Not signed:

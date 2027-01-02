@@ -6,7 +6,7 @@ use std::process::Command;
 
 include!("../ui/assemble.rs");
 
-const EMBEDDED: &str = include_str!(concat!(env!("OUT_DIR"), "/index.html"));
+const EMBEDDED: &str = tell_desktop::INDEX_HTML;
 
 fn ui_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("ui")

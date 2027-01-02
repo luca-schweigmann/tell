@@ -210,6 +210,279 @@ final class HistoryRetentionTests: DeviceStoreTestCase {
     }
 }
 
+/// Coming back to Tell and saving a dictation: work only for what changed, the same result as sorting everything.
+@MainActor
+final class HistoryReturnTests: DeviceStoreTestCase {
+    private let base = Date(timeIntervalSince1970: 1_780_000_000)
+
+    private func entry(_ id: String, _ seconds: Double, _ text: String? = nil) -> TellHistoryEntry {
+        TellHistoryEntry(id: id, text: text ?? "Diktat \(id)", createdAt: base.addingTimeInterval(seconds), source: .keyboard)
+    }
+
+    /// The order the store promises, spelled out: newest first, ties as they came in.
+    private func ordered(_ entries: [TellHistoryEntry]) -> [TellHistoryEntry] {
+        entries.enumerated().sorted {
+            ($0.element.createdAt, $1.offset) > ($1.element.createdAt, $0.offset)
+        }.map(\.element)
+    }
+
+    private func recent(_ entries: [TellHistoryEntry]) -> [TellHistoryEntry] {
+        Array(ordered(entries.filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }).prefix(3))
+    }
+
+    /// Stands in for the App Group: what the keyboard would read, and how often Tell wrote it.
+    private final class Keyboard {
+        var isAvailable = true
+        var tries = 0
+        var defaults: UserDefaults?
+        var shown: [TellHistoryEntry]? {
+            defaults?.data(forKey: KeyboardRecentDictations.defaultsKey)
+                .flatMap { try? JSONDecoder.tell.decode([TellHistoryEntry].self, from: $0) }
+        }
+    }
+
+    private func makeCompanion(in dir: URL, keyboard: Keyboard, defaults: UserDefaults) throws -> TellCompanionStore {
+        TellCompanionStore(
+            historyStore: TellHistoryStore(directory: dir, spool: TellDictationSpool(container: dir)),
+            meetingStore: TellMeetingStore(directory: dir),
+            glossaryStore: TellGlossaryStore(directory: dir),
+            snippetStore: TellSnippetStore(directory: dir),
+            sync: try makeSync(in: dir),
+            keyboardDefaults: {
+                keyboard.tries += 1
+                guard keyboard.isAvailable else { return nil }
+                keyboard.defaults = defaults
+                return defaults
+            }
+        )
+    }
+
+    /// Another process replaces `history.json`.
+    private func rewrite(_ entries: [TellHistoryEntry], _ url: URL) throws {
+        try JSONEncoder.tell.encode(entries).write(to: url, options: .atomic)
+    }
+
+    func testPublishPicksTheSameThreeAsSortingEverything() throws {
+        let defaults = try makeDefaults()
+        for index in 0..<300 {
+            var random = XorShift64(seed: XorShift64.seed(base: 0x3E57, index: index))
+            var entries = (0..<Int(random.next() % 12)).map { number in
+                entry("\(number)", Double(random.next() % 5), random.chance(30) ? " \n" : nil)
+            }
+            if random.chance(40) { entries = ordered(entries) }
+            XCTAssertTrue(KeyboardRecentDictations.publish(entries, defaults: defaults))
+            let data = try XCTUnwrap(defaults.data(forKey: KeyboardRecentDictations.defaultsKey))
+            XCTAssertEqual(try JSONDecoder.tell.decode([TellHistoryEntry].self, from: data), recent(entries), "Seed index \(index)")
+        }
+        XCTAssertFalse(KeyboardRecentDictations.publish([entry("a", 0)], defaults: nil))
+    }
+
+    func testSaveOrdersAnyInputAndKeepsTies() throws {
+        let dir = try makeTempDir()
+        let store = TellHistoryStore(directory: dir, spool: TellDictationSpool(container: dir))
+        let mixed = [entry("old", 1), entry("tie-1", 5), entry("new", 9), entry("tie-2", 5), entry("tie-3", 5)]
+        let expected = ["new", "tie-1", "tie-2", "tie-3", "old"]
+        func onDisk() throws -> [String] {
+            try JSONDecoder.tell.decode([TellHistoryEntry].self, from: Data(contentsOf: store.url)).map(\.id)
+        }
+        try store.save(mixed)
+        XCTAssertEqual(try onDisk(), expected, "the file itself is in order")
+        XCTAssertEqual(store.load().map(\.id), expected)
+        store.saveCoalesced(mixed.reversed())
+        XCTAssertEqual(store.load().map(\.id), ["new", "tie-3", "tie-2", "tie-1", "old"])
+        XCTAssertEqual(try onDisk(), ["new", "tie-3", "tie-2", "tie-1", "old"])
+    }
+
+    func testMergeKeepsStoredEntriesAndNeverDropsTheArrivingOneAtTheLimit() {
+        let stored = [entry("a", 5, "gespeichert"), entry("b", 5), entry("c", 1)]
+        let merged = TellHistoryStore.merge(existing: stored, incoming: [entry("n", 5), entry("a", 9, "Kopie"), entry("m", 0), entry("n", 7)])
+        XCTAssertEqual(merged.map(\.id), ["n", "a", "b", "c", "m"])
+        XCTAssertEqual(merged[1].text, "gespeichert")
+        XCTAssertEqual(TellHistoryStore.merge(existing: [entry("x", 1), entry("y", 3), entry("x", 2, "zuletzt")], incoming: []),
+                       [entry("y", 3), entry("x", 2, "zuletzt")], "unsorted, with a repeated ID")
+
+        let full = (0..<TellHistoryStore.maxEntries).map { entry("e\($0)", 0) }
+        let next = TellHistoryStore.merge(existing: full, incoming: [entry("now", 0)])
+        XCTAssertEqual(next.first?.id, "now")
+        XCTAssertEqual(next.count, TellHistoryStore.maxEntries)
+        XCTAssertEqual(next.last?.id, "e\(TellHistoryStore.maxEntries - 2)")
+    }
+
+    func testReturnWorksOnlyWhenSomethingChanged() throws {
+        let dir = try makeTempDir()
+        let keyboard = Keyboard()
+        let companion = try makeCompanion(in: dir, keyboard: keyboard, defaults: try makeDefaults())
+        let url = companion.historyStore.url
+        companion.now = { self.base }
+        try companion.historyStore.save([entry("b", 0), entry("a", -5)])
+        companion.drainKeyboardSpool()
+        let revision = companion.searchRevision
+        XCTAssertEqual(keyboard.tries, 1)
+
+        nonisolated(unsafe) var redraws = 0
+        withObservationTracking { _ = (companion.history, companion.historyGroups, companion.searchRevision) } onChange: { redraws += 1 }
+        for _ in 0..<3 { companion.drainKeyboardSpool() }
+        XCTAssertEqual(redraws, 0, "nothing on screen is made again")
+        XCTAssertEqual(companion.searchRevision, revision)
+        XCTAssertEqual(keyboard.tries, 1)
+
+        // Another process changes a text: same count, same IDs, same length.
+        try rewrite([entry("b", 0, "Diktat B"), entry("a", -5)], url)
+        companion.drainKeyboardSpool()
+        XCTAssertEqual(companion.history.first?.text, "Diktat B")
+        XCTAssertEqual(companion.historyGroups.first?.items.first?.text, "Diktat B")
+        XCTAssertEqual(companion.searchRevision, revision + 1)
+        XCTAssertEqual(keyboard.shown?.first?.text, "Diktat B")
+
+        // Pull to refresh and onboarding take over what the keyboard left.
+        XCTAssertTrue(companion.historyStore.spool.enqueue(entry("c", 5)))
+        companion.drainKeyboardSpool()
+        XCTAssertEqual(companion.history.map(\.id), ["c", "b", "a"])
+        XCTAssertEqual(companion.historyStore.spool.pendingCount(), 0)
+    }
+
+    func testUnchangedHistoryStillFollowsTheDay() throws {
+        let dir = try makeTempDir()
+        let companion = try makeCompanion(in: dir, keyboard: Keyboard(), defaults: try makeDefaults())
+        try companion.historyStore.save([entry("a", 0)])
+        companion.now = { self.base }
+        companion.drainKeyboardSpool()
+        XCTAssertEqual(companion.historyGroups.map(\.title), ["Heute"])
+        companion.now = { self.base.addingTimeInterval(86_400) }
+        companion.drainKeyboardSpool()
+        XCTAssertEqual(companion.historyGroups.map(\.title), ["Gestern"])
+    }
+
+    func testUnchangedHistoryIsPublishedOnceTheAppGroupIsThere() throws {
+        let dir = try makeTempDir()
+        let keyboard = Keyboard()
+        keyboard.isAvailable = false
+        let companion = try makeCompanion(in: dir, keyboard: keyboard, defaults: try makeDefaults())
+        try companion.historyStore.save([entry("a", 0)])
+        companion.drainKeyboardSpool()
+        companion.drainKeyboardSpool()
+        XCTAssertNil(keyboard.shown)
+        XCTAssertEqual(keyboard.tries, 2, "each return tries again")
+        keyboard.isAvailable = true
+        companion.drainKeyboardSpool()
+        XCTAssertEqual(keyboard.shown?.map(\.id), ["a"])
+        companion.drainKeyboardSpool()
+        XCTAssertEqual(keyboard.tries, 3, "and stops once it worked")
+    }
+
+    func testHistoryComesBackAfterTheDeviceIsUnlocked() throws {
+        let dir = try makeTempDir()
+        let keyboard = Keyboard()
+        let defaults = try makeDefaults()
+        let companion = try makeCompanion(in: dir, keyboard: keyboard, defaults: defaults)
+        let store = companion.historyStore
+        try store.save([entry("a", 0)])
+        companion.drainKeyboardSpool()
+        XCTAssertTrue(store.spool.enqueue(entry("b", 5)))
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: store.url.path)
+        companion.drainKeyboardSpool()
+        companion.reloadAll()
+        XCTAssertEqual(companion.history.map(\.id), ["a"])
+        XCTAssertEqual(keyboard.shown?.map(\.id), ["a"])
+        XCTAssertEqual(keyboard.tries, 1)
+        let cold = try makeCompanion(in: dir, keyboard: keyboard, defaults: defaults)
+        cold.reloadAll()
+        XCTAssertEqual(keyboard.tries, 1, "a locked launch must not replace the previous keyboard history")
+        XCTAssertEqual(store.spool.pendingCount(), 1, "unreadable history: the dictation waits in the spool")
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: store.url.path)
+        companion.drainKeyboardSpool()
+        XCTAssertEqual(companion.history.map(\.id), ["b", "a"])
+        XCTAssertEqual(keyboard.shown?.map(\.id), ["b", "a"])
+        XCTAssertEqual(store.spool.pendingCount(), 0)
+    }
+
+    /// Random sequences of everything that touches the history, checked against a plain model after each step.
+    func testAnySequenceOfStepsMatchesTheModel() throws {
+        for index in 0..<40 {
+            let seed = XorShift64.seed(base: 0x7E11, index: index)
+            var random = XorShift64(seed: seed)
+            var trace = MBTTrace(suite: "HistoryReturn", seed: seed)
+            let dir = try makeTempDir()
+            let keyboard = Keyboard()
+            let companion = try makeCompanion(in: dir, keyboard: keyboard, defaults: try makeDefaults())
+            let store = companion.historyStore
+            var today = base
+            companion.now = { today }
+            var stored: [TellHistoryEntry] = []         // history.json
+            var waiting: [TellHistoryEntry] = []        // the keyboard's spool
+            var published: [TellHistoryEntry]?
+
+            for step in 0..<30 {
+                let before = (history: companion.history, revision: companion.searchRevision, tries: keyboard.tries)
+                let time = Double(random.next() % 4) * 40_000      // few times: many ties, more than one day
+                var drained = false
+                switch random.next() % 9 {
+                case 0:
+                    trace.record("record at \(time)")
+                    let new = entry("r\(step)", time)
+                    XCTAssertTrue(companion.recordDictation(id: new.id, text: new.text, source: new.source, createdAt: new.createdAt))
+                    stored = ordered([new] + stored)
+                case 1:
+                    trace.record("keyboard at \(time)")
+                    // One waiting entry per time: the spool folder has no order of its own.
+                    guard !waiting.contains(where: { $0.createdAt == base.addingTimeInterval(time) }) else { break }
+                    waiting.append(entry("k\(step)", time))
+                    XCTAssertTrue(store.spool.enqueue(waiting[waiting.count - 1]))
+                case 2 where !stored.isEmpty && companion.history == stored:
+                    trace.record("delete")
+                    let gone = random.pick(stored)
+                    XCTAssertTrue(companion.deleteHistory(gone, recordings: .forTest()))
+                    stored.removeAll { $0.id == gone.id }
+                case 3 where !stored.isEmpty:
+                    trace.record("another process edits, unsorted")
+                    let changed = Int(random.next() % UInt64(stored.count))
+                    stored[changed].text = "Extern \(step)"
+                    stored.shuffle(using: &random)
+                    try rewrite(stored, store.url)
+                    stored = ordered(stored)
+                case 4:
+                    trace.record("next day")
+                    today.addTimeInterval(86_400)
+                case 5:
+                    trace.record("App Group toggles")
+                    keyboard.isAvailable.toggle()
+                case 6 where !stored.isEmpty:
+                    trace.record("replay an already stored ID")
+                    let replay = random.pick(stored)
+                    XCTAssertTrue(store.spool.enqueue(entry(replay.id, time, "Stale copy")))
+                    companion.drainKeyboardSpool()
+                    stored = ordered(waiting + stored)
+                    waiting = []
+                    drained = true
+                    XCTAssertEqual(companion.history, stored, trace.failure("replay keeps the saved text"))
+                    XCTAssertEqual(store.spool.pendingCount(), 0)
+                default:
+                    trace.record("return")
+                    companion.drainKeyboardSpool()
+                    stored = ordered(waiting + stored)
+                    waiting = []
+                    drained = true
+                    XCTAssertEqual(companion.history, stored, trace.failure("a return shows what is stored"))
+                    XCTAssertEqual(store.spool.pendingCount(), 0, trace.failure("the spool is empty"))
+                    if before.history == stored {
+                        XCTAssertEqual(companion.searchRevision, before.revision, trace.failure("unchanged: no new search"))
+                    }
+                    let groups = TellDayGroup.make(stored, date: \.createdAt, now: today)
+                    XCTAssertEqual(companion.historyGroups.map(\.title), groups.map(\.title), trace.failure("day titles"))
+                    XCTAssertEqual(companion.historyGroups.map(\.items), groups.map(\.items), trace.failure("day groups"))
+                }
+                if companion.searchRevision != before.revision || drained, keyboard.isAvailable { published = recent(companion.history) }
+                XCTAssertEqual(keyboard.shown, published, trace.failure("the keyboard has the newest three"))
+                XCTAssertLessThanOrEqual(keyboard.tries, before.tries + 1, trace.failure("one publish per step"))
+                if !stored.isEmpty {
+                    let disk = try JSONDecoder.tell.decode([TellHistoryEntry].self, from: Data(contentsOf: store.url))
+                    XCTAssertEqual(ordered(disk), stored, trace.failure("nothing is lost on disk"))
+                }
+            }
+        }
+    }
+}
+
 // MARK: - 3-Step Onboarding State Machine & Copy-Gate Tests
 
 @MainActor

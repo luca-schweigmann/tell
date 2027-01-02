@@ -20,6 +20,7 @@ struct Server {
     lose_reply: bool,
     page: Option<Value>,
     status: Option<u16>,
+    get_status: Option<u16>,
 }
 
 struct Vault {
@@ -112,6 +113,9 @@ impl Vault {
                 code,
                 json!({"seq":seq.to_string()}).to_string().into_bytes(),
             ));
+        }
+        if let Some(code) = server.get_status {
+            return Ok((code, vec![]));
         }
         Ok(index
             .map(|i| (200, server.blobs[i].1.clone()))

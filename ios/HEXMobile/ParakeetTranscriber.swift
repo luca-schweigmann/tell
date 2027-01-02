@@ -232,11 +232,12 @@ actor ParakeetTranscriber: LocalTranscribing {
             audioURL,
             decoderState: &decoderState
         )
-        let text = await SpeechCheck.heard(result.text.trimmingCharacters(in: .whitespacesAndNewlines), in: audioURL)
+        let whole = try await SpeechCheck.completed(result.text, by: manager, from: audioURL).text
+        let text = await SpeechCheck.heard(whole.trimmingCharacters(in: .whitespacesAndNewlines), in: audioURL)
         guard !text.isEmpty else {
             throw await SpeechCheck.emptyError(TranscriberError.emptyTranscript, for: audioURL)
         }
-        return text
+        return try SpeechCheck.understood(text)
     }
 }
 
@@ -414,9 +415,10 @@ nonisolated struct ParakeetCompileRecord {
 /// for a tap on Set up instead of loading Parakeet at launch. In the app's own defaults.
 ///
 /// Hex ending mid-load is no evidence by itself: iOS ends a backgrounded app, people swipe it
-/// away, an update installs. So a load is set aside only after two in a row ended Hex (or a
-/// load found too little memory), and the decision lasts a day and only for this build of
-/// Hex: then it tries again by itself.
+/// away, an update installs. So a load is set aside only after two in a row on one build ended
+/// Hex (or a load found too little memory), and the decision lasts a day and only for this build
+/// of Hex: then it tries again by itself. An app update starts the count again: iOS ends the old
+/// build for it, mid-load or not.
 nonisolated struct ParakeetLoadGuard {
     static let message = String(localized: "Tell closed while loading the speech model. Close other apps, then tap Set up.")
     /// How long a set-aside load stays set aside.
@@ -424,6 +426,8 @@ nonisolated struct ParakeetLoadGuard {
 
     private let loadingKey: String
     private let interruptionsKey: String
+    /// The build that last counted or began a load, so another build's strikes don't carry over.
+    private let countBuildKey: String
     private let setAsideAtKey: String
     private let setAsideBuildKey: String
     /// The lasting flag older builds kept; read only to forget it.
@@ -441,6 +445,7 @@ nonisolated struct ParakeetLoadGuard {
     ) {
         loadingKey = "\(model).loadStartedAt"
         interruptionsKey = "\(model).loadInterruptions"
+        countBuildKey = "\(model).loadCountBuild"
         setAsideAtKey = "\(model).setAsideAt"
         setAsideBuildKey = "\(model).setAsideBuild"
         legacyInterruptedKey = "\(model).loadInterrupted"
@@ -455,6 +460,14 @@ nonisolated struct ParakeetLoadGuard {
         if defaults.object(forKey: legacyInterruptedKey) != nil {
             // An older build's lasting flag: the load gets another try.
             defaults.removeObject(forKey: legacyInterruptedKey)
+        }
+        if defaults.string(forKey: countBuildKey) != build {
+            // An update (or the first launch of a build that keeps this): what an older build
+            // counted, a load iOS ended to install this one included, is no evidence here.
+            defaults.removeObject(forKey: loadingKey)
+            defaults.removeObject(forKey: interruptionsKey)
+            defaults.set(build, forKey: countBuildKey)
+            return
         }
         guard defaults.object(forKey: loadingKey) != nil else { return }
         defaults.removeObject(forKey: loadingKey)
@@ -474,6 +487,7 @@ nonisolated struct ParakeetLoadGuard {
     }
 
     func begin() {
+        defaults.set(build, forKey: countBuildKey)
         defaults.set(now().timeIntervalSince1970, forKey: loadingKey)
     }
 
@@ -494,7 +508,7 @@ nonisolated struct ParakeetLoadGuard {
 
     /// Forgets interrupted loads, for a person who asks to try again.
     func forget() {
-        for key in [loadingKey, interruptionsKey, setAsideAtKey, setAsideBuildKey, legacyInterruptedKey] {
+        for key in [loadingKey, interruptionsKey, countBuildKey, setAsideAtKey, setAsideBuildKey, legacyInterruptedKey] {
             defaults.removeObject(forKey: key)
         }
     }

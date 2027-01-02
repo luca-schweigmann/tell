@@ -22,7 +22,7 @@ final class TellSpecCompleteTests: XCTestCase {
                        accuracy: 0.0001, "recording keeps its measured core")
 
         // `.starting` is fully shown from frame 1 (`primeStarting`), so the first frame is warm.
-        let wave = TellVoiceWaveView(style: TellVoiceWaveStyle.resolved())
+        let wave = TellVoiceWaveView()
         wave.phase = .starting
         let firstFrame = TellVoiceWaveView.harmonicVermilionWeight(phase: .starting, core: 0, starting: wave.startingMix, u: 0)
         XCTAssertGreaterThanOrEqual(firstFrame, 0.85)
@@ -34,7 +34,7 @@ final class TellSpecCompleteTests: XCTestCase {
     }
 
     func testNormalSpeechAtMinus20dBFSMovesInTheMiddleAcrossTheWholeWidth() {
-        let wave = TellVoiceWaveView(style: TellVoiceWaveStyle.resolved())
+        let wave = TellVoiceWaveView()
         wave.hostFades = true
         wave.phase = .recording
         let dt: Float = 1 / 60
@@ -70,14 +70,14 @@ final class TellSpecCompleteTests: XCTestCase {
     }
 
     func testBarsFollowASyllableOnsetWithoutDoubleSmoothing() {
-        let wave = TellVoiceWaveView(style: TellVoiceWaveStyle.resolved())
+        let wave = TellVoiceWaveView()
         wave.hostFades = true
         wave.phase = .recording
         let dt: Float = 1 / 120
         for _ in 0..<240 { wave.debugStep(dt: dt, loudnessDB: -20) }
         let steady = wave.debugTallestBar
 
-        let fresh = TellVoiceWaveView(style: TellVoiceWaveStyle.resolved())
+        let fresh = TellVoiceWaveView()
         fresh.hostFades = true
         fresh.phase = .recording
         for _ in 0..<60 { fresh.debugStep(dt: dt, loudnessDB: -120) }
@@ -89,26 +89,24 @@ final class TellSpecCompleteTests: XCTestCase {
         fresh.tearDown()
     }
 
-    // MARK: „Jetzt bereit“ subtitle (§3)
+    // MARK: Sofortstart hint (§3)
 
     func testReadyNowOffLineNamesMusicAndInstantStartInBothLanguages() throws {
         let appBundle = Bundle(for: DictationController.self)
         let de = try XCTUnwrap(appBundle.path(forResource: "de", ofType: "lproj").flatMap(Bundle.init(path:)))
         let en = try XCTUnwrap(appBundle.path(forResource: "en", ofType: "lproj").flatMap(Bundle.init(path:)))
-        let key = TellIntroCopy.readyNowOffKey
+        let key = InstantStartStatus.offKey
         let german = de.localizedString(forKey: key, value: "__MISSING__", table: nil)
         let english = en.localizedString(forKey: key, value: "__MISSING__", table: nil)
-        XCTAssertEqual(german, "Aus · Einschalten, damit Musik durchläuft & Sofortstart klappt")
-        XCTAssertEqual(english, "Off · Turn on to keep music playing & start instantly")
+        XCTAssertEqual(german, "Musik läuft weiter. Diktate starten sofort.")
+        XCTAssertEqual(english, "Music keeps playing. Dictation starts instantly.")
 
         let dictation = DictationController.shared
         if !dictation.keyboardSessionEnabled {
             XCTAssertEqual(InstantStartStatus.verlaufLine(dictation), String(localized: String.LocalizationValue(key)))
         }
 
-        // History row: inset list (2 × 16), row padding (2 × 16), apple target with spacing (36)
-        // and the switch with its gap (63) leave 212 pt at 375 pt and 277 pt at 440 pt. At the
-        // default text size the line fits in two lines; larger sizes wrap further (no line limit).
+        // Keep the bilingual hint short enough for a compact row.
         let font = UIFont.preferredFont(forTextStyle: .footnote, compatibleWith: UITraitCollection(preferredContentSizeCategory: .large))
         for screen in [CGFloat(375), 440] {
             let width = screen - 32 - 32 - 36 - 63

@@ -1,7 +1,7 @@
 //! Audio aus Dateien für die Datei-Transkription: 16-Bit-WAV direkt, alles andere (MP3, M4A, MP4, WMA, AAC, FLAC …) über
 //! den Media-Foundation-Source-Reader, der selbst auf 16 kHz mono PCM umrechnet.
 
-use crate::session::{to_mono_16k, MAX_CHANNELS, MAX_FILE_SAMPLES, PLAUSIBLE_RATES};
+use crate::session::{into_mono_16k, MAX_CHANNELS, MAX_FILE_SAMPLES, PLAUSIBLE_RATES};
 use std::path::Path;
 use windows::core::HSTRING;
 use windows::Win32::Media::MediaFoundation::{
@@ -103,6 +103,6 @@ fn decode_mf(path: &Path) -> Result<Vec<i16>, String> {
                 break;
             }
         }
-        to_mono_16k(&pcm, rate, channels, MAX_FILE_SAMPLES)
+        into_mono_16k(pcm, rate, channels, MAX_FILE_SAMPLES)
     }
 }

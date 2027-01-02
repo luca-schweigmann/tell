@@ -435,13 +435,6 @@ struct TellHitCanvas: View {
     nonisolated static let duration: Double = 1.2
     /// Luft nach `duration`, bevor die TimelineView anhält
     nonisolated static let settleMargin: Double = 0.05
-    /// Rest-Bewegung (Stauchen/Nachfedern) zur Zeit `t` (0…1); für den Selftest des Stopp-Zeitpunkts
-    nonisolated static func residualMotion(at t: Double) -> Double {
-        let w = max(0, t - impact)
-        let ring = max(0, 1 - w / 0.38), splash = max(0, 1 - w / 0.42)
-        let text = max(0, 1 - (t - impact + 0.04) / 0.22)
-        return t < impact ? 1 : max(exp(-6.5 * w), exp(-9 * w), ring, splash, min(1, text))
-    }
     /// Zeichenfläche in Glyph-Einheiten: 22 links, 6 oben/unten zusätzlich
     private static let padL: CGFloat = 22, padV: CGFloat = 6
 

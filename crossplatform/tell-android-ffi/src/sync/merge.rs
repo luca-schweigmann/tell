@@ -196,4 +196,67 @@ mod tests {
         b.payload = None;
         assert!(resolve(&a, b).unwrap().unwrap().payload.is_none());
     }
+
+    /// `contract/sync-merge-vectors.json`, shared with Swift (`SyncMergeContractTests`) and the desktop.
+    /// Every record enters through `Bundle::open`, as it does on the device.
+    #[test]
+    fn shared_merge_contract() {
+        use super::super::{tsb1, wire::Bundle};
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        use serde_json::{json, Value};
+
+        fn wire(record: &Value) -> Value {
+            let mut r = record.clone();
+            match r["payload"].take() {
+                Value::Null => drop(r.as_object_mut().unwrap().remove("payload")),
+                Value::String(s) => r["payload"] = STANDARD.encode(s).into(),
+                object => r["payload"] = STANDARD.encode(object.to_string()).into(),
+            }
+            r
+        }
+        // Peers may order fields and escape slashes differently, so compare payloads as values.
+        fn readable(r: &Record) -> Value {
+            let mut v = serde_json::to_value(r).unwrap();
+            if let Some(data) = &r.payload {
+                let bytes = STANDARD.decode(data).unwrap();
+                v["payload"] = serde_json::from_slice(&bytes)
+                    .unwrap_or_else(|_| String::from_utf8(bytes).unwrap().into());
+            }
+            v
+        }
+
+        let v: Value =
+            serde_json::from_str(include_str!("../../../../contract/sync-merge-vectors.json"))
+                .unwrap();
+        assert_eq!(v["format"], "tell-sync-merge-vectors");
+        assert_eq!(v["version"], 1);
+        let key = tsb1::Pairing::create(None).unwrap().key;
+        let open = |record: &Value| {
+            let bundle = json!({"id": "b", "device": "peer", "records": [wire(record)]});
+            let blob = key.seal(bundle.to_string().as_bytes()).unwrap();
+            Bundle::open(&key, &blob).map(|mut b| b.records.remove(0))
+        };
+        let cases = v["cases"].as_array().unwrap();
+        assert!(!cases.is_empty());
+        for case in cases {
+            let expected = match &case["expected"] {
+                Value::Null => None,
+                r => Some(readable(&open(r).unwrap_or_else(|e| panic!("{}: {e}", case["name"])))),
+            };
+            for order in case["orders"].as_array().unwrap() {
+                let mut state: Option<Record> = None;
+                for i in order.as_array().unwrap() {
+                    let Ok(incoming) = open(&case["records"][i.as_u64().unwrap() as usize]) else {
+                        continue;
+                    };
+                    state = match state {
+                        None => Some(incoming),
+                        Some(old) => resolve(&old, incoming).unwrap().or(Some(old)),
+                    };
+                }
+                let got = state.as_ref().map(readable);
+                assert_eq!(got, expected, "{} {order}", case["name"]);
+            }
+        }
+    }
 }

@@ -344,6 +344,7 @@ struct TellSearchView: View {
     /// shows through the keyboard's glass (Astra audit, Build 47). It returns once the
     /// keyboard goes (Cancel, scrolling, Search on the keyboard).
     @FocusState private var searchFocused: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private var trimmedQuery: String { searchText.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var emptyQuery: Bool { trimmedQuery.isEmpty }
 
@@ -352,66 +353,12 @@ struct TellSearchView: View {
             ScrollView(.vertical) {
                 LazyVStack(alignment: .leading, spacing: 14) {
                     if emptyQuery {
-                        if !companion.history.isEmpty {
-                            sectionTitle(String(localized: "Recent dictations"))
-                            SettingsCard {
-                                ForEach(Array(companion.history.prefix(5).enumerated()), id: \.element.id) { index, entry in
-                                    if index > 0 { SettingsDivider() }
-                                    NavigationLink {
-                                        TellVerlaufDetailView(entry: entry, companion: companion)
-                                    } label: {
-                                        VStack(alignment: .leading, spacing: 4) {
-                                            Text(entry.text)
-                                                .font(.body)
-                                                .foregroundStyle(HexTheme.textBase)
-                                                .lineLimit(3)
-                                                .fixedSize(horizontal: false, vertical: true)
-                                            Text("\(entry.createdAt.formatted(date: .abbreviated, time: .shortened)) · \(entry.source.localizedLabel)")
-                                                .font(.footnote)
-                                                .foregroundStyle(HexTheme.textMuted)
-                                        }
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                        .padding(.horizontal, 16)
-                                        .padding(.vertical, 12)
-                                        .contentShape(Rectangle())
-                                    }
-                                    .buttonStyle(.plain)
-                                }
-                            }
-                        }
-                        if !companion.meetings.isEmpty {
-                            sectionTitle(String(localized: "Recent meetings"))
-                            SettingsCard {
-                                ForEach(Array(companion.meetings.prefix(3).enumerated()), id: \.element.id) { index, meeting in
-                                    if index > 0 { SettingsDivider() }
-                                    NavigationLink {
-                                        TellMeetingDetailView(meeting: meeting, companion: companion)
-                                    } label: {
-                                        TellMeetingRow(meeting: meeting)
-                                    }
-                                    .buttonStyle(.plain)
-                                }
-                            }
-                        }
-                        if companion.history.isEmpty && companion.meetings.isEmpty {
-                            switch TellSearchEmptyState.idle(
-                                hasWords: !companion.words.isEmpty,
-                                hasSnippets: !companion.snippets.snippets.isEmpty
-                            ) {
-                            case .nothingYet:
-                                TellQuietState(
-                                    title: String(localized: "Nothing to search yet"),
-                                    text: String(localized: "Once you dictate or record a meeting, you can find every word here."),
-                                    topPadding: 56
-                                )
-                            case .wordsAndSnippetsOnly:
-                                TellQuietState(
-                                    title: String(localized: "Search your words and snippets"),
-                                    text: String(localized: "Type a name or a word. Dictations and meetings show up here too once you have some."),
-                                    topPadding: 56
-                                )
-                            }
-                        }
+                        Text(idlePrompt)
+                            .font(.subheadline)
+                            .foregroundStyle(HexTheme.textMuted)
+                            .multilineTextAlignment(.center)
+                            .frame(maxWidth: .infinity)
+                            .padding(.top, 32)
                     } else {
                         // No hit anywhere: no filters to choose. Otherwise only filters that find something.
                         if !results.hits.isEmpty {
@@ -517,7 +464,7 @@ struct TellSearchView: View {
                 .containerRelativeFrame(.horizontal)
             }
             .scrollDismissesKeyboard(.interactively)
-            .animation(.smooth(duration: 0.2), value: copied)
+            .animation(reduceMotion ? nil : .smooth(duration: 0.2), value: copied)
             .tellCopiedFeedback(copied) { $0 != nil }
             .background(HexTheme.bgDeep.ignoresSafeArea())
             .navigationTitle("Search")
@@ -529,16 +476,7 @@ struct TellSearchView: View {
             )
             .searchFocused($searchFocused)
             .toolbar(searchFocused ? .hidden : .visible, for: .tabBar)
-            .animation(.smooth(duration: 0.2), value: searchFocused)
-            .task {
-                #if DEBUG
-                // Simulator proof: Search with the keyboard up (`--snap-search-focused`).
-                if ProcessInfo.processInfo.arguments.contains("--snap-search-focused") {
-                    try? await Task.sleep(for: .milliseconds(600))
-                    searchFocused = true
-                }
-                #endif
-            }
+            .animation(reduceMotion ? nil : .smooth(duration: 0.2), value: searchFocused)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button(action: onOpenSettings) {
@@ -549,8 +487,13 @@ struct TellSearchView: View {
                 }
             }
             .task(id: "\(companion.searchRevision):\(searchText)") {
-                do { try await Task.sleep(for: .milliseconds(80)) } catch { return }
                 let query = trimmedQuery
+                guard !query.isEmpty else {
+                    results = TellSearch.Results()
+                    resultsQuery = nil
+                    return
+                }
+                do { try await Task.sleep(for: .milliseconds(80)) } catch { return }
                 let found = await Self.search(searchText, companion.history, companion.meetings, companion.words, companion.snippets.snippets)
                 if !Task.isCancelled {
                     results = found
@@ -564,12 +507,15 @@ struct TellSearchView: View {
         }
     }
 
-    private func sectionTitle(_ text: String) -> some View {
-        Text(text)
-            .font(.footnote.weight(.semibold))
-            .foregroundStyle(HexTheme.textMuted)
-            .padding(.leading, 4)
-            .padding(.top, 4)
+    private var idlePrompt: String {
+        if !companion.history.isEmpty || !companion.meetings.isEmpty {
+            return String(localized: "Search dictations, meetings, words and snippets.")
+        }
+        let hasWords = !companion.glossary.terms.isEmpty || !companion.glossary.aliases.isEmpty
+        switch TellSearchEmptyState.idle(hasWords: hasWords, hasSnippets: !companion.snippets.snippets.isEmpty) {
+        case .nothingYet: return String(localized: "Nothing to search yet")
+        case .wordsAndSnippetsOnly: return String(localized: "Search your words and snippets")
+        }
     }
 
     @concurrent private static func search(_ query: String, _ history: [TellHistoryEntry], _ meetings: [TellMeeting],

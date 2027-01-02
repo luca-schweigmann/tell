@@ -9,6 +9,8 @@
 
 #[path = "../tests/support/model_server.rs"]
 mod model_server;
+#[path = "../tests/support/fixture_end.rs"]
+mod fixture_end;
 
 use model_server::{ModelServer, MODEL_NAME};
 use serde_json::{json, Value};
@@ -67,4 +69,5 @@ fn main() {
     println!("{}", json!({"ui": format!("{}{}", rpc.url, rpc.ui_path), "ctl": format!("http://{}/__ctl", server.addr), "home": home.display().to_string()}));
     // Läuft, bis der Aufrufer stdin schließt (oder den Prozess beendet)
     let _ = std::io::stdin().read_to_end(&mut Vec::new());
+    fixture_end::clean_up(dir);
 }

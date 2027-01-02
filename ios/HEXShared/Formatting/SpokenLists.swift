@@ -7,7 +7,7 @@ nonisolated struct DictationListSettings {
 
     private let defaults: UserDefaults?
 
-    init(defaults: UserDefaults? = UserDefaults(suiteName: KeyboardBridge.appGroup)) {
+    init(defaults: UserDefaults? = TellAppGroup.sharedGroupDefaults) {
         self.defaults = defaults
     }
 

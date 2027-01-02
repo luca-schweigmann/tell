@@ -9,7 +9,8 @@ import os
 /// No dictation is lost to it: whatever goes wrong (files missing, no memory, a failed load or
 /// decode, an empty or cut-off transcript) the recording goes to the engines Tell would use
 /// without it (`fallbacks`, Parakeet first), and only if all of those fail too does it throw,
-/// which keeps the recording for recovery.
+/// which keeps the recording for recovery. Only text in a script none of the chosen languages uses
+/// goes nowhere (`SpeechCheck.ForeignScript`): another engine would guess at the same noise.
 actor CohereNanoTranscriber: LocalTranscribing {
     enum TranscriberError: HexDescribedError {
         /// Not on the iPhone yet: `CohereNanoDownload` gets it beside the usual engine.
@@ -66,7 +67,7 @@ actor CohereNanoTranscriber: LocalTranscribing {
     private let settings: CohereNanoSettings
     /// The engines to try instead, best first, made only when one is needed.
     private let fallbacks: @Sendable () async -> [any LocalTranscribing]
-    private let pipeline = CoherePipeline()
+    private var pipeline = CoherePipeline()
     private var models: CoherePipeline.LoadedModels?
     private var loading: Task<CoherePipeline.LoadedModels, Error>?
     /// Bumped by `unload`, so a load that was under way doesn't keep its models.
@@ -126,10 +127,12 @@ actor CohereNanoTranscriber: LocalTranscribing {
         let failure: Error
         do {
             let text = await SpeechCheck.heard(try await recognize(audioURL), in: audioURL)
-            if !text.isEmpty { return text }
+            if !text.isEmpty { return try SpeechCheck.understood(text, languages: settings.languages) }
             failure = TranscriberError.emptyTranscript
         } catch is CancellationError {
             throw CancellationError()
+        } catch let foreign as SpeechCheck.ForeignScript {
+            throw foreign
         } catch {
             failure = error
         }
@@ -142,9 +145,13 @@ actor CohereNanoTranscriber: LocalTranscribing {
         for fallback in await fallbacks() {
             do {
                 try await fallback.prepare { _ in }
-                return try await fallback.transcribe(audioURL, vocabulary: vocabulary)
+                // Apple Speech doesn't check the script itself.
+                let text = try await fallback.transcribe(audioURL, vocabulary: vocabulary)
+                return try SpeechCheck.understood(text, languages: settings.languages)
             } catch is CancellationError {
                 throw CancellationError()
+            } catch let foreign as SpeechCheck.ForeignScript {
+                throw foreign
             } catch {
                 lastError = error
             }
@@ -155,6 +162,20 @@ actor CohereNanoTranscriber: LocalTranscribing {
     private func recognize(_ audioURL: URL) async throws -> String {
         let models = try await loadedModels()
         let samples = try AudioConverter().resampleAudioFile(audioURL)
+        let first = try await recognize(samples, models)
+        let budget = PauseRerun.budget(audioSeconds: Double(samples.count) / 16_000)
+        let whole = try await PauseRerun.complete(first, samples: samples, languages: settings.languages, budget: budget) { piece in
+            try await self.recognize(piece, models)
+        }
+        if whole.timedOut {
+            // It may still be computing: the next dictation gets its own pipeline and models.
+            pipeline = CoherePipeline()
+            await unload()
+        }
+        return whole.text
+    }
+
+    private func recognize(_ samples: [Float], _ models: CoherePipeline.LoadedModels) async throws -> String {
         let result = try await pipeline.transcribeLong(
             audio: samples,
             models: models,
@@ -164,7 +185,7 @@ actor CohereNanoTranscriber: LocalTranscribing {
             skipSilentWindows: true
         )
         guard result.cappedWindows == 0 else { throw TranscriberError.truncated }
-        return result.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return CohereTranscriptText.unwrapped(result.text)
     }
 
     private func loadedModels() async throws -> CoherePipeline.LoadedModels {

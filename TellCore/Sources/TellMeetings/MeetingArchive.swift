@@ -29,9 +29,9 @@ public struct MeetingArchive: Sendable {
         let fm = FileManager.default
         if !fm.fileExists(atPath: dir.path) {
             guard (try? fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])) != nil else { return false }
-            // nie in ein Backup (POINT/Kunde bleiben auf diesem Gerät)
-            var d = dir; var v = URLResourceValues(); v.isExcludedFromBackup = true; try? d.setResourceValues(v)
         }
+        // nie in ein Backup (POINT/Kunde bleiben auf diesem Gerät), auch wenn `AgentShareStore` den Ordner angelegt hat
+        BackupExclusion.apply(to: dir)
         return true
     }
 
@@ -49,10 +49,25 @@ public struct MeetingArchive: Sendable {
         guard MeetingID.isSafe(m.id), prepareDirectory() else { return false }
         return (try? withWriterLock {
             var merged = m
-            if m.endedAt != nil, let saved = try? authoritativeMeeting(m.id) {
-                merged.adoptWriteback(from: saved)
+            // Auch ein verspäteter lokaler Schnappschuss darf eine Sperre nie zurücksetzen.
+            if let saved = try authoritativeMeeting(m.id) {
+                guard saved.profile.canChange(to: m.profile) else { return false }
+                if m.endedAt != nil { merged.adoptWriteback(from: saved) }
             }
             return saveLocked(merged)
+        }) ?? false
+    }
+
+    /// Eine verspätete Übersicht darf weder ein gelöschtes Meeting zurückholen noch neuere Notizen überschreiben.
+    @discardableResult
+    public func cacheSummary(_ summary: MeetingSummary, for snapshot: Meeting) -> Bool {
+        guard summary.provisional != true, MeetingID.isSafe(snapshot.id) else { return false }
+        return (try? withWriterLock {
+            guard var saved = try authoritativeMeeting(snapshot.id), saved.endedAt != nil,
+                  saved.profile == snapshot.profile, saved.segments == snapshot.segments,
+                  saved.notes == snapshot.notes else { return false }
+            saved.cachedSummary = summary
+            return saveLocked(saved)
         }) ?? false
     }
 
@@ -341,6 +356,7 @@ public enum MeetingAgentJSON {
                 ["note_id": b.noteId, "original": b.original, "typed_at_s": b.typedAtOffset, "scope": b.scope.rawValue,
                  "claims": b.claims.map(claim)]
             }
+            d["overview"] = s.overview.map(claim)
             d["todos"] = s.todos.map(claim)
             d["not_noted"] = s.gaps.map { g -> [String: Any] in
                 ["t0": g.t0, "t1": g.t1, "keywords": g.keywords, "segment_ids": g.segmentIds, "excerpt": evidence(g.excerpt)]

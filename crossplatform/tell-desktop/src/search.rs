@@ -10,7 +10,7 @@
 //! `<id>.meta.json` (`{"app": "Word", "exe": "C:\\…\\WINWORD.EXE"}`, Ziel-App für Icon und Ort). Neueste zuerst.
 
 use crate::clips::ClipStore;
-use crate::meetings::{Meeting, MeetingStore};
+use crate::meetings::MeetingStore;
 use serde::Serialize;
 use std::{
     collections::HashMap,
@@ -45,6 +45,11 @@ fn valid_history_id(id: &str) -> bool {
 
 /// Zugestellte Diktate mit Text, neueste zuerst
 pub fn history_rows(home: &Path) -> Vec<HistoryRow> {
+    // MCP prüft geschützte Begriffe auch im Rohtext.
+    read_history(home, true)
+}
+
+fn read_history(home: &Path, include_raw: bool) -> Vec<HistoryRow> {
     let dir = Paths::new(home).recordings();
     let Ok(entries) = fs::read_dir(&dir) else {
         return vec![];
@@ -66,7 +71,11 @@ pub fn history_rows(home: &Path) -> Vec<HistoryRow> {
             .and_then(|m| m.modified().ok())
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .map(|d| d.as_secs_f64());
-        let raw_text = fs::read_to_string(dir.join(format!("{id}.raw.txt"))).map(|s| s.trim().to_string()).unwrap_or_default();
+        let raw_text = if include_raw {
+            fs::read_to_string(dir.join(format!("{id}.raw.txt"))).map(|s| s.trim().to_string()).unwrap_or_default()
+        } else {
+            String::new()
+        };
         let meta: serde_json::Value = fs::read(dir.join(format!("{id}.meta.json")))
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
@@ -271,46 +280,50 @@ fn snippet_preview(text: &str) -> String {
 }
 
 impl SearchIndex {
-    pub fn build(
-        history: &[HistoryRow],
-        meetings: &[Meeting],
-        clips: &[crate::clips::Clip],
-        glossary: &tell_core::glossary::GlossaryData,
-        snippets: &[tell_core::snippets::Snippet],
-    ) -> Self {
+    /// Verlauf, Meetings (lokal, inklusive POINT/Kunde: nur der Mensch sieht das), Videos, Wörterbuch und Textbausteine
+    pub fn load(home: &Path) -> Self {
+        let paths = Paths::new(home);
+        let meetings = MeetingStore::new(home).list().unwrap_or_default();
+        let clips = ClipStore::new(home).list().unwrap_or_default();
+        let glossary = GlossaryStore::new(paths.glossary()).load();
+        let snippets = SnippetStore::at_home(home).active();
+        let history = read_history(home, false);
         let mut docs = Vec::with_capacity(history.len() + clips.len() + glossary.terms.len() + snippets.len());
         for h in history {
             docs.push(Doc {
                 group: SearchGroup::History,
                 id: format!("h{}", h.id),
                 folded: fold(&h.text),
-                text: h.text.clone(),
-                place: h.app.clone(),
+                text: h.text,
+                place: h.app,
                 timestamp: h.timestamp,
                 route: "history",
-                target_id: h.id.clone(),
-                app_exe: h.exe.clone(),
+                target_id: h.id,
+                app_exe: h.exe,
                 snippet_text: None,
             });
         }
         for c in clips {
             let title = c.display_title();
-            let searchable = format!("{} {} {} {}", c.title, c.note, c.window_title, c.transcript);
             docs.push(Doc {
                 group: SearchGroup::Clips,
                 id: format!("c{}", c.id),
-                folded: fold(&format!("{title} {searchable}")),
+                folded: fold(&format!("{title} {} {} {} {}", c.title, c.note, c.window_title, c.transcript)),
                 text: title.to_string(),
                 place: Some(if c.kind == crate::clips::ClipKind::Video { "Video".into() } else { "Foto".into() }),
                 timestamp: Some(c.created).filter(|t| *t > 0.),
                 route: "clips",
-                target_id: c.id.clone(),
+                target_id: c.id,
                 app_exe: None,
                 snippet_text: None,
             });
         }
+        let mut aliases: HashMap<&str, Vec<&str>> = HashMap::new();
+        for (heard, term) in &glossary.aliases {
+            aliases.entry(term).or_default().push(heard);
+        }
         for term in &glossary.terms {
-            let heard: Vec<&str> = glossary.aliases.iter().filter(|(_, f)| *f == term).map(|(h, _)| h.as_str()).collect();
+            let heard = aliases.get(term.as_str()).map(Vec::as_slice).unwrap_or_default();
             docs.push(Doc {
                 group: SearchGroup::Words,
                 id: format!("g{term}"),
@@ -324,53 +337,47 @@ impl SearchIndex {
                 snippet_text: None,
             });
         }
-        for s in snippets.iter().filter(|s| !s.deleted) {
+        for s in snippets {
             let preview = snippet_preview(&s.text);
             docs.push(Doc {
                 group: SearchGroup::Words,
                 id: format!("s{}", s.id),
                 folded: fold(&format!("{} {}", s.trigger, s.text)),
-                text: s.trigger.clone(),
+                text: s.trigger,
                 place: Some(preview),
                 timestamp: Some(s.updated).filter(|t| *t > 0.),
                 route: "snippets",
-                target_id: s.id.clone(),
+                target_id: s.id,
                 app_exe: None,
-                snippet_text: Some(s.text.clone()),
+                snippet_text: Some(s.text),
             });
         }
-        let meetings = meetings
-            .iter()
-            .map(|m| {
-                let mut fields = vec![("title", 0, None, m.title.clone(), fold(&m.title))];
-                for (i, n) in m.notes.iter().enumerate() {
-                    fields.push(("note", i, Some(n.anchor_sec), n.text.clone(), fold(&n.text)));
+        let mut meetings = meetings
+            .into_iter()
+            .map(|mut m| {
+                let mut fields = Vec::with_capacity(1 + m.notes.len() + m.markers.len() + m.segments.len());
+                let mut add = |field, i, time, text: String| {
+                    let folded = fold(&text);
+                    fields.push((field, i, time, text, folded));
+                };
+                add("title", 0, None, m.title.clone());
+                for (i, n) in m.notes.into_iter().enumerate() {
+                    add("note", i, Some(n.anchor_sec), n.text);
                 }
-                for (i, k) in m.markers.iter().enumerate() {
-                    fields.push(("marker", i, Some(k.ts_sec), k.text.clone(), fold(&k.text)));
+                for (i, k) in m.markers.into_iter().enumerate() {
+                    add("marker", i, Some(k.ts_sec), k.text);
                 }
                 let mut order: Vec<usize> = (0..m.segments.len()).collect();
                 order.sort_by(|a, b| m.segments[*a].ts_sec.total_cmp(&m.segments[*b].ts_sec));
                 for i in order {
-                    let s = &m.segments[i];
-                    fields.push(("transcript", i, Some(s.ts_sec), s.text.clone(), fold(&s.text)));
+                    let s = &mut m.segments[i];
+                    add("transcript", i, Some(s.ts_sec), std::mem::take(&mut s.text));
                 }
-                MeetingDoc { meeting_id: m.id.clone(), title: m.title.clone(), started: m.started, fields }
+                MeetingDoc { meeting_id: m.id, title: m.title, started: m.started, fields }
             })
             .collect::<Vec<_>>();
-        let mut meetings = meetings;
         meetings.sort_by(|a, b| b.started.total_cmp(&a.started));
         Self { docs, meetings }
-    }
-
-    /// Verlauf, Meetings (lokal, inklusive POINT/Kunde: nur der Mensch sieht das), Videos, Wörterbuch und Textbausteine
-    pub fn load(home: &Path) -> Self {
-        let paths = Paths::new(home);
-        let meetings = MeetingStore::new(home).list().unwrap_or_default();
-        let clips = ClipStore::new(home).list().unwrap_or_default();
-        let glossary = GlossaryStore::new(paths.glossary()).load();
-        let snippets = SnippetStore::at_home(home).active();
-        Self::build(&history_rows(home), &meetings, &clips, &glossary, &snippets)
     }
 
     pub fn search(&self, query: &str) -> SearchResults {
@@ -571,6 +578,38 @@ mod tests {
         let (t, r) = excerpt("kurz", "x", 24, 110);
         assert_eq!((t.as_str(), r), ("kurz", None));
         assert_eq!(utf16_range("Ä😀b", Some((6, 7))), Some((3, 4)));
+    }
+
+    #[test]
+    fn glossary_hits_keep_all_aliases_in_their_original_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let glossary = GlossaryStore::new(Paths::new(dir.path()).glossary());
+        glossary.add_term("Beispiel");
+        glossary.add_term("Zweites");
+        glossary.set_alias("zebra", "Beispiel");
+        glossary.set_alias("alpha", "Beispiel");
+        glossary.set_alias("delta", "Zweites");
+        let index = SearchIndex::load(dir.path());
+        let hits = index.search("alpha zebra").words;
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].text, "Beispiel");
+        assert_eq!(hits[0].place.as_deref(), Some("gehört: alpha, zebra"));
+        assert!(index.search("alpha delta").is_empty());
+    }
+
+    #[test]
+    fn raw_history_is_available_for_filtering_but_not_indexed() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let recordings = Paths::new(home).recordings();
+        fs::create_dir_all(&recordings).unwrap();
+        fs::write(recordings.join("rec-001.txt"), "Korrigiert").unwrap();
+        fs::write(recordings.join("rec-001.raw.txt"), "Rohfassung").unwrap();
+        assert_eq!(history_rows(home)[0].raw_text, "Rohfassung");
+        assert!(read_history(home, false)[0].raw_text.is_empty());
+        let index = SearchIndex::load(home);
+        assert!(index.search("Rohfassung").is_empty());
+        assert_eq!(index.search("Korrigiert").history[0].target_id, "rec-001");
     }
 
     #[test]

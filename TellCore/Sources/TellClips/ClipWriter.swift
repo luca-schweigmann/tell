@@ -235,22 +235,6 @@ public final class ClipWriter {
         return sb
     }
 
-    /// Fremden Ton-Samplebuffer (Export) mit neuer Startzeit anhängen
-    public func appendAudioSampleBuffer(_ sb: CMSampleBuffer, shiftedBy offset: CMTime) {
-        guard audioInput != nil else { return }
-        var timing = CMSampleTimingInfo()
-        CMSampleBufferGetSampleTimingInfo(sb, at: 0, timingInfoOut: &timing)
-        timing.presentationTimeStamp = CMTimeSubtract(timing.presentationTimeStamp, offset)
-        timing.decodeTimeStamp = .invalid
-        var copy: CMSampleBuffer?
-        CMSampleBufferCreateCopyWithNewTiming(allocator: nil, sampleBuffer: sb, sampleTimingEntryCount: 1, sampleTimingArray: &timing,
-                                              sampleBufferOut: &copy)
-        guard let copy else { return }
-        pendingAudio.append(copy)
-        audioFrames += Int64(CMSampleBufferGetNumSamples(sb))
-        drainPendingAudio()
-    }
-
     /// Alles schreiben, Index vorn, Datei schließen. `endTime` = Ende des letzten Bildes.
     public func finish(endTime: Double) async throws {
         let deadline = Date().addingTimeInterval(5)

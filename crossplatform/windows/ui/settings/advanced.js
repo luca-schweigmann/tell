@@ -1,4 +1,8 @@
-registerSetting({ tab: "erweitert", id: "feedback", title: "Problem oder Idee melden", keywords: ["Fehler", "Feedback", "Hilfe"] });
+[
+  ["feedback", "Problem oder Idee melden", ["Fehler", "Feedback", "Hilfe"]],
+  ["mcp", "Agent & API (MCP)", ["KI", "Agents", "Claude", "Entwickler", "Terminal", "JSON"]],
+  ["privacy-policy", "Datenschutzerklärung", ["Datenschutz"]],
+].forEach(([id, title, keywords]) => registerSetting({ tab: "erweitert", id, title, keywords }));
 const UPDATE_BUSY = new Set(["checking", "downloading"]);
 function rememberUpdate(u) { if (S.status) S.status.update = { state: u.state, version: u.version, progress: u.progress, detail: u.detail }; }
 /* Fragt den Stand ab, bis die Suche fertig ist; `onState` gibt false zurück, wenn nicht weiter gefragt werden soll */
@@ -43,7 +47,7 @@ function openFeedback() {
   let kind = "bug";
   const d = el("dialog", { class: "fb", "aria-labelledby": "fbT" });
   const title = el("input", { class: "field", id: "fbTitle", placeholder: "Kurzer Titel", maxlength: "120", autocomplete: "off" });
-  const body = el("textarea", { class: "field", id: "fbBody", rows: "5", placeholder: "Was ist passiert?", style: "min-height:112px" });
+  const body = el("textarea", { class: "field", id: "fbBody", rows: "5", placeholder: "Was ist passiert?" });
   const mail = el("input", { class: "field", id: "fbMail", type: "email", placeholder: "du@beispiel.de", autocomplete: "email" });
   let diag = true;
   const err = el("div", { class: "err", role: "alert" });
@@ -51,7 +55,7 @@ function openFeedback() {
   const tabs = seg([["bug", "Problem"], ["idea", "Idee"]], kind, v => { kind = v; body.placeholder = v === "bug" ? "Was ist passiert?" : "Was wünschst du dir?"; }, "Art der Meldung");
   const close = el("button", { class: "icon-btn", type: "button", "aria-label": "Schließen", onclick: () => d.close() }); close.innerHTML = ic("x");
   const form = el("form", { method: "dialog" },
-    el("div", { class: "dlg-h" }, el("div", { style: "flex:1" }, el("h2", { id: "fbT" }, "Problem oder Idee melden"), el("p", null, "Ohne Konto und ohne Tracking, direkt an mich.")), close),
+    el("div", { class: "dlg-h" }, el("div", { class: "grow" }, el("h2", { id: "fbT" }, "Problem oder Idee melden"), el("p", null, "Ohne Konto und ohne Tracking, direkt an mich.")), close),
     el("div", { class: "dlg-b" },
       tabs,
       el("div", null, el("label", { class: "lbl", for: "fbTitle" }, "Titel"), title),
@@ -70,7 +74,7 @@ function openFeedback() {
       await POST("/api/feedback", { kind, title: t, body: b, email: m || undefined, includeDiagnostics: diag });
       const ok = el("div", { class: "dlg-done" }); ok.innerHTML = ic("check");
       ok.append(el("div", { class: "t" }, "Danke, ist angekommen."), el("div", { class: "s" }, m ? "Ich melde mich, falls ich Rückfragen habe." : "Ich schaue es mir an."));
-      d.replaceChildren(ok, el("div", { class: "dlg-f", style: "justify-content:center" }, el("button", { class: "btn primary", type: "button", onclick: () => d.close() }, "Fertig")));
+      d.replaceChildren(ok, el("div", { class: "dlg-f center" }, el("button", { class: "btn primary", type: "button", onclick: () => d.close() }, "Fertig")));
     } catch (x) { err.textContent = x.message || "Senden ging nicht. Versuch es gleich noch mal."; send.disabled = false; send.textContent = "Meldung absenden"; }
   });
   d.append(form);
@@ -110,9 +114,13 @@ function updateRow() {
     : row(versionTitle, el("div", { class: "s num" }, "Updates unter Linux installierst du mit tell update."));
 }
 
-/* ---------- Reiter „Erweitert“: Hilfe ---------- */
+/* ---------- Reiter „Erweitert“: überall dieselben ruhigen Zeilen; melden geht nur, wo Tell eine Meldung senden kann ---------- */
 function tabAdvanced() {
-  if (!platformCaps().feedback) return [emptyState("sliders", "Alles ist gut voreingestellt", "Du musst hier nichts ändern.")];
-  return [el("div", { class: "sect" }, "Hilfe"), el("div", { class: "card" },
-    row("Problem oder Idee melden", "Ohne Konto und ohne Tracking, direkt an mich.", btnI("message", "Melden …", "", openFeedback)))];
+  const cp = platformCaps();
+  const help = el("div", { class: "card" },
+    cp.feedback ? row("Problem oder Idee melden", "Ohne Konto und ohne Tracking, direkt an mich.", btnI("message", "Melden …", "", openFeedback))
+      : row("Problem oder Idee melden", "Öffentlich auf GitHub. Bitte keine Diktate einfügen.",
+        el("a", { class: "btn", href: "https://github.com/luca-schweigmann/tell", target: "_blank", rel: "noopener noreferrer", onclick: browserLink }, "GitHub öffnen ↗")),
+    row("Datenschutzerklärung", "Tell erkennt Sprache auf diesem Gerät.", btnI("link", "Öffnen", "", async () => { try { await POST("/api/privacy/open"); } catch (e) { fail(e); } })));
+  return [el("div", { class: "sect" }, "Hilfe"), help, developerCard()];
 }

@@ -1,3 +1,4 @@
+import os
 import UIKit
 import XCTest
 @testable import Tell
@@ -159,6 +160,85 @@ final class TypingLogTests: XCTestCase {
         XCTAssertEqual(parsed[0]["type"] as? String, "skipped")
         XCTAssertEqual(parsed[0]["reason"] as? String, "textContentType:password")
         XCTAssertFalse(try String(contentsOf: TypingLogStore.days(in: directory)[0].url, encoding: .utf8).contains("hunter"))
+    }
+
+    func testLogDirectoryAndFilesAreExcludedFromBackupAndProtected() throws {
+        let store = TypingLogStore(directory: directory, calendar: Self.utc)
+        store.append([event("start", at: Self.noon)])
+        store.waitUntilWritten()
+
+        let dirValues = try URL(fileURLWithPath: directory.path).resourceValues(forKeys: [.isExcludedFromBackupKey])
+        XCTAssertEqual(dirValues.isExcludedFromBackup, true)
+        XCTAssertEqual(try protection(of: directory), .completeUntilFirstUserAuthentication)
+
+        let fileURL = try XCTUnwrap(TypingLogStore.days(in: directory).first).url
+        let fileValues = try URL(fileURLWithPath: fileURL.path).resourceValues(forKeys: [.isExcludedFromBackupKey])
+        XCTAssertEqual(fileValues.isExcludedFromBackup, true)
+
+        XCTAssertEqual(try protection(of: fileURL), .completeUntilFirstUserAuthentication)
+    }
+
+    func testAnExistingUnprotectedDayFileIsSecuredBeforeItIsWritten() throws {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let url = directory.appendingPathComponent("2026-11-19.ndjson")
+        XCTAssertTrue(FileManager.default.createFile(
+            atPath: url.path, contents: Data("{}\n".utf8), attributes: [.protectionKey: FileProtectionType.none]
+        ))
+        XCTAssertFalse(try isExcluded(url))
+
+        // The Simulator protects every file, so the call itself shows that an existing one is upgraded.
+        let secured = OSAllocatedUnfairLock(initialState: [String]())
+        let store = TypingLogStore(directory: directory, calendar: Self.utc, requireFileProtection: { target in
+            if target.pathExtension == TypingLogStore.fileExtension {
+                let content = try String(contentsOf: target, encoding: .utf8)
+                secured.withLock { $0.append(content) }
+            }
+            try TypingLogStore.requireFileProtection(target)
+        })
+        store.append([event("start", at: Self.noon)])
+        store.waitUntilWritten()
+
+        XCTAssertEqual(secured.withLock { $0 }, ["{}\n"], "before the first new line")
+        XCTAssertEqual(try protection(of: url), .completeUntilFirstUserAuthentication)
+        XCTAssertTrue(try isExcluded(url))
+        XCTAssertEqual(try lines(url).count, 2, "the old line stays")
+    }
+
+    func testNothingIsWrittenWhileTheExclusionOrTheProtectionFails() throws {
+        let existing = TypingLogStore(directory: directory, calendar: Self.utc)
+        existing.append([event("start", at: Self.noon)])
+        existing.waitUntilWritten()
+        let url = try XCTUnwrap(TypingLogStore.days(in: directory).first).url
+        let before = try Data(contentsOf: url)
+
+        let fail: @Sendable (URL) throws -> Void = { _ in throw CocoaError(.fileWriteUnknown) }
+        let stores = [
+            TypingLogStore(directory: directory, calendar: Self.utc, requireBackupExcluded: fail),
+            TypingLogStore(directory: directory, calendar: Self.utc, requireBackupExcluded: { url in
+                if url.pathExtension == TypingLogStore.fileExtension { try fail(url) } // only the day file
+            }),
+            TypingLogStore(directory: directory, calendar: Self.utc, requireFileProtection: fail),
+            TypingLogStore(directory: directory, calendar: Self.utc, requireFileProtection: { target in
+                if target.pathExtension == TypingLogStore.fileExtension { try fail(target) } // only the day file
+            }),
+            TypingLogStore(directory: directory, calendar: Self.utc, requireFileProtection: { target in
+                if target.pathExtension.isEmpty { try fail(target) } // only the directory
+            }),
+        ]
+        for store in stores {
+            store.append([event("edit", at: Self.noon + 1), event("edit", at: Self.noon + 86_400)])
+            store.waitUntilWritten()
+            XCTAssertEqual(try Data(contentsOf: url), before, "an existing day")
+            XCTAssertEqual(TypingLogStore.days(in: directory).map(\.bytes).reduce(0, +), before.count, "and a new one")
+        }
+    }
+
+    private func protection(of url: URL) throws -> URLFileProtection? {
+        try URL(fileURLWithPath: url.path).resourceValues(forKeys: [.fileProtectionKey]).fileProtection
+    }
+
+    private func isExcluded(_ url: URL) throws -> Bool {
+        try URL(fileURLWithPath: url.path).resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup == true
     }
 
     private static func info(_ traits: TypingLogTraits = TypingLogTraits()) -> TypingLogSessionInfo {

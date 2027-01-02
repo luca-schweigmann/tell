@@ -10,7 +10,10 @@
 //   2. Deleting asks first, on the card and in the detail view: „Abbrechen“ (or Esc) keeps the item, „Löschen“ removes it.
 //   3. Trim and export: move start and end with the keyboard, save the trim, export the trim or the whole video.
 //   4. Settings: Video-Taste and its mode are saved through /api/clips/settings.
-//   5. No technical words („Clip“, „Video-Worker“, „Upload-Token“, raw „HTTP …“) in ui/videos.js, ui/settings/capture.js
+//   5. Recording bar: when the status query keeps failing, the bar says so instead of freezing on „Aufnahme läuft“, and recovers.
+//   6. Discarding an interrupted recording removes only that: if it was rescued during the question, the video appears, without an error.
+//   7. Settings that do not load never turn the stored default „Nur auf diesem Gerät“ into „Standard“.
+//   8. No technical words („Clip“, „Video-Worker“, „Upload-Token“, raw „HTTP …“) in ui/videos.js, ui/settings/capture.js
 //      or in the rendered pages.
 //
 // The mock knows no trim, export or settings routes. This test answers them itself over CDP Fetch with the shapes
@@ -118,8 +121,10 @@ const toastText = `(document.querySelector("#toast")?.textContent || "")`;
 
 /* ---------- Backend-Routen, die der Mock nicht kennt (Format wie src/extensions/clips.rs) ---------- */
 const LOCKED = ["keepassxc.exe", "1password.exe", "bitwarden.exe", "credentialuibroker.exe", "consent.exe", "logonui.exe"];
-let seen, settings, trims;
+let seen, settings, trims, recStatus, configDown;
 function resetBackend() {
+  configDown = false;
+  recStatus = "ok"; // "500": Server meldet Fehler, "weg": keine Verbindung
   seen = { trim: [], export: [], settings: [] };
   settings = { excluded: [], videoKey: "", videoMode: "screen", deliverToAgent: true, t3Thread: "" };
   trims = {};
@@ -127,10 +132,19 @@ function resetBackend() {
 resetBackend();
 async function answer({ requestId, request }) {
   if (process.env.E2E_DEBUG) console.log("     abgefangen", request.method, request.url, request.postData || "");
+  if (request.url.includes("/api/clips/record/status") && recStatus !== "500") {
+    await cdp(recStatus === "ok" ? "Fetch.continueRequest" : "Fetch.failRequest", recStatus === "ok" ? { requestId } : { requestId, errorReason: "ConnectionRefused" });
+    return;
+  }
+  if (new URL(request.url).pathname === "/api/config") {
+    await cdp(configDown ? "Fetch.failRequest" : "Fetch.continueRequest", { requestId, ...(configDown && { errorReason: "ConnectionRefused" }) });
+    return;
+  }
   const url = new URL(request.url), body = request.postData ? JSON.parse(request.postData) : {};
   let status = 200, out;
   let mm;
-  if (url.pathname === "/api/clips/settings") {
+  if (url.pathname === "/api/clips/record/status") { status = 500; out = { ok: false, error: "Status nicht lesbar" }; }
+  else if (url.pathname === "/api/clips/settings") {
     if (request.method === "POST") {
       seen.settings.push(body);
       const s = { ...settings };
@@ -163,7 +177,7 @@ async function answer({ requestId, request }) {
     body: Buffer.from(JSON.stringify(out)).toString("base64"),
   });
 }
-await cdp("Fetch.enable", { patterns: ["*/api/clips/settings*", "*/api/clips/*/trim*", "*/api/clips/*/export*"].map(urlPattern => ({ urlPattern, requestStage: "Request" })) });
+await cdp("Fetch.enable", { patterns: ["*/api/clips/settings*", "*/api/clips/*/trim*", "*/api/clips/*/export*", "*/api/clips/record/status*", "*/api/config"].map(urlPattern => ({ urlPattern, requestStage: "Request" })) });
 
 /* ---------- Verbotene Begriffe ---------- */
 const FORBIDDEN = /\bClips?\b|Video-Worker|Upload-Token|\bWorker\b|\bToken\b|\bHTTP\b/;
@@ -282,6 +296,64 @@ const tests = {
     await until(`${toastText}.includes("Zuschnitt entfernt")`, "Hinweis „Zuschnitt entfernt“");
     const r = seen.trim.at(-1);
     if (r.start !== 0 || r.end !== 42) throw new Error(`Zurücksetzen schickte ${JSON.stringify(r)}`);
+  },
+
+  async "Aufnahme-Leiste friert bei Statusfehler nicht ein"() {
+    const bar = `(() => { const t = s => document.querySelector(".rec-live " + s); return t(".t") && { title: t(".t").textContent, icon: t(".tell-icon").getAttribute("aria-label"), clock: t(".rec-clock").textContent, hint: t(".s").textContent, lit: document.querySelectorAll(".rec-live .lvl i[class]:not([class=''])").length, stop: [...document.querySelectorAll(".rec-live button")].every(b => !b.disabled) }; })()`;
+    for (const mode of ["500", "weg"]) {
+      await mock("/__mock?scenario=cliprec");
+      await open("#/clips");
+      await until(`${bar}?.title === "Aufnahme läuft" && /\\d:\\d\\d/.test(${bar}.clock)`, "laufende Aufnahme");
+      recStatus = mode;
+      await until(`${bar}?.title !== "Aufnahme läuft"`, `Statusfehler (${mode}) sichtbar, Leiste steht noch auf „Aufnahme läuft“`, 4000);
+      const b = await js(bar);
+      if (JSON.stringify(b) !== JSON.stringify({ title: "Aufnahmestand unbekannt", icon: "Aufnahmestand unbekannt", clock: "–", hint: "Tell meldet den Stand gerade nicht. Versucht es weiter.", lit: 0, stop: true })) throw new Error(`Leiste bei Statusfehler (${mode}): ${JSON.stringify(b)}`);
+      recStatus = "ok";
+      await until(`${bar}?.title === "Aufnahme läuft" && /\\d:\\d\\d/.test(${bar}.clock)`, "Leiste erholt sich", 4000);
+    }
+  },
+
+  async "Unterbrochene Aufnahme verwerfen: Inzwischen Gerettetes bleibt"() {
+    const banner = `document.querySelector("#view .banner")`, card = `document.querySelector('[data-gallery="videos"] [data-id="c1"]')`;
+    for (const rescued of [false, true]) {
+      await mock("/__mock?scenario=cliprescue");
+      await open("#/clips");
+      await until(`${banner}?.textContent.includes("1 Aufnahme wurde unterbrochen") && !${card}`, "Hinweis auf die unterbrochene Aufnahme");
+      await clickText("#view .banner", "Verwerfen");
+      await until(`${dialogTitle} === "Aufnahme verwerfen?"`, "Rückfrage");
+      if (rescued) await mock("/__mock?scenario=default");
+      await clickText("dialog[open]", "Verwerfen");
+      await until(`!${banner} && !!${card} === ${rescued}`, rescued ? "gerettetes Video in der Galerie" : "Aufnahme weg");
+      const note = await js(`({ text: ${toastText}, err: document.querySelector("#toast").classList.contains("err") })`);
+      if (note.err || note.text !== (rescued ? "Diese Aufnahme ist schon gesichert oder verworfen." : "Verworfen")) throw new Error(`Hinweis: ${JSON.stringify(note)}`);
+      const { items, recoverable } = await api("/api/clips");
+      if (items.some(c => c.id === "c1") !== rescued || recoverable.length) throw new Error(`Backend: ${JSON.stringify([items.map(c => c.id), recoverable])}`);
+    }
+  },
+
+  async "Nicht geladene Einstellungen machen ein lokales Video nie zu „Standard“"() {
+    const post = (path, body) => fetch(base + path, { method: "POST", headers: { "X-Tell-Token": apiToken, "Content-Type": "application/json" }, body: JSON.stringify(body) }).then(r => r.json());
+    const chosen = `document.querySelector('.rec .seg[aria-label=Profil] [aria-pressed=true]')?.textContent ?? null`;
+    for (const [when, click, want] of [["immer", null, "local"], ["nur beim Start", null, "local"], ["immer", "Standard", "standard"]]) {
+      await post("/api/config", { videoPrivacy: "local" });
+      configDown = true;
+      await cdp("Page.navigate", { url: "about:blank" });   // nur ein anderer Anker lüde die Seite nicht neu
+      await open("#/verlauf");
+      configDown = when === "immer";
+      await js(`location.hash = "#/clips"`);
+      await until(`!!document.querySelector('.rec .seg[aria-label=Profil]')`, "Rekorder");
+      if (when === "immer") {
+        await sleep(300);
+        if (await js(chosen) !== null) throw new Error(`zeigt „${await js(chosen)}“, obwohl der Standard unbekannt ist`);
+      } else await until(`${chosen} === "Nur auf diesem Gerät"`, "nachgeladene Vorgabe „Nur auf diesem Gerät“");
+      if (click) await clickText(".rec .seg[aria-label=Profil]", click);
+      await clickText(".rec", "Aufnahme starten");
+      let rec = null;
+      for (let i = 0; i < 80 && !rec; i++, await sleep(100)) rec = (await api("/api/clips/record/status")).recording;
+      if (!rec) throw new Error("Aufnahme startet nicht");
+      const { privacy } = (await post("/api/clips/record/stop", {})).item;
+      if (privacy !== want) throw new Error(`Config fehlt ${when}, gewählt ${click}: Video ${privacy}, erwartet ${want}`);
+    }
   },
 
   async "Einstellungen: Video-Taste und Aufnahmeart"() {

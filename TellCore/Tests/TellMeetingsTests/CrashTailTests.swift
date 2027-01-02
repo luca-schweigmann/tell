@@ -159,6 +159,44 @@ extension CrashTailTests {
 }
 
 extension CrashTailTests {
+    enum PausedCrash: CaseIterable, Sendable {
+        case complete, missingBeforePause, missingAfterPause, failedAfterPause, resumeNotSaved
+    }
+
+    /// 10 s Ton, 60 s Pause, 10 s Ton, Absturz ohne gesicherten Text.
+    @Test(arguments: PausedCrash.allCases, Recovery.tracks)
+    func pauseIsNotMissingAudio(_ scenario: PausedCrash, track: String) async throws {
+        let root = Fixtures.tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let archive = MeetingArchive(dir: root, keys: InMemoryJournalKey())
+        let audioRoot = root.appendingPathComponent("audio")
+        var m = Fixtures.audioMeeting("pausecrash1")
+        m.endedAt = nil
+        try #require(m.pause(at: 10) == 10)
+        if scenario != .resumeNotSaved { try #require(m.resume(at: 70) == 70) }
+        try #require(archive.save(m))
+        let sink = try ConsentAudioSink(directory: Recovery.directory(m, audioRoot: audioRoot).appendingPathComponent(track), consent: m.consent)
+        sink.append(Fixtures.tone(scenario == .missingBeforePause ? 6 : 10, amp: 6_000), t: 0)
+        let late: Double = scenario == .missingAfterPause ? 4 : 0
+        sink.append(Fixtures.tone(10 - late, amp: 6_000), t: 70 + late)
+        _ = try #require(sink.finalize())
+
+        let crashed = try #require(archive.recover().first)
+        let crash = try #require(crashed.markers.last)
+        try #require(crash.detail == MeetingArchive.recoveredMarker && crash.t == 0)
+        let calls = WHCounter()
+        let result = try await Recovery.retranscribe(crashed, audioRoot: audioRoot, onDevice: true) { _ in
+            calls.add()
+            // Die ersten 10 s sind höchstens zwei Stücke, danach kommt der Ton nach der Pause.
+            if scenario == .failedAfterPause, calls.value > 2 { throw CocoaError(.featureUnsupported) }
+            if scenario == .resumeNotSaved, calls.value > 2 { withUnsafeCurrentTask { $0?.cancel() } }
+            return "Gesagt."
+        }
+        #expect((result.failedChunks > 0) == (scenario == .failedAfterPause))
+        #expect(result.resolved == (scenario == .complete ? [crash] : []))
+        #expect(Recovery.transcriptReady(Recovery.apply(result, to: crashed)) == (scenario == .complete))
+    }
+
     @Test func roomSegmentsCoverTheMicrophone() async throws {
         let root = Fixtures.tempRoot()
         defer { try? FileManager.default.removeItem(at: root) }

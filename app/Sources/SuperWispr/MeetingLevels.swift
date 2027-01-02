@@ -167,5 +167,6 @@ struct MeetingHeaderMark: View {
     var body: some View {
         TellStateMark(state: isLive ? .listening : .ready, level: isLive ? level : 0, size: 15, onDark: false)
             .accessibilityLabel(isLive ? "Aufnahme läuft, Ton kommt an" : "Aufnahme läuft, wartet auf Ton")
+            .accessibilityValue(isLive ? "Mikrofon und Systemton kommen an" : "Noch kein Signal auf beiden Spuren")
     }
 }

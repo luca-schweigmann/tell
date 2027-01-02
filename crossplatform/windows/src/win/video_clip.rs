@@ -479,8 +479,7 @@ impl MicTrack {
         while self.capture.get_next_packet_size().map_err(|e| e.to_string())?.unwrap_or(0) > 0 {
             self.capture.read_from_device_to_deque(&mut bytes).map_err(|e| e.to_string())?;
         }
-        let data: Vec<u8> = bytes.into_iter().collect();
-        Ok(data.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect())
+        Ok(crate::audio_queue::front_samples(&bytes, bytes.len()))
     }
 }
 

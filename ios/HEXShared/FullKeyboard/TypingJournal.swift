@@ -12,8 +12,8 @@ import UIKit
 /// dictation, with at most a word of context on each side. Nothing leaves the iPhone.
 struct TypingJournalSettings {
     private enum Key {
+        static let incognito = "keyboard.incognito"
         static let enabled = "experiments.typingJournal"
-        static let learnsPerLanguage = "experiments.learnPerLanguage"
         static let disabledDictationFixes = "typingJournal.disabledDictationFixes"
         static let erasedAt = "typingJournal.erasedAt"
     }
@@ -31,13 +31,12 @@ struct TypingJournalSettings {
         nonmutating set { defaults?.set(newValue, forKey: Key.enabled) }
     }
 
-    /// Experiment (Learn each language separately): learned words and fixes stay with the
-    /// language you typed or dictated them in. Off by default, like every experiment: one
-    /// shared list and one shared learning, exactly as before.
-    var learnsPerLanguage: Bool {
-        get { defaults?.bool(forKey: Key.learnsPerLanguage) ?? false }
-        nonmutating set { defaults?.set(newValue, forKey: Key.learnsPerLanguage) }
+    var incognito: Bool {
+        get { defaults?.bool(forKey: Key.incognito) == true }
+        nonmutating set { defaults?.set(newValue, forKey: Key.incognito) }
     }
+
+    var allowsLearning: Bool { isEnabled && !incognito }
 
     /// Learned dictation fixes you switched off in Typing insights (their ids).
     var disabledDictationFixes: Set<String> {
@@ -46,7 +45,7 @@ struct TypingJournalSettings {
     }
 
     /// The words autocorrect learned to leave alone (`LearnedWordsStore`), the shared list
-    /// and every language's own.
+    /// and any language's own an earlier build kept.
     func eraseLearnedWords() {
         guard let defaults else { return }
         defaults.removeObject(forKey: LearnedWordsStore.defaultsKey)
@@ -90,9 +89,10 @@ nonisolated struct TypingJournalCorrection: Codable, Equatable, Sendable {
     var final: String
     var at: TimeInterval
     /// The keyboard language it was typed in (`KeyboardLanguage.rawValue`); nil for a
-    /// journal written before corrections carried one. It marks the language either way
-    /// (`Learn each language separately`).
+    /// journal written before corrections carried one.
     var language: String? = nil
+    /// When you entered `final` yourself in Typing insights; nil for what the keys saw.
+    var chosenAt: TimeInterval? = nil
 }
 
 nonisolated struct TypingJournalSnapshot: Codable, Equatable, Sendable {
@@ -112,6 +112,14 @@ nonisolated struct TypingJournalSnapshot: Codable, Equatable, Sendable {
     var isEmpty: Bool {
         tapCount == 0 && corrections.isEmpty && dictationFixes.isEmpty && dictationOutcomes.isEmpty
     }
+
+    /// Past the limit the oldest goes, but never a word you entered yourself.
+    mutating func append(_ correction: TypingJournalCorrection) {
+        corrections.append(correction)
+        while corrections.count > Self.correctionLimit {
+            corrections.remove(at: corrections.firstIndex { $0.chosenAt == nil } ?? 0)
+        }
+    }
 }
 
 extension TypingJournalSnapshot {
@@ -129,15 +137,146 @@ extension TypingJournalSnapshot {
     }
 }
 
+/// The journal's file. Every change is applied, encoded and written in the order it was made
+/// on one serial queue, off the main thread, onto what the file holds by then, with the file
+/// coordinated from reading to writing: a write never takes back what another process or
+/// journal wrote meanwhile. Until `queued` is back to zero
+/// the queue alone touches the state below, after that only the main thread does.
+private nonisolated final class TypingJournalFile: @unchecked Sendable {
+    private static let writer = DispatchQueue(label: "app.usetell.typing-journal.writer", qos: .utility)
+
+    private let url: URL
+    private let settings: TypingJournalSettings
+    private var snapshot: TypingJournalSnapshot
+    private var date: Date?
+    private var loadedAt: TimeInterval
+    /// The queue found another writer's changes, which the journal in memory still lacks.
+    private var hasForeignChanges = false
+    private let lock = NSLock()
+    private var queued = 0
+
+    init(url: URL, snapshot: TypingJournalSnapshot, date: Date?, loadedAt: TimeInterval, settings: TypingJournalSettings) {
+        self.url = url
+        self.snapshot = snapshot
+        self.date = date
+        self.loadedAt = loadedAt
+        self.settings = settings
+    }
+
+    static func waitForWrites() {
+        writer.sync {}
+    }
+
+    /// Runs `change` after every write queued so far, with the file coordinated; nil when the
+    /// file can't be had.
+    static func coordinate<Result: Sendable>(
+        _ url: URL, _ change: @escaping @Sendable (URL) -> Result
+    ) async -> Result? {
+        await withCheckedContinuation { continuation in
+            writer.async(qos: .userInitiated) {
+                continuation.resume(returning: coordinated(url, change))
+            }
+        }
+    }
+
+    private static func coordinated<Result>(_ url: URL, _ change: (URL) -> Result) -> Result? {
+        var result: Result?
+        NSFileCoordinator().coordinate(writingItemAt: url, options: [], error: nil) { result = change($0) }
+        return result
+    }
+
+    /// Writes `change`, unless Delete what Hex learned ran since `madeAt`, the last time the
+    /// journal that made it was loaded or erased.
+    func write(madeAt: TimeInterval, _ change: @escaping @Sendable (inout TypingJournalSnapshot) -> Void) {
+        lock.withLock { queued += 1 }
+        Self.writer.async { [self] in
+            defer { lock.withLock { queued -= 1 } }
+            _ = Self.coordinated(url) { url in
+                forgetIfErased()
+                guard madeAt >= loadedAt else { return }
+                let reload = reloadIfChanged()
+                if reload == .reloaded { hasForeignChanges = true }
+                // A write that fails keeps the change here for the next one.
+                change(&snapshot)
+                guard reload != .unreadable, Self.write(snapshot, to: url) else { return }
+                date = Self.modificationDate(url)
+            }
+        }
+    }
+
+    /// What the file holds when another process or journal wrote it, else nil; also nil while
+    /// writes are queued, which pick that up themselves.
+    func foreignChanges() -> TypingJournalSnapshot? {
+        guard lock.withLock({ queued == 0 }) else { return nil }
+        forgetIfErased()
+        let changed = reloadIfChanged() == .reloaded || hasForeignChanges
+        hasForeignChanges = false
+        return changed ? snapshot : nil
+    }
+
+    private enum Reload {
+        case unchanged, reloaded, unreadable
+    }
+
+    private func reloadIfChanged() -> Reload {
+        let now = Self.modificationDate(url)
+        guard now != date else { return .unchanged }
+        guard let current = Self.read(url) else { return .unreadable }
+        snapshot = current
+        date = now
+        return .reloaded
+    }
+
+    private func forgetIfErased() {
+        let erasedAt = settings.erasedAt
+        guard erasedAt > loadedAt else { return }
+        snapshot = TypingJournalSnapshot()
+        date = nil
+        loadedAt = erasedAt
+    }
+
+    /// Empty without a file, nil for one that can't be read: that one is never overwritten.
+    static func read(_ url: URL) -> TypingJournalSnapshot? {
+        do {
+            return try JSONDecoder().decode(TypingJournalSnapshot.self, from: Data(contentsOf: url))
+        } catch CocoaError.fileReadNoSuchFile {
+            return TypingJournalSnapshot()
+        } catch {
+            return nil
+        }
+    }
+
+    static func write(_ snapshot: TypingJournalSnapshot, to url: URL) -> Bool {
+        (try? JSONEncoder().encode(snapshot).write(to: url, options: .atomic)) != nil
+    }
+
+    /// Whether nothing is left at `url`.
+    static func remove(_ url: URL) -> Bool {
+        do {
+            try FileManager.default.removeItem(at: url)
+            return true
+        } catch {
+            return (error as? CocoaError)?.code == .fileNoSuchFile
+        }
+    }
+
+    static func modificationDate(_ url: URL) -> Date? {
+        (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date
+    }
+}
+
 @MainActor
 final class TypingJournal {
     static let fileName = "typing-journal.json"
+    static var defaultDirectory: URL? {
+        FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: KeyboardBridge.appGroup)
+    }
     private static var shared: TypingJournal?
 
     /// The one journal this process writes while Learn how I type is on, shared by the
     /// keys and dictation so they never overwrite each other; nil while it is off.
     static func sharedIfEnabled(settings: TypingJournalSettings = TypingJournalSettings()) -> TypingJournal? {
-        guard settings.isEnabled else {
+        guard settings.allowsLearning else {
             shared?.save()
             shared = nil
             return nil
@@ -148,7 +287,7 @@ final class TypingJournal {
         return journal
     }
 
-    private let url: URL?
+    private let file: TypingJournalFile?
     private let settings: TypingJournalSettings
     private var snapshot: TypingJournalSnapshot
     /// Taps not yet written, added to whatever is on disk when saving.
@@ -156,70 +295,93 @@ final class TypingJournal {
     private var unsavedTaps = 0
     private var erasedWord: String?
     private var loadedAt: TimeInterval
-    private var fileDate: Date?
     private var learning: (revision: Int, disabled: Set<String>, value: TypingLearning)?
-    /// `typingLearning(for:)`, one language at a time, for Learn each language separately.
-    private var languageLearning: [String: (revision: Int, disabled: Set<String>, value: TypingLearning)] = [:]
     /// Bumped whenever corrections or dictation fixes change.
     private(set) var revision = 0
 
     init(
-        directory: URL? = FileManager.default.containerURL(
-            forSecurityApplicationGroupIdentifier: KeyboardBridge.appGroup
-        ),
+        directory: URL? = defaultDirectory,
         settings: TypingJournalSettings = TypingJournalSettings()
     ) {
-        url = directory?.appendingPathComponent(Self.fileName)
+        let url = directory?.appendingPathComponent(Self.fileName)
         self.settings = settings
-        snapshot = Self.load(from: url)
-        loadedAt = Date().timeIntervalSince1970
-        fileDate = url.flatMap(Self.modificationDate)
+        // The date first: a write in between is then read once more, never missed.
+        let date = url.flatMap(TypingJournalFile.modificationDate)
+        let loaded = Self.read(from: url)
+        let now = Date().timeIntervalSince1970
+        snapshot = loaded ?? TypingJournalSnapshot()
+        loadedAt = now
+        file = url.map {
+            TypingJournalFile(
+                url: $0, snapshot: loaded ?? TypingJournalSnapshot(), date: loaded == nil ? nil : date, loadedAt: now, settings: settings
+            )
+        }
     }
 
+    /// What is on disk now, without waiting for writes under way; nil when it can't be read.
+    static func read(from url: URL? = defaultDirectory?.appendingPathComponent(fileName)) -> TypingJournalSnapshot? {
+        url.flatMap(TypingJournalFile.read)
+    }
+
+    /// `read(from:)`, empty for a file that can't be read.
     static func load(from url: URL?) -> TypingJournalSnapshot {
-        guard let url, let data = try? Data(contentsOf: url),
-              let snapshot = try? JSONDecoder().decode(TypingJournalSnapshot.self, from: data)
-        else { return TypingJournalSnapshot() }
-        return snapshot
+        read(from: url) ?? TypingJournalSnapshot()
+    }
+
+    /// Returns once every write queued so far is on disk.
+    static func waitForWrites() {
+        TypingJournalFile.waitForWrites()
     }
 
     /// Erases everything Learn how I type gathered: the file, the switched-off fixes, the words
     /// autocorrect learned to keep, and (through `erasedAt`) whatever another process still
-    /// holds in memory.
+    /// holds in memory. False when a file is still there.
     static func delete(
-        in directory: URL? = FileManager.default.containerURL(
-            forSecurityApplicationGroupIdentifier: KeyboardBridge.appGroup
-        ),
+        in directory: URL? = defaultDirectory,
         settings: TypingJournalSettings = TypingJournalSettings()
-    ) {
+    ) async -> Bool {
         settings.erasedAt = Date().timeIntervalSince1970
         settings.disabledDictationFixes = []
         settings.eraseLearnedWords()
-        if let url = directory?.appendingPathComponent(fileName) {
-            try? FileManager.default.removeItem(at: url)
+        guard let directory else { return false }
+        // Tap averages an earlier build's Adaptive touch experiment may have left here.
+        let tapAverages = directory.appendingPathComponent("adaptive-touch-v2.bin")
+        // A write under way finishes first, so it can't bring the file back.
+        let removed = await TypingJournalFile.coordinate(directory.appendingPathComponent(fileName)) {
+            let journal = TypingJournalFile.remove($0), averages = TypingJournalFile.remove(tapAverages)
+            return journal && averages
         }
         shared?.refreshFromDisk()
+        return removed ?? false
+    }
+
+    /// Makes `target` the word for the typo in `fix`, or deletes the fix (nil).
+    static func change(
+        _ fix: TypingLearnedFix, to target: String?, in directory: URL? = defaultDirectory
+    ) async -> TypingFixChange {
+        guard let url = directory?.appendingPathComponent(fileName) else { return .failed }
+        return await TypingJournalFile.coordinate(url) { url -> TypingFixChange in
+            guard var snapshot = TypingJournalFile.read(url) else { return .failed }
+            guard snapshot.change(fix.id, to: target, at: Date().timeIntervalSince1970) else { return .missing }
+            return TypingJournalFile.write(snapshot, to: url) ? .saved : .failed
+        } ?? .failed
     }
 
     /// The learned dictation fixes on disk, for the app's dictation; empty while off.
     static func storedDictationCorrections(
         settings: TypingJournalSettings = TypingJournalSettings(),
-        directory: URL? = FileManager.default.containerURL(
-            forSecurityApplicationGroupIdentifier: KeyboardBridge.appGroup
-        ),
-        language: String? = nil
+        directory: URL? = defaultDirectory
     ) -> [DictationCorrection] {
-        guard settings.isEnabled else { return [] }
+        guard settings.allowsLearning else { return [] }
         return load(from: directory?.appendingPathComponent(fileName)).dictationCorrections(
-            disabled: settings.disabledDictationFixes,
-            language: settings.learnsPerLanguage ? LanguageLearning.dictationCode(language) : nil
+            disabled: settings.disabledDictationFixes
         )
     }
 
     /// Fields a journal may learn from: plain text or web search that allows autocorrect,
     /// never addresses, codes, or anything credential-shaped.
     static func allows(field: KeyboardFieldKind, target: KeyboardTextTarget) -> Bool {
-        guard field.takesWords, target.autocorrectionType != .no else { return false }
+        guard field.takesWords, target.autocorrectionType != .no, target.isSecureTextEntry != true else { return false }
         let blocked: Set<UITextContentType> = [
             .password, .newPassword, .oneTimeCode, .username, .emailAddress, .URL,
             .creditCardNumber, .telephoneNumber,
@@ -246,36 +408,16 @@ final class TypingJournal {
         return value
     }
 
-    /// Typo fixes and rejected autocorrections for `language`'s keys: with Learn each
-    /// language separately on, only the corrections typed in that language and the ones never
-    /// tagged; off, all of them.
-    func typingLearning(for language: KeyboardLanguage?) -> TypingLearning {
-        guard settings.learnsPerLanguage, let language else { return typingLearning }
+    /// The learned dictation fixes, minus the ones switched off in Typing insights.
+    func dictationCorrections() -> [DictationCorrection] {
         refreshFromDisk()
-        let code = language.rawValue
-        let disabled = settings.disabledDictationFixes
-        if let cached = languageLearning[code], cached.revision == revision, cached.disabled == disabled {
-            return cached.value
-        }
-        var value = TypingLearning.derive(from: snapshot.corrections, language: code)
-        value.dictationWords = TypingLearning.singleWords(
-            from: snapshot.dictationCorrections(disabled: disabled, language: LanguageLearning.dictationCode(code))
-        )
-        languageLearning[code] = (revision, disabled, value)
-        return value
+        return snapshot.dictationCorrections(disabled: settings.disabledDictationFixes)
     }
 
-    /// The learned dictation fixes, minus the ones switched off in Typing insights.
-    func dictationCorrections(language: String? = nil) -> [DictationCorrection] {
-        refreshFromDisk()
-        return snapshot.dictationCorrections(
-            disabled: settings.disabledDictationFixes,
-            language: settings.learnsPerLanguage ? LanguageLearning.dictationCode(language) : nil
-        )
-    }
+    var allowsLearning: Bool { settings.allowsLearning }
 
     func recordTap(on key: KeyboardKey, at point: CGPoint) {
-        guard let character = key.character?.lowercased(), character.count == 1,
+        guard allowsLearning, let character = key.character?.lowercased(), character.count == 1,
               key.frame.width > 0, key.frame.height > 0 else { return }
         dropPendingIfErased()
         var stats = pendingKeys[character] ?? TypingJournalKeyStats()
@@ -284,12 +426,12 @@ final class TypingJournal {
         stats.dy += Double((point.y - key.frame.midY) / key.frame.height)
         pendingKeys[character] = stats
         unsavedTaps += 1
-        if unsavedTaps >= 40 { save() }
+        if unsavedTaps >= 40 { write() }
     }
 
     /// Called before a backspace removes part of the word being typed.
     func willErase(word: String?) {
-        guard erasedWord == nil, let word, !word.isEmpty else { return }
+        guard allowsLearning, erasedWord == nil, let word, !word.isEmpty else { return }
         erasedWord = word
     }
 
@@ -305,63 +447,72 @@ final class TypingJournal {
     }
 
     func record(_ kind: TypingJournalCorrection.Kind, typed: String, final: String, language: String? = nil) {
-        guard !typed.isEmpty, !final.isEmpty, typed != final else { return }
+        guard allowsLearning, !typed.isEmpty, !final.isEmpty, typed != final else { return }
         if kind != .retyped { erasedWord = nil }
         refreshFromDisk()
-        snapshot.corrections.append(
-            TypingJournalCorrection(
-                kind: kind, typed: typed, final: final, at: Date().timeIntervalSince1970, language: language
-            )
+        let correction = TypingJournalCorrection(
+            kind: kind, typed: typed, final: final, at: Date().timeIntervalSince1970, language: language
         )
-        if snapshot.corrections.count > TypingJournalSnapshot.correctionLimit {
-            snapshot.corrections.removeFirst(snapshot.corrections.count - TypingJournalSnapshot.correctionLimit)
-        }
+        write { $0.append(correction) }
         revision += 1
-        save()
     }
 
     /// Adds what happened to one dictation: its outcome, and its word pairs with counts,
     /// kept under the language it was dictated in (`LanguageLearning.dictationCode`).
     func recordDictation(_ result: DictationEditResult, language: String? = nil) {
+        guard allowsLearning else { return }
         refreshFromDisk()
         let now = Date().timeIntervalSince1970
-        snapshot.dictationOutcomes.append(TypingJournalDictationOutcome(
+        let outcome = TypingJournalDictationOutcome(
             outcome: result.outcome,
             words: result.wordCount,
             changedWords: result.changedWordCount,
             at: now
-        ))
-        if snapshot.dictationOutcomes.count > TypingJournalSnapshot.dictationOutcomeLimit {
-            snapshot.dictationOutcomes.removeFirst(
-                snapshot.dictationOutcomes.count - TypingJournalSnapshot.dictationOutcomeLimit
+        )
+        let code = LanguageLearning.dictationCode(language)
+        write { snapshot in
+            snapshot.dictationOutcomes.append(outcome)
+            if snapshot.dictationOutcomes.count > TypingJournalSnapshot.dictationOutcomeLimit {
+                snapshot.dictationOutcomes.removeFirst(
+                    snapshot.dictationOutcomes.count - TypingJournalSnapshot.dictationOutcomeLimit
+                )
+            }
+            snapshot.dictationFixes = TypingJournalDictationFix.merging(
+                result, into: snapshot.dictationFixes, at: now, language: code
             )
         }
-        snapshot.dictationFixes = TypingJournalDictationFix.merging(
-            result, into: snapshot.dictationFixes, at: now, language: LanguageLearning.dictationCode(language)
-        )
         revision += 1
-        save()
     }
 
+    /// Writes the taps not yet written, for when the keyboard goes away. It never waits: iOS
+    /// is asked to let the writes under way finish instead.
     func save() {
+        if unsavedTaps > 0 { write() }
+        ProcessInfo.processInfo.performExpiringActivity(withReason: "typing-journal") { expired in
+            if !expired { TypingJournalFile.waitForWrites() }
+        }
+    }
+
+    /// Makes `change`, and adds the taps not yet written, in memory now and on disk soon.
+    private func write(_ change: @escaping @Sendable (inout TypingJournalSnapshot) -> Void = { _ in }) {
         refreshFromDisk()
-        Self.add(pendingKeys, to: &snapshot)
+        let taps = pendingKeys
         pendingKeys = [:]
         unsavedTaps = 0
-        guard let url, let data = try? JSONEncoder().encode(snapshot) else { return }
-        try? data.write(to: url, options: .atomic)
-        fileDate = Self.modificationDate(url)
+        let whole: @Sendable (inout TypingJournalSnapshot) -> Void = {
+            change(&$0)
+            Self.add(taps, to: &$0)
+        }
+        whole(&snapshot)
+        file?.write(madeAt: loadedAt, whole)
     }
 
     /// Picks up what another process (the keyboard, or the app's keyboard preview) wrote,
     /// and forgets everything when Delete what Hex learned ran since this journal loaded.
     private func refreshFromDisk() {
         dropPendingIfErased()
-        guard let url else { return }
-        let date = Self.modificationDate(url)
-        guard date != fileDate else { return }
-        snapshot = Self.load(from: url)
-        fileDate = date
+        guard let changed = file?.foreignChanges() else { return }
+        snapshot = changed
         revision += 1
     }
 
@@ -373,11 +524,10 @@ final class TypingJournal {
         unsavedTaps = 0
         erasedWord = nil
         loadedAt = erasedAt
-        fileDate = nil
         revision += 1
     }
 
-    private static func add(_ pending: [String: TypingJournalKeyStats], to snapshot: inout TypingJournalSnapshot) {
+    private nonisolated static func add(_ pending: [String: TypingJournalKeyStats], to snapshot: inout TypingJournalSnapshot) {
         for (key, stats) in pending {
             var merged = snapshot.keys[key] ?? TypingJournalKeyStats()
             merged.count += stats.count
@@ -385,9 +535,5 @@ final class TypingJournal {
             merged.dy += stats.dy
             snapshot.keys[key] = merged
         }
-    }
-
-    private static func modificationDate(_ url: URL) -> Date? {
-        (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date
     }
 }

@@ -226,7 +226,6 @@ private struct OnboardingSpeakScreen: View {
     let onContinue: () -> Void
 
     @State private var attempt: UInt64?
-    @State private var sawActiveCapture = false
     @State private var styleChoice: OnboardingStyleChoice
     @State private var languageChoice: OnboardingLanguageChoice
     @State private var tappedWord: TappedWord?
@@ -269,7 +268,7 @@ private struct OnboardingSpeakScreen: View {
     }
 
     private var waiting: Bool {
-        machine.firstSpeak == .ready && !dictation.isModelReady && dictation.phase == .preparingModel
+        machine.firstSpeak == .ready && OnboardingStateMachine.waitsForModel(dictation.phase)
     }
 
     private var showSkip: Bool {
@@ -539,11 +538,12 @@ private struct OnboardingSpeakScreen: View {
             return
         }
         monitor.requestMicrophone {
-            let granted = monitor.microphone == .granted
-            machine.microphonePromptFinished(granted: granted)
-            if granted {
-                beginDictationCapture()
+            guard monitor.microphone == .granted else {
+                machine.microphonePromptFinished(granted: false)
+                return
             }
+            machine.syncMicrophoneStatus(granted: true, denied: false)
+            beginDictationCapture()
         }
     }
 
@@ -556,19 +556,15 @@ private struct OnboardingSpeakScreen: View {
             requestMicrophoneAndListen()
             return
         }
-        machine.retryFirstSpeak(microphoneGranted: true, microphoneDenied: false)
         beginDictationCapture()
     }
 
     private func beginDictationCapture() {
-        guard !OnboardingFixture.isSnapshot else { return }
-        if dictation.primaryActionPreparesModel, dictation.engine != .undecided {
-            dictation.prepareModel()
+        guard !OnboardingFixture.isSnapshot else {
+            machine.retryFirstSpeak(microphoneGranted: true, microphoneDenied: false)
+            return
         }
-        sawActiveCapture = true
-        dictation.transcript = ""
-        dictation.startRecording()
-        attempt = dictation.attemptID
+        if let started = machine.startFirstSpeak(dictation) { attempt = started }
     }
 
     private func finishListening() {
@@ -582,37 +578,8 @@ private struct OnboardingSpeakScreen: View {
     }
 
     private func handleDictationPhaseChange(_ phase: DictationController.Phase) {
-        switch phase {
-        case .recording:
-            sawActiveCapture = true
-            if machine.firstSpeak != .listening {
-                machine.beginListening()
-            }
-        case .transcribing:
-            sawActiveCapture = true
-            if machine.firstSpeak != .transcribing {
-                machine.beginTranscribing()
-            }
-        case .requestingPermission:
-            sawActiveCapture = true
-        case .ready, .modelRequired, .preparingModel, .failed:
-            guard sawActiveCapture,
-                  machine.firstSpeak == .listening || machine.firstSpeak == .transcribing
-            else {
-                return
-            }
-            sawActiveCapture = false
-            monitor.refresh()
-            if monitor.microphone == .denied {
-                machine.syncMicrophoneStatus(granted: false, denied: true)
-                return
-            }
-            if case .failed = phase, dictation.transcript.isEmpty {
-                machine.failFirstSpeak()
-                return
-            }
-            machine.completeFirstSpeak(transcript: dictation.transcript)
-        }
+        monitor.refresh()
+        machine.followDictation(phase, transcript: dictation.transcript, microphoneDenied: monitor.microphone == .denied)
     }
 }
 
@@ -984,7 +951,7 @@ private struct OnboardingPracticeScreen: View {
             }
             .onboardingScrollEdge()
 
-            if machine.practiceGuidance == .enableFullAccess && !isHit {
+            if machine.practiceShowsSettingsButton {
                 OnboardingGlassPrimaryButton(title: LocalizedStringKey(OnboardingCopy.openSettingsKey)) {
                     openSettings(openURL)
                 }
@@ -1041,13 +1008,6 @@ private struct OnboardingPracticeScreen: View {
                 fullAccess: monitor.fullAccess,
                 keyboardShown: KeyboardBridge().isKeyboardShown()
             )
-            if TellMomentFixture.name == "onboarding-moment-hit" {
-                try? await Task.sleep(for: .seconds(2.5))
-                guard !Task.isCancelled else { return }
-                machine.practiceText += " " + String(localized: String.LocalizationValue(OnboardingCopy.suggestionSentenceKey))
-                machine.notePracticeDictationInserted(resultID: "fixture-\(UUID().uuidString)")
-                return
-            }
             await focusFieldSoon()
         }
         .task {
@@ -1118,7 +1078,7 @@ private struct OnboardingPracticeScreen: View {
     @ViewBuilder
     private var guidance: some View {
         switch machine.practiceGuidance {
-        case .switchWithGlobe:
+        case .switchWithGlobe, .unknownKeyboard:
             GlobeGuidance()
         case .tapTellKey:
             Text(LocalizedStringKey(OnboardingCopy.tapTellKeyKey))
@@ -1194,8 +1154,8 @@ private struct OnboardingPracticeScreen: View {
     }
 
     /// Tell's keyboard without Full Access never reports (iOS blocks the shared group), so the
-    /// field's own input mode decides: a silent third-party keyboard turns into the Full Access
-    /// guide after `extensionWithoutReportGrace`, instead of the globe hint for ever.
+    /// field's own input mode decides: a silent third-party keyboard adds „Open Settings“ to the
+    /// globe hint after `extensionWithoutReportGrace`. Whether it is Tell stays unknown.
     private func watchSilentTellKeyboard() async {
         guard !OnboardingFixture.isSnapshot else { return }
         let bridge = KeyboardBridge()

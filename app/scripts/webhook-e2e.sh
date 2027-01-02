@@ -6,12 +6,13 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 APP="${1:-$PWD/dist/dev/Tell.app}"
 BIN="$APP/Contents/MacOS/Tell"
+if [[ $APP == --binary ]]; then BIN=${2:?Debug-Binary fehlt}; fi
 [ -x "$BIN" ] || { echo "Tell-Binary fehlt: $BIN (erst app/build-app.sh --dev)" >&2; exit 2; }
 strings -a "$BIN" | grep -F -- --webhook-e2e-probe >/dev/null || { echo "Dev-Build erforderlich" >&2; exit 2; }
-W="$(mktemp -d /tmp/tell-webhook-e2e.XXXXXX)"
-trap 'kill "${SRV:-0}" 2>/dev/null || true' EXIT
+W="$(mktemp -d "${TMPDIR:-/tmp}/tell-webhook-e2e.XXXXXX")"
 python3 -I scripts/webhook_e2e_receiver.py "$W/secrets.json" "$W/requests.jsonl" "$W/port" &
 SRV=$!
+trap 'kill "$SRV" 2>/dev/null || true; wait "$SRV" 2>/dev/null || true' EXIT
 for _ in $(seq 50); do [ -s "$W/port" ] && break; sleep 0.1; done
 PORT="$(cat "$W/port")"
 echo "== Empfänger 127.0.0.1:$PORT, Tell-Home $W/home"
@@ -31,8 +32,8 @@ rows = [json.loads(l) for l in open(sys.argv[1])]
 for r in rows:
     print(f"POST {r['path']:9} event={r['event_header']:18} hmac={r['hmac']} fresh={r['fresh']} mode={r['payload_mode']:7} "
           f"data={r['data_keys']} delivery={(r['delivery'] or '')[:8]}… ts={r['timestamp']}")
-retries = [r for r in rows if r["path"] == "/flaky"]
-print("Wiederholung /flaky: Status je Versuch", [r["status"] for r in retries], "(erwartet [500, 204])")
+retries = [r["status"] for r in rows if r["path"] == "/flaky"]
+print("Wiederholung /flaky: Status je Versuch", retries, "(erwartet [500, 204])")
 ok = (all(r["hmac"] == "VALID" and r["fresh"] and r["event_matches_header"] and r["schema"] == "tell.event.v1"
           and not r["local_path_in_body"] and r["delivery"] and r["timestamp"] and r["method"] == "POST" for r in rows))
 by = {}
@@ -47,7 +48,7 @@ print("alle HMAC VALID, Header/Schema ok, kein lokaler Pfad im Body:", ok)
 idonly_text = any(r["has_text"] for r in rows if r["path"] == "/idonly")
 inline_text = any(r["has_text"] for r in rows if r["path"] == "/inline")
 print("Nur IDs: kein Text im Body:", not idonly_text, "| Mit Text: Text im Body:", inline_text)
-sys.exit(0 if ok and rows and not idonly_text else 1)
+sys.exit(0 if ok and retries == [500, 204] and not idonly_text and inline_text else 1)
 PY
 echo "== Dateien im Tell-Home"
 ( cd "$W/home" && find . -type f | sort )

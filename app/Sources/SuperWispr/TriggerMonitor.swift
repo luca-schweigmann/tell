@@ -63,6 +63,10 @@ final class TriggerMonitor: @unchecked Sendable {
     var onPasteTaken: (@MainActor () -> Void)?
 
     func forceIdle() { lock.withLock { engine.forceIdle() } }
+    /// Aufnahme einer Profil-Kurztaste übernehmen (`TriggerEngine.adoptRecording`)
+    func adoptRecording() { lock.withLock { engine.adoptRecording(t: ProcessInfo.processInfo.systemUptime) } }
+    /// Ergebnis eines Startversuchs an die Engine melden (`TriggerEngine.settle`)
+    func settle(started: Bool) { lock.withLock { engine.settle(started: started) } }
 
     func startHotkeyIfPossible() {
         let trusted = AXIsProcessTrusted()

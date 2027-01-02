@@ -55,7 +55,7 @@ public struct FollowUpDraft: Sendable, Equatable {
 
     /// Beschlüsse zuerst, dann Fakten mit Zahl, dann Zusagen, dann übrige Fakten; höchstens 6, ohne Doppelte.
     static func lines(_ s: MeetingSummary) -> [Line] {
-        let claims = s.bullets.flatMap(\.claims)
+        let claims = s.bullets.flatMap(\.claims) + s.overview
         var out: [Line] = []
         func add(_ l: Line) {
             guard out.count < maxLines, !out.contains(where: { $0.text == l.text }) else { return }
@@ -72,7 +72,8 @@ public struct FollowUpDraft: Sendable, Equatable {
         for c in s.todos where c.origin == .transcript {
             guard let e = c.evidence.first, promised.insert(e.segmentId + e.quote).inserted else { continue }
             let own = (c.speakerId ?? e.speakerId) == "owner"
-            add(Line(text: own ? e.quote : "Von dir: \(c.text)", kind: .todo, evidence: [e]))
+            let text = own ? e.quote : c.text
+            add(Line(text: own ? text : "Von dir: \(text)", kind: .todo, evidence: [e]))
         }
         for c in claims where c.kind == .fact && NumberGuard.numberSpans(c.text).isEmpty { add(Line(text: c.text, kind: .fact, evidence: c.evidence)) }
         return out

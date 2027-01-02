@@ -88,6 +88,20 @@ extension FullKeyboardEngine {
         var after: String?
         /// When Hex stops taking a host that still reports `reported` for merely behind.
         var until: TimeInterval
+        /// Set only when the strip actually used the expected text, never for a lagging proxy.
+        var suggestedWith: SuggestionTraits?
+    }
+
+    struct SuggestionTraits: Equatable {
+        let correction: UITextAutocorrectionType?
+        let capitalization: AutoCapitalization.Mode
+        let hasText: Bool
+        let smartQuotes: Bool
+    }
+
+    var suggestionTraits: SuggestionTraits {
+        SuggestionTraits(correction: target.autocorrectionType, capitalization: autoCapitalizationMode,
+                         hasText: target.hasText, smartQuotes: smartQuotes)
     }
 
     /// Whether the host is behind Hex's insert: same text after the cursor, the field still
@@ -141,7 +155,10 @@ extension FullKeyboardEngine {
     /// first exact echo, the old text must no longer qualify as a delayed report.
     func settleTypingContext() -> Bool {
         guard let expected = expectedTypingContext else { return false }
-        if hostIsBehind { return true }
+        if hostIsBehind {
+            expectedTypingContext?.suggestedWith = nil
+            return true
+        }
         guard expected.document == target.documentIdentifier,
               (target.selectedText ?? "").isEmpty,
               textBefore == expected.expected, target.documentContextAfterInput == expected.after else {
@@ -149,40 +166,6 @@ extension FullKeyboardEngine {
             return false
         }
         expectedTypingContext?.until = -.infinity
-        return true
-    }
-
-    // MARK: - Emoji shortcodes (Settings › Labs; EmojiShortcode)
-
-    /// A closing ":" that finishes an emoji shortcode (":pizza") types the emoji instead of
-    /// the colon, taking the whole token back. False when no shortcode ends here or the
-    /// experiment is off (the keyboard leaves `emojiShortcode` nil).
-    func typeEmojiShortcode(_ text: String) -> Bool {
-        guard text == ":", let emojiShortcode,
-              let replacement = emojiShortcode(typingContext ?? textBefore) else { return false }
-        return replaceWithEmojiShortcode(replacement.emoji, token: replacement.token)
-    }
-
-    /// A shortcode chip's emoji in place of the token it named, when the host still shows it.
-    @discardableResult
-    func replaceEmojiShortcode(_ emoji: String, token: EmojiShortcode.Token) -> Bool {
-        replaceWithEmojiShortcode(emoji, token: token.text)
-    }
-
-    /// Takes `token` (":name", as typed) back and types `emoji`, with no space or autocorrect
-    /// around it. False when the host no longer shows the token, so the key types as usual.
-    @discardableResult
-    private func replaceWithEmojiShortcode(_ emoji: String, token: String) -> Bool {
-        guard let before = textBefore, before.hasSuffix(token) else { return false }
-        typingLog?.edit("delete", [
-            TypingLogField("deleted", .string(token)),
-            TypingLogField("src", .string("emoji_shortcode")),
-        ])
-        forgetTypingContext()
-        for _ in 0..<token.count {
-            target.deleteBackward()
-        }
-        insert(emoji, source: "emoji_shortcode")
         return true
     }
 }

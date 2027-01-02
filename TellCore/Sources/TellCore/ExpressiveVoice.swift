@@ -46,7 +46,7 @@ public enum ExpressiveVoice {
     }
 
     /// Token zu Wörtern (führendes Leerzeichen oder „▁“ = Wortanfang, wie beim Streaming). Satzzeichen verlängern kein Wort.
-    public static func words(pieces: [String], tokens: [(start: Double, end: Double, conf: Float)]) -> [Word] {
+    public static func words(pieces: [String], tokens: [(start: Double, end: Double)]) -> [Word] {
         var raw: [Word] = []
         for (piece, t) in zip(pieces, tokens) {
             let startsWord = piece.hasPrefix(" ") || piece.hasPrefix("\u{2581}")
@@ -135,7 +135,7 @@ public enum ExpressiveVoice {
     /// `text` ist der fertige Text, `tokens`/`pieces`/`samples` stammen aus derselben Erkennung. Ersetzt wird nach
     /// Reihenfolge des Vorkommens; passt die Anzahl eines Wortes nicht zum Gesprochenen, bleibt es, wie es ist.
     /// `allowExclamation`: aus, wenn der Satz hinter dem Cursor weitergeht.
-    public static func apply(text: String, tokens: [(start: Double, end: Double, conf: Float)], pieces: [String], samples: [Int16],
+    public static func apply(text: String, tokens: [(start: Double, end: Double)], pieces: [String], samples: [Int16],
                       mode: Mode, enabled: Bool = true, allowExclamation: Bool = true) -> String {
         guard enabled, mode != .code, !text.isEmpty, !samples.isEmpty, !tokens.isEmpty, tokens.count == pieces.count else { return text }
         let spoken = words(pieces: pieces, tokens: tokens)

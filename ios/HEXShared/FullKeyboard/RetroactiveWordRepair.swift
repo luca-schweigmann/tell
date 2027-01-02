@@ -353,6 +353,7 @@ extension FullKeyboardEngine {
         var taps: [CGPoint]?
         var space: CGPoint?
         var candidates: [RetroactiveWordRepair.Candidate]
+        var learningGeneration: Int?
     }
 
     func hostEchoed(_ finished: FinishedWord) -> Bool {
@@ -407,11 +408,11 @@ extension FullKeyboardEngine {
 
         var candidates: [RetroactiveWordRepair.Candidate] = []
         if word.caseInsensitiveCompare(typed) == .orderedSame, !typed.contains("'"),
-           autocorrect.isEnabled, field == .text, target.autocorrectionType != .no {
+           autocorrect.isEnabled, field == .text, target.autocorrectionType != .no,
+           !autocorrect.protectedGermanWord(word) {
             let model = autocorrect.decoder?.model ?? autocorrect.contextModel ?? letterOdds
             if let model, model.language == autocorrect.language.rawValue {
-                let keys = autocorrect.decoderBaselineKeys
-                    ?? autocorrect.decoderKeys
+                let keys = autocorrect.decoderKeys
                     ?? TypingDecoder.Keys(layout: layout, offsets: tapOffsets)
                 let params = autocorrect.decoder?.parameters ?? TypingDecoder.Parameters.tuned(for: model.language)
                 let never = autocorrect.decoder?.neverSuggest ?? TypingDecoder.NeverSuggest()
@@ -425,7 +426,8 @@ extension FullKeyboardEngine {
         finishedWord = FinishedWord(
             text: word, typed: typed, before: before, rawBefore: rawBefore, rawWord: rawWord,
             previous: previous, startsSentence: startsSentence, after: after, document: doc,
-            selectionEpoch: epoch, at: now, taps: taps, space: space, candidates: candidates
+            selectionEpoch: epoch, at: now, taps: taps, space: space, candidates: candidates,
+            learningGeneration: learning == nil ? nil : autocorrect.learnedWords.generation
         )
     }
 
@@ -436,7 +438,7 @@ extension FullKeyboardEngine {
         if retroactiveRepair.isSuppressed(wrong: lower) { return true }
         if autocorrect.suppressedInSession.contains(lower)
             || autocorrect.learning.rejected.contains(lower)
-            || autocorrect.learnedWords.contains(lower)
+            || (autocorrect.learnedWords.contains(lower) && TypingLearning.apostropheKey(lower) == nil)
             || AutocorrectEngine.shorthandAllowlist.contains(lower) {
             return true
         }
@@ -447,7 +449,7 @@ extension FullKeyboardEngine {
         }
         // ALL-CAPS, camelCase, or mid-sentence capitalized proper nouns stay untouched.
         if word.dropFirst().contains(where: \.isUppercase) { return true }
-        if word.first?.isUppercase == true, !finished.startsSentence,
+        if word.first?.isUppercase == true, !finished.startsSentence, word.count > 1,
            word != "I", !word.hasPrefix("I'"), !word.hasPrefix("I\u{2019}") {
             return true
         }
@@ -473,7 +475,7 @@ extension FullKeyboardEngine {
             return nil
         }
         if let ct = target.textContentType,
-           LiveFieldTyping.privateContent.contains(ct) || [.URL, .emailAddress, .username, .nickname].contains(ct) {
+           [.password, .newPassword, .oneTimeCode, .creditCardNumber, .URL, .emailAddress, .username, .nickname].contains(ct) {
             return nil
         }
         if ending == ".", RetroactiveWordRepair.commonTLDs.contains(plainToken.lowercased()) {
@@ -562,6 +564,13 @@ extension FullKeyboardEngine {
         }
 
         let beforeFirstWord = String(finished.before.dropLast())
+        if ending == " ", let pronoun = autocorrect.shiftedPronounRepair(
+            finished.text, next: nextWord, taps: finished.taps,
+            keys: autocorrect.decoderGeometricKeys ?? autocorrect.decoderKeys
+        ), !retroactiveRepair.isSuppressed(wrong: finished.text, right: pronoun) {
+            autocorrect.lastRevisionLanguage = .english
+            return (finished.text, pronoun, verified.rawBefore, verified.oldRawSpan, verified.charBeforeSpan)
+        }
         if let contextFixed = autocorrect.revision(
             of: finished.text, before: beforeFirstWord, next: nextWord,
             field: field, autocorrectionType: target.autocorrectionType
@@ -650,7 +659,6 @@ extension FullKeyboardEngine {
         ending: String,
         before: String
     ) -> Bool {
-        adaptiveLearning?.finish(token: token, corrected: fix?.replacement, previousRevised: true, before: before)
         retroactiveRepair.clearTransient()
         let original = revised.from + " " + (fix?.original ?? token)
         let correctedPlain = revised.to + " " + word

@@ -4,7 +4,115 @@ import TellShared
 import UIKit
 import XCTest
 @testable import Tell
+@testable import TellSync
+
 final class EncryptedSyncTests: XCTestCase {
+    @MainActor
+    func testVaultExcludesExistingAndAtomicallyReplacedKeysFromBackups() async throws {
+        let dir = try makeTempDir().appendingPathComponent("sync", isDirectory: true)
+        let suite = "tell.backup.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let oldStore = TellSyncStore(dir: dir, device: "test")
+        try oldStore.enable(key: .random())
+        let sync = TellSyncController(directory: dir, defaults: defaults)
+        sync.relayEnabled = false
+        sync.bonjourEnabled = false
+        try checkExclusion(in: dir)
+        let previous = sync.vaultIDPrefix
+        await sync.rotateKey()
+        XCTAssertNotEqual(previous, sync.vaultIDPrefix)
+        try checkExclusion(in: dir)
+        sync.setupNewVault()
+        try checkExclusion(in: dir)
+    }
+
+    @MainActor
+    func testBackupKeepsSharingLocksEvenAfterAnEarlierFolderExclusion() throws {
+        let suite = "tell.sharing.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        for lock in [MobileSharing(deviceOnly: true), MobileSharing(incognito: true)] {
+            var dir = try makeTempDir().appendingPathComponent("sync", isDirectory: true)
+            let sharing = dir.appendingPathComponent("sharing.json")
+            try lock.save(sharing)
+            try TellSyncStore(dir: dir, device: "test").enable(key: .random())
+            var values = URLResourceValues()
+            values.isExcludedFromBackup = true
+            try dir.setResourceValues(values)
+            XCTAssertTrue(try excludedFromBackup(dir))
+
+            let sync = TellSyncController(directory: dir, defaults: defaults)
+            try checkExclusion(in: dir)
+            XCTAssertFalse(try excludedFromBackup(sharing))
+            XCTAssertEqual(MobileSharing.read(sharing), lock)
+            XCTAssertFalse(sync.store.transferAllowed)
+            sync.disconnect()
+            XCTAssertNil(sync.errorMessage)
+            XCTAssertFalse(try excludedFromBackup(dir))
+            XCTAssertFalse(try excludedFromBackup(sharing))
+            XCTAssertFalse(sync.store.transferAllowed)
+        }
+    }
+
+    @MainActor
+    func testBackupWarningSurvivesOtherMessagesUntilTheKeyIsProtected() throws {
+        let dir = try makeTempDir().appendingPathComponent("sync", isDirectory: true)
+        let suite = "tell.backup.warning.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let key = dir.appendingPathComponent("sync.key")
+        try TellSyncStore(dir: dir, device: "test").enable(key: .random())
+        // Simulate a legacy sync.key written before TellSyncStore enforced backup exclusion on creation.
+        var legacyKey = URL(fileURLWithPath: key.path)
+        var unexcluded = URLResourceValues()
+        unexcluded.isExcludedFromBackup = false
+        try legacyKey.setResourceValues(unexcluded)
+        try FileManager.default.setAttributes([.immutable: true], ofItemAtPath: key.path)
+        defer { try? FileManager.default.setAttributes([.immutable: false], ofItemAtPath: key.path) }
+        let sync = TellSyncController(directory: dir, defaults: defaults)
+        XCTAssertFalse(try excludedFromBackup(key))
+        let warning = try XCTUnwrap(sync.errorMessage)
+        XCTAssertFalse(sync.preparePairing(from: ""))
+        XCTAssertTrue(sync.errorMessage?.contains(warning) == true)
+        XCTAssertTrue(sync.preparePairing(from: sync.phraseText))
+        XCTAssertEqual(sync.errorMessage, warning)
+
+        try FileManager.default.setAttributes([.immutable: false], ofItemAtPath: key.path)
+        XCTAssertTrue(sync.confirmPairing(expected: try XCTUnwrap(sync.pendingPairing)))
+        try checkExclusion(in: dir)
+        XCTAssertNil(sync.errorMessage)
+    }
+
+    @MainActor
+    func testInterruptedRotationProtectsAndShowsTheCommittedKey() async throws {
+        let dir = try makeTempDir().appendingPathComponent("sync", isDirectory: true)
+        let suite = "tell.rotation.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let sync = TellSyncController(directory: dir, defaults: defaults)
+        sync.relayEnabled = false
+        sync.bonjourEnabled = false
+        sync.setupNewVault()
+        let previous = sync.vaultIDPrefix
+        sync.store.willInstallRotation = { throw CocoaError(.fileWriteOutOfSpace) }
+        await sync.rotateKey()
+        XCTAssertNotEqual(sync.vaultIDPrefix, previous)
+        XCTAssertEqual(sync.words, try XCTUnwrap(sync.store.key()).words)
+        XCTAssertTrue(sync.errorMessage?.contains("neuen Sync-Wörter") == true)
+        try checkExclusion(in: dir)
+    }
+
+    private func checkExclusion(in directory: URL, line: UInt = #line) throws {
+        XCTAssertTrue(try excludedFromBackup(directory.appendingPathComponent("sync.key")), line: line)
+        XCTAssertFalse(try excludedFromBackup(directory), line: line)
+    }
+
+    private func excludedFromBackup(_ url: URL) throws -> Bool {
+        let fresh = URL(fileURLWithPath: url.path)
+        return try fresh.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup == true
+    }
+
     func testLocalMeetingsArePhysicallySeparatedAndNeverEnterSyncSnapshot() throws {
         let dir = try makeTempDir()
         let meetingStore = TellMeetingStore(directory: dir)
@@ -103,6 +211,7 @@ final class EncryptedSyncTests: XCTestCase {
         XCTAssertTrue(uri.contains("relay=https://relay.example.com"))
         XCTAssertTrue(syncB.preparePairing(from: uri))
         XCTAssertTrue(syncB.confirmPairing(expected: try XCTUnwrap(syncB.pendingPairing)))
+        try checkExclusion(in: dirB.appendingPathComponent("sync"))
         XCTAssertEqual(syncB.words, syncA.words)
         XCTAssertEqual(syncB.relayURLString, "https://relay.example.com")
 

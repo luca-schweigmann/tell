@@ -72,11 +72,11 @@ final class KeyboardSetupMonitor {
                 keyboardAdded = true
                 fullAccess = .unconfirmed
                 microphone = .granted
-            case "onboarding-speak", "onboarding-setup", "onboarding-incomplete", "onboarding-incomplete-start":
+            case "onboarding-speak", "onboarding-setup", "onboarding-incomplete":
                 keyboardAdded = false
                 fullAccess = .unconfirmed
                 microphone = .undetermined
-            case "onboarding-keyboard-reduced", "onboarding-keyboard-third", "onboarding-keyboard-open-settings", "setup-sheet-keyboard", "onboarding-permissions", "onboarding-keyboard", "onboarding-keyboard-returned":
+            case "setup-sheet-keyboard", "onboarding-permissions", "onboarding-keyboard", "onboarding-keyboard-returned":
                 keyboardAdded = false
                 fullAccess = .unconfirmed
                 microphone = .granted
@@ -191,42 +191,6 @@ extension DictationController {
     }
 }
 
-/// Home's top-bar status indicator: "Ready", or "Finish setup" opening the sheet.
-struct SetupStatusRow: View {
-    let stepsLeft: Int
-    let action: () -> Void
-
-    var body: some View {
-        Button(action: action) {
-            HStack(spacing: 6) {
-                if stepsLeft == 0 {
-                    Image(systemName: "checkmark.circle.fill")
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(HexTheme.success)
-                    Text("Ready")
-                        .foregroundStyle(HexTheme.textMuted)
-                } else {
-                    Image(systemName: "circle.dotted")
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(HexTheme.textMuted)
-                    Text("Finish setup")
-                        .foregroundStyle(HexTheme.textBase)
-                    Image(systemName: "chevron.right")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(HexTheme.textMuted)
-                }
-            }
-            .font(.subheadline.weight(.medium))
-            .lineLimit(1)
-            .minimumScaleFactor(0.85)
-            .frame(minWidth: 44, minHeight: 44, alignment: .trailing)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(stepsLeft == 0 ? Text("Tell is ready") : Text("Finish setup, \(stepsLeft) left"))
-    }
-}
-
 struct SetupSheet: View {
     @Environment(\.openURL) private var openURL
     @Environment(\.dismiss) private var dismiss
@@ -305,7 +269,6 @@ struct SetupSheet: View {
             OnboardingTitle(LocalizedStringKey(next == .keyboard ? OnboardingCopy.keyboardHeadlineKey : OnboardingCopy.enableFullAccessKey))
             KeyboardSettingsPreview(guide: next == .keyboard ? .add : .allow, missingHint: returnedWithoutKeyboard)
                 .multilineTextAlignment(.leading)
-            settingsButton
         case .verify:
             OnboardingTitle(LocalizedStringKey(OnboardingCopy.setupTitleKey))
             TextField(
@@ -354,6 +317,7 @@ struct SetupSheet: View {
             OnboardingTitle(LocalizedStringKey(OnboardingCopy.setupDoneKey))
             OnboardingGlassPrimaryButton(title: LocalizedStringKey(OnboardingCopy.doneKey)) { dismiss() }
         }
+        if next.offersSettings { settingsButton }
     }
 
     private var modelFailed: Bool {
@@ -369,6 +333,12 @@ struct SetupSheet: View {
         }
         .accessibilityIdentifier("setup-open-settings")
     }
+}
+
+extension SetupNextStep {
+    /// Every open keyboard step leads to Settings, `.verify` too: Tell's keyboard without Full
+    /// Access can't report, so without the button the sheet would wait there for ever.
+    var offersSettings: Bool { self == .keyboard || self == .access || self == .verify }
 }
 
 /// The model step's progress, shaped like the bar in Settings: Tell's ink instead of system

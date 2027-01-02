@@ -138,6 +138,9 @@ nonisolated enum KeyboardDictationBlock: Equatable, Sendable {
     /// Less memory left than a dictation needs to start (`KeyboardLocalDictation.hasMemoryToStart`).
     /// Dictate works again by itself once there is.
     case memory
+    /// Lockdown Mode leaves the keyboard without a microphone (`KeyboardCaptureAvailability`).
+    /// Tell itself still dictates.
+    case webCapture
     /// Tell's own speech model isn't set up, and the keyboard can't dictate by itself.
     case setUp
     /// Before iOS 26 the keyboard can't dictate by itself.
@@ -151,6 +154,8 @@ nonisolated enum KeyboardDictationBlock: Equatable, Sendable {
             String(localized: "\(SpeechModelUnavailable.interfaceName(language)) isn't available on this iPhone yet")
         case .memory:
             String(localized: "Not enough memory here. Open Tell and dictate there")
+        case .webCapture:
+            String(localized: "Lockdown Mode blocks dictation here. Open Tell and dictate there")
         case .setUp:
             String(localized: "Open Tell on your Home Screen and finish setting up")
         case .inTell:
@@ -172,6 +177,8 @@ nonisolated enum KeyboardDictationBlock: Equatable, Sendable {
             .languageUnavailable(language: language ?? "en-US")
         case .opensHex(.memory):
             .memory
+        case .opensHex(.webCapture):
+            .webCapture
         case .opensHex(.openedHex), .opensHex(nil):
             .inTell
         }
@@ -443,7 +450,7 @@ final class KeyboardViewModel: ObservableObject {
         showStoppedNote(nil)
     }
 
-    // Non-published live telemetry read directly by `DotScopeHostView` / button tap handlers
+    // Non-published live telemetry read directly by `TellVoiceWaveView` / button tap handlers
     // so 25–30 Hz polling never invalidates SwiftUI views mid-spring.
     var liveLoudnessDB: Float = -62.0
     var currentTimestamp: TimeInterval = Date().timeIntervalSince1970

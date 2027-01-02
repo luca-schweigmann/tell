@@ -98,7 +98,7 @@ d3c180807f66acf4bbe2001848bfb395767d700215cb4798e68096567df132e5  tell-linux-x86
 Am 22.12.2026 nachgeprüft: Signatur gültig gegen `app/sparkle-public-key.txt`, alle fünf öffentlichen Dateien byteidentisch
 mit dem GitHub-Release `v0.2.2`. Eintrag nachgetragen, ein Protokoll von `release-check.sh` liegt hier nicht vor.
 
-## 0.3.0 in Vorbereitung
+## 0.3.0 veröffentlicht (23.12.2026)
 
 Tell Linux V2, Funktionsstand von Tell für Windows 0.6.0 und Mac 5.11.0. Clips gibt es unter Linux noch nicht.
 
@@ -114,9 +114,21 @@ Tell Linux V2, Funktionsstand von Tell für Windows 0.6.0 und Mac 5.11.0. Clips 
 - **Meetings:** Mikrofon und Call-Ton als zwei getrennte Spuren über PipeWire. Die Aufnahme startet erst, wenn du bestätigst,
   dass alle einverstanden sind (§ 201 StGB). „Nur Text“ hält den Ton im Arbeitsspeicher.
 
-Ablauf: Der Kandidat aus dem PR belegt nur, dass der Stand baut und läuft. Zeitstempel und damit die Summen hängen am Commit,
-deshalb nach dem Merge `release.sh --verify <Merge-Commit>` und `release-check.sh` neu laufen lassen und nur diese Dateien
-signieren. Summen, Commit und Signatur hier nach der Veröffentlichung eintragen.
+Release-Commit: `b77c2e46cdf073db2f565b793d6c083e089ea109`.
 
-**Tag:** `v0.3.0` ist im öffentlichen Repo schon vergeben (Windows, 08.12.2026). Nicht verschieben oder überschreiben, für Linux
-braucht es einen anderen Namen, etwa `linux-v0.3.0`.
+```
+37e3ab4e940b93e5ce464da4fe20cb9d88ba26f4996fc57cb9cc601534f7110e  tell-linux-x86_64.tar.gz (16.419.034 Bytes)
+cfebc21dafb876b502666fb494925804df59ec32822db9580f2f68c81ae3df06  Tell-linux-x86_64.AppImage (15.849.976 Bytes)
+c2086192b627a4102d359ced6217f0e67aa210111efeef0d8383928d1c9be0bc  manifest.json
+```
+
+`manifest.json.sig` = `nn03EZtv5BS6r28y9sKMuopB2bObOmx+fcJLdwgOSTiK3FH/OsCyhkMnwg3bDxq8t+88Rpwi+hbZst1qzdvmDA==`.
+Am 23.12.2026 live auf R2 geprüft: alle fünf öffentlichen Dateien haben diese Summen, beide Tarball-Pfade sind identisch, die
+Signatur ist gültig gegen `app/sparkle-public-key.txt` (inkl. Negativprobe). Ein öffentliches 0.2.2 aus dem GitHub-Release
+`v0.2.2` holt in frischem Ubuntu 24.04 per `tell update --json` 0.3.0 vom Live-Kanal; Wörterbuch und Modell bleiben erhalten.
+
+Auch `updates/linux-x86_64/SHA256SUMS` und `updates/linux-x86_64/release.json` wurden am 23.12.2026 auf 0.3.0 nachgezogen.
+
+**Tag:** Das GitHub-Release [`linux-v0.3.0`](https://github.com/luca-schweigmann/tell/releases/tag/linux-v0.3.0) ist seit dem
+23.12.2026 öffentlich (Pre-Release, sechs Dateien inkl. `manifest.json.sig`). Der Tag zeigt auf den Public-Sync-Commit
+`e617d0ba0c262d92d4329d4867100f38b1a99417`. `v0.3.0` bleibt unberührt bei Windows (08.12.2026).

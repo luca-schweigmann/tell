@@ -331,7 +331,7 @@ final class AppleLiveTranscriber: LiveSinglePassFinishing {
     private func receive(_ result: SpeechTranscriber.Result) {
         let raw = String(result.text.characters)
         if result.isFinal {
-            let words = AppleSpeechTwoLanguage.words(in: result.text)
+            let words = AppleSpeechWord.words(in: result.text)
             speechFinals.append(AppleSpeechSegment(text: raw, words: words))
             speechAlternatives.append(result.alternatives.map { String($0.characters) })
             let mapped = words.map {
@@ -368,17 +368,16 @@ final class AppleLiveTranscriber: LiveSinglePassFinishing {
         }
         guard !rawCandidates.isEmpty else { return .init(text: text, alternatives: []) }
         return DictationAlternatives.resolve(
-            insertedText: text, candidates: rawCandidates, dictionary: personalDictionaryTerms(locale: locale)
+            insertedText: text, candidates: rawCandidates, dictionary: personalDictionaryTerms()
         )
     }
 
     /// The person's personal dictionary: listed vocabulary first, then the meant words of
-    /// learned dictation fixes for this language.
-    private static func personalDictionaryTerms(locale: Locale) -> [String] {
+    /// learned dictation fixes.
+    private static func personalDictionaryTerms() -> [String] {
         var terms = CustomVocabularySettings().activeTerms
-        let language = LanguageLearning.dictationCode(locale.identifier(.bcp47))
         if let journal = TypingJournal.sharedIfEnabled() {
-            terms += journal.dictationCorrections(language: language).map(\.meant)
+            terms += journal.dictationCorrections().map(\.meant)
         }
         return terms
     }

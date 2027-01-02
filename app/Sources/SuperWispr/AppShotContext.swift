@@ -112,7 +112,7 @@ enum AppShotContext {
         let t3 = T3Bridge.isT3App(app?.bundleID)
         var (ctx, _) = await ContextCapture.captureWithElement(app: app, appShot: true, windowID: windowID)
         var f = AppShotFacts(ctx: ctx, windowSize: bounds?.size, dark: isDark)
-        guard !ctx.secure else { return f }
+        guard ctx.fieldSafety == .safe else { return f }
         if let url = app?.bundleURL, let b = Bundle(url: url) { f.appVersion = b.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String }
         guard app?.pid == getpid() || AXIsProcessTrusted() else {
             f.missing.append("Fenstertext und Elemente (Bedienungshilfen nicht erlaubt)")

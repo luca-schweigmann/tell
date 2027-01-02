@@ -2,17 +2,19 @@
 
 Taste halten, sprechen, loslassen, oder antippen, sprechen, nochmal antippen: der Text steht im fokussierten Feld. Alles läuft lokal und ohne root.
 
+**Stand 0.3.0** ([`linux-v0.3.0`](https://github.com/luca-schweigmann/tell/releases/tag/linux-v0.3.0), 23.12.2026): Diktat, `tell ui`, Meetings, Geräte-Sync, Diktierprofile, Inkognito, Rettungskarte und ein lokaler MCP-Server mit 18 Werkzeugen. Videos und App-Shots kommen mit der nächsten Fassung (siehe „Videos und App-Shots“).
+
 ```sh
 tar xzf tell-linux-x86_64.tar.gz && tell-*/install.sh   # lädt einmalig das Sprachmodell (640 MB)
 ./Tell-linux-x86_64.AppImage                            # oder AppImage: erster Start lädt dasselbe Modell, dann läuft der Dienst
 tell setup                                              # eigener Name, Diktat-Taste, Start-Check
 tell doctor                                             # was fehlt noch?
 tell update                                             # nur auf Aufruf, signiert
-tell ui                                                 # Oberfläche im Browser: Status, Verlauf, Wörterbuch, Snippets, Einstellungen
+tell ui                                                 # Oberfläche im Browser: Verlauf, Meetings, Wörterbuch, Snippets, Geräte-Sync, Agents, Einstellungen
 ```
 
 - **System:** x86_64 mit **glibc >= 2.39** (Ubuntu 24.04 oder neuer, Fedora 40 oder neuer, Arch); ältere Systeme und musl (Alpine) laden die Binärdatei nicht, `install.sh` sagt das vorher. Das AppImage braucht zusätzlich FUSE 3: `fusermount3` (Paket `fuse3`); ohne FUSE `./Tell-linux-x86_64.AppImage --appimage-extract-and-run`.
-- **Pakete:** `wl-clipboard`, `wtype` (GNOME und KDE: `ydotool`), `pipewire` (mit PipeWire 1.0, etwa Ubuntu 24.04, zusätzlich `alsa-utils`, weil das dortige `pw-record` kein `--raw` kann); für die Pille `gtk4-layer-shell` und `python-gobject`. Fehlt etwas, sagt Tell, was. Der Text liegt dann in der Zwischenablage oder in `tell recover`.
+- **Pakete:** `wl-clipboard`, `wtype` (GNOME und KDE: `ydotool`), `pipewire` (mit PipeWire 1.0, etwa Ubuntu 24.04, zusätzlich `alsa-utils`, weil das dortige `pw-record` kein `--raw` kann); für die Pille `gtk4-layer-shell` und `python-gobject`. Für Videos und App-Shots siehe unten. Fehlt etwas, sagt Tell, was. Der Text liegt dann in der Zwischenablage oder in `tell recover`.
 - **Taste:** Hyprland ab 0.55 über `share/hyprland.lua` (Standard: rechte Strg-Taste, weil AltGr auf deutschen Tastaturen für `@` gebraucht wird). Unter X11 greift der Dienst `trigger.primary`/`trigger.secondary` selbst (`XGrabKey`, AltGr+Q bricht ab) und tippt den Text mit `xdotool` (12 ms je Taste). Zeichen, die nicht auf der Tastaturbelegung liegen (Umlaute unter US-Belegung), legt xdotool kurz auf eine freie Taste; davon kann vereinzelt eines verloren gehen. GNOME und KDE unter Wayland: das GlobalShortcuts-Portal ist noch nicht angebunden, dort eine Taste auf `tell dictate toggle` legen; `tell doctor` sagt das ehrlich.
 - **Antippen oder halten:** `activation-mode` gilt ab dem nächsten Druck. `auto` (Standard): kurz antippen startet freihändig, nochmal antippen beendet; länger als 0,3 s gehalten beendet das Loslassen. `toggle`: jeder Druck schaltet um. `hold`: nur halten.
 - **Das Mikrofon bleibt nie hängen:** Jede Aufnahme endet spätestens nach 20 Minuten. Geht das Loslassen einer gehaltenen Taste verloren, endet sie auch, sobald der Bildschirm gesperrt wird (Hyprland, sonst `loginctl`) oder beim nächsten Druck. Nach Zeitgrenze und Sperre fügt Tell nichts ein: Der Text liegt im Verlauf, `tell recover` zeigt ihn.
@@ -40,7 +42,7 @@ tell config get style
 
 `--name` ist ein Alias für `--word`. Weitere Wörter mit `tell dictionary add` oder `tell correct`. `--style auto|light|raw` legt den Stil der Nachbearbeitung fest; er gilt wie `self-correction` („um 14 Uhr, äh nein, um 15 Uhr“) und `chameleon` (Form je App, etwa Chat ohne Schlusspunkt) ab dem nächsten Diktat. Die gewählte Taste gilt für den Dienst nach einem Neustart (`systemctl --user restart tell`, erst nach einem laufenden Diktat). Bei Hyprland zusätzlich vor dem eingebundenen Lua-Skript `tell_key = "F9"` setzen; bei anderen Wayland-Compositoren die Tastenzuordnung selbst anpassen.
 
-Diktieren, Wörterbuch, Snippets, Meetings und Geräte-Sync laufen lokal unter Linux. Clips gibt es unter Linux noch nicht.
+Diktieren, Wörterbuch, Snippets, Meetings und Geräte-Sync laufen lokal unter Linux. Videos und App-Shots nimmst du in `tell ui` auf.
 
 ## Oberfläche: `tell ui`
 
@@ -52,11 +54,35 @@ Diktieren, Wörterbuch, Snippets, Meetings und Geräte-Sync laufen lokal unter L
 - **Ohne Dienst** zeigt die Seite das und liest Verlauf, Wörterbuch und Einstellungen trotzdem von der Platte.
 - **Geräte-Sync:** siehe unten.
 - **Meetings:** Tell nimmt dein Mikrofon („Ich“) und den Ton deines Standard-Ausgabegeräts („Gegenüber“) als zwei getrennte Spuren auf, sobald du bestätigst, dass alle einverstanden sind. „Nur Text“ hält den Ton im Arbeitsspeicher und schreibt keine Audiodatei. Das Mikrofon ist dasselbe wie beim Diktat (`tell mic`, `avoid-bluetooth-mic`). Für den Call-Ton braucht Tell `pw-record` mit `--raw` oder `parec` (Paket `pulseaudio-utils`); fehlt er oder gibt es kein Ausgabegerät, schreibt Tell nur das Mikrofon mit und sagt das. Endet `tell ui`, endet auch die Aufnahme. Solange ein Meeting läuft, lädt die Oberfläche ihre eigene Spracherkennung (mit Parakeet rund 1,1 GB zusätzlich).
-- **Noch nicht da:** Clips. Die Oberfläche blendet sie aus, der Server meldet sie als nicht verfügbar und lehnt ihre Befehle ab. Mikrofon, Autostart und Updates stellst du mit `tell mic`, systemd und `tell update` ein.
+- **Videos und App-Shots:** siehe unten.
+- **Nur über die Befehlszeile:** Mikrofon, Autostart und Updates stellst du mit `tell mic`, systemd und `tell update` ein.
 
 Der Starter `tell.desktop` (Anwendungsmenü, Rechtsklick: „Diktat umschalten“) wird von `install.sh` nach `~/.local/share/applications/` gelegt und steckt im AppImage.
 
 **Diktat-Taste unter GNOME und KDE (Wayland):** `tell doctor` fragt das Portal `org.freedesktop.portal.GlobalShortcuts` wirklich ab (`gdbus`, sonst `busctl`) und sagt, ob es da ist. Tell bindet es noch nicht selbst an; in beiden Fällen legst du ein eigenes Tastenkürzel auf `tell dictate toggle` (GNOME: Einstellungen → Tastatur → Tastenkürzel anpassen → Eigene Kürzel; KDE: Systemeinstellungen → Tastenkürzel → Befehl hinzufügen).
+
+## Videos und App-Shots
+
+Im Reiter „Videos“ nimmst du Bildschirm, Fenster oder Bereich auf, als Video mit Mikrofon oder als Foto. Alles bleibt auf dem Rechner, bis du im Standardprofil einen Link teilst.
+
+| | Hyprland, sway | X11 |
+|---|---|---|
+| Foto | `grim` | `imagemagick`, `scrot` oder `ffmpeg` |
+| Video | `wf-recorder` und `ffmpeg` | `ffmpeg` |
+| Fenster | `hyprctl` oder `swaymsg` (dabei) | `xdotool` |
+| Bereich | `slurp` | `slop` |
+| Kopieren | `wl-clipboard` | `xclip` |
+
+- **GNOME und KDE unter Wayland:** geht noch nicht. Tell sagt das und nimmt nichts auf.
+- **Gesperrter Bildschirm:** Dann entsteht weder Foto noch Video. Meldet weder Hyprland noch `loginctl` eine Sperre, gilt der Bildschirm als offen.
+- **App-Shots, im Zweifel kein Foto:** Kennt Tell die App im Vordergrund nicht oder steht sie auf der Sperrliste (Passwortmanager, `pinentry`, polkit-Dialoge, `hyprlock`, `swaylock`), entsteht kein Bild, auch nicht von Bildschirm oder Bereich. Ein Fenster-Foto entfällt auch, wenn das Fenster beim Auslösen wechselt.
+- **Fenster-Videos:** Dieselbe Prüfung läuft einmal beim Start. Was später im Ausschnitt erscheint, prüft Tell nicht.
+- **Bildschirm- und Bereichs-Videos:** Die Sperrliste gilt hier nicht. Aufgenommen wird alles, was zu sehen ist.
+- **Passwortfelder** in anderen Apps erkennt Tell unter Linux nie.
+- **Nichts geht verloren:** Ton und Bild liegen schon während der Aufnahme auf der Platte. Nach einem Absturz endet das Mikrofon, und der nächste Start macht aus den Resten ein Video. Geht das nicht, bleibt der Ton in der Liste, bis du ihn verwirfst.
+- **Fenster und Bildschirm:** Ein Fenster-Video zeigt den Ausschnitt, an dem das Fenster beim Start lag. „Bildschirm“ ist unter X11 die ganze Fläche aller Monitore.
+- **Zuschnitt:** Der Export schneidet ohne neues Kodieren, darum kann er bis zu einer Sekunde früher anfangen. Die Datei landet in `exports` in deinen Tell-Daten.
+- **Noch nicht da:** Kamera, Obsidian-Look und die Video-Taste. Die Taste lässt sich einstellen, löst aber nichts aus.
 
 ## Geräte-Sync
 
@@ -85,7 +111,7 @@ tell mcp-config           # MCP-Block für Claude Code / Cursor / Antigravity, T
 tell mcp-config --json    # maschinenlesbarer MCP-Block und CLI-Übersicht
 ```
 
-Den ausgegebenen Block in die Konfiguration des gewünschten Agents übernehmen. Der Agent startet dann `tell mcp` als lokalen stdio-Server. Tell ändert die Agent-Konfiguration nicht selbst und öffnet weder Ports noch Netzverbindungen. MCP bietet Status, Systemprüfung, Wörterbuch (lesen und ändern) und Textbausteine (keine, die nach Passwort oder Schlüssel aussehen). Diktate liest ein Agent nur, wenn du sie in `tell ui` freigibst, Meetings nur einzeln freigegebene, Aufnahmen nie. „Agent-Zugriff sperren“ schließt alles sofort. Alternativ verbindet `tell ui` Claude Code, Codex und Cursor per Klick. Nur vertrauenswürdige Clients verbinden: Der Client entscheidet selbst, ob er die Ergebnisse an sein Modell weiterleitet. Die vollständige CLI bleibt separat verfügbar, mit `--help` und `--json`.
+Den ausgegebenen Block in die Konfiguration des gewünschten Agents übernehmen. Der Agent startet dann `tell mcp` als lokalen stdio-Server. Tell ändert die Agent-Konfiguration nicht selbst und öffnet weder Ports noch Netzverbindungen. Die 18 Werkzeuge decken Status, Systemprüfung, Wörterbuch (lesen und ändern), Textbausteine (keine, die nach Passwort oder Schlüssel aussehen), Meetings (lesen, suchen, Marker setzen) und Diktate ab; `tell_list_clips` nennt nur Videos und App-Shots im Standardprofil, nie versiegelte oder solche mit geschützten Namen in Titel, Fenster, Notiz oder Transkript. Diktate liest ein Agent nur, wenn du sie in `tell ui` freigibst, Meetings nur einzeln freigegebene, Aufnahmen nie. „Agent-Zugriff sperren“ schließt alles sofort. Alternativ verbindet `tell ui` Claude Code, Codex und Cursor per Klick. Nur vertrauenswürdige Clients verbinden: Der Client entscheidet selbst, ob er die Ergebnisse an sein Modell weiterleitet. Die vollständige CLI bleibt separat verfügbar, mit `--help` und `--json`.
 
 ## Bauen und prüfen
 

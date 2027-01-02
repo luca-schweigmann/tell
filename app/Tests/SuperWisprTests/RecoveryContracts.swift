@@ -44,7 +44,7 @@ enum RecoveryContracts {
         plain.incognito = true
         let normal = await control.pipeline(local: fails).run(samples: samples, plain)
         report("Wave 1 · Erneut umwandeln im Privatmodus löscht die gerettete WAV nie (normales Inkognito-Diktat schon)",
-               kept.audioKept && out.recordingKept && out.hudMessage == "Aufnahme gesichert, im Menü erneut umwandeln"
+               kept.audioKept && out.recordingKept && out.hudMessage == "Nicht verstanden. Aufnahme gesichert."
                && !control.audioKept && !normal.recordingKept,
                "behalten \(kept.audioKept) hud „\(out.hudMessage ?? "-")“, Inkognito gelöscht \(!control.audioKept)")
 

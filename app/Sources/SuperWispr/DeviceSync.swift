@@ -252,14 +252,14 @@ final class DeviceSync: ObservableObject {
         } catch SyncKey.Failure.invalidURI {
             return .invalidLink
         } catch {
-            return .failed(error.localizedDescription)
+            return .failed(Self.failureMessage(error))
         }
     }
 
     private func enable(key: SyncKey, relay: URL?) async -> EnableError? {
         guard !deviceOnly else { return .failed("Nur auf diesem Gerät") }
         guard !isEnabled else { return nil }
-        do { try store.enable(key: key) } catch { return .failed(error.localizedDescription) }
+        do { try store.enable(key: key) } catch { return .failed(Self.failureMessage(error)) }
         refreshPairing()
         if let relay { setRelay(relay) }
         phase = .idle
@@ -613,7 +613,7 @@ final class DeviceSync: ObservableObject {
                                      meetings: meetings.meetings)
             staged = try store.stage(local: local, includesMeetings: true)
         } catch {
-            phase = .failed(error.localizedDescription)
+            phase = .failed(Self.failureMessage(error))
             return nil
         }
 
@@ -712,7 +712,7 @@ final class DeviceSync: ObservableObject {
             if hasUnwipedOldVault, !retryingVaultWipes { _ = await runPendingVaultWipes() }
             return out
         } catch {
-            phase = .failed(error.localizedDescription)
+            phase = .failed(Self.failureMessage(error))
             if hasUnwipedOldVault, !retryingVaultWipes { _ = await runPendingVaultWipes() }
             return nil
         }

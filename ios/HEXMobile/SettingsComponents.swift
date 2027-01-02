@@ -120,7 +120,7 @@ struct SettingsToggleRow: View {
         Toggle(isOn: $isOn) {
             SettingsRowLabel(title: title, detail: detail)
         }
-        .tint(HexTheme.success)
+        .tint(nil)
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
         .frame(minHeight: minHeight)
@@ -452,21 +452,12 @@ enum SettingsSnapshotFixture {
         let args = ProcessInfo.processInfo.arguments
         guard let idx = args.firstIndex(of: "--snap-state"), idx + 1 < args.count else { return nil }
         let value = args[idx + 1]
-        return value.hasPrefix("settings-") || value.hasPrefix("setup-sheet") || value.hasPrefix("model-card-") ? value : nil
+        return value.hasPrefix("settings-") || value.hasPrefix("setup-sheet") ? value : nil
     }()
-
-    /// `settings-dictation-model-*` and `model-card-*` (Home's model card is gone): Erweitert at
-    /// Spracherkennung, where the speech recognition and its download show. Only
-    /// `settings-dictation-model-multilingual-downloading` stays on the Verlauf, with its banner.
-    static var startsAtSpeechRecognition: Bool {
-        guard let scene, scene != "settings-dictation-model-multilingual-downloading" else { return false }
-        return scene.hasPrefix("settings-dictation-model-") || scene.hasPrefix("model-card-")
-    }
 
     /// The settings path a scene opens, or nil when it leaves the settings closed.
     static var initialPath: [TellSettingsDestination]? {
-        if startsAtSpeechRecognition { return [.advanced(atTranslation: false)] }
-        return path(for: scene)
+        path(for: scene)
     }
 
     /// `settings-home` and `settings-start` both open the settings' first page.
@@ -518,19 +509,10 @@ enum SettingsSnapshotFixture {
         #endif
         let keyboard = FullKeyboardSettings()
         keyboard.isEnabled = true
-        // `--hex-key left` renders the page with the Hex key on the left.
-        let args = ProcessInfo.processInfo.arguments
-        keyboard.hexKeyOnLeft = args.firstIndex(of: FullKeyboardSettings.hexKeyLaunchArgument)
-            .flatMap { $0 + 1 < args.count ? args[$0 + 1] : nil } == "left"
+        keyboard.hexKeyOnLeft = false
         keyboard.numberRow = changed
         keyboard.autocorrect = true
         keyboard.germanSpatialAutocorrect = true
-        keyboard.commaPeriodKeys = false
-        keyboard.quickAccents = false
-        keyboard.emojiShortcodes = false
-        keyboard.emojiLettersUnderEmojiKey = false
-        keyboard.keyboardThemesEnabled = false
-        keyboard.keyboardTheme = .automatic
         keyboard.suggestSwearWords = changed
         keyboard.haptics = true
         let emojiUsage = EmojiUsageStore()
@@ -542,19 +524,15 @@ enum SettingsSnapshotFixture {
         LanguageSettings().setLetterLayout(.qwerty, for: .english)
         LanguageSettings().currentKeyboardLanguage = nil
         LanguageSettings().dictationFollowsKeyboard = changed
-        AppleIntelligenceCleanupSettings().isEnabled = false
         CustomVocabularySettings().terms = []
         DictationTranslationSettings().isEnabled = changed
         LiveDictationSettings().showsPreview = changed
-        LiveDictationSettings().typesIntoField = false
         DictationTranslationSettings().targetLanguage = "en"
         TypingJournalSettings().isEnabled = true
-        TypingJournalSettings().learnsPerLanguage = false
+        if changed {
+            TypingJournal.sharedIfEnabled()?.record(.picked, typed: "teh", final: "the")
+        }
         TypingLogSettings().isEnabled = false
-        HinglishSettings().isEnabled = false
-        GreeklishSettings().isEnabled = false
-        TwoLanguageDictationSettings().isEnabled = false
-        AdaptiveTouchSettings().isEnabled = false
         // Settings scenes skip preparing a model, so this only draws the choice.
         MultilingualParakeetSettings().isEnabled = false
     }

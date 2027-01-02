@@ -77,6 +77,8 @@ nonisolated final class TellAudioSpool: @unchecked Sendable {
         var includedPreRollSeconds: Int
         var segments: [SegmentRecord]
         var needsTranscription: Bool
+        /// Only new recordings with a retention notice have a date. Restart the clock at durable completion.
+        var audioRetentionStart: Date?
         /// Build 21: what a crash must not lose, written as it changes.
         var title: String?
         var attendees: [Attendee]?

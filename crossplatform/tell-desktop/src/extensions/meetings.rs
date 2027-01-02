@@ -4,7 +4,7 @@ use crate::calls::{CallDetector, CallHint, DetectedCall, HintNotice, HintStart};
 use crate::mcp::McpAccess;
 use crate::meeting_synthesis::{EvidenceKind, EvidenceRef, MeetingSynthesis};
 use crate::meetings::{
-    consent_notice, is_room, merge_warnings, paragraphs, speaker_code, ConsentChannel, LiveShared, LiveView, Meeting, MeetingPrivacy, MeetingSegment, MeetingSession, MeetingStore,
+    consent_notice, is_room, call_only, merge_warnings, paragraphs, pauses, speaker_code, ConsentChannel, LiveShared, LiveView, Meeting, MeetingMarker, MeetingPrivacy, MeetingSegment, MeetingSession, MeetingStore,
     RecordingConsent, RecordingMode,
 };
 use crate::server::{Extension, RpcError, RpcResult};
@@ -103,13 +103,14 @@ pub fn synthesis_json(s: &MeetingSynthesis) -> Value {
 
 fn meeting_detail_json(m: &Meeting, shared_with_mcp: bool) -> Value {
     let room = is_room(&m.segments);
+    let imported = m.metadata.external_source_id.is_some();
     let segments: Vec<Value> = m
         .segments
         .iter()
         .map(|s| {
             json!({
                 "ts": s.ts_sec,
-                "speaker": speaker_code(s.speaker, room),
+                "speaker": if imported { m.speaker_of(s) } else { speaker_code(s.speaker, room) },
                 "text": s.text,
             })
         })
@@ -117,12 +118,7 @@ fn meeting_detail_json(m: &Meeting, shared_with_mcp: bool) -> Value {
     let markers: Vec<Value> = m
         .markers
         .iter()
-        .map(|x| {
-            json!({
-                "ts": x.ts_sec,
-                "text": x.text,
-            })
-        })
+        .map(marker_json)
         .collect();
     let notes: Vec<Value> = m
         .notes
@@ -141,6 +137,7 @@ fn meeting_detail_json(m: &Meeting, shared_with_mcp: bool) -> Value {
         "title": m.title,
         "startedAt": m.started,
         "durationSec": m.duration_sec,
+        "endSec": m.end_sec(),
         "privacy": if m.exportable() { "standard" } else { "local" },
         "segmentCount": m.segments.len(),
         "summary": "",
@@ -152,8 +149,41 @@ fn meeting_detail_json(m: &Meeting, shared_with_mcp: bool) -> Value {
         "markers": markers,
         "notes": notes,
         "synthesis": m.synthesis.as_ref().map(synthesis_json),
+        "agentNotes": agent_notes_json(m),
         "sharedWithMcp": shared_with_mcp,
     })
+}
+
+/// Notizen verbundener Agenten, getrennt von den eigenen. Ein Beleg nennt die Stelle im Transkript; zeigt er ins Leere (das
+/// Transkript kam neu vom anderen Gerät), zählt `missingEvidence` ihn, statt eine falsche Stelle zu öffnen.
+fn agent_notes_json(m: &Meeting) -> Vec<Value> {
+    let segment = |id: &str| {
+        m.segments
+            .iter()
+            .enumerate()
+            .find(|(i, s)| s.segment_id.as_deref().map_or_else(|| format!("s{:03}", i + 1) == id, |known| known == id))
+    };
+    m.metadata
+        .agent_notes
+        .iter()
+        .map(|n| {
+            let evidence: Vec<Value> = n
+                .segment_refs
+                .iter()
+                .filter_map(|id| segment(id).map(|(i, s)| (id, i, s)))
+                .map(|(id, i, s)| json!({"segmentId": id, "segmentIndex": i, "tsSec": s.ts_sec, "speaker": m.speaker_of(s), "quote": s.text}))
+                .collect();
+            json!({
+                "id": n.id,
+                "agentId": n.agent_id,
+                "title": n.title,
+                "markdown": n.markdown,
+                "updatedAt": n.updated_at,
+                "missingEvidence": n.segment_refs.len() - evidence.len(),
+                "evidence": evidence,
+            })
+        })
+        .collect()
 }
 
 
@@ -167,6 +197,13 @@ pub trait ActiveMeetingHandle: Send {
     /// Notizzeile im laufenden Meeting. Die Sitzung speichert sie selbst (`MeetingSession::write_note`); leere `note_id` = neu.
     fn write_note(&mut self, _note_id: &str, _text: &str, _anchor_sec: f64) -> Result<(), String> {
         Err("Notizen sind in diesem Meeting nicht verfügbar.".into())
+    }
+    /// Mikrofon und Systemton schließen, das Meeting bleibt offen. Erst `Ok`, wenn beide wirklich zu sind.
+    fn pause(&mut self) -> Result<(), String> {
+        Err("Pausieren ist in diesem Meeting nicht verfügbar.".into())
+    }
+    fn resume(&mut self) -> Result<(), String> {
+        Err("Fortsetzen ist in diesem Meeting nicht verfügbar.".into())
     }
     fn stop(self: Box<Self>) -> Result<(Meeting, Option<String>), String>;
 }
@@ -207,7 +244,7 @@ impl Deref for MeetingsExtension {
     }
 }
 
-/// Startwunsch nach § 201 StGB: Modus, Speicherort und Einwilligung sind immer ausdrücklich gewählt.
+/// Startwunsch nach § 201 StGB: Modus und Einwilligung sind immer ausdrücklich gewählt.
 struct StartRequest {
     privacy: MeetingPrivacy,
     mode: RecordingMode,
@@ -215,12 +252,13 @@ struct StartRequest {
     consent: ConsentChannel,
 }
 
-fn parse_privacy(value: &Value) -> Result<MeetingPrivacy, RpcError> {
-    match value.as_str() {
-        Some("local") => Ok(MeetingPrivacy::Local),
-        Some("standard") => Ok(MeetingPrivacy::Standard),
-        Some(_) => Err(RpcError::bad("Ungültiger Speicherort")),
-        None => Err(RpcError::bad("Bitte wähle, wo das Meeting gespeichert wird.")),
+/// Ohne Angabe gilt der gespeicherte Standard: die Oberfläche lässt den Speicherort weg, solange niemand ihn gewählt hat.
+fn parse_privacy(value: &Value, home: &Path) -> Result<MeetingPrivacy, RpcError> {
+    match value {
+        Value::Null => Ok(default_privacy(home)),
+        Value::String(s) if s == "local" => Ok(MeetingPrivacy::Local),
+        Value::String(s) if s == "standard" => Ok(MeetingPrivacy::Standard),
+        _ => Err(RpcError::bad("Ungültiger Speicherort")),
     }
 }
 
@@ -232,9 +270,9 @@ fn parse_mode(value: &Value) -> Result<RecordingMode, RpcError> {
 }
 
 impl StartRequest {
-    fn parse(body: &Value) -> Result<Self, RpcError> {
+    fn parse(body: &Value, home: &Path) -> Result<Self, RpcError> {
         let mode = parse_mode(&body["mode"])?;
-        let privacy = parse_privacy(&body["privacy"])?;
+        let privacy = parse_privacy(&body["privacy"], home)?;
         if body["consent"]["confirmed"] != Value::Bool(true) {
             return Err(RpcError::bad(
                 "Ohne Einverständnis aller im Gespräch startet Tell nicht (§ 201 StGB). Bitte erst fragen und bestätigen.",
@@ -359,7 +397,7 @@ impl MeetingsState {
     }
 
     fn shared_with_mcp(&self, id: &str) -> bool {
-        McpAccess::load(&self.home).shared_meetings.iter().any(|m| m == id)
+        tell_core::connections::Connections::new(&self.home).is_shared(id)
     }
 
     fn detail(&self, m: &Meeting) -> Value {
@@ -446,17 +484,20 @@ impl MeetingsState {
         out["mode"] = json!(v.mode.as_str());
         out["modeLabel"] = json!(v.mode.label());
         out["segments"] = v.segments.iter().map(|s| live_segment_json(s, room)).collect();
-        out["paragraphs"] = paragraphs(&v.segments)
+        out["paragraphs"] = paragraphs(&v.segments, &pauses(&v.markers))
             .iter()
             .map(|p| json!({"ts": p.ts_sec, "end": p.end_sec, "speaker": speaker_code(p.speaker, room), "text": p.text}))
             .collect();
-        out["markers"] = v.markers.iter().map(|m| json!({"ts": m.ts_sec, "text": m.text})).collect();
+        out["markers"] = v.markers.iter().map(marker_json).collect();
+        out["paused"] = json!(v.paused);
         out["elapsedSec"] = json!(v.elapsed_sec);
         out["savedThroughSec"] = json!(v.saved_through_sec);
         out["backlogSec"] = json!(v.backlog_sec);
         out["status"] = json!(v.status(handle.started()));
         out["tracks"] = json!({"mic": track(&v.tracks[0]), "system": track(&v.tracks[1])});
-        out["warning"] = json!(merge_warnings(warning, Some(v)));
+        let warning = merge_warnings(warning, Some(v));
+        out["warningCalm"] = json!(warning.as_deref().is_some_and(call_only));
+        out["warning"] = json!(warning);
         out
     }
 
@@ -508,6 +549,11 @@ impl MeetingsState {
     }
 }
 
+/// `kind` haben nur Pausen: `trackStopped` („Pausiert“) und `trackStarted` („Fortgesetzt“), Namen wie auf dem Mac.
+fn marker_json(m: &MeetingMarker) -> Value {
+    json!({"ts": m.ts_sec, "text": m.text, "kind": m.kind})
+}
+
 fn live_segment_json(s: &MeetingSegment, room: bool) -> Value {
     json!({"ts": s.ts_sec, "end": s.end_sec, "speaker": speaker_code(s.speaker, room), "text": s.text})
 }
@@ -532,7 +578,7 @@ impl MeetingsState {
         let transition = (method != "GET").then(|| self.finalizing.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
         if let Some(id) = transition.as_deref().and_then(Option::as_deref) {
             let target = path.strip_prefix("/api/meetings/").and_then(|tail| tail.split('/').next());
-            if matches!(target, Some("start" | "stop")) || target == Some(id) {
+            if matches!(target, Some("start" | "pause" | "resume" | "stop")) || target == Some(id) {
                 return Err(RpcError(409, "Meeting wird noch verarbeitet.".into()));
             }
         }
@@ -562,11 +608,18 @@ impl MeetingsState {
                 let detected_call = if active.is_some() { None } else { detected_call };
                 Ok(json!({ "ok": true, "active": active, "items": items, "detectedCall": detected_call }))
             }
-            ("POST", "/api/meetings/start") => self.start_meeting(StartRequest::parse(body)?),
+            ("POST", "/api/meetings/start") => self.start_meeting(StartRequest::parse(body, &self.home)?),
             ("POST", "/api/meetings/notice") => {
                 let mode = parse_mode(&body["mode"])?;
-                let privacy = parse_privacy(&body["privacy"])?;
+                let privacy = parse_privacy(&body["privacy"], &self.home)?;
                 Ok(json!({ "ok": true, "text": consent_notice(mode, privacy) }))
+            }
+            ("POST", "/api/meetings/pause" | "/api/meetings/resume") => {
+                let mut guard = self.active.lock().unwrap_or_else(PoisonError::into_inner);
+                let active = guard.as_mut().ok_or_else(|| RpcError(409, "Kein Meeting aktiv.".into()))?;
+                if path.ends_with("/pause") { active.pause() } else { active.resume() }.map_err(RpcError::failed)?;
+                let live = self.live.lock().unwrap_or_else(PoisonError::into_inner).as_ref().map(|l| l.view());
+                Ok(json!({ "ok": true, "active": Self::active_json(active.as_ref(), live.as_ref()) }))
             }
             ("POST", "/api/meetings/stop") => {
                 let handle = self
@@ -724,7 +777,7 @@ impl MeetingsState {
                                 return Err(RpcError(404, "Meeting nicht gefunden.".into()));
                             }
                             // Eine Agent-Freigabe auf ein gelöschtes Meeting hat keinen Sinn mehr
-                            if self.shared_with_mcp(tail) {
+                            if McpAccess::load(&self.home).shared_meetings.iter().any(|m| m == tail) {
                                 let _ = McpAccess::revoke_meeting(&self.home, tail);
                             }
                             return Ok(json!({ "ok": true }));

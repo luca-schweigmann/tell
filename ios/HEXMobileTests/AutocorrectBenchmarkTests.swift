@@ -38,13 +38,15 @@ final class AutocorrectBenchmarkTests: XCTestCase {
         }
     }
 
-    private func makeRig(width: CGFloat = 402, language: KeyboardLanguage = .english) throws -> (
+    private typealias Rig = (
         target: FixtureTextTarget,
         engine: FullKeyboardEngine,
         defaults: UserDefaults,
         suiteName: String,
         advanceClock: (TimeInterval) -> Void
-    ) {
+    )
+
+    private func makeRig(width: CGFloat = 402, language: KeyboardLanguage = .english) throws -> Rig {
         let suiteName = "AutocorrectBench-\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
         let target = FixtureTextTarget()
@@ -492,5 +494,236 @@ final class AutocorrectBenchmarkTests: XCTestCase {
         XCTAssertEqual(retypeHits, retypeTotal, "backspace-erased and retyped words must never re-correct")
         XCTAssertEqual(cleanFalsePositives, 0, "clean valid words and URLs/emails must have 0 false positives")
         XCTAssertLessThan(p95Ms, 15.0)
+    }
+}
+
+extension AutocorrectBenchmarkTests {
+    func testGermanTypingBenchmark() throws {
+        let rig = try makeRig(language: .german)
+        defer { rig.defaults.removePersistentDomain(forName: rig.suiteName) }
+        let engine = rig.engine, target = rig.target
+        let model = try XCTUnwrap(engine.letterOdds)
+        XCTAssertEqual(model.language, "de")
+        let settings = TypingJournalSettings(defaults: rig.defaults)
+        engine.journal = TypingJournal(directory: nil, settings: settings)
+        var times: [Double] = []
+        var slow: [String] = []
+
+        func reset(_ context: String) {
+            while target.hasText { target.deleteBackward() }
+            target.insertText(context)
+            rig.advanceClock(1)
+            engine.textDidChange()
+        }
+
+        func type(_ text: String, offset: CGFloat = 0) throws {
+            for (i, ch) in text.enumerated() {
+                let key = try XCTUnwrap(engine.layout.key(ch == " " ? .space : .character(String(ch))))
+                let point = CGPoint(x: key.frame.midX + (i.isMultiple(of: 2) ? offset : -offset),
+                                    y: key.frame.midY + offset / 2)
+                let start = CACurrentMediaTime()
+                engine.touchBegan(id: 1, at: point)
+                engine.touchEnded(id: 1, at: point)
+                let milliseconds = (CACurrentMediaTime() - start) * 1_000
+                times.append(milliseconds)
+                if milliseconds > 2 { slow.append(String(text.prefix(i + 1))) }
+                rig.advanceClock(0.12)
+            }
+        }
+
+        let clean = """
+        haus auto zeit leben frage essen reise arbeit morgen bescheid
+        sperrbildschirm schichtplanung tastatureinstellungen bahnsteig wochenende arbeitszeit abendessen haustür regenschirm kindergärten
+        checken irgendwie halt krass mega eigenen geklappt genau ziemlich gerade
+        schreibst arbeiten gelaufen gesehen meinen deine unserer unterwegs gemacht wirklich
+        deployen meeting branch nice tldr check commit feature review update
+        team sprint chat code link app push ticket mail test
+        """.split(whereSeparator: \.isWhitespace).map(String.init)
+        XCTAssertEqual(clean.count, 60)
+        let dictionary = SystemTextChecker(language: "de_DE")
+        let titleOnly = clean.filter { !dictionary.isWordValid($0) && dictionary.isWordValid($0.capitalized) }
+        print("DE-EVAL title-only \(titleOnly), outside-model \(clean.filter { model.index(of: $0) == nil }.count)")
+        for offset: CGFloat in [0, 6] {
+            var changed: [String] = []
+            for word in clean {
+                reset("heute ")
+                try type(word + " ", offset: offset)
+                let expected = "heute " + word + " "
+                if target.text.lowercased() != expected { changed.append("\(word) → \(target.text)") }
+            }
+            print("DE-EVAL offset \(offset) changed \(changed.count)/\(clean.count) \(changed)")
+            XCTAssertEqual(changed, [])
+        }
+        let spatial = engine.autocorrect.decoder
+        engine.autocorrect.decoder = nil
+        let dictionaryChanges = clean.filter { word in
+            guard let fix = engine.autocorrect.replacementOnSpace(beforeInput: "heute " + word, field: .text,
+                                                                  autocorrectionType: .default) else { return false }
+            return fix.replacement.lowercased() != word
+        }
+        print("DE-EVAL dictionary changed \(dictionaryChanges.count)/\(clean.count) \(dictionaryChanges)")
+        XCTAssertTrue(dictionaryChanges.isEmpty)
+        engine.autocorrect.decoder = spatial
+        let mixed = ["meeting", "branch", "nice", "commit", "feature", "review", "update", "check"]
+        let offered = mixed.filter { word in
+            let prefix = "unser " + word.dropLast()
+            return engine.autocorrect.suggestions(beforeInput: prefix, field: .text, autocorrectionType: .default,
+                                                   predictionModel: model).contains { $0.replacement.lowercased() == word }
+        }
+        print("DE-EVAL completions \(offered.count)/\(mixed.count) \(offered)")
+        XCTAssertGreaterThanOrEqual(offered.count, 7)
+        let fixes = [("ihr seit", "hier", "seid"), ("schon seid", "jahren", "seit"),
+                     ("ich hoffe das", "wir", "dass"), ("ich nehme dass", "buch", "das"),
+                     ("ich sehe denn", "mann", "den"), ("es ist den", "auch", "denn"),
+                     ("und wen", "ich", "wenn"), ("für wenn", "ist", "wen"),
+                     ("immer wider", "und", "wieder"), ("ganz wieder", "erwarten", "wider")]
+        let hits = fixes.filter { before, next, expected in
+            guard let word = before.split(separator: " ").last.map(String.init) else { return false }
+            return engine.autocorrect.revision(of: word, before: before, next: next, field: .text,
+                                                autocorrectionType: .default) == expected
+        }
+        print("DE-EVAL context \(hits.count)/\(fixes.count) \(hits)")
+        XCTAssertGreaterThanOrEqual(hits.count, 7)
+        let phrases = [("unser", "meeting"), ("mein", "team"), ("heute", "abend"), ("bitte", "schicken")]
+        for _ in 0..<3 {
+            for (first, second) in phrases {
+                reset("")
+                try type(first + " " + second + " ")
+            }
+        }
+        var top = 0
+        for (first, second) in phrases {
+            reset(first + " ")
+            if engine.suggestions.first?.replacement.lowercased() == second { top += 1 }
+        }
+        print("DE-EVAL top1 \(top)/\(phrases.count)")
+        XCTAssertEqual(top, phrases.count)
+        let typos = [("tastatru", "tastatur"), ("shcicht", "schicht"), ("meteing", "meeting")]
+        for (typed, meant) in typos {
+            for _ in 0..<2 { engine.journal?.record(.retyped, typed: typed, final: meant, language: "de") }
+        }
+        engine.autocorrect.applyLearning(try XCTUnwrap(engine.journal).typingLearning)
+        let corrected = typos.filter { typed, meant in
+            engine.autocorrect.replacementOnSpace(beforeInput: typed, field: .text,
+                                                  autocorrectionType: .default)?.replacement.lowercased() == meant
+        }
+        XCTAssertEqual(corrected.count, typos.count)
+        print("DE-EVAL over 2 ms \(slow.count), max \(times.max() ?? 0) \(slow.prefix(12))")
+        let mean = times.reduce(0, +) / Double(times.count)
+        print("DE-EVAL typos \(corrected.count)/\(typos.count), keys \(times.count), mean \(mean), p95 \(Self.percentile(times.sorted(), 0.95)) ms")
+    }
+}
+
+extension AutocorrectBenchmarkTests {
+    /// Center taps on the German layout. The synthetic fixture fixes the exact samples
+    /// (seed 293) so that model, dictionary and decoder changes see identical errors.
+    private struct GermanCorpus: Decodable {
+        let transpositions, omissions, duplicates, neighbors, spaces: [[String]]
+        let words, sentences: [String]
+    }
+
+    private func typeGerman(_ word: String, after context: String, in rig: Rig) throws -> String {
+        while rig.target.hasText { rig.target.deleteBackward() }
+        if !context.isEmpty { rig.target.insertText(context) }
+        rig.advanceClock(1)
+        rig.engine.textDidChange()
+        for ch in word + " " {
+            let key = try XCTUnwrap(rig.engine.layout.key(ch == " " ? .space : .character(String(ch))))
+            let point = CGPoint(x: key.frame.midX, y: key.frame.midY)
+            rig.engine.touchBegan(id: 1, at: point)
+            rig.engine.touchEnded(id: 1, at: point)
+            rig.advanceClock(0.12)
+        }
+        XCTAssertTrue(rig.target.text.hasPrefix(context))
+        return rig.target.text.dropFirst(context.count).trimmingCharacters(in: .whitespaces).lowercased()
+    }
+
+    func testGermanTypoAndCleanPrecision() throws {
+        let url = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "german-typing", withExtension: "json"))
+        let corpus = try JSONDecoder().decode(GermanCorpus.self, from: Data(contentsOf: url))
+        func score(_ cases: [[String]]) throws -> Int {
+            let rig = try makeRig(language: .german)
+            defer { rig.defaults.removePersistentDomain(forName: rig.suiteName) }
+            XCTAssertEqual(cases.count, 300)
+            var hits = 0
+            for row in cases {
+                guard row.count == 3 else {
+                    XCTFail("Expected context, typed, intended")
+                    return 0
+                }
+                if try typeGerman(row[1], after: row[0], in: rig) == row[2] { hits += 1 }
+            }
+            return hits
+        }
+        let edits = try [corpus.transpositions, corpus.omissions, corpus.duplicates, corpus.neighbors].map(score)
+        let spaces = try score(corpus.spaces)
+        print("DE-EVAL edits \(edits), spaces \(spaces), total \(edits.reduce(0, +) + spaces)/1500")
+        XCTAssertGreaterThanOrEqual(edits.reduce(0, +), 970)
+        XCTAssertGreaterThanOrEqual(spaces, 222)
+
+        XCTAssertEqual(corpus.words.count, 150)
+        XCTAssertEqual(corpus.sentences.count, 211)
+        for (context, inputs) in [("ich sah ", corpus.words), ("", corpus.sentences)] {
+            let rig = try makeRig(language: .german)
+            defer { rig.defaults.removePersistentDomain(forName: rig.suiteName) }
+            for input in inputs {
+                XCTAssertEqual(try typeGerman(input, after: context, in: rig), input)
+            }
+        }
+    }
+
+    func testGermanSlipsDoNotBecomePersonalPredictions() throws {
+        let rig = try makeRig(language: .german)
+        defer { rig.defaults.removePersistentDomain(forName: rig.suiteName) }
+        rig.engine.journal = TypingJournal(directory: nil, settings: TypingJournalSettings(defaults: rig.defaults))
+        for (typed, expected) in [("vieleicht", "vielleicht"), ("warscheinlich", "wahrscheinlich"),
+                                  ("villeicht", "vielleicht"), ("undauch", "und auch"), ("wennich", "wenn ich"),
+                                  ("immernoch", "immer noch"), ("keineahnung", "keine ahnung"),
+                                  ("gesehenn", "gesehen"), ("hats", "hast"), ("hire", "hier")] {
+            XCTAssertEqual(try typeGerman(typed, after: "", in: rig), expected, typed)
+            XCTAssertEqual(rig.engine.autocorrect.learnedWords.usage.frequency(typed), 0, typed)
+        }
+        for _ in 0..<2 {
+            XCTAssertEqual(try typeGerman("das war warscheinlich", after: "", in: rig), "das war wahrscheinlich")
+        }
+        XCTAssertNil(rig.engine.autocorrect.learnedWords.usage.followers(after: "war")["warscheinlich"])
+        _ = try typeGerman("ich will", after: "", in: rig)
+        XCTAssertFalse(rig.engine.suggestions.contains { $0.replacement.lowercased() == "be" })
+        _ = try typeGerman("will", after: "i ", in: rig)
+        XCTAssertTrue(rig.engine.suggestions.contains { $0.replacement.lowercased() == "be" })
+        XCTAssertEqual(try typeGerman("hire", after: "we ", in: rig), "hire")
+        XCTAssertEqual(try typeGerman("hats", after: "many ", in: rig), "hats")
+
+        let partner = AutocorrectEngineTests.StubChecker()
+        partner.valid = ["hire", "hats", "we", "many"]
+        rig.engine.autocorrect.setPartner(.english, available: ["de_DE", "en_US"], checker: partner)
+        XCTAssertNotNil(rig.engine.autocorrect.workingPartner)
+        XCTAssertEqual(try typeGerman("hire", after: "bin ", in: rig), "hier")
+        XCTAssertEqual(try typeGerman("hats", after: "du ", in: rig), "hast")
+        XCTAssertEqual(try typeGerman("hire", after: "we ", in: rig), "hire")
+    }
+
+    func testGermanRevertWithLearningDisabledOrIncognito() throws {
+        for incognito in [true, false] {
+            let rig = try makeRig(language: .german)
+            defer { rig.defaults.removePersistentDomain(forName: rig.suiteName) }
+            let settings = TypingJournalSettings(defaults: rig.defaults)
+            settings.isEnabled = incognito
+            settings.incognito = incognito
+            rig.engine.journal = TypingJournal(directory: nil, settings: settings)
+            for (typed, fixed) in [("nihct", "nicht"), ("fuer", "für")] {
+                XCTAssertEqual(try typeGerman(typed, after: "das ist ", in: rig), fixed)
+                rig.advanceClock(1)
+                rig.engine.deleteBackward()
+                rig.engine.revertCorrection()
+                XCTAssertEqual(rig.target.text, "das ist " + typed)
+                let space = try XCTUnwrap(rig.engine.layout.key(.space))
+                let center = CGPoint(x: space.frame.midX, y: space.frame.midY)
+                rig.engine.touchBegan(id: 1, at: center)
+                rig.engine.touchEnded(id: 1, at: center)
+                XCTAssertEqual(rig.target.text, "das ist " + typed + " ")
+            }
+            XCTAssertTrue(rig.defaults.dictionaryRepresentation().keys.filter(LearnedWordsStore.isScopedKey).isEmpty)
+        }
     }
 }

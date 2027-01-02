@@ -147,6 +147,7 @@ fn mbt_recorder_spool_recovery_and_delivery_state_machine() {
         dictations: true,
         protected_apps: vec!["KeePassXC".into(), "/usr/bin/keepassxc".into(), "Bank.exe".into()],
         protected_labels: vec!["Kunde".into()],
+        ..Access::default()
     };
     let apps = [
         (Some("KeePassXC"), Some("C:/Program Files/KeePassXC/KeePassXC.exe")),
@@ -709,4 +710,63 @@ fn pbt_wtype_secret_clipboard_never_pastes_or_reads_secret() {
     }
     // `RunOptions`/`CmdOutput` nur zur Compile-Absicherung der öffentlichen Test-Werkzeuge
     let _ = RunOptions::default();
+}
+
+// fängt: Abbruch, der nach einem Neustart doch noch eingefügt würde, und Aufnahmen, die nach einem Absturz mit falscher Rate zurückkommen
+#[test]
+fn mbt_aborted_and_damaged_recordings_keep_voice_and_rate_and_never_come_back_on_their_own() {
+    const BASE_SEED: u64 = 0x7E11_2027_0102_0001;
+    for seq in 0..40u64 {
+        let seed = BASE_SEED.wrapping_add(seq.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let mut rng = Rng::new(seed);
+        let dir = tempfile::tempdir().unwrap();
+        // Ton → (Rate, kommt von selbst wieder)
+        let mut model: BTreeMap<Vec<i16>, (u32, bool)> = BTreeMap::new();
+        for step in 0..4 + rng.below(6) {
+            let ctx = format!("Seed 0x{seed:016x} Schritt {step}");
+            let store = RecordingStore::new(dir.path());
+            let rate = [16_000u32, 44_100, 48_000][rng.below(3)];
+            let samples: Vec<i16> = (0..rate as usize * 7 / 2 + rng.below(400)).map(|_| rng.i16()).collect();
+            let mut rec = store.start(rate).unwrap();
+            rec.write_block(&samples).unwrap();
+            let (part, id) = (rec.part_path().to_path_buf(), rec.id().to_string());
+            let returns = match rng.below(5) {
+                0 => rec.finish().map(|_| true).unwrap(),
+                1 => {
+                    drop(rec);
+                    true
+                }
+                2 => {
+                    // Absturz mitten im Schreiben des Kopfes: Kennung kaputt, Rate lesbar
+                    drop(rec);
+                    let mut bytes = fs::read(&part).unwrap();
+                    bytes[..4].fill(0);
+                    fs::write(&part, bytes).unwrap();
+                    true
+                }
+                blocked => {
+                    if blocked == 4 {
+                        fs::create_dir(dir.path().join(format!("{id}-aborted.wav.part"))).unwrap();
+                    }
+                    if rng.bool() {
+                        rec.mark_partial();
+                    }
+                    let _ = rec.abort();
+                    false
+                }
+            };
+            model.insert(samples, (rate, returns));
+
+            // Neustart nach jedem Schritt
+            let pending = RecordingStore::new(dir.path()).recover().unwrap();
+            assert_eq!(pending.len(), model.len(), "{ctx}: Aufnahme verloren oder verdoppelt");
+            for p in &pending {
+                let pcm = wav::read_pcm16(&p.wav).unwrap();
+                let (rate, returns) = *model.get(&pcm.samples).unwrap_or_else(|| panic!("{ctx}: Ton verändert in {}", p.id));
+                assert_eq!(pcm.sample_rate, rate, "{ctx}: falsche Abtastrate");
+                assert_eq!(p.auto_recover(), returns, "{ctx}: Abbruch käme von selbst zurück");
+                assert_eq!(p.deletable(), !returns, "{ctx}: löschbar");
+            }
+        }
+    }
 }

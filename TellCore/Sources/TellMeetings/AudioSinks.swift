@@ -75,7 +75,12 @@ public final class MemoryOnlyAudioBuffer: TrackSink, @unchecked Sendable {
     /// Ab dieser Abweichung zwischen gezählter und gemeldeter Zeit beginnt ein neuer Abschnitt (echte Lücke, kein Jitter)
     public static let breakThreshold = 0.5
 
-    public init(blockSeconds: Double = 25) { self.blockSeconds = blockSeconds }
+    private let capacity: Int
+
+    public init(blockSeconds: Double = 25, capacitySeconds: Double? = nil) {
+        self.blockSeconds = blockSeconds
+        capacity = Int(max(blockSeconds, capacitySeconds ?? 2 * blockSeconds) * Double(Self.rate))
+    }
 
     /// Meeting-Sekunde direkt hinter dem letzten gepufferten Sample
     private var endT: Double? {
@@ -91,18 +96,16 @@ public final class MemoryOnlyAudioBuffer: TrackSink, @unchecked Sendable {
         else if let e = endT, newRoute || t - e > Self.breakThreshold { breaks.append((samples.count, t)) }
         newRoute = false
         samples.append(contentsOf: s)
-        // Harte Obergrenze: nie mehr als zwei Blöcke im RAM, falls die Erkennung hängt (ältester Block verfällt)
-        let cap = Int(blockSeconds * Double(Self.rate)) * 2
-        if samples.count > cap {
-            let drop = samples.count - cap
+        if samples.count > capacity {
+            let drop = samples.count - capacity
             // Nur tatsächlich verdrängtes Audio melden, keine Ausfallzeit zwischen Geräten.
             var from = startT ?? t, index = 0
             for b in breaks.prefix(while: { $0.index < drop }) {
-                if b.index > index { evictions.append((from, from + Double(b.index - index) / Double(Self.rate))) }
+                if b.index > index { evict(from: from, count: b.index - index) }
                 from = b.t
                 index = b.index
             }
-            evictions.append((from, from + Double(drop - index) / Double(Self.rate)))
+            evict(from: from, count: drop - index)
             removeFront(drop)
         } else {
             syncFrameRMSTailLocked()
@@ -147,6 +150,15 @@ public final class MemoryOnlyAudioBuffer: TrackSink, @unchecked Sendable {
 
     /// Zeiträume, deren Audio verdrängt wurde, bevor die Erkennung es abholen konnte (für „Text fehlt von … bis …“).
     private var evictions: [(Double, Double)] = []
+    private func evict(from: Double, count: Int) {
+        let end = from + Double(count) / Double(Self.rate)
+        if let last = evictions.last, abs(last.1 - from) < 1 / Double(Self.rate) {
+            evictions[evictions.count - 1].1 = end
+        } else {
+            evictions.append((from, end))
+        }
+    }
+
     public func takeEvictions() -> [(t0: Double, t1: Double)] {
         lock.lock(); defer { lock.unlock() }
         let e = evictions.map { (t0: $0.0, t1: $0.1) }
@@ -257,6 +269,8 @@ public final class ConsentAudioSink: TrackSink, @unchecked Sendable {
 
     private let lock = NSLock()
     private var halted = false
+    private var timelineFailed = false
+    public var timelineWriteFailed: Bool { lock.withLock { timelineFailed } }
     private var newRoute = false
     public func routeChanged() { lock.withLock { newRoute = true } }
     /// an den Spool übergebene Samples (minus vom RAM-Deckel verworfene = Position in der Datei)
@@ -286,6 +300,12 @@ public final class ConsentAudioSink: TrackSink, @unchecked Sendable {
         if changed { io.async { [self] in writeTimeline() } }
     }
 
+    /// Vor dem Ruhezustand die Zeitachse und offene PCM-Blöcke sichern, ohne den Spool zu schließen.
+    public func checkpoint() {
+        io.sync { writeTimeline() }
+        spool.flushNow()
+    }
+
     /// Datei abschließen und die Zeitachse synchron sichern (Stopp)
     @discardableResult
     public func finalize() -> URL? { finish().url }
@@ -307,8 +327,13 @@ public final class ConsentAudioSink: TrackSink, @unchecked Sendable {
 
     private func writeTimeline() {
         let t = lock.withLock { timeline }
-        guard !t.sections.isEmpty, let data = try? JSONEncoder().encode(t) else { return }
-        try? data.write(to: timelineURL, options: .atomic)
+        guard !t.sections.isEmpty else { return }
+        do {
+            try JSONEncoder().encode(t).write(to: timelineURL, options: .atomic)
+            lock.withLock { timelineFailed = false }
+        } catch {
+            lock.withLock { timelineFailed = true }
+        }
     }
 }
 

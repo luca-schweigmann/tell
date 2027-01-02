@@ -22,6 +22,7 @@ const fn same(a: &str, b: &str) -> bool {
 
 pub mod appshot;
 pub mod audio_queue;
+pub mod clipboard_restore;
 pub mod coding_agent;
 pub mod feed;
 pub mod feedback;
@@ -32,6 +33,7 @@ pub mod paths;
 pub mod power;
 pub mod sync;
 pub mod t3_bridge;
+pub mod webview_recovery;
 
 #[cfg(windows)]
 pub mod win;

@@ -72,6 +72,26 @@ final class CohereNanoTests: XCTestCase {
         try? FileManager.default.removeItem(at: folder)
     }
 
+    /// A whole dictation the model wrapped in quotation marks loses them; quotes the person
+    /// meant stay.
+    func testADictationTheModelWrappedInQuotesLosesThem() {
+        let unwrapped = CohereTranscriptText.unwrapped
+        XCTAssertEqual(unwrapped("\"Morgen fahre ich nach Köln.\""), "Morgen fahre ich nach Köln.")
+        XCTAssertEqual(unwrapped("\u{201C}See you tomorrow.\u{201D}"), "See you tomorrow.")
+        XCTAssertEqual(unwrapped("\u{201E}Morgen fahre ich nach Köln.\u{201C}"), "Morgen fahre ich nach Köln.")
+        XCTAssertEqual(unwrapped("  \"Bis morgen\"\n"), "Bis morgen")
+
+        for kept in [
+            "Bis morgen.", "\"Bis morgen", "Bis morgen\"", "\"", "\"\"", "\" \"", "",
+            "Sie sagte \"morgen\" und ging", "\"Ja\", sagte er, \"nein\"",
+            "\u{201C}Yes,\u{201D} she said, \u{201C}no.\u{201D}",
+            "\u{201E}Ja\u{201C}, sagte er, \u{201E}nein\u{201C}",
+        ] {
+            XCTAssertEqual(unwrapped(kept), kept)
+        }
+        XCTAssertEqual(unwrapped("\"\u{201E}Ja\u{201C}, sagte er\""), "\u{201E}Ja\u{201C}, sagte er", "only the outer pair")
+    }
+
     func testIncompleteDownloadIsRejectedAndCompleteFolderAccepted() throws {
         let model = try makeModel()
         XCTAssertFalse(CohereNanoModel.hasCachedModel(in: folder, files: model.files), "nothing there")
@@ -185,6 +205,103 @@ final class CohereNanoTests: XCTestCase {
         }
     }
 
+    // MARK: - Languages
+
+    /// One language goes to Cohere as it is, several as Automatic with their scripts; the single
+    /// value older versions stored still counts.
+    func testSeveralLanguagesKeepTheOldSetting() throws {
+        let settings = CohereNanoSettings(defaults: defaults)
+        XCTAssertNil(settings.language)
+        XCTAssertTrue(settings.languages.codes.isEmpty)
+        defaults.set("de", forKey: CohereNanoSettings.languageKey)
+        XCTAssertEqual(settings.language, .german)
+        XCTAssertEqual(settings.languages.codes, ["de"])
+
+        settings.isEnabled = true
+        settings.languages = settings.languages.toggling("en")
+        XCTAssertEqual(defaults.string(forKey: CohereNanoSettings.languageKey), "de,en")
+        XCTAssertNil(settings.language, "Cohere detects which of them it is")
+        XCTAssertEqual(settings.dictationLanguage(wanted: "en-US"), "en-US")
+        XCTAssertEqual(settings.dictationLanguage(wanted: "fr-FR"), "de", "never a language that wasn't chosen")
+        XCTAssertEqual(settings.expectedLanguages.codes, ["de", "en"])
+
+        settings.languages = LanguageSelection()
+        XCTAssertNil(defaults.string(forKey: CohereNanoSettings.languageKey))
+        for language in CohereLanguage.allCases { XCTAssertTrue(LanguageSelection.offered.contains(language.rawValue)) }
+    }
+
+    /// Without the offline model the dictation language counts, and a profile's list comes first.
+    func testExpectedLanguagesFollowProfileAndDictationLanguage() throws {
+        let settings = CohereNanoSettings(defaults: defaults)
+        let languages = LanguageSettings(defaults: defaults)
+        XCTAssertTrue(settings.expectedLanguages.codes.isEmpty)
+        languages.dictationLanguage = "de-DE"
+        XCTAssertEqual(settings.expectedLanguages.codes, ["de"])
+
+        var profile = DictationProfile(name: "Zwei Sprachen")
+        profile.language = "en,de"
+        try MobileProfiles(defaults).publish([profile])
+        MobileProfiles(defaults).select(profile.id)
+        XCTAssertEqual(settings.expectedLanguages.codes, ["en", "de"])
+        XCTAssertNil(settings.language)
+        XCTAssertEqual(languages.dictationLanguage, "en", "Apple Speech takes one language at a time")
+    }
+
+    /// Not understood: no text, no other engine, and the recording stays.
+    func testForeignScriptIsNotUnderstoodAndKeepsTheRecording() async throws {
+        let chosen = LanguageSelection("de,en")
+        XCTAssertEqual(try SpeechCheck.understood("Hallo Welt", languages: chosen), "Hallo Welt")
+        XCTAssertEqual(try SpeechCheck.understood("先生。", languages: LanguageSelection()), "先生。", "Automatic allows every script")
+        XCTAssertThrowsError(try SpeechCheck.understood("先生。", languages: chosen)) { error in
+            XCTAssertFalse(EmptyCapture.deletesRecording(after: error, cancelledByUser: false))
+            XCTAssertFalse(EmptyCapture.endsQuietly(error))
+            XCTAssertFalse("\(error) \(error.localizedDescription)".contains("先生"), "logs never hold what was written")
+        }
+
+        let foreign = FallbackFake(.failure(SpeechCheck.ForeignScript(text: "先生。", description: "fremde Schrift (han)")))
+        let next = FallbackFake(.success("invented"))
+        do {
+            _ = try await makeTranscriber([foreign, next]).transcribe(folder.appendingPathComponent("clip.wav"))
+            XCTFail("must throw")
+        } catch {
+            XCTAssertTrue(error is SpeechCheck.ForeignScript, "\(error)")
+        }
+        let asked = await next.transcribed
+        XCTAssertEqual(asked, 0)
+    }
+
+    /// Apple Speech returns its text unchecked: as Cohere's fallback the same rule holds for it.
+    func testAFallbacksForeignScriptIsNotUnderstoodEither() async throws {
+        let url = folder.appendingPathComponent("clip.wav")
+        let settings = CohereNanoSettings(defaults: defaults)
+        settings.languages = LanguageSelection("de,en")
+        let apple = FallbackFake(.success("Hallo 先生"))
+        let next = FallbackFake(.success("invented"))
+        do {
+            _ = try await makeTranscriber([apple, next]).transcribe(url)
+            XCTFail("must throw")
+        } catch {
+            XCTAssertTrue(error is SpeechCheck.ForeignScript, "\(error)")
+        }
+        let asked = await next.transcribed
+        XCTAssertEqual(asked, 0)
+
+        settings.languages = LanguageSelection("de,ja")
+        let text = try await makeTranscriber([apple]).transcribe(url)
+        XCTAssertEqual(text, "Hallo 先生", "a chosen language's script stays")
+    }
+
+    /// The dictation language decides, not the keyboard's others; Automatic allows every script.
+    func testExpectedLanguagesFollowTheDictationLanguage() {
+        let settings = CohereNanoSettings(defaults: defaults)
+        let languages = LanguageSettings(defaults: defaults)
+        languages.dictationLanguage = "ru-RU"
+        languages.keyboardLanguages = [.german]
+        XCTAssertEqual(settings.expectedLanguages.codes, ["ru"])
+        languages.dictationLanguage = nil
+        XCTAssertTrue(settings.expectedLanguages.codes.isEmpty, "Automatic still allows every script")
+    }
+
     // MARK: - Keyboard isolation
 
     func testTellKeyboardContainsOnlyTheCachedCoherePath() throws {
@@ -256,32 +373,98 @@ final class CohereNanoTests: XCTestCase {
     }
 
     func testKeyboardParakeetLoadGuardLocksAfterTwoInterruptedLoadsAndResets() throws {
-        let first = KeyboardParakeetLoadGuard(directory: folder, build: "32", reset: "r1")
+        let first = KeyboardParakeetLoadGuard(multilingual: false, work: .load, directory: folder, build: "32", reset: "r1")
         try first.begin()
-        let afterOneCrash = KeyboardParakeetLoadGuard(directory: folder, build: "32", reset: "r1")
+        let afterOneCrash = KeyboardParakeetLoadGuard(multilingual: false, work: .load, directory: folder, build: "32", reset: "r1")
         afterOneCrash.noteLaunch()
-        XCTAssertEqual(afterOneCrash.interruptedLoads, 1)
+        XCTAssertEqual(afterOneCrash.interruptions, 1)
         XCTAssertFalse(afterOneCrash.isLocked, "one interruption still allows a second try")
 
         try afterOneCrash.begin()
-        let afterTwoCrashes = KeyboardParakeetLoadGuard(directory: folder, build: "32", reset: "r1")
+        let afterTwoCrashes = KeyboardParakeetLoadGuard(multilingual: false, work: .load, directory: folder, build: "32", reset: "r1")
         afterTwoCrashes.noteLaunch()
-        XCTAssertEqual(afterTwoCrashes.interruptedLoads, 2)
+        XCTAssertEqual(afterTwoCrashes.interruptions, 2)
         XCTAssertTrue(afterTwoCrashes.isLocked, "the second interrupted load locks the keyboard's Parakeet")
 
         // The lock persists across launches for the same build and reset.
-        let relaunched = KeyboardParakeetLoadGuard(directory: folder, build: "32", reset: "r1")
+        let relaunched = KeyboardParakeetLoadGuard(multilingual: false, work: .load, directory: folder, build: "32", reset: "r1")
         relaunched.noteLaunch()
         XCTAssertTrue(relaunched.isLocked)
         // A new app build or an explicit reset grants fresh attempts.
-        XCTAssertFalse(KeyboardParakeetLoadGuard(directory: folder, build: "33", reset: "r1").isLocked)
-        XCTAssertFalse(KeyboardParakeetLoadGuard(directory: folder, build: "32", reset: "r2").isLocked)
+        XCTAssertFalse(KeyboardParakeetLoadGuard(multilingual: false, work: .load, directory: folder, build: "33", reset: "r1").isLocked)
+        XCTAssertFalse(KeyboardParakeetLoadGuard(multilingual: false, work: .load, directory: folder, build: "32", reset: "r2").isLocked)
         // A completed load clears the marker and its interrupted count.
-        let fresh = KeyboardParakeetLoadGuard(directory: folder, build: "34", reset: "r3")
+        let fresh = KeyboardParakeetLoadGuard(multilingual: false, work: .load, directory: folder, build: "34", reset: "r3")
         try fresh.begin()
-        fresh.end()
-        XCTAssertEqual(fresh.interruptedLoads, 0)
+        fresh.end(succeeded: true)
+        XCTAssertEqual(fresh.interruptions, 0)
         XCTAssertFalse(fresh.isLocked)
+    }
+
+    /// A load or transcription that failed or was cancelled in a living keyboard is no strike,
+    /// but only one that worked clears the strikes before it.
+    func testAFailedParakeetRunNeitherCountsNorClearsInterruptions() throws {
+        let runs = KeyboardParakeetLoadGuard(multilingual: true, work: .transcription, directory: folder, build: "45", reset: "r1")
+        for _ in 0..<3 {
+            try runs.begin()
+            runs.end(succeeded: false)
+            runs.noteLaunch()
+        }
+        XCTAssertEqual(runs.interruptions, 0)
+
+        try runs.begin()
+        runs.noteLaunch()
+        XCTAssertEqual(runs.interruptions, 1)
+        try runs.begin()
+        runs.end(succeeded: false)
+        XCTAssertEqual(runs.interruptions, 1, "the failure keeps the strike before it")
+        try runs.begin()
+        runs.noteLaunch()
+        XCTAssertTrue(runs.isLocked)
+
+        let next = KeyboardParakeetLoadGuard(multilingual: true, work: .transcription, directory: folder, build: "46", reset: "r1")
+        try next.begin()
+        next.noteLaunch()
+        try next.begin()
+        next.end(succeeded: true)
+        XCTAssertEqual(next.interruptions, 0, "one that worked clears it")
+    }
+
+    /// A model that loads every time but ends the keyboard as it transcribes is locked too, and
+    /// the other model isn't. Try again forgets every record.
+    func testParakeetModelsAndTheirTranscriptionsAreCountedApart() throws {
+        func guards() -> [KeyboardParakeetLoadGuard] { KeyboardParakeetLoadGuard.all(directory: folder, reset: "r1") }
+        func record(_ multilingual: Bool, _ work: KeyboardParakeetLoadGuard.Work) throws -> KeyboardParakeetLoadGuard {
+            try XCTUnwrap(guards().first { $0.multilingual == multilingual && $0.work == work })
+        }
+        XCTAssertEqual(guards().count, 4)
+        for _ in 0..<2 {
+            try record(true, .load).begin()
+            try record(true, .load).end(succeeded: true)
+            try record(true, .transcription).begin()
+            guards().forEach { $0.noteLaunch() }
+        }
+        XCTAssertTrue(try record(true, .transcription).isLocked)
+        XCTAssertFalse(try record(true, .load).isLocked)
+        XCTAssertFalse(guards().contains { !$0.multilingual && $0.isLocked }, "V2 has its own record")
+
+        guards().forEach { $0.forget() }
+        XCTAssertFalse(guards().contains { $0.interruptions > 0 })
+    }
+
+    func testLateParakeetSuccessCannotClearALoadStartedAfterReset() throws {
+        let old = KeyboardParakeetLoadGuard(multilingual: false, work: .load, directory: folder, build: "32", reset: "r1")
+        let current = KeyboardParakeetLoadGuard(multilingual: false, work: .load, directory: folder, build: "32", reset: "r2")
+        try old.begin()
+        try current.begin()
+        old.end(succeeded: true)
+
+        current.noteLaunch()
+        XCTAssertEqual(current.interruptions, 1)
+        try current.begin()
+        current.noteLaunch()
+        XCTAssertTrue(current.isLocked)
+        XCTAssertFalse(old.isLocked)
     }
 
     func testLockdownModeReportsAHelpfulMessageInsteadOfARawError() {
@@ -350,6 +533,34 @@ final class CohereNanoTests: XCTestCase {
         }
         XCTAssertNil(session.model)
         XCTAssertFalse(session.occupiesSlot)
+    }
+
+    func testKeyboardCohereTranscriptionSetsCrashGuardDuringRun() async throws {
+        let session = KeyboardCohereSession<Int>()
+        let guardFile = KeyboardCohereLoadGuard(directory: folder, build: "50", reset: "r1")
+        await session.loadIfExclusive(relinquishParakeet: { true }, guard: guardFile, reset: "r1") { 42 }
+        XCTAssertEqual(session.model, 42)
+        XCTAssertFalse(guardFile.lastLoadWasInterrupted)
+
+        let value = await session.withModel(guard: guardFile) { model in
+            XCTAssertTrue(guardFile.lastLoadWasInterrupted, "marker persisted before transcription so Jetsam kills break crash loops")
+            return model
+        }
+        XCTAssertEqual(value, 42)
+        XCTAssertFalse(guardFile.lastLoadWasInterrupted, "marker cleared cleanly once transcription finishes")
+
+        // If a previous transcription was killed (marker left behind), fail closed without running again.
+        try guardFile.begin()
+        let relaunched = KeyboardCohereLoadGuard(directory: folder, build: "50", reset: "r1")
+        relaunched.noteLaunch()
+        XCTAssertTrue(relaunched.lastLoadWasInterrupted)
+        var ran = false
+        let blocked = await session.withModel(guard: relaunched) { _ in
+            ran = true
+            return 99
+        }
+        XCTAssertNil(blocked)
+        XCTAssertFalse(ran)
     }
 
     private struct StubModel {

@@ -57,10 +57,23 @@ final class KeyboardCohereSession<Model: Sendable> {
         }
     }
 
-    func withModel<T>(_ operation: (Model) async throws -> T) async rethrows -> T? {
+    func withModel<T>(
+        guard loadGuard: KeyboardCohereLoadGuard? = nil,
+        _ operation: (Model) async throws -> T
+    ) async rethrows -> T? {
         guard let model, !releasePending, !transcribing else { return nil }
+        if let loadGuard {
+            guard !loadGuard.lastLoadWasInterrupted else { return nil }
+            do {
+                try loadGuard.begin()
+            } catch {
+                KeyboardProbeLog.shared.write("cohere keyboard: crash guard couldn't be written: \(error)")
+                return nil
+            }
+        }
         transcribing = true
         defer {
+            loadGuard?.end()
             transcribing = false
             if releasePending { self.model = nil; releasePending = false }
         }
@@ -188,7 +201,10 @@ final class KeyboardCohereNano {
             || available >= KeyboardParakeetBudget.transcribeHeadroom(audioSeconds: audioSeconds)
     }
 
-    func transcribe(_ url: URL, audioSeconds: Double) async -> Transcript? {
+    /// nil hands the recording to the next engine. Throws only `SpeechCheck.ForeignScript`: not
+    /// understood, so no other engine is asked and the recording stays; and `CancellationError`
+    /// once its task is cancelled, which says nothing about the model.
+    func transcribe(_ url: URL, audioSeconds: Double) async throws -> Transcript? {
         guard session.isReadyForTranscription, settings.isEnabled,
               audioSeconds <= KeyboardParakeetBudget.longestAudio else { return nil }
         guard await Self.cachedDirectory() != nil else {
@@ -202,10 +218,13 @@ final class KeyboardCohereNano {
             return nil
         }
         let reset = settings.keyboardReset
+        let runGuard = KeyboardCohereLoadGuard(reset: reset)
+        let languages = settings.languages
         let language = settings.language
         let mode = settings.transcriptMode
+        let started = Date()
         do {
-            return try await session.withModel { models in
+            return try await session.withModel(guard: runGuard) { models in
                 // Keyboard recordings are already 16 kHz mono: read them directly without
                 // resampling. Older 48 kHz/44.1 kHz recordings still take the converter path.
                 let samples: [Float]
@@ -214,13 +233,17 @@ final class KeyboardCohereNano {
                 } else {
                     samples = try AudioConverter().resampleAudioFile(url)
                 }
-                let result = try await CoherePipeline().transcribeLong(
-                    audio: samples, models: models, language: language?.fluidAudio,
-                    transcriptMode: mode.fluidAudio, chunking: .pauseAligned(maxSeconds: 20, searchSeconds: 10),
-                    skipSilentWindows: true
+                let first = try await Self.recognize(samples, models: models, language: language, mode: mode)
+                let budget = min(
+                    PauseRerun.budget(audioSeconds: audioSeconds),
+                    KeyboardJobWatchdog.secondPassLimit(elapsed: Date().timeIntervalSince(started))
                 )
-                let text = await SpeechCheck.heard(result.text.trimmingCharacters(in: .whitespacesAndNewlines), in: url)
-                guard result.cappedWindows == 0 else { throw TranscriptionFailure.incomplete }
+                let whole = try await PauseRerun.complete(first, samples: samples, languages: languages, budget: budget) {
+                    try await Self.recognize($0, models: models, language: language, mode: mode)
+                }
+                // The models may still be busy with it: the next dictation loads them afresh.
+                if whole.timedOut { session.relinquish() }
+                let text = try SpeechCheck.understood(await SpeechCheck.heard(whole.text, in: url), languages: languages)
                 // Nothing written is right for a recording with nothing in it, else a failure.
                 if text.isEmpty, !(await SpeechCheck.isSilent(url)) { throw TranscriptionFailure.incomplete }
                 let detected = language?.rawValue ?? NLLanguageRecognizer.dominantLanguage(for: text)?.rawValue
@@ -228,11 +251,27 @@ final class KeyboardCohereNano {
                     locale: Locale(identifier: detected ?? Locale.current.identifier), module: .speech
                 ))
             }
+        } catch let foreign as SpeechCheck.ForeignScript {
+            throw foreign
+        } catch where Task.isCancelled {
+            throw CancellationError()
         } catch {
             session.markFailed(reset: reset)
             KeyboardProbeLog.shared.write("cohere keyboard: transcription failed, using fallback: \(error)")
             return nil
         }
+    }
+
+    private nonisolated static func recognize(
+        _ samples: [Float], models: CoherePipeline.LoadedModels, language: CohereLanguage?, mode: CohereTranscriptMode
+    ) async throws -> String {
+        let result = try await CoherePipeline().transcribeLong(
+            audio: samples, models: models, language: language?.fluidAudio,
+            transcriptMode: mode.fluidAudio, chunking: .pauseAligned(maxSeconds: 20, searchSeconds: 10),
+            skipSilentWindows: true
+        )
+        guard result.cappedWindows == 0 else { throw TranscriptionFailure.incomplete }
+        return CohereTranscriptText.unwrapped(result.text)
     }
 
     private enum TranscriptionFailure: Error { case incomplete }

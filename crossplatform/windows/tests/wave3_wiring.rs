@@ -299,7 +299,7 @@ fn word_correction_route_updates_history_text_and_glossary_and_survives_auto_lea
 
 #[test]
 fn shared_ui_copy_and_word_correction_wiring_on_windows() {
-    let html = include_str!(concat!(env!("OUT_DIR"), "/index.html"));
+    let html = tell_desktop::INDEX_HTML;
     for needle in [
         "Wie schreibt man das Wort?",
         "Korrigieren und merken",
@@ -322,7 +322,7 @@ fn shared_ui_copy_and_word_correction_wiring_on_windows() {
 
 #[test]
 fn xplat_video_qa_polish_wiring() {
-    let html = include_str!(concat!(env!("OUT_DIR"), "/index.html"));
+    let html = tell_desktop::INDEX_HTML;
 
     // P1: Wortkorrektur-Dialog breit genug, Footer darf umbrechen
     assert!(html.contains(".corr-dialog{width:min(520px,calc(100vw - 40px))}"));
@@ -396,6 +396,101 @@ fn mcp_access_route_shares_standard_and_rejects_local_meetings() {
         c.ok("GET", &format!("/api/meetings/{}", standard.id), None)["meeting"]["sharedWithMcp"],
         false
     );
+}
+
+/// Die vier Bereiche der Seite „KI-Agents“: an öffnet den ganzen Bereich, aus schließt ihn samt Einzelfreigaben, und
+/// Lokales, Kunde und Importe bleiben in jeder Stellung draußen. Geprüft auf allen Wegen: MCP, `/v1` und Ressourcen.
+#[test]
+fn agent_areas_open_and_close_every_path_and_never_reach_local_content() {
+    use tell_core::connections::{Connections, Identity, Scope};
+    use tell_win::{clips::{encode_png, ClipPrivacy, ClipStore}, mcp::{v1, McpServer}};
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let store = MeetingStore::new(home);
+    let (one, two, local) = (
+        finished_meeting(MeetingPrivacy::Standard, "Relaunch"),
+        finished_meeting(MeetingPrivacy::Standard, "Planung"),
+        finished_meeting(MeetingPrivacy::Local, "Kunde Meier"),
+    );
+    for m in [&one, &two, &local] {
+        store.save(m).unwrap();
+    }
+    let mut import = serde_json::to_value(finished_meeting(MeetingPrivacy::Standard, "Import")).unwrap();
+    import["id"] = json!("import-1");
+    import["external_source_id"] = json!("kalender-1");
+    fs::write(home.join("data/meetings/import-1.json"), import.to_string()).unwrap();
+    let clips = ClipStore::new(home);
+    let png = encode_png(1, 1, &[0, 0, 0, 255]).unwrap();
+    let open = clips.create("Editor".into(), "Kopfzeile".into(), 1., &png).unwrap();
+    clips.create("CRM".into(), "Kunde Meier".into(), 2., &png).unwrap();
+    let sealed = clips.create("Editor".into(), "lokal".into(), 3., &png).unwrap();
+    clips.set_privacy(&sealed.id, ClipPrivacy::Local).unwrap();
+    tell_core::glossary::GlossaryStore::new(Paths::new(home).glossary()).add_term("Relaunch");
+
+    let (app, _) = app_with_meetings(home);
+    let c = Client::start(app);
+    let who = Identity { token_id: "t".into(), agent_id: None, scopes: Scope::ALL.into_iter().collect() };
+    let tool = |name: &str| {
+        let r = McpServer::new(home).handle_message(&json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":{}}})).unwrap();
+        r["result"]["structuredContent"].clone()
+    };
+    let meetings = || {
+        let ids = |v: &Value| { let mut i: Vec<String> = v.as_array().unwrap().iter().map(|m| m["id"].as_str().unwrap().to_string()).collect(); i.sort(); i };
+        let mcp = ids(&tool("tell_list_meetings")["meetings"]);
+        let mut core = Connections::new(home).shared_ids();
+        core.sort();
+        assert_eq!(mcp, core, "MCP und /v1 sehen dasselbe");
+        assert_eq!(Connections::new(home).resources()["resources"].as_array().unwrap().len(), 1 + 2 * mcp.len(), "Liste plus Notiz und Transkript je Meeting");
+        mcp
+    };
+    let clip_ids = || {
+        let mcp = tool("tell_list_clips");
+        assert_eq!(mcp, v1(home, "1", &who, "GET", "/v1/clips", &Value::Null).unwrap());
+        mcp["clips"].as_array().unwrap().iter().map(|x| x["id"].as_str().unwrap().to_string()).collect::<Vec<_>>()
+    };
+    let words = || v1(home, "1", &who, "GET", "/v1/vocabulary", &Value::Null).unwrap()["terms"].as_array().unwrap().len();
+    let sorted = |ids: &[&str]| { let mut v: Vec<String> = ids.iter().map(|s| s.to_string()).collect(); v.sort(); v };
+    let set = |body: Value| c.ok("POST", "/api/mcp/access", Some(body));
+
+    // Stand von vor den Bereichen: nichts freigegeben, Wörter lesbar
+    let a = c.ok("GET", "/api/mcp/access", None);
+    assert_eq!((&a["meetings"], &a["clips"], &a["words"], &a["locked"]), (&json!("off"), &json!("off"), &json!("on"), &json!(false)));
+    assert_eq!((meetings(), clip_ids(), words()), (vec![], vec![], 1));
+
+    // Eine Einzelfreigabe bleibt eine
+    assert_eq!(set(json!({"shareMeetingId": one.id}))["meetings"], "selected");
+    assert_eq!(meetings(), sorted(&[&one.id]));
+
+    // An: alles im Bereich, aber nie Lokales, nie Kunde, kein Import ohne eigene Freigabe
+    let a = set(json!({"meetings": true, "clips": true}));
+    assert_eq!((&a["meetings"], &a["clips"]), (&json!("on"), &json!("on")));
+    assert_eq!(meetings(), sorted(&[&one.id, &two.id]));
+    assert_eq!(clip_ids(), [open.id.clone()]);
+    let shared = |id: &str| c.ok("GET", &format!("/api/meetings/{id}"), None)["meeting"]["sharedWithMcp"].clone();
+    assert_eq!((shared(&two.id), shared(&local.id)), (json!(true), json!(false)));
+    // Einzeln zurücknehmen und wieder freigeben geht auch bei offenem Bereich
+    set(json!({"revokeMeetingId": two.id}));
+    assert_eq!((meetings(), shared(&two.id)), (sorted(&[&one.id]), json!(false)));
+    set(json!({"shareMeetingId": two.id}));
+    set(json!({"shareMeetingId": "import-1"}));
+    assert_eq!(meetings(), sorted(&[&one.id, &two.id, "import-1"]));
+
+    // Aus: zu auf allen Wegen, auch die Einzelfreigaben sind beendet
+    let a = set(json!({"meetings": false, "clips": false, "words": false}));
+    assert_eq!((&a["meetings"], &a["clips"], &a["words"], &a["sharedMeetings"]), (&json!("off"), &json!("off"), &json!("off"), &json!([])));
+    assert_eq!((meetings(), clip_ids(), words()), (vec![], vec![], 0));
+    assert_eq!(tool("tell_list_snippets")["enabled"], false);
+    // Danach öffnet eine Einzelfreigabe nur dieses eine Meeting
+    set(json!({"shareMeetingId": two.id}));
+    assert_eq!(meetings(), sorted(&[&two.id]));
+
+    // Unbekannter oder kaputter Bereich: alles zu
+    for broken in [r#"{"areas":{"meetings":"alles"},"sharedMeetings":["X"]}"#, r#"{"areas":true}"#, "{kaputt"] {
+        fs::write(McpAccess::path(home), broken.replace('X', &one.id)).unwrap();
+        assert_eq!((meetings(), tool("tell_list_clips")["count"].clone()), (vec![], json!(0)), "{broken}");
+        assert_eq!(tool("tell_list_glossary")["enabled"], false, "{broken}");
+    }
+    assert_eq!(c.call("POST", "/api/mcp/access", Some(json!({"words": "on"}))).status, 400);
 }
 
 #[test]
@@ -585,7 +680,7 @@ fn store_mcp_command_uses_alias_and_mic_settings_and_style_sync_to_config() {
 
 #[test]
 fn wave_r1_onboarding_real_dictation_and_support_card_wiring() {
-    let html = include_str!(concat!(env!("OUT_DIR"), "/index.html"));
+    let html = tell_desktop::INDEX_HTML;
 
     // 1. Onboarding Schritt 3: „Sitzt.“ nur nach echtem Diktat, reines Tippen bekommt den ruhigen Hinweis
     let try_start = html.find("function stepTry(b) {").expect("stepTry fehlt");

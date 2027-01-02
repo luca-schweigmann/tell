@@ -90,7 +90,7 @@ enum MeetingsRenderer {
         typeNote(m, ["Budget Yoga-Kurs"], at: 34)
         typeNote(m, ["Start 12. Januar, 1.500 € Einnahmen"], at: 77)
         typeNote(m, ["todo Flyer-Entwurf an Sam"], at: 90)
-        // „Wichtiger Moment“ beim Starttermin
+        // „Marker“ beim Starttermin
         m.now = { start.addingTimeInterval(64) }
         m.markMoment()
         // erster echter Ton: das Signet wird lebendig
@@ -103,6 +103,13 @@ enum MeetingsRenderer {
         m.micLevel.record(rms: 0.035, now: 1_000)
         m.systemLevel.record(rms: 0.09, now: 1_000)
         m.screen = .document
+    }
+
+    /// Dasselbe Meeting in der Pause, das Transkript zeigt die Pausenmarke
+    static func paused(_ state: AppState, archive: URL) {
+        active(state, archive: archive)
+        wait { await state.meetings.pause() }
+        state.meetings.drawer = .transcript
     }
 
     /// Call-Spur bleibt 21 s stumm, obwohl ein Call läuft: `Call` orange, Metazeile „Call-Ton kommt nicht an“
@@ -393,7 +400,7 @@ enum MeetingsRenderer {
         defer { UserDefaults.standard.removePersistentDomain(forName: defaultsSuite) }
         var ok = true
         let jobs: [(String, (AppState, URL) -> Void)] = [
-            ("01-aktives-meeting", active), ("02-ergaenzte-notizen", finished), ("03-uebersicht", list), ("03-uebersicht-suche", search),
+            ("01-aktives-meeting", active), ("01-pausiertes-meeting", paused), ("02-ergaenzte-notizen", finished), ("03-uebersicht", list), ("03-uebersicht-suche", search),
             ("03-leer", { state, url in
                 controller(state.meetings, archive: url)
                 state.meetings.screen = .list

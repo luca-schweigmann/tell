@@ -29,6 +29,8 @@ fn exercise(profile: &str, steps: &[Step]) -> Result<()> {
     let mut state = "recording";
     let mut pcm = Vec::new();
     let mut marks = Vec::new();
+    // Samples between two pauses. Each part is recognized once and on its own.
+    let mut parts = vec![0];
     for &step in steps {
         let mut command = |op: &str| {
             let cmd = serde_json::from_value(json!({"op":op,"id":id})).unwrap();
@@ -39,6 +41,7 @@ fn exercise(profile: &str, steps: &[Step]) -> Result<()> {
                 let value = 2000 + (pcm.len() / 3200) as i16;
                 phone.tell.append(&id, &[value; 1600])?;
                 pcm.extend(value.to_le_bytes().repeat(1600));
+                *parts.last_mut().unwrap() += 1600;
             }
             Mark if state == "recording" => {
                 command("meetingMark")?;
@@ -46,6 +49,9 @@ fn exercise(profile: &str, steps: &[Step]) -> Result<()> {
             }
             Pause if state == "recording" => {
                 command("meetingPause")?;
+                if parts.last() != Some(&0) {
+                    parts.push(0);
+                }
                 state = "paused";
             }
             Resume if matches!(state, "paused" | "interrupted" | "stopped") => {
@@ -107,10 +113,11 @@ fn exercise(profile: &str, steps: &[Step]) -> Result<()> {
         if actual != marks {
             return Err("markers");
         }
-        if state == "complete"
-            && (detail["segments"][0]["text"] != "local test" || engine.calls().len() != 1)
-        {
-            return Err("finalization");
+        if state == "complete" {
+            let expected: Vec<_> = parts.iter().copied().filter(|&n| n > 0).collect();
+            if detail["segments"][0]["text"] != "local test" || engine.calls() != expected {
+                return Err("finalization");
+            }
         }
         if detail["local_only"] != locked
             || (locked && (!phone.export().is_empty() || !vault.server().uploads.is_empty()))

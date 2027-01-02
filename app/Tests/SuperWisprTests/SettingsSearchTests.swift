@@ -96,7 +96,7 @@ final class SettingsSearchTests: XCTestCase {
         for (engine, installed, visible) in [(ASREngine.parakeet, true, false), (.cohereNano, false, false), (.cohereNano, true, true)] {
             settings.asrEngine = engine
             state.cohereInstalled = installed
-            XCTAssertEqual(finds("Sprache", .language), visible)
+            XCTAssertTrue(finds("Sprache", .language), "Die Sprachwahl gilt für beide Engines: \(engine)")
             XCTAssertEqual(finds("Füllwörter", .fillers), visible)
         }
         state.hotkeyActive = true

@@ -20,7 +20,7 @@ fn lost_upload_ack_retries_identical_name_and_ciphertext_then_drains_once() {
 }
 
 #[test]
-fn malformed_pages_and_bad_authentication_leave_the_cursor_and_library_unchanged() {
+fn malformed_pages_stop_the_cursor_but_bad_ciphertext_waits_for_repair() {
     let vault = Vault::new();
     let mut phone = Phone::paired(&vault);
     let name = tsb1::blob_name().unwrap();
@@ -30,7 +30,7 @@ fn malformed_pages_and_bad_authentication_leave_the_cursor_and_library_unchanged
         json!({"items":[],"next":"+0","more":false}),
         json!({"items":[{"name":"../unknown","size":560,"seq":"1"}],"next":"1","more":false}),
         json!({"items":[{"name":name,"size":560,"seq":"0"}],"next":"0","more":false}),
-        json!({"items":[{"name":name,"size":561,"seq":"1"}],"next":"1","more":false}),
+        json!({"items":[{"name":name,"size":tsb1::MAX_BLOB + 1,"seq":"1"}],"next":"1","more":false}),
         json!({"items":[{"name":name,"size":560,"seq":"1"},{"name":name,"size":560,"seq":"2"}],"next":"2","more":false}),
     ] {
         vault.server().page = Some(page);
@@ -40,11 +40,20 @@ fn malformed_pages_and_bad_authentication_leave_the_cursor_and_library_unchanged
     vault.add(&vault.packet(&bundle(vec![term("Eins", 1)])));
     vault.add(&vault.packet(&bundle(vec![term("Zwei", 2)])));
     vault.server().blobs[1].1[36] ^= 1;
-    assert_eq!(phone.run(), Err("envelope"));
-    assert_eq!(phone.state()["cursor"], 0);
-    assert_eq!(phone.local(json!({"op":"library"}))["words"], json!([]));
+    assert_eq!(phone.run().unwrap()["downloaded"], 1);
+    assert_eq!(phone.state()["cursor"], 2);
+    assert_eq!(
+        phone.state()["quarantine"],
+        json!([vault.server().blobs[1].0])
+    );
+    assert_eq!(
+        phone.local(json!({"op":"library"}))["words"],
+        json!(["Eins"])
+    );
+    assert_eq!(phone.call(json!({"op":"syncRotate"})), Err("quarantined"));
     vault.server().blobs[1].1[36] ^= 1;
-    assert_eq!(phone.run().unwrap()["downloaded"], 2);
+    assert_eq!(phone.run().unwrap()["downloaded"], 1);
+    assert_eq!(phone.state()["quarantine"], json!([]));
     assert_eq!(phone.state()["cursor"], 2);
     assert_eq!(
         phone.local(json!({"op":"library"}))["words"],
@@ -303,14 +312,142 @@ fn unreadable_metadata_cannot_poison_a_future_apply_journal() {
     let mut r = record("meeting", "m", 3, Some(meeting.to_string().as_bytes()));
     r["profile"] = json!("privat");
     vault.add(&vault.packet(&bundle(vec![r])));
-    assert_eq!(phone.run(), Err("record"));
-    assert_eq!(phone.state()["cursor"], 0);
+    assert_eq!(phone.run().unwrap()["downloaded"], 0);
+    assert_eq!(phone.state()["cursor"], 1);
+    assert_eq!(
+        phone.state()["quarantine"],
+        json!([vault.server().blobs[0].0])
+    );
     assert_eq!(phone.state()["applying"], json!([]));
-    vault.server().blobs.clear();
     vault.add(&vault.packet(&bundle(vec![term("Testwort", 4)])));
     assert_eq!(phone.run().unwrap()["downloaded"], 1);
     assert_eq!(
         phone.local(json!({"op":"library"}))["words"],
         json!(["Testwort"])
     );
+}
+
+#[test]
+fn desktop_quarantine_survives_restart_and_retries_only_the_gap() {
+    quarantine_rounds(true);
+}
+
+#[test]
+fn android_quarantine_survives_restart_and_retries_only_the_gap() {
+    quarantine_rounds(false);
+}
+
+fn quarantine_rounds(desktop_peer: bool) {
+    let vault = Vault::new();
+    let mut phone = Phone::paired(&vault);
+    let pc = tempdir().unwrap();
+    let home = if desktop_peer {
+        pc.path()
+    } else {
+        phone.home()
+    }
+    .to_owned();
+    let words = GlossaryStore::at_home(&home);
+    let relay = desktop::RelayClient::new(&vault.desktop, &vault).unwrap();
+    let mut run = || {
+        if desktop_peer {
+            desktop::sync_once(&home, &relay)
+                .map(|r| (r.downloaded, r.quarantined))
+                .map_err(|_| ())
+        } else {
+            phone.tell = Tell::open(&home).unwrap();
+            phone
+                .run()
+                .map(|r| {
+                    (
+                        r["downloaded"].as_u64().unwrap() as usize,
+                        r["quarantined"].as_u64().unwrap_or_default() as usize,
+                    )
+                })
+                .map_err(|_| ())
+        }
+    };
+    for (i, word) in ["Eins", "Zwei", "Drei"].iter().enumerate() {
+        vault.add(&vault.packet(&bundle(vec![term(word, i as u64 + 1)])));
+    }
+    vault.server().blobs[1].1[36] ^= 1;
+    let gap = vault.server().blobs[1].0.clone();
+    vault.server().get_status = Some(503);
+    assert_eq!(run(), Err(()));
+    assert!(words.load().terms.is_empty());
+    vault.server().get_status = None;
+    assert_eq!(
+        run(),
+        Ok((2, 1)),
+        "the third packet must pass the damaged second one"
+    );
+    let mut terms = words.load().terms;
+    terms.sort();
+    assert_eq!(terms, ["Drei", "Eins"]);
+    vault.server().urls.clear();
+    assert_eq!(run(), Ok((0, 1)));
+    {
+        let server = vault.server();
+        assert_eq!(server.urls.len(), 2);
+        assert!(server.urls[0].ends_with("?after=3&limit=500"));
+        assert!(server.urls[1].ends_with(&gap));
+    }
+    vault.server().get_status = Some(503);
+    assert_eq!(run(), Ok((0, 1)));
+    vault.server().get_status = None;
+    vault.server().blobs[1].1[36] ^= 1;
+    assert_eq!(run(), Ok((1, 0)));
+    let mut terms = words.load().terms;
+    terms.sort();
+    assert_eq!(terms, ["Drei", "Eins", "Zwei"]);
+    vault.server().urls.clear();
+    assert_eq!(run(), Ok((0, 0)));
+    assert_eq!(vault.server().urls.len(), 1);
+}
+
+#[test]
+fn truncated_snapshot_part_cannot_supersede_a_readable_batch() {
+    let vault = Vault::new();
+    let mut phone = Phone::paired(&vault);
+    let old = vault.packet(&bundle(vec![term("Alt", 1)]));
+    let part = vault.packet(&bundle(vec![term("Teil", 2)]));
+    let mut head = bundle(vec![term("Neu", 3)]);
+    head["snapshot"] = json!({"covers":[old["name"]],"parts":[part["name"]]});
+    vault.add(&old);
+    vault.add(&part);
+    vault.server().blobs[1].1.resize(561, 0);
+    vault.add(&vault.packet(&head));
+    assert_eq!(
+        phone.run().unwrap(),
+        json!({"uploaded":0,"downloaded":2,"quarantined":1})
+    );
+    assert_eq!(phone.state()["cursor"], 3);
+    let mut words = GlossaryStore::at_home(phone.home()).load().terms;
+    words.sort();
+    assert_eq!(words, ["Alt", "Neu"]);
+    assert_eq!(
+        phone.call(json!({"op":"syncStatus"})).unwrap()["last"]["quarantined"],
+        1
+    );
+    vault.server().get_status = Some(404);
+    assert_eq!(phone.run().unwrap(), json!({"uploaded":0,"downloaded":0}));
+    assert_eq!(phone.state()["quarantine"], json!([]));
+}
+
+#[test]
+fn desktop_rejects_invalid_meeting_times_before_saving_any_part_of_the_batch() {
+    let vault = Vault::new();
+    let pc = tempdir().unwrap();
+    let relay = desktop::RelayClient::new(&vault.desktop, &vault).unwrap();
+    let meta = json!({"markers":[{"kind":"highlight","t":-1,"detail":"Test"}]});
+    let meeting = json!({"id":"m","title":"Test","started":1,"profile":"privat","segments":[],"meta":meta.to_string()});
+    let mut invalid = record("meeting", "m", 2, Some(meeting.to_string().as_bytes()));
+    invalid["profile"] = json!("privat");
+    vault.add(&vault.packet(&bundle(vec![term("Unvollständig", 1), invalid])));
+    vault.add(&vault.packet(&bundle(vec![term("Gültig", 3)])));
+    for count in [1, 0] {
+        let report = desktop::sync_once(pc.path(), &relay).unwrap();
+        assert_eq!((report.downloaded, report.quarantined), (count, 1));
+        assert_eq!(GlossaryStore::at_home(pc.path()).load().terms, ["Gültig"]);
+    }
 }

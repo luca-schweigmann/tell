@@ -149,6 +149,9 @@ enum FirstSpeakPhase: Equatable, Sendable {
 enum PracticeGuidance: Equatable, Sendable {
     case switchWithGlobe
     case enableFullAccess
+    /// Some third-party keyboard is up and silent: Tell without Full Access or another one (Gboard,
+    /// SwiftKey). iOS doesn't say which, so the globe hint and „Open Settings“ show together.
+    case unknownKeyboard
     case tapTellKey
     /// Words typed with the Tell keyboard: it is set up, but nothing was dictated yet. Never a hit.
     case keyboardSetUp
@@ -168,6 +171,7 @@ enum PracticeGuidance: Equatable, Sendable {
         fullAccess: KeyboardFullAccess,
         keyboardShown: Bool,
         fullAccessTimedOut: Bool,
+        unknownKeyboard: Bool = false,
         heardNothing: Bool = false
     ) -> Self {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -175,6 +179,7 @@ enum PracticeGuidance: Equatable, Sendable {
         if fullAccess == .off || (fullAccess == .unconfirmed && fullAccessTimedOut) {
             return .enableFullAccess
         }
+        if fullAccess == .unconfirmed, unknownKeyboard { return .unknownKeyboard }
         if heardNothing { return .nothingHeard }
         if OnboardingPractice.typedEnough(text: text, typedWithTell: typedWithTell) { return .keyboardSetUp }
         if fullAccess == .on, keyboardShown { return .tapTellKey }
@@ -449,8 +454,8 @@ final class OnboardingStateMachine {
     /// Grace window before the practice step suggests Full Access. Only counted while the
     /// Tell keyboard itself is on screen, never for the Apple keyboard.
     static let fullAccessGrace: Duration = .milliseconds(1500)
-    /// A third-party keyboard under the practice field that stays silent this long is Tell
-    /// without Full Access: iOS blocks the shared group for it, so no report can ever arrive.
+    /// A third-party keyboard under the practice field that stays silent this long is either Tell
+    /// without Full Access (iOS blocks the shared group, so no report can arrive) or another one.
     static let extensionWithoutReportGrace: TimeInterval = 0.45
     /// Short, haptic pause before the keyboard step moves on by itself (confirmed Full Access
     /// or the return from Settings with Tell listed).
@@ -484,6 +489,8 @@ final class OnboardingStateMachine {
     private(set) var practiceFullAccess: KeyboardFullAccess
     private(set) var practiceKeyboardShown: Bool
     private(set) var practiceFullAccessTimedOut: Bool
+    /// A third-party keyboard stayed silent for `extensionWithoutReportGrace`; it may not be Tell.
+    private(set) var practiceUnknownKeyboard = false
     private(set) var practiceHeardNothing = false
     /// Seconds since 1970 when the practice began; older empty dictations don't count.
     private(set) var practiceStartedAt: TimeInterval
@@ -503,6 +510,7 @@ final class OnboardingStateMachine {
             fullAccess: practiceFullAccess,
             keyboardShown: practiceKeyboardShown,
             fullAccessTimedOut: practiceFullAccessTimedOut,
+            unknownKeyboard: practiceUnknownKeyboard,
             heardNothing: practiceHeardNothing
         )
     }
@@ -579,6 +587,34 @@ final class OnboardingStateMachine {
         }
     }
 
+    /// The first dictation opens the microphone only with the speech model ready. A language
+    /// change prepares the next model while the old one still counts as loaded, so
+    /// `.preparingModel` blocks too.
+    static func canStartFirstSpeak(modelReady: Bool, phase: DictationController.Phase) -> Bool {
+        modelReady && phase != .preparingModel
+    }
+
+    /// The first step waits for the model. A failed preparation doesn't wait: „Speak“ retries it.
+    static func waitsForModel(_ phase: DictationController.Phase) -> Bool {
+        phase == .preparingModel || phase == .modelRequired
+    }
+
+    /// A tap that starts the first dictation: permission just granted, „Speak“ or „Try again“.
+    /// Without the model it only prepares it and returns nil: the step shows the waiting view, then
+    /// „Speak“, and the microphone never opens by itself. Returns the attempt otherwise.
+    func startFirstSpeak(_ dictation: DictationController) -> UInt64? {
+        if dictation.primaryActionPreparesModel, dictation.engine != .undecided {
+            dictation.prepareModel()
+        }
+        let modelReady = Self.canStartFirstSpeak(modelReady: dictation.isModelReady, phase: dictation.phase)
+        retryFirstSpeak(microphoneGranted: true, microphoneDenied: false, modelReady: modelReady)
+        guard modelReady else { return nil }
+        dictation.transcript = ""
+        dictation.startRecording()
+        followDictation(dictation.phase, transcript: dictation.transcript, microphoneDenied: false)
+        return dictation.attemptID
+    }
+
     func microphonePromptFinished(granted: Bool) {
         if granted {
             skippedMicrophone = false
@@ -596,6 +632,29 @@ final class OnboardingStateMachine {
         firstSpeak = .transcribing
     }
 
+    /// The one mapping from the dictation's phase to the first step. Called on every phase change
+    /// and right after `startRecording()`: a start that fails like the one before leaves the phase
+    /// at the same `.failed`, which no change observer ever reports.
+    func followDictation(_ phase: DictationController.Phase, transcript: String, microphoneDenied: Bool) {
+        switch phase {
+        case .requestingPermission:
+            break
+        case .recording:
+            if firstSpeak != .listening { beginListening() }
+        case .transcribing:
+            if firstSpeak != .transcribing { beginTranscribing() }
+        case .ready, .modelRequired, .preparingModel, .failed:
+            guard firstSpeak == .listening || firstSpeak == .transcribing else { return }
+            if microphoneDenied {
+                firstSpeak = .micDenied
+            } else if case .failed = phase, transcript.isEmpty {
+                failFirstSpeak()
+            } else {
+                completeFirstSpeak(transcript: transcript)
+            }
+        }
+    }
+
     /// An empty result never replaces a sentence the user already said.
     func completeFirstSpeak(transcript: String?) {
         let trimmed = transcript?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -607,9 +666,9 @@ final class OnboardingStateMachine {
         }
     }
 
-    func retryFirstSpeak(microphoneGranted: Bool, microphoneDenied: Bool) {
+    func retryFirstSpeak(microphoneGranted: Bool, microphoneDenied: Bool, modelReady: Bool = true) {
         if microphoneGranted {
-            firstSpeak = .listening
+            firstSpeak = modelReady ? .listening : .ready
         } else if microphoneDenied {
             firstSpeak = .micDenied
         } else {
@@ -706,6 +765,7 @@ final class OnboardingStateMachine {
         practiceKeyboardShown = keyboardShown
         if fullAccess == .on {
             practiceFullAccessTimedOut = false
+            practiceUnknownKeyboard = false
         }
     }
 
@@ -732,13 +792,15 @@ final class OnboardingStateMachine {
     /// the text field must be able to load Tell and receive a fresh report.
     func beginPracticeCheck() {
         practiceFullAccessTimedOut = false
+        practiceUnknownKeyboard = false
         practiceSilentExtensionSince = nil
     }
 
     /// Tell's keyboard without Full Access can't write to the shared group, so `isKeyboardShown`
     /// and the Full Access report never arrive while it sits right there under the field. The
     /// field's own input mode (public `UIResponder.textInputMode`) still says a third-party keyboard
-    /// is up: after `extensionWithoutReportGrace` of silence the step asks for Full Access.
+    /// is up, but not which one: after `extensionWithoutReportGrace` of silence the step offers both
+    /// ways out (`.unknownKeyboard`) and never claims Tell is active.
     func notePracticeKeyboardMode(
         extensionActive: Bool,
         tellReported: Bool,
@@ -746,24 +808,28 @@ final class OnboardingStateMachine {
     ) {
         guard extensionActive, !tellReported, practiceFullAccess != .on, !practiceDictated else {
             practiceSilentExtensionSince = nil
+            if practiceUnknownKeyboard { practiceUnknownKeyboard = false }
             return
         }
         let since = practiceSilentExtensionSince ?? now
         practiceSilentExtensionSince = since
-        if now - since >= Self.extensionWithoutReportGrace, !practiceFullAccessTimedOut {
-            practiceFullAccessTimedOut = true
+        if now - since >= Self.extensionWithoutReportGrace, !practiceUnknownKeyboard {
+            practiceUnknownKeyboard = true
         }
     }
 
+    /// „Open Settings“ as the practice step's main button.
+    var practiceShowsSettingsButton: Bool {
+        practiceGuidance == .enableFullAccess || practiceGuidance == .unknownKeyboard
+    }
+
     /// A quiet way to Settings under every practice hint while Full Access isn't confirmed.
-    /// Never a dead end: only a hit or confirmed Full Access removes it, and the Full Access
-    /// guide carries its own main button instead.
+    /// Never a dead end: only a hit or confirmed Full Access removes it, or the main button
+    /// (`practiceShowsSettingsButton`) replaces it.
     var practiceShowsSettingsLink: Bool {
-        guard practiceFullAccess != .on else { return false }
-        switch practiceGuidance {
-        case .hit, .enableFullAccess: return false
-        default: return true
-        }
+        guard practiceFullAccess != .on, !practiceShowsSettingsButton else { return false }
+        if case .hit = practiceGuidance { return false }
+        return true
     }
 
     /// Only the Tell keyboard on screen can time out Full Access; the Apple keyboard never does.
@@ -957,14 +1023,7 @@ enum OnboardingFixture: String {
     static let current: OnboardingFixture? = {
         let args = ProcessInfo.processInfo.arguments
         guard let idx = args.firstIndex(of: "--snap-state"), idx + 1 < args.count else { return nil }
-        switch args[idx + 1] {
-        case "onboarding-moment-hit": return .tryKeyboard
-        case "onboarding-keyboard-open-settings", "onboarding-keyboard-third", "onboarding-keyboard-reduced": return .keyboard
-        case "onboarding-correction-heard": return .word
-        case "onboarding-practice-finish": return .tryDone
-        case "onboarding-incomplete-start": return .incomplete
-        default: return OnboardingFixture(rawValue: args[idx + 1])
-        }
+        return OnboardingFixture(rawValue: args[idx + 1])
     }()
 
     var showsHit: Bool {
@@ -986,7 +1045,6 @@ enum OnboardingFixture: String {
     /// Tour timeline constants kept compatible with `KeyboardSetupMonitor`.
     enum Tour {
         static let leadIn = 2.0
-        static let toKeyboard = 6.5
         static let keyboardAdded = 8.0
         static let microphoneAllowed = 3.5
         static let toPreferences = 4.5

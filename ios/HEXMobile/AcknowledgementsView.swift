@@ -66,8 +66,8 @@ struct AcknowledgementsView: View {
         Entry(
             title: "Google Books Ngram data",
             body: """
-            Spatial autocorrect's word and word-pair frequencies, German's capitalisation \
-            shares and French's list of words outside its model come from the Google Books Ngram Viewer data, version 3 (2020), by Google, \
+            Spatial autocorrect's word and word-pair frequencies, English and German \
+            capitalisation shares and French's list of words outside its model come from the Google Books Ngram Viewer data, version 3 (2020), by Google, \
             licensed under Creative Commons Attribution 3.0 (creativecommons.org/licenses/by/3.0). \
             Hex sums the counts from 1980 to 2019 and keeps only words in the lists below.
             """
@@ -141,8 +141,8 @@ struct AcknowledgementsView: View {
         Entry(
             title: "Cohere Transcribe 2.0 Nano",
             body: """
-            Settings › Advanced › Speech model: Standard (Recommended) downloads Cohere Transcribe \
-            2.0 Nano by Cohere Labs (huggingface.co/CohereLabs/cohere-transcribe-2.0-nano), \
+            Settings › Advanced › Speech recognition: Best accuracy (Recommended) downloads Cohere \
+            Transcribe 2.0 Nano by Cohere Labs (huggingface.co/CohereLabs/cohere-transcribe-2.0-nano), \
             licensed under the Apache License, Version 2.0 \
             (apache.org/licenses/LICENSE-2.0). Core ML conversion by FluidInference \
             (huggingface.co/FluidInference/cohere-transcribe-2.0-nano-coreml, revision 98f452a), \
@@ -152,7 +152,7 @@ struct AcknowledgementsView: View {
         Entry(
             title: "Parakeet Ultra",
             body: """
-            Settings › Advanced › Speech model: Multilingual downloads Parakeet Ultra by Moondream \
+            Settings › Advanced › Speech recognition: Mixed languages downloads Parakeet Ultra by Moondream \
             (huggingface.co/moondream/parakeet-ultra), a post-training of NVIDIA's Parakeet \
             TDT 0.6B v3 (huggingface.co/nvidia/parakeet-tdt-0.6b-v3), both licensed under \
             Creative Commons Attribution 4.0 International \

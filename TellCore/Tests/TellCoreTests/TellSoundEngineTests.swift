@@ -18,7 +18,7 @@ final class TellSoundEngineTests: XCTestCase {
         }
     }
 
-    /// Schnelleres Rechnen darf keinen Ton verändern: FNV-1a über alle Samples, Stand vor der Zeiger-Schleife.
+    /// Schnelleres Rechnen darf keinen Ton verändern: FNV-1a über alle Samples der vier Töne.
     func testSamplesStayBitIdentical() {
         var hash: UInt64 = 0xcbf2_9ce4_8422_2325
         for t in TellTheme.allCases {
@@ -28,7 +28,7 @@ final class TellSoundEngineTests: XCTestCase {
                 }
             }
         }
-        XCTAssertEqual(hash, 0x6361e72fae3d6d6)
+        XCTAssertEqual(hash, 0xe0432783802c7402)
     }
 
     func testPrerenderTime() {

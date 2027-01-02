@@ -39,14 +39,14 @@ final class DoubleTapEscapeContracts: XCTestCase {
         audio[audio.count - 1] = -456
         for (isPrivate, secure, pending) in [(true, false, false), (false, true, false), (false, false, true)] {
             let url = await AppController.saveAbortedRecording(audio, spool: nil, privateStart: isPrivate, secure: secure,
-                                                                pendingCheck: pending ? Task { true } : nil, in: directory)
+                                                                pendingCheck: pending ? Task { .sensitive } : nil, in: directory)
             XCTAssertNil(url)
             XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: directory.path).isEmpty)
         }
         let short = await AppController.saveAbortedRecording(Array(audio.prefix(48_000)), spool: nil, privateStart: false,
                                                             secure: false, pendingCheck: nil, in: directory)
         XCTAssertNil(short)
-        for check in [nil, Task { false }] {
+        for check in [nil, Task { FieldSafety.safe }, Task { FieldSafety.unreadable }] {
             let saved = await AppController.saveAbortedRecording(audio, spool: nil, privateStart: false,
                                                                 secure: false, pendingCheck: check, in: directory)
             let url = try XCTUnwrap(saved)

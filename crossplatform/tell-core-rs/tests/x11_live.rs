@@ -99,6 +99,9 @@ fn x11_types_a_long_dictation_in_pieces_into_a_real_window() {
     // ohne Fenstermanager: Fokus ausdrücklich setzen, Zeiger ins Fenster
     xdotool(&["search", "--sync", "--class", "xterm", "windowfocus"]);
     xdotool(&["mousemove", "200", "200"]);
+    let id = Command::new("xdotool").args(["search", "--class", "xterm"]).output().unwrap().stdout;
+    let classes: Vec<_> = String::from_utf8(id).unwrap().lines().filter_map(|w| tell_core::platform::x11::window_class(w.parse().unwrap())).collect();
+    assert!(classes.iter().any(|c| c.eq_ignore_ascii_case("xterm")), "{classes:?}");
     let text: String = (1..).map(|i| format!("Satz {i}: Tell tippt lange Diktate in Stücken, Größe und Maß bleiben. ")).take_while({
         let mut n = 0;
         move |s: &String| {
@@ -107,6 +110,10 @@ fn x11_types_a_long_dictation_in_pieces_into_a_real_window() {
         }
     }).collect();
     assert!(text.chars().count() > 2000, "{}", text.chars().count());
+    // Mit `xclip`: Markierung und Zwischenablage sind belegt, im Fenster darf trotzdem nur das Diktat ankommen.
+    for selection in ["primary", "clipboard"] {
+        let _ = Command::new("sh").args(["-c", &format!("command -v xclip >/dev/null && printf Markiert | xclip -selection {selection} -i >/dev/null 2>&1")]).status();
+    }
     XdotoolInjector::new(Arc::new(SystemRunner)).insert(&text).unwrap();
     let t = std::time::Instant::now();
     let mut got = String::new();

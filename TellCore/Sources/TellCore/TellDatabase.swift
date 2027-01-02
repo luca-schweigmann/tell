@@ -94,11 +94,8 @@ public final class TellDatabase: @unchecked Sendable {
             #if os(iOS)
             try? FileManager.default.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: path)
             #endif
+            BackupExclusion.apply(to: URL(fileURLWithPath: path))
         }
-        var u = url
-        var values = URLResourceValues()
-        values.isExcludedFromBackup = true
-        try? u.setResourceValues(values)
     }
 
     // MARK: Einträge

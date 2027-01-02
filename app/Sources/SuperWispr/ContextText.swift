@@ -140,7 +140,4 @@ enum ContextText {
         if w.dropFirst().contains(where: \.isUppercase) { return true }
         return w.contains(where: \.isNumber)
     }
-
-    /// Kurze Anweisung für den Voice-Rewrite? (bei Markierung wird das Diktat als Anweisung gelesen)
-    static func looksLikeInstruction(_ s: String) -> Bool { !s.trimmingCharacters(in: .whitespaces).isEmpty }
 }

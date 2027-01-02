@@ -46,16 +46,43 @@ actor LocalSTT {
         var boostSkipped: String?
         /// verworfene Ersetzungen (kleingeschriebenes Original)
         var boostRejected = 0
-        /// Parakeet: Gesamt-Konfidenz und je Token (Start, Ende, Konfidenz), für das Sprach-Gate
-        var confidence: Float = 0
-        var tokens: [(start: Double, end: Double, conf: Float)] = []
+        /// Gesamt-Konfidenz und je Token (Start, Ende, Konfidenz), für das Sprach-Gate. nil = die Engine liefert keine
+        /// (Cohere, Apple) oder der Text kommt aus dem zweiten Lauf an den Sprechpausen.
+        var confidence: Float?
+        var tokens: [(start: Double, end: Double, conf: Float?)] = []
         /// Token-Text je Token (Wortanfang = führendes Leerzeichen), parallel zu `tokens`; ohne Boosting-Ersetzungen
         var pieces: [String] = []
-        /// Sprach-Gate hat zugemacht: Grund + verworfener Text (nur Diagnose)
+        /// `notUnderstood`: gesprochen, aber in einer Schrift, die zu keiner gewählten Sprache passt
+        var status = TranscriptionResult.Status.ok
+        /// Der zweite Lauf an den Sprechpausen hing über die Frist, `text` ist der erste (nur Diagnose)
+        var rerunTimedOut = false
+        /// Sprach-Gate oder Schriftprüfung hat zugemacht: Grund + verworfener Text (nur Diagnose)
         var gated: String?
         var gatedText: String?
         /// wer erkannt hat: `parakeet`, `cohere-nano-metal` oder `cohere-nano-coreml`
         var engine = LocalSTT.parakeetName
+
+        /// Das Ergebnis in der gemeinsamen Form (`contract/asr-outcome-v1.json`)
+        var result: TranscriptionResult {
+            if text.isEmpty, status == .ok { return .init(text: "", status: .notUnderstood, reason: "kein Text") }
+            return .init(text: text, confidence: confidence, status: status, reason: gated)
+        }
+
+        mutating func reject(_ status: TranscriptionResult.Status, _ reason: String) {
+            gatedText = text
+            text = ""
+            gated = reason
+            self.status = status
+        }
+
+        /// Fremde Schrift heißt „nicht verstanden“: kein Text, die Aufnahme bleibt. Kein zweiter Versuch.
+        func checked(_ languages: LanguageSelection) -> Output {
+            let judged = TranscriptionResult.judge(text, languages: languages, speech: { true })
+            guard !text.isEmpty, judged.status == .notUnderstood, let reason = judged.reason else { return self }
+            var out = self
+            out.reject(.notUnderstood, reason)
+            return out
+        }
     }
 
     static let parakeetName = "parakeet"
@@ -196,13 +223,17 @@ actor LocalSTT {
 
     /// Woher die Wahl kommt. Standard: Parakeet (Benches, Selftest); App und Probe rufen `useSettings`.
     private var engineConfig: @Sendable () -> CohereConfig = { .parakeet }
+    /// Frist der Pipeline je Audiolänge, davon lebt der zweite Lauf an den Sprechpausen
+    private var deadline: @Sendable (Double) -> TimeInterval = { DictationPipeline.localDeadline(audioSeconds: $0) }
     private var cohere: any CohereRecognizing = CohereSTT.shared
     /// Warum das letzte Cohere-Diktat bei Parakeet landete (nil = keins)
     private(set) var cohereFallback: String?
 
-    func configure(engine: @escaping @Sendable () -> CohereConfig, cohere recognizer: any CohereRecognizing = CohereSTT.shared) {
+    func configure(engine: @escaping @Sendable () -> CohereConfig, cohere recognizer: any CohereRecognizing = CohereSTT.shared,
+                   deadline: @escaping @Sendable (Double) -> TimeInterval = { DictationPipeline.localDeadline(audioSeconds: $0) }) {
         engineConfig = engine
         cohere = recognizer
+        self.deadline = deadline
     }
 
     /// App und Headless-Probe: Erkennung nach den Einstellungen (`UserDefaults` ist threadsicher)
@@ -224,17 +255,17 @@ actor LocalSTT {
         return await cohere.loadedBackend
     }
 
-    /// Darf ein langes Diktat streamen? Umschreiben braucht immer den ganzen Text. Parakeet-Boosting braucht
+    /// Darf ein langes Diktat streamen? Parakeet-Boosting braucht
     /// Wortzeiten des ganzen Clips, Cohere überspringt Boosting ohnehin (`boostSkipped = "Cohere"`); Glossar-Aliase
     /// und Begriffe wendet die Pipeline am Ende auf den ganzen Text an. Ein aktives Glossar darf Cohere-Streaming
     /// deshalb nicht abschalten (sonst rechnet ein 20-min-Diktat nach dem Loslassen komplett von vorne).
-    nonisolated static func allowsStreaming(rewrite: Bool, boostTerms: [String], engine: ASREngine) -> Bool {
-        !rewrite && (boostTerms.isEmpty || engine == .cohereNano)
+    nonisolated static func allowsStreaming(boostTerms: [String], engine: ASREngine) -> Bool {
+        boostTerms.isEmpty || engine == .cohereNano
     }
 
     /// Wie `allowsStreaming` mit der aktuell konfigurierten Erkennung (auch für Selftest/Probe).
-    func allowsStreaming(rewrite: Bool, boostTerms: [String]) -> Bool {
-        Self.allowsStreaming(rewrite: rewrite, boostTerms: boostTerms, engine: engineConfig().engine)
+    func allowsStreaming(boostTerms: [String]) -> Bool {
+        Self.allowsStreaming(boostTerms: boostTerms, engine: engineConfig().engine)
     }
 
     /// Streaming langer Diktate braucht Wortzeiten: Parakeet immer, Cohere nur auf Metal mit `alignment.json`
@@ -265,7 +296,7 @@ actor LocalSTT {
             out.engine = r.backend.statusName
             let timed = CohereSTT.timedPieces(text: text, words: r.words)
             out.pieces = timed.pieces
-            out.tokens = timed.times.map { (start: $0.start, end: $0.end, conf: Float(0)) }
+            out.tokens = timed.times.map { (start: $0.start, end: $0.end, conf: nil) }
             cohereFallback = nil
             return out
         } catch {
@@ -404,15 +435,56 @@ actor LocalSTT {
 
     /// `timestamps`: Wortzeiten ausdrücklich anfordern (Streaming langer Diktate, Meetings). Normale kurze Diktate
     /// brauchen nur Text; Cohere überspringt dann die Word-Alignment-Köpfe.
+    ///
+    /// Ganze Diktate (mit Sprach-Gate, ohne Wortzeiten) laufen bei zu wenig Text einmal an den Sprechpausen geteilt neu
+    /// (`PauseRerun`); danach entscheidet die Schrift. Stücke (Streaming, Meetings) prüft der Aufrufer am ganzen Text,
+    /// ebenso Dateien (`fileChunk`): Ein verworfenes Stück mittendrin wäre stiller Verlust.
     func transcribe(samples: [Float], boostTerms: [String] = [], gate: Gate = SpeechGate.enabled ? .full : .off,
                     timestamps: Bool = false, configuration: CohereConfig? = nil, fileChunk: Bool = false) async throws -> Output {
         jobs += 1
         defer { endJob() }
+        let started = Date()
+        var out = try await recognize(samples: samples, boostTerms: boostTerms, gate: gate, timestamps: timestamps,
+                                      configuration: configuration, fileChunk: fileChunk)
+        guard gate != .off, !timestamps, out.gated == nil else { return out }
+        let languages = (configuration ?? engineConfig()).languages
+        let first = out.text
+        // Der zweite Lauf darf das Diktat nie kosten: Er bekommt nur, was von der Frist der Pipeline übrig ist.
+        let left = 0.8 * deadline(Double(samples.count) / 16_000) - Date().timeIntervalSince(started)
+        if left > 0, PauseRerun.isNeeded(text: first, seconds: Double(samples.count) / 16_000, languages: languages) {
+            let run = await Self.withBudget(ms: left * 1000) {
+                // Die Frist liegt außen: Ein Abbruch hier drin zählte bei Cohere als Fehler und startete Parakeet
+                try? await PauseRerun.complete(first, samples: samples, languages: languages, budget: .infinity) { piece in
+                    try await self.recognize(samples: piece, boostTerms: boostTerms, gate: .postOnly, timestamps: false,
+                                             configuration: configuration, fileChunk: true).text
+                }.text
+            }
+            switch run {
+            case .done(let text?) where text != first:
+                out.text = text
+                // Konfidenz und Wortzeiten gehören zum ersten Text
+                out.confidence = nil
+                out.tokens = []
+                out.pieces = []
+                out.replacements = []
+            case .done: break
+            case .timedOut:
+                out.rerunTimedOut = true
+                NSLog("Tell: Zweiter Lauf an den Sprechpausen hing über %.1f s, der erste Text gilt", left)
+            }
+            out.ms = Date().timeIntervalSince(started) * 1000
+        }
+        return fileChunk ? out : out.checked(languages)
+    }
+
+    /// Ein Durchgang der gewählten Engine
+    private func recognize(samples: [Float], boostTerms: [String], gate: Gate, timestamps: Bool,
+                           configuration: CohereConfig?, fileChunk: Bool) async throws -> Output {
         let config = configuration ?? engineConfig()
         let useCohere = config.engine == .cohereNano
         if !useCohere, parakeet == nil { throw STTError.notReady }
         if gate == .full, let reason = SpeechGate.pre(samples) {
-            var o = Output(text: "", ms: 0); o.gated = reason; return o
+            var o = Output(text: "", ms: 0); o.reject(.silent, reason); o.gatedText = nil; return o
         }
         if useCohere, var out = await cohereOutput(samples, config, timestamps: timestamps, fileChunk: fileChunk) {
             // Vokabel-Boosting rechnet mit Parakeets Wortzeiten, bei Cohere greift nur das Wörterbuch danach
@@ -473,15 +545,16 @@ actor LocalSTT {
         }
         out.text = out.text.trimmingCharacters(in: .whitespacesAndNewlines)
         if gate != .off, let reason = Self.postGate(out) {
-            out.gatedText = out.text; out.text = ""; out.gated = reason
+            out.reject(.silent, reason)
         }
         out.ms = Date().timeIntervalSince(t) * 1000
         return out
     }
 
-    /// Nachprüfung des Sprach-Gates über Parakeets Konfidenz. Cohere liefert keine (0): dort zählt nur die Pegelprüfung.
+    /// Nachprüfung des Sprach-Gates über Parakeets Konfidenz. Cohere liefert keine: dort zählt nur die Pegelprüfung.
     static func postGate(_ out: Output) -> String? {
-        out.engine == parakeetName ? SpeechGate.post(text: out.text, confidence: out.confidence) : nil
+        guard out.engine == parakeetName, let confidence = out.confidence else { return nil }
+        return SpeechGate.post(text: out.text, confidence: confidence)
     }
 
     // MARK: Vokabel-Boosting
@@ -606,7 +679,6 @@ actor LocalSTT {
         do { _ = try await boostSession(for: terms) } catch { boostError = error.localizedDescription }
     }
 
-    var boostReady: Bool { ctc != nil }
     /// CTC-Modell (Vokabel-Boosting) ist geladen
     var ctcLoaded: Bool { ctc != nil }
 
@@ -654,8 +726,6 @@ actor LocalSTT {
     }
 
     private func setCtcDownloadError(_ e: String) { ctcDownloadError = e }
-
-    var isParakeetLoaded: Bool { asr != nil }
 
     /// Hält die aktive Erkennungs-Pipeline warm (alle paar Minuten 0,5 s Stille). Läuft Cohere, weckt Tell Parakeet nicht mit auf.
     func keepWarm() async {

@@ -14,7 +14,7 @@ use std::{
 use tell_core::asr::{AsrEngine, AsrError, SharedEngine};
 use tell_win::{
     extensions::{ActiveMeetingHandle, MeetingLauncher, MeetingsExtension},
-    mcp::McpAccess,
+    mcp::{Area, McpAccess},
     meetings::{Meeting, MeetingPrivacy, MeetingSession, MeetingStore, Speaker},
     server::{App, Extensions, Platform, Server},
 };
@@ -83,6 +83,8 @@ fn main() {
     tell_core::fsutil::write_atomic(&home.join("webhook-secrets/e2e"), b"0123456789abcdef")
         .unwrap();
     fs::write(home.join("webhooks.json"),json!({"schema":1,"endpoints":[{"id":"probe","url":format!("http://{}/probe",receiver.local_addr().unwrap()),"enabled":true,"secret_ref":"e2e","events":["meeting.started","meeting.completed","meeting.failed","transcript.ready"]}]}).to_string()).unwrap();
+    // Der Bereich ist offen: Nur das Datenschutzprofil hält das lokale Meeting zurück
+    McpAccess::set_area(home, Area::Meetings, true).unwrap();
     let attempts = Arc::new(AtomicUsize::new(0));
     let ext = MeetingsExtension::new(home, Arc::new(Launcher(attempts.clone())));
     let app = App::new(

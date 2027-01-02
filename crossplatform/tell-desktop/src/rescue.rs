@@ -3,11 +3,13 @@
 //!
 //! Zustände: `Empty` → `Holding` (angeboten) → `Inserting` (ein Einfügen läuft, mit Ticket) → `Empty` (eingefügt) oder
 //! zurück nach `Holding` (Einfügen scheiterte). Verwerfen führt aus jedem Zustand nach `Empty`. Ein Einfügen, das nie
-//! zurückmeldet, fällt nach `INSERT_TIMEOUT_MS` von selbst nach `Holding` zurück: die Karte hängt nie.
+//! zurückmeldet, fällt nach `INSERT_TIMEOUT_MS` von selbst nach `Holding` zurück: die Karte hängt nie. Die Frist läuft auf der
+//! monotonen Uhr (`Instant`), ein Zeitabgleich des Rechners verkürzt oder verlängert sie nicht.
 
 use crate::insert::{Blocked, Outcome};
 use serde::Serialize;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 /// Längste Zeit, die ein Einfügen den Zustand `Inserting` halten darf
 pub const INSERT_TIMEOUT_MS: u64 = 10_000;
@@ -70,29 +72,40 @@ pub struct Rescue {
     pub target: Option<isize>,
 }
 
-impl Rescue {
-    /// Eindeutiger Name dieser Karte. Die Aufnahme-ID allein genügt nicht: bei Inkognito ist sie leer.
-    pub fn card_id(&self) -> String {
-        format!("{}-{}", self.at_ms, self.id)
-    }
-}
-
 /// Ausweis eines laufenden Einfügens; nur das jüngste darf es abschließen
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Ticket(u64);
 
+/// Eine angebotene Karte mit ihrer laufenden Nummer
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Card {
+    rescue: Rescue,
+    nr: u64,
+}
+
+impl Card {
+    /// Eindeutiger Name dieser Karte. Aufnahme-ID und Zeit allein genügen nicht: Bei Inkognito ist die ID leer, und zwei
+    /// Karten können in dieselbe Millisekunde fallen.
+    fn name(&self) -> String {
+        format!("{}-{}-{}", self.rescue.at_ms, self.nr, self.rescue.id)
+    }
+    fn view(&self, inserting: bool) -> RescueView {
+        RescueView { card_id: self.name(), detail: self.rescue.cause.detail(), rescue: self.rescue.clone(), inserting }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum State {
     Empty,
-    Holding(Rescue),
-    Inserting { rescue: Rescue, ticket: Ticket, since_ms: u64 },
+    Holding(Card),
+    Inserting { card: Card, ticket: Ticket, since: Instant },
 }
 
 impl State {
-    fn card(&self) -> Option<&Rescue> {
+    fn card(&self) -> Option<&Card> {
         match self {
             State::Empty => None,
-            State::Holding(r) | State::Inserting { rescue: r, .. } => Some(r),
+            State::Holding(card) | State::Inserting { card, .. } => Some(card),
         }
     }
 }
@@ -101,7 +114,7 @@ impl State {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RescueView {
-    /// [`Rescue::card_id`]: „×“ und „Einfügen“ schicken ihn zurück, damit sie nie eine andere Karte treffen
+    /// Name der Karte, eindeutig je Angebot: „×“ und „Einfügen“ schicken ihn zurück, damit sie nie eine andere Karte treffen
     pub card_id: String,
     #[serde(flatten)]
     pub rescue: Rescue,
@@ -124,6 +137,7 @@ pub enum Begin {
 
 #[derive(Debug)]
 pub struct RescueStore {
+    /// Zustand und letzte vergebene Nummer (Karten und Tickets teilen sich den Zähler)
     inner: Mutex<(State, u64)>,
 }
 
@@ -149,35 +163,31 @@ impl RescueStore {
         if rescue.text.trim().is_empty() {
             return;
         }
-        self.with(|s, _| *s = State::Holding(rescue));
+        self.with(|s, next| {
+            *next += 1;
+            *s = State::Holding(Card { rescue, nr: *next });
+        });
     }
 
-    pub fn view(&self, now_ms: u64) -> Option<RescueView> {
-        self.tick(now_ms);
-        self.with(|s, _| match s {
-            State::Empty => None,
-            State::Holding(r) => Some(RescueView { card_id: r.card_id(), detail: r.cause.detail(), rescue: r.clone(), inserting: false }),
-            State::Inserting { rescue, .. } => Some(RescueView { card_id: rescue.card_id(), detail: rescue.cause.detail(), rescue: rescue.clone(), inserting: true }),
-        })
+    pub fn view(&self, now: Instant) -> Option<RescueView> {
+        self.tick(now);
+        self.with(|s, _| s.card().map(|card| card.view(matches!(s, State::Inserting { .. }))))
     }
 
     /// Text für „Kopieren“; die Karte bleibt stehen
     pub fn text(&self) -> Option<String> {
-        self.with(|s, _| match s {
-            State::Empty => None,
-            State::Holding(r) | State::Inserting { rescue: r, .. } => Some(r.text.clone()),
-        })
+        self.with(|s, _| s.card().map(|card| card.rescue.text.clone()))
     }
 
-    pub fn begin_insert(&self, now_ms: u64) -> Begin {
-        self.begin_insert_of(None, now_ms)
+    pub fn begin_insert(&self, now: Instant) -> Begin {
+        self.begin_insert_of(None, now)
     }
 
-    /// Wie `begin_insert`; mit `only` ([`Rescue::card_id`]) startet nur genau diese Karte
-    pub fn begin_insert_of(&self, only: Option<&str>, now_ms: u64) -> Begin {
-        self.tick(now_ms);
+    /// Wie `begin_insert`; mit `only` ([`RescueView::card_id`]) startet nur genau diese Karte
+    pub fn begin_insert_of(&self, only: Option<&str>, now: Instant) -> Begin {
+        self.tick(now);
         self.with(|s, next| match std::mem::replace(s, State::Empty) {
-            other if only.is_some_and(|id| other.card().map(Rescue::card_id).as_deref() != Some(id)) => {
+            other if only.is_some_and(|id| other.card().map(Card::name).as_deref() != Some(id)) => {
                 *s = other;
                 Begin::Changed
             }
@@ -186,10 +196,11 @@ impl RescueStore {
                 *s = busy;
                 Begin::Busy
             }
-            State::Holding(rescue) => {
+            State::Holding(card) => {
                 *next += 1;
                 let ticket = Ticket(*next);
-                *s = State::Inserting { rescue: rescue.clone(), ticket, since_ms: now_ms };
+                let rescue = card.rescue.clone();
+                *s = State::Inserting { card, ticket, since: now };
                 Begin::Go(ticket, rescue)
             }
         })
@@ -198,8 +209,8 @@ impl RescueStore {
     /// Einfügen abschließen: eingefügt → Karte weg, gescheitert → Karte wieder bereit. Ein veraltetes Ticket ändert nichts.
     pub fn finish_insert(&self, ticket: Ticket, inserted: bool) -> bool {
         self.with(|s, _| match s {
-            State::Inserting { ticket: t, rescue, .. } if *t == ticket => {
-                *s = if inserted { State::Empty } else { State::Holding(rescue.clone()) };
+            State::Inserting { ticket: t, card, .. } if *t == ticket => {
+                *s = if inserted { State::Empty } else { State::Holding(card.clone()) };
                 true
             }
             _ => false,
@@ -214,7 +225,7 @@ impl RescueStore {
     /// „×“ auf genau dieser Karte; eine inzwischen neuere bleibt. true = sie war noch da.
     pub fn dismiss_card(&self, card_id: &str) -> bool {
         self.with(|s, _| {
-            let hit = s.card().is_some_and(|r| r.card_id() == card_id);
+            let hit = s.card().is_some_and(|card| card.name() == card_id);
             if hit {
                 *s = State::Empty;
             }
@@ -225,10 +236,7 @@ impl RescueStore {
     /// Die Aufnahme wurde aus dem Verlauf gelöscht: ihre Karte verschwindet mit
     pub fn forget(&self, id: &str) -> bool {
         self.with(|s, _| {
-            let hit = match s {
-                State::Holding(r) | State::Inserting { rescue: r, .. } => r.id == id && !id.is_empty(),
-                State::Empty => false,
-            };
+            let hit = !id.is_empty() && s.card().is_some_and(|card| card.rescue.id == id);
             if hit {
                 *s = State::Empty;
             }
@@ -237,27 +245,42 @@ impl RescueStore {
     }
 
     /// Ein Einfügen ohne Rückmeldung nach `INSERT_TIMEOUT_MS` zurück nach `Holding`
-    pub fn tick(&self, now_ms: u64) {
+    pub fn tick(&self, now: Instant) {
         self.with(|s, _| {
-            if let State::Inserting { rescue, since_ms, .. } = s {
-                if now_ms.saturating_sub(*since_ms) >= INSERT_TIMEOUT_MS {
-                    *s = State::Holding(rescue.clone());
+            if let State::Inserting { card, since, .. } = s {
+                if now.saturating_duration_since(*since) >= Duration::from_millis(INSERT_TIMEOUT_MS) {
+                    *s = State::Holding(card.clone());
                 }
             }
         })
     }
 
     /// Läuft gerade ein Einfügen (für Invarianten-Prüfungen)?
-    pub fn inserting_since(&self) -> Option<u64> {
+    pub fn inserting_since(&self) -> Option<Instant> {
         self.with(|s, _| match s {
-            State::Inserting { since_ms, .. } => Some(*since_ms),
+            State::Inserting { since, .. } => Some(*since),
             _ => None,
         })
     }
 }
 
+/// Uhrzeit, nur als Zeitstempel. Dauern nie daraus rechnen: Der Zeitabgleich stellt sie vor und zurück.
 pub fn now_ms() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+    let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+    #[cfg(test)]
+    let ms = ms.saturating_add_signed(WALL_CLOCK_SKEW.get());
+    ms
+}
+
+#[cfg(test)]
+thread_local! {
+    static WALL_CLOCK_SKEW: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
+}
+
+/// Für Tests: Rechneruhr dieses Threads verstellen
+#[cfg(test)]
+pub(crate) fn set_wall_clock_skew(ms: i64) {
+    WALL_CLOCK_SKEW.set(ms);
 }
 
 #[cfg(test)]
@@ -271,42 +294,59 @@ mod tests {
     /// Zwei Inkognito-Karten: beide ohne Aufnahme-ID, sogar mit gleichem Text
     #[test]
     fn a_click_on_an_old_card_never_touches_the_newer_one() {
-        let s = RescueStore::new();
+        let (s, t0) = (RescueStore::new(), Instant::now());
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
         let card = |at_ms| Rescue { id: String::new(), at_ms, ..r("Hallo") };
         s.offer(card(1));
-        let old = s.view(1).unwrap().card_id;
+        let old = s.view(at(1)).unwrap().card_id;
         s.offer(card(2));
-        let new = s.view(2).unwrap().card_id;
+        let new = s.view(at(2)).unwrap().card_id;
         assert_ne!(old, new);
         assert!(!s.dismiss_card(&old));
-        assert_eq!(s.begin_insert_of(Some(&old), 2), Begin::Changed);
-        assert_eq!(s.view(2).map(|v| (v.card_id, v.inserting)), Some((new.clone(), false)));
-        assert!(matches!(s.begin_insert_of(Some(&new), 2), Begin::Go(..)));
+        assert_eq!(s.begin_insert_of(Some(&old), at(2)), Begin::Changed);
+        assert_eq!(s.view(at(2)).map(|v| (v.card_id, v.inserting)), Some((new.clone(), false)));
+        assert!(matches!(s.begin_insert_of(Some(&new), at(2)), Begin::Go(..)));
         assert!(!s.dismiss_card(&old), "auch nicht während des Einfügens");
-        assert!(s.dismiss_card(&new) && s.view(2).is_none());
-        assert_eq!(s.begin_insert_of(Some(&new), 2), Begin::Changed, "verschwunden ist nicht dasselbe wie nie da");
+        assert!(s.dismiss_card(&new) && s.view(at(2)).is_none());
+        assert_eq!(s.begin_insert_of(Some(&new), at(2)), Begin::Changed, "verschwunden ist nicht dasselbe wie nie da");
+    }
+
+    /// Beide in derselben Millisekunde, ohne Aufnahme-ID, mit gleichem Text: trotzdem zwei Karten
+    #[test]
+    fn cards_of_the_same_millisecond_have_different_names() {
+        let (s, t0) = (RescueStore::new(), Instant::now());
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let card = Rescue { id: String::new(), at_ms: 7, ..r("Hallo") };
+        s.offer(card.clone());
+        let old = s.view(at(1)).unwrap().card_id;
+        assert_eq!(s.view(at(1)).unwrap().card_id, old, "eine Karte behält ihren Namen");
+        s.offer(card);
+        assert_ne!(s.view(at(1)).unwrap().card_id, old);
+        assert!(!s.dismiss_card(&old), "das × der alten trifft die neue nicht");
+        assert_eq!(s.begin_insert_of(Some(&old), at(1)), Begin::Changed);
     }
 
     #[test]
     fn lifecycle_insert_dismiss_and_timeout() {
-        let s = RescueStore::new();
-        assert_eq!(s.begin_insert(0), Begin::Empty);
+        let (s, t0) = (RescueStore::new(), Instant::now());
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        assert_eq!(s.begin_insert(at(0)), Begin::Empty);
         s.offer(r("Hallo"));
-        assert_eq!(s.view(0).unwrap().detail, "Kein Textfeld");
-        let Begin::Go(t, _) = s.begin_insert(0) else { panic!("muss starten") };
-        assert_eq!(s.begin_insert(1), Begin::Busy, "kein zweites Einfügen gleichzeitig");
+        assert_eq!(s.view(at(0)).unwrap().detail, "Kein Textfeld");
+        let Begin::Go(t, _) = s.begin_insert(at(0)) else { panic!("muss starten") };
+        assert_eq!(s.begin_insert(at(1)), Begin::Busy, "kein zweites Einfügen gleichzeitig");
         assert!(s.finish_insert(t, false));
-        assert!(s.view(2).is_some_and(|v| !v.inserting), "gescheitert: Karte bleibt");
-        let Begin::Go(t2, _) = s.begin_insert(3) else { panic!() };
+        assert!(s.view(at(2)).is_some_and(|v| !v.inserting), "gescheitert: Karte bleibt");
+        let Begin::Go(t2, _) = s.begin_insert(at(3)) else { panic!() };
         assert!(!s.finish_insert(t, true), "altes Ticket zählt nicht");
         assert!(s.finish_insert(t2, true));
-        assert!(s.view(4).is_none(), "eingefügt: Karte weg");
+        assert!(s.view(at(4)).is_none(), "eingefügt: Karte weg");
         s.offer(r("Zwei"));
-        let Begin::Go(..) = s.begin_insert(10) else { panic!() };
-        assert!(s.view(10 + INSERT_TIMEOUT_MS).is_some_and(|v| !v.inserting), "hängt nie");
+        let Begin::Go(..) = s.begin_insert(at(10)) else { panic!() };
+        assert!(s.view(at(10 + INSERT_TIMEOUT_MS)).is_some_and(|v| !v.inserting), "hängt nie");
         assert!(s.dismiss());
-        assert!(s.view(0).is_none() && !s.dismiss());
+        assert!(s.view(at(0)).is_none() && !s.dismiss());
         s.offer(r("   "));
-        assert!(s.view(0).is_none(), "leerer Text wird nie angeboten");
+        assert!(s.view(at(0)).is_none(), "leerer Text wird nie angeboten");
     }
 }

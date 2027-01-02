@@ -7,8 +7,9 @@ import os
 /// - `.warmReady`: legacy case kept for Codable compatibility; Build 20 never starts a meeting
 ///   activity for the warm session (Warm-Ready lives in `HexDictationLiveActivity`).
 /// - `.recording`: active meeting capture with live duration timer, optional `"+60s"` pre-roll badge,
-///   marker count, and interactive **Marker** / **Stopp** controls.
+///   marker count, and interactive **Marker** / **Pause** / **Stopp** controls.
 /// - `.interrupted`: paused cleanly by phone call / Siri with flushed spool chunks.
+/// - `.paused`: paused by the user; the timer stands still at the recorded time.
 /// - `.saving` / `.saved`: brief completion feedback before dismissing. `.saved` only after the
 ///   meeting is durably committed (Build 21 P0 #4).
 /// - `.unsaved`: the meeting entry could not be written; its audio stays on the iPhone and Tell
@@ -18,6 +19,7 @@ nonisolated struct TellMeetingActivityAttributes: ActivityAttributes {
         case warmReady
         case recording
         case interrupted
+        case paused
         case saving
         case saved
         case unsaved
@@ -25,13 +27,37 @@ nonisolated struct TellMeetingActivityAttributes: ActivityAttributes {
 
     nonisolated struct ContentState: Codable, Hashable, Sendable {
         var stage: Stage
+        /// Where the timer counts from: the start, moved forward by every pause.
         var startedAt: Date
+        /// Only while paused: the timer stands still here.
+        var pausedAt: Date?
         var warmExpiresAt: Date?
         var includedPreRollSeconds: Int
         var markerCount: Int
         var isLocalOnly: Bool
         var localLabel: String?
         var statusText: String
+
+        /// Never display arbitrary payload text on the Lock Screen.
+        var signal: String? {
+            guard stage == .recording else { return nil }
+            switch statusText {
+            case "Kein Ton", "Sehr leise": return statusText
+            default: return nil
+            }
+        }
+
+        var title: String {
+            switch stage {
+            case .warmReady: "Tell bereit"
+            case .recording: signal ?? "Aufnahme läuft"
+            case .interrupted: "Aufnahme unterbrochen"
+            case .paused: "Pausiert"
+            case .saving: "Wird gesichert"
+            case .unsaved: "Noch nicht gesichert"
+            case .saved: "Meeting gesichert"
+            }
+        }
     }
 
     var meetingID: String
@@ -49,6 +75,7 @@ nonisolated struct TellMeetingActivityAttributes: ActivityAttributes {
         case .warmReady: "Tell · Bereit"
         case .recording: state.isLocalOnly ? "Aufnahme läuft · Nur auf diesem iPhone" : "Aufnahme läuft · Standard"
         case .interrupted: "Aufnahme unterbrochen · Fortsetzen"
+        case .paused: state.isLocalOnly ? "Pausiert · Nur auf diesem iPhone" : "Pausiert · Standard"
         case .saving, .unsaved: state.statusText
         case .saved: "Meeting gesichert"
         }
@@ -59,6 +86,7 @@ nonisolated struct TellMeetingActivityAttributes: ActivityAttributes {
     static func lockScreenState(
         stage: Stage,
         startedAt: Date,
+        pausedAt: Date? = nil,
         warmExpiresAt: Date? = nil,
         includedPreRollSeconds: Int,
         markerCount: Int,
@@ -68,6 +96,7 @@ nonisolated struct TellMeetingActivityAttributes: ActivityAttributes {
         ContentState(
             stage: stage,
             startedAt: startedAt,
+            pausedAt: pausedAt,
             warmExpiresAt: warmExpiresAt,
             includedPreRollSeconds: includedPreRollSeconds,
             markerCount: markerCount,
@@ -84,7 +113,9 @@ nonisolated enum TellMeetingSystemCommand: String, Codable, Sendable {
     /// Home Screen widget „Aufnehmen“: starts a meeting, never stops one. A running meeting stays
     /// as it is and Tell opens it (Oracle #5 P0.2).
     case startMeeting
-    /// Lock Screen „Fortsetzen“ after an interruption.
+    /// Lock Screen „Pause“ while recording.
+    case pauseMeeting
+    /// Lock Screen „Weiter“ after a pause or an interruption.
     case resumeMeeting
     case addMarker
     case stopMeeting
@@ -124,6 +155,8 @@ nonisolated final class TellMeetingCommandBus: @unchecked Sendable {
         switch command {
         case .startOrToggleMeeting, .startMeeting:
             TellMeetingCommandFailure(message: "Meeting konnte nicht gestartet werden. Bitte Tell öffnen und erneut versuchen.")
+        case .pauseMeeting:
+            TellMeetingCommandFailure(message: "Aufnahme konnte nicht pausiert werden. Bitte Tell öffnen und erneut versuchen.")
         case .resumeMeeting:
             TellMeetingCommandFailure(message: "Aufnahme konnte nicht fortgesetzt werden. Bitte Tell öffnen und erneut versuchen.")
         case .addMarker:
@@ -217,10 +250,24 @@ nonisolated struct RecordMeetingIntent: AudioRecordingIntent, LiveActivityIntent
     }
 }
 
-/// Lock Screen „Fortsetzen“: resumes a meeting an interruption paused.
+/// Lock Screen „Pause“: closes the microphone, the meeting stays open.
+nonisolated struct PauseMeetingIntent: LiveActivityIntent {
+    static let title: LocalizedStringResource = "Meeting pausieren"
+    static let description = IntentDescription("Pausiert die laufende Tell-Meeting-Aufnahme.")
+    static let isDiscoverable = false
+
+    init() {}
+
+    func perform() async throws -> some IntentResult {
+        try await TellMeetingCommandBus.shared.dispatch(.pauseMeeting)
+        return .result()
+    }
+}
+
+/// Lock Screen „Weiter“: resumes a paused or interrupted meeting.
 nonisolated struct ResumeMeetingIntent: AudioRecordingIntent, LiveActivityIntent {
     static let title: LocalizedStringResource = "Meeting fortsetzen"
-    static let description = IntentDescription("Setzt eine unterbrochene Tell-Meeting-Aufnahme fort.")
+    static let description = IntentDescription("Setzt eine pausierte oder unterbrochene Tell-Meeting-Aufnahme fort.")
     static let isDiscoverable = false
 
     init() {}

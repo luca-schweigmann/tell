@@ -247,6 +247,21 @@ final class FullKeyboardEngineTests: XCTestCase {
         XCTAssertEqual(target.text, "")
     }
 
+    /// A finger that drifts up to 12.5 pt past its key's target keeps its letter; a real slide
+    /// further on types the neighbour.
+    func testADriftAcrossAKeysBorderKeepsItsLetterUntilTheCushionEnds() throws {
+        for (past, expected) in [(CGFloat(8), "f"), (CGFloat(12), "f"), (CGFloat(14), "g")] {
+            let before = target.text
+            let key = try XCTUnwrap(engine.layout.key(.character("f")))
+            let end = CGPoint(x: key.hitFrame.maxX + past, y: key.frame.midY)
+            XCTAssertEqual(engine.layout.hitTest(end)?.kind, .character("g"))
+            down(1, .character("f"))
+            engine.touchMoved(id: 1, to: end)
+            engine.touchEnded(id: 1, at: end)
+            XCTAssertEqual(target.text, before + expected, "\(past) pt past the border")
+        }
+    }
+
     func testAcceleratingDeleteRampAndWordDelete() {
         type("hello world")
         down(1, .delete)
@@ -282,3 +297,133 @@ final class FullKeyboardEngineTests: XCTestCase {
         XCTAssertEqual(engine.shift.state, .off)
     }
 }
+
+#if DEBUG
+extension FullKeyboardEngineTests {
+    func testRepeatedDictionaryRequestsReuseOnlyTheCurrentLanguage() {
+        let checker = SystemTextChecker()
+        for (index, code) in ["en_US", "de_DE", "en_US"].enumerated() {
+            checker.useLanguage(code)
+            let guesses = checker.guesses(for: "keyboadr")
+            let completions = checker.completions(for: "keyboar")
+            XCTAssertEqual(checker.guesses(for: "keyboadr"), guesses)
+            XCTAssertEqual(checker.completions(for: "keyboar"), completions)
+            XCTAssertEqual(checker.candidateQueries, (index + 1) * 2)
+        }
+    }
+
+    func testFirstKeyboardLayoutBudget() {
+        LanguageSettings().keyboardLanguages = [.german, .english]
+        FullKeyboardSettings().numberRow = true
+        let model = KeyboardViewModel()
+        model.needsGlobeKey = true
+        var samples: [Double] = []
+        var layouts = 0
+        var suggestions = 0
+        for _ in 0..<25 {
+            autoreleasepool {
+                let start = CACurrentMediaTime()
+                let view = FullKeyboardView(model: model, target: target)
+                view.frame = CGRect(x: 0, y: 0, width: 402, height: view.preferredHeight)
+                view.layoutIfNeeded()
+                samples.append((CACurrentMediaTime() - start) * 1_000)
+                layouts = max(layouts, view.engine.layoutBuilds)
+                suggestions = max(suggestions, view.engine.suggestionPasses)
+                XCTAssertEqual(view.engine.layout.language, .german)
+                XCTAssertTrue(view.engine.layout.hasNumberRow)
+                XCTAssertNotNil(view.engine.layout.key(.globe))
+                XCTAssertEqual(view.engine.layout.width, 402)
+                XCTAssertFalse(view.hasAllocatedRecordingPanel)
+                let count = view.engine.layoutBuilds
+                view.setNeedsLayout()
+                view.layoutIfNeeded()
+                XCTAssertEqual(view.engine.layoutBuilds, count)
+            }
+        }
+        let median = samples.sorted()[samples.count / 2]
+        print("Keyboard init + layout (25 mounts): median \(median) ms, first \(samples[0]) ms, builds \(layouts), suggestions \(suggestions)")
+        XCTAssertLessThanOrEqual(layouts, 2, "One configuration and one UIKit geometry pass")
+        XCTAssertEqual(suggestions, 1)
+        XCTAssertLessThan(median, 1000.0 / 60)
+    }
+
+    func testExtensionDefersTypingModelsUntilVisible() {
+        let controller = UIInputViewController()
+        let model = KeyboardViewModel()
+        model.inputViewController = controller
+        LanguageSettings().keyboardLanguages = [.english]
+        FullKeyboardSettings().swipeTyping = true
+        let view = FullKeyboardView(model: model, target: target)
+        XCTAssertNil(view.plane.swipe)
+        XCTAssertEqual(view.engine.suggestionPasses, 0)
+        view.keyboardDidAppear()
+        XCTAssertNotNil(view.plane.swipe)
+        XCTAssertEqual(view.engine.suggestionPasses, 1)
+        view.keyboardDidAppear()
+        XCTAssertEqual(view.engine.suggestionPasses, 1)
+        withExtendedLifetime(controller) {}
+    }
+
+    func testStripRefreshesOnceForTapAndEcho() async {
+        let host = TextViewTarget()
+        let view = FullKeyboardView(model: KeyboardViewModel(), target: host)
+        view.keyboardDidAppear()
+        let initial = view.stripRefreshes
+        tap(.character("t"), on: view.plane)
+        view.textDidChange()
+        XCTAssertEqual(host.field.text, "t")
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+        XCTAssertEqual(view.stripRefreshes, initial + 1)
+    }
+
+    func testTypingAndHostEchoInTextView() throws {
+        LanguageSettings().keyboardLanguages = [.german]
+        let host = TextViewTarget()
+        let view = FullKeyboardView(model: KeyboardViewModel(), target: host)
+        view.frame = CGRect(x: 0, y: 0, width: 402, height: view.preferredHeight)
+        view.layoutIfNeeded()
+        let start = view.engine.suggestionPasses
+        let word = "hallo"
+        for letter in word {
+            tap(.character(String(letter)), on: view.plane)
+            view.textDidChange()
+        }
+        XCTAssertEqual(host.field.text, word)
+        let count = view.engine.suggestionPasses
+        print("Keyboard suggestion passes for \(word.count) taps + echoes: \(count - start)")
+        XCTAssertEqual(count - start, word.count)
+        view.textDidChange()
+        XCTAssertEqual(view.engine.suggestionPasses, count)
+        host.field.autocorrectionType = .no
+        view.textDidChange()
+        XCTAssertEqual(view.engine.suggestionPasses, count + 1)
+        host.field.selectedRange = NSRange(location: 1, length: 3)
+        view.textDidChange()
+        XCTAssertEqual(view.engine.suggestionPasses, count + 2)
+        tap(.character("i"), on: view.plane)
+        XCTAssertEqual(host.field.text, "hio")
+    }
+}
+
+/// Feed the key plane into UIKit's own selection and editing implementation.
+@MainActor
+private final class TextViewTarget: KeyboardTextTarget {
+    let field = UITextView()
+    init() { field.autocapitalizationType = .none }
+    var documentContextBeforeInput: String? { (field.text as NSString).substring(to: field.selectedRange.location) }
+    var documentContextAfterInput: String? { (field.text as NSString).substring(from: NSMaxRange(field.selectedRange)) }
+    var selectedText: String? { (field.text as NSString).substring(with: field.selectedRange) }
+    var hasText: Bool { field.hasText }
+    var autocorrectionType: UITextAutocorrectionType? { field.autocorrectionType }
+    var autocapitalizationType: UITextAutocapitalizationType? { field.autocapitalizationType }
+    var keyboardType: UIKeyboardType? { field.keyboardType }
+    var returnKeyType: UIReturnKeyType? { field.returnKeyType }
+    var keyboardAppearance: UIKeyboardAppearance? { field.keyboardAppearance }
+    var smartQuotesType: UITextSmartQuotesType? { field.smartQuotesType }
+    var smartDashesType: UITextSmartDashesType? { field.smartDashesType }
+    func insertText(_ text: String) { field.insertText(text) }
+    func deleteBackward() { field.deleteBackward() }
+}
+#endif

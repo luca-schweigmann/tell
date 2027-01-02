@@ -74,6 +74,12 @@ struct MeetingNotesModel: Equatable {
             }
             blocks.append(Block(id: "b\(i)", rows: rows))
         }
+        for (kind, title) in [(EvidencedClaim.Kind.decision, "Entscheidungen"), (.fact, "Überblick")] {
+            let rows = s.overview.filter { $0.kind == kind }.enumerated().map { i, c in
+                claimRow(c, id: "\(kind.rawValue)\(i)")
+            }
+            if !rows.isEmpty { blocks.append(Block(id: kind.rawValue, title: title, rows: rows)) }
+        }
         let loose = items.filter { $0.noteId == nil }
         for (i, item) in loose.enumerated() {
             let ev = item.evidence.map { [$0] } ?? []
@@ -82,7 +88,7 @@ struct MeetingNotesModel: Equatable {
                     links: HybridSynthesizer.numberLinks(in: item.text, evidence: ev), owner: owner(item.ownerId), due: item.due, doneKey: item.key),
             ]))
         }
-        for (i, g) in s.gaps.enumerated() {
+        for (i, g) in s.gaps.enumerated() where !s.bullets.isEmpty || s.overview.isEmpty {
             let text = g.line ?? g.keywords.map { $0.prefix(1).uppercased() + $0.dropFirst() }.joined(separator: ", ")
             blocks.append(Block(id: "g\(i)", title: i == 0 ? "Nicht notiert" : nil, rows: [
                 Row(id: "g\(i)", kind: .gap, text: text, stamp: g.t0, time: g.excerpt.t0, evidence: [g.excerpt],

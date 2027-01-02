@@ -90,6 +90,8 @@ struct Last {
     at: f64,
     uploaded: usize,
     downloaded: usize,
+    #[serde(default)]
+    quarantined: usize,
 }
 
 fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
@@ -228,9 +230,14 @@ fn run(home: &Path, pairing: &Pairing, platform: &mut impl Platform) -> Result<V
         at: now(),
         uploaded,
         downloaded,
+        quarantined: session.quarantine().len(),
     };
     write_json(&folder(home).join("last.json"), &last)?;
-    Ok(json!({"uploaded":uploaded,"downloaded":downloaded}))
+    let mut counts = json!({"uploaded":uploaded,"downloaded":downloaded});
+    if last.quarantined > 0 {
+        counts["quarantined"] = json!(last.quarantined);
+    }
+    Ok(counts)
 }
 
 /// Synchronous. Call on an IO worker. Only syncRun, syncDeliver, syncRotate,

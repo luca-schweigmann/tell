@@ -10,6 +10,7 @@
 //   onboarding  fresh install: 4-step onboarding, empty Wörterbuch, sync off (add &obStep=3 to jump to „Fertig“)
 //   recording   a meeting is running (live levels, live transcript, notes)
 //   cliprec     a video clip is recording (live timer, mic level)
+//   cliprescue  an interrupted recording that „default“ has as a finished video
 //   noworker    like default, but no Clip-Worker configured yet (Link teilen opens the setup drawer)
 //   syncoff     everything filled, Geräte-Sync off
 //   empty       no data at all (empty states)
@@ -157,7 +158,7 @@ function baseState() {
     profiles: [],
     clipSettings: { excluded: [], videoKey: "", videoMode: "screen", deliverToAgent: true, t3Thread: "" },
     status: { ok: true, version: "0.3.0", platform: "windows", mode: "installed", engineReady: true, engineName: "Parakeet", recording: false, busy: false, pending: 0, hotkey: "rightalt", mic: "mic-usb", autostart: true, syncEnabled: true, meetingActive: false, update: { state: "uptodate", version: "0.3.0" } },
-    config: { meetingPrivacy: "standard", hotkey: "rightalt", mic: "mic-usb", avoidBluetooth: true, style: "auto", preRollMs: 300, autostart: true, onboardingDone: true, hudAnchor: "topCenter", pillStyle: "compact", theme: "system" },
+    config: { meetingPrivacy: "standard", hotkey: "rightalt", languages: "auto", mic: "mic-usb", avoidBluetooth: true, style: "auto", preRollMs: 300, autostart: true, onboardingDone: true, hudAnchor: "topCenter", pillStyle: "compact", theme: "system" },
     mics: [
       { id: "mic-usb", name: "Shure MV7 (USB)", bluetooth: false, isDefault: false },
       { id: "mic-int", name: "Mikrofonarray (Realtek Audio)", bluetooth: false, isDefault: true },
@@ -198,7 +199,7 @@ function baseState() {
     recording: null,
     shares: {},
     worker: { configured: true, host: "clips.example.com" },
-    mcp: { dictationsShared: false, sharedMeetings: ["m1"], sharedClips: [], mcpCommand: '"C:\\Program Files\\Tell\\tell.exe" mcp' },
+    mcp: { dictationsShared: false, meetings: "selected", clips: "off", words: "on", locked: false, sharedClipCount: 0, meetingImport: false, sharedMeetings: ["m1"], sharedClips: [], mcpCommand: '"C:\\Program Files\\Tell\\tell.exe" mcp' },
     glossary: [
       { term: "GraphQL", aliases: ["graph ql", "graf kuel"] },
       { term: "Velopack", aliases: ["velo pack"] },
@@ -214,6 +215,8 @@ function baseState() {
     feedback: [],
     glossaryPosts: [],
     hudPreviews: 0,
+    rescue: null,
+    inserts: 0,
     configPosts: [],
   };
 }
@@ -226,8 +229,10 @@ function scenario(name) {
   S = baseState();
   if (name === "onboarding") { S.config.onboardingDone = false; S.status.engineReady = false; onboardingEngineTimer = setTimeout(() => (S.status.engineReady = true), 6000); S.sync = SYNC_OFF(); S.status.syncEnabled = false; S.glossary = []; S.detectedCall = null; }
   if (name === "linux" || name === "linux-fresh") {
-    Object.assign(S.status, { platform: "linux", daemon: true, hotkey_ok: true, engineName: null, syncEnabled: false, autostart: false });
-    S.mcp = { dictationsShared: false, sharedMeetings: [], mcpCommand: "tell mcp" };
+    Object.assign(S.status, { platform: "linux", daemon: true, hotkey_ok: true, engineName: null, syncEnabled: false, autostart: false, capabilities: { platform: "linux", clips: true } });
+    S.clips = S.clips.map(c => ({ ...c, studioStyle: "original" }));
+    S.recoverable = [{ id: "r1", title: "Video", timestamp: epochAgo(HOUR), audioSec: 42 }];
+    S.mcp = { dictationsShared: false, meetings: "off", clips: "off", words: "on", locked: false, sharedClipCount: 0, meetingImport: false, sharedMeetings: [], mcpCommand: "tell mcp" };
     S.config.mic = ""; S.config.autostart = false; S.mics = []; S.sync = SYNC_OFF();
     if (name === "linux-fresh") {
       Object.assign(S.status, { daemon: false, engineReady: false });
@@ -245,6 +250,7 @@ function scenario(name) {
     S.status.pending = 1; S.history.unshift({ id: "rec-pending", timestamp: Date.now() - MIN, text: "", rawText: "", durationSec: 12, status: "pending", app: "Slack", iconKey: "slack" });
   }
   if (name === "cliprec") S.recording = { id: "c" + Date.now().toString(36), startedAt: Date.now() - 37_000, mode: "screen", mic: true, camera: false, privacy: "standard", studioStyle: "obsidian" };
+  if (name === "cliprescue") { const c = S.clips.shift(); S.recoverable = [{ id: c.id, title: c.title, timestamp: c.timestamp, audioSec: c.durationSec }]; }
   if (name === "noworker") S.worker = { configured: false, host: null };
   if (name === "syncoff") { S.sync = SYNC_OFF(); S.status.syncEnabled = false; }
   if (name === "empty") { S.history = []; S.meetings = []; S.clips = []; S.glossary = []; S.snippets = []; S.detectedCall = null; }
@@ -293,9 +299,14 @@ function storeState() {
   S.status.version = "1.4.0"; S.status.update = { state: "store" };
 }
 
-function startMeeting({ privacy = "standard", title } = {}) {
-  S.active = { id: "live-" + Date.now().toString(36), startedAt: Date.now() / 1000, privacy, title: title || "", micLevel: 0, sysLevel: 0, segments: [], notes: [] };
+function startMeeting({ privacy, title } = {}) {
+  privacy ??= S.config.meetingPrivacy || "standard";   // wie extensions/meetings.rs: ohne Angabe gilt der gespeicherte Standard
+  S.active = { id: "live-" + Date.now().toString(36), startedAt: Date.now() / 1000, privacy, title: title || "", micLevel: 0, sysLevel: 0, segments: [], markers: [], notes: [], paused: false, pausedSec: 0 };
   S.status.meetingActive = true;
+}
+function activeOut() {
+  const a = S.active; if (!a) return null;
+  return { ...a, elapsedSec: (a.paused ? a.pausedAt : Date.now() / 1000) - a.startedAt - a.pausedSec };
 }
 const LIVE_LINES = [
   ["you", "Gut, dann gehen wir die offenen Punkte durch."],
@@ -314,7 +325,7 @@ function level(phase, speed = 1) {
   return Math.min(1, env * (0.45 + 0.5 * Math.abs(Math.sin(t * 7.1 + phase * 3)) * Math.abs(Math.sin(t * 3.3 + phase))));
 }
 setInterval(() => {
-  if (!S.active) return;
+  if (!S.active || S.active.paused) return;
   S.active.micLevel = level(0, 1);
   S.active.sysLevel = level(2.1, 0.8) * 0.8;
   const el = Date.now() / 1000 - S.active.startedAt;
@@ -335,7 +346,8 @@ function clipOut(c) {
 }
 function meetingDetailOut(x) {
   const d = S.meetingDetail[x.id] || { segments: [], markers: [], notes: [], synthesis: null };
-  return { ...x, segments: d.segments, markers: d.markers, notes: d.notes, synthesis: d.synthesis };
+  return { ...x, segments: d.segments, markers: d.markers, notes: d.notes, synthesis: d.synthesis,
+    sharedWithMcp: x.privacy === "standard" && (S.mcp.meetings === "on" || S.mcp.sharedMeetings.includes(x.id)) };
 }
 function recordingOut() {
   const r = S.recording; if (!r) return null;
@@ -396,7 +408,7 @@ function search(q) {
 }
 
 const HOTKEY_RE = /^((ctrl|shift|alt|win)\+)*(rightalt|rightctrl|rightshift|capslock|pause|space|insert|home|end|pageup|pagedown|scrolllock|mouse[345]|f([1-9]|1[0-9]|2[0-4])|[a-z0-9])$/;
-const ENUMS = { meetingPrivacy: ["standard", "local"], style: ["auto", "light", "raw"], hudAnchor: ["topLeft", "topCenter", "topRight", "bottomLeft", "bottomCenter", "bottomRight"], pillStyle: ["compact", "sculpted", "ambient"], theme: ["system", "light", "dark"] };
+const ENUMS = { activationMode: ["auto", "hold", "toggle"], meetingPrivacy: ["standard", "local"], videoPrivacy: ["standard", "local"], style: ["auto", "light", "raw"], hudAnchor: ["topLeft", "topCenter", "topRight", "bottomLeft", "bottomCenter", "bottomRight"], pillStyle: ["compact", "sculpted", "ambient"], theme: ["system", "light", "dark"] };
 
 const hits = {};
 // /__mock/hold: status requests wait with the state of their arrival until /__mock/release
@@ -413,14 +425,14 @@ async function handleApi(req, res, url) {
 
   if (p === "/api/status" && m === "GET" && holding) {
     // /__mock/hold: answer later with the state of now (a stale, slow status request)
-    const snapshot = { ...S.status, onboardingDone: S.config.onboardingDone, syncEnabled: S.sync.enabled, syncPhase: S.sync.phase, meetingActive: !!S.active, detectedCall: S.active ? null : S.detectedCall, hotkey: S.config.hotkey };
+    const snapshot = { ...S.status, onboardingDone: S.config.onboardingDone, syncEnabled: S.sync.enabled, syncPhase: S.sync.phase, meetingActive: !!S.active, meetingPaused: !!S.active?.paused, detectedCall: S.active ? null : S.detectedCall, hotkey: S.config.hotkey };
     held.push({ res, snapshot });
     return;
   }
-  if (p === "/api/status" && m === "GET") return json(res, 200, { ...S.status, onboardingDone: S.config.onboardingDone, syncEnabled: S.sync.enabled, syncPhase: S.sync.phase, meetingActive: !!S.active, detectedCall: S.active ? null : S.detectedCall, hotkey: S.config.hotkey });
+  if (p === "/api/status" && m === "GET") return json(res, 200, { ...S.status, onboardingDone: S.config.onboardingDone, syncEnabled: S.sync.enabled, syncPhase: S.sync.phase, meetingActive: !!S.active, meetingPaused: !!S.active?.paused, detectedCall: S.active ? null : S.detectedCall, hotkey: S.config.hotkey });
   if (p === "/api/history" && m === "GET") {
     const q = (url.searchParams.get("q") || "").toLowerCase();
-    return json(res, 200, { ok: true, items: S.history.filter(h => !q || h.text.toLowerCase().includes(q)) });
+    return json(res, 200, { ok: true, items: S.history.filter(h => !q || h.text.toLowerCase().includes(q)), rescue: S.rescue });
   }
   if (p === "/api/history/recover" && m === "POST") {
     await delay(700);
@@ -439,7 +451,9 @@ async function handleApi(req, res, url) {
   if ((mm = p.match(/^\/api\/history\/([^/]+)$/)) && m === "DELETE") { S.history = S.history.filter(h => h.id !== decodeURIComponent(mm[1])); return json(res, 200, { ok: true }); }
 
   // Verlauf fragt danach, solange die Maus auf einem Eintrag steht oder einer offen ist
-  if (p === "/api/rescue" && m === "GET") return json(res, 200, { ok: true, rescue: null });
+  if (p === "/api/rescue" && m === "GET") return json(res, 200, { ok: true, rescue: S.rescue });
+  if (p === "/api/rescue/dismiss" && m === "POST") { if (S.rescue?.cardId === body.id) S.rescue = null; return json(res, 200, { ok: true }); }
+  if (p === "/api/history/last/insert" && m === "POST") { S.inserts++; S.rescue = null; return json(res, 200, { ok: true }); }
 
   if (p === "/api/search" && m === "GET") return json(res, 200, { ok: true, ...search(url.searchParams.get("q") || "") });
   if ((mm = p.match(/^\/api\/icons\/([^/]+)$/)) && m === "GET") {
@@ -448,12 +462,22 @@ async function handleApi(req, res, url) {
     res.writeHead(200, { "Content-Type": "image/svg+xml", "Cache-Control": "max-age=3600" }); return res.end(svg);
   }
 
-  if (p === "/api/meetings" && m === "GET") return json(res, 200, { ok: true, active: S.active, items: S.meetings, detectedCall: S.active ? null : S.detectedCall });
-  if (p === "/api/meetings/start" && m === "POST") { if (S.active) return json(res, 409, { ok: false, error: "Es läuft schon ein Meeting." }); await delay(200); startMeeting(body); S.detectedCall = null; return json(res, 200, { ok: true, active: S.active }); }
+  if (p === "/api/meetings" && m === "GET") return json(res, 200, { ok: true, active: activeOut(), items: S.meetings, detectedCall: S.active ? null : S.detectedCall });
+  if (p === "/api/meetings/start" && m === "POST") { if (S.active) return json(res, 409, { ok: false, error: "Es läuft schon ein Meeting." }); await delay(200); startMeeting(body); S.detectedCall = null; return json(res, 200, { ok: true, active: activeOut() }); }
+  if (/^\/api\/meetings\/(pause|resume)$/.test(p) && m === "POST") {
+    const a = S.active; if (!a) return json(res, 409, { ok: false, error: "Kein Meeting aktiv." });
+    const now = Date.now() / 1000, pause = p.endsWith("/pause");
+    if (pause !== a.paused) {
+      if (pause) a.pausedAt = now; else a.pausedSec += now - a.pausedAt;
+      a.paused = pause; a.micLevel = a.sysLevel = 0;
+      a.markers.push({ ts: now - a.startedAt, text: pause ? "Pausiert" : "Fortgesetzt", kind: pause ? "trackStopped" : "trackStarted" });
+    }
+    return json(res, 200, { ok: true, active: activeOut() });
+  }
   if (p === "/api/meetings/stop" && m === "POST") {
     if (!S.active) return json(res, 409, { ok: false, error: "Kein Meeting aktiv." });
     await delay(350);
-    const a = S.active, durationSec = Math.round(Date.now() / 1000 - a.startedAt);
+    const a = S.active, durationSec = Math.round(activeOut().elapsedSec);
     const id = "m" + Date.now().toString(36);
     const x = { id, title: a.title || "", startedAt: a.startedAt, durationSec, privacy: a.privacy, segmentCount: a.segments.length, summary: "", finished: true };
     S.meetings.unshift(x);
@@ -516,6 +540,9 @@ async function handleApi(req, res, url) {
     if (m === "GET") return json(res, 200, { ok: true, ...S.mcp });
     if (m === "POST") {
       if (typeof body.dictationsShared === "boolean") S.mcp.dictationsShared = body.dictationsShared;
+      for (const area of ["meetings", "clips", "words"]) if (typeof body[area] === "boolean") S.mcp[area] = body[area] ? "on" : "off";
+      if (typeof body.meetings === "boolean" && !body.meetings) S.mcp.sharedMeetings = [];
+      if (typeof body.meetingImport === "boolean") S.mcp.meetingImport = body.meetingImport;
       if (typeof body.meetingId === "string") {
         const x = S.meetings.find(x => x.id === body.meetingId);
         if (!x) return json(res, 404, { ok: false, error: "Meeting nicht gefunden." });
@@ -527,8 +554,9 @@ async function handleApi(req, res, url) {
   }
 
   // Überblick wie `mcp::overview`; Anlegen, Sperren und Verbinden prüft `tests/ui_agents_sync_e2e.mjs` am echten Server
+  if (p === "/api/agents/lock" && m === "POST") { S.mcp.locked = !!body.locked; return json(res, 200, { ok: true, locked: S.mcp.locked }); }
   if (p === "/api/agents" && m === "GET") return json(res, 200, {
-    ok: true, locked: false, port: 47821, fixedPort: true, apiUrl: "http://127.0.0.1:47821/v1", mcpUrl: "http://127.0.0.1:47821/mcp",
+    ok: true, locked: S.mcp.locked, port: 47821, fixedPort: true, apiUrl: "http://127.0.0.1:47821/v1", mcpUrl: "http://127.0.0.1:47821/mcp",
     tokens: [{ id: "t1", name: "Claude Code", prefix: "tell_4f9c…", scopes: ["read:meetings", "mcp"] }],
     scopes: [["read:meetings", "Freigegebene Meetings lesen"], ["read:dictations", "Diktatverlauf lesen"], ["mcp", "MCP über HTTP"]].map(([id, label]) => ({ id, label })),
     webhooks: [{ id: "wh-1", url: "https://hooks.example.com/tell", events: ["meeting.completed"], enabled: true, secretOk: true }],
@@ -563,7 +591,7 @@ async function handleApi(req, res, url) {
   if (p === "/api/clips/record/start" && m === "POST") {
     if (S.recording) return json(res, 409, { ok: false, error: "Es läuft schon eine Aufnahme." });
     if (!["screen", "window", undefined].includes(body.mode)) return json(res, 400, { ok: false, error: "Ungültiger Modus" });
-    S.recording = { id: "c" + Date.now().toString(36), startedAt: Date.now(), mode: body.mode || "screen", mic: body.mic !== false, camera: !!body.camera, privacy: body.privacy || "standard", studioStyle: body.studioStyle || "obsidian" };
+    S.recording = { id: "c" + Date.now().toString(36), startedAt: Date.now(), mode: body.mode || "screen", mic: body.mic !== false, camera: !!body.camera, privacy: body.privacy || S.config.videoPrivacy || "standard", studioStyle: body.studioStyle || "obsidian" };
     return json(res, 200, { ok: true, recording: recordingOut() });
   }
   if (p === "/api/clips/record/status" && m === "GET") return json(res, 200, { ok: true, recording: recordingOut() });
@@ -617,6 +645,11 @@ async function handleApi(req, res, url) {
     if (c.privacy !== "standard" && c.shareUrl) { c.shareUrl = null; warning = null; }
     return json(res, 200, { ok: true, item: clipOut(c), warning });
   }
+  if ((mm = p.match(/^\/api\/clips\/([^/]+)\/partial$/)) && m === "DELETE") {
+    const id = decodeURIComponent(mm[1]);
+    if (!S.recoverable.some(r => r.id === id)) return json(res, 409, { ok: false, error: "Diese Aufnahme ist schon gesichert oder verworfen." });
+    S.recoverable = S.recoverable.filter(r => r.id !== id); return json(res, 200, { ok: true });
+  }
   if ((mm = p.match(/^\/api\/clips\/([^/]+)\/copy$/)) && m === "POST") return json(res, 200, { ok: true });
   if ((mm = p.match(/^\/api\/clips\/([^/]+)$/))) {
     const id = decodeURIComponent(mm[1]); const c = S.clips.find(c => c.id === id);
@@ -666,7 +699,7 @@ async function handleApi(req, res, url) {
     if (m === "GET") return json(res, 200, { ...S.config });
     if (m === "POST") {
       // wie server.rs: erst alles prüfen, dann schreiben; unbekannte Schlüssel → 400
-      const allowed = ["hotkey", "mic", "meetingPrivacy", "avoidBluetooth", "style", "preRollMs", "autostart", "onboardingDone", "hudAnchor", "pillStyle", "theme", "autoLearn"];
+      const allowed = ["hotkey", "activationMode", "languages", "mic", "meetingPrivacy", "videoPrivacy", "avoidBluetooth", "style", "preRollMs", "autostart", "onboardingDone", "hudAnchor", "pillStyle", "theme", "autoLearn"];
       for (const [k, v] of Object.entries(body)) {
         if (k === "ok") continue;
         if (!allowed.includes(k)) return json(res, 400, { ok: false, error: `Unknown or invalid setting: ${k}` });
@@ -750,7 +783,9 @@ const server = createServer(async (req, res) => {
       S.status.engineReady = url.searchParams.get("ready") === "1";
       return json(res, 200, { ok: true, engineReady: S.status.engineReady });
     }
-    if (url.pathname === "/__mock/state") return json(res, 200, { config: S.config, configPosts: S.configPosts, hudPreviews: S.hudPreviews, mcp: S.mcp, feedback: S.feedback, glossaryPosts: S.glossaryPosts, notes: Object.fromEntries(Object.entries(S.meetingDetail).map(([k, v]) => [k, v.notes])), activeNotes: S.active?.notes || null, todos: S.meetingDetail.m1?.synthesis?.todos?.map(t => t.done) });
+    // /__mock/rescue?card=…: eine Rettungskarte wie nach einem misslungenen Einfügen, ohne `card` keine
+    if (url.pathname === "/__mock/rescue") { const id = url.searchParams.get("card"); S.rescue = id ? { id: "rec-" + id, cardId: id, text: `Karte ${id}`, detail: "gesichert" } : null; return json(res, 200, { ok: true }); }
+    if (url.pathname === "/__mock/state") return json(res, 200, { config: S.config, configPosts: S.configPosts, hudPreviews: S.hudPreviews, inserts: S.inserts, mcp: S.mcp, feedback: S.feedback, glossaryPosts: S.glossaryPosts, notes: Object.fromEntries(Object.entries(S.meetingDetail).map(([k, v]) => [k, v.notes])), activeNotes: S.active?.notes || null, todos: S.meetingDetail.m1?.synthesis?.todos?.map(t => t.done) });
     if (url.pathname === "/" || url.pathname === "/index.html") {
       if (url.searchParams.has("mock")) scenario(url.searchParams.get("mock"));
       const eng = url.searchParams.get("engine");
@@ -764,4 +799,4 @@ const server = createServer(async (req, res) => {
     res.writeHead(404); res.end();
   } catch (e) { json(res, 500, { ok: false, error: String(e) }); }
 });
-server.listen(PORT, "127.0.0.1", () => console.log(`Tell UI mock: http://127.0.0.1:${server.address().port}/?mock=default  (scenarios: default, onboarding, recording, cliprec, noworker, syncoff, empty, offline, update)`));
+server.listen(PORT, "127.0.0.1", () => console.log(`Tell UI mock: http://127.0.0.1:${server.address().port}/?mock=default  (scenarios: default, onboarding, recording, cliprec, cliprescue, noworker, syncoff, empty, offline, update)`));

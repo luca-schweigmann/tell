@@ -22,11 +22,6 @@ enum PreRollPolicy {
         return mode
     }
 
-    /// Warm-Fenster nach einem Diktat (0 = sofort aus).
-    static func warmWindow(mode: AudioCapture.PreRoll, onBattery: Bool, lowPowerMode: Bool) -> TimeInterval {
-        effectiveMode(mode, onBattery: onBattery, lowPowerMode: lowPowerMode) == .warm ? warmWindowAC : 0
-    }
-
     /// Darf ein Geräte-/Formatwechsel ohne Aufnahme den Eingang wieder aufbauen? Nur wenn kein Bluetooth, kein
     /// Stromsparmodus, Bildschirm und Sitzung aktiv und (`.always` oder `.warm` am Netzteil innerhalb des Warm-Fensters).
     static func shouldStayWarm(mode: AudioCapture.PreRoll, isBluetooth: Bool, onBattery: Bool, lowPowerMode: Bool,

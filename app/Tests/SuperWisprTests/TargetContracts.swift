@@ -13,7 +13,6 @@ enum TargetContracts {
     static func run(report: @escaping Report) async {
         await composerDelivery(report: report)
         await codingAgent(report)
-        selectionBug(report)
         await selectionBugPipeline(report)
         appShotFollows(report: report)
         config(report)
@@ -74,7 +73,7 @@ enum TargetContracts {
         let twoStep = ["fokussieren", "warte 0.06", "schreibe text", "⌘V", "schreibe files", "⌘V", "warte 0.25", "schreibe appShot"]
         // (b) kein Composer auffindbar → 0× ⌘V, ehrlich nur Zwischenablage
         let (b, fb) = await run(t3, focused: false, findable: false, image: true)
-        // (c) nur Text, Fokus sitzt → genau 1× ⌘V, kein Umschreiben
+        // (c) nur Text, Fokus sitzt → genau 1× ⌘V
         let (c, fc) = await run(t3, focused: true, findable: false, image: false)
         // Terminal: nie ⌘V (mehrzeiliger Text würde an der Shell ausgeführt), nicht nach vorn holen, nur Zwischenablage
         let (d, fd) = await run("com.mitchellh.ghostty", focused: false, findable: false, image: true)
@@ -260,47 +259,19 @@ enum TargetContracts {
                installed ? "T3 Code installiert" : "T3 Code nicht installiert")
     }
 
-    /// Root-Cause: Chromium meldet `AXSelectedText` auch für Markierungen in Lesetext. Voice-Edit darf nur auf eine
-    /// Auswahl in einem editierbaren Feld anspringen, sonst schreibt Tell das Zitat um und fügt es ins Eingabefeld ein.
-    static func selectionBug(_ report: Report) {
-        let E = ContextCapture.selectionEditable
-        report("Live-Bug Auswahl: Markierung in Lesetext (Web-Bereich, statischer Text, Gruppe) ist nie editierbar",
-               !E("AXWebArea", false) && !E("AXStaticText", false) && !E("AXGroup", true) && !E(nil, true)
-               && !E("AXTextArea", false) && E("AXTextArea", true) && E("AXTextField", true) && E("AXComboBox", true), "")
-        var quote = DictationContext(bundleID: "com.t3tools.t3code")
-        quote.selectedText = "Wir nehmen vierzig Stück."
-        quote.selectionEditable = false
-        var field = quote
-        field.selectionEditable = true
-        let W = AppController.wantsVoiceEdit
-        report("Live-Bug Auswahl: Zitat markiert in T3 Code → normales Diktat, kein Voice-Edit",
-               !quote.canVoiceEdit && !W(quote, false, true, false, true)
-               && field.canVoiceEdit && W(field, false, true, false, true)
-               && !W(field, true, true, false, true) && !W(field, false, true, true, true), "")
-    }
-
-    /// Ende-zu-Ende über die Pipeline: Auswahl liegt als Kontext vor, Session sagt „kein Voice-Edit“ → eingefügt wird
-    /// genau das Diktat, nie die Markierung (auch nicht umgeschrieben).
     static func selectionBugPipeline(_ report: Report) async {
         let r = PipelineContracts.Rig()
         let said = PipelineContracts.text("das sieht gut aus")
         let rf = FakePolishModel(); rf.answer = { _ in "• Wir nehmen vierzig Stück." }
         var ctx = DictationContext(bundleID: "com.t3tools.t3code")
         ctx.selectedText = "Wir nehmen vierzig Stück."
-        let rewrite = AppController.wantsVoiceEdit(ctx: ctx, t3: false, allowRewrite: true, rawMode: false, canRewrite: true)
         var p = r.pipeline(local: said); p.polisher = LocalPolisher(engine: .auto, model: rf)
-        let out = await p.run(samples: [Int16](repeating: 0, count: 16_000), r.req("com.t3tools.t3code", ctx: ctx, rewrite: rewrite))
-        let callsNew = rf.calls
+        let out = await p.run(samples: [Int16](repeating: 0, count: 16_000), r.req("com.t3tools.t3code", ctx: ctx))
         let pasted = r.pasted.joined()
-        // Gegenprobe mit der alten Regel (jede Auswahl = Voice-Edit): genau das gemeldete Fehlbild
-        let old = PipelineContracts.Rig()
-        var po = old.pipeline(local: said); po.polisher = LocalPolisher(engine: .auto, model: rf)
-        _ = await po.run(samples: [Int16](repeating: 0, count: 16_000), old.req("com.t3tools.t3code", ctx: ctx, rewrite: ctx.hasSelection))
-        report("Live-Bug Auswahl: eingefügt wird das Diktat, nie das markierte Zitat (alte Regel schrieb das Zitat um)",
-               !rewrite && out.kind == .pasted(.pasted) && callsNew == 0
-               && !pasted.contains("vierzig") && pasted.lowercased().contains("sieht gut aus")
-               && rf.lastPrompt?.contains("vierzig") == true && old.pasted.joined().contains("vierzig"),
-               "neu „\(pasted)“, alt „\(old.pasted.joined())“")
+        report("Live-Bug Auswahl: eingefügt wird das Diktat, nie das markierte Zitat",
+               out.kind == .pasted(.pasted) && rf.calls == 0
+               && !pasted.contains("vierzig") && pasted.lowercased().contains("sieht gut aus"),
+               "Eingefügt: \(pasted)")
     }
 
     private static func config(_ report: Report) {

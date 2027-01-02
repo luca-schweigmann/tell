@@ -4,34 +4,15 @@ use std::{
     process::Command,
 };
 
-include!("ui/assemble.rs");
-
 fn main() {
     println!("cargo:rerun-if-changed=Cargo.toml");
     println!("cargo:rerun-if-changed=assets/tell.ico");
-    println!("cargo:rerun-if-changed=ui/assemble.rs");
-    println!("cargo:rerun-if-changed=ui/template.html");
-    // Oberfläche: `ui/template.html` + Module (`ui/assemble.rs`) → `OUT_DIR/index.html`, eingebettet von `server.rs`
-    let html = match assemble_ui(Path::new("ui")) {
-        Ok((html, sources)) => {
-            for source in sources {
-                println!("cargo:rerun-if-changed={}", source.display());
-            }
-            html
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !Path::new("ui/template.html").exists() => {
-            "<!doctype html><html lang=\"de\"><head><meta charset=\"utf-8\"><title>Tell</title></head><body><h1>Tell</h1><p>Tell läuft im Infobereich.</p></body></html>".to_string()
-        }
-        Err(e) => panic!("Tell UI: {e}"),
-    };
-    let out_dir = PathBuf::from(env::var_os("OUT_DIR").unwrap());
-    fs::write(out_dir.join("index.html"), html).unwrap();
-
     // SignPath Foundation erzwingt PE-Metadaten (ProductName + ProductVersion) via File Metadata Restrictions. Dieselbe
     // Ressource trägt das App-Symbol (`1 ICON`): Explorer, Taskleiste, Alt+Tab und Velopack-Verknüpfungen zeigen Tell.
     // GNU-Prüfbauten (Linux-Gate, Wine) nehmen windres, wenn es da ist; ohne lädt die App das Symbol zur Laufzeit aus dem ICO.
     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         let msvc = env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc");
+        let out_dir = PathBuf::from(env::var_os("OUT_DIR").unwrap());
         embed_windows_version_info(&out_dir, msvc);
     }
 }

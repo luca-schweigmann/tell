@@ -22,6 +22,7 @@ use tell_core::{
     daemon::{request, Daemon, DaemonError, End, Services, Started, StopCapture, Stopper},
     platform::{CmdOutput, HotkeyBackend, InjectError, ScriptedRunner, TextInjector},
 };
+use tell_linux::relay_http::CurlHttp;
 
 pub struct Rng(u64);
 
@@ -161,5 +162,47 @@ impl Service {
     pub fn stop(self) {
         self.stopper.stop();
         self.thread.join().unwrap().unwrap();
+    }
+}
+
+// MARK: Relay mit TLS
+
+/// `relay.py`: echtes TLS auf 127.0.0.1, spricht das Relay und den Video-Server
+pub struct Relay {
+    pub dir: tempfile::TempDir,
+    child: std::process::Child,
+}
+
+impl Relay {
+    pub fn start() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/relay.py");
+        let child = std::process::Command::new("python3").arg("-I").arg(script).arg(dir.path()).spawn().expect("python3");
+        let relay = Self { dir, child };
+        eventually("Relay bereit", || relay.path("port").exists());
+        relay
+    }
+    pub fn path(&self, name: &str) -> PathBuf {
+        self.dir.path().join(name)
+    }
+    pub fn mode(&self, mode: &str) {
+        std::fs::write(self.path("mode"), mode).unwrap();
+    }
+    pub fn log(&self) -> Vec<Value> {
+        std::fs::read_to_string(self.path("log")).unwrap_or_default().lines().map(|l| serde_json::from_str(l).unwrap()).collect()
+    }
+    pub fn argv(&self) -> String {
+        std::fs::read_to_string(self.path("argv")).unwrap_or_default()
+    }
+    /// Der Zugang aus dem Produkt, nur mit dem `curl`, das hierher führt
+    pub fn client(&self, home: &Path) -> CurlHttp {
+        CurlHttp { program: self.path("bin/curl"), ..CurlHttp::new(home) }
+    }
+}
+
+impl Drop for Relay {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }

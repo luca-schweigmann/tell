@@ -231,6 +231,16 @@ struct ArchiveAndAgentTests {
         #expect(store.load().first?.notes.map(\.text) == m.notes.map(\.text))
     }
 
+    @Test("Backup: auch ein schon vorhandener Meeting-Ordner (Agent-Freigaben legen ihn zuerst an) bleibt außen vor")
+    func existingFolderStaysOutOfBackup() throws {
+        let dir = Self.tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        #expect(MeetingArchive(dir: dir, keys: InMemoryJournalKey()).save(SyntheticMeeting.make(profile: .point)))
+        let fresh = URL(fileURLWithPath: dir.path, isDirectory: true)
+        #expect(try fresh.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup == true)
+    }
+
     @Test("Agent-JSON: POINT ohne Freigabe nur Metadaten (kein Titel, keine Notizen, keine Zitate)")
     func protectedWithheld() async throws {
         let m = SyntheticMeeting.make(profile: .point)

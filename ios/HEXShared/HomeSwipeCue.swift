@@ -53,8 +53,6 @@ final class DotSwipeCueHostView: UIView {
         }
     }
 
-    var debugElapsedTime: Float { Float(elapsed) }
-    var debugVisibility: Float { visibilitySpring.x }
     var debugIsPaused: Bool { displayLink?.isPaused ?? true }
 
     private var metalLayer: CAMetalLayer {

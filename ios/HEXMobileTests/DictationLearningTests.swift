@@ -190,6 +190,28 @@ final class DictationEditTrackerTests: XCTestCase {
         DictationEditTracker.Context(before: before, after: after, hasText: !((before ?? "") + (after ?? "")).isEmpty)
     }
 
+    func testOnlyConfirmedDictationsAddFrequencyWithoutSequences() throws {
+        let name = "DictationWords-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let store = LearnedWordsStore(defaults: defaults)
+        tracker.onKeptDictation = { store.recordDictation($0) }
+        let text = "Heute Meeting, Meeting. test@example.com"
+        for _ in 0..<2 {
+            tracker.willInsert(heard: text, inserted: text, context: context(""))
+            tracker.finish(context(text))
+        }
+        tracker.willInsert(heard: text, inserted: text, context: context(""))
+        tracker.didUndo()
+        tracker.finish(nil)
+        tracker.willInsert(heard: nil, inserted: text, context: context(""))
+        tracker.finish(context(text))
+        let reopened = LearnedWordsStore(defaults: defaults)
+        XCTAssertEqual(reopened.usage.frequency("meeting"), 2)
+        XCTAssertEqual(reopened.usage.frequency("example"), 0)
+        XCTAssertTrue(reopened.usage.followers(after: "heute").isEmpty)
+    }
+
     func testDeletingAndDictatingAgainIsARedictation() {
         tracker.willInsert(heard: "meet at cloud nine", inserted: "Meet at cloud nine.", context: context(""))
         tracker.observe(context("Meet at cloud nine."), fromKeys: true)
@@ -243,12 +265,14 @@ final class TypingJournalLearningTests: XCTestCase {
         )
     }
 
-    func testLearnedFixesReachTheAppAndCanBeSwitchedOffOrDeleted() {
+    func testLearnedFixesReachTheAppAndCanBeSwitchedOffOrDeleted() async {
         let journal = TypingJournal(directory: directory, settings: settings)
         journal.recordDictation(fixResult())
+        TypingJournal.waitForWrites()
         XCTAssertTrue(TypingJournal.storedDictationCorrections(settings: settings, directory: directory).isEmpty)
         journal.recordDictation(fixResult())
         journal.recordDictation(DictationEditResult(outcome: .kept, wordCount: 3))
+        TypingJournal.waitForWrites()
 
         let expected = [DictationCorrection(heard: "cloud", meant: "Claude")]
         XCTAssertEqual(TypingJournal.storedDictationCorrections(settings: settings, directory: directory), expected)
@@ -266,10 +290,11 @@ final class TypingJournalLearningTests: XCTestCase {
         XCTAssertTrue(TypingJournal.storedDictationCorrections(settings: settings, directory: directory).isEmpty, "off applies nothing")
         settings.isEnabled = true
 
-        TypingJournal.delete(in: directory, settings: settings)
+        _ = await TypingJournal.delete(in: directory, settings: settings)
         XCTAssertTrue(TypingJournal.load(from: directory.appendingPathComponent(TypingJournal.fileName)).isEmpty)
         XCTAssertTrue(journal.dictationCorrections().isEmpty, "a journal still in memory forgets too")
         journal.save()
+        TypingJournal.waitForWrites()
         XCTAssertTrue(TypingJournal.load(from: directory.appendingPathComponent(TypingJournal.fileName)).isEmpty,
                       "and never writes the old data back")
     }
@@ -280,6 +305,7 @@ final class TypingJournalLearningTests: XCTestCase {
         keyboard.recordDictation(fixResult())
         keyboard.recordDictation(fixResult())
         app.record(.retyped, typed: "teh", final: "the")
+        TypingJournal.waitForWrites()
         let stored = TypingJournal.load(from: directory.appendingPathComponent(TypingJournal.fileName))
         XCTAssertEqual(stored.dictationFixes.first?.count, 2, "the app's write keeps the keyboard's dictation fixes")
         XCTAssertEqual(stored.corrections.count, 1)
@@ -347,123 +373,9 @@ final class TypingJournalLearningTests: XCTestCase {
     }
 }
 
-/// A host that reports only the end of the text before the cursor, as UIKit does for a long
-/// field (often the last 150–400 characters, and at line breaks).
-@MainActor
-private final class TruncatedContextField: FixtureTextTarget {
-    let limit: Int
-
-    init(limit: Int, text: String = "") {
-        self.limit = limit
-        super.init(text: text)
-    }
-
-    override var documentContextBeforeInput: String? {
-        guard let before = super.documentContextBeforeInput else { return nil }
-        return before.count > limit ? String(before.suffix(limit)) : before
-    }
-}
-
-/// A host whose context can briefly be unreadable while a keyboard transition runs.
-@MainActor
-private final class RecoveringContextField: FixtureTextTarget {
-    var readable = true
-
-    override var documentContextBeforeInput: String? {
-        readable ? super.documentContextBeforeInput : nil
-    }
-}
-
-/// Show what I say and Type as I speak: the live words as the recogniser sends them, and the
-/// field kept exactly as it would be without them.
+/// Live preview: the live words as the recogniser sends them.
 @MainActor
 final class LiveDictationTests: XCTestCase {
-    func testLongDictationWithTruncatedContextKeepsFollowingAndTakesBackEverything() throws {
-        let field = TruncatedContextField(limit: 200)
-        let typing = try XCTUnwrap(LiveFieldTyping(target: field))
-        let first = String(repeating: "Alpha beta gamma delta. ", count: 24)
-        XCTAssertGreaterThan(first.count, 500)
-        typing.show(first)
-        XCTAssertEqual(field.text, first)
-        XCTAssertFalse(typing.stopped)
-        let revised = String(first.prefix(250)) + String(repeating: "Omega sigma tau. ", count: 20)
-        typing.show(revised)
-        XCTAssertFalse(typing.stopped, "a host showing only the tail must not stop the live words")
-        XCTAssertEqual(field.text, revised)
-        XCTAssertTrue(typing.takeBack(), "the whole long dictation is taken back, not left to be doubled")
-        XCTAssertEqual(field.text, "")
-    }
-
-    func testHandOverAfterLongDictationReplacesLiveWordsExactlyOnce() throws {
-        let field = TruncatedContextField(limit: 200)
-        let live = LiveDictationText()
-        let typing = KeyboardLiveTyping(target: field)
-        typing.attach(live)
-        live.begin(showsPreview: false, typesIntoField: true)
-        let spoken = String(repeating: "Alpha beta gamma delta. ", count: 24)
-        live.update(LiveTranscript(settled: spoken, tentative: ""))
-        XCTAssertGreaterThan(field.text.count, 500)
-        let context = try XCTUnwrap(typing.handOver())
-        XCTAssertEqual(field.text, "", "the live words are all taken back")
-        let final = "The final dictation goes in once."
-        let insertion = TranscriptFormatter.insertionText(
-            for: final, beforeContext: context.before, afterContext: context.after
-        )
-        field.insertText(insertion)
-        XCTAssertEqual(field.text, final)
-        live.end()
-        XCTAssertEqual(field.text, final, "ending the live text after hand-over changes nothing")
-    }
-
-    func testLiveTextEndingBeforeHandOverStillLeavesOnlyTheFinalText() throws {
-        let field = TruncatedContextField(limit: 200)
-        let live = LiveDictationText()
-        let typing = KeyboardLiveTyping(target: field)
-        typing.attach(live)
-        live.begin(showsPreview: false, typesIntoField: true)
-        live.update(LiveTranscript(settled: String(repeating: "Alpha beta gamma delta. ", count: 24), tentative: ""))
-        XCTAssertGreaterThan(field.text.count, 500)
-        live.end()
-        XCTAssertEqual(field.text, "", "cancel takes back the live words even from a truncated host")
-        XCTAssertNil(typing.handOver(), "no live words remain to hand over")
-        let insertion = TranscriptFormatter.insertionText(
-            for: "Final once.", beforeContext: field.documentContextBeforeInput, afterContext: field.documentContextAfterInput
-        )
-        field.insertText(insertion)
-        XCTAssertEqual(field.text, "Final once.")
-    }
-
-    func testLeftoverWordsFromAHiddenKeyboardAreTakenBackWhenHostReportsOnlyTheTail() throws {
-        let field = TruncatedContextField(limit: 200)
-        let typed = " " + String(repeating: "words left by the hidden keyboard. ", count: 15)
-        XCTAssertGreaterThan(typed.count, 500)
-        field.insertText("Note: " + typed)
-        let resumed = try XCTUnwrap(LiveFieldTyping(resuming: typed, in: field))
-        XCTAssertTrue(resumed.takeBack())
-        XCTAssertEqual(field.text, "Note: ")
-    }
-
-    func testHandOverRetriesWordsWhenTheContextWasBrieflyUnreadable() throws {
-        let field = RecoveringContextField(text: "")
-        let live = LiveDictationText()
-        let typing = KeyboardLiveTyping(target: field)
-        typing.attach(live)
-        live.begin(showsPreview: false, typesIntoField: true)
-        live.update(LiveTranscript(settled: "See you at ten.", tentative: ""))
-        XCTAssertEqual(field.text, "See you at ten.")
-        field.readable = false
-        live.end()
-        XCTAssertEqual(field.text, "See you at ten.", "unreadable context can't be taken back yet")
-        field.readable = true
-        let context = try XCTUnwrap(typing.handOver(), "the words are still taken back once readable")
-        XCTAssertEqual(field.text, "")
-        let insertion = TranscriptFormatter.insertionText(
-            for: "See you at ten.", beforeContext: context.before, afterContext: context.after
-        )
-        field.insertText(insertion)
-        XCTAssertEqual(field.text, "See you at ten.", "the final text goes in once, not twice")
-    }
-
     func testVolatileResultsReplaceTheTailAndFinalOnesSettle() {
         var words = LiveTranscriptAccumulator()
         words.apply("Hey", isFinal: false)
@@ -475,26 +387,6 @@ final class LiveDictationTests: XCTestCase {
         words.apply(" Can you grab a table?", isFinal: true)
         XCTAssertEqual(words.transcript.settled, "Hey, I am running late. Can you grab a table?")
         XCTAssertTrue(words.transcript.tentative.isEmpty)
-    }
-
-    func testAFieldTheAppEmptiedWithTheWordsInItWasSent() throws {
-        let field = FixtureTextTarget(text: "")
-        var typing = try XCTUnwrap(LiveFieldTyping(target: field))
-        for message in ["See you at ten", "Bring the slides", "And the notes"] {
-            typing.show(message)
-            XCTAssertEqual(field.text, message)
-            XCTAssertFalse(typing.wasSent)
-            while field.hasText { field.deleteBackward() }
-            XCTAssertTrue(typing.wasSent, "the app emptied the field: a send")
-            typing.show(message + " please")
-            XCTAssertEqual(field.text, "", "the sent dictation types nothing more")
-            typing = try XCTUnwrap(LiveFieldTyping(target: field), "the fresh dictation")
-            XCTAssertEqual(typing.base, "")
-        }
-        typing.show("Thanks")
-        XCTAssertEqual(field.text, "Thanks", "typed from its first word")
-        XCTAssertTrue(typing.takeBack())
-        XCTAssertEqual(field.text, "", "✓'s text goes into the empty field, the sent words nowhere")
     }
 
     /// After a send the keyboard forgets Undo for the text that left the field, and Undo after
@@ -533,126 +425,15 @@ final class LiveDictationTests: XCTestCase {
         defer { defaults.removePersistentDomain(forName: suite) }
         let settings = LiveDictationSettings(defaults: defaults)
         XCTAssertFalse(settings.showsPreview)
-        XCTAssertFalse(settings.typesIntoField)
         settings.showsPreview = true
         XCTAssertTrue(LiveDictationSettings(defaults: defaults).showsPreview)
         settings.showsPreview = false
-        XCTAssertFalse(settings.wantsLiveWords)
-        // Live typing into the host field is permanently off; setting it writes false.
-        settings.typesIntoField = true
-        XCTAssertFalse(settings.typesIntoField)
-        XCTAssertFalse(LiveDictationSettings(defaults: defaults).wantsLiveWords)
+        XCTAssertFalse(settings.showsPreview)
         // An old build's stored "into field" preference migrates to the safe keyboard preview.
         defaults.set(true, forKey: LiveDictationSettings.typingKey)
-        XCTAssertFalse(settings.typesIntoField)
-        XCTAssertTrue(settings.legacyTypesIntoField)
-        XCTAssertTrue(LiveDictationSettings(defaults: defaults).wantsLiveWords)
-        XCTAssertEqual(settings.liveWords(translating: false, fieldTakesTyping: true).typesIntoField, false)
-    }
-
-    func testTypesTheWordsRevisesOnlyTheTailAndHandsTheFieldBack() throws {
-        let field = FixtureTextTarget(text: "Running 10 min late,")
-        let typing = try XCTUnwrap(LiveFieldTyping(target: field))
-        typing.show("I am running")
-        XCTAssertEqual(field.text, "Running 10 min late, I am running", "a space before the words, as a dictation gets")
-        typing.show("I am running about 730.")
-        typing.show("I am running about 7.30. Can")
-        XCTAssertEqual(field.text, "Running 10 min late, I am running about 7.30. Can")
-        XCTAssertEqual(typing.typed, " I am running about 7.30. Can")
-        XCTAssertTrue(typing.takeBack())
-        XCTAssertEqual(field.text, "Running 10 min late,", "the dictation's own text goes in as without Type as I speak")
-        XCTAssertEqual(typing.base, "Running 10 min late,")
-    }
-
-    func testStopsAndLeavesTheFieldOnceItNoLongerEndsWithTheWords() throws {
-        let field = FixtureTextTarget(text: "")
-        let typing = try XCTUnwrap(LiveFieldTyping(target: field))
-        typing.show("See you at")
-        field.insertText("!")
-        typing.show("See you at ten")
-        XCTAssertTrue(typing.stopped)
-        XCTAssertEqual(field.text, "See you at!")
-        XCTAssertFalse(typing.takeBack(), "never deletes what someone else typed")
-        XCTAssertEqual(field.text, "See you at!")
-
-        let moved = FixtureTextTarget(text: "Hi ")
-        let second = try XCTUnwrap(LiveFieldTyping(target: moved))
-        second.show("there")
-        moved.adjustTextPosition(byCharacterOffset: -2)
-        XCTAssertFalse(second.takeBack(), "the cursor moved: the words stay")
-        XCTAssertEqual(moved.text, "Hi there")
-    }
-
-    func testWordsLeftByAHiddenKeyboardAreReplacedOnlyWhereTheFieldStillEndsWithThem() throws {
-        let field = FixtureTextTarget(text: "Note: Hey, I'm running")
-        let resumed = try XCTUnwrap(LiveFieldTyping(resuming: " Hey, I'm running", in: field))
-        XCTAssertEqual(resumed.base, "Note:")
-        XCTAssertTrue(resumed.takeBack())
-        XCTAssertEqual(field.text, "Note:", "the held text then goes in as if they were never typed")
-
-        XCTAssertNil(LiveFieldTyping(resuming: " Hey, I'm running", in: FixtureTextTarget(text: "Hey, I'm running late")))
-        let quoted = FixtureTextTarget(text: "I\u{2019}m late")
-        XCTAssertNotNil(LiveFieldTyping(resuming: "I'm late", in: quoted), "a host's smart apostrophe is still the word typed")
-    }
-
-    func testAHostThatReportsNothingIsNeverRevised() throws {
-        let field = LaggingField(text: "Hello")
-        field.lag = .nothing
-        XCTAssertNil(LiveFieldTyping(target: field), "a field with text whose app reports none can't be checked")
-
-        let empty = LaggingField(text: "")
-        empty.lag = .nothing
-        let typing = try XCTUnwrap(LiveFieldTyping(target: empty))
-        typing.show("One")
-        typing.show("One two")
-        XCTAssertTrue(typing.stopped)
-        XCTAssertEqual(empty.text, "One", "stops instead of deleting what it can't see")
-    }
-
-    func testNeverTypesInPrivateFieldsOrOverASelection() {
-        XCTAssertFalse(LiveFieldTyping.mayType(secure: true, content: nil, selected: nil))
-        XCTAssertFalse(LiveFieldTyping.mayType(secure: nil, content: .password, selected: nil))
-        XCTAssertFalse(LiveFieldTyping.mayType(secure: nil, content: .oneTimeCode, selected: nil))
-        XCTAssertFalse(LiveFieldTyping.mayType(secure: nil, content: nil, selected: "late"))
-        XCTAssertTrue(LiveFieldTyping.mayType(secure: false, content: .emailAddress, selected: ""))
-    }
-
-    /// Build 35: live words never type into the host field; an old "into field" preference
-    /// migrates to the keyboard preview, including in restricted fields.
-    func testIntoFieldNeverTypesIntoTheFieldAndMigratesToKeyboardPreview() throws {
-        let suite = "LiveWordsFallbackTests"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defaults.removePersistentDomain(forName: suite)
-        defer { defaults.removePersistentDomain(forName: suite) }
-        let settings = LiveDictationSettings(defaults: defaults)
-        func words(preview: Bool, legacyTyping: Bool, translating: Bool = false, field: Bool = true) -> [Bool] {
-            settings.showsPreview = preview
-            defaults.set(legacyTyping, forKey: LiveDictationSettings.typingKey)
-            let words = settings.liveWords(translating: translating, fieldTakesTyping: field)
-            return [words.showsPreview, words.typesIntoField]
-        }
-        XCTAssertEqual(words(preview: false, legacyTyping: true), [true, false], "old Into field now shows safely in the keyboard preview")
-        XCTAssertEqual(words(preview: false, legacyTyping: true, translating: true), [true, false], "translation shows in the keyboard preview, never in the field")
-        XCTAssertEqual(words(preview: false, legacyTyping: true, field: false), [true, false], "a restricted field still never receives live words")
-        XCTAssertFalse(settings.typesIntoField, "live typing is permanently off even if an old default is true")
-        XCTAssertEqual(words(preview: true, legacyTyping: false, translating: true), [true, false], "Explicit preview")
-        XCTAssertEqual(words(preview: false, legacyTyping: false, translating: true, field: false), [false, false], "Off")
-        XCTAssertEqual(words(preview: true, legacyTyping: true), [true, false], "both of 1.0.4's switches: preview only, never into field")
-        XCTAssertEqual(words(preview: true, legacyTyping: true, translating: true), [true, false])
-
-        XCTAssertTrue(LiveFieldTyping.types(in: FixtureTextTarget(text: "Running late")))
-        let password = FixtureTextTarget(text: "")
-        password.isSecureTextEntry = true
-        XCTAssertFalse(LiveFieldTyping.types(in: password))
-        let code = FixtureTextTarget(text: "")
-        code.textContentType = .oneTimeCode
-        XCTAssertFalse(LiveFieldTyping.types(in: code))
-        let selection = FixtureTextTarget(text: "Running late")
-        selection.selectedText = "late"
-        XCTAssertFalse(LiveFieldTyping.types(in: selection))
-        let silent = LaggingField(text: "Hello")
-        silent.lag = .nothing
-        XCTAssertFalse(LiveFieldTyping.types(in: silent), "a host that reports no text")
+        XCTAssertTrue(LiveDictationSettings(defaults: defaults).showsPreview)
+        settings.showsPreview = false
+        XCTAssertFalse(settings.showsPreview, "switching it off also forgets the old choice")
     }
 }
 

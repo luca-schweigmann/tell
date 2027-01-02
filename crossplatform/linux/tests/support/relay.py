@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tell-Relay auf 127.0.0.1 mit echtem TLS (Protokoll wie `tell-relay-worker`), nur für Tests.
+"""Tell-Relay auf 127.0.0.1 mit echtem TLS (Protokoll wie `tell-relay-worker`, unter `/upload/` wie `clip-worker`), nur für Tests.
 
     relay.py <Ordner>
 
@@ -44,7 +44,7 @@ class Relay(http.server.BaseHTTPRequestHandler):
         body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
         bearer = self.headers.get("Authorization") or ""
         with lock, open(at("log"), "a") as f:
-            f.write(json.dumps({"method": self.command, "path": self.path, "bearer": bearer, "size": len(body)}) + "\n")
+            f.write(json.dumps({"method": self.command, "path": self.path, "bearer": bearer, "size": len(body), "title": self.headers.get("X-Tell-Title")}) + "\n")
         how = mode()
         if how == "redirect":
             return self.reply(302, headers=[("Location", "https://localhost/umgeleitet")])
@@ -56,6 +56,9 @@ class Relay(http.server.BaseHTTPRequestHandler):
             time.sleep(0.01)
         url = urllib.parse.urlsplit(self.path)
         parts = url.path.strip("/").split("/")
+        if parts[0] == "upload" and how != "refuse":  # Video-Server (`clip-worker`)
+            link = f"https://localhost/c/{parts[1]}"
+            return self.reply(200 if self.command == "DELETE" else 201, json.dumps({"ok": True, "url": link}).encode())
         with lock:
             # Das erste Token eines Tresors gilt, wie beim echten Relay
             if how == "refuse" or len(parts) < 4 or not bearer.startswith("Bearer ") or tokens.setdefault(parts[2], bearer) != bearer:

@@ -61,6 +61,7 @@ pub(super) fn engine_spec(layout: &Layout, config: &Config) -> tell_core::asr::E
         runtime: layout.home.join("runtime").join("onnxruntime.dll"),
         threads: tell_core::asr::auto_threads(config.int("num-threads")),
         language: config.string("cohere-language"),
+        config: Some(Paths::new(&layout.home).config()),
         mode: CohereMode::parse(&config.string("cohere-mode")),
     }
 }

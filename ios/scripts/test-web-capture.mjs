@@ -32,7 +32,7 @@ function microphone(deviceId = "mic") {
 
 function page({ getUserMedia, enumerateDevices = async () => [], resume = async () => {}, audioSession, worklet, mediaDevices = true, audioContext = true, sampleRate = 16000 }) {
   let number = 0, deviceChange;
-  const events = [];
+  const events = [], capabilities = [];
   const contexts = [];
   const modules = new Map(), nodes = [];
   class AudioWorkletNode {
@@ -103,13 +103,13 @@ function page({ getUserMedia, enumerateDevices = async () => [], resume = async 
     atob, btoa, setTimeout, clearTimeout,
     setInterval(fn) { intervals.add(fn); return fn; },
     clearInterval(fn) { intervals.delete(fn); },
-    webkit: { messageHandlers: { hex: { postMessage: (message) => events.push(message) } } },
+    webkit: { messageHandlers: { hex: { postMessage: (message) => (message.type === "capability" ? capabilities : events).push(message) } } },
   });
   const evaluate = input => runInContext(input, sandbox);
   const program = evaluate(script + "\n({ hexStart, hexStop, hexPrepare, hexRelease });");
   return {
     evaluate, AudioContext,
-    events, contexts, nodes, modules, types: () => events.map(e => e.type),
+    events, capabilities, contexts, nodes, modules, types: () => events.map(e => e.type),
     tick: () => intervals.forEach(fn => fn()),
     start: (builtIn = false, label = "") => program.hexStart(label, builtIn, false, ++number),
     prepare: program.hexPrepare,
@@ -128,6 +128,7 @@ test("loads without asking for the microphone", async () => {
   await c.stop();
   assert.equal(requests, 0);
   assert.deepEqual(c.events, []);
+  assert.deepEqual(c.capabilities.map(({ mic, audio }) => ({ mic, audio })), [{ mic: true, audio: true }]);
 });
 
 test("stop drains the last buffer, suspends once and fences old callbacks", async () => {
@@ -1083,6 +1084,7 @@ test("a worklet slower than 200 ms but ready before the microphone opens is used
 
 test("missing mediaDevices reports Lockdown Mode without breaking page setup", async () => {
   const c = page({ mediaDevices: false });
+  assert.deepEqual(c.capabilities.map(({ mic, audio }) => ({ mic, audio })), [{ mic: false, audio: true }]);
   c.prepare();
   await settle();
   await c.start();
@@ -1093,6 +1095,7 @@ test("missing mediaDevices reports Lockdown Mode without breaking page setup", a
 
 test("disabled Web Audio reports Lockdown Mode", async () => {
   const c = page({ audioContext: false, getUserMedia: async () => microphone().media });
+  assert.deepEqual(c.capabilities.map(({ mic, audio }) => ({ mic, audio })), [{ mic: true, audio: false }]);
   await c.start();
   assert.deepEqual(c.types(), ["error", "closed"]);
   assert.match(c.events[0].message, /^LockdownModeError/);

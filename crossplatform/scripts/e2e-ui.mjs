@@ -269,7 +269,7 @@ function surfaceAudit() {
 }
 
 function glassAudit() {
-  const canvas = document.querySelector(".ob canvas, .support canvas") || document.querySelector(".first-use canvas");
+  const canvas = document.querySelector(".ob canvas");
   if (!canvas) return null;
   const { width, height } = canvas, ctx = canvas.getContext("2d");
   const px = ctx.getImageData(0, 0, width, height).data;
@@ -283,6 +283,17 @@ function glassAudit() {
     if (x === 0 || y === 0 || x === width - 1 || y === height - 1) edge++;
   }
   return { width, height, red, bright, shade, edge, scale: width / canvas.clientWidth, dpr: devicePixelRatio };
+}
+
+// Außerhalb des Einrichtungsstarts steht das einfarbige Tell-Zeichen: kein Glasapfel, kein Rot
+function signetAudit(scope) {
+  const root = document.querySelector(scope), mark = root?.querySelector(".signet");
+  if (!mark) return null;
+  const r = mark.getBoundingClientRect(), ink = document.createElement("span");
+  ink.style.color = "var(--ink-2)"; root.append(ink);
+  const want = getComputedStyle(ink).color; ink.remove();
+  return { glass: root.querySelectorAll("tell-glass, canvas").length, size: [r.width, r.height],
+    colors: [...new Set([mark, ...mark.querySelectorAll("path")].map(n => getComputedStyle(n).fill))], want };
 }
 
 // Default: the „Tell unterstützen“ row in Einstellungen › Allgemein (first support link in the view).
@@ -309,7 +320,7 @@ async function openWebviewSupport(evaluate, has, supportLink = '#view a[href="ht
 
 // The same DOM, state and interaction paths as the functional suite. Only
 // contact sheets request screenshots. Layout/contrast run on every invocation.
-async function inspectLayouts({ cdp, session, navigate, evaluate, waitFor, auditSurface, auditGlass, base }) {
+async function inspectLayouts({ cdp, session, navigate, evaluate, waitFor, auditSurface, auditGlass, auditSignet, base }) {
   const shot = async () => (await cdp.send("Page.captureScreenshot", { format: "png", fromSurface: true }, session)).data;
   const motion = reduce => cdp.send("Emulation.setEmulatedMedia", {
     features: [{ name: "prefers-reduced-motion", value: reduce ? "reduce" : "no-preference" }],
@@ -340,21 +351,21 @@ async function inspectLayouts({ cdp, session, navigate, evaluate, waitFor, audit
       await motion(true);
       await navigate(`${base}/?mock=linux-fresh&theme=${theme}`);
       await has(".first-use .reopen");
-      await waitFor(`(${glassAudit})()?.red > 100`);
-      await inspect("linux", "Erster Start", ".first-use");
-      await auditGlass(`${prefix} Erster Start`, "Glasapfel");
+      await inspect("linux", "Erster Start", ".first-use .signet");
+      await auditSignet(`${prefix} Erster Start`, ".first-use");
+      check(`${prefix} Linux: Dienst aus, kein falsches Bereit`, await evaluate(`document.querySelector(".first-use h2")?.textContent === "Tell-Dienst ist aus"`));
+      await next(".first-use .reopen");
+      await has(".ob");
       if (phone) {
+        await waitFor(`(${glassAudit})()?.red > 100`);
         const still = await evaluate(`(async () => {
-          const canvas = document.querySelector(".first-use canvas");
+          const canvas = document.querySelector(".ob canvas");
           const a = canvas.toDataURL();
           await new Promise(resolve => setTimeout(resolve, 120));
           return a === canvas.toDataURL();
         })()`);
         check(`${prefix} Bewegung reduzieren: identische Pixel`, still);
       }
-      check(`${prefix} Linux: Dienst aus, kein falsches Bereit`, await evaluate(`document.querySelector(".first-use h2")?.textContent === "Tell-Dienst ist aus"`));
-      await next(".first-use .reopen");
-      await has(".ob");
       await next(".ob-foot .primary");
       await inspect("linux", "Tastenwahl", ".keycap");
       await next(".ob-skip");
@@ -363,18 +374,33 @@ async function inspectLayouts({ cdp, session, navigate, evaluate, waitFor, audit
       await next('#navFoot [data-id="einstellungen"]');
       await next('.set-tabs [data-v="diktieren"]');
       await inspect("linux", "Einstellungen", ".hotkey-btn");
-      check(`${prefix} Linux: nur verfügbare Funktionen`, await evaluate(`!document.querySelector('[data-id="meetings"],[data-id="clips"],[data-v="aufnehmen"],.meter-inline')`));
+      check(`${prefix} Linux: nur verfügbare Funktionen`, await evaluate(`!document.querySelector('[data-id="meetings"],.meter-inline') && !!document.querySelector('#nav [data-id="clips"]')`));
+      await next('.set-tabs [data-v="aufnehmen"]');
+      await inspect("linux", "Aufnehmen", '[data-settings="shots-videos"] .hotkey-btn');
+      // Anzeige und Weitergabe an Agents gibt es unter Linux nicht, und die Video-Taste tut noch nichts: das steht da
+      check(`${prefix} Linux: Aufnehmen zeigt nur Videos und App-Shots`, await evaluate(`(() => {
+        const text = document.querySelector(".settings-body").textContent;
+        return !document.querySelector(".anchor-wrap") && !/Aufnahmeanzeige|Coding-Agent|T3|Passwortfeldern/.test(text) && /reagiert unter Linux aber noch nicht/.test(text);
+      })()`));
+      await next('#nav [data-id="clips"]');
+      await inspect("linux", "Videos", ".banner .btn");
+      check(`${prefix} Linux: Videos ohne Kamera und Look`, await evaluate(`!/Kamera|Look/.test(document.querySelector(".rec-opts").textContent)`));
+      await next(".banner .btn");
+      await next("dialog .danger");
+      await waitFor('!document.querySelector(".banner")');
+      await next('#navFoot [data-id="einstellungen"]');
       await next('[data-v="agents"]');
       await inspect("linux", "KI-Agents", ".grant [role=switch]");
       await navigate(`${base}/?mock=linux&theme=${theme}`);
       await inspect("linux", "Diktate", ".hit-word");
       if (phone) continue;
 
-      await navigate(`${base}/?mock=onboarding&engine=ready&theme=${theme}`);
+      await navigate(`${base}/?mock=onboarding&obStep=0&engine=ready&theme=${theme}`);
       const positions = [];
       const onboarding = async (id, name) => {
         await has(`.ob-panel[data-step="${id}"]`);
-        if (id !== 1) {
+        if (id === 3) await auditSignet(`${prefix} ${name}`, ".ob");
+        else if (id !== 1) {
           await waitFor(`(${glassAudit})()?.red > 100`, { desc: `${prefix} ${name} · Glas` });
           await auditGlass(`${prefix} ${name}`, id === 2 ? "Sprachwelle" : "Glasapfel");
         }
@@ -432,9 +458,10 @@ async function inspectLayouts({ cdp, session, navigate, evaluate, waitFor, audit
       const pill = await inspect("settings", "Aufnehmen", ".anchor-wrap");
       await next('[data-v="agents"]');
       const privacy = await inspect("settings", "KI-Agents", ".grant [role=switch]:enabled");
+      await next('[data-v="erweitert"]');
       await next(".agent-card .disclose");
       await inspect("settings", "Agenten-Konfiguration", ".agent-card .acc.open");
-      await next(".agent-card .disclose");
+      await next('[data-v="agents"]');
       check(`${prefix} Einstellungen: stabile Reiter`, [pill, privacy].every(p => JSON.stringify(p.tabs) === JSON.stringify(general.tabs)));
       await evaluate(`[...document.querySelectorAll("button")].find(b => b.textContent === "Agents verwalten").click()`);
       await inspect("settings", "Agents & Webhooks", ".hooks .row.hook");
@@ -450,8 +477,8 @@ async function inspectLayouts({ cdp, session, navigate, evaluate, waitFor, audit
       await openWebviewSupport(evaluate, has);
       await next("dialog[open] .dlg-f .primary");
       await evaluate(`location.hash = "#/einstellungen/unterstuetzen"`);
-      await inspect("app", "Tell unterstützen", ".support canvas");
-      await auditGlass(`${prefix} Unterstützung`, "Glasapfel");
+      await inspect("app", "Tell unterstützen", ".support .signet");
+      await auditSignet(`${prefix} Unterstützung`, ".support");
       await openWebviewSupport(evaluate, has, '.support a[href="https://usetell.app/support#unterstuetzen"]');
       await inspect("settings", "Link im Windows-App-Fenster", "dialog[open] [readonly]");
     }
@@ -472,7 +499,7 @@ async function inspectLayouts({ cdp, session, navigate, evaluate, waitFor, audit
 // Navigate using rendered controls. Observe both the affordances and saved state.
 async function checkStateModels({ base, navigate, clickSelector, clickText, evaluate, waitFor, pressKey, typeText, auditSurface }) {
   const state = async () => (await fetch(`${base}/__mock/state`)).json();
-  const open = async (scenario, route = "") => navigate(`${base}/?mock=${scenario}&theme=light&engine=ready#/${route}`);
+  const open = async (scenario, route = "") => navigate(`${base}/?mock=${scenario}&obStep=0&theme=light&engine=ready#/${route}`);
   const has = selector => waitFor(`!!document.querySelector(${JSON.stringify(selector)})`);
   const key = (key, code, vk) => pressKey(key, { code, vk });
   const steps = {
@@ -488,6 +515,7 @@ async function checkStateModels({ base, navigate, clickSelector, clickText, eval
   async function step(event) {
     const to = steps[at][event];
     if (!to) throw new Error(`Ungültiges Modellereignis ${at} / ${event}`);
+    if (event === "üben") await clickSelector(".more-btn");
     await clickSelector(actions[event]);
     if (to === "app") await waitFor('!document.querySelector(".ob")');
     else await waitFor(`document.querySelector("#obT")?.textContent === ${JSON.stringify(names[to])}`);
@@ -515,7 +543,11 @@ async function checkStateModels({ base, navigate, clickSelector, clickText, eval
     await clickSelector(".setup-row", { index: i });
     await has("dialog[open] select");
     await evaluate('document.querySelector("dialog[open] select").focus()');
-    await key("ArrowDown", "ArrowDown", 40);
+    // In Chrome auf macOS öffnet Pfeil ab die native Liste, ohne die Auswahl zu ändern.
+    if (process.platform === "darwin") {
+      const letter = field === "mic" ? "M" : "N";
+      await pressKey(letter, { code: "Key" + letter, vk: letter.charCodeAt(0), text: letter });
+    } else await key("ArrowDown", "ArrowDown", 40);
     await clickSelector("dialog[open] .primary");
     check(`MBT Einrichtung · ${field} gespeichert`, (await state()).config[field] === value);
   }
@@ -603,11 +635,14 @@ async function checkStateModels({ base, navigate, clickSelector, clickText, eval
   await open("default", "einstellungen/agents");
   const grant = ".grant [role=switch]:enabled";
   await has(grant);
+  await clickSelector('.set-tabs [data-v="erweitert"]');
   await clickSelector(".agent-card .disclose");
+  await waitFor('JSON.parse(document.querySelector(".agent-card pre").textContent).mcpServers.tell.command !== "tell"');
   const exe = await evaluate('JSON.parse(document.querySelector(".agent-card pre").textContent).mcpServers.tell');
   check("Windows · MCP mit Leerzeichen im Pfad und genau einem Argument",
     exe.command === "C:\\Program Files\\Tell\\tell.exe" && JSON.stringify(exe.args) === '["mcp"]');
-  await clickSelector(".agent-card .disclose");
+  await clickSelector('.set-tabs [data-v="agents"]');
+  await has(grant);
   for (const allow of [true, false]) {
     await clickSelector(grant);
     await has(grant + `[aria-checked=${allow}]`);
@@ -679,7 +714,7 @@ async function motionProof({ cdp, session, navigate, evaluate, waitFor, clickSel
   const width = 1280, height = 800, fps = 30;
   await cdp.send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: false }, session);
   await cdp.send("Page.addScriptToEvaluateOnNewDocument", { source: `(${installFrameClock})()` }, session);
-  await navigate(`${base}/?mock=onboarding&engine=ready&theme=dark`);
+  await navigate(`${base}/?mock=onboarding&obStep=0&engine=ready&theme=dark`);
   await waitFor(`(${glassAudit})()?.red > 100`);
   mkdirSync(dirname(resolve(MOTION_OUT)), { recursive: true });
   const encoder = spawn("/usr/bin/ffmpeg", ["-v", "error", "-f", "image2pipe", "-framerate", String(fps),
@@ -808,6 +843,7 @@ async function linuxDesktopJourney({ server, cdp, session, navigate, clickSelect
     await waitFor(`document.querySelector('#activationMode:not([aria-busy]) [data-v="${mode}"]')?.getAttribute("aria-pressed") === "true"`);
   }
   // Profile
+  await clickSelector('.dict-pages [data-v="profiles"]');
   await clickSelector(".profile-add");
   await enter('.profile-dialog input[aria-label="Name"]', "Kurznachrichten");
   await enter('.profile-dialog input[aria-label="Apps"]', "slack, signal-desktop");
@@ -815,25 +851,27 @@ async function linuxDesktopJourney({ server, cdp, session, navigate, clickSelect
   await has(".profiles [data-profile]");
   check("Linux · Diktierprofil nennt Programme ohne .exe",
     await evaluate(`document.querySelector(".profiles [data-profile]").textContent.includes("Apps: slack, signal-desktop") && !document.querySelector("#view").textContent.includes(".exe") && ![...document.querySelectorAll("#view input")].some(i => /\\.exe/.test(i.placeholder))`));
-  // Inkognito und ausgeschlossene Apps
-  await clickSelector('.dict-privacy [aria-label="Inkognito"]');
-  await has('.dict-privacy [aria-label="Inkognito"][aria-checked=true]');
+  // Ohne Verlauf und ausgeschlossene Apps
+  await clickSelector('.dict-pages [data-v="text"]');
+  await clickSelector('.dict-privacy [aria-label="Ohne Verlauf"]');
+  await has('.dict-privacy [aria-label="Ohne Verlauf"][aria-checked=true]');
   await enter(".excluded-apps", "keepassxc");
   await clickText(".dict-privacy button", "Sichern");
   await waitFor(`fetch("/api/config", { headers: { "X-Tell-Token": ${JSON.stringify(server.token)} } }).then(r => r.json()).then(c => c.excludedApps === "keepassxc")`);
   await shot("Profile und Inkognito", ".dict-privacy");
   await reload();
   await dictation();
+  await has('#activationMode [data-v="toggle"][aria-pressed=true]');
+  await clickSelector('.dict-pages [data-v="profiles"]');
   await has(".profiles [data-profile]");
-  check("Linux · Tastenmodus, Profil, Inkognito und Ausnahme bleiben nach Neuladen erhalten", await evaluate(`(() => {
-    const on = s => document.querySelector(s)?.getAttribute("aria-checked") === "true";
-    return !!document.querySelector('#activationMode [data-v="toggle"][aria-pressed=true]') && on('.dict-privacy [aria-label="Inkognito"]') && document.querySelector(".excluded-apps").value === "keepassxc"
-      && document.querySelector(".profiles [data-profile]").textContent.includes("Kurznachrichten");
-  })()`));
+  const profileSaved = await evaluate('document.querySelector(".profiles [data-profile]").textContent.includes("Kurznachrichten")');
+  await clickSelector('.dict-pages [data-v="text"]');
+  check("Linux · Tastenmodus, Profil, Ohne Verlauf und Ausnahme bleiben nach Neuladen erhalten", profileSaved &&
+    await evaluate(`!!document.querySelector('.dict-privacy [aria-label="Ohne Verlauf"][aria-checked=true]') && document.querySelector(".excluded-apps").value === "keepassxc"`));
   const config = JSON.parse(readFileSync(join(home, "config.json"), "utf8"));
   check("Linux · der Dienst liest dieselben Einstellungen", config.incognito === true && JSON.stringify(config).includes("keepassxc"), Object.keys(config).join(", "));
-  await clickSelector('.dict-privacy [aria-label="Inkognito"]');
-  await has('.dict-privacy [aria-label="Inkognito"][aria-checked=false]');
+  await clickSelector('.dict-privacy [aria-label="Ohne Verlauf"]');
+  await has('.dict-privacy [aria-label="Ohne Verlauf"][aria-checked=false]');
   // Einstellungssuche ohne Sackgassen
   const settingsHits = async query => {
     await evaluate(`(() => { const i = document.querySelector(".set-search"); i.value = ${JSON.stringify(query)}; i.dispatchEvent(new Event("input", { bubbles: true })); })()`);
@@ -878,7 +916,7 @@ async function linuxDesktopJourney({ server, cdp, session, navigate, clickSelect
   } finally { service.close(); }
   await clickSelector("#findBtn");
   await typeText("bremen");
-  await waitFor('document.querySelector(".cmdk-list")?.textContent.includes("Lieferung aus Bremen")');
+  await waitFor('!document.querySelector("#cg-pages") && document.querySelector(".cmdk-list")?.textContent.includes("Lieferung aus Bremen")');
   await shot("Suche", ".cmdk-panel");
   await cdp.send("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 }, session);
   await waitFor('!document.querySelector(".cmdk")');
@@ -894,8 +932,12 @@ async function linuxDesktopJourney({ server, cdp, session, navigate, clickSelect
   const both = async () => [await agent(token, "/v1/health"), await agent(token, "/mcp", rpc)];
   const lock = 'button[aria-label="Agent-Zugriff sperren"]';
   const open = await both();
+  const lockRow = () => evaluate(`document.querySelector(${JSON.stringify(lock)}).closest(".row").innerText`);
+  const openRow = await lockRow();
   await clickSelector(lock);
   await has(`${lock}[aria-checked=true]:enabled`);
+  check("Linux · die Sperre unter Webhooks nennt den pausierten Geräte-Sync",
+    openRow.includes("pausiert auch der Geräte-Sync") && (await lockRow()).includes("Auch der Geräte-Sync pausiert"), openRow);
   await shot("Agents gesperrt", ".tokens");
   const locked = await both();
   check("Linux · gesperrt: /v1 und /mcp antworten mit 503 und ohne Inhalt",
@@ -916,11 +958,14 @@ async function linuxDesktopJourney({ server, cdp, session, navigate, clickSelect
   check("Linux · Kommandozeile liegt in ~/.local/bin", existsSync(join(home, ".local/bin/tell")));
   await shot("Agents und Webhooks", ".hook");
 
-  // Sync und Meetings sind da; Clips fehlen und sagen das
+  // Sync, Meetings und Videos sind da
   const api = path => evaluate(`fetch(${JSON.stringify(path)}, { headers: { "X-Tell-Token": ${JSON.stringify(server.token)} } }).then(r => r.json())`);
   const sync = await api("/api/sync"), caps = (await api("/api/status")).capabilities;
-  check("Linux · Sync ist da und aus, ohne Wörter im Status; Clips fehlen", sync.available === true && sync.enabled === false && caps.sync === true && !/recovery_words|pairingUri|qrSvg/.test(JSON.stringify(sync)) && !caps.clips
-    && await evaluate(`!document.querySelector('a[data-id="clips"],a[data-id="sync"]')`));
+  check("Linux · Sync ist da und aus, ohne Wörter im Status", sync.available === true && sync.enabled === false && caps.sync === true && !/recovery_words|pairingUri|qrSvg/.test(JSON.stringify(sync))
+    && await evaluate(`!document.querySelector('a[data-id="sync"]')`));
+  const clips = await api("/api/clips"), clipSettings = await api("/api/clips/settings");
+  check("Linux · Videos sind da, leer und mit gesperrten Anmeldedialogen", caps.clips === true && clips.items?.length === 0 && clips.recoverable?.length === 0
+    && ["pinentry", "swaylock"].every(a => clipSettings.lockedApps?.includes(a)) && await evaluate(`!!document.querySelector('a[data-id="clips"]')`));
   check("Linux · Meetings sind da", caps.meetings === true && await evaluate(`!!document.querySelector('a[data-id="meetings"]')`));
 }
 
@@ -942,7 +987,7 @@ async function linuxJourney({ server, cdp, session, navigate, clickSelector, cli
   await has(".first-use .reopen");
   check("Linux · Einmal-Link öffnet Tell genau einmal", await evaluate("location.pathname") === new URL(url).pathname
     && (await fetch(argv, { redirect: "manual" })).status === 401);
-  await waitFor(`(${glassAudit})()?.red > 100`);
+  check("Linux · Erster Start zeigt das ruhige Zeichen", await evaluate(`(${signetAudit})(".first-use")?.glass`) === 0);
   await shot("Erster Start", ".first-use");
   await clickSelector(".first-use .reopen");
   await clickSelector(".ob-foot .primary");
@@ -954,7 +999,7 @@ async function linuxJourney({ server, cdp, session, navigate, clickSelector, cli
   await enter('.add input[aria-label="Begriff"]', "Morgenstern");
   await enter(".add input + input", "Morgen Stern");
   await clickSelector(".add .primary");
-  await shot("Wörterbuch", '.w-item[data-key="Morgenstern"] .alias-chip');
+  await shot("Wörterbuch", '.w-item[data-key="Morgenstern"] .heard-as');
   await clickSelector('[data-v="snippets"]');
   await enter('.add input[aria-label="Auslöser"]', "Testgruß");
   await enter('.add input[aria-label="Text"]', "Bis morgen!");
@@ -968,16 +1013,19 @@ async function linuxJourney({ server, cdp, session, navigate, clickSelector, cli
   await waitFor(`document.documentElement.dataset.theme === "${mode}"`);
   await shot("Darstellung", "button.reopen");
   await evaluate(`location.hash = "#/einstellungen/unterstuetzen"`);
-  await waitFor(`(${glassAudit})()?.red > 100`);
+  await has(".support .signet");
   await shot("Unterstützung", '.support a[href="https://usetell.app/support#unterstuetzen"]');
   await clickSelector(".back");
   await clickSelector('.set-tabs [data-v="agents"]');
   const grant = ".grant [role=switch]:enabled";
   await has(grant);
+  await clickSelector('.set-tabs [data-v="erweitert"]');
   await clickSelector(".agent-card .disclose");
+  await waitFor('JSON.parse(document.querySelector(".agent-card pre").textContent).mcpServers.tell.command !== "tell"');
   const exe = await evaluate('JSON.parse(document.querySelector(".agent-card pre").textContent).mcpServers.tell');
   check("Linux · kopierbare MCP-Konfiguration hat genau ein Argument",
     exe.command === realpathSync(LINUX_BIN) && JSON.stringify(exe.args) === '["mcp"]');
+  await clickSelector('.set-tabs [data-v="agents"]');
   // No user data, daemon, or configured destinations in this temporary profile.
   await has(grant + '[aria-checked=false]');
   for (const allow of [true, false]) {
@@ -1000,7 +1048,7 @@ async function linuxJourney({ server, cdp, session, navigate, clickSelector, cli
   check("Linux · Taste und Darstellung bleiben nach Neuladen erhalten",
     await evaluate(`document.querySelector(".hotkey-btn").textContent.includes("Rechte Strg") && document.documentElement.dataset.theme === "${mode}"`));
   await clickSelector('a[data-id="woerter"]');
-  await has('.w-item[data-key="Morgenstern"] .alias-chip');
+  await has('.w-item[data-key="Morgenstern"] .heard-as');
   await clickSelector('[data-v="snippets"]');
   await has('.w-item[data-key="Testgruß"]');
   check("Linux · Wörterbuch, Aussprache und Textbaustein bleiben nach Neuladen erhalten",
@@ -1130,8 +1178,8 @@ async function main() {
       await clickSelector(selector, { index: idx - 1 });
     };
 
-    const pressKey = async (key, { code = key, vk = 0, modifiers = 0 } = {}) => {
-      await cdp.send("Input.dispatchKeyEvent", { type: "keyDown", key, code, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk, modifiers }, S);
+    const pressKey = async (key, { code = key, vk = 0, modifiers = 0, text } = {}) => {
+      await cdp.send("Input.dispatchKeyEvent", { type: "keyDown", key, code, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk, modifiers, text }, S);
       await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key, code, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk, modifiers }, S);
     };
     const typeText = async text => {
@@ -1183,6 +1231,11 @@ async function main() {
       check(`${label}: ${kind} hochauflösend, mit Licht und Schatten, ohne Anschnitt`,
         c && Math.abs(c.scale - c.dpr) < .02 && c.red > 100 && c.bright > 5 && c.shade > 5 && !c.edge, JSON.stringify(c));
     };
+    const auditSignet = async (label, scope) => {
+      const c = await evaluate(`(${signetAudit})(${JSON.stringify(scope)})`);
+      check(`${label}: ruhiges einfarbiges Tell-Zeichen statt Glasapfel`,
+        c && !c.glass && c.size.every(n => n > 30 && n < 60) && c.colors.length === 1 && c.colors[0] === c.want, JSON.stringify(c));
+    };
     const shots = new Map();
     const capture = async key => {
       if (!PROOF_OUT) return;
@@ -1210,7 +1263,7 @@ async function main() {
       return;
     }
     if (process.argv.includes("--layouts-only")) {
-      await inspectLayouts({ cdp, session: S, navigate, evaluate, waitFor, auditSurface, auditGlass, base });
+      await inspectLayouts({ cdp, session: S, navigate, evaluate, waitFor, auditSurface, auditGlass, auditSignet, base });
       check("0 externe Netzwerkanfragen", !external.size, [...external].join(", "));
       check("0 Browserfehler", !errors.length, errors.slice(0, 3).join(", "));
       return;
@@ -1258,7 +1311,7 @@ async function main() {
     // 1. Onboarding: alle 4 Schritte, Dark & Light
     // ─────────────────────────────────────────────────────────────────────
     for (const theme of ["dark", "light"]) {
-      await navigate(`${base}/?mock=onboarding&engine=loading&theme=${theme}`);
+      await navigate(`${base}/?mock=onboarding&obStep=0&engine=loading&theme=${theme}`);
       await waitFor(`!!document.querySelector(".ob")`, { desc: "Onboarding-Overlay" });
       check(`Onboarding ${theme}: Theme aktiv`, (await evaluate(`document.documentElement.dataset.theme`)) === theme);
       const steps = [
@@ -1277,7 +1330,8 @@ async function main() {
         }
         const geo = await auditOnboardingStep(stepLabel);
         await auditSurface(stepLabel);
-        if (i !== 1) {
+        if (i === 3) await auditSignet(stepLabel, ".ob");
+        else if (i !== 1) {
           await waitFor(`(${glassAudit})()?.red > 100`, { desc: "Glas gerendert" });
           await auditGlass(stepLabel, i === 2 ? "Sprachwelle" : "Glasapfel");
         }
@@ -1498,9 +1552,9 @@ async function main() {
         pass(`Hauptseiten ${theme}: Einstellungen gerendert`);
       } catch (e) { fail(`Hauptseiten ${theme}: Einstellungen gerendert`, e.message); }
       const tabs = [
-        ["diktieren", "Diktieren", "Nachbearbeitung"],
-        ["aufnehmen", "Aufnehmen", "Aufnahme-Pille"],
-        ["agents", "KI-Agents", "Geräte & Datenschutz"],
+        ["diktieren", "Diktieren", "Tastenmodus"],
+        ["aufnehmen", "Aufnehmen", "Aufnahmeanzeige"],
+        ["agents", "KI-Agents", "Das dürfen sie lesen"],
         ["erweitert", "Erweitert", "Hilfe"],
         ["allgemein", "Allgemein", "Erscheinungsbild"],
       ];
@@ -1541,7 +1595,7 @@ async function main() {
         const hits = await waitFor(`(() => {
           const input = document.querySelector(".cmdk-in");
           const rows = [...document.querySelectorAll(".cmdk-row")];
-          if (!input || input.value !== "Release" || rows.length === 0) return null;
+          if (!input || input.value !== "Release" || rows.length === 0 || document.querySelector("#cg-pages")) return null;
           return { count: rows.length, texts: rows.slice(0, 3).map(r => r.textContent.trim().slice(0, 60)) };
         })()`, { desc: `Suchtreffer (${theme})` });
         check(`Suche ${theme}: Strg+K öffnet, tippen findet Treffer`, hits.count > 0, `${hits.count} Treffer, z. B. „${hits.texts[0]}“`);
@@ -1555,7 +1609,7 @@ async function main() {
       await auditPage(`Hauptseiten ${theme} / Suche`);
     }
 
-    await inspectLayouts({ cdp, session: S, navigate, evaluate, waitFor, auditSurface, auditGlass, base });
+    await inspectLayouts({ cdp, session: S, navigate, evaluate, waitFor, auditSurface, auditGlass, auditSignet, base });
     if (PROOF_OUT) await writeProofSheet(cdp, shots, PROOF_OUT);
 
     check("0 externe Netzwerkanfragen", !external.size, [...external].join(", "));

@@ -53,7 +53,8 @@ struct HistoryItem: Decodable, Sendable, Identifiable, Equatable {
         if let corrected { return corrected.trimmingCharacters(in: .whitespacesAndNewlines) }
         let t = (text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard mode != Mode.code.rawValue, !ModeTable.isTerminal(app) else { return t }
-        let word = (t.split(whereSeparator: \.isWhitespace).first ?? "").trimmingCharacters(in: CharacterSet(charactersIn: ",.;:!?…"))
+        let first = t.drop(while: \.isWhitespace).prefix { !$0.isWhitespace }
+        let word = first.trimmingCharacters(in: CharacterSet(charactersIn: ",.;:!?…"))
         guard !word.isEmpty, word.allSatisfy({ $0.isLetter && $0.isLowercase }) else { return t }
         return t.prefix(1).uppercased() + t.dropFirst()
     }

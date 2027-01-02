@@ -11,7 +11,7 @@ private final class O1Counter: @unchecked Sendable {
     func increment() { lock.withLock { count += 1 } }
 }
 
-/// Welle O1: P0-Datenverlust-Fixes (Trailing-Capture/Spool, Voice-Edit-Bindung, Paster 3-State, leeres
+/// Welle O1: P0-Datenverlust-Fixes (Trailing-Capture/Spool, Paster 3-State, leeres
 /// Streaming-Stück) und P1-Hebel (Queue-Entkopplung, adaptive Spekulation, PillPhaseGate/HUD, Session-Bindungen).
 @MainActor
 final class WaveO1OracleTests: XCTestCase {
@@ -65,54 +65,6 @@ final class WaveO1OracleTests: XCTestCase {
         let (ram, hadSpool) = cap2.finishForRecovery()
         XCTAssertFalse(hadSpool)
         XCTAssertGreaterThan(ram.count, 1_000)
-    }
-
-    // MARK: P0 #2 — Voice-Edit-Zielbindung & 80-ms-Nachselektion
-
-    func testVoiceEditTargetVerifiesAllBoundParts() {
-        func verifies(app: String? = "com.apple.Notes", pid: pid_t = 42, currentApp: String? = "com.apple.Notes",
-                      currentPID: pid_t? = 42, sameField: Bool = true, currentValue: String? = "Notiz: Alttext",
-                      loc: Int? = 7, len: Int? = 7, secure: Bool = false, selection: String = "Alttext") -> Bool {
-            VoiceEditTarget.verifies(app: app, pid: pid, selectedText: selection, rangeLocation: 7, rangeLength: 7,
-                                     valueBefore: "Notiz: Alttext", currentApp: currentApp, currentPID: currentPID,
-                                     sameField: sameField, currentValue: currentValue, currentRangeLocation: loc,
-                                     currentRangeLength: len, secure: secure)
-        }
-        XCTAssertTrue(verifies())
-        XCTAssertFalse(verifies(currentApp: "com.apple.Mail"))
-        XCTAssertFalse(verifies(currentPID: 43))
-        XCTAssertFalse(verifies(sameField: false))
-        XCTAssertFalse(verifies(currentValue: "Notiz: Neu"))
-        XCTAssertFalse(verifies(loc: 8))
-        XCTAssertFalse(verifies(len: 0))
-        XCTAssertFalse(verifies(secure: true))
-        XCTAssertFalse(verifies(selection: "Anderer"))
-    }
-
-    func testVoiceEditWithoutBoundTargetIsRescuedInsteadOfOverwritten() async throws {
-        let rig = PipelineContracts.Rig(), buffer = RescueBuffer()
-        var pipeline = rig.pipeline(local: PipelineContracts.text("mach daraus stichpunkte"))
-        let model = FakePolishModel()
-        model.answer = { _ in "- Punkt A" }
-        pipeline.polisher = LocalPolisher(engine: .auto, model: model)
-        pipeline.rescue = { buffer.keep($0, isPrivate: $1, reason: $2) }
-        var ctx = DictationContext(bundleID: "com.apple.Notes")
-        ctx.selectedText = "Alter Absatz"
-        ctx.selectionEditable = true
-        var req = rig.req("com.apple.Notes", ctx: ctx, rewrite: true)
-        req.requiresVoiceEditTarget = true
-        let out = await pipeline.run(samples: [Int16](repeating: 0, count: 16_000), req)
-        XCTAssertEqual(out.kind, .rescued(.focusChanged))
-        XCTAssertTrue(rig.pasted.isEmpty, "ohne erneut verifiziertes Ziel wird nichts ersetzt")
-        XCTAssertEqual(buffer.current()?.text, out.text)
-    }
-
-    func testSelectionAfterVoiceEditRequiresCursorAtInsertedEnd() {
-        let range = NSRange(location: 10, length: 5)
-        XCTAssertTrue(TextReplacer.cursorAtSelectionEnd(range: range, cursorLocation: 15, cursorLength: 0))
-        XCTAssertFalse(TextReplacer.cursorAtSelectionEnd(range: range, cursorLocation: 14, cursorLength: 0))
-        XCTAssertFalse(TextReplacer.cursorAtSelectionEnd(range: range, cursorLocation: 15, cursorLength: 2))
-        XCTAssertFalse(TextReplacer.cursorAtSelectionEnd(range: range, cursorLocation: nil, cursorLength: nil))
     }
 
     // MARK: P0 #3 — Paster 3-State & Rescue-Buffer
@@ -324,13 +276,11 @@ final class WaveO1OracleTests: XCTestCase {
         XCTAssertEqual(AppState.micChoiceLabel(automatic: true, active: "MacBook Pro-Mikrofon"),
                        "Automatisch · MacBook Pro-Mikrofon")
         XCTAssertEqual(AppState.micChoiceLabel(automatic: false, active: "USB"), "USB")
-        XCTAssertFalse(DictationPipeline.needsInsertionProof(rewrite: false, form: .standard, formOriginal: nil,
+        XCTAssertFalse(DictationPipeline.needsInsertionProof(form: .standard, formOriginal: nil,
                                                               snippetHits: 0, hasLiteral: false))
-        XCTAssertTrue(DictationPipeline.needsInsertionProof(rewrite: true, form: .standard, formOriginal: nil,
+        XCTAssertTrue(DictationPipeline.needsInsertionProof(form: .chat, formOriginal: "Alt",
                                                              snippetHits: 0, hasLiteral: false))
-        XCTAssertTrue(DictationPipeline.needsInsertionProof(rewrite: false, form: .chat, formOriginal: "Alt",
-                                                             snippetHits: 0, hasLiteral: false))
-        XCTAssertTrue(DictationPipeline.needsInsertionProof(rewrite: false, form: .standard, formOriginal: nil,
+        XCTAssertTrue(DictationPipeline.needsInsertionProof(form: .standard, formOriginal: nil,
                                                              snippetHits: 1, hasLiteral: true))
     }
 }

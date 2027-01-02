@@ -52,7 +52,6 @@ struct AppShotDrawing: Sendable, Equatable {
     private var undoneStamps: [Stamp?] = []
     init(marks: [Mark] = [], numbersAll: Bool = false) { self.marks = marks; self.numbersAll = numbersAll }
     var canUndo: Bool { !marks.isEmpty }
-    var canRedo: Bool { !undone.isEmpty }
     /// Gleichheit über das sichtbare Ergebnis, der Redo-Stapel zählt nicht
     static func == (a: AppShotDrawing, b: AppShotDrawing) -> Bool { a.marks == b.marks }
 
@@ -253,16 +252,6 @@ struct AppShotDrawing: Sendable, Equatable {
         return total
     }
 
-    /// Sicherheits-Reihenfolge: ZUERST verpixeln (fail-closed, Rohpixel sind danach weg), DANN die Markierungen obenauf.
-    /// Ohne brauchbaren Bezugsrahmen wird ein Bild mit Blur komplett schwarz.
-    func renderImage(onto cgImage: CGImage, captureBounds: CGRect?) -> CGImage {
-        var base = cgImage
-        if !blurRects.isEmpty {
-            base = AppShotComposer.applyPixelBlur(to: cgImage, blurRects: blurRects, captureBounds: captureBounds ?? .zero)
-        }
-        return renderMarks(onto: base, captureBounds: captureBounds)
-    }
-
     /// Brennt Striche, Rahmen, Pfeile und nummerierte Pins Retina-scharf ein. Blur ist hier bewusst nicht dabei.
     /// Schlägt es fehl, kommt das Eingangsbild unverändert zurück.
     func renderMarks(onto cgImage: CGImage, captureBounds: CGRect?) -> CGImage {
@@ -446,7 +435,6 @@ final class AppShotDrawOverlay {
     private var patching: Task<Void, Never>?
     /// Vorübergehend für `screencapture` ausgeblendet, damit weder Rahmen noch Leinwand mit aufs Foto kommen
     private var hiddenForCapture = false
-    var isClickThrough: Bool { drawPaused }
     /// Prüfungen laufen ohne Fenster
     var headless = false
 

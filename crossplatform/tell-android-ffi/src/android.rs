@@ -23,7 +23,9 @@ fn model<'a>(slot: &'a mut Option<Watchdog>, dir: &Path) -> Result<&'a dyn AsrEn
         let mut cfg = SherpaConfig::new(dir);
         cfg.num_threads = 2;
         let engine = SherpaOnnxEngine::new(&cfg).map_err(|_| "model")?;
-        *slot = Some(Watchdog::new(Arc::new(engine), Duration::from_secs(60)));
+        // `Careful` runs the second pass: it knows the chosen languages, and meetings go without.
+        let guarded = Watchdog::new(Arc::new(engine), Duration::from_secs(60));
+        *slot = Some(guarded.without_second_pass());
     }
     Ok(slot.as_ref().ok_or("model")?)
 }

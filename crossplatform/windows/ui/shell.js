@@ -3,7 +3,10 @@
 const TOKEN = document.querySelector('meta[name="tell-token"]')?.content || "";
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
-const REDUCED = matchMedia("(prefers-reduced-motion: reduce)").matches;
+/* „Bewegung reduzieren“ gilt sofort, auch wenn es bei offenem Fenster umgestellt wird */
+const motionMQ = matchMedia("(prefers-reduced-motion: reduce)");
+let REDUCED = motionMQ.matches;
+motionMQ.addEventListener("change", e => { REDUCED = e.matches; });
 const withToken = u => {
   if (!u?.startsWith("/api/")) return null;
   return TOKEN ? `${u}${u.includes("?") ? "&" : "?"}token=${encodeURIComponent(TOKEN)}` : u;
@@ -47,6 +50,7 @@ const ICONS = {
   play: '<path d="M8 5.5v13l11-6.5z"/>',
   heart: '<path d="M12 20 4.3 12.5C-1 7.1 6 0 12 6.4 18 0 25 7.1 19.7 12.5Z"/>',
   arrowRight: '<path d="M5 12h13M13 6l6 6-6 6"/>',
+  more: '<g fill="currentColor" stroke="none"><circle cx="5.5" cy="12" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="18.5" cy="12" r="1.6"/></g>',
   sliders: '<path d="M4 7h9M17 7h3M4 12h3M11 12h9M4 17h11M19 17h1"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="17" cy="17" r="2"/>',
 };
 const ic = (n, cls = "") => `<svg class="i ${cls}" viewBox="0 0 24 24" aria-hidden="true">${ICONS[n] || ""}</svg>`;
@@ -67,6 +71,54 @@ function el(tag, attrs, ...kids) {
 const iconNode = (n, cls) => { const t = document.createElement("template"); t.innerHTML = ic(n, cls); return t.content.firstChild; };
 const iconBtn = (icon, label, onclick, cls = "") => { const b = el("button", { type: "button", class: "icon-btn " + cls, "aria-label": label, title: label, onclick }); b.innerHTML = ic(icon); return b; };
 const btnI = (icon, label, cls, onclick) => { const b = el("button", { type: "button", class: "btn " + (cls || ""), onclick }); b.innerHTML = icon ? ic(icon) : ""; b.append(label); return b; };
+
+/* Ruhiges „…“-Menü im Seitenkopf. Einträge: `{ icon, label, cls, onclick }`. Sie bleiben im Dokument, `hidden` blendet
+   einen aus; ohne sichtbaren Eintrag verschwindet der Knopf (`refresh`). */
+function moreMenu(items) {
+  const list = el("div", { class: "menu", role: "menu", "aria-label": "Weitere Aktionen", hidden: true });
+  const open = iconBtn("more", "Weitere Aktionen", () => show(list.hidden), "more-btn");
+  const box = el("div", { class: "more" }, open, list);
+  const shown = () => $$("[role=menuitem]", list).filter(b => !b.hidden && !b.disabled);
+  let away = null;
+  function show(on) {
+    list.hidden = !on;
+    open.setAttribute("aria-expanded", String(on));
+    away?.abort(); away = null;
+    if (!on) return;
+    away = new AbortController();
+    addEventListener("pointerdown", e => { if (!box.contains(e.target)) show(false); }, { capture: true, signal: away.signal });
+    shown()[0]?.focus({ preventScroll: true });
+  }
+  open.setAttribute("aria-haspopup", "menu");
+  open.setAttribute("aria-expanded", "false");
+  for (const { icon, label, cls, onclick } of items) {
+    const b = btnI(icon, label, cls, e => { show(false); open.focus({ preventScroll: true }); onclick(e); });
+    b.className = "menu-item " + (cls || "");
+    b.setAttribute("role", "menuitem"); b.tabIndex = -1;
+    list.append(b);
+  }
+  box.addEventListener("keydown", e => {
+    if (list.hidden) { if (e.key === "ArrowDown") { e.preventDefault(); show(true); } return; }
+    const all = shown(), i = all.indexOf(document.activeElement);
+    if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); show(false); open.focus(); return; }
+    if (e.key === "Tab") { show(false); return; }
+    const next = { ArrowDown: i + 1, ArrowUp: i - 1, Home: 0, End: all.length - 1 }[e.key];
+    if (next === undefined || !all.length) return;
+    e.preventDefault();
+    all[(next + all.length) % all.length].focus();
+  });
+  box.refresh = () => { box.hidden = !$$("[role=menuitem]", list).some(b => !b.hidden); if (box.hidden) show(false); };
+  box.refresh();
+  return box;
+}
+
+/* Tell-Zeichen einfarbig (design/tell-mark/C/24plus-mono.svg), für ruhige Leer- und Dankseiten */
+let signets = 0;
+function signet() {
+  const id = "signet" + ++signets, t = document.createElement("template");
+  t.innerHTML = `<svg class="signet" viewBox="0 0 32 32" fill="currentColor" aria-hidden="true"><defs><clipPath id="${id}"><path d="M-32 -15.3 L47.3 64 H-32 Z M-16.7 -32 H64 V48.7 Z"/></clipPath></defs><g clip-path="url(#${id})"><path fill-rule="evenodd" d="M31.85 .15 L29.6 8.3 L28.4 5 L6 27.4 Q6 30.4 2.95 31.85 L3.45 28.55 L.15 29.05 Q1.6 26 4.6 26 L27 3.6 L23.7 2.4 Z M26.8 3.1 L30.25 1.75 L28.2 3.95 Z"/></g><path d="M14.5 8.35 C13.8 5.4 15.9 2.1 19.15 1.1 L20 3.6 Q16.55 5.1 16.5 8.35 Q15.5 8.8 14.5 8.35 Z"/><path fill-rule="evenodd" d="M15.5 10.4 C13.75 10.4 12.85 8.55 10.75 8.55 C7.4 8.55 5 11.5 5.25 15.7 C5.5 20.25 9.35 26.6 12.65 26.6 C13.85 26.6 14.45 25.8 15.5 25.8 C16.55 25.8 17.15 26.6 18.35 26.6 C21.65 26.6 25.5 20.25 25.75 15.7 C26 11.5 23.6 8.55 20.25 8.55 C18.15 8.55 17.25 10.4 15.5 10.4 Z M8 16.9 C7.15 14.35 8.25 11.25 10.9 11.25 C12.1 11.25 12.36 12.5 11.28 12.86 Q9.42 13.52 8.8 16.8 Q8.45 17.7 8 16.9 Z"/></svg>`;
+  return t.content.firstChild;
+}
 
 /* App-Icon der Ziel-App (gecacht vom Backend), sonst ruhiges monochromes Fenster-Symbol */
 function appIcon(key, title, cls = "h-app") {
@@ -314,6 +366,9 @@ const KEYNAMES = { rightalt: "AltGr", rightctrl: "Rechte Strg", rightshift: "Rec
 const hotkeyName = k => String(k || "rightalt").split("+").map(p => KEYNAMES[p] || (p.length === 1 ? p.toUpperCase() : p.toUpperCase())).join(" + ");
 /* Kurzanleitung unter „Bereit“ je Tastenmodus (unbekannt wie der Kern: Automatisch) */
 const readyHint = (k, mode) => `${hotkeyName(k)} ${mode === "toggle" ? "zum Starten/Stoppen" : mode === "hold" ? "halten und sprechen" : "tippen oder halten"}`;
+/* Diktieren je Tastenmodus: [Taste bedienen, Diktat beenden] */
+const dictateHint = mode => mode === "toggle" ? ["tippen", "Nochmal tippen, um einzufügen"]
+  : mode === "hold" ? ["halten", "Loslassen, um einzufügen"] : ["tippen oder halten", "Loslassen oder nochmal tippen"];
 const STYLES = [["auto", "Automatisch"], ["light", "Nur Satzzeichen"], ["raw", "Wörtlich"]];
 /* Tastenmodus wie in Tell Mac: [Wert, Name, Erklärung, Kurzanleitung unter „Taste zum Diktieren“] */
 const ACTIVATION_MODES = [
@@ -338,6 +393,7 @@ function platformCaps() {
     updates: c.updates ?? win,
     feedback: c.feedback ?? win,
     pill: c.pill ?? win,
+    agentShots: win,   // App-Shots in Coding-Agents einfügen und der Obsidian-Look: nur Windows
   };
 }
 const visiblePages = () => {
@@ -450,10 +506,11 @@ async function refreshStatus(ready) {
   if (("detectedCall" in st || "detected_call" in st) && !(st.detectedCall || st.detected_call)) dismissedCall = null;
   let t, s, cls = "side-state", mark = null;
   if (st.recording) {
-    t = "Hört zu"; s = "Loslassen, um einzufügen"; cls += " rec";
+    t = "Hört zu"; s = dictateHint(S.config?.activationMode)[1]; cls += " rec";
     mark = el("span", { class: "voice-band", "aria-hidden": "true" }, el("i"), el("i"), el("i"), el("i"));
   }
   else if (st.busy) { t = "Wandle um …"; s = "Gleich steht der Text da"; mark = el("span", { class: "proc-arrow", "aria-hidden": "true", html: ic("arrowRight") }); }
+  else if (st.meetingActive && st.meetingPaused) { t = "Meeting pausiert"; s = "Das Mikrofon ist aus"; }
   else if (st.meetingActive) {
     t = "Meeting läuft"; s = "Tell schreibt mit"; cls += " rec";
     mark = el("span", { class: "voice-band", "aria-hidden": "true" }, el("i"), el("i"), el("i"), el("i"));
@@ -545,6 +602,14 @@ async function modelAction(btn, path, label) {
   }
 }
 
+async function loadConfig() {
+  const c = await GET("/api/config");
+  S.config = { ...(S.config || {}), ...(c.config || c) };
+  if (S.config.theme) applyTheme(S.config.theme);
+}
+/* Nur eine Wahl oder ein bekanntes „lokal“ geht mit. Sonst bleibt das Feld weg, und der Server nimmt seine gespeicherte Vorgabe. */
+const privacyToSend = (chosen, shown) => chosen ?? (shown === "local" ? "local" : undefined);
+
 async function saveConfig(patch, quiet) {
   try {
     // Zeitgrenze: ein hängender Server lässt keine Einstellung (und keinen Knopf) in „speichert“ stehen
@@ -560,13 +625,16 @@ async function saveConfig(patch, quiet) {
    SUCHE  Strg+K  (Raycast-Muster: schwebend, ohne Animation, nur Treffer)
    ====================================================================== */
 const SEARCH_GROUPS = [["history", "Verlauf"], ["meetings", "Meetings"], ["clips", "Videos"], ["words", "Wörter"]];
+/* Nur Bereiche, die es auf dieser Plattform gibt: kein Treffer führt auf eine fehlende Seite */
+const searchGroups = () => { const c = platformCaps(); return SEARCH_GROUPS.filter(([key]) => (key !== "meetings" || c.meetings) && (key !== "clips" || c.clips)); };
 let searchReturnFocus = null;
 function closeSearch() { const c = $(".cmdk"); if (!c) return; c._stop?.(); c.remove(); searchReturnFocus?.focus?.(); }
 function openSearch() {
   if ($(".cmdk")) return;
   searchReturnFocus = document.activeElement;
   let hits = [], sel = 0, seq = 0, timer = null, local = null;
-  const input = el("input", { class: "cmdk-in", type: "text", placeholder: "Verlauf, Meetings, Videos und Wörter durchsuchen", autocomplete: "off", spellcheck: "false", role: "combobox", "aria-expanded": "false", "aria-controls": "cmdkList", "aria-autocomplete": "list", "aria-label": "Suchen" });
+  const groups = searchGroups(), names = groups.map(g => g[1]);
+  const input = el("input", { class: "cmdk-in", type: "text", placeholder: `${names.slice(0, -1).join(", ")} und ${names.at(-1)} durchsuchen`, autocomplete: "off", spellcheck: "false", role: "combobox", "aria-expanded": "false", "aria-controls": "cmdkList", "aria-autocomplete": "list", "aria-label": "Suchen" });
   const list = el("div", { class: "cmdk-list", id: "cmdkList", role: "listbox", "aria-label": "Treffer" });
   const top = el("div", { class: "cmdk-top" }); top.innerHTML = ic("search"); top.append(input, el("kbd", null, "Esc"));
   const panel = el("div", { class: "cmdk-panel", role: "dialog", "aria-modal": "true", "aria-label": "Suchen" }, top, list);
@@ -575,8 +643,6 @@ function openSearch() {
   scrim._stop = () => clearTimeout(timer);
   document.body.append(scrim);
   input.focus();
-  renderIntro();
-
   input.addEventListener("input", () => { clearTimeout(timer); timer = setTimeout(run, 70); });
   input.addEventListener("keydown", e => {
     if (e.key === "Escape") { e.preventDefault(); closeSearch(); }
@@ -584,14 +650,23 @@ function openSearch() {
     else if (e.key === "Enter") { e.preventDefault(); if (hits[sel]) jump(hits[sel]); }
   });
 
+  /* Ohne Suchbegriff: die letzten Diktate und die Sprungziele. Die Ziele stehen sofort, die Diktate kommen dazu. */
+  const intro = { history: [], pages: [...visiblePages(), ["einstellungen", "Einstellungen", "gear"]].map(([id, label, icon]) => ({ text: label, icon, route: "page", targetId: "#/" + id })) };
   function renderIntro() {
-    hits = [];
-    list.replaceChildren(el("div", { class: "cmdk-intro" },
+    paint([["history", "Letzte Diktate", intro.history], ["pages", "Gehe zu", intro.pages]], "");
+    if (!intro.history.length) list.prepend(el("div", { class: "cmdk-intro" },
       el("div", { class: "t" }, "Was hast du gesagt?"),
       el("div", { class: "s" }, "Finde Wörter, Nachrichten und Gesprächsstellen wieder.")));
-    input.setAttribute("aria-expanded", "false");
-    input.removeAttribute("aria-activedescendant");
   }
+  GET("/api/history").then(r => {
+    intro.history = (r.items || []).filter(h => h.text).slice(0, 5).map(h => ({ text: h.text, place: h.app || null, timestamp: h.timestamp, route: "history", targetId: h.id, iconKey: h.iconKey || h.appExe }));
+    if (scrim.isConnected && intro.history.length && !input.value.trim()) {
+      const chosen = hits[sel];   // schon mit den Pfeiltasten gewählt: die Wahl bleibt
+      const moved = sel > 0;
+      renderIntro();
+      if (moved) { sel = Math.max(0, hits.indexOf(chosen)); paintSel(true); }
+    }
+  }).catch(() => {});
 
   async function run() {
     const q = input.value.trim(), my = ++seq;
@@ -605,7 +680,7 @@ function openSearch() {
   // Rückfall, solange das Backend /api/search nicht liefert: Verlauf und Wörter direkt durchsuchen
   async function localSearch(q) {
     if (!local) {
-      const [h, g, s, c] = await Promise.all([GET("/api/history").catch(() => ({})), GET("/api/glossary").catch(() => ({})), GET("/api/snippets").catch(() => ({})), GET("/api/clips").catch(() => ({}))]);
+      const [h, g, s, c] = await Promise.all([GET("/api/history").catch(() => ({})), GET("/api/glossary").catch(() => ({})), GET("/api/snippets").catch(() => ({})), platformCaps().clips ? GET("/api/clips").catch(() => ({})) : {}]);
       local = { history: h.items || [], terms: g.terms || [], snippets: s.items || [], clips: c.items || [] };
     }
     const cut = (text, range) => {
@@ -632,17 +707,19 @@ function openSearch() {
   }
 
   function render(q, r) {
+    paint(groups.map(([key, label]) => [key, label, (r[key] || []).slice(0, 5)]), q);
+    if (!hits.length) list.replaceChildren(el("div", { class: "cmdk-none" }, "Keine Treffer"));
+  }
+  function paint(sections, q) {
     hits = []; sel = 0;
     const frag = document.createDocumentFragment();
-    for (const [key, label] of SEARCH_GROUPS) {
-      const arr = (r[key] || []).slice(0, 5);
+    for (const [key, label, arr] of sections) {
       if (!arr.length) continue;
       const gid = "cg-" + key;
       const group = el("div", { role: "group", "aria-labelledby": gid }, el("div", { class: "cmdk-g", id: gid }, label));
       for (const h of arr) { const i = hits.length; hits.push(h); group.append(row(h, key, i, q)); }
       frag.append(group);
     }
-    if (!hits.length) frag.append(el("div", { class: "cmdk-none" }, `Nichts gefunden für „${q}“ in diesem Bereich.`, el("span", { class: "hint" }, "Such auch in den anderen Bereichen: Verlauf, Meetings, Videos und Wörter.")));
     list.replaceChildren(frag);
     input.setAttribute("aria-expanded", String(hits.length > 0));
     paintSel(false);
@@ -650,14 +727,14 @@ function openSearch() {
   function row(h, group, i, q) {
     const text = String(h.text || "");
     let range = pick(h, "matchUtf16", "match_utf16");
-    if (!Array.isArray(range)) range = findRange(text, q);
+    if (!Array.isArray(range)) range = q ? findRange(text, q) : null;
     const x = el("span", { class: "x" });
     if (range && range[1] > range[0]) x.append(text.slice(0, range[0]), el("b", null, text.slice(range[0], range[1])), text.slice(range[1]));
     else x.append(text);
     const exe = pick(h, "iconKey", "appExe", "app_exe");
     let ico;
     if (group === "history") ico = appIcon(exe, h.place, "ico");
-    else { ico = el("span", { class: "ico" }); ico.innerHTML = ic(group === "meetings" ? "people" : group === "clips" ? "clip" : "book"); }
+    else { ico = el("span", { class: "ico" }); ico.innerHTML = ic(h.icon || (group === "meetings" ? "people" : group === "clips" ? "clip" : "book")); }
     const d = toDate(h.timestamp), tsec = pick(h, "tSec", "t_sec");
     const when = group === "meetings" ? (tsec != null ? fmtClock(tsec) : null) : d ? (dayLabel(d) === "Heute" ? fmtTime(d) : d.toLocaleDateString("de-DE", { day: "numeric", month: "short" })) : null;
     const where = [h.place, when].filter(Boolean).join(", ");
@@ -666,6 +743,7 @@ function openSearch() {
     b.addEventListener("click", () => jump(h));
     return b;
   }
+  renderIntro();
   function paintSel(scroll) {
     $$(".cmdk-row", list).forEach((r, i) => r.setAttribute("aria-selected", String(i === sel)));
     const cur = $("#ch" + sel, list);
@@ -677,7 +755,8 @@ function jump(h) {
   const target = String(pick(h, "targetId", "target_id") ?? "");
   const routeName = h.route || "history";
   searchReturnFocus = null; closeSearch();
-  if (routeName === "history") { S.flash = target; go("#/verlauf"); }
+  if (routeName === "page") go(target);
+  else if (routeName === "history") { S.flash = target; go("#/verlauf"); }
   else if (routeName === "meetings") { const t = pick(h, "tSec", "t_sec"); go(`#/meetings/${encodeURIComponent(target)}${t != null ? `?t=${Math.floor(t)}` : ""}`); }
   else if (routeName === "clips") { go(`#/clips/${encodeURIComponent(target)}`); }
   else { wordsTab = routeName === "snippets" ? "snippets" : "glossary"; S.flash = target; go("#/woerter"); }

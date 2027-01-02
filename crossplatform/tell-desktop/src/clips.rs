@@ -345,7 +345,7 @@ impl ClipStore {
         Ok(clip)
     }
 
-    /// Bricht eine Aufnahme ab und löscht alles, was zu ihr gehört.
+    /// Bricht eine Aufnahme ab und löscht alles, was zu ihr gehört. Nur aufrufen, solange niemand sie abschließen kann.
     pub fn discard_partial(&self, partial: &PartialVideo) -> io::Result<()> {
         let dir = self.dir(&partial.clip.id)?;
         if dir.join("clip.json").is_file() {
@@ -368,11 +368,7 @@ impl ClipStore {
         };
         for e in entries.flatten() {
             let partial_dir = e.path().join(PARTIAL_DIR);
-            let Ok(bytes) = fs::read(partial_dir.join(PENDING_FILE)) else { continue };
-            let Ok(clip) = serde_json::from_slice::<Clip>(&bytes) else { continue };
-            if clip.id != e.file_name().to_string_lossy() || e.path().join("clip.json").is_file() {
-                continue;
-            }
+            let Some(clip) = self.pending(&e.path()) else { continue };
             let partial = PartialVideo { clip, dir: partial_dir };
             if crate::clip_share::validate_mp4_file(&partial.video_path()).is_ok() {
                 let finish = VideoFinish {
@@ -391,6 +387,36 @@ impl ClipStore {
         Ok(report)
     }
 
+    /// Entwurf einer liegengebliebenen Aufnahme in `dir`; `None`, wenn dort keine liegt oder der Clip schon fertig ist.
+    /// Ist `pending.json` zerstört, aber Ton oder Bild da, gibt es einen Ersatz-Entwurf: nichts bleibt unsichtbar liegen.
+    /// Sein Profil ist nie lockerer als vorher, denn das alte ist nicht mehr lesbar.
+    fn pending(&self, dir: &Path) -> Option<Clip> {
+        let id = dir.file_name()?.to_str().filter(|id| crate::meetings::valid_id(id))?;
+        let partial = dir.join(PARTIAL_DIR);
+        if dir.join("clip.json").is_file() || !partial.is_dir() {
+            return None;
+        }
+        let read = fs::read(partial.join(PENDING_FILE)).ok().and_then(|b| serde_json::from_slice::<Clip>(&b).ok());
+        if let Some(clip) = read.filter(|c| c.id == id) {
+            return Some(clip);
+        }
+        let media = ["audio.wav", "video.mp4", "screen.mkv"].iter().find_map(|f| fs::metadata(partial.join(f)).ok())?;
+        let created = media.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+        let mut clip = Clip::draft(ClipKind::Video, created.map_or(0., |d| d.as_secs_f64()));
+        clip.id = id.to_string();
+        clip.privacy = self.sealed_as(dir).unwrap_or(ClipPrivacy::Local);
+        Some(clip)
+    }
+
+    /// Profil laut Sperrmarke; eine unlesbare Marke zählt als `Local`
+    fn sealed_as(&self, dir: &Path) -> Option<ClipPrivacy> {
+        let seal = dir.join(SEAL_FILE);
+        seal.exists().then(|| match fs::read_to_string(&seal).ok().and_then(|s| ClipPrivacy::parse(&s)) {
+            Some(p) if p.is_offline() => p,
+            _ => ClipPrivacy::Local,
+        })
+    }
+
     /// Aufnahmen ohne fertigen Clip (z. B. nach Absturz mit kaputtem MP4): Entwurf + Sekunden Audio, nichts wird gelöscht.
     pub fn list_partials(&self) -> io::Result<Vec<(Clip, f64)>> {
         let entries = match fs::read_dir(&self.root) {
@@ -400,19 +426,18 @@ impl ClipStore {
         };
         let mut out = vec![];
         for e in entries.flatten() {
-            if e.path().join("clip.json").is_file() {
-                continue;
-            }
-            let partial = e.path().join(PARTIAL_DIR);
-            let Ok(bytes) = fs::read(partial.join(PENDING_FILE)) else { continue };
-            let Ok(clip) = serde_json::from_slice::<Clip>(&bytes) else { continue };
-            if clip.id == e.file_name().to_string_lossy() {
-                let sec = wav_seconds(&partial.join("audio.wav")).unwrap_or(0.);
-                out.push((clip, sec));
-            }
+            let Some(clip) = self.pending(&e.path()) else { continue };
+            let sec = wav_seconds(&e.path().join(PARTIAL_DIR).join("audio.wav")).unwrap_or(0.);
+            out.push((clip, sec));
         }
         out.sort_by(|a, b| b.0.created.total_cmp(&a.0.created));
         Ok(out)
+    }
+
+    /// Liegengebliebene Aufnahme `id`; `None`, wenn sie schon ein fertiger Clip oder weg ist
+    pub fn partial(&self, id: &str) -> io::Result<Option<PartialVideo>> {
+        let dir = self.dir(id)?;
+        Ok(self.pending(&dir).map(|clip| PartialVideo { clip, dir: dir.join(PARTIAL_DIR) }))
     }
 
     /// Pfad des gesicherten Audios einer liegengebliebenen Aufnahme
@@ -463,11 +488,8 @@ impl ClipStore {
             ));
         }
         // Sperrmarke ohne passendes Profil: die Marke gewinnt (nie lockerer als die Platte)
-        if !clip.privacy.is_offline() && dir.join(SEAL_FILE).exists() {
-            clip.privacy = match fs::read_to_string(dir.join(SEAL_FILE)).ok().and_then(|s| ClipPrivacy::parse(&s)) {
-                Some(p) if p.is_offline() => p,
-                _ => ClipPrivacy::Local,
-            };
+        if let Some(p) = self.sealed_as(&dir).filter(|_| !clip.privacy.is_offline()) {
+            clip.privacy = p;
         }
         Ok(clip)
     }
@@ -522,19 +544,15 @@ impl ClipStore {
             Err(e) => Err(e),
         }
     }
+    /// Alle lesbaren Clips, neueste zuerst. Ein kaputter Clip fällt einzeln heraus (und bleibt auf der Platte), statt
+    /// Galerie, Suche und Agents mitzureißen.
     pub fn list(&self) -> io::Result<Vec<Clip>> {
         let entries = match fs::read_dir(&self.root) {
             Ok(e) => e,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(vec![]),
             Err(e) => return Err(e),
         };
-        let mut clips = vec![];
-        for e in entries {
-            let e = e?;
-            if e.path().join("clip.json").is_file() {
-                clips.push(self.get(&e.file_name().to_string_lossy())?);
-            }
-        }
+        let mut clips: Vec<Clip> = entries.flatten().filter_map(|e| self.get(&e.file_name().to_string_lossy()).ok()).collect();
         clips.sort_by(|a, b| b.created.total_cmp(&a.created));
         Ok(clips)
     }

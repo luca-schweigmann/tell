@@ -6,8 +6,15 @@ const wordsCache = { terms: null, snippets: null };
 function pageWoerter(root) {
   const body = el("div");
   const tabs = seg([["glossary", "Wörterbuch"], ["snippets", "Snippets"]], wordsTab, v => { wordsTab = v; show(); }, "Ansicht", "tabs");
-  root.append(el("div", { class: "head" }, el("div", { class: "grow" }, el("h1", null, "Wörter")), tabs), body);
-  function show() { body.replaceChildren(); (wordsTab === "glossary" ? glossaryView : snippetsView)(body); }
+  let reload = () => {};
+  const more = glossaryTransfer(() => reload());
+  root.append(el("div", { class: "head" }, el("div", { class: "grow" }, el("h1", null, "Wörter")), tabs, more), body);
+  function show() {
+    body.replaceChildren();
+    const glossary = wordsTab === "glossary";
+    more.hidden = !glossary;   // die Datei enthält nur das Wörterbuch
+    reload = (glossary ? glossaryView : snippetsView)(body);
+  }
   show();
 }
 const splitAliases = s => [...new Set(s.split(/[,;\n]/).map(x => x.trim()).filter(Boolean))];
@@ -35,10 +42,11 @@ function glossaryTransfer(onImported) {
     try { const r = await GET(`/api/glossary/export?format=${format}`); downloadText(r.filename, r.mime, r.content); toast(`${r.filename} exportiert`); }
     catch (e) { fail(e); }
   };
-  return row("Importieren und exportieren", "JSON oder CSV (Schreibweise, Gehört als).", picker,
-    btnI("plus", "Importieren …", "sm glossary-import", () => picker.click()),
-    btnI("copy", "JSON", "sm ghost glossary-export-json", exp("json")),
-    btnI("copy", "CSV", "sm ghost glossary-export-csv", exp("csv")));
+  return el("div", null, picker, moreMenu([
+    { icon: "plus", label: "Importieren (JSON, CSV) …", cls: "glossary-import", onclick: () => picker.click() },
+    { icon: "tray", label: "Als JSON exportieren", cls: "glossary-export-json", onclick: exp("json") },
+    { icon: "tray", label: "Als CSV exportieren", cls: "glossary-export-csv", onclick: exp("csv") },
+  ]));
 }
 
 function wordRow(wrap, toggle, details, del, editor, save, change) {
@@ -81,7 +89,7 @@ function glossaryView(root) {
     catch (e) { b.setAttribute("aria-checked", String(!v)); fail(e); }
   }, "Automatisch aus Korrekturen lernen");
   const learnRow = row("Automatisch aus Korrekturen lernen", null, learnSw);
-  root.append(el("div", { class: "card add" }, iconNode("plus"), term, al, add), list, count, el("div", { class: "card learn-row" }, learnRow, glossaryTransfer(() => load())));
+  root.append(el("div", { class: "card add" }, iconNode("plus"), term, al, add), list, count, el("div", { class: "card learn-row" }, learnRow));
 
   function render() {
     count.textContent = terms.length ? plural(terms.length, "Begriff", "Begriffe") : "";
@@ -92,18 +100,6 @@ function glossaryView(root) {
   function item(t) {
     const w = el("div", { class: "w-item", "data-key": t.term });
     const uniq = [...new Map((t.aliases || []).filter(a => a.toLowerCase() !== t.term.toLowerCase()).map(a => [a.toLowerCase(), a])).values()];
-    const chips = uniq.length ? el("div", { class: "alias-chips" }, ...uniq.map(a => {
-      const chip = el("span", { class: "alias-chip" }, a);
-      const rm = el("button", { type: "button", "aria-label": `Gelernte Schreibweise ${a} entfernen`, title: "Gelernte Schreibweise entfernen" }, "×");
-      const removeAlias = async e => {
-        e.stopPropagation();
-        try { await DEL("/api/glossary", { heard: a }); terms = (await GET("/api/glossary")).terms || []; wordsCache.terms = terms; render(); toast("Gelernte Schreibweise entfernt"); }
-        catch (err) { fail(err); }
-      };
-      rm.onclick = removeAlias;
-      chip.append(rm);
-      return chip;
-    })) : null;
     const heardAs = uniq.length ? el("div", { class: "s heard-as" }, `gehört als: ${uniq.join(", ")}`) : null;
     const row = el("button", { type: "button", class: "t", "aria-expanded": String(openTerm === t.term), title: "Aliase bearbeiten" }, t.term);
     const del = el("button", { class: "icon-btn danger", type: "button", "aria-label": `${t.term} entfernen` }); del.innerHTML = ic("x");
@@ -112,12 +108,13 @@ function glossaryView(root) {
     const save = el("button", { class: "btn", type: "button" }, "Sichern");
     const doSave = async () => { try { await POST("/api/glossary", { term: t.term, aliases: splitAliases(edit.value) }); openTerm = null; await load(); toast("Gesichert"); } catch (e) { fail(e); } };
     save.onclick = doSave; edit.addEventListener("keydown", e => { if (e.key === "Enter") doSave(); });
-    return wordRow(w, row, heardAs || chips ? el("div", null, heardAs, chips) : null, del, edit, save, open => { openTerm = open ? t.term : null; });
+    return wordRow(w, row, heardAs, del, edit, save, open => { openTerm = open ? t.term : null; });
   }
   async function load() { try { terms = (await GET("/api/glossary")).terms || []; wordsCache.terms = terms; render(); } catch (e) { list.replaceChildren(emptyState("warn", "Wörterbuch lädt nicht", e.message)); } }
   if (terms) render();
   else list.append(el("div", { class: "skel" }));
   load();
+  return load;
 }
 
 function snippetsView(root) {

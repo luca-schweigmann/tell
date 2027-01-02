@@ -147,11 +147,12 @@ actor ParakeetUltraTranscriber: LocalTranscribing {
         let decoderLayers = await manager.decoderLayerCount
         var decoderState = TdtDecoderState.make(decoderLayers: decoderLayers)
         let result = try await manager.transcribe(audioURL, decoderState: &decoderState)
-        let text = await SpeechCheck.heard(result.text.trimmingCharacters(in: .whitespacesAndNewlines), in: audioURL)
+        let whole = try await SpeechCheck.completed(result.text, by: manager, from: audioURL).text
+        let text = await SpeechCheck.heard(whole.trimmingCharacters(in: .whitespacesAndNewlines), in: audioURL)
         guard !text.isEmpty else {
             throw await SpeechCheck.emptyError(TranscriberError.emptyTranscript, for: audioURL)
         }
-        return text
+        return try SpeechCheck.understood(text)
     }
 }
 

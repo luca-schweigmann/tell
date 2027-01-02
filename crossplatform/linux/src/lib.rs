@@ -7,11 +7,14 @@
 //! Geräte-Sync ([`sync`]) läuft wie unter Windows, mit dem Schlüsselbund der Sitzung und `curl`.
 //! Meetings nimmt die Oberfläche selbst auf ([`meetings`], [`linux_capture`]), nur nach bestätigtem Einverständnis.
 //!
-//! Noch nicht unter Linux: Clips. Dafür ist keine Erweiterung eingehängt, die Fähigkeiten melden `false`, und jede
-//! schreibende Anfrage dorthin scheitert.
+//! Videos und App-Shots ([`clips`], [`clip_video`]) macht sie mit den Werkzeugen des Desktops (`grim`, `wf-recorder`, `ffmpeg` …);
+//! fehlt eins, nennt die Antwort es beim Namen.
 #![cfg(unix)]
 
+pub mod clip_http;
+pub mod clip_video;
 pub mod clipboard;
+pub mod clips;
 pub mod dbus;
 pub mod linux_capture;
 pub mod meetings;
@@ -46,7 +49,7 @@ impl Desktop for LinuxDesktop {
         let extensions = Extensions {
             meetings: Some(Arc::new(meetings::extension(ctx))),
             sync: Some(Arc::new(sync)),
-            ..Extensions::default()
+            clips: Some(Arc::new(clips::extension(ctx))),
         };
         let app = App::new(&home, Arc::new(LinuxPlatform::from_ctx(ctx)), extensions);
         let server = Server::start_on(app, port.map_or(Port::Preferred, Port::Exact))?;

@@ -28,11 +28,13 @@ enum MeetingTranscriptGroups {
     /// so lange nach dem vorigen Absatz hängt eine kurze Antwort noch daran
     static let shortReplyGap = 15.0
 
-    static func make(_ segments: [TranscriptSegment]) -> [Group] {
+    /// Was nach einer Pause kommt, beginnt immer einen neuen Absatz, sonst stünde es über „Pausiert“.
+    static func make(_ segments: [TranscriptSegment], markers: [TimelineMarker]) -> [Group] {
+        let pauses = markers.filter { $0.isPause || $0.isResume }.map(\.t)
         var out: [Group] = []
         for s in segments {
             let part = Part(id: s.id, role: s.role, text: s.text)
-            if let last = out.last {
+            if let last = out.last, !pauses.contains(where: { last.t0 < $0 && $0 <= s.t0 }) {
                 let short = NoteStyle.wordCount(s.text) < shortReplyWords
                 if (last.role == s.role && s.t0 - last.t1 <= mergeGap) || (short && s.t0 - last.t1 <= shortReplyGap) {
                     out[out.count - 1].parts.append(part)
@@ -76,6 +78,30 @@ struct MeetingDrawerView: View {
 
 struct MeetingTranscriptView: View {
     @ObservedObject var meetings: MeetingsController
+    @State private var tail = Tail()
+
+    /// Folgt die Ansicht dem Ende? Klasse statt Wert: Scrollen darf das Transkript nicht bei jedem Bild neu aufbauen.
+    @MainActor
+    final class Tail {
+        nonisolated struct Position: Equatable {
+            var offset: CGFloat, below: CGFloat
+
+            /// nil ohne echte Messung: Vor dem ersten Layout und beim Umbau fehlt der sichtbare Bereich oder er ist leer.
+            init?(viewport: CGRect?, content: CGSize) {
+                guard let viewport, viewport.height > 0, content.height > 0 else { return nil }
+                (offset, below) = (viewport.minY, content.height - viewport.maxY)
+            }
+        }
+        private(set) var following = true
+        private var offset: CGFloat = 0
+
+        /// Nur wer selbst hochscrollt, löst sich vom Ende. Neuer Text vergrößert `below`, ohne `offset` zu verringern.
+        func moved(to position: Position?) {
+            guard let position else { return }
+            following = position.below <= 40 || (following && position.offset >= offset)
+            offset = position.offset
+        }
+    }
 
     enum Item: Identifiable {
         case group(MeetingTranscriptGroups.Group)
@@ -92,10 +118,27 @@ struct MeetingTranscriptView: View {
             case .marker(let m, _): m.t
             }
         }
+        /// Reihenfolge bei gleicher Zeit: Der erste Satz nach der Pause beginnt genau bei „Fortgesetzt“.
+        var rank: Int {
+            switch self {
+            case .group: 1
+            case .marker(let m, _): m.isResume ? 0 : 2
+            }
+        }
+    }
+
+    /// Ändert sich bei jedem neuen Absatz und wenn der letzte weiterwächst
+    struct End: Equatable {
+        var count: Int, id: String?, length = 0
+
+        init(_ items: [Item]) {
+            (count, id) = (items.count, items.last?.id)
+            if case .group(let group) = items.last { length = group.parts.reduce(0) { $0 + $1.text.utf8.count } }
+        }
     }
 
     var body: some View {
-        let groups = MeetingTranscriptGroups.make(meetings.visibleSegments)
+        let groups = MeetingTranscriptGroups.make(meetings.visibleSegments, markers: meetings.timelineMarkers)
         let items = Self.items(groups, markers: meetings.timelineMarkers)
         if meetings.retranscribing {
             HStack(spacing: DS.pillSpacing) {
@@ -147,10 +190,13 @@ struct MeetingTranscriptView: View {
                     }
                     .padding(.horizontal, 10)
                     .padding(.bottom, 18)
+                    .onGeometryChange(for: Tail.Position?.self) { geometry in
+                        Tail.Position(viewport: geometry.bounds(of: .scrollView(axis: .vertical)), content: geometry.size)
+                    } action: { tail.moved(to: $0) }
                 }
                 .scrollIndicators(.never)
-                .onChange(of: items.count) { _, _ in
-                    guard meetings.focusedSegment == nil, let last = items.last?.id else { return }
+                .onChange(of: End(items)) { _, _ in
+                    guard tail.following, meetings.focusedSegment == nil, let last = items.last?.id else { return }
                     withAnimation(DS.Motion.respecting(.easeOut(duration: 0.2))) { proxy.scrollTo(last, anchor: .bottom) }
                 }
                 .onChange(of: meetings.focusedSegment) { _, id in
@@ -179,7 +225,7 @@ struct MeetingTranscriptView: View {
     static func items(_ groups: [MeetingTranscriptGroups.Group], markers: [TimelineMarker]) -> [Item] {
         let ms = markers.enumerated().map { Item.marker($0.element, $0.offset) }
         return (groups.map(Item.group) + ms).enumerated()
-            .sorted { $0.element.t != $1.element.t ? $0.element.t < $1.element.t : $0.offset < $1.offset }
+            .sorted { ($0.element.t, $0.element.rank, $0.offset) < ($1.element.t, $1.element.rank, $1.offset) }
             .map(\.element)
     }
 }
@@ -230,13 +276,13 @@ struct MeetingTranscriptBlock: View {
     }
 }
 
-/// Lücke, Gerätewechsel, wichtiger Moment: eine ruhige Zeile, kein Kasten
+/// Lücke, Gerätewechsel, Pause, Marker: eine ruhige Zeile, kein Kasten
 struct MeetingMarkerLine: View {
     let marker: TimelineMarker
 
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: 6) {
-            Image(systemName: marker.kind == .highlight ? "star.fill" : "waveform.path.badge.minus")
+            Image(systemName: icon)
                 .font(.system(size: 10, weight: .semibold))
                 .foregroundStyle(marker.kind == .highlight ? Color.accentColor : DS.detail)
             Text(text)
@@ -250,9 +296,16 @@ struct MeetingMarkerLine: View {
         .accessibilityElement(children: .combine)
     }
 
+    private var icon: String {
+        if marker.kind == .highlight { return "star.fill" }
+        if marker.isPause { return "pause.fill" }
+        return marker.isResume ? "play.fill" : "waveform.path.badge.minus"
+    }
+
     private var text: String {
+        if marker.isPause || marker.isResume { return "\(marker.detail) \(MeetingTime.label(marker.t))" }
         if marker.kind == .highlight {
-            return marker.detail.isEmpty ? "Wichtiger Moment \(MeetingTime.label(marker.t))" : "Wichtiger Moment \(MeetingTime.label(marker.t)): \(marker.detail)"
+            return marker.detail.isEmpty ? "Marker \(MeetingTime.label(marker.t))" : "Marker \(MeetingTime.label(marker.t)): \(marker.detail)"
         }
         if marker.detail == MeetingArchive.recoveredMarker { return "Aufnahme endet hier (wiederhergestellt)" }
         if marker.detail == MeetingArchive.recoveredMarker + MeetingAudioRecovery.recoveredSuffix {

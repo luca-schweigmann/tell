@@ -2,7 +2,7 @@
 // Renders Tell's iOS app icon (1024 × 1024, full bleed, no alpha: iOS draws its own corners).
 // Same artwork as the Mac icon, variant B "Taktil" (DESIGN.md): obsidian ink gradient,
 // red apple with a gloss edge, ivory arrow, stem and leaf. Usage:
-//   swift ios/scripts/make-ios-icon.swift ios/TellIOS/Assets.xcassets/AppIcon.appiconset/icon-1024.png
+//   swift ios/scripts/make-ios-icon.swift ios/HEXMobile/Assets.xcassets/AppIcon.appiconset/icon-1024.png
 import CoreGraphics
 import Foundation
 import ImageIO

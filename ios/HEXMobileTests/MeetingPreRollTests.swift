@@ -451,6 +451,7 @@ private final class SpyMeetingActivity: TellMeetingActivityManaging {
     func updateMeeting(
         stage: TellMeetingActivityAttributes.Stage,
         startedAt: Date,
+        pausedAt: Date?,
         includedPreRollSeconds: Int,
         markerCount: Int,
         isLocalOnly: Bool,
@@ -490,6 +491,7 @@ private final class CapturingMeetingActivity: TellMeetingActivityManaging {
     func updateMeeting(
         stage: TellMeetingActivityAttributes.Stage,
         startedAt: Date,
+        pausedAt: Date?,
         includedPreRollSeconds: Int,
         markerCount: Int,
         isLocalOnly: Bool,

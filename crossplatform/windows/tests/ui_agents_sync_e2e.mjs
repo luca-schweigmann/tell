@@ -38,7 +38,10 @@ const procs = [];
 const scratch = mkdtempSync(join(tmpdir(), "tell-agents-e2e-"));
 const profile = join(scratch, "chrome");
 const killAll = () => { for (const p of procs) { if (p.exitCode !== null || p.signalCode !== null) continue; try { process.kill(-p.pid, "SIGKILL"); } catch {} try { p.kill("SIGKILL"); } catch {} } };
-const cleanup = () => { killAll(); try { rmSync(scratch, { recursive: true, force: true, maxRetries: 5 }); } catch {} };
+// Dieselbe Datei als Nebenlauf: ein einzelner Weg in einem eigenen Fenster des Chrome, das der Hauptlauf gestartet hat
+const side = process.argv[2] ? JSON.parse(process.argv[2]) : null;
+const sides = [];
+const cleanup = () => { for (const p of sides) p.kill(); killAll(); try { rmSync(scratch, { recursive: true, force: true, maxRetries: 5 }); } catch {} };
 process.on("exit", cleanup);
 for (const sig of ["SIGINT", "SIGTERM"]) process.on(sig, () => { cleanup(); process.exit(sig === "SIGINT" ? 130 : 143); });
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -59,8 +62,8 @@ function launch(cmd, args, pattern, ms, opts = {}) {
 }
 
 // Testbinary einmal bauen; gestartet wird es direkt, damit PATH und HOME nur für das Fixture gelten
-const build = execFileSync("cargo", ["test", "--test", "agents_sync_dpapi_mbt", "--no-run", "--message-format=json"], { cwd: crate, encoding: "utf8", maxBuffer: 64 << 20, stdio: ["ignore", "pipe", "inherit"] });
-const testExe = build.split("\n").filter(Boolean).map(l => JSON.parse(l)).find(m => m.reason === "compiler-artifact" && m.target?.name === "agents_sync_dpapi_mbt" && m.executable)?.executable;
+const build = side ? "" : process.env.TELL_E2E_BUILD ? readFileSync(process.env.TELL_E2E_BUILD, "utf8") : execFileSync("cargo", ["test", "--test", "agents_sync_dpapi_mbt", "--no-run", "--message-format=json"], { cwd: crate, encoding: "utf8", maxBuffer: 64 << 20, stdio: ["ignore", "pipe", "inherit"] });
+const testExe = side?.testExe ?? build.split("\n").filter(Boolean).map(l => { try { return JSON.parse(l); } catch { return null; } }).find(m => m && m.reason === "compiler-artifact" && m.target?.name === "agents_sync_dpapi_mbt" && m.executable)?.executable;
 assert(testExe, "Testbinary agents_sync_dpapi_mbt nicht gefunden");
 
 async function fixture(label) {
@@ -86,10 +89,13 @@ async function fixture(label) {
   return { ...info, userHome: home, stop };
 }
 
-const { m: wsMatch } = await launch(CHROME, ["--headless=new", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "--no-first-run", "--no-default-browser-check", "--window-size=1280,860", "about:blank"], /(ws:\/\/\S+)/, 20000);
-const devtools = new URL(wsMatch[1]).host;
-const target = (await (await fetch(`http://${devtools}/json/list`)).json()).find(t => t.type === "page");
-const ws = new WebSocket(target.webSocketDebuggerUrl);
+async function browser() {
+  const { m: wsMatch } = await launch(CHROME, ["--headless=new", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "--no-first-run", "--no-default-browser-check", "--window-size=1280,860", "about:blank"], /(ws:\/\/\S+)/, 20000);
+  const devtools = new URL(wsMatch[1]).host;
+  return (await (await fetch(`http://${devtools}/json/list`)).json()).find(t => t.type === "page").webSocketDebuggerUrl;
+}
+const page = side?.page ?? await browser();
+const ws = new WebSocket(page);
 await new Promise((r, j) => { ws.onopen = r; ws.onerror = j; });
 let seq = 0;
 const waiting = new Map();
@@ -130,7 +136,8 @@ const byText = (sel, text) => `[...document.querySelectorAll(${JSON.stringify(se
 const bySel = sel => `document.querySelector(${JSON.stringify(sel)})`;
 async function click(expr, what) {
   // Erst klicken, wenn das Ziel nach dem Scrollen zweimal an derselben Stelle steht (Scrollen und Umbau sind fertig)
-  const where = `(() => { const n = ${expr}; if (!n || n.disabled) return null; n.scrollIntoView({ block: "center", behavior: "instant" }); const r = n.getBoundingClientRect(); return r.width ? [r.left + r.width / 2, r.top + r.height / 2] : null; })()`;
+  // und dort wirklich oben liegt: Ein aufklappendes .acc schneidet seinen Inhalt noch ab, obwohl dessen Maße schon stimmen
+  const where = `(() => { const n = ${expr}; if (!n || n.disabled) return null; n.scrollIntoView({ block: "center", behavior: "instant" }); const r = n.getBoundingClientRect(); if (!r.width || !r.height) return null; const x = r.left + r.width / 2, y = r.top + r.height / 2; const hit = document.elementFromPoint(x, y); return hit && n.contains(hit) ? [x, y] : null; })()`;
   let box = null, last = null;
   const end = Date.now() + 5000;
   while (Date.now() < end) {
@@ -212,7 +219,8 @@ async function run(f) {
   assert(!(await js(`!!${bySel(`[aria-label="Neues Token"]`)} || document.body.innerText.includes(${JSON.stringify(second.split(".")[1])})`)), "Geheimnis nach dem Sperren nicht mehr sichtbar");
   assert(await status(f, "/v1/health", token) === 503, "gesperrt 503");
   await click(bySel(`[aria-label="Agent-Zugriff sperren"]`), "Sperre aus");
-  await until(`${bySel(`[aria-label="Agent-Zugriff sperren"]`)}?.getAttribute("aria-checked") === "false"`, "Sperre aus");
+  // Der Schalter kippt sofort; erst load() baut die Seite neu auf und würde einen früheren Klick auf „Verbinden“ verschlucken
+  await until(`${bySel(`[aria-label="Agent-Zugriff sperren"]`)}?.getAttribute("aria-checked") === "false" && !document.body.innerText.includes("antworten mit 503")`, "Sperre aus");
   assert(await status(f, "/v1/health", token) === 200, "wieder frei 200");
 
   // 3. Verbinden
@@ -483,7 +491,19 @@ async function runUnreadable(f) {
 
 let failed = 0;
 const AGENTS = ["Agents, Webhooks und Sync", run], UNREADABLE = ["Sync-Schlüssel nicht lesbar", runUnreadable];
-for (const [w, h, label, name, way] of [[1280, 860, "breit", ...AGENTS], [393, 852, "schmal", ...AGENTS], [1280, 860, "1280x860", ...UNREADABLE], [820, 600, "820x600", ...UNREADABLE], [393, 852, "393x852", ...UNREADABLE]]) {
+const WAYS = [[1280, 860, "breit", ...AGENTS], [393, 852, "schmal", ...AGENTS], [1280, 860, "1280x860", ...UNREADABLE], [820, 600, "820x600", ...UNREADABLE], [393, 852, "393x852", ...UNREADABLE]];
+// „Nicht lesbar“ wartet je 27 s fast nur auf den 4-s-Abruf der Seite: zwei der drei Größen laufen daneben. Alle teilen sich
+// ein Chrome, weil das Gate höchstens 1024 Threads hat. Die Zwischenablage braucht nur der Hauptlauf.
+// Unter macOS meldet Chrome überdeckte Fenster als unsichtbar. Tell pausiert dort seine Statusabfragen.
+const mainCount = process.platform === "darwin" ? WAYS.length : 3;
+const mine = side ? WAYS.filter(w => w[2] === side.label) : WAYS.slice(0, mainCount);
+const sideRuns = side ? [] : await Promise.all(WAYS.slice(mainCount).map(async ([, , label]) => {
+  const { targetId } = await cdp("Target.createTarget", { url: "about:blank", newWindow: true });
+  const p = spawn(process.execPath, [fileURLToPath(import.meta.url), JSON.stringify({ label, testExe, page: new URL(targetId, page).href })], { stdio: ["ignore", "inherit", "inherit"] });
+  sides.push(p);
+  return { label, end: new Promise(r => p.once("close", r)) };
+}));
+for (const [w, h, label, name, way] of mine) {
   await cdp("Emulation.setDeviceMetricsOverride", { width: w, height: h, deviceScaleFactor: 1, mobile: w === 393 });
   viewport = label;
   let f;
@@ -495,10 +515,12 @@ for (const [w, h, label, name, way] of [[1280, 860, "breit", ...AGENTS], [393, 8
     console.log(`ok   ${name} (${label})`);
   } catch (e) { failed++; console.log(`FAIL ${name} (${label})\n     ${String(e.message).split("\n").join("\n     ")}`); await shot("fail"); }
   await cdp("Fetch.disable");
+  await js(`for (let i = 0; i < 4; i++) (async () => { try { for (;;) await GET("/api/status"); } catch {} })(); true`); // Seite fragt beim Beenden weiter
   if (!(await f.stop())) { failed++; console.log(`FAIL Fixture-Ende (${label}): nicht regulär beendet`); }
   if (existsSync(f.home)) { failed++; console.log(`FAIL Fixture-Ende (${label}): Datenordner bleibt liegen`); }
 }
-console.log(failed ? `${failed} fehlgeschlagen` : "alle grün");
+for (const { label, end } of sideRuns) if (await end !== 0) { failed++; console.log(`FAIL Nebenlauf ${label}`); }   // auch null nach einem Signal
+if (!side) console.log(failed ? `${failed} fehlgeschlagen` : "alle grün");
 ws.close();
 cleanup();
 process.exit(failed ? 1 : 0);

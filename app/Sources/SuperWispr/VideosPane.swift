@@ -83,7 +83,7 @@ struct VideosPane: View {
                         ForEach(day.clips) { clip in
                             ClipRow(clip: clip, expanded: expanded == clip.id,
                                     onToggle: { toggle(clip.id) }, onChanged: reload,
-                                    onNotice: { Task { @MainActor in withAnimation { proxy.scrollTo(ClipRow.noticeID) } } })
+                                    onNotice: { Task { @MainActor in withAnimation(DS.Motion.respecting(DS.Motion.gentle)) { proxy.scrollTo(ClipRow.noticeID) } } })
                                 .id(clip.id)
                         }
                     }

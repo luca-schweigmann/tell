@@ -225,10 +225,144 @@ final class WaveB38FlickerAndTypingTests: XCTestCase {
         engine.touchBegan(id: 1, at: point)
         engine.touchEnded(id: 1, at: point)
         XCTAssertEqual(engine.keycapLabel(for: a), "a")
-        XCTAssertNil(view.plane.activeRoll)
         XCTAssertFalse(view.plane.refreshKeysIfNeeded())
         engine.refreshSuggestions()
         XCTAssertFalse(view.plane.refreshKeysIfNeeded())
+        let numbersKey = try XCTUnwrap(engine.layout.key(.layerSwitch(.numbers)))
+        let switchPoint = try center(numbersKey.kind, view)
+        engine.touchBegan(id: 2, at: switchPoint)
+        engine.touchEnded(id: 2, at: switchPoint)
+        XCTAssertEqual(engine.layout.layer, .numbers)
+        XCTAssertFalse(view.plane.refreshKeysIfNeeded(), "123 page switch settles immediately in one pass")
+    }
+
+    func testInterruptedRollSnapsAtBothScalesAndPreservesGraphemes() throws {
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 402, height: 874))
+        let view = keyboard(FixtureTextTarget())
+        window.addSubview(view)
+        window.isHidden = false
+        defer {
+            StripMotion.reduceMotionOverrideForTesting = nil
+            window.isHidden = true
+            view.removeFromSuperview()
+        }
+        let strip = view.stripView
+        strip.appearing = false
+        for scale: CGFloat in [2, 3] {
+            strip.traitOverrides.displayScale = scale
+            StripMotion.reduceMotionOverrideForTesting = false
+            for text in ["Tage", "Tages", "Tag", "Ta", "Tages", "Öfen", "Öl", "Äpfel"] {
+                let word = KeyboardSuggestion(displayText: text, replacement: text, kind: .secondary)
+                strip.update(suggestions: [word, word, word], showsUndo: false, statusText: nil)
+                strip.layoutIfNeeded()
+            }
+            XCTAssertTrue(strip.debugHasActiveSlotRollAnimation)
+            StripMotion.reduceMotionOverrideForTesting = true
+            NotificationCenter.default.post(name: UIAccessibility.reduceMotionStatusDidChangeNotification, object: nil)
+            XCTAssertFalse(strip.debugHasActiveSlotRollAnimation)
+            for index in 0..<3 {
+                let glyphs = strip.debugSlotGlyphFrames(at: index)
+                XCTAssertEqual(glyphs.map(\.text).joined(), "Äpfel")
+                for glyph in glyphs {
+                    for value in [glyph.frame.minX, glyph.frame.minY] {
+                        XCTAssertEqual(value * scale, (value * scale).rounded(), accuracy: 0.001)
+                    }
+                }
+            }
+        }
+    }
+
+    func testClean120HzPageAndSlotRollsUseProMotionLayersAndRespectReduceMotion() throws {
+        defer { StripMotion.reduceMotionOverrideForTesting = nil }
+        StripMotion.reduceMotionOverrideForTesting = false
+
+        // Verify the keyboard extension enables 120 Hz ProMotion in its Info.plist.
+        if let pluginsURL = Bundle.main.builtInPlugInsURL {
+            let keyboardPlist = pluginsURL
+                .appendingPathComponent("TellKeyboard.appex/Info.plist")
+            if let plist = NSDictionary(contentsOf: keyboardPlist) {
+                XCTAssertEqual(plist["CADisableMinimumFrameDurationOnPhone"] as? Bool, true)
+            }
+        }
+
+        // Attach keyboard to a live window so GPU layer animations activate cleanly.
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 402, height: 874))
+        let view = keyboard(FixtureTextTarget())
+        window.addSubview(view)
+        window.isHidden = false
+        defer { window.isHidden = true; view.removeFromSuperview() }
+        view.layoutIfNeeded()
+        view.stripView.appearing = false
+
+        // 1. Suggestion letter-rolling: GPU 120 Hz animation on change, zero animation on same word or Reduce Motion.
+        func word(_ s: String) -> KeyboardSuggestion {
+            KeyboardSuggestion(displayText: s, replacement: s, kind: .secondary)
+        }
+        view.stripView.update(suggestions: [word("schon"), word("hallo"), word("welt")], showsUndo: false, statusText: nil)
+        view.stripView.layoutIfNeeded()
+        view.stripView.update(suggestions: [word("schön"), word("hallo"), word("welt")], showsUndo: false, statusText: nil)
+        XCTAssertTrue(view.stripView.debugHasActiveSlotRollAnimation)
+        XCTAssertEqual(view.stripView.debugActiveSlotRollPreferredFPS, 120)
+
+        // Switching away from suggestions clears hidden slots so no stale ghost word remains.
+        view.stripView.update(suggestions: [], showsUndo: false, statusText: "Wird verarbeitet…")
+        XCTAssertEqual(view.stripView.debugStripVisibility.slotWords, [])
+        XCTAssertFalse(view.stripView.debugHasActiveSlotRollAnimation)
+
+        // 2. 123 ↔ ABC page roll: GPU 120 Hz layer cross-roll without needing extra refresh passes.
+        let numbersKey = try XCTUnwrap(view.engine.layout.key(.layerSwitch(.numbers)))
+        let switchPoint = try center(numbersKey.kind, view)
+        view.engine.touchBegan(id: 1, at: switchPoint)
+        view.engine.touchEnded(id: 1, at: switchPoint)
+        XCTAssertEqual(view.engine.layout.layer, .numbers)
+        XCTAssertTrue(view.plane.debugHasActivePageRollAnimation)
+        XCTAssertEqual(view.plane.debugActivePageRollPreferredFPS, 120)
+        XCTAssertFalse(view.plane.refreshKeysIfNeeded(), "GPU roll requires zero extra CPU draw passes")
+
+        // 3. Reduce Motion snaps both rolls immediately with zero layer animations.
+        StripMotion.reduceMotionOverrideForTesting = true
+        view.stripView.update(suggestions: [word("eins"), word("zwei"), word("drei")], showsUndo: false, statusText: nil)
+        view.stripView.update(suggestions: [word("vier"), word("zwei"), word("drei")], showsUndo: false, statusText: nil)
+        XCTAssertFalse(view.stripView.debugHasActiveSlotRollAnimation)
+
+        let lettersKey = try XCTUnwrap(view.engine.layout.key(.layerSwitch(.letters)))
+        let backPoint = try center(lettersKey.kind, view)
+        view.engine.touchBegan(id: 2, at: backPoint)
+        view.engine.touchEnded(id: 2, at: backPoint)
+        XCTAssertEqual(view.engine.layout.layer, .letters)
+        XCTAssertFalse(view.plane.debugHasActivePageRollAnimation)
+
+        // 4. Kerning & pixel alignment: "Test" kerns 'e' tighter under 'T' and lands on exact device pixels.
+        view.stripView.update(suggestions: [word("Test"), word("Tage"), word("We")], showsUndo: false, statusText: nil)
+        view.stripView.layoutIfNeeded()
+        let scale = max(1, view.stripView.traitCollection.displayScale)
+        let testGlyphs = view.stripView.debugSlotGlyphFrames(at: 0)
+        XCTAssertEqual(testGlyphs.map(\.text), ["T", "e", "s", "t"])
+        for glyph in testGlyphs {
+            XCTAssertEqual((glyph.frame.origin.x * scale).rounded(), glyph.frame.origin.x * scale, accuracy: 0.001, "glyph x must sit on exact device pixel")
+            XCTAssertEqual((glyph.frame.origin.y * scale).rounded(), glyph.frame.origin.y * scale, accuracy: 0.001, "glyph y must sit on exact device pixel")
+        }
+        let font = UIFont.systemFont(ofSize: 17, weight: .regular)
+        let unkernedTWidth = ("T" as NSString).size(withAttributes: [.font: font]).width
+        let actualAdvanceTe = testGlyphs[1].frame.origin.x - testGlyphs[0].frame.origin.x
+        XCTAssertLessThan(actualAdvanceTe, unkernedTWidth - 0.5, "kerning must pull 'e' under 'T' instead of colliding with 's'")
+
+        // 5. Optional number row (`row == -2`) must render in its own label layer so digits 1–0 stay visible.
+        let savedNumberRow = FullKeyboardSettings().numberRow
+        defer { FullKeyboardSettings().numberRow = savedNumberRow }
+        FullKeyboardSettings().numberRow = true
+        view.prepareForField()
+        view.frame = CGRect(x: 0, y: 0, width: 402, height: view.preferredHeight)
+        view.layoutIfNeeded()
+        _ = view.plane.refreshKeysIfNeeded()
+        let characterRows = Set(view.engine.layout.keys.compactMap { key -> Int? in
+            if case .character = key.kind { return key.row }
+            return nil
+        })
+        XCTAssertTrue(characterRows.contains(KeyboardLayout.numberRowIndex), "number row must be active in layout")
+        let expectedSlots = Set(characterRows.compactMap(KeyboardKeyPlaneView.labelLayerSlot(for:)))
+        XCTAssertEqual(expectedSlots.count, characterRows.count, "every character row must map to a label layer slot")
+        XCTAssertEqual(Set(view.plane.debugRenderedCharacterRowSlots), expectedSlots, "every character row including digits 1–0 must render")
     }
 
     func testDividerContinuityAndCorrectionHoldIsolation() throws {

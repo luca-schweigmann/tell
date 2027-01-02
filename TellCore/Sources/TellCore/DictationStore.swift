@@ -24,52 +24,97 @@ public final class DictationStore: @unchecked Sendable {
     }
 
     public let url: URL
+    private let excludedFromBackup: Bool
     // Auch ein neu geöffneter Store darf nicht gleichzeitig dieselbe Datei ersetzen.
     private static let lock = NSLock()
     private static let maintenance = DispatchQueue(label: "tell.dictations.trim", qos: .utility)
     private var untilCheck = 0
     private var scheduled = false
 
-    public init(url: URL = TellHome.url.appendingPathComponent("data/dictations.jsonl")) { self.url = url }
+    /// `excludedFromBackup`: Ohne nachgewiesene Backup-Kennung schreibt der Store nichts, `append` gibt dann `false` zurück.
+    public init(url: URL = TellHome.url.appendingPathComponent("data/dictations.jsonl"), excludedFromBackup: Bool = false) {
+        self.url = url
+        self.excludedFromBackup = excludedFromBackup
+    }
 
-    public func append(_ e: Entry) {
-        Self.lock.lock(); defer { Self.lock.unlock() }
-        let fm = FileManager.default
-        try? fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        guard var line = try? JSONEncoder().encode(e) else { return }
+    /// Erst nach Schreiben, Synchronisieren und Schließen darf die WAV als erledigt gelten.
+    @discardableResult
+    public func append(_ e: Entry) -> Bool {
+        guard var line = try? JSONEncoder().encode(e) else { return false }
         line.append(0x0A)
-        if !fm.fileExists(atPath: url.path) {
-            _ = fm.createFile(atPath: url.path, contents: nil, attributes: [.posixPermissions: 0o600])
-        }
+        Self.lock.lock(); defer { Self.lock.unlock() }
         do {
-            let h = try FileHandle(forWritingTo: url)
-            defer { try? h.close() }
-            try h.seekToEnd()
-            try h.write(contentsOf: line)
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let fd = open(url.path, O_RDWR | O_CREAT | O_APPEND | O_CLOEXEC, mode_t(0o600))
+            guard fd >= 0 else { return false }
+            let h = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+            guard fchmod(fd, 0o600) == 0 else { return false }
+            let end = try h.seekToEnd()
+            if excludedFromBackup {
+                do { try BackupExclusion.require(on: url) } catch {
+                    if end == 0 { unlink(url.path) }
+                    return false
+                }
+            }
+            if end > 0 {
+                var last: UInt8 = 0
+                guard pread(fd, &last, 1, off_t(end - 1)) == 1 else { return false }
+                if last != 0x0A { line.insert(0x0A, at: line.startIndex) }
+            }
+            do {
+                try h.write(contentsOf: line)
+            } catch {
+                // Eine halbe JSON-Zeile würde auch den nächsten Text unlesbar machen.
+                try? h.truncate(atOffset: end)
+                return false
+            }
             try h.synchronize()
-        } catch { return }
-        chmod(url.path, 0o600)
+            try h.close()
+        } catch { return false }
 
         untilCheck -= 1
-        guard untilCheck <= 0, !scheduled else { return }
-        scheduled = true
-        Self.maintenance.async { [self] in
-            Self.lock.withLock {
-                scheduled = false
-                trimIfNeeded()
+        if untilCheck <= 0, !scheduled {
+            scheduled = true
+            Self.maintenance.async { [self] in
+                Self.lock.withLock {
+                    scheduled = false
+                    trimIfNeeded()
+                }
             }
         }
+        return true
     }
 
     public func all() -> [Entry] {
         Self.maintenance.sync { Self.lock.withLock { readAll() } }
     }
 
-    public func last() -> Entry? { all().last }
+    /// Beim Start und beim erneuten Einfügen genügt die letzte lesbare Zeile.
+    /// Auch nach einem abgebrochenen Schreibvorgang gilt dieselbe Auswahl wie bei all().last.
+    public func last() -> Entry? {
+        Self.maintenance.sync {
+            Self.lock.withLock {
+                guard let data = try? Data(contentsOf: url) else { return nil }
+                var rest = data[...]
+                let decoder = JSONDecoder()
+                while !rest.isEmpty {
+                    let separator = rest.lastIndex(of: 0x0A)
+                    let line = separator.map { rest[rest.index(after: $0)...] } ?? rest
+                    if !line.isEmpty, let entry = try? decoder.decode(Entry.self, from: line) {
+                        return entry
+                    }
+                    guard let separator else { break }
+                    rest = rest[..<separator]
+                }
+                return nil
+            }
+        }
+    }
 
     private func readAll() -> [Entry] {
-        guard let s = try? String(contentsOf: url, encoding: .utf8) else { return [] }
-        return s.split(whereSeparator: \.isNewline).compactMap { try? JSONDecoder().decode(Entry.self, from: Data($0.utf8)) }
+        guard let data = try? Data(contentsOf: url) else { return [] }
+        let decoder = JSONDecoder()
+        return data.split(separator: 0x0A).compactMap { try? decoder.decode(Entry.self, from: $0) }
     }
 
     /// JSONL enthält keine unmaskierten LF in Strings. Die letzten Zeilen
@@ -91,6 +136,7 @@ public final class DictationStore: @unchecked Sendable {
         guard fd >= 0 else { return }
         let h = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         do {
+            if excludedFromBackup { try BackupExclusion.require(on: tmp) }
             try h.write(contentsOf: data[start...])
             try h.synchronize()
             try h.close()

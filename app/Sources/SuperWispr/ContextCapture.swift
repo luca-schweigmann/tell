@@ -64,6 +64,17 @@ struct MarkedElement: Sendable, Equatable {
     var target: MouseTarget
 }
 
+enum FieldSafety: Sendable {
+    case safe, sensitive, unreadable
+
+    /// Während der Kontextaufnahme bleiben unsichere Inhalte ausgeschlossen.
+    func combined(with other: Self) -> Self {
+        if self == .sensitive || other == .sensitive { return .sensitive }
+        if self == .unreadable || other == .unreadable { return .unreadable }
+        return .safe
+    }
+}
+
 /// Kontext zum Diktat-Start. Rein lokal, nur Accessibility-Attribute (kein Netz, keine Screenshots).
 struct DictationContext: Sendable {
     var bundleID: String?
@@ -74,11 +85,12 @@ struct DictationContext: Sendable {
     var repoRoot: String?        // erkannter Git-Repo-Ordner zu documentPath
     var mouseTarget: MouseTarget? // Mausposition + UI-Element unter dem Zeiger (nur App-Shots; nie Passwortfeld)
     var markedTargets: [MarkedElement] = [] // Stroke-/Pin-aware UI-Elemente, die Luca während des App-Shots markiert hat
-    var secure: Bool = false     // Passwortfeld oder Secure Input -> Text-Felder bleiben nil
+    var fieldSafety: FieldSafety = .safe
+    var secure: Bool {
+        get { fieldSafety == .sensitive }
+        set { fieldSafety = newValue ? .sensitive : .safe }
+    }
     var selectedText: String?    // nicht leere Auswahl, max. 4000 Zeichen
-    /// Auswahl liegt in einem editierbaren Textfeld (Textrolle und `AXSelectedText` setzbar). Nur dann gibt es
-    /// Voice-Edit; eine Markierung in Lesetext (Chatverlauf, Webseite, Zitat) bleibt reiner Kontext.
-    var selectionEditable = false
     var before: String?          // bis 300 Zeichen vor Cursor/Auswahl
     var after: String?           // bis 120 Zeichen nach Cursor/Auswahl
     var windowTitle: String?     // Titel des fokussierten Fensters (nie bei secure)
@@ -88,11 +100,14 @@ struct DictationContext: Sendable {
     var asideDiag: AsideDiagnostics? = nil // Console-/Netzwerk-Fehler aus Aside Browser (nur App-Shots; nie bei secure)
     var deepContext: DeepAppSnapshot? = nil // Terminal/Editor/Finder/Dev-Server/Git (nur App-Shots; nie bei secure)
 
+    mutating func contextTimedOut(current: FieldSafety) {
+        let safety = fieldSafety.combined(with: current)
+        self = DictationContext(bundleID: bundleID, appName: appName)
+        fieldSafety = safety
+    }
+
     var hasContext: Bool { before != nil || after != nil || domain != nil }
     var hasSelection: Bool { !(selectedText ?? "").isEmpty }
-    /// Voice-Edit nur auf eine Auswahl, die Tell danach auch ersetzen darf (Live-Bug 29.11.: markiertes Zitat in T3 Code
-    /// wurde „umgeschrieben“ und statt des Diktats ins Eingabefeld eingefügt)
-    var canVoiceEdit: Bool { hasSelection && selectionEditable }
 
     /// Text steht mitten im Satz -> einzufuegender Text beginnt klein.
     var midSentence: Bool {
@@ -264,13 +279,16 @@ enum ContextCapture {
     }
 
     static func decodeField(_ values: [AnyObject]) -> FieldAttributes? {
-        guard values.count >= 3, let role = values[0] as? String, !role.isEmpty else { return nil }
+        guard values.count >= 3 else { return nil }
+        let role = values[0] as? String
         let subrole = values[1] as? String
-        guard subrole != nil || absent(values[1]) else { return nil }
         let secure = values[2] as? Bool
-        guard secure != nil || absent(values[2]) else { return nil }
-        return FieldAttributes(role: role, subrole: subrole,
-                               secure: secure == true || isSecure(role: role, subrole: subrole))
+        if secure == true || isSecure(role: role, subrole: subrole) {
+            return FieldAttributes(role: role ?? "", subrole: subrole, secure: true)
+        }
+        guard let role, !role.isEmpty, subrole != nil || absent(values[1]),
+              secure != nil || absent(values[2]) else { return nil }
+        return FieldAttributes(role: role, subrole: subrole, secure: false)
     }
 
     private static let fieldKeys = [kAXRoleAttribute, kAXSubroleAttribute, "AXSecure"]
@@ -288,6 +306,11 @@ enum ContextCapture {
             guard err == .cannotComplete else { return nil }
         }
         return nil
+    }
+
+    static func fieldSafety(unreadable: Bool, sensitive: Bool) -> FieldSafety {
+        if sensitive { return .sensitive }
+        return unreadable ? .unreadable : .safe
     }
 
     private static func isSecureNow(field: FieldAttributes?, frontPID: pid_t?, frontBundleID: String?) -> Bool {
@@ -341,11 +364,9 @@ enum ContextCapture {
         guard AXIsProcessTrusted() else { return (ctx, nil) }
 
         if let app { enableAccessibilityIfNeeded(app) }
-        let element = focusedElement(pid: app?.pid)
-
-        let attributes = element.flatMap(field)
-        if (element != nil && attributes == nil) || isSecureNow(field: attributes, frontPID: app?.pid, frontBundleID: app?.bundleID) {
-            ctx.secure = true
+        let (element, attributes, safety) = readFocus(pid: app?.pid, bundleID: app?.bundleID)
+        if safety != .safe {
+            ctx.fieldSafety = safety
             return (ctx, nil)
         }
         guard let element, let attributes else {
@@ -443,7 +464,6 @@ enum ContextCapture {
             ctx.singleLineField = editor.isFieldEditor
             if range.length > 0, range.length <= selectionMax {
                 ctx.selectedText = text.substring(with: range)
-                ctx.selectionEditable = editor.isEditable
             }
             ctx.before = slice(text, max(0, range.location - beforeMax), range.location)
             ctx.after = slice(text, NSMaxRange(range), min(text.length, NSMaxRange(range) + afterMax))
@@ -631,8 +651,6 @@ enum ContextCapture {
         }
         return nil
     }
-
-    @MainActor static func frontWindowID(pid: pid_t?) -> CGWindowID? { frontWindowInfo(pid: pid)?.id }
 
     /// Konvertiert `NSEvent.mouseLocation` (unten links am Hauptbildschirm) in globale CoreGraphics-Koordinaten (oben links).
     @MainActor static func currentMouseCGPoint() -> CGPoint {
@@ -885,37 +903,54 @@ enum ContextCapture {
         return nil
     }
 
-    /// Jetzt gerade Passwortfeld oder aktives Secure Input in der vorderen App?
-    @MainActor static func secureNow() -> Bool {
+    /// Nur für die Privatsphäre des Diktats. Vor einer Aktion ist ausdrücklich .safe nötig.
+    @MainActor static func secureNow() -> Bool { fieldSafetyNow() == .sensitive }
+
+    @MainActor static func fieldSafetyNow() -> FieldSafety {
         let app = NSWorkspace.shared.frontmostApplication
-        return secureNow(pid: app?.processIdentifier, bundleID: app?.bundleIdentifier)
+        return fieldSafetyNow(pid: app?.processIdentifier, bundleID: app?.bundleIdentifier)
     }
 
+    /// App-Shots und AX-Aktionen bleiben bei Lesefehlern gesperrt.
     static func secureNow(pid: pid_t?, bundleID: String? = nil, windowID: CGWindowID? = nil) async -> Bool {
+        await fieldSafetyNow(pid: pid, bundleID: bundleID, windowID: windowID) != .safe
+    }
+
+    static func fieldSafetyNow(pid: pid_t?, bundleID: String? = nil, windowID: CGWindowID? = nil) async -> FieldSafety {
         let front = pid == nil ? await FrontApp.current() : nil
         let target = pid ?? front?.pid
-        if target == getpid() { return await OwnWindows.secureFocus(windowID: windowID) }
-        return secureExternal(pid: target, bundleID: bundleID ?? front?.bundleID)
+        if target == getpid() { return await OwnWindows.secureFocus(windowID: windowID) ? .sensitive : .safe }
+        return externalSafety(pid: target, bundleID: bundleID ?? front?.bundleID)
     }
 
     @MainActor static func secureNow(pid: pid_t?, bundleID: String? = nil) -> Bool {
-        let target = pid ?? NSWorkspace.shared.frontmostApplication?.processIdentifier
-        if target == getpid() { return OwnWindows.secureFocus() }
-        return secureExternal(pid: target, bundleID: bundleID)
+        fieldSafetyNow(pid: pid, bundleID: bundleID) != .safe
     }
 
-    private static func secureExternal(pid: pid_t?, bundleID: String?) -> Bool {
+    @MainActor private static func fieldSafetyNow(pid: pid_t?, bundleID: String?) -> FieldSafety {
+        let target = pid ?? NSWorkspace.shared.frontmostApplication?.processIdentifier
+        if target == getpid() { return OwnWindows.secureFocus() ? .sensitive : .safe }
+        return externalSafety(pid: target, bundleID: bundleID)
+    }
+
+    private static func externalSafety(pid: pid_t?, bundleID: String?) -> FieldSafety {
         let resolvedBundle = bundleID ?? pid.flatMap { NSRunningApplication(processIdentifier: $0)?.bundleIdentifier }
         if let pid, let resolvedBundle, AXIsProcessTrusted() {
             enableAccessibilityIfNeeded(FrontApp(pid: pid, bundleID: resolvedBundle, name: nil, bundleURL: nil))
         }
-        let element = AXIsProcessTrusted() ? focusedElement(pid: pid) : nil
+        return readFocus(pid: pid, bundleID: resolvedBundle).2
+    }
+
+    private static func readFocus(pid: pid_t?, bundleID: String?) -> (AXUIElement?, FieldAttributes?, FieldSafety) {
+        let (element, failed) = AXIsProcessTrusted() ? focusedElement(pid: pid) : (nil, false)
         let attributes = element.flatMap(field)
-        return (element != nil && attributes == nil) || isSecureNow(field: attributes, frontPID: pid, frontBundleID: resolvedBundle)
+        let sensitive = isSecureNow(field: attributes, frontPID: pid, frontBundleID: bundleID)
+        let safety = fieldSafety(unreadable: failed || (element != nil && attributes == nil), sensitive: sensitive)
+        return (element, attributes, safety)
     }
 
     @MainActor static func focusedElement() -> AXUIElement? {
-        focusedElement(pid: NSWorkspace.shared.frontmostApplication?.processIdentifier)
+        focusedElement(pid: NSWorkspace.shared.frontmostApplication?.processIdentifier).element
     }
 
     /// Voller Wert (nur String-Werte). Eigenes Timeout, weil der Watcher auch groessere Felder liest.
@@ -924,16 +959,8 @@ enum ContextCapture {
         return copy(element, kAXValueAttribute) as? String
     }
 
-    /// Feldform aus der AX-Rolle (rein, testbar): Textfeld/Suche/Combo = einzeilig, Textbereich = mehrzeilig.
     /// Textrollen, in denen eine Auswahl ersetzt werden kann
     nonisolated static let editableRoles: Set<String> = ["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField"]
-
-    /// Rein, testbar: Auswahl ist editierbar, wenn das Element eine Textrolle hat **und** `AXSelectedText` setzbar ist.
-    /// Chromium/Electron melden Markierungen in Lesetext über `AXWebArea`/`AXStaticText`/`AXGroup` (nicht setzbar).
-    nonisolated static func selectionEditable(role: String?, selectedTextSettable: Bool) -> Bool {
-        guard let role, editableRoles.contains(role) else { return false }
-        return selectedTextSettable
-    }
 
     nonisolated static func singleLine(role: String?, subrole: String?) -> Bool? {
         if subrole == "AXSearchField" { return true }
@@ -944,7 +971,7 @@ enum ContextCapture {
         }
     }
 
-    /// Cursor/Auswahl (UTF-16) und Wert eines Felds – für Rücknahme und Markieren nach dem Einfügen.
+    /// Cursor/Auswahl (UTF-16) und Wert eines Felds – für Rücknahme nach dem Einfügen.
     static func cursorState(of element: AXUIElement) -> (value: String?, range: CFRange?) {
         AXUIElementSetMessagingTimeout(element, timeout)
         let v = copy(element, kAXValueAttribute) as? String
@@ -976,13 +1003,25 @@ enum ContextCapture {
         return AXUIElementCreateApplication(pid)
     }
 
-    private static func focusedElement(pid: pid_t?) -> AXUIElement? {
-        guard let pid, let appEl = externalApplication(pid) else { return nil }
-        AXUIElementSetMessagingTimeout(appEl, timeout)
-        guard let element = copyElement(appEl, kAXFocusedUIElementAttribute) else { return nil }
+    static func readFocusedElement(_ read: (Float) -> AXError) -> AXError {
+        let first = read(timeout)
+        return first == .cannotComplete ? read(0.15) : first
+    }
+
+    private static func focusedElement(pid: pid_t?) -> (element: AXUIElement?, failed: Bool) {
+        guard let pid, let appEl = externalApplication(pid) else { return (nil, false) }
+        var raw: CFTypeRef?
+        let error = readFocusedElement { wait in
+            AXUIElementSetMessagingTimeout(appEl, wait)
+            return AXUIElementCopyAttributeValue(appEl, kAXFocusedUIElementAttribute as CFString, &raw)
+        }
+        guard error == .success, let raw, CFGetTypeID(raw) == AXUIElementGetTypeID() else {
+            return (nil, error != .noValue && error != .attributeUnsupported)
+        }
+        let element = raw as! AXUIElement
         var owner: pid_t = 0
-        guard AXUIElementGetPid(element, &owner) == .success else { return nil }
-        return acceptsFocusedOwner(owner, hostPID: pid) ? element : nil
+        guard AXUIElementGetPid(element, &owner) == .success, acceptsFocusedOwner(owner, hostPID: pid) else { return (nil, true) }
+        return (element, false)
     }
 
     static func acceptsFocusedOwner(_ owner: pid_t, hostPID: pid_t) -> Bool {
@@ -1028,9 +1067,6 @@ enum ContextCapture {
 
         if let sel = copy(element, kAXSelectedTextAttribute) as? String, !sel.isEmpty, sel.utf16.count <= selectionMax {
             ctx.selectedText = sel
-            var settable: DarwinBoolean = false
-            let canSet = AXUIElementIsAttributeSettable(element, kAXSelectedTextAttribute as CFString, &settable) == .success && settable.boolValue
-            ctx.selectionEditable = Self.selectionEditable(role: field.role, selectedTextSettable: canSet)
         }
         guard let range = selectedRange(of: element) else { return }
 

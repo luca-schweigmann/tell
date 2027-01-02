@@ -133,6 +133,10 @@ struct ConfigFile {
 }
 
 impl Bundle {
+    fn prompt(&self, language: &str, mode: CohereMode) -> Option<&Vec<i64>> {
+        self.prompts.get(language)?.get(mode.as_str()).filter(|p| !p.is_empty() && p.len() < self.max_length)
+    }
+
     fn read(dir: &Path) -> Result<Bundle, AsrError> {
         let bytes = std::fs::read(dir.join("config.json")).map_err(load_err)?;
         let b = serde_json::from_slice::<ConfigFile>(&bytes).map_err(|e| AsrError::ModelLoad(format!("config.json: {e}")))?.onnx_bundle;
@@ -433,9 +437,9 @@ pub struct CohereOnnxEngine {
     frontend: Frontend,
     tokenizer: Tokenizer,
     bundle: Bundle,
-    prompt: Vec<i64>,
     threads: i32,
-    language: String,
+    /// Sprache der nächsten Erkennung, immer mit einem Prompt im Modell
+    language: Mutex<String>,
     mode: CohereMode,
     env: Environment,
     model_dir: PathBuf,
@@ -694,13 +698,9 @@ impl CohereOnnxEngine {
         }
         let bundle = Bundle::read(&cfg.model_dir)?;
         let language = cfg.language.trim().to_lowercase();
-        let prompt = bundle
-            .prompts
-            .get(&language)
-            .and_then(|m| m.get(cfg.mode.as_str()))
-            .filter(|p| !p.is_empty() && p.len() < bundle.max_length)
-            .cloned()
-            .ok_or_else(|| AsrError::ModelLoad(format!("kein Prompt für Sprache {language} / {}", cfg.mode.as_str())))?;
+        if bundle.prompt(&language, cfg.mode).is_none() {
+            return Err(AsrError::ModelLoad(format!("kein Prompt für Sprache {language} / {}", cfg.mode.as_str())));
+        }
         let frontend = Frontend::new(&std::fs::read(cfg.model_dir.join("frontend.f32")).map_err(load_err)?, &bundle)?;
         let tokenizer = Tokenizer::from_file(cfg.model_dir.join("tokenizer.json")).map_err(|e| AsrError::ModelLoad(format!("tokenizer.json: {e}")))?;
         let env = environment(cfg.runtime.as_deref())?;
@@ -711,13 +711,17 @@ impl CohereOnnxEngine {
             frontend,
             tokenizer,
             bundle,
-            prompt,
             threads,
-            language,
+            language: Mutex::new(language),
             mode: cfg.mode,
             env,
             model_dir: cfg.model_dir.clone(),
         })
+    }
+
+    fn prompt(&self) -> Result<Vec<i64>, AsrError> {
+        let language = self.language.lock().unwrap_or_else(|e| e.into_inner());
+        self.bundle.prompt(&language, self.mode).cloned().ok_or_else(|| AsrError::Decode(format!("kein Prompt für Sprache {language}")))
     }
 
     /// Ein Stück (höchstens `max_chunk_samples`) durch Encoder, Cache-Aufbau und Decoder
@@ -789,12 +793,13 @@ impl CohereOnnxEngine {
             return Err(AsrError::Decode("Decoder ohne Logits".into()));
         }
         let mut values = Self::direct_values(&s.layout, static_values)?;
-        let mut token_inputs = TokenInputs::new(&self.prompt)?;
-        let mut tokens = Vec::with_capacity(self.bundle.max_length - self.prompt.len());
+        let prompt = self.prompt()?;
+        let mut token_inputs = TokenInputs::new(&prompt)?;
+        let mut tokens = Vec::with_capacity(self.bundle.max_length - prompt.len());
         let mut position = 0i64;
         let layout = &s.layout;
         let decoder = &mut s.decoder;
-        for _ in 0..self.bundle.max_length - self.prompt.len() {
+        for _ in 0..self.bundle.max_length - prompt.len() {
             let (ids, pos) = token_inputs.current();
             let mut inputs: Vec<SessionInputValue> = Vec::with_capacity(layout.input_kinds.len());
             for (idx, kind) in layout.input_kinds.iter().enumerate() {
@@ -876,10 +881,11 @@ impl CohereOnnxEngine {
         }
 
         let mut past_values = Self::initial_past_values(layout)?;
-        let mut token_inputs = TokenInputs::new(&self.prompt)?;
-        let mut tokens = Vec::with_capacity(self.bundle.max_length - self.prompt.len());
+        let prompt = self.prompt()?;
+        let mut token_inputs = TokenInputs::new(&prompt)?;
+        let mut tokens = Vec::with_capacity(self.bundle.max_length - prompt.len());
         let mut position = 0i64;
-        for _ in 0..self.bundle.max_length - self.prompt.len() {
+        for _ in 0..self.bundle.max_length - prompt.len() {
             {
                 let (ids, pos) = token_inputs.current();
                 for (idx, kind) in layout.input_kinds.iter().enumerate() {
@@ -961,10 +967,16 @@ impl AsrEngine for CohereOnnxEngine {
         format!(
             "onnxruntime cohere-transcribe-2.0-nano ({} Threads, {}, {}, {})",
             self.threads,
-            self.language,
+            self.language.lock().unwrap_or_else(|e| e.into_inner()),
             self.mode.as_str(),
             provider.as_str()
         )
+    }
+
+    fn use_language(&self, language: &str) {
+        if self.bundle.prompt(language, self.mode).is_some() {
+            *self.language.lock().unwrap_or_else(|e| e.into_inner()) = language.into();
+        }
     }
 
     /// Beliebig lange Aufnahmen: die Stückelung macht die Engine selbst, deshalb bleibt `max_segment_seconds` bei `None`

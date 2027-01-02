@@ -142,7 +142,7 @@ public enum GranolaBundleExporter {
             let who = seg.map { exportLabel($0.attribution, source: $0.source) } ?? e.speakerId
             return "[\(TextTools.stamp(e.t0)), \(who)]"
         }
-        var md = ["## Deine Notizen", ""]
+        var md = summary.bullets.isEmpty ? [] : ["## Deine Notizen", ""]
         for b in summary.bullets {
             md.append("### \(b.original)")
             md.append("")
@@ -157,6 +157,13 @@ public enum GranolaBundleExporter {
             }
             md.append("")
         }
+        for (kind, title) in [(EvidencedClaim.Kind.decision, "Entscheidungen"), (.fact, "Überblick")] {
+            let lines = summary.overview.filter { $0.kind == kind }
+            guard !lines.isEmpty else { continue }
+            md += ["## " + title, ""]
+            for line in lines { md.append("- \(line.text) \(line.evidence.first.map(label) ?? "")") }
+            md.append("")
+        }
         if !summary.todos.isEmpty {
             md += ["## To-dos", ""]
             for t in summary.todos {
@@ -166,7 +173,7 @@ public enum GranolaBundleExporter {
             }
             md.append("")
         }
-        if !summary.gaps.isEmpty {
+        if !summary.gaps.isEmpty, !summary.bullets.isEmpty || summary.overview.isEmpty {
             md += ["## Nicht in deinen Notizen", ""]
             for g in summary.gaps {
                 md.append("- [\(TextTools.stamp(g.t0))–\(TextTools.stamp(g.t1))] \(g.keywords.joined(separator: ", ")): „\(g.excerpt.quote)“")
@@ -175,16 +182,18 @@ public enum GranolaBundleExporter {
         }
         if !summary.unsure.isEmpty {
             md += ["## Unsicher (nicht belegt, nicht übernommen)", ""]
-            for u in summary.unsure { md.append("- \(u.claim.text) _(\(u.reasons.joined(separator: "; ")))_") }
+            md.append("\(summary.unsure.count) Aussagen ausgelassen.")
             md.append("")
         }
         return md.joined(separator: "\n")
     }
 
     static func summaryText(_ summary: MeetingSummary) -> String {
-        summary.bullets.map { b in
+        let notes = summary.bullets.map { b in
             ([b.original] + b.claims.map { "  - " + $0.text }).joined(separator: "\n")
-        }.joined(separator: "\n")
+        }
+        return (notes + summary.overview.map(\.text) + summary.todos.filter { $0.origin == .transcript }.map(\.text))
+            .joined(separator: "\n")
     }
 
     static func notesMarkdown(_ meeting: Meeting, header: String) -> String {

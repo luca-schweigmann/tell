@@ -1,6 +1,7 @@
 import CryptoKit
 import Foundation
 import TellShared
+import UIKit
 
 nonisolated struct MobileSharing: Codable, Equatable, Sendable {
     var syncDictations = false
@@ -11,18 +12,21 @@ nonisolated struct MobileSharing: Codable, Equatable, Sendable {
     var endpoint: WebhookEndpoint?
     var locked: Bool { deviceOnly || incognito }
 
-    static func read(_ file: URL) -> Self {
+    static func read(_ file: URL, mirroringTo keyboard: TypingJournalSettings? = nil) -> Self {
         do {
             let state = try JSONDecoder().decode(Self.self, from: Data(contentsOf: file))
             if let endpoint = state.endpoint {
                 guard endpoint.id == endpoint.secretRef, UUID(uuidString: endpoint.id) != nil,
                       WebhookTargetValidator.mobileTarget(endpoint.url, privateNetwork: state.privateNetwork) != nil
-                else { return Self(deviceOnly: true) }
-            } else if state.push { return Self(deviceOnly: true) }
+                else { throw CocoaError(.fileReadCorruptFile) }
+            } else if state.push { throw CocoaError(.fileReadCorruptFile) }
+            keyboard?.incognito = state.incognito
             return state
         }
-        catch CocoaError.fileReadNoSuchFile { return Self() }
-        catch { return Self(deviceOnly: true) }
+        // A cold launch while locked cannot read the protected file. Its fallback
+        // is never evidence that the user switched off incognito.
+        catch CocoaError.fileReadNoSuchFile { return Self(incognito: keyboard?.incognito ?? false) }
+        catch { return Self(deviceOnly: true, incognito: keyboard?.incognito ?? false) }
     }
 
     func save(_ file: URL) throws {
@@ -95,7 +99,7 @@ final class MobileAgents {
         self.secrets = secrets
         let file = sync.dir.appendingPathComponent("sharing.json")
         self.file = file
-        settings = MobileSharing.read(file)
+        settings = MobileSharing.read(file, mirroringTo: TypingJournalSettings())
         let outbox = WebhookOutbox(url: sync.dir.appendingPathComponent("webhooks.db"))
         last = outbox.log(limit: 1).first
         dispatcher = WebhookDispatcher(outbox: outbox, secrets: secrets, transport: transport,
@@ -122,14 +126,20 @@ final class MobileAgents {
                 case .clip: return false
                 }
             }))
+        NotificationCenter.default.addObserver(self, selector: #selector(reloadSettings),
+                                               name: UIApplication.protectedDataDidBecomeAvailableNotification, object: nil)
+    }
+
+    @objc private func reloadSettings() {
+        settings = MobileSharing.read(file, mirroringTo: TypingJournalSettings())
     }
 
     func update(_ change: (inout MobileSharing) -> Void) {
-        var next = MobileSharing.read(file)
+        var next = MobileSharing.read(file, mirroringTo: TypingJournalSettings())
         change(&next)
         do {
             try next.save(file)
-            settings = MobileSharing.read(file)
+            reloadSettings()
             status = nil
         } catch { status = String(localized: "Couldn’t save the change.") }
     }

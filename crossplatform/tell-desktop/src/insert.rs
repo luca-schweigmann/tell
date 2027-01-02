@@ -558,6 +558,8 @@ pub mod fake {
         pub mark: Option<u32>,
         pub next_mark: u32,
         pub typed: Vec<String>,
+        /// Textfeld im Zielfenster: vor der Auswahl, Auswahl, danach. Die erste Eingabe ersetzt die Auswahl wie in jeder App.
+        pub field: [String; 3],
         pub pastes: Vec<String>,
         pub transient_writes: usize,
         pub fail_type: bool,
@@ -575,6 +577,13 @@ pub mod fake {
         pub focus_after_batches: Option<(usize, WindowId)>,
         /// Nach dem nächsten Schreiben in die Zwischenablage wechselt der Vordergrund zu diesem Fenster
         pub focus_after_write: Option<WindowId>,
+    }
+
+    impl State {
+        fn input(&mut self, text: &str) {
+            self.field[1].clear();
+            self.field[0].push_str(text);
+        }
     }
 
     #[derive(Default)]
@@ -608,6 +617,7 @@ pub mod fake {
                 return Err("SendInput lieferte 0".into());
             }
             s.typed.push(text.to_string());
+            s.input(text);
             if let Some((after, window)) = s.focus_after_batches {
                 if s.typed.len() >= after {
                     s.foreground = Some(window);
@@ -681,6 +691,7 @@ pub mod fake {
                 return Err("SendInput lieferte 0".into());
             }
             if let Some(ClipboardContent::Text(t)) = s.clipboard.clone() {
+                s.input(&t);
                 s.pastes.push(t);
             }
             Ok(())
@@ -778,6 +789,33 @@ mod tests {
         let (inj, _) = run(os, Target::Window(7), &long_text(), true);
         assert_eq!(inj.take_outcome(), Some(Outcome::Pasted));
         assert_eq!(inj.os().clipboard(), ClipboardContent::Text("neu vom Nutzer".into()));
+    }
+
+    /// Diktieren über einer Auswahl ersetzt sie wie Tippen, kurz (getippt) wie lang (eingefügt), einmal und ohne Rest. Kann Tell
+    /// nicht einfügen, bleibt die Auswahl stehen und der Text liegt bereit.
+    #[test]
+    fn dictating_over_a_selection_replaces_it_once_and_a_blocked_insert_leaves_it_alone() {
+        let field = ["Hallo ", "alter Text", ", danke."].map(String::from);
+        for text in ["neu".to_string(), "x".repeat(TYPE_BATCH * 3), long_text()] {
+            for clipboard in [ClipboardContent::Text("vorher".into()), ClipboardContent::Other] {
+                let os = FakeOs::with(|s| (s.foreground, s.field, s.clipboard) = (Some(7), field.clone(), Some(clipboard.clone())));
+                let (inj, r) = run(os, Target::Window(7), &text, true);
+                r.unwrap();
+                assert_eq!(inj.os().0.lock().unwrap().field.concat(), format!("Hallo {text}, danke."));
+            }
+            for block in [0, 1, 2] {
+                let os = FakeOs::with(|s| {
+                    (s.foreground, s.field) = (Some(7), field.clone());
+                    match block {
+                        0 => s.foreground = Some(8),
+                        1 => s.password_fields.push(7),
+                        _ => (s.fail_type, s.fail_paste) = (true, true),
+                    }
+                });
+                let (inj, _) = run(os, Target::Window(7), &text, true);
+                assert_eq!(inj.os().0.lock().unwrap().field, field, "Auswahl angetastet: {block}");
+            }
+        }
     }
 
     #[test]

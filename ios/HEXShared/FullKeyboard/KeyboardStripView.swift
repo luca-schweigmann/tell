@@ -1,3 +1,4 @@
+import CoreText
 import UIKit
 
 /// What the strip shows, one case at a time. `KeyboardStripView.apply(content:)` makes exactly
@@ -110,7 +111,9 @@ final class KeyboardStripView: UIView {
     private var notice: KeyboardStripNotice?
     /// What the strip shows now: the one case `apply(content:)` last made visible.
     private(set) var content: KeyboardStripContent = .empty
-    var needsNoticeSpace: Bool { showsFullAccessHint || notice != nil || statusText != nil }
+    var needsNoticeSpace: Bool {
+        showsFullAccessHint || notice?.keepsDictationKeyWidth == false || statusText != nil
+    }
     /// Built for the first notice, in the Full Access hint's shape.
     private var noticeView: FullAccessHintView?
     /// The Hex key sits left of the strip (Settings › Keyboard › Hex key): the Full Access
@@ -146,6 +149,10 @@ final class KeyboardStripView: UIView {
         isOpaque = false
         backgroundColor = .clear
         contentMode = .redraw
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(motionChanged),
+            name: UIAccessibility.reduceMotionStatusDidChangeNotification, object: nil
+        )
 
         statusLabel.font = .systemFont(ofSize: 13.5)
         statusLabel.textAlignment = .center
@@ -316,8 +323,14 @@ final class KeyboardStripView: UIView {
         return .suggestions(suggestions, showsUndo: showsUndo)
     }
 
+    @objc private func motionChanged() {
+        guard StripMotion.reduced else { return }
+        for slot in slotButtons where slot.hasActiveRollAnimation { slot.snap() }
+    }
+
     /// A caller that already resolved the strip (or a test): adopt its content as the only state.
     func update(content: KeyboardStripContent) {
+        if StripMotion.reduced { motionChanged() }
         guard content != self.content else { return }
         switch content {
         case .empty:
@@ -414,7 +427,7 @@ final class KeyboardStripView: UIView {
         ]
         for view in alternatives { hideImmediately(view) }
         for button in slotButtons {
-            button.layer.removeAllAnimations()
+            button.clearImmediately()
             button.isHidden = true
         }
 
@@ -871,7 +884,7 @@ final class KeyboardStripView: UIView {
                 let fade = CABasicAnimation(keyPath: "opacity")
                 fade.fromValue = (layer.presentation() ?? layer).opacity
                 fade.toValue = target
-                fade.duration = StripMotion.reduced ? StripMotion.reducedFade : (target == 1 ? SlotButton.letterIn : SlotButton.letterOut)
+                fade.duration = StripMotion.reducedFade
                 fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
                 layer.add(fade, forKey: "opacity")
             }
@@ -880,21 +893,6 @@ final class KeyboardStripView: UIView {
             layer.opacity = target
             CATransaction.commit()
         }
-    }
-
-    /// What the bar shows this frame, for `--motion-trace`.
-    func debugMotionSample() -> [String: Double] {
-        func alpha(_ view: UIView) -> Double { view.isHidden ? 0 : Double((view.layer.presentation() ?? view.layer).opacity) }
-        var s: [String: Double] = [
-            "undo": alpha(undoChip),
-            "undoScale": Double((undoChip.layer.presentation() ?? undoChip.layer).transform.m11),
-        ]
-        for (i, button) in slotButtons.enumerated() {
-            let (progress, x) = button.debugSample()
-            s["slot\(i)"] = progress
-            s["slot\(i)X"] = x
-        }
-        return s
     }
 
     /// What is actually visible this frame, for the exclusivity tests: only the active
@@ -923,20 +921,6 @@ final class KeyboardStripView: UIView {
             slotWords: slotButtons.filter { !$0.isHidden }.compactMap(\.debugText),
             dividers: dividers.map { $0.opacity > 0 }
         )
-    }
-
-    /// Inspection snapshot for unit tests verifying per-character rolling (incl. active autocorrect capsules).
-    struct DebugSlotInspection: Equatable {
-        let activeGlyphs: [String]
-        let leavingGlyphs: [String]
-        let hasVerticalRoll: Bool
-        let isBubbled: Bool
-        let maxAbsOffsetY: CGFloat
-    }
-
-    func debugSlotInspection(at index: Int) -> DebugSlotInspection? {
-        guard slotButtons.indices.contains(index) else { return nil }
-        return slotButtons[index].debugInspection()
     }
 
     @objc private func handleUndo() {
@@ -1037,304 +1021,692 @@ final class KeyboardStripView: UIView {
         }
     }
 
-    private final class SlotDisplayLinkProxy: NSObject {
-        @MainActor var onTick: (() -> Void)?
-        @MainActor @objc func tick() { onTick?() }
+    func purgeGlyphCache() { SlotButton.purgeGlyphCache() }
+
+    /// Settled glyph frames of a slot for kerning & pixel-alignment verification (tests).
+    func debugSlotGlyphFrames(at index: Int) -> [(text: String, frame: CGRect)] {
+        guard slotButtons.indices.contains(index) else { return [] }
+        return slotButtons[index].debugGlyphFrames
     }
 
-    /// One suggestion slot with mechanical precision letter-rolling:
-    /// - Shared prefix AND suffix letters stay anchored and glide smoothly to their new x/font
-    ///   (even across active autocorrect capsules and 17→15→14 pt step-downs).
-    /// - Replaced/removed letters roll upward out of a clipped, soft-feathered roller aperture;
-    ///   added letters roll upward from below (`rise = 9 pt`, staggered `18–26 ms`, 0 bounce,
-    ///   mid-flight retargetable at 120 Hz).
-    /// - Reduce Motion crossfades whole words in place.
+    /// Whether any suggestion slot currently has a GPU roll animation in flight (for tests).
+    var debugHasActiveSlotRollAnimation: Bool {
+        slotButtons.contains { $0.hasActiveRollAnimation }
+    }
+
+    /// The `preferredFrameRateRange` of an active suggestion roll animation, if any (for tests).
+    var debugActiveSlotRollPreferredFPS: Float? {
+        slotButtons.compactMap(\.activeRollPreferredFPS).first
+    }
+
+    /// One suggestion slot with 120 Hz GPU-composited mechanical letter rolling:
+    /// - Shared prefix and suffix letters stay outside the roller mask and glide smoothly in x.
+    /// - Changed letters roll vertically inside a static feathered aperture whose fade zone sits
+    ///   strictly outside the text ink (zero umlaut/descender clipping, zero end-of-roll pop).
+    /// - Zero `CADisplayLink` and zero per-frame CPU `draw(_:)`; Reduce Motion snaps instantly.
     private final class SlotButton: UIControl {
-        var inSystemPlatter = true { didSet { if inSystemPlatter != oldValue { setNeedsDisplay() } } }
-        var pillInset: CGFloat = 0.5 { didSet { if pillInset != oldValue { setNeedsDisplay() } } }
-        var textCenterY: CGFloat? { didSet { if textCenterY != oldValue { settle() } } }
-        var chipHeight: CGFloat? { didSet { if chipHeight != oldValue { setNeedsDisplay() } } }
+        var inSystemPlatter = true { didSet { if inSystemPlatter != oldValue { updateBubbleAppearance(animated: false) } } }
+        var pillInset: CGFloat = 0.5 { didSet { if pillInset != oldValue { layoutContent(animated: false) } } }
+        var textCenterY: CGFloat? { didSet { if textCenterY != oldValue { layoutContent(animated: false) } } }
+        var chipHeight: CGFloat? { didSet { if chipHeight != oldValue { layoutContent(animated: false) } } }
         /// Apple's bar: the bubble fills the slot across, from `pillInset` down `chipHeight`.
-        var fillsCell = false { didSet { if fillsCell != oldValue { setNeedsDisplay() } } }
+        var fillsCell = false { didSet { if fillsCell != oldValue { layoutContent(animated: false) } } }
 
         private(set) var suggestion: KeyboardSuggestion?
         /// What this slot shows now, for `debugStripVisibility`.
         var debugText: String? { suggestion?.displayText }
         private var palette = FullKeyboardPalette(isDark: false)
-        private var glyphs: [Glyph] = []
-        private var wordX = Glide.at(0)
-        private var pill = Tween.at(0)
-        /// Where the bubble was last drawn, so it can fade out after its word has gone.
-        private var lastPill: (rect: CGRect, arrowAt: CGPoint?)?
         private var settledSize: CGSize = .zero
-        private let linkProxy = SlotDisplayLinkProxy()
-        private var displayLink: CADisplayLink?
+        private var currentWord: Word?
 
-        /// Mechanical drum timing tokens (0 bounce, 18–26 ms per-letter wave, 9 pt vertical throw).
-        static let letterIn: CFTimeInterval = 0.24
-        static let letterOut: CFTimeInterval = 0.19
-        static let minStagger: CFTimeInterval = 0.018
-        static let maxStagger: CFTimeInterval = 0.026
-        static let staggerSpan: CFTimeInterval = 0.14
-        /// Small head-start so leaving letter `i` clears the slot right as arriving letter `i` rolls in.
-        static let replaceLead: CFTimeInterval = 0.022
-        static let rise: CGFloat = 9
-        static let rollerPadding: CGFloat = 3
-        static let pillIn: CFTimeInterval = 0.15
-        static let pillOut: CFTimeInterval = 0.12
+        private let bubbleLayer = CALayer()
+        private let revertArrowLayer = CALayer()
+        private let staticGlyphContainer = CALayer()
+        private let rollerContainer = CALayer()
+        private let rollerMask = CAGradientLayer()
+
+        private struct ActiveGlyph {
+            let text: String
+            let layer: CALayer
+            var inRoller: Bool
+        }
+        private var activeGlyphs: [ActiveGlyph] = []
+        private var leavingLayers: [CALayer] = []
+        private var animationGeneration = 0
+
+        /// One frame between glyphs at 120 Hz, at most three across a long word.
+        static let proMotion120 = CAFrameRateRange(minimum: 80, maximum: 120, preferred: 120)
+        static let rollCurve = CAMediaTimingFunction(controlPoints: 0.22, 0.80, 0.30, 1.0)
+        static let letterIn: CFTimeInterval = 0.140
+        static let letterOut: CFTimeInterval = 0.075
+        static let glideDuration: CFTimeInterval = 0.140
+        static let maxStaggerSpan: CFTimeInterval = 3 / 120
+        static let perLetterStagger: CFTimeInterval = 1 / 120
+        static let replaceLead: CFTimeInterval = 4 / 120
+        /// Extra height above/below lineHeight so settled umlauts & descenders never touch the fade band.
+        static let rollerFeather: CGFloat = 6
+        static let bubbleDuration: CFTimeInterval = 0.13
+        static let chipPadding: CGFloat = 12
+        static let revertArrowSize: CGFloat = 13
+        static let revertArrowGap: CGFloat = 5
+
+        private struct GlyphCacheKey: Hashable {
+            let text: String
+            let fontSize: CGFloat
+            let isEmoji: Bool
+            let red: Int
+            let green: Int
+            let blue: Int
+            let alpha: Int
+            let scale: Int
+        }
+        private static var glyphImageCache: [GlyphCacheKey: (image: CGImage, size: CGSize)] = [:]
 
         override init(frame: CGRect) {
             super.init(frame: frame)
             isOpaque = false
             backgroundColor = .clear
-            contentMode = .redraw
             isAccessibilityElement = false
             isUserInteractionEnabled = false
             accessibilityTraits = .button
-            linkProxy.onTick = { [weak self] in self?.tick() }
-            addTarget(self, action: #selector(redraw), for: [.touchDown, .touchDragEnter, .touchDragExit, .touchCancel, .touchUpInside, .touchUpOutside])
+
+            bubbleLayer.opacity = 0
+            revertArrowLayer.opacity = 0
+            revertArrowLayer.contentsGravity = .center
+            rollerMask.colors = [
+                UIColor.clear.cgColor,
+                UIColor.black.cgColor,
+                UIColor.black.cgColor,
+                UIColor.clear.cgColor,
+            ]
+            rollerMask.startPoint = CGPoint(x: 0.5, y: 0)
+            rollerMask.endPoint = CGPoint(x: 0.5, y: 1)
+            rollerContainer.mask = rollerMask
+
+            layer.addSublayer(bubbleLayer)
+            layer.addSublayer(revertArrowLayer)
+            layer.addSublayer(staticGlyphContainer)
+            layer.addSublayer(rollerContainer)
+            registerForTraitChanges([UITraitDisplayScale.self]) { (slot: SlotButton, _) in
+                slot.layoutContent(animated: false)
+            }
+
+            addTarget(self, action: #selector(highlightChanged), for: [.touchDown, .touchDragEnter, .touchDragExit, .touchCancel, .touchUpInside, .touchUpOutside])
         }
 
         @available(*, unavailable)
         required init?(coder: NSCoder) { fatalError() }
 
-        override var isHighlighted: Bool { didSet { if isHighlighted != oldValue { setNeedsDisplay() } } }
+        override var isHighlighted: Bool {
+            didSet {
+                if isHighlighted != oldValue { updateBubbleAppearance(animated: false) }
+            }
+        }
 
-        /// Scene time, stretched by `--motion-slow`.
-        private var clock: CFTimeInterval { CACurrentMediaTime() / MotionDebug.slow }
+        @objc private func highlightChanged() {
+            updateBubbleAppearance(animated: false)
+        }
 
-        /// nil empties the slot (its word rolls out when animated).
+        var hasActiveRollAnimation: Bool {
+            if !leavingLayers.isEmpty { return true }
+            return activeGlyphs.contains { $0.layer.animationKeys()?.isEmpty == false }
+        }
+
+        var activeRollPreferredFPS: Float? {
+            for layer in leavingLayers + activeGlyphs.map(\.layer) {
+                for key in layer.animationKeys() ?? [] {
+                    if let anim = layer.animation(forKey: key) {
+                        return anim.preferredFrameRateRange.preferred
+                    }
+                }
+            }
+            return nil
+        }
+
+        /// Clears hidden slots immediately so they never roll out a stale ghost word later.
+        func clearImmediately() {
+            suggestion = nil
+            currentWord = nil
+            isAccessibilityElement = false
+            isUserInteractionEnabled = false
+            accessibilityLabel = nil
+            accessibilityHint = nil
+            animationGeneration += 1
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            removeAllGlyphLayers()
+            bubbleLayer.removeAllAnimations()
+            bubbleLayer.opacity = 0
+            revertArrowLayer.removeAllAnimations()
+            revertArrowLayer.opacity = 0
+            CATransaction.commit()
+        }
+
         func configure(with suggestion: KeyboardSuggestion?, palette: FullKeyboardPalette, animated: Bool) {
             let old = self.suggestion
+            let paletteChanged = self.palette != palette
             self.suggestion = suggestion
             self.palette = palette
             isAccessibilityElement = suggestion != nil
             isUserInteractionEnabled = suggestion != nil
             accessibilityLabel = suggestion?.displayText
             accessibilityHint = suggestion?.kind == .revert ? String(localized: "Undoes the autocorrection") : nil
-            defer { setNeedsDisplay() }
-            guard animated, window != nil else { return settle() }
 
-            let t = clock
-            let reduced = StripMotion.reduced
-            let bubbled = suggestion.map(Self.bubbled) ?? false
-            if bubbled != (old.map(Self.bubbled) ?? false) || (suggestion == nil && old != nil) {
-                pill.retarget(to: bubbled ? 1 : 0, at: t, length: bubbled ? Self.pillIn : Self.pillOut)
+            let sameWord = old?.displayText == suggestion?.displayText && old?.kind == suggestion?.kind
+            let oldBubbled = old.map(Self.bubbled) ?? false
+            let newBubbled = suggestion.map(Self.bubbled) ?? false
+            let shouldAnimate = animated && window != nil && !StripMotion.reduced
+
+            if sameWord && !paletteChanged {
+                if oldBubbled != newBubbled {
+                    updateBubbleAppearance(animated: shouldAnimate)
+                }
+                return
             }
-            guard old?.displayText != suggestion?.displayText || (old?.kind == .emoji && suggestion?.kind != .emoji) else {
-                return startTicking()
+
+            guard bounds.width > 1, bounds.height > 1 else {
+                currentWord = nil
+                return
             }
 
-            let target = suggestion.map(layout)
-            let previouslyLeaving = glyphs.filter(\.leaving)
-            var active = glyphs.filter { !$0.leaving }
-            let xNow = wordX.value(t)
+            let newWord = suggestion.map(layout)
+            let oldWord = currentWord
+            currentWord = newWord
 
-            // Match shared prefix AND suffix even when autocorrect capsule is active or font stepped 17→15→14 pt.
+            if !shouldAnimate || paletteChanged {
+                settle(with: newWord)
+                return
+            }
+
+            animateTransition(from: oldWord, to: newWord, oldBubbled: oldBubbled, newBubbled: newBubbled)
+        }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            guard abs(bounds.width - settledSize.width) > 0.5 || abs(bounds.height - settledSize.height) > 0.5 else {
+                return
+            }
+            settledSize = bounds.size
+            layoutContent(animated: false)
+        }
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            if window == nil {
+                settle(with: currentWord)
+            }
+        }
+
+        private func layoutContent(animated: Bool) {
+            guard bounds.width > 1, bounds.height > 1 else { return }
+            let word = suggestion.map(layout)
+            currentWord = word
+            settle(with: word)
+            if animated {
+                updateBubbleAppearance(animated: false)
+            }
+        }
+
+        func snap() { settle(with: currentWord) }
+
+        private func settle(with word: Word?) {
+            animationGeneration += 1
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            staticGlyphContainer.frame = bounds
+            updateRollerGeometry(lineHeight: word?.font.lineHeight ?? 20.3)
+            removeAllGlyphLayers()
+
+            let ink = currentInkColor()
+            if let word {
+                var built: [ActiveGlyph] = []
+                built.reserveCapacity(word.glyphs.count)
+                for glyph in word.glyphs {
+                    let layer = makeGlyphLayer(glyph, origin: word.origin, ink: ink, isEmoji: suggestion?.kind == .emoji)
+                    staticGlyphContainer.addSublayer(layer)
+                    built.append(ActiveGlyph(text: glyph.text, layer: layer, inRoller: false))
+                }
+                activeGlyphs = built
+            }
+            updateBubbleGeometry(for: word)
+            updateBubbleOpacity(animated: false)
+            CATransaction.commit()
+        }
+
+        private func animateTransition(from oldWord: Word?, to newWord: Word?, oldBubbled: Bool, newBubbled: Bool) {
+            animationGeneration += 1
+            let generation = animationGeneration
+
+            let oldRollerOrigin = rollerContainer.frame.origin
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            staticGlyphContainer.frame = bounds
+            updateRollerGeometry(lineHeight: newWord?.font.lineHeight ?? oldWord?.font.lineHeight ?? 20.3)
+            let newRollerOrigin = rollerContainer.frame.origin
+
+            // Purge any prior leaving layers so rapid typing never piles up trailing letters.
+            for stale in leavingLayers {
+                stale.removeAllAnimations()
+                stale.removeFromSuperlayer()
+            }
+            leavingLayers.removeAll(keepingCapacity: true)
+
+            let oldCount = activeGlyphs.count
+            let newGlyphs = newWord?.glyphs ?? []
+            let newCount = newGlyphs.count
+
+            // Match shared prefix & suffix only when font size & bubble color match cleanly;
+            // if font stepped (17→15→14 pt) or ink changed, roll the whole word cleanly.
             var prefixCount = 0
             var suffixCount = 0
-            if !reduced, let target, target.box == nil, active.allSatisfy({ $0.box == nil }) {
-                let newCount = target.glyphs.count
-                let oldCount = active.count
+            let canReuseMatched = oldWord != nil && newWord != nil
+                && oldWord?.font.pointSize == newWord?.font.pointSize
+                && oldBubbled == newBubbled
+                && suggestion?.kind != .emoji
+            if canReuseMatched {
                 while prefixCount < min(oldCount, newCount),
-                      active[prefixCount].text == target.glyphs[prefixCount].text {
+                      activeGlyphs[prefixCount].text == newGlyphs[prefixCount].text {
                     prefixCount += 1
                 }
                 let remOld = oldCount - prefixCount
                 let remNew = newCount - prefixCount
                 if remOld > 0, remNew > 0 {
                     while suffixCount < min(remOld, remNew),
-                          active[oldCount - 1 - suffixCount].text == target.glyphs[newCount - 1 - suffixCount].text {
+                          activeGlyphs[oldCount - 1 - suffixCount].text == newGlyphs[newCount - 1 - suffixCount].text {
                         suffixCount += 1
                     }
                 }
             }
 
-            let matchedCount = prefixCount + suffixCount
-            if matchedCount == 0 {
-                // Full replacement: freeze every leaving letter at its current screen x.
-                for i in active.indices where active[i].fixedX == nil {
-                    active[i].fixedX = xNow + active[i].offsetGlide.value(t)
+            let now = rollerContainer.convertTime(CACurrentMediaTime(), from: nil)
+            let scale = max(1, traitCollection.displayScale)
+            let line = max(oldWord?.font.lineHeight ?? 0, newWord?.font.lineHeight ?? 0)
+            let travel = Self.pixelRound(line, scale: scale)
+            let direction: CGFloat = newCount < oldCount ? -1 : 1
+            let rise = travel * direction
+
+            // 1. Leaving glyphs: move into rollerContainer preserving visible presentation y-translation & opacity.
+            let leaveRange = prefixCount..<(oldCount - suffixCount)
+            let leavingSlice = activeGlyphs[leaveRange]
+            let peelRightToLeft = newWord == nil || (prefixCount + suffixCount == newCount)
+            let leaveOrder = peelRightToLeft ? Array(leavingSlice.indices.reversed()) : Array(leavingSlice.indices)
+            let leaveStep = Self.stagger(leavingSlice.count) * 0.5
+
+            for (order, idx) in leaveOrder.enumerated() {
+                let item = leavingSlice[idx]
+                let layer = item.layer
+                // A second update before the first frame must not resurrect an
+                // incoming layer at its fully opaque model position.
+                if item.inRoller, layer.animation(forKey: "rollIn") != nil, layer.presentation() == nil {
+                    layer.removeFromSuperlayer()
+                    continue
                 }
-                wordX = .at(target?.origin.x ?? xNow)
-            } else if let target {
-                wordX.retarget(to: target.origin.x, at: t)
-                // Keep matched prefix & suffix letters anchored and smoothly glide their offset & font.
-                for k in 0..<prefixCount {
-                    let dest = target.glyphs[k]
-                    active[k].font = dest.font
-                    active[k].y = dest.y
-                    active[k].offsetGlide.retarget(to: dest.offset, at: t)
-                    if active[k].tween.a1 < 1 {
-                        active[k].tween.retarget(to: 1, y: 0, at: t, length: Self.letterIn)
-                    }
-                }
-                for k in 0..<suffixCount {
-                    let idx = active.count - 1 - k
-                    let dest = target.glyphs[target.glyphs.count - 1 - k]
-                    active[idx].font = dest.font
-                    active[idx].y = dest.y
-                    active[idx].offsetGlide.retarget(to: dest.offset, at: t)
-                    if active[idx].tween.a1 < 1 {
-                        active[idx].tween.retarget(to: 1, y: 0, at: t, length: Self.letterIn)
-                    }
-                }
+                let presented = layer.presentation() ?? layer
+                let visiblePosition = presented.position
+                let visibleTY = presented.transform.m42
+                let visibleOpacity = presented.opacity
+                let inSelf = item.inRoller
+                    ? CGPoint(x: visiblePosition.x + oldRollerOrigin.x, y: visiblePosition.y + oldRollerOrigin.y)
+                    : visiblePosition
+                layer.removeAllAnimations()
+                layer.removeFromSuperlayer()
+                layer.position = CGPoint(x: inSelf.x - newRollerOrigin.x, y: inSelf.y - newRollerOrigin.y)
+                layer.opacity = 0
+                layer.transform = CATransform3DMakeTranslation(0, -rise, 0)
+                rollerContainer.addSublayer(layer)
+                leavingLayers.append(layer)
+
+                let delay = Double(order) * leaveStep
+                let group = CAAnimationGroup()
+                let move = CABasicAnimation(keyPath: "transform.translation.y")
+                move.fromValue = visibleTY
+                move.toValue = -rise
+                let fade = CABasicAnimation(keyPath: "opacity")
+                fade.fromValue = visibleOpacity
+                fade.toValue = 0
+                group.animations = [move, fade]
+                group.duration = Self.letterOut
+                group.beginTime = now + delay
+                group.fillMode = .backwards
+                group.timingFunction = Self.rollCurve
+                group.preferredFrameRateRange = Self.proMotion120
+                layer.add(group, forKey: "rollOut")
             }
 
-            // Leaving slice: middle/tail characters that are no longer part of target.
-            let leaveRange = prefixCount..<(active.count - suffixCount)
-            var newlyLeaving = Array(active[leaveRange])
-            let leaveStagger = reduced ? 0 : Self.stagger(newlyLeaving.count)
-            // Left-to-right wave on replacement (clears each column right before the new letter rolls in);
-            // right-to-left peel when only shortening a word.
-            let peelRightToLeft = target == nil || matchedCount == target?.glyphs.count
-            let orderIndices = peelRightToLeft
-                ? Array(newlyLeaving.indices.reversed())
-                : Array(newlyLeaving.indices)
-            for (order, idx) in orderIndices.enumerated() {
-                if newlyLeaving[idx].fixedX == nil {
-                    newlyLeaving[idx].fixedX = xNow + newlyLeaving[idx].offsetGlide.value(t)
-                }
-                newlyLeaving[idx].leaving = true
-                newlyLeaving[idx].tween.retarget(
-                    to: 0,
-                    y: reduced ? 0 : -Self.rise,
-                    at: t,
-                    delay: Double(order) * leaveStagger,
-                    length: reduced ? StripMotion.reducedFade : Self.letterOut
+            // 2. Matched prefix & suffix glyphs: anchor outside the mask and smoothly continue from presentation().
+            var nextActive: [ActiveGlyph] = []
+            nextActive.reserveCapacity(newCount)
+
+            func placeMatched(_ item: ActiveGlyph, dest: GlyphSpec, in word: Word) -> ActiveGlyph {
+                let layer = item.layer
+                let presented = layer.presentation() ?? layer
+                let visiblePosition = presented.position
+                let visibleTY = presented.transform.m42
+                let visibleOpacity = presented.opacity
+                let fromInSelf = item.inRoller
+                    ? CGPoint(x: visiblePosition.x + oldRollerOrigin.x, y: visiblePosition.y + oldRollerOrigin.y)
+                    : visiblePosition
+                let destOriginX = Self.pixelRound(word.origin.x + dest.offset - Self.glyphPadX, scale: scale)
+                let destOriginY = Self.pixelRound(word.origin.y, scale: scale)
+                let destCenter = CGPoint(
+                    x: destOriginX + layer.bounds.width * 0.5,
+                    y: destOriginY + layer.bounds.height * 0.5
                 )
+                layer.removeAllAnimations()
+                if item.inRoller {
+                    layer.removeFromSuperlayer()
+                    staticGlyphContainer.addSublayer(layer)
+                }
+                layer.transform = CATransform3DIdentity
+                layer.opacity = 1
+                layer.position = destCenter
+                var anims: [CAAnimation] = []
+                if abs(fromInSelf.x - destCenter.x) > 0.25 || abs(fromInSelf.y - destCenter.y) > 0.25 {
+                    let glide = CABasicAnimation(keyPath: "position")
+                    glide.fromValue = NSValue(cgPoint: fromInSelf)
+                    glide.toValue = NSValue(cgPoint: destCenter)
+                    anims.append(glide)
+                }
+                if abs(visibleTY) > 0.25 {
+                    let settleY = CABasicAnimation(keyPath: "transform.translation.y")
+                    settleY.fromValue = visibleTY
+                    settleY.toValue = 0
+                    anims.append(settleY)
+                }
+                if visibleOpacity < 0.99 {
+                    let fadeIn = CABasicAnimation(keyPath: "opacity")
+                    fadeIn.fromValue = visibleOpacity
+                    fadeIn.toValue = 1
+                    anims.append(fadeIn)
+                }
+                if !anims.isEmpty {
+                    let group = CAAnimationGroup()
+                    group.animations = anims
+                    group.duration = Self.glideDuration
+                    group.timingFunction = Self.rollCurve
+                    group.preferredFrameRateRange = Self.proMotion120
+                    layer.add(group, forKey: "glide")
+                }
+                return ActiveGlyph(text: dest.text, layer: layer, inRoller: false)
             }
 
-            // Entering slice: newly added or replaced letters roll up from below (+rise → 0).
-            var enteringGlyphs: [Glyph] = []
-            if let target {
+            if let newWord {
+                for k in 0..<prefixCount {
+                    nextActive.append(placeMatched(activeGlyphs[k], dest: newGlyphs[k], in: newWord))
+                }
+
+                // 3. Insertions roll up, deletions roll down.
                 let enterStart = prefixCount
-                let enterEnd = max(enterStart, target.glyphs.count - suffixCount)
-                let entering = target.glyphs[enterStart..<enterEnd]
-                let enterStagger = reduced ? 0 : Self.stagger(entering.count)
-                let lead = (!reduced && !newlyLeaving.isEmpty) ? Self.replaceLead : 0
-                enteringGlyphs.reserveCapacity(entering.count)
-                for (n, var glyph) in entering.enumerated() {
-                    glyph.tween = Tween(
-                        a0: 0,
-                        a1: 1,
-                        y0: reduced ? 0 : Self.rise,
-                        y1: 0,
-                        start: t + lead + Double(n) * enterStagger,
-                        length: reduced ? StripMotion.reducedFade : Self.letterIn
+                let enterEnd = max(enterStart, newCount - suffixCount)
+                let entering = newGlyphs[enterStart..<enterEnd]
+                let enterStep = Self.stagger(entering.count)
+                let lead = !leavingSlice.isEmpty ? Self.replaceLead : 0
+                let ink = currentInkColor()
+
+                for (n, spec) in entering.enumerated() {
+                    let layer = makeGlyphLayer(spec, origin: newWord.origin, ink: ink, isEmoji: suggestion?.kind == .emoji)
+                    layer.position = CGPoint(
+                        x: layer.position.x - newRollerOrigin.x,
+                        y: layer.position.y - newRollerOrigin.y
                     )
-                    enteringGlyphs.append(glyph)
+                    rollerContainer.addSublayer(layer)
+                    nextActive.append(ActiveGlyph(text: spec.text, layer: layer, inRoller: true))
+
+                    let delay = lead + Double(n) * enterStep
+                    let group = CAAnimationGroup()
+                    let move = CABasicAnimation(keyPath: "transform.translation.y")
+                    move.fromValue = rise
+                    move.toValue = 0
+                    let fade = CABasicAnimation(keyPath: "opacity")
+                    fade.fromValue = 0
+                    fade.toValue = 1
+                    group.animations = [move, fade]
+                    group.duration = Self.letterIn
+                    group.beginTime = now + delay
+                    group.fillMode = .backwards
+                    group.timingFunction = Self.rollCurve
+                    group.preferredFrameRateRange = Self.proMotion120
+                    layer.add(group, forKey: "rollIn")
+                }
+
+                for k in 0..<suffixCount {
+                    let oldIdx = oldCount - suffixCount + k
+                    let newIdx = newCount - suffixCount + k
+                    nextActive.append(placeMatched(activeGlyphs[oldIdx], dest: newGlyphs[newIdx], in: newWord))
                 }
             }
 
-            // Preserve exact logical character order for active glyphs (`prefix + entering + suffix`)
-            // so consecutive middle mutations (`schon → schön → schöner`) always match full prefixes.
-            let prefixSlice = Array(active.prefix(prefixCount))
-            let suffixSlice = suffixCount > 0 ? Array(active.suffix(suffixCount)) : []
-            glyphs = previouslyLeaving + newlyLeaving + prefixSlice + enteringGlyphs + suffixSlice
-            startTicking()
+            activeGlyphs = nextActive
+            updateBubbleGeometry(for: newWord)
+            updateBubbleOpacity(animated: oldBubbled != newBubbled)
+            CATransaction.commit()
+
+            // Clean up ephemeral leaving layers and move settled entering layers outside the mask.
+            let cleanupDelay = max(
+                Self.letterOut + Double(max(0, leavingSlice.count - 1)) * leaveStep,
+                Self.replaceLead + Self.letterIn + Self.maxStaggerSpan
+            ) + 0.025
+            DispatchQueue.main.asyncAfter(deadline: .now() + cleanupDelay) { [weak self] in
+                guard let self, self.animationGeneration == generation else { return }
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                for layer in self.leavingLayers {
+                    layer.removeAllAnimations()
+                    layer.removeFromSuperlayer()
+                }
+                self.leavingLayers.removeAll(keepingCapacity: true)
+                let offset = self.rollerContainer.frame.origin
+                for i in self.activeGlyphs.indices where self.activeGlyphs[i].inRoller {
+                    let layer = self.activeGlyphs[i].layer
+                    layer.removeAllAnimations()
+                    layer.removeFromSuperlayer()
+                    layer.position = CGPoint(x: layer.position.x + offset.x, y: layer.position.y + offset.y)
+                    self.staticGlyphContainer.addSublayer(layer)
+                    self.activeGlyphs[i].inRoller = false
+                }
+                CATransaction.commit()
+            }
+        }
+
+        /// Debug helper for kerning & pixel-alignment tests (exposes settled glyph layer frames).
+        var debugGlyphFrames: [(text: String, frame: CGRect)] {
+            activeGlyphs.map { ($0.text, $0.layer.frame) }
+        }
+
+        private func updateRollerGeometry(lineHeight: CGFloat) {
+            let scale = max(1, traitCollection.displayScale)
+            let midY = textCenterY ?? bounds.height * 0.5
+            let solidH = ceil(lineHeight + 2)
+            let totalH = min(bounds.height, solidH + 2 * Self.rollerFeather)
+            let rect = CGRect(
+                x: 0,
+                y: Self.pixelRound(max(0, min(bounds.height - totalH, midY - totalH * 0.5)), scale: scale),
+                width: bounds.width,
+                height: totalH
+            )
+            rollerContainer.frame = rect
+            rollerMask.frame = rollerContainer.bounds
+            // Keep the feather strictly outside the settled glyph ink so there is zero clipping or pop.
+            let above = max(0, midY - solidH / 2 - rect.minY)
+            let below = max(0, rect.maxY - midY - solidH / 2)
+            let height = max(1, totalH)
+            rollerMask.locations = [0, NSNumber(value: Double(above / height)),
+                                    NSNumber(value: Double(1 - below / height)), 1]
+        }
+
+        private func updateBubbleAppearance(animated: Bool) {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            updateBubbleGeometry(for: currentWord)
+            updateBubbleOpacity(animated: animated)
+            if let word = currentWord {
+                let ink = currentInkColor()
+                let isEmoji = suggestion?.kind == .emoji
+                for (i, spec) in word.glyphs.enumerated() where i < activeGlyphs.count {
+                    let rendered = Self.cachedGlyphImage(spec.text, font: spec.font, ink: ink, isEmoji: isEmoji, scale: traitCollection.displayScale)
+                    activeGlyphs[i].layer.contents = rendered?.image
+                }
+            }
+            CATransaction.commit()
+        }
+
+        private func updateBubbleGeometry(for word: Word?) {
+            let midY = textCenterY ?? bounds.height * 0.5
+            guard let suggestion, let word, Self.bubbled(suggestion) || isHighlighted else { return }
+            let arrowRoom = suggestion.kind == .revert ? Self.revertArrowSize + Self.revertArrowGap : 0
+            let chipH = chipHeight ?? max(22, bounds.height - 2 * pillInset)
+            let chipW = min(bounds.width, word.width + arrowRoom + 2 * Self.chipPadding)
+            let chip = fillsCell
+                ? CGRect(x: 0, y: midY - chipH / 2, width: bounds.width, height: chipH)
+                : CGRect(
+                    x: max(0, min(bounds.width - chipW, word.origin.x - (chipW - word.width - arrowRoom) / 2)),
+                    y: midY - chipH / 2,
+                    width: chipW,
+                    height: chipH
+                )
+            bubbleLayer.frame = chip
+            bubbleLayer.cornerRadius = chip.height / 2
+            bubbleLayer.backgroundColor = (isHighlighted ? palette.stripPillPressedFill : palette.stripPillFill).cgColor
+
+            if suggestion.kind == .revert {
+                let config = UIImage.SymbolConfiguration(pointSize: Self.revertArrowSize, weight: .medium)
+                if let arrow = UIImage(systemName: "arrow.uturn.backward", withConfiguration: config)?
+                    .withTintColor(currentInkColor(), renderingMode: .alwaysOriginal) {
+                    revertArrowLayer.contents = arrow.cgImage
+                    revertArrowLayer.contentsScale = arrow.scale
+                    revertArrowLayer.frame = CGRect(
+                        x: word.origin.x + word.width + Self.revertArrowGap,
+                        y: midY - arrow.size.height / 2,
+                        width: arrow.size.width,
+                        height: arrow.size.height
+                    )
+                }
+            } else {
+                revertArrowLayer.contents = nil
+            }
+        }
+
+        private func updateBubbleOpacity(animated: Bool) {
+            let showBubble = suggestion.map { Self.bubbled($0) || isHighlighted } ?? false
+            let target: Float = showBubble ? 1 : 0
+            let showArrow = showBubble && suggestion?.kind == .revert
+            let arrowTarget: Float = showArrow ? 1 : 0
+            if animated, bubbleLayer.opacity != target {
+                let fade = CABasicAnimation(keyPath: "opacity")
+                fade.fromValue = (bubbleLayer.presentation() ?? bubbleLayer).opacity
+                fade.toValue = target
+                fade.duration = Self.bubbleDuration
+                fade.timingFunction = Self.rollCurve
+                fade.preferredFrameRateRange = Self.proMotion120
+                bubbleLayer.add(fade, forKey: "bubbleFade")
+            } else {
+                bubbleLayer.removeAnimation(forKey: "bubbleFade")
+            }
+            bubbleLayer.opacity = target
+            revertArrowLayer.opacity = arrowTarget
+        }
+
+        private func currentInkColor() -> UIColor {
+            let bubbled = suggestion.map { Self.bubbled($0) || isHighlighted } ?? false
+            return bubbled ? palette.stripPillText : palette.stripText
+        }
+
+        private func removeAllGlyphLayers() {
+            for item in activeGlyphs {
+                item.layer.removeAllAnimations()
+                item.layer.removeFromSuperlayer()
+            }
+            activeGlyphs.removeAll(keepingCapacity: true)
+            for layer in leavingLayers {
+                layer.removeAllAnimations()
+                layer.removeFromSuperlayer()
+            }
+            leavingLayers.removeAll(keepingCapacity: true)
+        }
+
+        /// Horizontal padding per glyph bitmap so wide overhangs (`î`, `ï`, `f`) never clip.
+        static let glyphPadX: CGFloat = 2
+
+        private static func pixelRound(_ value: CGFloat, scale: CGFloat) -> CGFloat {
+            let s = max(1, scale)
+            return (value * s).rounded() / s
+        }
+
+        private func makeGlyphLayer(_ spec: GlyphSpec, origin: CGPoint, ink: UIColor, isEmoji: Bool) -> CALayer {
+            let scale = max(1, traitCollection.displayScale)
+            let rendered = Self.cachedGlyphImage(spec.text, font: spec.font, ink: ink, isEmoji: isEmoji, scale: scale)
+            let layer = CALayer()
+            layer.contents = rendered?.image
+            layer.contentsScale = scale
+            let size = rendered?.size ?? CGSize(width: 1, height: 1)
+            layer.frame = CGRect(
+                x: Self.pixelRound(origin.x + spec.offset - Self.glyphPadX, scale: scale),
+                y: Self.pixelRound(origin.y, scale: scale),
+                width: size.width,
+                height: size.height
+            )
+            return layer
+        }
+
+        static func purgeGlyphCache() { glyphImageCache.removeAll() }
+
+        private static func cachedGlyphImage(
+            _ text: String,
+            font: UIFont,
+            ink: UIColor,
+            isEmoji: Bool,
+            scale: CGFloat
+        ) -> (image: CGImage, size: CGSize)? {
+            var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 1
+            if !ink.getRed(&r, green: &g, blue: &b, alpha: &a) {
+                var w: CGFloat = 0
+                if ink.getWhite(&w, alpha: &a) { r = w; g = w; b = w }
+            }
+            let key = GlyphCacheKey(
+                text: text,
+                fontSize: font.pointSize,
+                isEmoji: isEmoji,
+                red: Int((r * 255).rounded()),
+                green: Int((g * 255).rounded()),
+                blue: Int((b * 255).rounded()),
+                alpha: Int((a * 255).rounded()),
+                scale: Int(scale.rounded())
+            )
+            if let hit = glyphImageCache[key] { return hit }
+
+            let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: ink]
+            let rawSize = (text as NSString).size(withAttributes: attrs)
+            let size = CGSize(
+                width: max(1, ceil(rawSize.width) + 2 * glyphPadX),
+                height: max(1, ceil(rawSize.height))
+            )
+            let format = UIGraphicsImageRendererFormat()
+            format.scale = scale
+            format.preferredRange = .standard
+            format.opaque = false
+            let image = UIGraphicsImageRenderer(size: size, format: format).image { _ in
+                (text as NSString).draw(at: CGPoint(x: glyphPadX, y: 0), withAttributes: attrs)
+            }
+            guard let cg = image.cgImage else { return nil }
+            if glyphImageCache.count >= 256 { glyphImageCache.removeAll(keepingCapacity: true) }
+            let entry = (cg, size)
+            glyphImageCache[key] = entry
+            return entry
         }
 
         private static func bubbled(_ suggestion: KeyboardSuggestion) -> Bool {
             suggestion.willAutoReplace || suggestion.kind == .revert
         }
 
-        /// Guarantees 18–26 ms per-character cadence so 5–9 letter German words stay visibly staggered.
         private static func stagger(_ count: Int) -> CFTimeInterval {
             guard count > 1 else { return 0 }
-            let ideal = staggerSpan / Double(count - 1)
-            return max(minStagger, min(maxStagger, ideal))
+            return min(perLetterStagger, maxStaggerSpan / Double(count - 1))
         }
 
-        /// Shows the word as it is, with nothing in flight (first paint, layout, off-window).
-        private func settle() {
-            let target = suggestion.map(layout)
-            glyphs = target?.glyphs ?? []
-            wordX = .at(target?.origin.x ?? 0)
-            pill = .at(suggestion.map(Self.bubbled) == true ? 1 : 0)
-            settledSize = bounds.size
-            stopTicking()
-            setNeedsDisplay()
-        }
-
-        override func layoutSubviews() {
-            super.layoutSubviews()
-            if abs(bounds.width - settledSize.width) > 0.5 || abs(bounds.height - settledSize.height) > 0.5 {
-                settle()
-            }
-        }
-
-        override func didMoveToWindow() {
-            super.didMoveToWindow()
-            if window == nil { settle() }
-        }
-
-        private func startTicking() {
-            guard displayLink == nil else { return }
-            let link = CADisplayLink(target: linkProxy, selector: #selector(SlotDisplayLinkProxy.tick))
-            link.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
-            link.add(to: .main, forMode: .common)
-            displayLink = link
-        }
-
-        private func stopTicking() {
-            displayLink?.invalidate()
-            displayLink = nil
-        }
-
-        private func tick() {
-            let t = clock
-            glyphs.removeAll { $0.leaving && $0.tween.done(t) }
-            let allGlyphsSettled = glyphs.allSatisfy { $0.tween.done(t) && $0.offsetGlide.settled(t) }
-            if allGlyphsSettled, wordX.settled(t), pill.done(t) {
-                wordX = .at(wordX.target)
-                for i in glyphs.indices {
-                    glyphs[i].offsetGlide = .at(glyphs[i].offsetGlide.target)
-                }
-                stopTicking()
-            }
-            setNeedsDisplay()
-        }
-
-        @objc private func redraw() { setNeedsDisplay() }
-
-        /// For `--motion-trace`: how settled the slot is (1 at rest) and where its word starts.
-        func debugSample() -> (Double, Double) {
-            let t = clock
-            let busy = glyphs.contains { !$0.tween.done(t) || !$0.offsetGlide.settled(t) } || !wordX.settled(t) || !pill.done(t)
-            let x = suggestion == nil ? -1 : Double(wordX.value(t) + frame.minX)
-            return (busy ? 0 : 1, x)
-        }
-
-        func debugInspection() -> DebugSlotInspection {
-            let t = clock
-            let active = glyphs.filter { !$0.leaving }.map(\.text)
-            let leaving = glyphs.filter(\.leaving).map(\.text)
-            let maxY = glyphs.map { max(abs($0.tween.value(t).y), max(abs($0.tween.y0), abs($0.tween.y1))) }.max() ?? 0
-            let rolling = glyphs.contains { abs($0.tween.y0 - $0.tween.y1) > 0.15 && !$0.tween.done(t) }
-            return DebugSlotInspection(
-                activeGlyphs: active,
-                leavingGlyphs: leaving,
-                hasVerticalRoll: rolling,
-                isBubbled: suggestion.map(Self.bubbled) ?? false,
-                maxAbsOffsetY: maxY
-            )
-        }
-
-        private struct Glyph {
-            let id = UUID()
+        private struct GlyphSpec {
             let text: String
-            var font: UIFont
-            /// Target offset from the word's start.
-            var offset: CGFloat
-            /// Smooth horizontal glide for matched letters when kerning/font shifts.
-            var offsetGlide: Glide
-            var y: CGFloat
-            let box: CGSize?
-            /// A replaced word's leaving letters freeze at their screen x as they roll out.
-            var fixedX: CGFloat?
-            var leaving = false
-            var tween = Tween.at(1)
+            let font: UIFont
+            let offset: CGFloat
         }
 
         private struct Word {
@@ -1342,12 +1714,10 @@ final class KeyboardStripView: UIView {
             let font: UIFont
             let origin: CGPoint
             let width: CGFloat
-            let box: CGSize?
-            let glyphs: [Glyph]
+            let glyphs: [GlyphSpec]
         }
 
-        /// Builds per-character glyphs even for long German words (17 pt → 15 pt → 14 pt → char-truncated `…`),
-        /// so autocorrect capsules and long compounds never lose individual character rolling.
+        /// Steps font size down for long German words (17 pt → 15 pt → 14 pt → ellipsis).
         private func layout(_ suggestion: KeyboardSuggestion) -> Word {
             let midY = textCenterY ?? bounds.height * 0.5
             let arrowRoom = suggestion.kind == .revert ? Self.revertArrowSize + Self.revertArrowGap : 0
@@ -1379,7 +1749,6 @@ final class KeyboardStripView: UIView {
             }
 
             if !fit {
-                // Keep per-character glyphs even when truncating with a trailing ellipsis.
                 var trimmed = ""
                 let ellipsis = "…"
                 for ch in rawText {
@@ -1394,192 +1763,27 @@ final class KeyboardStripView: UIView {
                 textSize = (renderedText as NSString).size(withAttributes: [.font: chosenFont])
             }
 
-            let origin = CGPoint(x: textMidX - textSize.width / 2, y: midY - textSize.height / 2)
-            var out: [Glyph] = []
-            var prefix = ""
-            for character in renderedText {
-                let offset = (prefix as NSString).size(withAttributes: [.font: chosenFont]).width
-                out.append(Glyph(
-                    text: String(character),
-                    font: chosenFont,
-                    offset: offset,
-                    offsetGlide: .at(offset),
-                    y: origin.y,
-                    box: nil
-                ))
-                prefix.append(character)
-            }
-            return Word(text: renderedText, font: chosenFont, origin: origin, width: textSize.width, box: nil, glyphs: out)
-        }
-
-        static let chipPadding: CGFloat = 12
-        static let revertArrowSize: CGFloat = 13
-        static let revertArrowGap: CGFloat = 5
-
-        override func draw(_ rect: CGRect) {
-            guard let ctx = UIGraphicsGetCurrentContext() else { return }
-            let t = clock
-            let bubble = isHighlighted && suggestion != nil ? 1 : pill.value(t).alpha
-            let ink = Self.mix(palette.stripText, palette.stripPillText, bubble)
-            let x = wordX.value(t)
-            let midY = textCenterY ?? bounds.height * 0.5
-
-            if let suggestion, Self.bubbled(suggestion) || isHighlighted {
-                let word = layout(suggestion)
-                let arrowRoom = suggestion.kind == .revert ? Self.revertArrowSize + Self.revertArrowGap : 0
-                let chipH = chipHeight ?? max(22, bounds.height - 2 * pillInset)
-                let chipW = min(bounds.width, word.width + arrowRoom + 2 * Self.chipPadding)
-                let chip = fillsCell ? CGRect(x: 0, y: midY - chipH / 2, width: bounds.width, height: chipH) : CGRect(
-                    x: max(0, min(bounds.width - chipW, x - (chipW - word.width - arrowRoom) / 2)),
-                    y: midY - chipH / 2,
-                    width: chipW,
-                    height: chipH
-                )
-                let arrowAt = suggestion.kind == .revert ? CGPoint(x: x + word.width + Self.revertArrowGap, y: midY) : nil
-                lastPill = (chip, arrowAt)
-            }
-            if bubble > 0.001, let (chip, arrowAt) = lastPill {
-                let fill = isHighlighted ? palette.stripPillPressedFill : palette.stripPillFill
-                fill.withAlphaComponent(fill.cgColor.alpha * bubble).setFill()
-                UIBezierPath(roundedRect: chip, cornerRadius: chip.height / 2).fill()
-                if let arrowAt { drawRevertArrow(at: arrowAt, ink: ink.withAlphaComponent(ink.cgColor.alpha * bubble)) }
-            }
-
-            // Detect active vertical rolling; only engage the feathered roller clip window while in flight.
-            let isRolling = glyphs.contains { abs($0.tween.value(t).y) > 0.15 }
-            let lineH = glyphs.first?.font.lineHeight ?? 20.3
-            let bandH = min(bounds.height, ceil(lineH + 2 * Self.rollerPadding))
-            let rollerRect = CGRect(
-                x: 0,
-                y: max(0, min(bounds.height - bandH, midY - bandH / 2)),
-                width: bounds.width,
-                height: bandH
+            // Shape once. UTF-16 offsets preserve pair kerning and one layer per
+            // grapheme, including composed accents and multi-scalar emoji.
+            let text = NSAttributedString(string: renderedText, attributes: [.font: chosenFont, .ligature: 0])
+            let line = CTLineCreateWithAttributedString(text)
+            let width = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
+            let scale = max(1, traitCollection.displayScale)
+            let origin = CGPoint(
+                x: Self.pixelRound(textMidX - width / 2, scale: scale),
+                y: Self.pixelRound(midY - textSize.height / 2, scale: scale)
             )
-
-            if isRolling {
-                ctx.saveGState()
-                ctx.clip(to: rollerRect)
-                ctx.beginTransparencyLayer(in: rollerRect, auxiliaryInfo: nil)
+            var out: [GlyphSpec] = []
+            out.reserveCapacity(renderedText.count)
+            var index = 0
+            for character in renderedText {
+                let glyph = String(character)
+                let offset = CTLineGetOffsetForStringIndex(line, index, nil)
+                out.append(GlyphSpec(text: glyph, font: chosenFont, offset: offset))
+                index += glyph.utf16.count
             }
-
-            for glyph in glyphs {
-                let (a, dy) = glyph.tween.value(t)
-                guard a > 0.001 else { continue }
-                let attributes: [NSAttributedString.Key: Any] = [
-                    .font: glyph.font,
-                    .foregroundColor: ink.withAlphaComponent(ink.cgColor.alpha * a),
-                ]
-                let gx = glyph.fixedX ?? (x + glyph.offsetGlide.value(t))
-                (glyph.text as NSString).draw(at: CGPoint(x: gx, y: glyph.y + dy), withAttributes: attributes)
-            }
-
-            if isRolling {
-                // Soft top/bottom roller feather (0% clear → 18% solid → 82% solid → 100% clear).
-                let clear = UIColor.clear.cgColor
-                let solid = UIColor.black.cgColor
-                let maskColors = [clear, solid, solid, clear] as CFArray
-                let locations: [CGFloat] = [0.0, 0.18, 0.82, 1.0]
-                if let grad = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: maskColors, locations: locations) {
-                    ctx.setBlendMode(.destinationIn)
-                    ctx.drawLinearGradient(
-                        grad,
-                        start: CGPoint(x: rollerRect.midX, y: rollerRect.minY),
-                        end: CGPoint(x: rollerRect.midX, y: rollerRect.maxY),
-                        options: []
-                    )
-                }
-                ctx.endTransparencyLayer()
-                ctx.restoreGState()
-            }
+            return Word(text: renderedText, font: chosenFont, origin: origin, width: width, glyphs: out)
         }
-
-        /// Apple's revert bubble's undo arrow, after the word.
-        private func drawRevertArrow(at point: CGPoint, ink: UIColor) {
-            let config = UIImage.SymbolConfiguration(pointSize: Self.revertArrowSize, weight: .medium)
-            guard let arrow = UIImage(systemName: "arrow.uturn.backward", withConfiguration: config)?
-                .withTintColor(ink, renderingMode: .alwaysOriginal) else { return }
-            arrow.draw(at: CGPoint(x: point.x, y: point.y - arrow.size.height / 2))
-        }
-
-        private static func mix(_ a: UIColor, _ b: UIColor, _ f: CGFloat) -> UIColor {
-            if f <= 0 { return a }
-            if f >= 1 { return b }
-            var (r1, g1, b1, a1): (CGFloat, CGFloat, CGFloat, CGFloat) = (0, 0, 0, 0)
-            var (r2, g2, b2, a2): (CGFloat, CGFloat, CGFloat, CGFloat) = (0, 0, 0, 0)
-            a.getRed(&r1, green: &g1, blue: &b1, alpha: &a1)
-            b.getRed(&r2, green: &g2, blue: &b2, alpha: &a2)
-            return UIColor(red: r1 + (r2 - r1) * f, green: g1 + (g2 - g1) * f, blue: b1 + (b2 - b1) * f, alpha: a1 + (a2 - a1) * f)
-        }
-    }
-}
-
-/// A zero-bounce spring's curve (Kit's motion tokens), from one value to another, that can start
-/// late and be retargeted from wherever it is.
-private struct Tween {
-    var a0: CGFloat
-    var a1: CGFloat
-    var y0: CGFloat = 0
-    var y1: CGFloat = 0
-    var start: CFTimeInterval = 0
-    var length: CFTimeInterval = 0
-
-    static func at(_ alpha: CGFloat) -> Tween { Tween(a0: alpha, a1: alpha) }
-
-    private static let tail = 1 - (1 + 2 * CGFloat.pi) * exp(-2 * CGFloat.pi)
-
-    private func progress(_ t: CFTimeInterval) -> CGFloat {
-        guard length > 0 else { return 1 }
-        let x = CGFloat((t - start) / length)
-        if x <= 0 { return 0 }
-        if x >= 1 { return 1 }
-        let w = 2 * CGFloat.pi * x
-        return (1 - (1 + w) * exp(-w)) / Self.tail
-    }
-
-    func value(_ t: CFTimeInterval) -> (alpha: CGFloat, y: CGFloat) {
-        let p = progress(t)
-        return (a0 + (a1 - a0) * p, y0 + (y1 - y0) * p)
-    }
-
-    func done(_ t: CFTimeInterval) -> Bool { t >= start + length }
-
-    mutating func retarget(to alpha: CGFloat, y: CGFloat = 0, at t: CFTimeInterval, delay: CFTimeInterval = 0, length: CFTimeInterval) {
-        let now = value(t)
-        self = Tween(a0: now.alpha, a1: alpha, y0: now.y, y1: y, start: t + delay, length: length)
-    }
-}
-
-/// A critically damped spring on one coordinate (settle, 0.3 s) that keeps its velocity when
-/// it is sent somewhere new.
-private struct Glide {
-    var target: CGFloat
-    var offset: CGFloat = 0
-    var velocity0: CGFloat = 0
-    var start: CFTimeInterval = 0
-
-    private static let omega = 2 * CGFloat.pi / CGFloat(StripMotion.settle)
-
-    static func at(_ x: CGFloat) -> Glide { Glide(target: x) }
-
-    func value(_ t: CFTimeInterval) -> CGFloat {
-        let s = CGFloat(max(0, t - start))
-        let w = Self.omega
-        return target + (offset + (velocity0 + w * offset) * s) * exp(-w * s)
-    }
-
-    func velocity(_ t: CFTimeInterval) -> CGFloat {
-        let s = CGFloat(max(0, t - start))
-        let w = Self.omega
-        let b = velocity0 + w * offset
-        return (b - w * (offset + b * s)) * exp(-w * s)
-    }
-
-    func settled(_ t: CFTimeInterval) -> Bool { abs(value(t) - target) < 0.05 && abs(velocity(t)) < 1 }
-
-    mutating func retarget(to x: CGFloat, at t: CFTimeInterval) {
-        let p = value(t)
-        let v = velocity(t)
-        self = Glide(target: x, offset: p - x, velocity0: v, start: t)
     }
 }
 
@@ -1592,6 +1796,9 @@ struct KeyboardStripNotice: Equatable {
     var button = ""
     /// An ✕ at the end away from the chip that puts the notice away for good (`onDismissNotice`).
     var dismissible = false
+    // On iPhone 13 a microphone countdown moved Dictate's centre
+    // by 32 pt, putting the previous centre outside the new button.
+    var keepsDictationKeyWidth = false
 }
 
 /// A header pill button whose touch target extends vertically to cover the full bar height

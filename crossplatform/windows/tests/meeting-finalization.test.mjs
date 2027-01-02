@@ -19,7 +19,7 @@ for (const [privacy, broken] of [["local", false], ["standard", false], ["standa
     const ui = vm.createContext({
       root: { classList: { toggle: noop } }, noteDrafts: new Map(), setTimeout, clearTimeout, poll: noop, meetingPhase: () => "", stopWarning: "", pendingNotes: [],
       notices: { setAttribute: noop, replaceChildren: noop, prepend: node => { ui.warning = node; } },
-      mode: "live", active: meeting, m: null, primary: {}, title: {}, back: {}, del: {}, clock: { classList: { remove: noop } },
+      mode: "live", active: meeting, m: null, primary: {}, pauseBtn: {}, title: {}, back: {}, del: {}, clock: { classList: { remove: noop }, removeAttribute: noop },
       notesBox: { flushAll: async () => { attempts++; await flush; if (broken) throw new Error("ENOSPC"); },
         pending: () => broken ? [{noteId:"n",text:"draft",anchorSec:0}] : [] }, history: { replaceState: noop }, S: { query: {} },
       POST: async path => { calls.push(path); return { meeting, warning: "Mikrofon fehlt" }; },
@@ -33,6 +33,7 @@ for (const [privacy, broken] of [["local", false], ["standard", false], ["standa
     const pending = ui.stop();
     await Promise.resolve();
     assert.deepEqual(calls, []);
+    assert.equal(ui.pauseBtn.hidden, true, "beim Sichern lässt sich nichts mehr pausieren");
     release();
     await pending;
     assert.deepEqual(calls, ["/api/meetings/stop"]);

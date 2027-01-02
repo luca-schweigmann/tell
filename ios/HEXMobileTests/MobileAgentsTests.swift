@@ -198,6 +198,56 @@ final class Wave1PolishTests: DeviceStoreTestCase {
                             meetings: TellMeetingStore(directory: dir), secrets: secrets, transport: MobileHTTP())
     }
 
+    func testUnavailableOrInvalidSharingCannotDisableIncognito() throws {
+        let pin = try AppGroupPin()
+        defer { pin.restore() }
+        let settings = TypingJournalSettings()
+        let dir = try makeTempDir()
+        let sync = try makeSync(in: dir)
+        let file = sync.store.dir.appendingPathComponent("sharing.json")
+        let history = TellHistoryStore(directory: dir, spool: TellDictationSpool(container: dir))
+        func launch() -> MobileAgents {
+            MobileAgents(sync: sync.store, history: history, meetings: TellMeetingStore(directory: dir),
+                         secrets: InMemoryWebhookSecretStore(), transport: MobileHTTP())
+        }
+        settings.incognito = true
+        XCTAssertTrue(launch().settings.incognito)
+        XCTAssertTrue(settings.incognito)
+        try FileManager.default.createDirectory(at: file, withIntermediateDirectories: true)
+        let locked = launch()
+        XCTAssertTrue(locked.settings.locked)
+        XCTAssertTrue(settings.incognito)
+        try FileManager.default.removeItem(at: file)
+        let id = UUID().uuidString
+        let invalid = WebhookEndpoint(id: id, url: "http://example.com/invalid", events: [.dictationCreated],
+                                      payloadMode: .inline, secretRef: id)
+        try MobileSharing(endpoint: invalid).save(file)
+        let broken = launch()
+        XCTAssertTrue(broken.settings.locked)
+        XCTAssertTrue(settings.incognito)
+        try MobileSharing(incognito: false).save(file)
+        NotificationCenter.default.post(name: UIApplication.protectedDataDidBecomeAvailableNotification, object: nil)
+        XCTAssertFalse(settings.incognito)
+        XCTAssertFalse(locked.settings.locked)
+        try MobileSharing(incognito: true).save(file)
+        NotificationCenter.default.post(name: UIApplication.protectedDataDidBecomeAvailableNotification, object: nil)
+        XCTAssertTrue(settings.incognito)
+        XCTAssertTrue(broken.settings.incognito)
+    }
+
+    func testIncognitoSwitchReachesTheKeyboard() throws {
+        let pin = try AppGroupPin()
+        defer { pin.restore() }
+        let agents = try makeAgents()
+        let settings = TypingJournalSettings()
+        settings.isEnabled = true
+        agents.update { $0.incognito = true }
+        XCTAssertFalse(settings.allowsLearning)
+        XCTAssertNil(TypingJournal.sharedIfEnabled(settings: settings))
+        agents.update { $0.incognito = false }
+        XCTAssertTrue(settings.allowsLearning)
+    }
+
     func testRefusedAddressSaysWhy() throws {
         let agents = try makeAgents()
         XCTAssertFalse(agents.configure(url: "http://example.com/hook", privateNetwork: false))

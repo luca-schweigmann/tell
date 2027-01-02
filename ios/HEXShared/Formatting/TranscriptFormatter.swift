@@ -15,15 +15,6 @@ nonisolated enum DictationStyle: String, Codable, CaseIterable, Sendable {
         }
     }
 
-    var shortHint: String {
-        switch self {
-        case .polished: String(localized: "Full sentences, fillers trimmed")
-        case .casual: String(localized: "Texting: lowercase start, no final period")
-        case .notes: String(localized: "Short lines, a list for several items")
-        case .verbatim: String(localized: "Exact words from the model")
-        }
-    }
-
     var next: DictationStyle {
         let all = Self.allCases
         guard let index = all.firstIndex(of: self) else { return .polished }

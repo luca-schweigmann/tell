@@ -2,11 +2,10 @@ import Foundation
 import os
 import Speech
 
-/// One in-keyboard dictation's live words (Settings › Dictation › Show what I say and Type as
-/// I speak):
-/// started with the capture's first audio when a switch wants them, fed every chunk the page
+/// One in-keyboard dictation's live words (Settings › Live preview):
+/// started with the capture's first audio when it is on, fed every chunk the page
 /// sends, and stopped when the capture stops, keeping its words on screen until the
-/// dictation goes in. It never changes the dictation itself: whenever it can't run (a switch
+/// dictation goes in. It never changes the dictation itself: whenever it can't run (switched
 /// off, short of memory, the language's model not on the iPhone, an error, or no first words
 /// within `firstWordsPatience`) the keyboard records and inserts exactly as without it.
 @MainActor
@@ -63,14 +62,12 @@ final class KeyboardLiveDictation: LiveDictationPrewarmSource {
     }
 
     /// Starts a live recogniser for every capture when memory allows: its words drive the
-    /// opt-in preview/typing when those switches are on, and its finals are reused at release
-    /// by the single-pass path even when they are off. Memory short or no text object returns
+    /// opt-in preview when that switch is on, and its finals are reused at release
+    /// by the single-pass path even when it is off. Memory short or no text object returns
     /// nil and the dictation records and transcribes exactly as before.
     static func start(sampleRate: Double, text: LiveDictationText?, hints: [String] = []) -> KeyboardLiveDictation? {
         guard let text else { return nil }
         let settings = LiveDictationSettings()
-        // Words an earlier keyboard left are another dictation's: never replaced by this one's.
-        if settings.leftover != nil { settings.leftover = nil }
         let available = os_proc_available_memory()
         guard (available == 0 && KeyboardParakeetBudget.defaultAllowUnboundedZero) || available >= headroomNeeded else {
             KeyboardProbeLog.shared.write("live: skipped, short of memory \(KeyboardProbeLog.memory())")
@@ -237,15 +234,9 @@ final class KeyboardLiveDictation: LiveDictationPrewarmSource {
     }
 
     /// The preview shows from here (empty until the first words), never while the language is
-    /// still looked up, so a dictation without live words never flashes it. Type as I speak
-    /// never types a dictation Translate what I say turns into another language, nor in a field
-    /// it never types in; the words then show over the keys instead (`liveWords`).
+    /// still looked up, so a dictation without live words never flashes it.
     private func attach(_ source: LiveTranscriptSource) {
-        let words = settings.liveWords(
-            translating: DictationTranslationSettings().isEnabled,
-            fieldTakesTyping: text.fieldTakesTyping()
-        )
-        text.begin(showsPreview: words.showsPreview, typesIntoField: words.typesIntoField)
+        text.begin(showsPreview: settings.showsPreview)
         source.onUpdate = { [weak self] transcript in self?.received(transcript) }
         source.onFailure = { [weak self] reason in self?.giveUp(reason) }
         self.source = source

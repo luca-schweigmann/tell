@@ -31,6 +31,7 @@ final class DictationEditTracker {
     private var removed: (tracked: Tracked, at: TimeInterval)?
     private let now: () -> TimeInterval
     var onResult: ((DictationEditResult) -> Void)?
+    var onKeptDictation: ((String) -> Void)?
 
     init(now: @escaping () -> TimeInterval = { Date().timeIntervalSince1970 }) {
         self.now = now
@@ -156,11 +157,15 @@ final class DictationEditTracker {
     private func settle(_ current: Tracked, next inserted: String?, at time: TimeInterval) {
         guard current.located else { return }
         guard !current.latest.hasWords else {
-            emit(DictationEditClassifier.classify(
+            let result = DictationEditClassifier.classify(
                 heard: current.heard,
                 inserted: current.insertion.inserted,
                 final: current.latest
-            ))
+            )
+            if result?.outcome == .kept, current.heard != nil {
+                onKeptDictation?(current.insertion.inserted)
+            }
+            emit(result)
             return
         }
         let emptiedAt = current.emptiedAt ?? time

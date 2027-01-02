@@ -143,7 +143,7 @@ enum TempoProbe {
             p.recordingIntact = DictationPipeline.spoolIntact(finalizing)
             if hit == nil { p.preRecognize(audio, terms: [], clock: clock) }
             let req = DictationRequest(mode: .default, app: "tempo", ctx: DictationContext(bundleID: "tempo"), terms: [], rawMode: false,
-                                       rewrite: false, boostTerms: [], sendEnter: false, recording: await finalizing.value.url,
+                                       boostTerms: [], sendEnter: false, recording: await finalizing.value.url,
                                        clock: clock, timings: timings)
             let o = await p.run(samples: audio, req, speculated: hit?.output)
             if let u = req.recording { try? FileManager.default.removeItem(at: u) }

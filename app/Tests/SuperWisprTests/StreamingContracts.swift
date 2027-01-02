@@ -294,13 +294,13 @@ enum StreamingContracts {
                StreamCut.startAfter == 25 * 16_000 && StreamCut.simulate(short).isEmpty && r2 == nil && f2.sizes.isEmpty
                && r6 == nil && f6.sizes.isEmpty, "\(f2.sizes) \(f6.sizes)")
 
-        // Fehler in einem Stück -> nil (volle Erkennung), Rewrite (enabled = false) -> nil
+        // Fehler in einem Stück -> nil (volle Erkennung), Parakeet-Boosting (enabled = false) -> nil
         let f3 = Fake(); f3.failOn = 1
         let (s3, r3) = await replay(audio, fake: f3)
         let f4 = Fake()
         let (_, r4) = await replay(audio, fake: f4, enabled: false)
-        report("Streaming: Stück-Fehler oder Umschreiben/Boosting → volle Erkennung", r3 == nil && s3.failed && r4 == nil && f4.sizes.isEmpty,
-               "Fehler→\(r3 == nil ? "voll" : "stream") rewrite→\(r4 == nil ? "voll" : "stream")")
+        report("Streaming: Stück-Fehler oder Parakeet-Boosting → volle Erkennung", r3 == nil && s3.failed && r4 == nil && f4.sizes.isEmpty,
+               "Fehler→\(r3 == nil ? "voll" : "stream") Boosting→\(r4 == nil ? "voll" : "stream")")
 
         // Pipeline übernimmt vorerkannten Text: keine zweite Erkennung, gleiche native Nachbearbeitung und Einfügen
         do {

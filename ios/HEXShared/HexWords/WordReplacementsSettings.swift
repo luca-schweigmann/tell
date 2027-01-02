@@ -15,7 +15,7 @@ nonisolated struct WordReplacementsSettings {
 
     private let defaults: UserDefaults?
 
-    init(defaults: UserDefaults? = UserDefaults(suiteName: KeyboardBridge.appGroup)) {
+    init(defaults: UserDefaults? = TellAppGroup.sharedGroupDefaults) {
         self.defaults = defaults
     }
 

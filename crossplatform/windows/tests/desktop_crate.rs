@@ -26,14 +26,24 @@ use tell_win::{
     extensions::{ActiveMeetingHandle, MeetingLauncher, MeetingsExtension},
     insert::{wait_for_free_modifiers, ClipboardContent, ClipboardToken, InsertOs, WindowId},
     meetings::{ConsentChannel, Meeting, MeetingPrivacy, MeetingSession},
-    server::{App, Extension, Extensions, Platform},
+    server::{App, Extension, Extensions, Platform, Port, Server},
 };
 
 #[test]
-fn both_crates_embed_the_same_ui_and_version() {
-    let windows: &str = include_str!(concat!(env!("OUT_DIR"), "/index.html"));
-    assert!(tell_desktop::INDEX_HTML == windows, "eingebettete Oberfläche weicht ab");
-    assert!(windows.len() > 100_000, "Ersatzseite statt der echten Oberfläche");
+fn windows_serves_the_shared_ui_and_matches_the_desktop_version() {
+    use std::io::{Read, Write};
+
+    let home = tempfile::tempdir().unwrap();
+    let server = Server::start_on(App::new(home.path(), Arc::new(Defaults), Extensions::default()), Port::Exact(0)).unwrap();
+    let host = server.url.strip_prefix("http://").unwrap();
+    let mut stream = std::net::TcpStream::connect(host).unwrap();
+    write!(stream, "GET {} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n", server.ui_path).unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    let (headers, html) = response.split_once("\r\n\r\n").unwrap();
+    assert!(headers.starts_with("HTTP/1.1 200 "));
+    assert!(html == tell_desktop::INDEX_HTML.replacen("__TELL_TOKEN__", server.token(), 1), "ausgelieferte Oberfläche weicht ab");
+    assert!(html.len() > 100_000, "Ersatzseite statt der echten Oberfläche");
     assert_eq!(tell_desktop::VERSION, env!("CARGO_PKG_VERSION"));
 }
 

@@ -65,6 +65,19 @@ public enum MeetingAudioRecovery {
     public static let tracks = ["mic", "system"]
     static let rate = 16_000
 
+    public static func timelineFailure(_ track: CaptureRouteEvent.Track) -> TimelineMarker {
+        TimelineMarker(kind: .gap, t: 0, detail: "\(HotSwapTracker.name(track)) – Zeitachse nicht gespeichert")
+    }
+
+    private static func readableFiles(_ m: Meeting, audioRoot: URL) -> [String: [URL]] {
+        var result = files(audioDirectory: directory(m, audioRoot: audioRoot))
+        // Nach einem fehlgeschlagenen atomaren Ersatz kann noch die alte, gültige Zeitachse da sein.
+        for track in tracks where m.markers.contains(timelineFailure(track == "mic" ? .microphone : .system)) {
+            result[track] = []
+        }
+        return result
+    }
+
     public static func directory(_ m: Meeting, audioRoot: URL) -> URL {
         audioRoot.appendingPathComponent(m.profile.rawValue, isDirectory: true).appendingPathComponent(m.id, isDirectory: true)
     }
@@ -83,7 +96,7 @@ public enum MeetingAudioRecovery {
     /// Liest nur WAV-Köpfe und Zeitachsen (wenige Bytes je Datei)
     public static func summary(_ m: Meeting, audioRoot: URL) -> AudioSummary {
         guard m.consent.mode.keepsAudio, m.consent.isValid, MeetingID.isSafe(m.id) else { return .none }
-        let byTrack = files(audioDirectory: directory(m, audioRoot: audioRoot))
+        let byTrack = readableFiles(m, audioRoot: audioRoot)
         var ends: [String: Double] = [:]
         for track in tracks {
             if let audio = try? TrackAudio(files: byTrack[track] ?? []), !audio.spans.isEmpty {
@@ -99,8 +112,9 @@ public enum MeetingAudioRecovery {
     /// nil = kein lesbares Audio auf der Spur.
     public static func locate(_ m: Meeting, track: String, at t: Double, audioRoot: URL) -> (url: URL, offset: Double)? {
         guard m.consent.mode.keepsAudio, m.consent.isValid, MeetingID.isSafe(m.id),
-              let spans = try? TrackAudio(files: files(audioDirectory: directory(m, audioRoot: audioRoot))[track] ?? []).spans,
-              let s = spans.first(where: { t < $0.end }) ?? spans.last else { return nil }
+              let audio = try? TrackAudio(files: readableFiles(m, audioRoot: audioRoot)[track] ?? []),
+              let s = audio.spans.first(where: { t < $0.end }) ?? audio.spans.last else { return nil }
+        if s.legacy, let cut = firstOutage(m, track: track), t >= cut { return nil }
         let local = min(max(0, t - s.t), Double(s.count) / Double(rate))
         return (s.url, Double(s.first) / Double(rate) + local)
     }
@@ -159,18 +173,24 @@ public enum MeetingAudioRecovery {
     /// Fehlende Segmente aus dem Audio nachtragen. `audioRoot/<profil>/<id>` wird aus dem Meeting selbst gebildet,
     /// damit nie Audio eines anderen Profils gelesen wird.
     public static func retranscribe(_ m: Meeting, audioRoot: URL, onDevice: Bool,
-                                    cutter: PauseCutter = { var c = PauseCutter(); c.minChunk = 2.5; c.maxChunk = 6; return c }(),
+                                    cutter: PauseCutter = .meeting,
                                     progress: Progress? = nil, transcribe: Transcribe) async throws -> Outcome {
         guard MeetingID.isSafe(m.id) else { throw Failure.unsafeID }
         // POINT/Kunde: nur auf diesem Gerät (Profilregel, `cloudLLM == .never` heißt auch kein Cloud-Erkenner)
         if m.profile.capabilities.cloudLLM == .never, !onDevice { throw Failure.notOnDevice(m.profile) }
         guard m.consent.mode.keepsAudio, m.consent.isValid else { throw Failure.noAudio }
-        let byTrack = files(audioDirectory: directory(m, audioRoot: audioRoot))
+        let byTrack = readableFiles(m, audioRoot: audioRoot)
 
         var audio: [String: TrackAudio] = [:]
         var uncertainAfter: Double?
         for track in tracks {
-            var a = try TrackAudio(files: byTrack[track] ?? [])
+            // Eine kaputte Zeitachse darf die gesunde Gegenspur nicht blockieren.
+            guard !m.markers.contains(timelineFailure(track == "mic" ? .microphone : .system)),
+                  var a = try? TrackAudio(files: byTrack[track] ?? []) else {
+                audio[track] = TrackAudio.unreadable
+                uncertainAfter = 0
+                continue
+            }
             if a.hasLegacy, let cut = firstOutage(m, track: track) {
                 // `clipLegacy` merkt sich den unsicheren Rest (`uncertain`) getrennt vom lesbaren Ende
                 a.clipLegacy(after: cut)
@@ -186,10 +206,11 @@ public enum MeetingAudioRecovery {
         var work: [Work] = []
         for track in tracks {
             guard let a = audio[track], !a.spans.isEmpty else { continue }
-            for (x, y) in uncovered(spans(of: m.segments, track: track), duration: a.end) {
+            let have = spans(of: m.segments, track: track)
+            for (x, y) in uncovered(have, duration: a.end) {
                 for s in a.spans {
                     let lo = max(x, s.t), hi = min(y, s.end)
-                    if hi - lo > 0.25 { work.append(Work(track: track, span: s, a: lo, b: hi)) }
+                    if hi - lo >= minimumChunk { work.append(Work(track: track, span: s, a: lo, b: hi)) }
                 }
             }
         }
@@ -208,7 +229,7 @@ public enum MeetingAudioRecovery {
         var pending: [String: [(Double, Double)]] = [:]
         func leaveOpen(from t: Double, item i: Int) {
             cancelled = true
-            if work[i].b - t > 0.25 { pending[work[i].track, default: []].append((t, work[i].b)) }
+            if work[i].b - t >= minimumChunk { pending[work[i].track, default: []].append((t, work[i].b)) }
             for r in work[(i + 1)...] { pending[r.track, default: []].append((r.a, r.b)) }
         }
         progress?(0)
@@ -217,7 +238,7 @@ public enum MeetingAudioRecovery {
         outer: for (i, w) in work.enumerated() {
             let source: AudioSource = w.track == "mic" ? micSource : .system(process: nil)
             var t = w.a
-            while t < w.b - 0.25 {
+            while w.b - t >= minimumChunk {
                 if Task.isCancelled { leaveOpen(from: t, item: i); break outer }
                 let windowEnd = min(w.b, t + cutter.maxChunk)
                 let window = try TrackAudio.read(w.span, from: t, to: windowEnd)
@@ -230,10 +251,12 @@ public enum MeetingAudioRecovery {
                 done += t1 - start
                 progress?(min(1, done / total))
                 seconds += t1 - start
-                if cutter.isSilent(chunk) { checked[w.track, default: []].append((start, t1)); continue }
-                // Stille an den Rändern abschneiden: Zeitanker zeigen auf die erste und letzte gesprochene Stelle
+                guard let speech = MeetingAudioLeveler.forRecognition(chunk) else {
+                    checked[w.track, default: []].append((start, t1))
+                    continue
+                }
+                // Nur die Zeitanker eingrenzen. Die Erkennung braucht auch die leisen Ränder und den Rauschboden.
                 let (lead, tail) = speechBounds(chunk, cutter: cutter)
-                let speech = Array(chunk[lead..<tail])
                 let s0 = start + Double(lead) / Double(rate), s1 = start + Double(tail) / Double(rate)
                 let text: String
                 do { text = try await transcribe(speech).trimmingCharacters(in: .whitespacesAndNewlines) } catch {
@@ -253,7 +276,7 @@ public enum MeetingAudioRecovery {
         }
         let after = m.segments + added
         let resolved = m.markers.filter { marker in
-            isOpenGap(marker) && isResolved(marker, segments: after, checked: checked, failed: failedSpans, audio: audio)
+            isOpenGap(marker) && isResolved(marker, segments: after, pauses: m.pauses, checked: checked, failed: failedSpans, audio: audio)
         }
         let stillOpen = m.markers.filter { isOpenGap($0) && !resolved.contains($0) }
         let opened = openGaps(failedSpans, cause: "Erkennung im Audio fehlgeschlagen", covered: stillOpen)
@@ -275,7 +298,7 @@ public enum MeetingAudioRecovery {
             }
             let label = gapLabel(track == "mic" ? .microphone : .system)
             for (a, b) in merged {
-                for (lo, hi) in residual(a, b, minus: cover) where hi - lo > 0.25 {
+                for (lo, hi) in residual(a, b, minus: cover) where hi - lo >= minimumChunk {
                     out.append(TimelineMarker(kind: .gap, t: lo,
                                               detail: "Text fehlt von \(MeetingTime.label(lo)) bis \(MeetingTime.label(hi))\(label) (\(cause))"))
                 }
@@ -317,9 +340,10 @@ public enum MeetingAudioRecovery {
 
     /// Marke gelöst, wenn auf jeder betroffenen Spur ihr Zeitraum ganz von Segmenten oder geprüften Stücken bedeckt
     /// ist, kein gescheitertes Stück und kein unsicherer Rest (Altdaten nach Geräteausfall) hineinreicht und nur Reste
-    /// unter `maxSliver` übrig sind.
-    static func isResolved(_ marker: TimelineMarker, segments: [TranscriptSegment], checked: [String: [(Double, Double)]],
-                           failed: [String: [(Double, Double)]], audio: [String: TrackAudio]) -> Bool {
+    /// unter `maxSliver` übrig sind. In einer Pause fehlt der Ton mit Absicht.
+    static func isResolved(_ marker: TimelineMarker, segments: [TranscriptSegment], pauses: MeetingPauses,
+                           checked: [String: [(Double, Double)]], failed: [String: [(Double, Double)]],
+                           audio: [String: TrackAudio]) -> Bool {
         let crash = marker.detail == MeetingArchive.recoveredMarker
         let relevant = track(of: marker).map { [$0] } ?? tracks.filter { !(audio[$0]?.spans.isEmpty ?? true) || audio[$0]?.uncertain != nil }
         guard !relevant.isEmpty else { return false }
@@ -331,7 +355,10 @@ public enum MeetingAudioRecovery {
             if let u = a.uncertain, lo < u.1, hi > u.0 { return false }
             guard hi > lo else { continue }
             if (failed[track] ?? []).contains(where: { $0.0 < hi && $0.1 > lo }) { return false }
-            let have = spans(of: segments, track: track) + (checked[track] ?? [])
+            // Liegt in einer Pause doch Audio, ging „Fortgesetzt“ beim Absturz verloren. Dieses Audio muss geprüft sein.
+            let recorded = a.spans.map { ($0.t, $0.end) }
+            let paused = pauses.intervals.flatMap { residual($0.start, $0.end ?? .infinity, minus: recorded) }
+            let have = spans(of: segments, track: track) + (checked[track] ?? []) + paused
             if residual(lo, hi, minus: have).contains(where: { $0.1 - $0.0 >= maxSliver }) { return false }
         }
         return true
@@ -390,16 +417,11 @@ public enum MeetingAudioRecovery {
         }
     }
 
-    /// Zeiträume in `[0, duration]`, die kein Segment abdeckt (mindestens 1 s, 0,3 s Toleranz an den Rändern)
+    private static let minimumChunk = 0.08
+
+    /// Bis an die Segmentgrenzen lesen, damit auch ein kurzes „Ja“ am Anfang oder Ende erhalten bleibt.
     static func uncovered(_ spans: [(Double, Double)], duration: Double) -> [(Double, Double)] {
-        var out: [(Double, Double)] = []
-        var cursor = 0.0
-        for (a, b) in spans.sorted(by: { $0.0 < $1.0 }) {
-            if a - cursor >= 1 { out.append((cursor, a)) }
-            cursor = max(cursor, b)
-        }
-        if duration - cursor >= 1 { out.append((cursor, duration)) }
-        return out.map { ($0.0 + ($0.0 > 0 ? 0.3 : 0), $0.1 - ($0.1 < duration ? 0.3 : 0)) }.filter { $0.1 - $0.0 >= 0.7 }
+        residual(0, duration, minus: spans).filter { $0.1 - $0.0 >= minimumChunk }
     }
 }
 
@@ -426,18 +448,28 @@ struct TrackAudio {
     var end: Double { spans.map(\.end).max() ?? 0 }
     var hasLegacy: Bool { spans.contains(where: \.legacy) }
 
+    private init() { uncertain = (0, .infinity) }
+    static let unreadable = TrackAudio()
+
     init(files urls: [URL]) throws {
         var cursor = 0.0
         for u in urls {
             guard let (offset, samples) = try Self.header(u), samples > 0 else { continue }
             if let timeline = AudioTimeline.read(for: u) {
-                let sections = timeline.sections.filter { $0.sample < samples }.sorted { $0.sample < $1.sample }
+                guard timeline.sections.first?.sample == 0,
+                      timeline.sections.allSatisfy({ $0.t.isFinite && $0.t >= 0 }),
+                      zip(timeline.sections, timeline.sections.dropFirst()).allSatisfy({ $0.sample < $1.sample }) else {
+                    throw CocoaError(.fileReadCorruptFile)
+                }
+                let sections = timeline.sections.filter { $0.sample < samples }
                 for (i, s) in sections.enumerated() {
                     let next = i + 1 < sections.count ? sections[i + 1].sample : samples
                     guard next > s.sample else { continue }
                     spans.append(Span(url: u, dataOffset: offset, first: s.sample, count: next - s.sample, t: s.t, legacy: false))
                 }
             } else {
+                // Nur ein wirklich fehlendes Sidecar ist eine Altaufnahme.
+                guard try !MeetingArchive.exists(AudioTimeline.url(for: u)) else { throw CocoaError(.fileReadCorruptFile) }
                 spans.append(Span(url: u, dataOffset: offset, first: 0, count: samples, t: cursor, legacy: true))
             }
             cursor = max(cursor, spans.last?.end ?? cursor)

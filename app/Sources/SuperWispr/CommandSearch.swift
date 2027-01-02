@@ -75,6 +75,7 @@ struct CommandSearchIndex {
         self.meetings = meetings
         docs.reserveCapacity(history.count + words.count + snippets.count + clips.count)
         for h in history {
+            if Task.isCancelled { return }
             let text = h.displayText
             guard !text.isEmpty else { continue }
             docs.append(Doc(id: "h\(h.id)", group: .history, text: text, folded: MeetingSearch.fold(text),
@@ -93,6 +94,7 @@ struct CommandSearchIndex {
                             place: line, date: nil, bundleID: nil, symbol: "text.quote", target: .snippet(s.id)))
         }
         for c in clips {
+            if Task.isCancelled { return }
             let title = c.manifest.displayTitle
             let transcript = c.transcript().map(\.text).joined(separator: " ")
             let folded = MeetingSearch.fold(title + " " + transcript)
@@ -113,6 +115,7 @@ struct CommandSearchIndex {
         guard !q.isEmpty else { return [] }
         var buckets: [CommandHit.Group: [CommandHit]] = [:]
         for d in docs {
+            if Task.isCancelled { return [] }
             guard (buckets[d.group]?.count ?? 0) < perGroup else { continue }
             guard q.allSatisfy({ d.folded.contains($0) }) else { continue }
             var place = d.place
@@ -139,6 +142,7 @@ struct CommandSearchIndex {
             buckets[d.group, default: []].append(hit)
             if CommandHit.Group.allCases.allSatisfy({ $0 == .meetings || (buckets[$0]?.count ?? 0) >= perGroup }) { break }
         }
+        if Task.isCancelled { return [] }
         // Meetings: höchstens 2 Treffer je Meeting, damit ein langes Transkript die Gruppe nicht füllt
         var perMeeting: [String: Int] = [:]
         var meetingHits: [CommandHit] = []
@@ -209,10 +213,12 @@ final class CommandSearchModel: ObservableObject {
     weak var state: AppState?
     @Published private(set) var isPresented = false
     @Published private(set) var loadingHistory = false
+    @Published private(set) var searching = false
     @Published var query = "" {
         didSet {
             guard query != oldValue else { return }
             selection = nil
+            openFirstResult = false
             refresh()
         }
     }
@@ -220,65 +226,105 @@ final class CommandSearchModel: ObservableObject {
     @Published var selection: String?
     private var index = CommandSearchIndex.empty
     private var loadTask: Task<Void, Never>?
+    private var searchTask: Task<Void, Never>?
+    private var openFirstResult = false
 
-    /// Öffnen (⌘K, Sidebar-Feld): Stand einmal einsammeln, dann sucht jeder Tastendruck lokal
     func present() {
         guard !isPresented, let state else { return }
         isPresented = true
-        loadingHistory = state.previewHistory == nil
-        rebuild()
-        guard loadingHistory else { return }
-        loadTask = Task { [weak self] in
-            await state.reloadLocalGlossary()
-            state.reloadSnippets()
-            let history = await Task.detached(priority: .userInitiated) {
-                DictationHistory.shared.search(limit: 1_000).map(HistoryItem.init)
-            }.value
-            guard !Task.isCancelled else { return }
-            self?.loadingHistory = false
-            self?.rebuild(history: history)
+        if let items = state.previewHistory {
+            rebuildPreview(items, state: state)
+            return
         }
+        loadingHistory = true
+        loadTask = Task { [weak self] in
+            let index = await Self.loadIndex(meetings: state.meetings.archive, clips: state.previewClips)
+            guard !Task.isCancelled, let self else { return }
+            self.index = index
+            loadingHistory = false
+            refresh()
+        }
+    }
+
+    nonisolated private static func loadIndex(meetings: [Meeting], clips: [ClipPackage]?) async -> CommandSearchIndex {
+        let history = DictationHistory.shared.search(limit: 1_000).map(HistoryItem.init)
+        guard !Task.isCancelled else { return .empty }
+        return CommandSearchIndex(history: history, meetings: meetings,
+                                  words: WordList.entries(LocalGlossaryStore.shared.load()), snippets: SnippetStore.shared.active,
+                                  clips: clips ?? ClipStore.standard.list())
     }
 
     func dismiss() {
         loadTask?.cancel()
         loadTask = nil
+        searchTask?.cancel()
+        searchTask = nil
+        openFirstResult = false
         isPresented = false
         loadingHistory = false
+        searching = false
         query = ""
         hits = []
         index = .empty
         selection = nil
     }
 
-    private func rebuild(history: [HistoryItem]? = nil) {
-        guard let state else { return }
-        let items = history ?? state.previewHistory ?? []
-        let clips = state.previewClips ?? (state.previewHistory == nil ? ClipStore.standard.list() : [])
+    /// Offscreen-Renderer lesen den fertigen Zustand synchron.
+    private func rebuildPreview(_ items: [HistoryItem], state: AppState) {
+        let clips = state.previewClips ?? []
         index = CommandSearchIndex(history: items, meetings: state.meetings.archive,
-                                   words: WordList.entries(state.localGlossary), snippets: state.snippets,
+                                   words: state.wordEntries, snippets: state.snippets,
                                    clips: clips, appName: { AppNames.name(for: $0) })
         refresh()
     }
 
     private func refresh() {
         guard isPresented else { return }
+        searchTask?.cancel()
+        searching = false
         if showsSuggestions {
-            // Der Verlauf kommt bereits in absteigender Reihenfolge. Nur kurze Vorschauen aufbauen.
-            hits = index.docs.prefix(5).filter { $0.group == .history }.map { doc in
+            let suggestions = index.docs.prefix(5).filter { $0.group == .history }.map { doc in
                 let prefix = doc.text.prefix(110)
                 let line = prefix.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
                 return CommandHit(id: doc.id, group: .history, text: line + (prefix.endIndex == doc.text.endIndex ? "" : "…"),
                                   match: nil, place: doc.place, date: doc.date, bundleID: doc.bundleID,
                                   symbol: doc.symbol, target: doc.target)
             }
+            publish(suggestions)
+        } else if state?.previewHistory != nil {
+            publish(index.search(query))
         } else {
-            hits = index.search(query)
+            hits = []
+            guard !loadingHistory else { return }
+            searching = true
+            searchTask = Task { [weak self, index, query] in
+                do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
+                let results = await Self.matches(query, in: index)
+                guard !Task.isCancelled, let self else { return }
+                searching = false
+                publish(results)
+            }
+        }
+    }
+
+    nonisolated private static func matches(_ query: String, in index: CommandSearchIndex) async -> [CommandHit] {
+        index.search(query)
+    }
+
+    private func publish(_ results: [CommandHit]) {
+        // Nur die sichtbaren App-Namen brauchen AppKit.
+        hits = results.map { hit in
+            var hit = hit
+            if hit.group == .history, hit.place == nil { hit.place = AppNames.name(for: hit.bundleID) }
+            return hit
         }
         let ids = rowIDs
         if let selection, ids.contains(selection) { return }
-        // Beim Nachladen kein Sprungziel vorwählen, das gleich unter die Diktate rutscht.
         selection = loadingHistory && showsSuggestions ? nil : ids.first
+        if openFirstResult {
+            openFirstResult = false
+            activateSelection()
+        }
     }
 
     func move(_ delta: Int) {
@@ -289,6 +335,10 @@ final class CommandSearchModel: ObservableObject {
     }
 
     func activateSelection() {
+        if !showsSuggestions, loadingHistory || searching {
+            openFirstResult = true
+            return
+        }
         if let jump = jumps.first(where: { $0.id == selection }) {
             activate(jump)
         } else if let hit = hits.first(where: { $0.id == selection }) ?? hits.first {
@@ -403,7 +453,12 @@ struct CommandSearchPanel: View {
     }
 
     @ViewBuilder private var results: some View {
-        if model.hits.isEmpty && !model.showsSuggestions {
+        if !model.showsSuggestions && (model.loadingHistory || model.searching) {
+            Text("Suche läuft …")
+                .font(DS.Typo.rowSubtitle).foregroundStyle(DS.detail)
+                .padding(.vertical, DS.cardGap)
+                .frame(maxWidth: .infinity)
+        } else if model.hits.isEmpty && !model.showsSuggestions {
             VStack(spacing: DS.Clip.tight) {
                 Text(CommandSearchModel.noResultsTitle).font(DS.Typo.rowTitle)
                 Text(CommandSearchModel.noResultsHint)

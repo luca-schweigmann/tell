@@ -64,7 +64,7 @@ struct TranslateDictationRow: View {
                         .foregroundStyle(HexTheme.textMuted)
                 }
             }
-            .tint(HexTheme.success)
+            .tint(nil)
 
             if enabled {
                 SettingsAdaptiveRow(stacksFrom: .accessibility1) {

@@ -1,6 +1,7 @@
 //! Echtes Windows hinter `InsertOs`: Vordergrundfenster, Integritätsstufen, Zwischenablage, `SendInput`.
 
 use super::wide;
+use crate::clipboard_restore::{restore_with_retry, BUSY};
 use crate::session::{secure_lock, FieldProbe, Lock, UiaProbe};
 use crate::insert::{plain_text_only_marked, uipi_blocks, ClipboardContent, ClipboardToken, InsertOs, WindowId};
 use std::cell::Cell;
@@ -289,8 +290,6 @@ enum Only {
     StillOurs(ClipboardToken),
 }
 
-const BUSY: &str = "Die Zwischenablage ist von einer anderen App belegt.";
-
 /// Inhalt ersetzen (`None` = leeren). Alles, was hineinkommt, ist fertig angelegt, bevor die Zwischenablage geleert wird;
 /// scheitert etwas davor, bleibt der alte Inhalt stehen. `Ok(None)`: Bedingung nicht erfüllt, nichts angefasst.
 fn replace(text: Option<&str>, transient: bool, only: Only) -> Result<Option<ClipboardToken>, String> {
@@ -455,6 +454,16 @@ pub fn clipboard_sequence() -> u32 {
     unsafe { GetClipboardSequenceNumber() }
 }
 
+/// Pause vor dem zweiten Versuch; `Clipboard::open` hat dann schon 150 ms lang probiert
+const RESTORE_RETRY: Duration = Duration::from_millis(500);
+
+/// Vorherigen Inhalt zurückspielen. Scheitert das endgültig, steht der Grund in `tell.log`, nie der Inhalt.
+fn restore_or_log(backup: &ClipboardContent, ours: ClipboardToken) {
+    if let Err(e) = restore_with_retry(|| WinOs.restore_clipboard(backup, ours), || std::thread::sleep(RESTORE_RETRY)) {
+        super::log(&super::layout().home, &format!("Zwischenablage nicht zurückgespielt: {e}"));
+    }
+}
+
 pub struct WinOs;
 
 impl WinOs {
@@ -559,12 +568,12 @@ impl InsertOs for WinOs {
             .name("tell-clip-restore".into())
             .spawn(move || {
                 std::thread::sleep(delay);
-                let _ = WinOs.restore_clipboard(&bg, ours);
+                restore_or_log(&bg, ours);
             })
             .is_err()
         {
             self.sleep(delay);
-            let _ = self.restore_clipboard(&backup, ours);
+            restore_or_log(&backup, ours);
         }
     }
 }

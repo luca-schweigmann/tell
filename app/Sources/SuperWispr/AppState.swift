@@ -3,6 +3,7 @@ import QuartzCore
 import SwiftUI
 import TellClips
 import TellCore
+import TellMCP
 
 @MainActor
 final class AppState: ObservableObject {
@@ -11,12 +12,12 @@ final class AppState: ObservableObject {
     /// Erster Start auf diesem Mac (oder nach macOS-Update): CoreML übersetzt das Modell einmalig (M1 Pro ca. 38 s)
     @Published var sttFirstPrepare = false
     static let firstPrepareText = "Sprachmodell wird einmalig für deinen Mac vorbereitet (ca. 30 bis 40 s) …"
-    /// Kurzform für enge Fußzeilen (Onboarding neben zwei Knöpfen)
-    static let firstPrepareShort = "Einmalige Vorbereitung, ca. 30 bis 40 s …"
     /// Sprachmodell wird gerade geladen (von der Platte oder aus dem Netz)
     @Published var sttLoading = false { didSet { if sttLoading && !oldValue { sttLoadingSince = Date() } } }
     /// Beginn des laufenden Ladens (Onboarding schätzt damit die Vorbereitung für die Neural Engine)
     var sttLoadingSince: Date?
+    /// Nur die lokale Vorbereitung darf parallel zur Aufnahme laufen.
+    @Published var preparingLocalSpeechModel = false
     /// Eine Aufnahme läuft gerade (Onboarding lässt dann die gewählte Taste aufleuchten)
     @Published var dictating = false
     @Published var hotkeyActive = false
@@ -24,6 +25,8 @@ final class AppState: ObservableObject {
     @Published var tapActive = false
     @Published var accessibility = false
     @Published var statusNote: String?
+    /// Laden fehlgeschlagen, der nächste Versuch ist geplant (`ModelRetry`)
+    @Published var modelRetryPlanned = false
 
     /// Modellordner liegt intern (nil = noch nicht geladen)
     @Published var modelsInternal: Bool?
@@ -128,6 +131,7 @@ final class AppState: ObservableObject {
         onRescueDiscard = { [weak buffer] id in
             if buffer?.discardCard(id: id) == true { onDiscard(id) }
         }
+        onRescueUnsaved = { [weak buffer] in buffer?.keep($0, isPrivate: false, reason: .saveFailed) }
         updateRescue(from: buffer)
     }
 
@@ -155,6 +159,8 @@ final class AppState: ObservableObject {
     var onRescueInsert: (UUID) -> Void = { _ in }
     var onRescueDiscard: (UUID) -> Void = { _ in }
     var onRescueCopy: (UUID) -> Void = { _ in }
+    /// Erkannter Text einer Datei, der nicht gespeichert werden konnte
+    var onRescueUnsaved: (String) -> Void = { _ in }
     /// Verlauf: Eintrag, zu dem die Suche gesprungen ist (kurz hervorgehoben)
     @Published var historyHighlight: Int?
     /// Wörter: gewähltes Segment und Eintrag, zu dem die Suche gesprungen ist (`WordEntry.id` bzw. Snippet-ID)
@@ -214,6 +220,8 @@ final class AppState: ObservableObject {
     var onOpenMain: () -> Void = {}
     /// Offscreen-Renders: feste Beispieldaten statt echter Daten
     var previewHistory: [HistoryItem]?
+    /// Liest die Agent-Freigaben. Tests zählen hier die Lesezugriffe.
+    var loadAgentPrivacy: () -> AgentPrivacy = { AgentPrivacyStore().load() }
     /// Offscreen-Render (D-013): verdiente Einladung mit dieser Minutenzahl zeigen, ohne Einstellungen zu lesen oder zu schreiben
     var previewEarnedInviteMinutes: Int?
     /// Offscreen-Renders: feste Clip-Pakete statt `ClipStore.standard`
@@ -249,7 +257,19 @@ final class AppState: ObservableObject {
     // MARK: Tell 4.0 (Glossar, Politur, Vokabel-Modell, Privatsphäre)
 
     /// Glossar aus `LocalGlossaryStore` (`<home>/data/glossary.json`), die App besitzt die Datei
-    @Published var localGlossary = LocalGlossaryData()
+    @Published var localGlossary = LocalGlossaryData() {
+        didSet { cachedWords = nil }
+    }
+
+    /// Wörterbuch und ⌘K teilen dieselbe Sortierung, auch während der Eingabe.
+    private var cachedWords: [WordEntry]?
+    var wordEntries: [WordEntry] {
+        if let cachedWords { return cachedWords }
+        let entries = WordList.entries(localGlossary)
+        cachedWords = entries
+        return entries
+    }
+
     /// CTC-Modell fürs Vokabel-Boosting liegt auf der Platte / ist geladen
     @Published var ctcModelAvailable = LocalSTT.ctcModelAvailable()
     @Published var ctcLoaded = false

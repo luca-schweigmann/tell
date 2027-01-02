@@ -1,5 +1,7 @@
 import AppKit
 import CoreGraphics
+import os
+import TellCore
 
 /// Bildarbeit eines App-Shots, rein und abseits des Main-Threads. Reihenfolge ist Pflicht: erst verpixeln, dann alles andere
 /// (Texterkennung, Markierungen, Ausschnitte). Rohpixel kommen nie auf die Platte und nie in die Ausgabe.
@@ -92,21 +94,64 @@ enum AppShotFolder {
     static let keep = 20
     static let packetName = "App-Shot-Kontext.md"
 
-    static func create(in root: URL = T3Bridge.capturesDir, date: Date = Date()) -> URL? {
+    private static let privateName = "captures-private"
+    /// Je privatem Ordner. Fehlt der Eintrag, können noch Reste eines Absturzes darin liegen.
+    private enum PrivateRoot { case ready, closed }
+    /// Die Sperre hält auch während des Schreibens und Löschens: Aufräumen und Schreiben überlappen sich nie.
+    private static let privateRoots = OSAllocatedUnfairLock<[String: PrivateRoot]>(initialState: [:])
+
+    static func root(_ policy: AppShotDelivery.ClipboardPolicy, home: URL = SuperWisprHome.url) -> URL {
+        home.appendingPathComponent("data", isDirectory: true)
+            .appendingPathComponent(policy == .privateShot ? privateName : "captures", isDirectory: true)
+    }
+
+    /// Beim Start: nach einem Absturz liefe keine Frist mehr ab. Kam ein neuer App-Shot zuvor, hat er schon aufgeräumt.
+    static func removePrivateLeftovers(home: URL = SuperWisprHome.url) {
+        privateRoots.withLock { clearLeftovers(root(.privateShot, home: home), &$0) }
+    }
+
+    /// Beim Beenden: wartet auf die Datei, die gerade geschrieben wird, und löscht alles. Danach entsteht nichts Privates mehr.
+    static func closePrivate(home: URL = SuperWisprHome.url) {
+        let root = root(.privateShot, home: home)
+        privateRoots.withLock {
+            $0[root.path] = .closed
+            try? FileManager.default.removeItem(at: root)
+        }
+    }
+
+    static func remove(_ folder: URL) {
+        privateRoots.withLock { _ in try? FileManager.default.removeItem(at: folder) }
+    }
+
+    private static func clearLeftovers(_ root: URL, _ roots: inout [String: PrivateRoot]) {
+        guard roots[root.path] == nil else { return }
+        roots[root.path] = .ready
+        try? FileManager.default.removeItem(at: root)
+    }
+
+    static func create(in root: URL, date: Date = Date()) -> URL? {
         let f = DateFormatter()
         f.locale = Locale(identifier: "en_US_POSIX")
         f.dateFormat = "yyyyMMdd-HHmmss"
         let url = root.appendingPathComponent("appshot-\(f.string(from: date))-\(String(format: "%04X", UInt16.random(in: 0...UInt16.max)))", isDirectory: true)
-        do {
-            try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-            try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: root.path)
-        } catch { return nil }
-        T3Bridge.prune(dir: root, keep: keep)
-        return url
+        return privateRoots.withLock { roots in
+            if root.lastPathComponent == privateName {
+                clearLeftovers(root, &roots)
+                guard roots[root.path] != .closed else { return nil }
+            }
+            do {
+                try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+                try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: root.path)
+                BackupExclusion.apply(to: root)
+            } catch { return nil }
+            T3Bridge.prune(dir: root, keep: keep)
+            return url
+        }
     }
 
     static func write(_ file: AppShotRender.File, to dir: URL) -> URL? {
         let url = dir.appendingPathComponent(file.name)
-        return AppShotComposer.writePrivately(file.data, to: url) ? url : nil
+        // Ist der Ordner inzwischen gelöscht, scheitert das Schreiben, statt ihn neu anzulegen.
+        return privateRoots.withLock { _ in AppShotComposer.writePrivately(file.data, to: url) } ? url : nil
     }
 }

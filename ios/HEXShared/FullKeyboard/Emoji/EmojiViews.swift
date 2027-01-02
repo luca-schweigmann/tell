@@ -63,7 +63,7 @@ final class EmojiCell: UICollectionViewCell {
         glyphLayer.contentsScale = max(1, scale)
         accessibilityLabel = name
         // The emoji grid is on iOS's glass, so a pressed emoji takes the system's grey.
-        pressedFill = palette.systemPressedFill
+        pressedFill = palette.keyPressedFill
         contentView.backgroundColor = isHighlighted ? pressedFill : .clear
         setNeedsLayout()
     }
@@ -222,14 +222,15 @@ final class EmojiRowView: UIView, UICollectionViewDataSource, UICollectionViewDe
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        collection.frame = bounds
-        emptyLabel.frame = bounds
+        // A smaller frame immediately validates the flow layout against the new height.
         let size = CGSize(width: cellWidth, height: max(1, bounds.height - 8))
         if layout.itemSize != size {
             layout.itemSize = size
             layout.sectionInset = UIEdgeInsets(top: 4, left: 0, bottom: 4, right: 0)
             layout.invalidateLayout()
         }
+        collection.frame = bounds
+        emptyLabel.frame = bounds
     }
 
     func collectionView(_ collectionView: UICollectionView, numberOfItemsInSection section: Int) -> Int {

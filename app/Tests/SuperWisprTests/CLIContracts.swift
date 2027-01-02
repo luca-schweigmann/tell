@@ -72,10 +72,9 @@ enum CLIContracts {
         let live = Settings(defaults: suite)
         suite.set("ceramic", forKey: "soundTheme")
         let changed = live.reloadFromDefaults()
-        let map = TellSounds.afterPaste(rewrite: true, polishTier: .appleIntelligence) == .rewriteDone
-            && TellSounds.afterPaste(rewrite: false, polishTier: .appleIntelligence) == .polishDone
-            && TellSounds.afterPaste(rewrite: false, polishTier: .fast) == .pasteTick
-            && TellSounds.afterPaste(rewrite: false, polishTier: nil) == .pasteTick
+        let map = TellSounds.afterPaste(polishTier: .appleIntelligence) == .polishDone
+            && TellSounds.afterPaste(polishTier: .fast) == .pasteTick
+            && TellSounds.afterPaste(polishTier: nil) == .pasteTick
         let std = defaults.soundEffects && defaults.soundTheme == .studio
             && get.json?["value"] as? String == "studio" && fx.json?["value"] as? Bool == true
         let cli = set.code == 0 && set.json?["value"] as? String == "timber" && off.code == 0

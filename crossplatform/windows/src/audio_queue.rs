@@ -29,7 +29,7 @@ impl AudioSink for SafeRecorder {
     }
 }
 
-fn front_samples(queue: &VecDeque<u8>, n: usize) -> Vec<i16> {
+pub(crate) fn front_samples(queue: &VecDeque<u8>, n: usize) -> Vec<i16> {
     let mut out = Vec::with_capacity(n / 2);
     let mut it = queue.range(..n);
     while let (Some(&lo), Some(&hi)) = (it.next(), it.next()) {
@@ -62,15 +62,21 @@ pub fn flush_all(queue: &mut VecDeque<u8>, sink: &mut impl AudioSink, tap: Optio
     sink.flush()
 }
 
-/// Abschließend nur den Queue-Rest schreiben, ohne eigenes `sync_data()`: `SafeRecorder::finish` setzt danach den
-/// WAV-Kopf und synchronisiert mit einem einzigen `sync_all()`.
-pub fn drain_all(queue: &mut VecDeque<u8>, sink: &mut impl AudioSink, tap: Option<&Sender<Vec<i16>>>, all: bool) -> Result<(), String> {
-    flush_queue(queue, sink, tap, all)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn front_samples_handles_wrapped_pairs_and_leaves_the_queue_intact() {
+        let mut bytes = VecDeque::with_capacity(8);
+        bytes.extend([0; 8]);
+        bytes.drain(..7);
+        bytes.extend([0x80, 0xff, 0x7f, 0xff, 0xff, 42]);
+        let before = bytes.clone();
+        assert_eq!(front_samples(&bytes, bytes.len()), [i16::MIN, i16::MAX, -1]);
+        assert_eq!(front_samples(&bytes, 2), [i16::MIN]);
+        assert_eq!(bytes, before);
+    }
 
     fn push_samples(queue: &mut VecDeque<u8>, value: i16, count: usize) {
         for _ in 0..count {
@@ -198,11 +204,11 @@ mod tests {
     }
 
     #[test]
-    fn drain_all_writes_the_tail_without_a_second_fsync_before_finish() {
+    fn flush_queue_writes_the_tail_without_a_second_fsync_before_finish() {
         let mut queue = VecDeque::new();
         push_samples(&mut queue, 9, 77);
         let mut sink = FakeSink::default();
-        drain_all(&mut queue, &mut sink, None, true).unwrap();
+        flush_queue(&mut queue, &mut sink, None, true).unwrap();
         assert_eq!(sink.writes, vec![vec![9i16; 77]]);
         assert_eq!(sink.flushed, 0, "SafeRecorder::finish übernimmt die einzige finale Synchronisierung");
         assert!(queue.is_empty());

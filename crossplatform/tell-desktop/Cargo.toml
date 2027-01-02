@@ -1,7 +1,7 @@
 [package]
 name = "tell-desktop"
 # Immer gleich der App-Version in `../windows/Cargo.toml` (`tell-win` bricht sonst beim Bauen ab)
-version = "0.6.0"
+version = "0.7.0"
 edition = "2021"
 description = "OS-neutraler App-Server von Tell für Windows und Linux: RPC, Sitzung, Einfügen, Meetings, Clips, Sync und MCP auf tell-core-rs"
 publish = false

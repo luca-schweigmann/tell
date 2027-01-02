@@ -171,6 +171,8 @@ final class AudioCapture: NSObject, @unchecked Sendable {
     @discardableResult
     func begin(spool: RecordingSpool?, keyDown: UInt64 = mach_absolute_time(), usePreRoll: Bool,
                startEngine: Bool = true) throws -> Int {
+        var buffer: [Int16] = []
+        buffer.reserveCapacity(60 * 16_000)
         lock.lock()
         if recording {
             // Vorgänger steckt noch im Nachlauf: sein Konverter-Filterrest (≈ 15 ms Endkonsonant) gehört ihm, nicht
@@ -183,7 +185,7 @@ final class AudioCapture: NSObject, @unchecked Sendable {
             parked[generation] = samples
         } else { converter?.reset() }                   // kein Filter-Rest der letzten Aufnahme in der neuen
         generation += 1
-        samples = []
+        samples = consume buffer
         blocks = BlockSizes()
         self.spool = spool
         recording = true
@@ -772,12 +774,6 @@ final class AudioCapture: NSObject, @unchecked Sendable {
         return stayWarm ? .rebuild : .stop
     }
 
-    /// Vor dem Ruhezustand stoppen, danach (falls gewünscht) neu bauen.
-    func rebuildAfterWake() {
-        AudioDevices.invalidate()
-        controlQueue.async { [weak self] in try? self?.buildEngine() }
-    }
-
     // MARK: Hilfen
 
     static func ms(from a: UInt64, to b: UInt64) -> Double {
@@ -795,8 +791,6 @@ final class AudioCapture: NSObject, @unchecked Sendable {
     /// Bluetooth-Eingänge nie warm halten (sonst schaltet das Headset auf das schlechte Telefonprofil).
     /// Zählt das Gerät, das wirklich benutzt wird (gewähltes oder Rückfall auf den Systemstandard).
     static func activeInputIsBluetooth() -> Bool { CaptureRoute.current(for: .dictation).device?.bluetooth ?? false }
-
-    static func defaultInputIsBluetooth() -> Bool { AudioDevices.systemDefaultInput()?.bluetooth ?? false }
 }
 
 /// Fester Roh-Ringpuffer: mono Float32 in Hardware-Rate, 1 s. Mehrkanal wird gemittelt. Bei Ratenwechsel neu

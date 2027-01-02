@@ -9,7 +9,7 @@ nonisolated struct DictationLowercaseSettings {
 
     private let defaults: UserDefaults?
 
-    init(defaults: UserDefaults? = UserDefaults(suiteName: KeyboardBridge.appGroup)) {
+    init(defaults: UserDefaults? = TellAppGroup.sharedGroupDefaults) {
         self.defaults = defaults
     }
 
@@ -29,7 +29,7 @@ nonisolated struct DictationPeriodSettings {
 
     private let defaults: UserDefaults?
 
-    init(defaults: UserDefaults? = UserDefaults(suiteName: KeyboardBridge.appGroup)) {
+    init(defaults: UserDefaults? = TellAppGroup.sharedGroupDefaults) {
         self.defaults = defaults
     }
 
@@ -39,96 +39,14 @@ nonisolated struct DictationPeriodSettings {
     }
 }
 
-/// Labs › Hinglish (Hindi in Latin letters), in the shared App Group so in-keyboard
-/// dictation reads it too. Off by default. While it is on, Hindi dictation is written in Latin
-/// letters (`HinglishRomanizer`) and Hindi is called Hinglish in the language menus.
-nonisolated struct HinglishSettings {
-    static let enabledKey = "experiments.hinglish"
-    static let launchArgument = "--experiment-hinglish"
-    /// Hindi's name in the Hex key's language menu and Settings › Dictation language while on.
-    static let languageName = "Hinglish"
-    /// The language it is for: Apple Speech's Hindi, also what the keyboard offers to switch to.
-    static let language = "hi-IN"
-
-    private let defaults: UserDefaults?
-
-    init(defaults: UserDefaults? = UserDefaults(suiteName: KeyboardBridge.appGroup)) {
-        self.defaults = defaults
-    }
-
-    var isEnabled: Bool {
-        get { defaults?.bool(forKey: Self.enabledKey) ?? false }
-        nonmutating set { defaults?.set(newValue, forKey: Self.enabledKey) }
-    }
-
-    /// "Hinglish" for Hindi while the experiment is on; nil for other languages, or while off.
-    func name(for language: String) -> String? {
-        isEnabled && Self.isHindi(language) ? Self.languageName : nil
-    }
-
-    static func isHindi(_ language: String?) -> Bool {
-        guard let language else { return false }
-        return Locale(identifier: language).language.languageCode?.identifier == "hi"
-    }
-
-    /// Simulator scenes pass `--experiment-hinglish` to turn the experiment on.
-    func applyLaunchArguments(_ arguments: [String] = ProcessInfo.processInfo.arguments) {
-        if arguments.contains(Self.launchArgument) {
-            isEnabled = true
-        }
-    }
-}
-
-/// Labs › Greeklish (Greek in Latin letters), in the shared App Group so in-keyboard
-/// dictation reads it too. Off by default. While it is on, Greek dictation is written in Latin
-/// letters (`GreeklishRomanizer`) and Greek is called Greeklish in the language menus.
-nonisolated struct GreeklishSettings {
-    static let enabledKey = "experiments.greeklish"
-    static let launchArgument = "--experiment-greeklish"
-    /// Greek's name in the Hex key's language menu and Settings › Dictation language while on.
-    static let languageName = "Greeklish"
-    /// The language it is for: Apple Speech's Greek, also what the keyboard offers to switch to.
-    static let language = "el-GR"
-
-    private let defaults: UserDefaults?
-
-    init(defaults: UserDefaults? = UserDefaults(suiteName: KeyboardBridge.appGroup)) {
-        self.defaults = defaults
-    }
-
-    var isEnabled: Bool {
-        get { defaults?.bool(forKey: Self.enabledKey) ?? false }
-        nonmutating set { defaults?.set(newValue, forKey: Self.enabledKey) }
-    }
-
-    /// "Greeklish" for Greek while the experiment is on; nil for other languages, or while off.
-    func name(for language: String) -> String? {
-        isEnabled && Self.isGreek(language) ? Self.languageName : nil
-    }
-
-    static func isGreek(_ language: String?) -> Bool {
-        guard let language else { return false }
-        return Locale(identifier: language).language.languageCode?.identifier == "el"
-    }
-
-    /// Simulator scenes pass `--experiment-greeklish` to turn the experiment on.
-    func applyLaunchArguments(_ arguments: [String] = ProcessInfo.processInfo.arguments) {
-        if arguments.contains(Self.launchArgument) {
-            isEnabled = true
-        }
-    }
-}
-
 /// The steps between the speech model and the text Hex inserts, the same wherever Hex
 /// dictates: `DictationController` (the app, the keyboard's warm session and cold start, the
 /// Action Button, Control Center and Siri) and in-keyboard dictation
 /// (`KeyboardLocalDictation`), so a style and Lowercase apply on every path.
 ///
-/// In order: Hinglish (Hindi in Latin letters, while that experiment is on) or Greeklish
-/// (Greek in Latin letters, while that one is on), Word replacements, learned fixes, custom vocabulary, Numbers as
-/// digits and Clean up what I say (`CleanupTagger.cleanIfEnabled`, which guards its own memory
-/// in the keyboard),
-/// `refine` (Clean up with Apple Intelligence, only in the app), translation, the style
+/// In order: Word replacements, learned fixes, custom vocabulary, Numbers as digits and Clean up
+/// what I say (`CleanupTagger.cleanIfEnabled`, which guards its own memory in the keyboard),
+/// translation, the style
 /// (`TranscriptFormatter`, with Format lists' `SpokenLists` and Spoken punctuation's
 /// `SpokenPunctuation` inside it), the spellings again,
 /// Lowercase, then French spacing (`FrenchSpacing`, in every style but Verbatim). The style,
@@ -153,11 +71,6 @@ nonisolated struct DictationPipeline: Sendable {
     /// Settings › Dictation › Numbers as digits (`SpokenNumbers`), before Clean up what I say's
     /// tagger, in every style but Verbatim.
     var numbersAsDigits = false
-    /// Labs › Hinglish: Hindi is written in Latin letters before every other step, so
-    /// learned fixes, vocabulary and the style see the Latin words.
-    var hinglish = false
-    /// Labs › Greeklish: Greek is written in Latin letters there too.
-    var greeklish = false
     /// Settings › Dictation › End with a period; off, no line ends with a full stop.
     var endsWithPeriod = true
     /// „Ähms entfernen“; Polished always does.
@@ -183,8 +96,6 @@ nonisolated struct DictationPipeline: Sendable {
         var formatLists = false
         var spokenPunctuation = false
         var numbersAsDigits = false
-        var hinglish = false
-        var greeklish = false
         var endsWithPeriod = true
         var removesFillers = true
         var tellGlossaryTerms: [String] = []
@@ -209,8 +120,6 @@ nonisolated struct DictationPipeline: Sendable {
             lists: DictationListSettings = DictationListSettings(),
             punctuation: DictationPunctuationSettings = DictationPunctuationSettings(),
             numbers: DictationNumberSettings = DictationNumberSettings(),
-            hinglish: HinglishSettings = HinglishSettings(),
-            greeklish: GreeklishSettings = GreeklishSettings(),
             period: DictationPeriodSettings = DictationPeriodSettings(),
             cleanup: CleanupTaggerSettings = CleanupTaggerSettings(),
             tellGlossary: TellGlossary? = nil,
@@ -231,8 +140,6 @@ nonisolated struct DictationPipeline: Sendable {
                 formatLists: lists.isEnabled,
                 spokenPunctuation: punctuation.isEnabled,
                 numbersAsDigits: numbers.isEnabled,
-                hinglish: hinglish.isEnabled,
-                greeklish: greeklish.isEnabled,
                 endsWithPeriod: period.isEnabled,
                 removesFillers: cleanup.isEnabled,
                 tellGlossaryTerms: custom.isEmpty ? resolvedGlossary.terms : custom,
@@ -253,8 +160,6 @@ nonisolated struct DictationPipeline: Sendable {
         formatLists: Bool = false,
         spokenPunctuation: Bool = false,
         numbersAsDigits: Bool = false,
-        hinglish: Bool = false,
-        greeklish: Bool = false,
         endsWithPeriod: Bool = true,
         removesFillers: Bool = true,
         translationEngine: TranslationEngine? = nil,
@@ -272,8 +177,6 @@ nonisolated struct DictationPipeline: Sendable {
         self.formatLists = formatLists
         self.spokenPunctuation = spokenPunctuation
         self.numbersAsDigits = numbersAsDigits
-        self.hinglish = hinglish
-        self.greeklish = greeklish
         self.endsWithPeriod = endsWithPeriod
         self.removesFillers = removesFillers
         self.translationEngine = translationEngine
@@ -298,8 +201,6 @@ nonisolated struct DictationPipeline: Sendable {
             formatLists: preferences.formatLists,
             spokenPunctuation: preferences.spokenPunctuation,
             numbersAsDigits: preferences.numbersAsDigits,
-            hinglish: preferences.hinglish,
-            greeklish: preferences.greeklish,
             endsWithPeriod: preferences.endsWithPeriod,
             removesFillers: preferences.removesFillers,
             translationEngine: translationEngine,
@@ -313,8 +214,7 @@ nonisolated struct DictationPipeline: Sendable {
 
     /// Each step's text, for Record typing logs.
     struct Stages: Equatable, Sendable {
-        /// What the speech model heard, in Latin letters for Hinglish or Greeklish: what
-        /// learning compares the inserted text with.
+        /// What the speech model heard: what learning compares the inserted text with.
         var heard: String
         /// After Word replacements and learned fixes.
         var fixed: String
@@ -322,8 +222,6 @@ nonisolated struct DictationPipeline: Sendable {
         var spelled: String
         /// After Clean up what I say.
         var tagged: String
-        /// After `refine`.
-        var cleaned: String
         var translated: String?
         /// Why it went in as spoken while Translate what I say was on.
         var translationFailure: TranslationFailure?
@@ -337,28 +235,14 @@ nonisolated struct DictationPipeline: Sendable {
     func run(
         _ spoken: String,
         translationSource: Locale.Language? = nil,
-        livePreview: String? = nil,
-        cleanupOverride: ((String) async -> String?)? = nil,
-        refine: ((String) async -> String)? = nil
+        livePreview: String? = nil
     ) async -> Stages {
         if let profile {
             let text = profile.process(spoken, terms: tellGlossaryTerms, aliases: tellGlossaryAliases)
-            return Stages(heard: spoken, fixed: spoken, spelled: spoken, tagged: text, cleaned: text,
+            return Stages(heard: spoken, fixed: spoken, spelled: spoken, tagged: text,
                           translated: nil, formatted: text)
         }
         let translation = DictationTranslationSettings()
-        let romanizesHindi = hinglish && HinglishSettings.isHindi(language)
-        let romanizesGreek = greeklish && GreeklishSettings.isGreek(language)
-        // Apple translates Hindi from Devanagari and Greek from Greek letters, not the
-        // experiments' Latin: a dictation that may go into another language keeps its script,
-        // romanized only if it goes in as spoken.
-        let translatesLatin = (romanizesHindi && translation.isEnabled
-            && !HinglishSettings.isHindi(translation.targetLanguage))
-            || (romanizesGreek && translation.isEnabled
-                && !GreeklishSettings.isGreek(translation.targetLanguage))
-        let heard = romanizesHindi ? HinglishRomanizer.romanize(spoken)
-            : romanizesGreek ? GreeklishRomanizer.romanize(spoken)
-            : spoken
         // Word replacements never touch a dictation that is translated: while Translate what I
         // say would translate this one they wait, and apply only if it goes in as spoken. A Word
         // replacement wins over a learned fix with the same heard words.
@@ -369,7 +253,7 @@ nonisolated struct DictationPipeline: Sendable {
         let replacedKeys = Set(replacements.map { DictationText.phraseKey($0.heard) })
         let replaced = DictationCorrections.apply(
             replacements,
-            to: translatesLatin ? spoken : heard,
+            to: spoken,
             maxWords: WordReplacementsSettings.maxWords
         )
         let fixed = DictationCorrections.apply(
@@ -398,36 +282,23 @@ nonisolated struct DictationPipeline: Sendable {
             vocabulary: vocabulary + tellGlossaryTerms,
             corrections: corrections
         )
-        let tagged: String
-        if let cleanupOverride,
-           style != .verbatim,
-           !spelled.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-           SpeechLanguagePicker.isEnglish(language),
-           let overridden = await cleanupOverride(spelled) {
-            tagged = overridden
-        } else {
-            tagged = await CleanupTagger.cleanIfEnabled(
-                spelled,
-                style: style,
-                language: language,
-                protectedTerms: protectedTerms,
-                numbers: numbersAsDigits
-            )
-        }
-        let refined = await refine?(tagged) ?? tagged
+        let tagged = await CleanupTagger.cleanIfEnabled(
+            spelled,
+            style: style,
+            language: language,
+            protectedTerms: protectedTerms,
+            numbers: numbersAsDigits
+        )
         let outcome = await DictationTranslator.translate(
-            refined,
+            tagged,
             source: source,
             settings: translation,
             engine: translationEngine
         )
         let translated = outcome.text
-        let romanized = translatesLatin && translated == nil
-            ? (romanizesGreek ? GreeklishRomanizer.romanize(refined) : HinglishRomanizer.romanize(refined))
-            : refined
         let cleaned = mayTranslate && translated == nil
-            ? DictationCorrections.apply(self.replacements, to: romanized, maxWords: WordReplacementsSettings.maxWords)
-            : romanized
+            ? DictationCorrections.apply(self.replacements, to: tagged, maxWords: WordReplacementsSettings.maxWords)
+            : tagged
         // A translation is formatted in the language it is now in.
         let formatLanguage = translated == nil ? language : translation.targetLanguage
         let formattedBase = format(translated ?? cleaned, language: formatLanguage)
@@ -440,11 +311,10 @@ nonisolated struct DictationPipeline: Sendable {
             )
             : formattedBase
         return Stages(
-            heard: heard,
+            heard: spoken,
             fixed: fixed,
             spelled: spelled,
             tagged: tagged,
-            cleaned: cleaned,
             translated: translated,
             translationFailure: outcome.failure,
             formatted: formatted

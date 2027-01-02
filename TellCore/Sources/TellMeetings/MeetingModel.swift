@@ -43,8 +43,6 @@ public struct SpeakerAttribution: Codable, Sendable, Hashable {
     public init(speakerId: String, label: String, status: Status, evidence: String) {
         self.speakerId = speakerId; self.label = label; self.status = status; self.evidence = evidence
     }
-
-    public var needsReview: Bool { status == .candidate || status == .unknown || status == .ownerAssumed }
 }
 
 /// Ein erkannter Abschnitt auf der gemeinsamen, monotonen Meeting-Zeitachse (Sekunden ab Start).
@@ -86,7 +84,7 @@ public struct MeetingNote: Codable, Sendable, Identifiable, Hashable {
     }
 }
 
-/// Zeitachsen-Ereignisse, die die Zuordnung beeinflussen (Routenwechsel, Drift, Lücke) und Lucas „Wichtiger Moment“.
+/// Zeitachsen-Ereignisse, die die Zuordnung beeinflussen (Routenwechsel, Drift, Lücke) und Lucas „Marker“.
 public struct TimelineMarker: Codable, Sendable, Hashable {
     public enum Kind: String, Codable, Sendable {
         case routeChange, driftCorrected, gap, trackStarted, trackStopped
@@ -214,7 +212,7 @@ public struct Meeting: Codable, Sendable, Identifiable {
     private enum CodingKeys: String, CodingKey {
         case schemaVersion, id, title, startedAt, endedAt, resultNotice, profile, consent, owner, attendees
         case calendarEventTitle, calendarEventId, recurringSeriesId, details, segments, notes, markers
-        case videoFileName, videoRetentionDays, videoExpiresAt, doneItems
+        case videoFileName, videoRetentionDays, videoExpiresAt, doneItems, summaryCache
     }
 
     public mutating func markMetadataSaved() {
@@ -259,8 +257,29 @@ public struct Meeting: Codable, Sendable, Identifiable {
             .filter { !$0.isEmpty && seen.insert($0.lowercased()).inserted }
     }
 
-    public var segments: [TranscriptSegment]
-    public var notes: [MeetingNote]
+    public var segments: [TranscriptSegment] { didSet { summaryCache = nil } }
+    public var notes: [MeetingNote] { didSet { if notes != oldValue { summaryCache = nil } } }
+
+    /// Nur im verschlüsselten Journal. Der Datenbank- und Sync-Datensatz enthält keinen Cache.
+    private struct SummaryCache: Codable, Sendable {
+        let revision: String
+        let value: MeetingSummary
+    }
+    private var summaryCache: SummaryCache?
+    private var summaryRevision: String {
+        GranolaBundleExporter.contentRevision(self, summaryMarkdown: "summary-v8")
+    }
+
+    public var cachedSummary: MeetingSummary? {
+        get {
+            guard let summaryCache, summaryCache.revision == summaryRevision else { return nil }
+            return summaryCache.value
+        }
+        set {
+            guard let newValue, newValue.provisional != true else { summaryCache = nil; return }
+            summaryCache = SummaryCache(revision: summaryRevision, value: newValue)
+        }
+    }
     public var markers: [TimelineMarker]
     /// Optionales lokales Meeting-Video (`MeetingVideo.fileName` im Audio-Ordner des Meetings), nur mit `consentVideo`
     public var videoFileName: String?

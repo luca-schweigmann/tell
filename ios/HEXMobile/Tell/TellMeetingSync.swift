@@ -9,9 +9,6 @@ nonisolated enum TellMeetingSync {
     /// The note this iPhone writes into, under the Mac's `meetingID/noteID` convention.
     static func mainNoteID(_ meetingID: String) -> String { "\(meetingID)/main" }
 
-    /// Note IDs before Build 22 (`note-<meetingID>`): the Mac never stored them.
-    static func isLegacyNoteID(_ id: String, meetingID: String) -> Bool { id == "note-\(meetingID)" }
-
     static func lines(_ text: String) -> [String] {
         text.split(separator: "\n", omittingEmptySubsequences: true).map(String.init)
     }

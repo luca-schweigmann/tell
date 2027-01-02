@@ -195,14 +195,11 @@ nonisolated enum AppleSpeechLanguages {
         return (await DictationTranscriber.supportedLocales).isEmpty
     }
 
-    /// Every language either module transcribes, sorted by name (Hindi as Hinglish and Greek as
-    /// Greeklish while those experiments are on). Records the list for the keyboard's language
-    /// switch.
+    /// Every language either module transcribes, sorted by name. Records the list for
+    /// the keyboard's language switch.
     static func options(
         display: Locale = .current,
-        settings: LanguageSettings = LanguageSettings(),
-        hinglish: HinglishSettings = HinglishSettings(),
-        greeklish: GreeklishSettings = GreeklishSettings()
+        settings: LanguageSettings = LanguageSettings()
     ) async -> [SpeechLanguageOption] {
         var identifiers: [String] = []
         var seen = Set<String>()
@@ -218,11 +215,7 @@ nonisolated enum AppleSpeechLanguages {
         }
         return identifiers
             .map {
-                SpeechLanguageOption(
-                    id: $0,
-                    name: hinglish.name(for: $0) ?? greeklish.name(for: $0)
-                        ?? SpeechLanguagePicker.displayName(for: $0, in: display)
-                )
+                SpeechLanguageOption(id: $0, name: SpeechLanguagePicker.displayName(for: $0, in: display))
             }
             .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
@@ -380,12 +373,83 @@ nonisolated enum AppleSpeechAssets {
     }
 }
 
+/// One word Apple Speech heard: what it says, when it was said, and how sure it was (0…1).
+nonisolated struct AppleSpeechWord: Equatable, Sendable {
+    let text: String
+    let start: TimeInterval
+    let end: TimeInterval
+    let confidence: Double
+
+    /// The same word with a punctuation run's characters appended, its end stretched to cover
+    /// them. A run Apple gave no time range for adds its characters and no time.
+    func appending(_ characters: String, endingAt end: TimeInterval?) -> AppleSpeechWord {
+        AppleSpeechWord(
+            text: text + characters,
+            start: start,
+            end: max(self.end, end ?? self.end),
+            confidence: confidence
+        )
+    }
+}
+
+@available(iOS 26.0, *)
+nonisolated extension AppleSpeechWord {
+    /// The words of one Apple Speech result: one per timed run, with the run's raw characters
+    /// (its leading whitespace included) and its audio time range and transcription
+    /// confidence. A run with no letters or numbers, and any run without a usable time range,
+    /// keeps its characters on the word before it; such a run before the first word waits
+    /// for it.
+    static func words(in text: AttributedString) -> [AppleSpeechWord] {
+        var words: [AppleSpeechWord] = []
+        var prefix = ""
+        for run in text.runs {
+            let characters = String(text[run.range].characters)
+            guard !characters.isEmpty else { continue }
+            let hasLetterOrNumber = characters.contains { $0.isLetter || $0.isNumber }
+            if let range = run.audioTimeRange {
+                let start = range.start.seconds
+                let end = range.end.seconds
+                if start.isFinite, end.isFinite, end >= start {
+                    let confidence = min(1, max(0, run.transcriptionConfidence ?? 0.5))
+                    if hasLetterOrNumber {
+                        words.append(
+                            AppleSpeechWord(
+                                text: prefix + characters,
+                                start: max(0, start),
+                                end: max(0, end),
+                                confidence: confidence
+                            )
+                        )
+                        prefix = ""
+                    } else if !words.isEmpty {
+                        words[words.count - 1] = words[words.count - 1].appending(
+                            characters,
+                            endingAt: max(0, end)
+                        )
+                    } else {
+                        prefix += characters
+                    }
+                    continue
+                }
+            }
+            // No time range, or one that can't be placed: keep the characters on the word
+            // before it, or wait for the first one.
+            if !words.isEmpty {
+                words[words.count - 1] = words[words.count - 1].appending(characters, endingAt: nil)
+            } else {
+                prefix += characters
+            }
+        }
+        return words
+    }
+}
+
 /// One final `SpeechTranscriber` result as its text and timed words, so the live single-pass
 /// finalizer runs the same checks as the file pass without carrying `AttributedString` across
 /// actors.
 nonisolated struct AppleSpeechSegment: Sendable {
     let text: String
-    let words: [TwoLanguageTimedWord]
+    let words: [AppleSpeechWord]
 }
 
 /// One dictation's Apple Speech module: `SpeechTranscriber` or `DictationTranscriber`.
@@ -436,7 +500,7 @@ nonisolated enum AppleSpeechModule {
             for try await result in transcriber.results where result.isFinal {
                 segments.append(AppleSpeechSegment(
                     text: String(result.text.characters),
-                    words: AppleSpeechTwoLanguage.words(in: result.text)
+                    words: AppleSpeechWord.words(in: result.text)
                 ))
             }
             return try await Self.finalText(speechSegments: segments, locale: locale, audioURL: audioURL)
@@ -493,7 +557,7 @@ nonisolated enum AppleSpeechModule {
     /// before whispered sentences), and its times cover the word. In other languages a real first
     /// word's time can end just before its sound, so the recording must stay quiet a little longer
     /// before a word counts as made up.
-    static func withoutInvented(_ words: [TwoLanguageTimedWord], locale: Locale, audioURL: URL) -> ArraySlice<TwoLanguageTimedWord> {
+    static func withoutInvented(_ words: [AppleSpeechWord], locale: Locale, audioURL: URL) -> ArraySlice<AppleSpeechWord> {
         let timed = words.map { InventedWords.Word(start: $0.start, end: $0.end, confidence: $0.confidence, text: $0.text) }
         lazy var audio = InventedWords.Audibility(url: audioURL)
         let leading = InventedWords.leading(timed, quietAfter: quietAfterInvented(locale), in: audio)

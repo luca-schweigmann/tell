@@ -43,6 +43,8 @@ struct Replica {
     device: String,
     clock: u64,
     cursor: u64,
+    #[serde(default)]
+    quarantine: BTreeSet<String>,
     last_received: Option<f64>,
     seen: VecDeque<String>,
     #[serde(with = "record_list")]
@@ -296,11 +298,16 @@ impl<'a> Session<'a> {
     pub fn restart(&mut self, key: &Key) -> Result<()> {
         self.state.cursor = 0;
         self.state.last_received = None;
+        self.state.quarantine.clear();
         self.state.seen.clear();
         self.state.outbox.clear();
         self.state.pending = self.state.records.keys().cloned().collect();
         let bytes = Zeroizing::new(serde_json::to_vec(&self.state).map_err(|_| "replica")?);
         durable_write(&Self::path(self.home, key), &key.seal_replica(&bytes)?)
+    }
+
+    pub fn quarantine(&mut self) -> &mut BTreeSet<String> {
+        &mut self.state.quarantine
     }
 
     pub fn rewind(&mut self) -> Result<()> {
@@ -320,6 +327,7 @@ impl<'a> Session<'a> {
                 .retain(|key, _| self.state.pending.contains(key));
             self.state.seen.clear();
             self.state.cursor = 0;
+            self.state.quarantine.clear();
         }
         self.state.cursor
     }

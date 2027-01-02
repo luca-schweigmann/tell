@@ -103,7 +103,7 @@ final class WaveO5TrustTests: XCTestCase {
 
     // MARK: - Learned typing data stays viewable and deletable with learning off
 
-    func testLearnedTypingDataStaysDeletableWithLearningOff() throws {
+    func testLearnedTypingDataStaysDeletableWithLearningOff() async throws {
         let defaults = try makeDefaults()
         let dir = try makeTempDir()
         let settings = TypingJournalSettings(defaults: defaults)
@@ -111,12 +111,13 @@ final class WaveO5TrustTests: XCTestCase {
         let journal = TypingJournal(directory: dir, settings: settings)
         journal.record(.retyped, typed: "teh", final: "the")
         let url = dir.appendingPathComponent(TypingJournal.fileName)
+        TypingJournal.waitForWrites()
         XCTAssertFalse(TypingJournal.load(from: url).corrections.isEmpty)
 
         settings.isEnabled = false
         XCTAssertFalse(TypingJournal.load(from: url).corrections.isEmpty, "turning learning off keeps it visible")
 
-        TypingJournal.delete(in: dir, settings: settings)
+        _ = await TypingJournal.delete(in: dir, settings: settings)
         XCTAssertTrue(TypingJournal.load(from: url).isEmpty, "and it can still be deleted for good")
         XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
     }
@@ -205,6 +206,13 @@ final class WaveO5TrustTests: XCTestCase {
         XCTAssertTrue(picked.hasPrefix(automatic), picked)
         let follows = TellSettingsSheet.languageSummary(dictationLanguage: nil, automaticLanguage: nil, keyboardLanguages: ["de"])
         XCTAssertNotEqual(follows, automatic)
+        // Several languages for the offline model: the overview names all of them, not the one below.
+        let several = LanguageSelection("de,en")
+        let both = TellSettingsSheet.languageSummary(
+            dictationLanguage: "fr-FR", automaticLanguage: nil, keyboardLanguages: [], spokenLanguages: several
+        )
+        XCTAssertEqual(both, several.settingsName)
+        for language in [CohereLanguage.german, .english] { XCTAssertTrue(both.contains(language.displayName), both) }
         XCTAssertEqual(OnboardingStyleChoice.allCases.count, 3)
         XCTAssertEqual(DictationStyle.allCases.count, 4, "Settings offers all four styles")
     }

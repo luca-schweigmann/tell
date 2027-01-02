@@ -25,7 +25,6 @@ nonisolated struct KeyboardParakeetSettings {
     /// The keyboard's memory limit on this iPhone, as the keyboard measured it.
     static let keyboardLimitKey = "experiments.keyboardParakeet.keyboardLimit"
     static let keyboardLimitNotification = "app.usetell.keyboardParakeet.keyboardLimit"
-    static let launchArgument = "--experiment-keyboard-parakeet"
     /// Rotated when the person toggles Parakeet or asks Try again; the keyboard's crash guard
     /// (`KeyboardParakeetLoadGuard`) includes it so a reset grants fresh load attempts.
     static let keyboardResetKey = "experiments.keyboardParakeet.keyboardReset"
@@ -49,13 +48,15 @@ nonisolated struct KeyboardParakeetSettings {
         case noNeuralEngine
         /// It loaded, but not on the Neural Engine. Set aside in that keyboard process.
         case notOnNeuralEngine
-        /// The load threw. Set aside in that keyboard process until Try again (`purgesCompiled`).
+        /// The load threw (set aside in that keyboard process), or a load or transcription ended
+        /// the keyboard twice in a row (`KeyboardParakeetLoadGuard`). Either until Try again
+        /// (`purgesCompiled`).
         case loadFailed
     }
 
     private let defaults: UserDefaults?
 
-    init(defaults: UserDefaults? = UserDefaults(suiteName: KeyboardBridge.appGroup)) {
+    init(defaults: UserDefaults? = TellAppGroup.sharedGroupDefaults) {
         self.defaults = defaults
     }
 
@@ -220,7 +221,7 @@ nonisolated struct KeyboardParakeetSettings {
     /// to `(false, false)` (Apple `SpeechAnalyzer`). Cached V2/Ultra files on disk never override this.
     @discardableResult
     static func normalizeRouteBIfNeeded(
-        defaults: UserDefaults? = UserDefaults(suiteName: KeyboardBridge.appGroup),
+        defaults: UserDefaults? = TellAppGroup.sharedGroupDefaults,
         physicalMemory: UInt64 = ProcessInfo.processInfo.physicalMemory
     ) -> Bool {
         guard let defaults else { return false }
@@ -239,7 +240,7 @@ nonisolated struct KeyboardParakeetSettings {
 
     /// Single shared Route B (`D-021`) effective enablement used by Settings UI, App, and Keyboard Extension.
     static func isPreciseDenglischEnabled(
-        defaults: UserDefaults? = UserDefaults(suiteName: KeyboardBridge.appGroup),
+        defaults: UserDefaults? = TellAppGroup.sharedGroupDefaults,
         physicalMemory: UInt64 = ProcessInfo.processInfo.physicalMemory
     ) -> Bool {
         guard MultilingualParakeetSettings.fits(physicalMemory: physicalMemory) else { return false }
@@ -250,18 +251,11 @@ nonisolated struct KeyboardParakeetSettings {
     /// Writes the unified Route B ("Präzise · Denglisch") toggle cleanly into both App Group keys.
     static func setPreciseDenglisch(
         _ enabled: Bool,
-        defaults: UserDefaults? = UserDefaults(suiteName: KeyboardBridge.appGroup)
+        defaults: UserDefaults? = TellAppGroup.sharedGroupDefaults
     ) {
         MultilingualParakeetSettings(defaults: defaults).isEnabled = enabled
         KeyboardParakeetSettings(defaults: defaults).isEnabled = enabled
         defaults?.set(true, forKey: routeBMigratedKey)
-    }
-
-    /// Simulator scenes pass `--experiment-keyboard-parakeet` to turn the experiment on.
-    func applyLaunchArguments(_ arguments: [String] = ProcessInfo.processInfo.arguments) {
-        if arguments.contains(Self.launchArgument) {
-            isEnabled = true
-        }
     }
 }
 
@@ -277,7 +271,7 @@ nonisolated struct KeyboardParakeetNotice {
     static let maximumShowings = 3
     private let defaults: UserDefaults?
 
-    init(defaults: UserDefaults? = UserDefaults(suiteName: KeyboardBridge.appGroup)) {
+    init(defaults: UserDefaults? = TellAppGroup.sharedGroupDefaults) {
         self.defaults = defaults
     }
 

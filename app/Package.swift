@@ -16,14 +16,17 @@ let package = Package(
     targets: [
         // Cohere Transcribe 2.0 Nano auf Metal, vendored (MIT, Resources/Licenses/CohereMetal-LICENSE.txt) aus
         // github.com/bradleyfarquharson/cohere-metal, Commit 03ee5b8c0597c8bd414875944ddacbac96985d58 (nur das
-        // Bibliotheks-Target ohne die Bench-/Kalibrier-Dateien Probe, Engine+Calibrate und Audio). Änderungen:
+        // Bibliotheks-Target ohne die Bench-/Kalibrier-Dateien Probe, Engine+Calibrate und Audio, ohne die Beam-Suche und
+        // ohne den ultrakompakten Modus). Änderungen:
         // Kernel-Quellen über `KernelSource` statt `Bundle.module`, macOS-15-Guard in `NeuralEncoder`,
-        // zwei Fehlertexte sagen „ANE“ (Design-Lint).
+        // zwei Fehlertexte sagen „ANE“ (Design-Lint), Tokenmaske für erlaubte Schriften (`allowedScripts`, `TOKEN_MASK`)
+        // nach der Regel aus TellCore.
         // Die Metal-4-Kernel laufen ab macOS 26 (`GPU.init` prüft), das Paket baut weiter für macOS 14.
         .target(
             name: "CohereMetal",
+            dependencies: [.product(name: "TellCore", package: "TellCore")],
             path: "Sources/CohereMetal",
-            resources: [.copy("Kernels.metal"), .copy("Alignment.metal"), .copy("Compact.metal")],
+            resources: [.copy("Kernels.metal"), .copy("Alignment.metal")],
             swiftSettings: [.swiftLanguageMode(.v5)]
         ),
         .executableTarget(

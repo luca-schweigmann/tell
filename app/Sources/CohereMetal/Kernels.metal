@@ -571,6 +571,9 @@ constant bool SKIP_INV [[function_constant(6)]];
 constant bool SKIP_INV_ = is_function_constant_defined(SKIP_INV) ? SKIP_INV : false;
 constant int G_CONST [[function_constant(7)]];
 constant int G_CONST_ = is_function_constant_defined(G_CONST) ? G_CONST : 0;
+// EPI_ARGMAX only: skip the tokens whose byte in `blocked` is 1 (Detokenizer.blockedTokens).
+constant bool TOKEN_MASK [[function_constant(9)]];
+constant bool TOKEN_MASK_ = is_function_constant_defined(TOKEN_MASK) ? TOKEN_MASK : false;
 
 struct GemvParams {
     int N, K;
@@ -598,7 +601,8 @@ inline float lane_sum(float v)
 template <int GV_ROWS, int NV, int LANES = 32>
 inline void gemv_store(thread float (&acc)[GV_ROWS][NV], thread float (&acc2)[GV_ROWS][NV], thread float (&ss)[NV],
                        device void *out, constant GemvParams &p, int M, int row0, uint lane, uint slane,
-                       uint sg, uint nsg, uint tg, threadgroup ArgmaxPair *tgArg, float invPre = -1.0f)
+                       uint sg, uint nsg, uint tg, threadgroup ArgmaxPair *tgArg, device const uchar *blocked,
+                       float invPre = -1.0f)
 {
     if (EPI == EPI_ARGMAX) {
         const float inv = SKIP_INV_ ? 1.0f : ((invPre >= 0.0f) ? invPre : (NORM_ ? rsqrt(lane_sum<LANES>(ss[0]) / p.K + p.eps) : 1.0f));
@@ -607,7 +611,7 @@ inline void gemv_store(thread float (&acc)[GV_ROWS][NV], thread float (&acc2)[GV
         for (int r = 0; r < GV_ROWS; ++r) {
             const float a = lane_sum<LANES>(acc[r][0]) * inv;
             const int n = row0 + r;
-            if (slane == 0 && n < p.N) {
+            if (slane == 0 && n < p.N && !(TOKEN_MASK_ && blocked[n])) {
                 if (a > best || (a == best && n < bestIdx)) { best = a; bestIdx = n; }
             }
         }
@@ -662,6 +666,7 @@ kernel void gemv_q8(device const char *W [[buffer(0)]],
                     constant GemvParams &p [[buffer(4)]],
                     device const DecState *st [[buffer(5)]],
                     device const float *normW [[buffer(6)]],
+                    device const uchar *blocked [[buffer(7), function_constant(TOKEN_MASK_)]],
                     uint tg [[threadgroup_position_in_grid]],
                     uint lane [[thread_index_in_simdgroup]],
                     uint sg [[simdgroup_index_in_threadgroup]],
@@ -761,7 +766,7 @@ kernel void gemv_q8(device const char *W [[buffer(0)]],
             }
         }
     }
-    gemv_store<GV_ROWS, NV>(acc, acc2, ss, out, p, M, row0, lane, lane, sg, nsg, tg, tgArg);
+    gemv_store<GV_ROWS, NV>(acc, acc2, ss, out, p, M, row0, lane, lane, sg, nsg, tg, tgArg, blocked);
 }
 
 inline float q4_dot(uint4 w, thread const float4 *xv)
@@ -867,6 +872,7 @@ kernel void gemv_q4(device const uint4 *W [[buffer(0)]],
                     constant GemvParams &p [[buffer(4)]],
                     device const DecState *st [[buffer(5)]],
                     device const float *normW [[buffer(6)]],
+                    device const uchar *blocked [[buffer(7), function_constant(TOKEN_MASK_)]],
                     threadgroup float *tgBuf [[threadgroup(0)]],
                     uint tg [[threadgroup_position_in_grid]],
                     uint lane [[thread_index_in_simdgroup]],
@@ -949,7 +955,7 @@ kernel void gemv_q4(device const uint4 *W [[buffer(0)]],
             for (int r = 0; r < GV_ROWS; ++r) { acc[r][0] = a[r]; acc2[r][0] = a2[r]; }
             ss[0] = ss0;
         }
-        gemv_store<GV_ROWS, NV, LANES>(acc, acc2, ss, out, p, M, row0, lane, slane, sg, nsg, tg, tgArg, invPre);
+        gemv_store<GV_ROWS, NV, LANES>(acc, acc2, ss, out, p, M, row0, lane, slane, sg, nsg, tg, tgArg, blocked, invPre);
     } else {
         for (int g = slane; g < G; g += LANES) {
             float4 nw[8];
@@ -995,48 +1001,48 @@ kernel void gemv_q4(device const uint4 *W [[buffer(0)]],
                 }
             }
         }
-        gemv_store<GV_ROWS, NV, LANES>(acc, acc2, ss, out, p, M, row0, lane, slane, sg, nsg, tg, tgArg);
+        gemv_store<GV_ROWS, NV, LANES>(acc, acc2, ss, out, p, M, row0, lane, slane, sg, nsg, tg, tgArg, blocked);
     }
 }
 
 template [[host_name("gemv_q8_r1")]] kernel void gemv_q8<1, 1>(device const char *, device const void *,
-    device const float *, device void *, constant GemvParams &, device const DecState *, device const float *, uint, uint, uint, uint);
+    device const float *, device void *, constant GemvParams &, device const DecState *, device const float *, device const uchar *, uint, uint, uint, uint);
 template [[host_name("gemv_q8_r2")]] kernel void gemv_q8<2, 1>(device const char *, device const void *,
-    device const float *, device void *, constant GemvParams &, device const DecState *, device const float *, uint, uint, uint, uint);
+    device const float *, device void *, constant GemvParams &, device const DecState *, device const float *, device const uchar *, uint, uint, uint, uint);
 template [[host_name("gemv_q8_r4")]] kernel void gemv_q8<4, 1>(device const char *, device const void *,
-    device const float *, device void *, constant GemvParams &, device const DecState *, device const float *, uint, uint, uint, uint);
+    device const float *, device void *, constant GemvParams &, device const DecState *, device const float *, device const uchar *, uint, uint, uint, uint);
 template [[host_name("gemv_q8_r8")]] kernel void gemv_q8<8, 1>(device const char *, device const void *,
-    device const float *, device void *, constant GemvParams &, device const DecState *, device const float *, uint, uint, uint, uint);
+    device const float *, device void *, constant GemvParams &, device const DecState *, device const float *, device const uchar *, uint, uint, uint, uint);
 template [[host_name("gemv_q8_r1_rows")]] kernel void gemv_q8<1, 8>(device const char *, device const void *,
-    device const float *, device void *, constant GemvParams &, device const DecState *, device const float *, uint, uint, uint, uint);
+    device const float *, device void *, constant GemvParams &, device const DecState *, device const float *, device const uchar *, uint, uint, uint, uint);
 template [[host_name("gemv_q4_r1")]] kernel void gemv_q4<1, 1, 32>(device const uint4 *, device const void *,
-    device const half2 *, device void *, constant GemvParams &, device const DecState *, device const float *, threadgroup float *, uint, uint, uint, uint);
+    device const half2 *, device void *, constant GemvParams &, device const DecState *, device const float *, device const uchar *, threadgroup float *, uint, uint, uint, uint);
 template [[host_name("gemv_q4_r2")]] kernel void gemv_q4<2, 1, 32>(device const uint4 *, device const void *,
-    device const half2 *, device void *, constant GemvParams &, device const DecState *, device const float *, threadgroup float *, uint, uint, uint, uint);
+    device const half2 *, device void *, constant GemvParams &, device const DecState *, device const float *, device const uchar *, threadgroup float *, uint, uint, uint, uint);
 template [[host_name("gemv_q4_r4")]] kernel void gemv_q4<4, 1, 32>(device const uint4 *, device const void *,
-    device const half2 *, device void *, constant GemvParams &, device const DecState *, device const float *, threadgroup float *, uint, uint, uint, uint);
+    device const half2 *, device void *, constant GemvParams &, device const DecState *, device const float *, device const uchar *, threadgroup float *, uint, uint, uint, uint);
 template [[host_name("gemv_q4_r8")]] kernel void gemv_q4<8, 1, 32>(device const uint4 *, device const void *,
-    device const half2 *, device void *, constant GemvParams &, device const DecState *, device const float *, threadgroup float *, uint, uint, uint, uint);
+    device const half2 *, device void *, constant GemvParams &, device const DecState *, device const float *, device const uchar *, threadgroup float *, uint, uint, uint, uint);
 template [[host_name("gemv_q4_l16_r1")]] kernel void gemv_q4<1, 1, 16>(device const uint4 *, device const void *,
-    device const half2 *, device void *, constant GemvParams &, device const DecState *, device const float *, threadgroup float *, uint, uint, uint, uint);
+    device const half2 *, device void *, constant GemvParams &, device const DecState *, device const float *, device const uchar *, threadgroup float *, uint, uint, uint, uint);
 template [[host_name("gemv_q4_l16_r2")]] kernel void gemv_q4<2, 1, 16>(device const uint4 *, device const void *,
-    device const half2 *, device void *, constant GemvParams &, device const DecState *, device const float *, threadgroup float *, uint, uint, uint, uint);
+    device const half2 *, device void *, constant GemvParams &, device const DecState *, device const float *, device const uchar *, threadgroup float *, uint, uint, uint, uint);
 template [[host_name("gemv_q4_l16_r4")]] kernel void gemv_q4<4, 1, 16>(device const uint4 *, device const void *,
-    device const half2 *, device void *, constant GemvParams &, device const DecState *, device const float *, threadgroup float *, uint, uint, uint, uint);
+    device const half2 *, device void *, constant GemvParams &, device const DecState *, device const float *, device const uchar *, threadgroup float *, uint, uint, uint, uint);
 template [[host_name("gemv_q4_l8_r1")]] kernel void gemv_q4<1, 1, 8>(device const uint4 *, device const void *,
-    device const half2 *, device void *, constant GemvParams &, device const DecState *, device const float *, threadgroup float *, uint, uint, uint, uint);
+    device const half2 *, device void *, constant GemvParams &, device const DecState *, device const float *, device const uchar *, threadgroup float *, uint, uint, uint, uint);
 template [[host_name("gemv_q4_l8_r2")]] kernel void gemv_q4<2, 1, 8>(device const uint4 *, device const void *,
-    device const half2 *, device void *, constant GemvParams &, device const DecState *, device const float *, threadgroup float *, uint, uint, uint, uint);
+    device const half2 *, device void *, constant GemvParams &, device const DecState *, device const float *, device const uchar *, threadgroup float *, uint, uint, uint, uint);
 template [[host_name("gemv_q4_l8_r4")]] kernel void gemv_q4<4, 1, 8>(device const uint4 *, device const void *,
-    device const half2 *, device void *, constant GemvParams &, device const DecState *, device const float *, threadgroup float *, uint, uint, uint, uint);
+    device const half2 *, device void *, constant GemvParams &, device const DecState *, device const float *, device const uchar *, threadgroup float *, uint, uint, uint, uint);
 template [[host_name("gemv_q4_r1_rows")]] kernel void gemv_q4<1, 8, 32>(device const uint4 *, device const void *,
-    device const half2 *, device void *, constant GemvParams &, device const DecState *, device const float *, threadgroup float *, uint, uint, uint, uint);
+    device const half2 *, device void *, constant GemvParams &, device const DecState *, device const float *, device const uchar *, threadgroup float *, uint, uint, uint, uint);
 template [[host_name("gemv_q4_r2_rows")]] kernel void gemv_q4<2, 8, 32>(device const uint4 *, device const void *,
-    device const half2 *, device void *, constant GemvParams &, device const DecState *, device const float *, threadgroup float *, uint, uint, uint, uint);
+    device const half2 *, device void *, constant GemvParams &, device const DecState *, device const float *, device const uchar *, threadgroup float *, uint, uint, uint, uint);
 template [[host_name("gemv_q4_l16_r1_rows")]] kernel void gemv_q4<1, 8, 16>(device const uint4 *, device const void *,
-    device const half2 *, device void *, constant GemvParams &, device const DecState *, device const float *, threadgroup float *, uint, uint, uint, uint);
+    device const half2 *, device void *, constant GemvParams &, device const DecState *, device const float *, device const uchar *, threadgroup float *, uint, uint, uint, uint);
 template [[host_name("gemv_q4_l8_r1_rows")]] kernel void gemv_q4<1, 8, 8>(device const uint4 *, device const void *,
-    device const half2 *, device void *, constant GemvParams &, device const DecState *, device const float *, threadgroup float *, uint, uint, uint, uint);
+    device const half2 *, device void *, constant GemvParams &, device const DecState *, device const float *, device const uchar *, threadgroup float *, uint, uint, uint, uint);
 
 // 4-bit quantisation of fp16 rows in groups of 32 (layout as gemv_q4 reads it), with each group's scale and offset from
 // its range. Run once at load; one thread per group.
@@ -2029,98 +2035,4 @@ kernel void dec_next(device const ArgmaxPair *pairs [[buffer(0)]],
     }
     ((device float4 *)x)[tid] = float4(((device const half4 *)(E + next * 1024))[tid]);
     if (tid == 0) st->pos = pos + 1;
-}
-
-// Research opt-in (--beam): exact argmax + top-2 margin from float[vocab] logits.
-// Only updates minMargin (margins[0]) when the winning token is a word token (isWord[i1] != 0),
-// skipping punctuation-only uncertainty (which accounted for 59% of triggers on dev!).
-kernel void dec_next_margin(device const float *logits [[buffer(0)]],
-                            device int *tokens [[buffer(1)]],
-                            device DecState *st [[buffer(2)]],
-                            constant int &vocab [[buffer(3)]],
-                            device const half *E [[buffer(4)]],
-                            device float *x [[buffer(5)]],
-                            device DispatchIndirectArgs *indirectArgs [[buffer(6)]],
-                            constant int &numIndirect [[buffer(7)]],
-                            device float *margins [[buffer(8)]],
-                            device const uchar *isWord [[buffer(9)]],
-                            uint tid [[thread_position_in_threadgroup]],
-                            uint lane [[thread_index_in_simdgroup]],
-                            uint sg [[simdgroup_index_in_threadgroup]])
-{
-    if (st->done) return;
-    threadgroup float bv1[8], bv2[8];
-    threadgroup int bi1[8];
-    threadgroup int next, finished = 0;
-    const int pos = st->pos;
-    float b1 = -INFINITY, b2 = -INFINITY;
-    int i1 = 0x7FFFFFFF;
-    for (int i = int(tid); i < vocab; i += 256) {
-        const float v = logits[i];
-        if (v > b1 || (v == b1 && i < i1)) {
-            b2 = b1; b1 = v; i1 = i;
-        } else if (v > b2) {
-            b2 = v;
-        }
-    }
-    _Pragma("unroll")
-    for (int off = 16; off > 0; off >>= 1) {
-        const float ob1 = simd_shuffle_down(b1, off);
-        const float ob2 = simd_shuffle_down(b2, off);
-        const int oi1 = simd_shuffle_down(i1, off);
-        if (ob1 > b1 || (ob1 == b1 && oi1 < i1)) {
-            b2 = max(b1, ob2); b1 = ob1; i1 = oi1;
-        } else {
-            b2 = max(b2, ob1);
-        }
-    }
-    if (lane == 0) { bv1[sg] = b1; bv2[sg] = b2; bi1[sg] = i1; }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg == 0) {
-        b1 = lane < 8 ? bv1[lane] : -INFINITY;
-        b2 = lane < 8 ? bv2[lane] : -INFINITY;
-        i1 = lane < 8 ? bi1[lane] : 0x7FFFFFFF;
-        _Pragma("unroll")
-        for (int off = 4; off > 0; off >>= 1) {
-            const float ob1 = simd_shuffle_down(b1, off);
-            const float ob2 = simd_shuffle_down(b2, off);
-            const int oi1 = simd_shuffle_down(i1, off);
-            if (ob1 > b1 || (ob1 == b1 && oi1 < i1)) {
-                b2 = max(b1, ob2); b1 = ob1; i1 = oi1;
-            } else {
-                b2 = max(b2, ob1);
-            }
-        }
-        if (lane == 0) {
-            tokens[pos + 1] = i1;
-            const float m = b1 - b2;
-            margins[pos + 1] = m;
-            if (isWord[i1] != 0 && m < margins[0]) margins[0] = m;
-            next = i1;
-            finished = i1 == st->eos || pos + 2 >= st->maxLen;
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (finished) {
-        if (tid == 0) st->done = 1;
-        if (int(tid) < numIndirect) indirectArgs[tid] = { 0, 0, 0 };
-        return;
-    }
-    ((device float4 *)x)[tid] = float4(((device const half4 *)(E + next * 1024))[tid]);
-    if (tid == 0) st->pos = pos + 1;
-}
-
-// Research opt-in (--beam): copy `nPos` positions of KV cache across all L=4 layers x 4 kv_heads (16 slices).
-kernel void copy_kv_beam(device const half4 *srcK [[buffer(0)]],
-                         device const half4 *srcV [[buffer(1)]],
-                         device half4 *dstK [[buffer(2)]],
-                         device half4 *dstV [[buffer(3)]],
-                         constant int &maxLen [[buffer(4)]],
-                         uint2 tg [[threadgroup_position_in_grid]],
-                         uint lane [[thread_index_in_simdgroup]])
-{
-    const int pos = tg.x, slice = tg.y;
-    const int off = (slice * maxLen + pos) * 32 + lane;
-    dstK[off] = srcK[off];
-    dstV[off] = srcV[off];
 }

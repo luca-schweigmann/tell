@@ -1147,6 +1147,14 @@ mod tests {
         (got, Box::new(move |b: &[i16]| s.lock().unwrap().extend_from_slice(b)))
     }
 
+    fn wait_for_first_block(got: &Mutex<Vec<i16>>) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while got.lock().unwrap().is_empty() {
+            assert!(Instant::now() < deadline, "kein Audioblock innerhalb von 5 s");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     #[test]
     fn microphone_is_probed_once_not_on_every_press() {
         let settings = Arc::new(Mutex::new(MicSettings { key: "auto".into(), pre_roll_ms: 0 }));
@@ -1155,7 +1163,7 @@ mod tests {
         for _ in 0..3 {
             let (got, on_block) = sink();
             let (stop, pre) = mic.start(on_block).unwrap();
-            std::thread::sleep(Duration::from_millis(150));
+            wait_for_first_block(&got);
             stop().unwrap();
             assert_eq!(pre, 0, "ohne Vorpuffer kein Vorlauf");
             assert!(!got.lock().unwrap().is_empty());
@@ -1235,7 +1243,7 @@ mod tests {
         mic.prime();
         let (got, on_block) = sink();
         let (stop, _) = mic.start(on_block).unwrap();
-        std::thread::sleep(Duration::from_millis(150));
+        wait_for_first_block(&got);
         stop().unwrap();
         assert!(mic.is_open(), "bleibt warm auf Gerät A");
         assert!(got.lock().unwrap().iter().all(|s| *s == 257));
@@ -1245,7 +1253,7 @@ mod tests {
         *default.lock().unwrap() = "usb-b".into();
         let (got, on_block) = sink();
         let (stop, pre) = mic.start(on_block).unwrap();
-        std::thread::sleep(Duration::from_millis(150));
+        wait_for_first_block(&got);
         stop().unwrap();
         assert_eq!(mic.probes(), 2, "Geräteänderung: neu geprüft");
         assert_eq!(pre, 0, "kein Vorpuffer vom alten Gerät");

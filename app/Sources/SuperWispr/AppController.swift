@@ -52,7 +52,6 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         var element: AXUIElement?
         var terms: [String]
         var rawMode: Bool
-        var rewrite: Bool
         var boostTerms: [String]
         /// „Direkt an T3“: Text geht als Nachricht an einen T3-Chat statt an den Cursor
         var t3 = false
@@ -71,7 +70,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         var captureGeneration: Int?
         /// Schnelle Feldprüfung (AXSecureTextField/Secure Input) nach dem Aufnahmestart. Bis ihr Ergebnis feststeht,
         /// liegt das Audio nur im RAM; ein geschütztes Feld bekommt nie einen SSD-Spool.
-        var fieldCheckTask: Task<Bool, Never>?
+        var fieldCheckTask: Task<FieldSafety, Never>?
         /// Token für „Diktat nicht ins Meeting“ (nil = aus)
         var dictationExclusionToken: Int?
         /// Beim Start privat (Inkognito oder ausgeschlossene App vorne): gilt bis zum Speichern, auch für App-Shots
@@ -79,8 +78,6 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         var deviceOnly = false
         /// Beim Start war eine ausgeschlossene App vorne (Passwort-Manager): kein Bild, kein Bildschirm-/Feldtext
         var excludedStart = false
-        /// Voice-Edit: beim Lesen gebundenes Ziel (App/PID, Feld, Auswahlbereich, Ausgangstext)
-        var voiceEditTarget: VoiceEditTarget?
         /// Spool konnte nicht angelegt werden: Aufnahme läuft im RAM weiter, Abschluss versucht Rettungs-Spool
         var spoolFailed = false
     }
@@ -320,10 +317,15 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             DispatchQueue.main.async { MainActor.assumeIsolated { self?.applyPreRoll() } }
         }
         applyPreRoll()
+        // Inkognito hält das Nachholen an. Danach geht es weiter, sonst warteten die Aufnahmen still bis zum Verfall.
+        incognitoObservation = settings.$incognitoMode.dropFirst().sink { [weak self] on in
+            guard !on else { return }
+            DispatchQueue.main.async { MainActor.assumeIsolated { self?.schedulePendingCatchup() } }
+        }
         let cleanup = Task.detached(priority: .utility) {
+            AppShotFolder.removePrivateLeftovers()
             _ = RecordingStore.recoverOrphans()
             _ = RecordingStore.recoverOrphans(in: DeviceHistory.directory)
-            RecordingStore.prune()
         }
         Task { @MainActor [weak self] in
             await cleanup.value
@@ -331,8 +333,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         MacProfiles.shared.start = { [weak self] id in
             guard let self else { return }
-            if !recordingActive { beginRecording(hotkey: id) }
-            else if session?.hotkeyID == id { finishRecording(sendEnter: false) }
+            if !recordingActive {
+                beginRecording(hotkey: id)
+                if recordingActive { monitor.adoptRecording() }   // Esc und Enter gelten wie bei der Diktier-Taste
+            } else if session?.hotkeyID == id {
+                monitor.forceIdle()
+                finishRecording(sendEnter: false)
+            }
         }
         MacProfiles.shared.reload()
         repaste.register { [weak self] in MainActor.assumeIsolated { self?.repasteLast() } }
@@ -395,7 +402,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // Onboarding verlangt nur Mikrofon + Bedienungshilfen (aktiver Tap); Bildschirmaufnahme erst beim ersten App-Shot
         let allGranted = PermissionsModel.allGranted(mic: AVCaptureDevice.authorizationStatus(for: .audio) == .authorized,
                                                      accessibility: AXIsProcessTrusted())
-        if !settings.onboardingShown || !allGranted || !state.hotkeyActive {
+        if OnboardingStep.opensAtLaunch(shown: settings.onboardingShown, allGranted: allGranted,
+                                        hotkeyActive: state.hotkeyActive, openStep: settings.onboardingOpenStep) {
             settings.onboardingShown = true
             showPermissionsWindow()
         } else if !loginLaunch {
@@ -483,7 +491,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard !spooled, !samples.isEmpty else { return samples }
         let dir = state.deviceSync.deviceOnly ? DeviceHistory.directory : RecordingStore.dir
         await Task.detached(priority: .userInitiated) {
-            guard let made = RecordingStore.newSpool(in: dir) else { return }
+            guard let made = try? DeviceHistory.spool(in: dir) else { return }
             made.append(samples)
             _ = made.finish()
         }.value
@@ -521,6 +529,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var quitAsked = false
 
     func applicationWillTerminate(_ notification: Notification) {
+        permissions.preserveOpenStepForTermination()
         if micTestTask != nil { stopMicTest() }
         if recordingActive {   // letzte defensive Sicherung, falls das Beenden nicht über `applicationShouldTerminate` lief
             if let token = session?.dictationExclusionToken { state.meetings.endDictationExclusion(token: token) }
@@ -531,12 +540,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 spool = nil
             } else if !samples.isEmpty {
                 let dir = state.deviceSync.deviceOnly ? DeviceHistory.directory : RecordingStore.dir
-                if let made = RecordingStore.newSpool(in: dir) {
+                if let made = try? DeviceHistory.spool(in: dir) {
                     made.append(samples)
                     _ = made.finish()
                 }
             }
         }
+        AppShotFolder.closePrivate()
         state.meetings.saveBeforeExit()   // letzte synchrone Sicherung: Notizen, Text und wartende Journal-Writes
         capture.stopEngine()
         TellSounds.shared.stop()
@@ -635,7 +645,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func menuNeedsUpdate(_ menu: NSMenu) {
         guard menu === statusMenu else { return }
         refreshMic()
-        refreshRecordings()
+        recordingRefresh?.cancel()
+        state.recordings = RecordingStore.menuList(DeviceHistory.recordings)
         populateStatusMenu(menu, state: state)
     }
 
@@ -828,10 +839,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func setupMeetings() {
         let m = state.meetings
         m.transcribe = { pcm in
-            let o = try await LocalSTT.shared.transcribe(samples: LocalSTT.floats(pcm), timestamps: true)
-            let g = LocalGlossaryStore.shared.load()
-            return LocalPostprocess.process(o.text, terms: g.terms, aliases: g.aliases)
+            try await LocalSTT.shared.transcribeMeeting(pcm, glossary: LocalGlossaryStore.shared.load())
         }
+        m.recognitionLoading = { [weak self] in self?.state.preparingLocalSpeechModel == true }
         m.recognitionReady = { [weak self] in
             guard let self, self.state.sttReady else { return false }
             self.warmOnIntent()
@@ -1068,8 +1078,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
         switch a {
-        case .start: if !recordingActive { beginRecording() }
-        case .startT3: if !recordingActive { beginRecording(t3: true) }
+        case .start, .startT3:
+            if !recordingActive { beginRecording(t3: a == .startT3) }
+            monitor.settle(started: recordingActive)   // jeder frühe Abbruch gibt die Tasten wieder frei
         case .t3CycleThread: cycleT3Thread()
         case .t3ToggleScreenshot: t3Run?.shots.toggleShots()
         case .t3Delete: t3Run?.shots.delete()
@@ -1173,6 +1184,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 refuseStart("Zu wenig Speicherplatz: Aufnahme nicht gestartet", log: "Platte fast voll, Aufnahme nicht gestartet")
                 return
             }
+            guard !state.deviceSync.deviceOnly
+                    || (try? RecordingStore.ensureDir(DeviceHistory.directory, requireBackupExclusion: true)) != nil else {
+                refuseStart("Backup-Schutz fehlt: Aufnahme nicht gestartet", log: "Geräteordner ohne Backup-Ausschluss, Aufnahme nicht gestartet")
+                return
+            }
         }
         var exclusionToken: Int?
         if settings.leaveDictationOutOfMeetings {
@@ -1192,6 +1208,25 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // 1) Pille sofort (Mikro läuft schon, die ersten Silben gehen nie verloren); Feldprüfung und Kontext laufen parallel
         sessionCounter += 1
         let id = sessionCounter
+        // Der kalte Mikrofonstart überlappt die Vorbereitung von Profil, Kontext und Pille.
+        capture.startEngineAsync { [weak self] error in
+            guard let error else { return }
+            let message = error.localizedDescription
+            Task { @MainActor [weak self] in
+                guard let self, self.recordingActive, let cur = self.session, cur.id == id else { return }
+                if let token = cur.dictationExclusionToken { self.state.meetings.endDictationExclusion(token: token) }
+                _ = self.capture.finishForRecovery(generation: cur.captureGeneration)
+                self.stopLimitWatch()
+                self.stopWatchdog()
+                self.session = nil
+                self.recordingActive = false
+                self.updateIcon()
+                self.hud.show(.message("Mikrofon nicht verfügbar"), hideAfter: 2)
+                self.monitor.forceIdle()
+                self.afterCapture()
+                NSLog("SuperWispr: Mikrofonstart fehlgeschlagen (%@)", message)
+            }
+        }
         if !t3 { permissions.beginTestField(id) }
         var s = makeSession(ctx: base, element: nil, t3: t3)
         if !t3 {
@@ -1208,8 +1243,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         s.deviceOnly = state.deviceSync.deviceOnly
         // Die Bundle-ID aus `FrontApp` zählt schon oben als Ausschluss (Passwort-Manager).
         s.excludedStart = excludedStart
-        let fieldCheck: Task<Bool, Never>? = expectSpool ? Task.detached(priority: .userInitiated) {
-            await ContextCapture.secureNow(pid: front?.pid, bundleID: front?.bundleID)
+        let fieldCheck: Task<FieldSafety, Never>? = expectSpool ? Task.detached(priority: .userInitiated) {
+            await ContextCapture.fieldSafetyNow(pid: front?.pid, bundleID: front?.bundleID)
         } : nil
         s.fieldCheckTask = fieldCheck
         let appShotBlocked = s.excludedStart
@@ -1218,7 +1253,6 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         TellSounds.shared.play(.recordStart, settings: settings)
         startWatchdog()
         hud.resetLevels()
-        hud.model.badge = badge(for: s)
         if t3 {
             let last = UserDefaults.standard.string(forKey: T3Bridge.lastThreadKey)
             let opts = AppShotSession.Options(excluded: settings.excludedApps, wholeDisplay: settings.t3ShotScope == .display,
@@ -1251,10 +1285,15 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let task = Task.detached(priority: .userInitiated) { () -> (DictationContext, AXRef?) in
             var (ctx, ref) = deep ? await ContextCapture.captureWithElement(app: front) : (base, nil)
             if ctx.bundleID == nil { ctx.bundleID = base.bundleID }
-            if !deep {
-                ctx.secure = await ContextCapture.secureNow(pid: front?.pid, bundleID: front?.bundleID)
-            } else if !ctx.secure, await ContextCapture.secureNow(pid: front?.pid, bundleID: front?.bundleID) {
-                ctx = DictationContext(bundleID: ctx.bundleID); ctx.secure = true; ref = nil
+            var safety = ctx.fieldSafety
+            if let fieldCheck { safety = safety.combined(with: await fieldCheck.value) }
+            if safety != .sensitive, deep || fieldCheck == nil {
+                safety = safety.combined(with: await ContextCapture.fieldSafetyNow(pid: front?.pid, bundleID: front?.bundleID))
+            }
+            if safety != .safe {
+                ctx = DictationContext(bundleID: ctx.bundleID)
+                ctx.fieldSafety = safety
+                ref = nil
             }
             return (ctx, ref)
         }
@@ -1272,7 +1311,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                                       },
                                       readRange: { cap.snapshotSamples(in: $0, generation: gen) },
                                       sampleCount: { cap.sampleCount(generation: gen) })
-            stream.enabled = LocalSTT.allowsStreaming(rewrite: s.rewrite, boostTerms: s.boostTerms, engine: settings.asrEngine)
+            stream.enabled = LocalSTT.allowsStreaming(boostTerms: s.boostTerms, engine: settings.asrEngine)
             stream.start()
             s.stream = stream
         }
@@ -1293,44 +1332,23 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         refreshStatusIfStale()
         session = s
-        // Kalter AUHAL-Start läuft nach dem ersten HUD-Frame im Hintergrund (Main-Thread blockiert nie).
-        capture.startEngineAsync { [weak self] error in
-            guard let error else { return }
-            let message = error.localizedDescription
-            Task { @MainActor [weak self] in
-                guard let self, self.recordingActive, let cur = self.session, cur.id == id else { return }
-                if let token = cur.dictationExclusionToken { self.state.meetings.endDictationExclusion(token: token) }
-                _ = self.capture.finishForRecovery(generation: cur.captureGeneration)
-                self.stopLimitWatch()
-                self.stopWatchdog()
-                self.session = nil
-                self.recordingActive = false
-                self.updateIcon()
-                self.hud.show(.message("Mikrofon nicht verfügbar"), hideAfter: 2)
-                self.monitor.forceIdle()
-                self.afterCapture()
-                NSLog("SuperWispr: Mikrofonstart fehlgeschlagen (%@)", message)
-            }
-        }
         if let fieldCheck {
             let deviceDir = state.deviceSync.deviceOnly ? DeviceHistory.directory : RecordingStore.dir
             Task { @MainActor [weak self] in
-                let secure = await fieldCheck.value
+                let safety = await fieldCheck.value
                 guard let self, let cur = self.session, cur.id == id, self.recordingActive else { return }
-                if secure {
-                    // Passwortfeld/Feld nicht sicher: sofort als geschützt markieren, nichts auf die SSD schreiben.
-                    self.session?.ctx.secure = true
+                self.session?.ctx.fieldSafety = cur.ctx.fieldSafety.combined(with: safety)
+                if safety == .sensitive {
                     cur.stream?.stop()
                     cur.speculation?.cancel()
                     if let gen = cur.captureGeneration, let old = self.capture.detachSpool(generation: gen) {
                         old.discard()
                         self.spool = nil
                     }
-                    if let now = self.session { self.hud.model.badge = self.badge(for: now) }
                     return
                 }
                 guard self.spool == nil, !(self.session?.ctx.secure ?? true), let gen = cur.captureGeneration else { return }
-                guard let made = RecordingStore.newSpool(in: deviceDir) else {
+                guard let made = try? DeviceHistory.spool(in: deviceDir) else {
                     // Spool nicht anlegbar: Aufnahme läuft im RAM weiter, Abschluss versucht einen Rettungs-Spool;
                     // Text geht später in jedem Fall über Pipeline/Rescue-Puffer verlorenfrei weiter.
                     if self.session?.id == id { self.session?.spoolFailed = true }
@@ -1347,9 +1365,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         Task { [weak self] in
             let r = await task.value
             guard let self, let cur = self.session, cur.id == id, !cur.ctxApplied else { return }
-            let next = self.applyContext(r, to: cur)
-            self.session = next
-            self.hud.model.badge = self.badge(for: next)
+            self.session = self.applyContext(r, to: cur)
         }
     }
 
@@ -1357,7 +1373,6 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func resolveProfile(_ s: inout Session) {
         s.profile = DictationProfile.resolve(s.candidates, override: s.overrideID, domain: s.ctx.domain, bundleID: s.app)
         guard let profile = s.profile else { return }
-        s.rewrite = false
         if !profile.vocabularySet.isEmpty {
             s.boostTerms = !s.ctx.secure && LocalSTT.ctcModelAvailable() ? profile.vocabularySet : []
         }
@@ -1376,21 +1391,15 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         n.fieldCheckTask = s.fieldCheckTask
         n.privateStart = s.privateStart; n.deviceOnly = s.deviceOnly; n.excludedStart = s.excludedStart
         n.spoolFailed = s.spoolFailed
-        n.voiceEditTarget = s.voiceEditTarget
         // Passwortfeld beim Start bleibt Passwortfeld, auch wenn der spätere Kontext-Lesevorgang es nicht mehr sieht
         if s.ctx.secure { n.ctx.secure = true }
-        if n.rewrite, let element = r.1?.element {
-            n.voiceEditTarget = VoiceEditTarget.capture(element: element, app: n.app, selectedText: r.0.selectedText ?? "")
-        }
         if n.ctx.secure, !s.ctx.secure, recordingActive, let gen = s.captureGeneration,
            let old = capture.detachSpool(generation: gen) {
             old.discard()
             spool = nil
         }
         n.speculation?.boostTerms = n.boostTerms   // Parakeet braucht beim Loslassen dieselben Begriffe
-        // Umschreiben braucht das ganze Audio; Parakeet-Boosting ebenfalls, Cohere streamt trotz aktivem Glossar weiter
-        // (Glossar/Begriffe werden am Ende in der Pipeline auf den ganzen Text angewendet).
-        n.stream?.enabled = LocalSTT.allowsStreaming(rewrite: n.rewrite, boostTerms: n.boostTerms, engine: settings.asrEngine)
+        n.stream?.enabled = LocalSTT.allowsStreaming(boostTerms: n.boostTerms, engine: settings.asrEngine)
         if !n.boostTerms.isEmpty, settings.asrEngine == .parakeet || state.parakeetReady {
             let t = n.boostTerms
             Task { await LocalSTT.shared.prepareBoost(terms: t); self.state.ctcLoaded = await LocalSTT.shared.ctcLoaded }
@@ -1398,31 +1407,18 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return n
     }
 
-    private func badge(for s: Session) -> ContextBadge {
-        if s.t3 { return .none }
-        return s.rewrite ? .selection : (ModeTable.isTerminal(s.app) ? .raw : (s.ctx.hasContext ? .context : .none))
-    }
-
-    /// `t3`: Nachricht an T3 (Modus wie in T3 Code, immer Roh-Politur, nie Umschreiben der Auswahl).
+    /// `t3`: Nachricht an T3 (Modus wie in T3 Code, immer Roh-Politur).
     /// Bildschirm-Begriffe der vorderen App gelten trotzdem (Snapping auf das, worüber Luca spricht).
-    private func makeSession(ctx: DictationContext, element: AXUIElement?, allowRewrite: Bool = true, t3: Bool = false) -> Session {
+    private func makeSession(ctx: DictationContext, element: AXUIElement?, t3: Bool = false) -> Session {
         let app = ctx.bundleID
         let rawMode = ModeTable.isTerminal(app)
         let mode = t3 ? ModeTable.mode(for: "com.t3tools.t3code", domain: nil) : ModeTable.mode(for: app, domain: ctx.domain)
-        // Umschreiben nur mit Apple Intelligence, sonst ersetzt das Diktat die Auswahl wie jede Eingabe
-        let canRewrite = settings.polishEngine != .fastOnly && AppleIntelligence.isAvailable
-        let rewrite = Self.wantsVoiceEdit(ctx: ctx, t3: t3, allowRewrite: allowRewrite, rawMode: rawMode, canRewrite: canRewrite)
         let terms = ctx.secure ? [] : ContextText.terms(from: ctx)
         // ohne CTC-Modell auf der Platte bringt Boosting nichts, würde aber das Streaming langer Diktate abschalten
         let boostTerms = settings.vocabularyBoost && !ctx.secure && LocalSTT.ctcModelAvailable() ? glossaryTerms + terms : []
         return Session(mode: mode, app: app, ctx: ctx, element: element, terms: terms,
-                       rawMode: t3 || rawMode || !localModelPolish, rewrite: rewrite,
+                       rawMode: t3 || rawMode || !localModelPolish,
                        boostTerms: boostTerms, t3: t3)
-    }
-
-    /// Rein, testbar: Voice-Edit (Auswahl umschreiben) nur bei editierbarer Auswahl, nie bei T3, Terminal, Passwortfeld.
-    nonisolated static func wantsVoiceEdit(ctx: DictationContext, t3: Bool, allowRewrite: Bool, rawMode: Bool, canRewrite: Bool) -> Bool {
-        !t3 && allowRewrite && ctx.canVoiceEdit && !rawMode && !ctx.secure && canRewrite
     }
 
     /// Nicht-Roh-Politur (Stufe 0 mit Selbstkorrektur-Regel, Apple Intelligence nur für ungelöste Selbstkorrekturen):
@@ -1527,6 +1523,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         sleepObservers.append(nc.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
+                self.state.meetings.checkpointBeforeSleep()
                 if self.recordingActive { self.monitor.forceIdle(); self.finishRecording(sendEnter: false) }  // nichts verlieren
                 // stoppt sofort ohne Aufnahme; sonst nach dem Nachlauf über `afterCapture()` (Ruhezustand gilt schon)
                 self.setIdle(.system, true)
@@ -1550,6 +1547,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             MainActor.assumeIsolated {
                 AudioDevices.invalidate()
                 self?.setIdle(.system, false)
+                if let meetings = self?.state.meetings, meetings.isRecording { meetings.checkTracks() }
                 self?.refreshStatus()
                 self?.state.deviceSync.syncAfterWake()
             }
@@ -1614,13 +1612,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     nonisolated static func saveAbortedRecording(_ samples: [Int16], spool: RecordingSpool?, privateStart: Bool,
-                                                secure: Bool, pendingCheck: Task<Bool, Never>?, in directory: URL) async -> URL? {
+                                                secure: Bool, pendingCheck: Task<FieldSafety, Never>?, in directory: URL) async -> URL? {
         guard shouldCreateDictationSpool(privateStart: privateStart, secure: secure),
               Double(samples.count) / 16_000 > RecordingStore.keepAbortedAbove else {
             spool?.discard()
             return nil
         }
-        if let pendingCheck, await pendingCheck.value {
+        if let pendingCheck, await pendingCheck.value == .sensitive {
             spool?.discard()
             return nil
         }
@@ -1630,7 +1628,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// Der Live-Spool verwirft einen einzelnen Block über seinem RAM-Limit vollständig.
     nonisolated private static func saveBufferedAudio(_ samples: [Int16], in directory: URL) -> RecordingSpool.Finalized {
-        guard let spool = RecordingStore.newSpool(in: directory) else {
+        guard let spool = try? DeviceHistory.spool(in: directory) else {
             return RecordingSpool.Finalized(url: nil, lostSamples: samples.count)
         }
         samples.withUnsafeBufferPointer { buffer in
@@ -1690,8 +1688,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return Task.detached(priority: .userInitiated) {
                 let (samples, _) = await stop.value
                 if let check = pendingFieldCheck {
-                    let secure = await check.value
-                    guard !secure else { return RecordingSpool.Finalized(url: nil, lostSamples: 0) }
+                    guard await check.value != .sensitive else { return RecordingSpool.Finalized(url: nil, lostSamples: 0) }
                 }
                 let start = DictationTimings.now
                 defer { timings.finish(.wav_ms, since: start) }
@@ -1703,7 +1700,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let protectedRecording = Task { [sp, deviceOnly = s.deviceOnly] in
             let finalized = await finalizing?.value
             let url = finalized?.url ?? sp?.partURL.deletingPathExtension()
-            return protectRecordingIfNeeded(url, deviceOnly: deviceOnly || state.deviceSync.deviceOnly)
+            return Self.protectRecordingIfNeeded(url, deviceOnly: deviceOnly || state.deviceSync.deviceOnly)
         }
         stopLimitWatch()
         stopWatchdog()
@@ -1728,7 +1725,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let arrowOrigin = hud.arrowOrigin
             hud.show(note.map { .working($0) } ?? .processing(mode: s.mode))
             // Experiment: nur ein einzelnes, normales Diktat in eine erlaubte App. Wartet auf nichts, hält nichts auf.
-            if settings.arrowShot, settings.pasteEnabled, note == nil, !s.rewrite, !s.followsPending, !s.ctx.secure, !s.excludedStart,
+            if settings.arrowShot, settings.pasteEnabled, note == nil, !s.followsPending, !s.ctx.secure, !s.excludedStart,
                !settings.isExcluded(appAtKeyUp), Date().timeIntervalSince(recordingStarted) > 0.5,
                let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier {
                 ArrowShot.shared.fire(from: arrowOrigin, pid: pid)
@@ -1740,17 +1737,15 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             defer { finishPendingDictation(ticket) }
             let (samples, tailMs) = await stop.value
             if let check = s.fieldCheckTask {
-                let secure = await check.value
-                if secure { s.ctx.secure = true }
+                s.ctx.fieldSafety = s.ctx.fieldSafety.combined(with: await check.value)
             }
             afterCapture()
             // sehr kurzer Druck: Kontext (Auswahl, Passwortfeld) abwarten (meist längst da); bei Timeout secure prüfen
             if !s.ctxApplied, let t = s.ctxTask {
                 if case .done(let r) = await LocalSTT.withBudget(ms: 400, { await t.value }) {
                     s = applyContext(r, to: s)
-                    if s.id == sessionCounter { hud.model.badge = badge(for: s) }
-                } else if ContextCapture.secureNow() {
-                    s.ctx.secure = true
+                } else {
+                    s.ctx.contextTimedOut(current: ContextCapture.fieldSafetyNow())
                 }
             }
             guard samples.count > 16_000 / 10 else {   // < 100 ms Audio
@@ -1825,11 +1820,14 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var recordingStarted = Date()
 
     /// Verschiebt eine abgeschlossene WAV in den geschützten Gerätespeicher, falls „Nur auf diesem Gerät“ aktiv wurde.
-    private func protectRecordingIfNeeded(_ recording: URL?, deviceOnly: Bool) -> URL? {
+    nonisolated static func protectRecordingIfNeeded(_ recording: URL?, deviceOnly: Bool) -> URL? {
         guard deviceOnly, let rec = recording, !DeviceHistory.protected(rec) else { return recording }
         let fm = FileManager.default
         guard fm.fileExists(atPath: rec.path) else { return recording }
-        try? fm.createDirectory(at: DeviceHistory.directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        do { try RecordingStore.ensureDir(DeviceHistory.directory, requireBackupExclusion: true) } catch {
+            NSLog("SuperWispr: Geräteordner ohne Backup-Ausschluss, Aufnahme bleibt am bisherigen Ort")
+            return recording
+        }
         var dest = DeviceHistory.directory.appendingPathComponent(rec.lastPathComponent)
         if fm.fileExists(atPath: dest.path) {
             let stem = rec.deletingPathExtension().lastPathComponent
@@ -1884,11 +1882,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         var s = s
         s.deviceOnly = s.deviceOnly || state.deviceSync.deviceOnly || DeviceHistory.protected(recording)
         let req = DictationRequest(mode: s.mode, app: s.app, ctx: s.ctx, terms: s.terms, rawMode: s.rawMode,
-                                   rewrite: s.rewrite, boostTerms: s.boostTerms, sendEnter: sendEnter, recording: recording,
+                                   boostTerms: s.boostTerms, sendEnter: sendEnter, recording: recording,
                                    expressiveVoice: s.profile?.formatting != false && settings.expressiveVoice && !ModeTable.isTerminal(s.app),
                                    incognito: privateAtStart(s), clock: clock, timings: s.timings, appAtKeyUp: appAtKeyUp,
-                                   keepRecording: keepRecording, voiceEditTarget: s.voiceEditTarget,
-                                   requiresVoiceEditTarget: s.rewrite)
+                                   keepRecording: keepRecording)
         var pipeline = pipeline
         if s.deviceOnly {
             pipeline.history = DeviceHistory.history
@@ -1903,7 +1900,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 guard let self, let app = FrontApp.current()?.bundleID,
                       !settings.incognitoMode, settings.protectionListsReadable,
                       !settings.isExcluded(app), !settings.isExcluded(req.app), !settings.isExcluded(req.appAtKeyUp),
-                      !ContextCapture.secureNow() else { return false }
+                      ContextCapture.fieldSafetyNow() == .safe else { return false }
                 let deviceOnly = locked || state.deviceSync.deviceOnly || AgentPrivacyStore().load().deviceOnly
                 guard profile.delivery.permitted(privateContext: false, deviceOnly: deviceOnly) else { return false }
                 switch profile.delivery {
@@ -1931,13 +1928,14 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         pipeline.stillCurrent = current
         pipeline.onStatus = { [weak self] text in if current() { self?.hud.show(.working(text)) } }
-        let prose = s.mode != .code && !s.t3 && !s.rewrite && !ModeTable.isTerminal(s.app)
+        let prose = s.mode != .code && !s.t3 && !ModeTable.isTerminal(s.app)
         let out = await LocalPostprocess.$backtrackEnabled.withValue(prose) {
             await pipeline.run(samples: samples, req, recognized: streamed.map { ($0.text, $0.tailMs) },
                                speculated: spec?.hit?.output)
         }
         var resolvedReq = req
         resolvedReq.recording = await Self.resolvedRecording(req.recording, pipeline: pipeline)
+        out.finishRecording(resolvedReq.recording)
         s.deviceOnly = s.deviceOnly || DeviceHistory.protected(resolvedReq.recording)
         lastANEUse = Date()
         Task { [weak self] in await self?.refreshASRStatus() }
@@ -1971,6 +1969,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let enter: @MainActor () -> Void = { Paster.sendReturn() }
         var p = DictationPipeline(local: ready ? local : nil, paste: { await delivery.paste($0) }, sendReturn: enter)
         delivery.wire(&p, rescues: rescueBuffer)
+        p.languages = profile.map { LanguageSelection($0.language) } ?? settings.languages
         p.history = DictationHistory.shared
         let g = LocalGlossaryStore.shared.load()
         p.glossary = (g.terms, g.aliases)
@@ -1992,7 +1991,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         p.store = store
         p.frontApp = { NSWorkspace.shared.frontmostApplication?.bundleIdentifier }
-        p.secureNow = { ContextCapture.secureNow() }
+        p.fieldSafetyNow = { ContextCapture.fieldSafetyNow() }
         p.onStatus = { [weak self] text in self?.hud.show(.working(text)) }
         p.waitForLocal = { [weak self] timeout in
             await self?.kickLocalSTTLoad()
@@ -2020,7 +2019,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // bis eingefügt (nicht bis die Erfolgsanzeige steht), ab echtem Loslassen
         let ms = clock.map { $0.ms(.inserted) ?? $0.elapsedMs } ?? Int((Date().timeIntervalSince(keyUp) * 1000).rounded())
         // Private Rettung bleibt ausschließlich im zeitlich begrenzten Puffer, nie in lastPasted.
-        if current, !out.text.isEmpty, out.kind != .rewriteUnavailable, out.privacy == nil { lastPasted = out.text }
+        if current, !out.text.isEmpty, out.privacy == nil { lastPasted = out.text }
         if current, case .pasted = out.kind {
             rescueBuffer.didDeliver(isPrivate: out.privacy != nil)
             state.lastLatencyMs = ms
@@ -2031,7 +2030,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if let own = Bundle.main.bundleIdentifier, out.insertedApp == own, !out.appSwitched, !out.sent {
                 permissions.confirmTestField(s.id, inserted: out.text, latency: ms)
             }
-            TellSounds.shared.play(TellSounds.afterPaste(rewrite: req.rewrite, polishTier: out.polishTier), settings: settings)
+            TellSounds.shared.play(TellSounds.afterPaste(polishTier: out.polishTier), settings: settings)
         }
         state.lastPolishTier = out.polishTier
         state.lastGuardFallbackReason = out.guardFallbackReason
@@ -2039,7 +2038,6 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         switch out.kind {
         case .rescued(let reason):
             showRescued(reason, current: current)
-            if let r = req.recording, out.privacy == nil { RecordingStore.markDone(r) }   // Text steht im Verlauf und im Puffer
             return
         case .snippetSaved(let trigger, let id):
             if let r = req.recording { RecordingStore.markDone(r) }
@@ -2055,10 +2053,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         default: break
         }
-        if case .routed = out.kind, let recording = req.recording { RecordingStore.markDone(recording) }
         if case .sttFailed = out.kind, s.profile == nil, !state.sttReady, out.privacy == nil, out.recordingKept, let rec = req.recording {
             pendingWhileLoading.enqueue(url: rec, app: req.app, mode: req.mode.rawValue)
-            if current { hud.show(.message("Sprachmodell lädt noch. Aufnahme gesichert, wird automatisch nachgeholt."), hideAfter: 4) }
+            if current { hud.show(.message("Modell lädt noch. Aufnahme gesichert."), hideAfter: 4) }
         } else if !current {
             // Der neue Aufnahmezustand bleibt sichtbar. Speicherung und Abschluss unten laufen weiter.
         } else if let msg = out.hudMessage {
@@ -2069,16 +2066,6 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         } else {
             hud.show(out.sent ? .sent(ms: ms) : .done(ms: ms), hideAfter: HUDController.successHold)
         }
-        // D-007: nach dem Voice-Edit bleibt der neue Text markiert, damit „noch kürzer“ direkt weiterarbeitet
-        if current, req.rewrite, out.kind == .pasted(.pasted), !out.sent, !out.text.isEmpty {
-            let text = out.text, app = out.insertedApp ?? req.app
-            let generation = sessionCounter
-            Task { @MainActor [weak self] in
-                try? await Task.sleep(for: .milliseconds(80))
-                guard self?.sessionCounter == generation else { return }
-                TextReplacer.selectJustInserted(text, app: app, proof: out.insertionProof)
-            }
-        }
         // Webhooks: nur gespeicherte, nicht private Diktate; ohne `webhooks.json` ist das ein Dateitest (WebhookService)
         if !s.deviceOnly, !state.deviceSync.deviceOnly, !settings.incognitoMode, out.privacy == nil, let id = out.id {
             if s.profile == nil { WebhookService.shared.emitDictation(id: id) }
@@ -2087,12 +2074,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard case .pasted(let result) = out.kind else { return }
         var trace = LatencyLog.Trace(
             audio_s: LatencyLog.Trace.round1(audioSeconds), after_keyup_ms: ms, stt_ms: Int(out.sttMs.rounded()),
-            polish_ms: out.polishMs.map { Int($0.rounded()) }, mode: req.rewrite ? "rewrite" : req.mode.rawValue,
+            polish_ms: out.polishMs.map { Int($0.rounded()) }, mode: req.mode.rawValue,
             raw: req.rawMode, context: req.ctx.hasContext, stt: out.recognitionEngine ?? "unknown",
             streaming: streamed != nil, stream_chunks: streamed?.chunks ?? 0,
             stream_tail_ms: streamed.map { Int($0.tailMs.rounded()) },
             mic: nil, context_terms: req.terms.count, snapped: out.snapped,
-            form: req.rewrite ? nil : out.form.rawValue, form_changed: out.formOriginal != nil, snippet: out.snippetHits.count,
+            form: out.form.rawValue, form_changed: out.formOriginal != nil, snippet: out.snippetHits.count,
             mic_fault: lastMicFault)
         if let clock { trace.apply(clock) }
         trace.spec_hit = spec.map { $0.hit != nil }
@@ -2103,12 +2090,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if out.privacy == nil, let line = s.timings.line(trace, engine: out.recognitionEngine, appShot: false) {
             LatencyLog.write(line + "\n")
         }
-        guard out.privacy == nil else { RecordingStore.prune(); return }   // privat: Aufnahme schon gelöscht, nie lernen
-        if result == .pasted, let r = req.recording { RecordingStore.markDone(r) }
-        if !s.deviceOnly, current, result == .pasted, !req.rewrite, !out.sent, !req.ctx.secure, settings.autoLearn {
+        guard out.canMarkRecordingDone else { return }
+        if !s.deviceOnly, current, result == .pasted, !out.sent, !req.ctx.secure, settings.autoLearn {
             startAutoLearn(id: out.id, pasted: out.text, s: s, appSwitched: out.appSwitched)
         }
-        RecordingStore.prune()
     }
 
     // MARK: Audio-Wahrheit
@@ -2181,14 +2166,18 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func insertRescued(_ item: RescueBuffer.Item) {
         guard !rescueInProgress else { return }
-        if ContextCapture.secureNow() { hud.show(.message("Passwortfeld, nicht eingefügt"), hideAfter: 2); return }
         rescueInProgress = true
         let wasActive = NSApp.isActive
         if wasActive { NSApp.hide(nil) }
         Task {
             defer { rescueInProgress = false }
             if wasActive { try? await Task.sleep(for: .milliseconds(250)) }
-            guard rescueBuffer.item(id: item.id) != nil, !ContextCapture.secureNow() else { return }
+            guard rescueBuffer.item(id: item.id) != nil else { return }
+            switch ContextCapture.fieldSafetyNow() {
+            case .safe: break
+            case .sensitive: hud.show(.message("Passwortfeld. Nicht eingefügt."), hideAfter: 2); return
+            case .unreadable: hud.show(.message("Feld nicht lesbar. Nicht eingefügt."), hideAfter: 2); return
+            }
             let r = await delivery.paste(item.text, isPrivate: item.isPrivate)
             guard rescueBuffer.item(id: item.id) != nil else { return }
             switch r {
@@ -2319,7 +2308,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // `.chat`: Ein App-Shot ist eine Chat-Nachricht (T3 steht in der Modus-Tabelle als `.code`, was „Energie & Dehnung“
         // abschalten würde). Am Text ändert der Modus im Roh-Modus sonst nichts.
         let protectedShot = s.deviceOnly || state.deviceSync.deviceOnly || DeviceHistory.protected(recording)
-        let req = DictationRequest(mode: .chat, app: s.app, ctx: pctx, terms: s.terms, rawMode: true, rewrite: false,
+        let req = DictationRequest(mode: .chat, app: s.app, ctx: pctx, terms: s.terms, rawMode: true,
                                    boostTerms: s.boostTerms, sendEnter: false, recording: recording,
                                    expressiveVoice: settings.expressiveVoice,
                                    incognito: privateAtStart(s), clock: clock, timings: s.timings)
@@ -2352,7 +2341,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let words = box.words
             let pkg = AppShotMessage.package(text: text, words: words, items: items, only: only, result: result, detail: richContext)
             box.package = pkg
-            let files = AppShotDelivery.write(result) { [only] names, notes in
+            let files = AppShotDelivery.write(result, policy: policy) { [only] names, notes in
                 guard pkg.hasDocument else { return nil }
                 var items = items
                 for i in items.indices { items[i].fileNames = names[items[i].number] ?? [] }
@@ -2399,6 +2388,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if let fm = box.package?.message, !fm.isEmpty { lastPasted = fm }
             else if !out.text.isEmpty { lastPasted = out.text }
         }
+        out.finishRecording(finalRecording)
         let count = box.package?.imageCount ?? 0
         switch out.kind {
         case .pasted(.pasted):
@@ -2433,7 +2423,6 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             } else {
                 showIfCurrent(.sentT3(target: target.shortTitle, withScreenshot: count > 0, inComposer: delivery == .composer), hideAfter: DS.t3SentHold)
             }
-            if let r = finalRecording { RecordingStore.markDone(r) }
         case .pasted(.clipboardOnly):
             if box.composer == .openedClipboardOnly {
                 UserDefaults.standard.set(target.id, forKey: T3Bridge.lastThreadKey)
@@ -2446,10 +2435,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case .rescued(let reason):
             showRescued(reason, current: current())
         case .nothingRecognized:
-            showIfCurrent(.message(out.hudMessage ?? "Nichts erkannt"), hideAfter: 2.5)
+            showIfCurrent(.message(out.hudMessage ?? "Nichts gehört"), hideAfter: 2.5)
         default:
             // Passwortfeld/Secure Input: Text liegt nur im flüchtigen Rettungs-Puffer, Bilder werden nie geschrieben
-            showIfCurrent(.message(out.hudMessage ?? (out.recordingKept ? "Aufnahme gesichert, im Menü erneut umwandeln" : "Nicht eingefügt")), hideAfter: 4)
+            showIfCurrent(.message(out.hudMessage ?? (out.recordingKept ? "Nicht verstanden. Aufnahme gesichert." : "Nicht eingefügt")), hideAfter: 4)
         }
         if case .pasted = out.kind {
             rescueBuffer.didDeliver(isPrivate: out.privacy != nil)
@@ -2467,15 +2456,24 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 LatencyLog.write(line + "\n")
             }
         }
-        RecordingStore.prune()
         refreshRecordings()
     }
 
     // MARK: Gesicherte Aufnahmen
 
+    private var recordingRefresh: Task<Void, Never>?
+
     private func refreshRecordings() {
-        RecordingStore.prune(in: DeviceHistory.directory)
-        state.recordings = RecordingStore.menuList(DeviceHistory.recordings)
+        recordingRefresh?.cancel()
+        recordingRefresh = Task { [weak self] in
+            let menu = await Task.detached(priority: .utility) {
+                LocalFiles.keepOutOfBackup()
+                let records = RecordingStore.prune() + RecordingStore.prune(in: DeviceHistory.directory)
+                return RecordingStore.menuList(records.sorted { $0.date > $1.date })
+            }.value
+            guard !Task.isCancelled else { return }
+            self?.state.recordings = menu
+        }
         state.historyRevision += 1
     }
 
@@ -2493,8 +2491,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let front = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
             var ctx = DictationContext(bundleID: front)
             ctx.secure = ContextCapture.secureNow()
-            let s = self.makeSession(ctx: ctx, element: nil, allowRewrite: false)
-            let recording = self.protectRecordingIfNeeded(url, deviceOnly: self.state.deviceSync.deviceOnly)
+            let s = self.makeSession(ctx: ctx, element: nil)
+            let recording = Self.protectRecordingIfNeeded(url, deviceOnly: self.state.deviceSync.deviceOnly)
             self.pendingDictations += 1
             let ticket = self.pasteGate.reserve()
             defer { self.finishPendingDictation(ticket) }
@@ -2587,10 +2585,18 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         state.sttLoading = true
         lastSTTAttempt = Date()
         defer {
+            state.preparingLocalSpeechModel = false
             state.sttLoading = false
             state.sttFirstPrepare = false
             state.modelDownloadProgress = nil
             lastSTTAttempt = Date()
+        }
+        let appState = state
+        let progress = ModelDownloadProgress { progress in
+            Task { @MainActor in
+                guard appState.sttLoading else { return }   // verspätete Meldung nach dem Ende
+                appState.modelDownloadProgress = progress.value
+            }
         }
         // Cohere-First: frischer Erststart mit Metal 4 ab macOS 26, sonst CoreML;
         // bei Fehler fällt Tell nahtlos auf Parakeet zurück, sodass das Onboarding nie hängt.
@@ -2598,20 +2604,15 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if !AppState.cohereUsableNow {
                 let parakeetOnDisk = !LocalSTT.usableCandidates(SuperWisprHome.asrModelCandidates, target: LocalSTT.downloadTarget).isEmpty
                 if !parakeetOnDisk {
-                    let appState = state
                     do {
-                        try await CohereSTT.downloadPreferredModel(onProgress: { value in
-                            Task { @MainActor in
-                                guard appState.sttLoading else { return }
-                                appState.modelDownloadProgress = max(appState.modelDownloadProgress ?? 0, value)
-                            }
-                        })
+                        try await CohereSTT.downloadPreferredModel(progress: progress)
                     } catch {
                         NSLog("Tell: Cohere-Erststart-Download fehlgeschlagen (%@), falle auf Parakeet zurück", error.localizedDescription)
                     }
                 }
             }
             if AppState.cohereUsableNow {
+                state.preparingLocalSpeechModel = true
                 await applyASREngine()
                 if state.cohereBackend != nil {
                     state.modelsInternal = SuperWisprHome.isInternal(CohereModelPaths.standard.models)
@@ -2621,14 +2622,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         state.sttFirstPrepare = LocalSTT.needsFirstPrepare(stored: UserDefaults.standard.string(forKey: LocalSTT.preparedStampKey),
                                                            current: LocalSTT.currentPrepareStamp)
-        let appState = state
+        state.preparingLocalSpeechModel = !LocalSTT.usableCandidates(SuperWisprHome.asrModelCandidates, target: LocalSTT.downloadTarget).isEmpty
+        progress.nextModel()   // Parakeet beginnt von vorn, nicht beim Stand von Cohere
         do {
-            try await LocalSTT.shared.loadOrDownload(allowDownload: true, onProgress: { value in
-                Task { @MainActor in
-                    guard appState.sttLoading else { return }   // verspätete Meldung nach dem Ende
-                    appState.modelDownloadProgress = max(appState.modelDownloadProgress ?? 0, value)
-                }
-            })
+            try await LocalSTT.shared.loadOrDownload(allowDownload: true, onProgress: { progress.report($0) })
             NSLog("SuperWispr: LocalSTT geladen aus %@", await LocalSTT.shared.describe())
             state.parakeetReady = true
             state.sttReady = true
@@ -2637,19 +2634,24 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             state.statusNote = nil
         } catch {
             state.sttReady = false
-            state.statusNote = "Sprachmodell nicht geladen. Internetverbindung prüfen, neuer Versuch in einer Minute."
+            state.statusNote = "Sprachmodell nicht geladen. \(OnboardingCopy.modelRetrying)"
             NSLog("SuperWispr: LocalSTT fehlgeschlagen: %@", error.localizedDescription)
             state.modelsInternal = SuperWisprHome.isInternal(SuperWisprHome.asrModelDir)
+            modelRetry.failed { [weak self] in await self?.loadLocalSTT() }
         }
         await applyASREngine()
     }
+
+    /// Neuer Versuch nach einem Ladefehler. `refreshASRStatus` bricht ihn ab, sobald ein Modell bereit ist.
+    private lazy var modelRetry = ModelRetry(onPlanned: { [weak self] in self?.state.modelRetryPlanned = $0 })
 
     // MARK: Cohere Transcribe 2.0 Nano
 
     private var asrObservation: Any?
     private var preparationID = UUID()
     private var cohereDownload: Task<Void, Never>?
-    private var pendingWhileLoading = PendingModelCatchup()
+    private let pendingWhileLoading = ModelCatchup()
+    private var incognitoObservation: Any?
     private var catchupTask: Task<Void, Never>?
 
     /// Wahl geändert (Einstellungen oder `tell config set`): Cohere laden oder freigeben
@@ -2715,6 +2717,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // Der externe Status meldet weiterhin nur tatsächlich geladene Modelle.
         let ready = state.activeASRName != nil || (selected && now.sleeping)
         if wasReady != ready { state.sttReady = ready }
+        if ready { modelRetry.ready() }
         if ready, state.statusNote?.hasPrefix("Sprachmodell nicht geladen") == true { state.statusNote = nil }
         if statusRequested {
             statusRequested = false
@@ -2735,43 +2738,34 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func drainPendingWhileLoading() async {
         defer { catchupTask = nil }
         guard state.sttReady, !settings.incognitoMode else { return }
-        let items = pendingWhileLoading.takeEligible()
-        guard !items.isEmpty else { return }
         let glossary = LocalGlossaryStore.shared.load()
-        for item in items {
-            guard !settings.incognitoMode, !settings.isExcluded(item.app) else { continue }
-            guard let pcm = try? WavReader.read16kMono(item.url.path), !pcm.isEmpty else { continue }
-            if SpeechGate.enabled, SpeechGate.pre(pcm) != nil {
-                RecordingStore.markDone(item.url)
-                continue
-            }
-            let floats = LocalSTT.floats(pcm)
-            guard let output = try? await LocalSTT.shared.transcribe(samples: floats) else { continue }
-            guard !settings.incognitoMode, !settings.isExcluded(item.app) else { continue }
-            let raw = StreamCut.collapseRepetitionLoops(output.text).trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !raw.isEmpty else {
-                RecordingStore.markDone(item.url)
-                continue
-            }
-            let polished = LocalPostprocess.process(raw, terms: glossary.terms, aliases: glossary.aliases)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !polished.isEmpty else { continue }
-            let entry = DictationStore.Entry(ts: Date().timeIntervalSince1970, raw: raw, text: polished, app: item.app,
-                                             mode: item.mode, stt: STTRoute.neuralEngine.rawValue,
-                                             recording: item.url.lastPathComponent, status: "rescued")
-            let locked = DeviceHistory.protected(item.url) || state.deviceSync.deviceOnly
-            (locked ? DeviceHistory.backup : store).append(entry)
-            let history = locked ? DeviceHistory.history : DictationHistory.shared
-            if let id = history.record(app: item.app, mode: item.mode, raw: raw, text: polished,
-                                       sttMs: output.ms, polishMs: 0), !locked {
-                WebhookService.shared.emitDictation(id: id)
-            }
-            RecordingStore.markDone(item.url)
-            DictationDelivery(settings, deviceOnly: locked)
-                .rescue(polished, isPrivate: false, reason: .modelWasLoading, queuedAt: item.queuedAt, in: rescueBuffer)
-        }
-        RecordingStore.prune()
+        let missed = await pendingWhileLoading.drain(
+            isReady: { state.sttReady }, isPrivate: { settings.incognitoMode },
+            allows: { !settings.isExcluded($0.app) },
+            attempt: { item in
+                await ModelCatchup.attempt(item.url, terms: glossary.terms, aliases: glossary.aliases) {
+                    try await LocalSTT.shared.transcribe(samples: $0)
+                }
+            },
+            deliver: { item, found in storeCaughtUp(item, found) })
         refreshRecordings()
+        if let note = ModelCatchup.missedMessage(missed), !recordingActive { hud.show(.message(note), hideAfter: 5) }
+    }
+
+    private func storeCaughtUp(_ item: PendingModelCatchup.Item, _ found: ModelCatchup.Text) {
+        let entry = DictationStore.Entry(ts: Date().timeIntervalSince1970, raw: found.raw, text: found.text, app: item.app,
+                                         mode: item.mode, stt: STTRoute.neuralEngine.rawValue,
+                                         recording: item.url.lastPathComponent, status: "rescued")
+        let locked = DeviceHistory.protected(item.url) || state.deviceSync.deviceOnly
+        let saved = (locked ? DeviceHistory.backup : store).append(entry)
+        let history = locked ? DeviceHistory.history : DictationHistory.shared
+        if let id = history.record(app: item.app, mode: item.mode, raw: found.raw, text: found.text,
+                                   sttMs: found.ms, polishMs: 0), !locked {
+            WebhookService.shared.emitDictation(id: id)
+        }
+        if saved { RecordingStore.markDone(item.url) }
+        DictationDelivery(settings, deviceOnly: locked)
+            .rescue(found.text, isPrivate: false, reason: .modelWasLoading, queuedAt: item.queuedAt, in: rescueBuffer)
     }
 
     /// Einstellungen › Sprache: bevorzugtes Cohere-Modell (Metal 4 ab macOS 26, sonst CoreML) laden und aktivieren
@@ -2783,8 +2777,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let choice = settings.asrChoiceID
         cohereDownload = Task { [weak self] in
             do {
-                try await CohereSTT.downloadPreferredModel(onProgress: { v in
-                    Task { @MainActor in if appState.cohereDownloadProgress != nil { appState.cohereDownloadProgress = max(appState.cohereDownloadProgress ?? 0, v) } }
+                try await CohereSTT.downloadPreferredModel(progress: ModelDownloadProgress { progress in
+                    Task { @MainActor in if appState.cohereDownloadProgress != nil { appState.cohereDownloadProgress = progress.value ?? 0 } }
                 })
                 appState.cohereInstalled = AppState.cohereUsableNow
                 appState.cohereDownloadProgress = nil

@@ -65,7 +65,7 @@ enum AppShotFixture {
         var app = FrontApp(pid: 1, bundleID: "app.eins", name: "Eins", bundleURL: nil)
         var photo: AppShotPhoto
         init(_ p: AppShotPhoto) { photo = p }
-        var secure: Set<String> = []
+        var safety: [String: FieldSafety] = [:]
         var denied = false
         var photos = 0
         var under: [String] = []
@@ -78,7 +78,7 @@ enum AppShotFixture {
             now: { w.t }, front: { w.app }, target: { _, _ in .init(window: nil, display: bounds, windowBounds: bounds) },
             mouse: { nil }, isDark: { false },
             photo: { _, _ in w.photos += 1; return w.denied ? .failure(.denied) : .success(w.photo) },
-            secure: { w.secure.contains($0?.bundleID ?? "") },
+            fieldSafety: { w.safety[$0?.bundleID ?? ""] ?? .safe },
             facts: { f, _, _, dark in
                 var c = DictationContext(bundleID: f?.bundleID, appName: f?.name); c.windowTitle = "Fenster \(f?.name ?? "")"
                 return AppShotFacts(ctx: c, dark: dark, text: w.text[f?.bundleID ?? ""] ?? [])
@@ -283,20 +283,23 @@ final class AppShotTests: XCTestCase {
     func testOwnShotRejectsUnsharedWindowsAndSecureSubtrees() async throws {
         let window = ownWindow(NSTextField(string: "Nur freigegeben"))
         defer { window.close() }
-        let bounds = cgBounds(window), id = CGWindowID(window.windowNumber)
-        func walk() async -> AppShotAX.Walk {
-            await Task.detached { await AppShotAX.walk(pid: getpid(), visible: bounds, wantsText: true, windowID: id) }.value
+        func walk(_ window: NSWindow) async -> AppShotAX.Walk {
+            let bounds = cgBounds(window), id = CGWindowID(window.windowNumber)
+            return await Task.detached { await AppShotAX.walk(pid: getpid(), visible: bounds, wantsText: true, windowID: id) }.value
         }
-        let normal = await walk()
+        let normal = await walk(window)
         XCTAssertTrue(normal.text.contains("Nur freigegeben"))
         window.sharingType = .none
-        let locked = await walk()
+        let locked = await walk(window)
         XCTAssertTrue(locked.secure)
         XCTAssertTrue(locked.text.isEmpty)
-        window.sharingType = .readOnly
-        window.contentView = NSHostingView(rootView: SecureField("Passwort", text: .constant("NichtWeitergeben")))
-        window.layoutIfNeeded()
-        let secret = await walk()
+        // Eigenes Fenster: Eine einmal entzogene Freigabe kommt in macOS 26.6.2 nicht verlässlich zurück (#258). Im selben
+        // Fenster bliebe `secure` auch ohne Passwortfeld wahr, die Prüfung bewiese nichts.
+        let secretWindow = ownWindow(NSHostingView(rootView: SecureField("Passwort", text: .constant("NichtWeitergeben"))))
+        defer { secretWindow.close() }
+        secretWindow.layoutIfNeeded()
+        XCTAssertNotEqual(secretWindow.sharingType, NSWindow.SharingType.none)
+        let secret = await walk(secretWindow)
         XCTAssertTrue(secret.secure)
         XCTAssertTrue(secret.text.isEmpty)
     }
@@ -327,7 +330,7 @@ final class AppShotTests: XCTestCase {
         XCTAssertEqual(normal.selectedText, "Welt")
         XCTAssertEqual(normal.before, "Hallo ")
         XCTAssertEqual(normal.after, "!")
-        XCTAssertTrue(normal.selectionEditable)
+        XCTAssertTrue(normal.hasSelection)
         // SettingsRootView selbst hat kein Passwortfeld. Ein echtes SwiftUI-SecureField
         // im selben Fenster benutzt den gemeinsamen AppKit-Feldeditor der Suche.
         window.makeFirstResponder(nil)
@@ -461,6 +464,74 @@ final class AppShotTests: XCTestCase {
         }
     }
 
+    /// „Keine Spur“ gilt auch für Bild und Kontext: weg nach der privaten Frist, nie im Ordner der normalen App-Shots.
+    func testPrivateAppShotLeavesNoFilesBehind() async throws {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: home) }
+        func write(_ policy: AppShotDelivery.ClipboardPolicy) async throws -> AppShotDelivery.Files {
+            let files = await AppShotDelivery.write(AppShotResult(), policy: policy, home: home, privateLifetime: 0.3) { _, _ in "Diktierter Satz" }.value
+            XCTAssertEqual(files.urls.map(\.lastPathComponent), [AppShotFolder.packetName])
+            // Der Agent liest die Dateien erst nach dem Einfügen.
+            XCTAssertTrue(FileManager.default.fileExists(atPath: try XCTUnwrap(files.urls.first).path))
+            return files
+        }
+        let normal = try await write(.keep), hidden = try await write(.privateShot)
+        XCTAssertNotEqual(normal.folder?.deletingLastPathComponent(), hidden.folder?.deletingLastPathComponent())
+        try await Task.sleep(for: .seconds(1))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: try XCTUnwrap(normal.folder).path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: try XCTUnwrap(hidden.folder).path))
+
+        // Beendet vor Ablauf der Frist
+        _ = try await write(.privateShot)
+        AppShotFolder.closePrivate(home: home)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: AppShotFolder.root(.privateShot, home: home).path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: try XCTUnwrap(normal.folder).path))
+    }
+
+    /// Das Aufräumen beim Start läuft nebenher und darf einen App-Shot nicht treffen, der schneller war.
+    func testStartupCleanupRemovesLeftoversButNotANewPrivateShot() async throws {
+        let fm = FileManager.default
+        for shotFirst in [true, false] {
+            let home = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? fm.removeItem(at: home) }
+            let leftover = AppShotFolder.root(.privateShot, home: home).appendingPathComponent("appshot-20260101-120000-AAAA")
+            try fm.createDirectory(at: leftover, withIntermediateDirectories: true)
+            if !shotFirst { AppShotFolder.removePrivateLeftovers(home: home) }
+            let shot = await AppShotDelivery.write(AppShotResult(), policy: .privateShot, home: home) { _, _ in "Diktierter Satz" }.value
+            if shotFirst { AppShotFolder.removePrivateLeftovers(home: home) }
+            XCTAssertFalse(fm.fileExists(atPath: leftover.path), "shotFirst: \(shotFirst)")
+            XCTAssertTrue(fm.fileExists(atPath: try XCTUnwrap(shot.urls.first).path), "shotFirst: \(shotFirst)")
+        }
+    }
+
+    func testNothingPrivateIsWrittenAfterQuitting() async throws {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: home) }
+        let root = AppShotFolder.root(.privateShot, home: home)
+        func shot(_ files: Task<[AppShotRender.File], Never>) -> AppShotResult {
+            AppShotResult(images: [.init(number: 1, drawing: .init(), bounds: .zero, scale: 1, visits: [], isWindow: false, automatic: false,
+                                         targets: [:], files: files, ocr: Task { .init() }, facts: Task { .init(ctx: DictationContext(bundleID: nil)) })])
+        }
+        let images = (1...6).map { AppShotRender.File(name: "Bild-\($0).png", data: Data(count: 400_000)) }
+        // Einer wartet beim Beenden noch auf sein Bild, die anderen schreiben gerade.
+        let (rendered, finish) = AsyncStream<Void>.makeStream()
+        let waiting = AppShotDelivery.write(shot(Task.detached { for await _ in rendered {}; return images }), policy: .privateShot, home: home) { _, _ in "Diktierter Satz" }
+        let writing = (0..<8).map { _ in
+            AppShotDelivery.write(shot(Task.detached { images }), policy: .privateShot, home: home) { _, _ in "Diktierter Satz" }
+        }
+        let deadline = Date().addingTimeInterval(10)
+        while !FileManager.default.fileExists(atPath: root.path), Date() < deadline { try await Task.sleep(for: .microseconds(200)) }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: root.path))
+
+        AppShotFolder.closePrivate(home: home)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root.path))
+        finish.finish()
+        for task in writing { _ = await task.value }
+        let late = await waiting.value
+        XCTAssertTrue(late.urls.isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root.path), "verspätetes Schreiben legt den Ordner neu an")
+    }
+
     private func words(_ list: [(String, Double)]) -> [AppShotReferences.Word] { list.map { .init(text: $0.0, start: $0.1, end: $0.1 + 0.2) } }
 
     func testTellSettingsAreAWindowTargetUnlessDisplayRequested() {
@@ -525,12 +596,18 @@ final class AppShotTests: XCTestCase {
         XCTAssertFalse(ContextCapture.ownWindowIDs.contains(CGWindowID(panel.windowNumber)))
         let id = CGWindowID(window.windowNumber)
         XCTAssertTrue(ContextCapture.ownWindowIDs.contains(id))
-        window.sharingType = .none
-        XCTAssertFalse(ContextCapture.ownWindowIDs.contains(id))
-        window.sharingType = .readOnly
+        // 26.12.2026, macOS 26.6.2: sharingType = .none ist einseitig, deshalb ein eigenes Fenster.
+        let unshared = NSWindow(contentRect: offscreen, styleMask: [.borderless], backing: .buffered, defer: false)
+        defer { unshared.close() }
+        showOffscreen(unshared)
+        let unsharedID = CGWindowID(unshared.windowNumber)
+        XCTAssertTrue(ContextCapture.ownWindowIDs.contains(unsharedID))
+        unshared.sharingType = .none
+        XCTAssertFalse(ContextCapture.ownWindowIDs.contains(unsharedID))
         window.level = .floating
         XCTAssertFalse(ContextCapture.ownWindowIDs.contains(id))
         window.level = .normal
+        XCTAssertTrue(ContextCapture.ownWindowIDs.contains(id))
         window.orderOut(nil)
         XCTAssertFalse(ContextCapture.ownWindowIDs.contains(id))
         showOffscreen(window)
@@ -755,9 +832,24 @@ final class AppShotTests: XCTestCase {
         XCTAssertTrue(p.message.contains("Bild 1: Eins, „Fenster Eins“") && p.message.contains("Bild 2: Zwei, „Fenster Zwei“"), p.message)
     }
 
+    func testUnreadableFieldDropsPhotoWithoutCallingItAPassword() async {
+        let w = F.world()
+        w.safety = ["app.eins": .unreadable]
+        let (s, _) = F.session(w)
+        var hints: [String] = []
+        s.onHint = { hints.append($0) }
+        s.start(withPhoto: true)
+        await F.settle()
+        XCTAssertEqual(s.count, 0)
+        XCTAssertEqual(hints, ["Feld nicht lesbar, kein Bild"])
+        let result = await s.finish().value
+        XCTAssertTrue(result.images.isEmpty)
+        XCTAssertEqual(result.dropped.first?.why, "Feld nicht lesbar")
+    }
+
     func testPasswordOrExcludedAppFromSecondImageOn() async {
         let w = F.world()
-        w.secure = ["app.geheim"]
+        w.safety = ["app.geheim": .sensitive]
         let (s, _) = F.session(w, .init(excluded: ["app.zu"]))
         var hints: [String] = []
         s.onHint = { hints.append($0) }

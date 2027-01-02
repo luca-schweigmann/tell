@@ -4,9 +4,9 @@
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Mutex;
-use tell_core::asr::MockAsr;
+use tell_core::asr::{AsrEngine, AsrError, LanguageSelection, MockAsr};
 use tell_core::platform::{InjectError, TextInjector};
-use tell_core::recorder::{DeliverError, RecordingStore, SafeRecorder, SessionState};
+use tell_core::recorder::{DeliverError, RawText, RecordingStore, SafeRecorder, SessionState};
 use tell_core::wav;
 
 /// Fügt nichts ein, merkt sich nur Texte; prüft optional, dass der Text beim Einfügen schon auf der Platte liegt
@@ -203,6 +203,83 @@ fn nothing_recognized_keeps_the_audio() {
     let err = store.deliver(&rec, &MockAsr::text("  "), &identity, &inj).unwrap_err();
     assert!(matches!(err, DeliverError::NothingRecognized { .. }));
     assert!(rec.wav.exists() && inj.texts().is_empty());
+}
+
+/// Antwortet immer gleich und trägt die gewählten Diktiersprachen
+struct Spoken(&'static str, Result<&'static str, &'static str>);
+impl AsrEngine for Spoken {
+    fn name(&self) -> String {
+        "spoken".into()
+    }
+    fn languages(&self) -> LanguageSelection {
+        LanguageSelection::parse(self.0)
+    }
+    fn transcribe(&self, _: &[f32], _: u32) -> Result<String, AsrError> {
+        match self.1 {
+            Ok(text) => Ok(text.into()),
+            Err(part) => Err(AsrError::Incomplete { text: part.into(), reason: "abgebrochen".into() }),
+        }
+    }
+}
+
+#[test]
+fn foreign_script_is_not_understood_inserts_nothing_and_keeps_audio_and_raw_text() {
+    for (languages, recognized) in [("de", Ok("何でしょう")), ("de,en", Ok("Danke 何でしょう")), ("de", Err("Спасибо за"))] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = RecordingStore::new(dir.path());
+        let rec = record(&store, &pcm(1.0, 16_000));
+        let inj = FakeInjector::new(false);
+        let err = store.deliver(&rec, &Spoken(languages, recognized), &identity, &inj).unwrap_err();
+        assert!(matches!(&err, DeliverError::NotUnderstood { reason, .. } if reason.contains("fremde Schrift")), "{err}");
+        assert!(!err.hung() && inj.texts().is_empty() && !rec.text_path().exists());
+        assert_eq!(wav::read_pcm16(&rec.wav).unwrap().samples.len(), 16_000);
+        assert_eq!(fs::read_to_string(rec.raw_text_path()).unwrap(), recognized.unwrap_or_else(|part| part));
+        let open: Vec<_> = store.pending().into_iter().map(|p| (p.state, p.text)).collect();
+        assert_eq!(open, [(SessionState::Recorded, None)], "lässt sich mit anderer Sprachwahl nachholen");
+        let marked = |store: &RecordingStore| store.recover().unwrap().into_iter().map(|p| (p.not_understood, p.auto_recover())).collect::<Vec<_>>();
+        assert_eq!(marked(&store), [(true, false)], "kein Neustart hört dieselbe Aufnahme von selbst noch einmal");
+        // Ausdrücklich mit derselben Sprachwahl: wieder nicht verstanden, sonst ändert sich nichts
+        let again = store.catch_up(&Spoken(languages, recognized), &identity, true, None);
+        assert!(again.len() == 1 && again[0].text.is_none() && rec.wav.exists(), "{again:?}");
+        assert_eq!(marked(&store), [(true, false)]);
+        store.deliver(&rec, &Spoken("auto", Ok("何でしょう")), &identity, &inj).unwrap();
+        assert_eq!(inj.texts(), ["何でしょう"], "ohne Einschränkung bleibt alles wie bisher");
+    }
+}
+
+/// Inkognito (`RawText::Never`): der Rohtext kommt auf keinem Weg auf die Platte, auch nicht bis zum Aufräumen
+#[test]
+fn raw_text_never_reaches_the_disk_without_permission() {
+    for (recognized, inject_fails) in [(Ok("Hallo 先生"), false), (Err("Спасибо за"), false), (Ok("Hallo"), false), (Ok("Hallo"), true)] {
+        for only_text in [false, true] {
+            let saved = |raw_text| {
+                let dir = tempfile::tempdir().unwrap();
+                let store = RecordingStore::new(dir.path());
+                let rec = record(&store, &pcm(1.0, 16_000));
+                let asr = Spoken("de,en", recognized);
+                if only_text {
+                    let _ = store.transcribe_only_as(&rec, &asr, &identity, raw_text);
+                } else {
+                    let _ = store.deliver_as(&rec, &asr, &identity, &FakeInjector::new(inject_fails), raw_text);
+                }
+                rec.raw_text_path().exists()
+            };
+            assert!(!saved(RawText::Never), "{recognized:?}, nur Text: {only_text}");
+            assert!(saved(RawText::Keep), "{recognized:?}, nur Text: {only_text}");
+        }
+    }
+}
+
+#[test]
+fn chosen_scripts_and_symbols_are_inserted() {
+    for (languages, text) in [("de,ru", "Спасибо, bis morgen"), ("ja", "何でしょう"), ("de", "Größe 5 µm, π ≈ 3,14, ça va 👍"), ("el", "Καλημέρα")] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = RecordingStore::new(dir.path());
+        let rec = record(&store, &pcm(1.0, 16_000));
+        let inj = FakeInjector::new(false);
+        store.deliver(&rec, &Spoken(languages, Ok(text)), &identity, &inj).unwrap();
+        assert_eq!(inj.texts(), [text]);
+    }
 }
 
 #[test]
@@ -626,4 +703,51 @@ fn aborted_spool_survives_failed_final_rename_without_automatic_transcription() 
     assert_eq!(pending.len(), 1);
     assert!(!pending[0].auto_recover());
     assert_eq!(store.open(&pending[0]).unwrap().samples, 480_000);
+}
+
+/// Absturz bei 48 kHz: Die Rate steht im Kopf der `.wav.part` und bleibt. 16 kHz gilt nur, wenn dort nichts Brauchbares steht,
+/// sonst liefe die gerettete Aufnahme dreimal zu langsam in die Erkennung.
+#[test]
+fn recover_keeps_the_sample_rate_of_the_part_header() {
+    let damage: [(&str, &[(usize, &[u8])], u32); 4] = [
+        ("heil", &[], 48_000),
+        ("Kennung zerstört, Rate lesbar", &[(0, &[0; 4])], 48_000),
+        ("Rate 0", &[(24, &[0; 4])], 16_000),
+        ("Kopf nie geschrieben", &[(0, &[0; 44])], 16_000),
+    ];
+    for (what, patches, rate) in damage {
+        let dir = tempfile::tempdir().unwrap();
+        let store = RecordingStore::new(dir.path());
+        let mut rec = store.start(48_000).unwrap();
+        rec.write_block(&vec![7; 48_000]).unwrap();
+        let part = rec.part_path().to_path_buf();
+        drop(rec);
+        let mut bytes = fs::read(&part).unwrap();
+        for (at, patch) in patches {
+            bytes[*at..at + patch.len()].copy_from_slice(patch);
+        }
+        fs::write(&part, bytes).unwrap();
+        let pending = store.recover().unwrap();
+        let got = store.open(&pending[0]).unwrap();
+        assert_eq!((got.sample_rate, got.samples), (rate, 48_000), "{what}");
+        assert_eq!(wav::read_pcm16(&got.wav).unwrap().sample_rate, rate, "{what}");
+    }
+}
+
+/// Schon das erste Umbenennen scheitert: Der Abbruch gilt trotzdem. Der Ton bleibt zum Nachholen von Hand, kommt aber nach dem
+/// Neustart nie von selbst als Text an.
+#[test]
+fn abort_whose_rename_fails_is_never_transcribed_automatically() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = RecordingStore::new(dir.path());
+    let mut rec = store.start(16_000).unwrap();
+    rec.write_block(&vec![111; 80_000]).unwrap();
+    rec.mark_partial();
+    fs::create_dir(dir.path().join(format!("{}-aborted.wav.part", rec.id()))).unwrap();
+    let _ = rec.abort();
+    let restarted = RecordingStore::new(dir.path());
+    let pending = restarted.recover().unwrap();
+    assert_eq!(pending.len(), 1, "der Ton bleibt erhalten");
+    assert!(!pending[0].auto_recover(), "abgebrochen heißt abgebrochen: {:?}", pending[0]);
+    assert_eq!(restarted.open(&pending[0]).unwrap().samples, 80_000);
 }

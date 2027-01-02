@@ -42,10 +42,10 @@ enum PipelineContracts {
             p.onStatus = { [unowned self] in self.statuses.append($0) }
             return p
         }
-        func req(_ app: String = "x", ctx: DictationContext? = nil, raw: Bool = false, rewrite: Bool = false,
+        func req(_ app: String = "x", ctx: DictationContext? = nil, raw: Bool = false,
                  enter: Bool = false, mode: Mode = .default) -> DictationRequest {
             DictationRequest(mode: mode, app: app, ctx: ctx ?? DictationContext(bundleID: app), terms: [], rawMode: raw,
-                             rewrite: rewrite, boostTerms: [], sendEnter: enter, recording: recording)
+                             boostTerms: [], sendEnter: enter, recording: recording)
         }
         var audioKept: Bool { FileManager.default.fileExists(atPath: recording.path) }
     }
@@ -112,18 +112,6 @@ enum PipelineContracts {
                 && (!req.incognito || (buffer.current()?.isPrivate == true && r.store.all().isEmpty && r.history.count() == 0 && !r.audioKept))
             report("Return nach Einfügen: \(scenario)", ok, "enter=\(r.enters) kind=\(out.kind)")
         }
-        // markierter Text: Umschreiben mit Apple Intelligence (Attrappe) statt Politur
-        do {
-            let r = Rig()
-            var p = r.pipeline(local: text("mach daraus stichpunkte"))
-            let rf = FakePolishModel(); rf.answer = { _ in "- Punkt A\n- Punkt B" }
-            p.polisher = LocalPolisher(engine: .auto, model: rf)
-            var ctx = DictationContext(bundleID: "com.apple.Notes"); ctx.selectedText = "Punkt A und Punkt B"
-            let out = await p.run(samples: samples, r.req("com.apple.Notes", ctx: ctx, rewrite: true, mode: .notes))
-            let ok = out.kind == .pasted(.pasted) && r.pasted == ["- Punkt A\n- Punkt B"] && out.polishTier == .appleIntelligence
-                && rf.calls == 1 && r.store.last()?.mode == "rewrite" && out.id != nil
-            report("Nativ: Voice-Rewrite der Auswahl in der App", ok, "pasted=\(r.pasted) calls=\(rf.calls)")
-        }
         // Neural Engine: Boost-Begriffe kommen an, Text läuft durch die native Nachbearbeitung
         do {
             let r = Rig()
@@ -151,7 +139,7 @@ enum PipelineContracts {
             let r = Rig()
             let out = await r.pipeline(local: aneThrows).run(samples: samples, r.req())
             report("Fehler: Erkennung wirft → Aufnahme gesichert", out.kind == .sttFailed("Attrappe: Fehler") && r.audioKept
-                   && r.pasted.isEmpty && out.hudMessage == "Aufnahme gesichert, im Menü erneut umwandeln",
+                   && r.pasted.isEmpty && out.hudMessage == "Nicht verstanden. Aufnahme gesichert.",
                    "\(out.kind) audio=\(r.audioKept) hud=\(out.hudMessage ?? "-")")
         }
         // 2) Modell noch nicht geladen: Hinweis, warten, dann Neural Engine
@@ -160,7 +148,7 @@ enum PipelineContracts {
             let out = await r.pipeline(local: nil, waitForLocal: { _ in try? await Task.sleep(for: .milliseconds(50)); return ane })
                 .run(samples: samples, r.req())
             report("Fehler: Modell lädt noch → warten, dann Neural Engine", out.route == .neuralEngine && r.pasted.count == 1
-                   && r.statuses == ["Erkennung lädt … Aufnahme ist gesichert"] && r.store.last()?.raw == "hallo welt 0" && r.audioKept,
+                   && r.statuses == ["Modell lädt noch …"] && r.store.last()?.raw == "hallo welt 0" && r.audioKept,
                    "\(r.statuses) store=\(r.store.last()?.raw ?? "-")")
         }
         // 2b) Modell lädt nie: kein zweiter Prozess, Aufnahme bleibt für „erneut umwandeln“
@@ -169,7 +157,7 @@ enum PipelineContracts {
             let out = await r.pipeline(local: nil).run(samples: samples, r.req())
             report("Fehler: Modell lädt nie → Aufnahme gesichert, nichts eingefügt",
                    out.kind == .sttFailed(LocalSTT.STTError.notReady.localizedDescription) && r.pasted.isEmpty && r.audioKept
-                   && out.hudMessage == "Aufnahme gesichert, im Menü erneut umwandeln", "\(out.kind)")
+                   && out.hudMessage == "Nicht verstanden. Aufnahme gesichert.", "\(out.kind)")
         }
         // 2c) Warteschlange für Diktate während des Erststarts (Nachholen nach Modellstart, Dedup, Limit 5, Verfall 10 min)
         do {
@@ -236,19 +224,6 @@ enum PipelineContracts {
                    && rescued.count == 1 && rescued[0].lowercased().hasPrefix("hallo welt 0"),
                    "\(out.kind) pasted=\(r.pasted) store=\(r.store.all().count) wav=\(r.audioKept)")
         }
-        // 7) Umschreiben ohne Apple Intelligence: Auswahl bleibt
-        do {
-            let r = Rig()
-            var p = r.pipeline(local: ane)
-            let rf = FakePolishModel(); rf.available = false
-            p.polisher = LocalPolisher(engine: .auto, model: rf)
-            var ctx = DictationContext(bundleID: "x"); ctx.selectedText = "langer Text"
-            let out = await p.run(samples: samples, r.req(ctx: ctx, rewrite: true))
-            report("Fehler: Umschreiben ohne Apple Intelligence → Auswahl unverändert", out.kind == .rewriteUnavailable && r.pasted.isEmpty
-                   && r.store.last()?.status == "rewrite_failed" && rf.calls == 0
-                   && out.hudMessage == "Umschreiben braucht Apple Intelligence, Auswahl unverändert", "\(out.kind)")
-        }
-
         // Boost-Filter: kleingeschriebene Originale nie ersetzen, Rest gezielt anwenden
         let okFilter = !LocalSTT.plausibleReplacement(original: "oder") && !LocalSTT.plausibleReplacement(original: "hier mal")
             && LocalSTT.plausibleReplacement(original: "Magic Line-Zahlen") && LocalSTT.plausibleReplacement(original: "Superbase-Migration")

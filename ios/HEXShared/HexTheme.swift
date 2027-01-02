@@ -53,10 +53,6 @@ enum TellTheme {
         light: UIColor.black.withAlphaComponent(0.07),
         dark: UIColor.white.withAlphaComponent(0.06)
     )
-    static let borderStrong = dynamic(
-        light: UIColor.black.withAlphaComponent(0.14),
-        dark: UIColor.white.withAlphaComponent(0.11)
-    )
 
     /// Adaptive subtle/muted/strong capsule & banner fills (replacing dark-only white opacity fills).
     static let surfaceSubtle = dynamic(
@@ -99,19 +95,9 @@ enum TellTheme {
     /// Vermilion fill under white text (Stop, widget „Aufnehmen“). The bright dark-mode vermilion
     /// gives small white text only 3.4:1; #D63A24 keeps 4.6:1 in both modes (Oracle #5 P2.2).
     static let signalVermilionFill = Color(uiColor: rgb(0xD63A24))
-    static let signalVermilionFillHex: UInt32 = 0xD63A24
     static let success = dynamic(
         light: rgb(0x28A745),
         dark: rgb(0x34C759)
-    )
-
-    static let warmPearl = dynamic(
-        light: rgb(0xE03E2D),
-        dark: UIColor(red: 0.96, green: 0.94, blue: 0.89, alpha: 1)
-    )
-    static let agentBlue = dynamic(
-        light: rgb(0x2A66B8),
-        dark: UIColor(red: 0.78, green: 0.86, blue: 0.97, alpha: 1)
     )
 
     static let cardRadius: CGFloat = 18
@@ -240,7 +226,7 @@ nonisolated enum TellRecordingCapsule {
     }
 }
 
-/// Soft recessed capsule well for `DotScopeView` that adapts naturally to both
+/// Soft recessed capsule well for `TellVoiceWaveSwiftUI` that adapts naturally to both
 /// dark and light host platters without opaque black holes or heavy box strokes.
 struct HexRecessedWell: View {
     var isDark: Bool
@@ -304,17 +290,6 @@ extension View {
                 )
             }
         }
-    }
-}
-
-struct HexStatusDot: View {
-    var color: Color
-    var size: CGFloat = 7
-
-    var body: some View {
-        Circle()
-            .fill(color)
-            .frame(width: size, height: size)
     }
 }
 
@@ -397,95 +372,5 @@ struct HexDotMatrixBadge: View {
             height: CGFloat(rows - 1) * pitch + 8
         )
         .accessibilityHidden(true)
-    }
-}
-
-/// The one state system on every surface (Fable T1, "Der Apfel ist der Zustand"): app hero,
-/// mini capsule, keyboard key, voice bar, Live Activity and Dynamic Island.
-nonisolated enum TellMarkState: String, Codable, Equatable, Sendable {
-    /// Tell sleeps, the microphone is cold: the apple as an outline, ink at 45 %.
-    case cold
-    /// Waiting for the first audio block. Filled
-    /// apple in ink, arrow drawn back.
-    case ready
-    /// Audio is arriving (from the first real PCM block on): the apple in vermilion,
-    /// breathing with the smoothed level.
-    case listening
-    /// The text is in: the arrow flies through and the apple springs. Never a green tick.
-    case hit
-
-    var isOutline: Bool { self == .cold }
-    var isVermilion: Bool { self == .listening }
-    /// Ink opacity: only the sleeping mark is dimmed.
-    var inkOpacity: Double { self == .cold ? 0.45 : 1 }
-    /// The arrow's pull: drawn back only while ready.
-    var pull: CGFloat { self == .ready ? 1 : 0 }
-
-    var accessibilityLabel: String {
-        switch self {
-        case .cold: String(localized: "Tell is asleep")
-        case .ready: String(localized: "Tell is ready")
-        case .listening: String(localized: "Tell is listening")
-        case .hit: String(localized: "Inserted")
-        }
-    }
-}
-
-/// The breath: the apple's scale follows the voice, smoothed like the level bars (fast up,
-/// slow down), between 1.00 and 1.06. It moves only when a level arrives, never on a clock:
-/// silence means a still apple.
-nonisolated struct MarkBreath: Equatable, Sendable {
-    static let maxGrowth: CGFloat = 0.06
-    /// Share of the gap closed per block: rising quickly, falling slowly.
-    static let attack: Float = 0.55
-    static let release: Float = 0.18
-
-    private(set) var smoothed: Float = 0
-
-    /// Feeds one level (0…1) and returns the apple's new scale.
-    @discardableResult
-    mutating func push(_ level: Float) -> CGFloat {
-        let target = min(1, max(0, level))
-        let k = target > smoothed ? Self.attack : Self.release
-        smoothed += (target - smoothed) * k
-        return scale
-    }
-
-    var scale: CGFloat { 1 + Self.maxGrowth * CGFloat(smoothed) }
-
-    mutating func reset() { smoothed = 0 }
-}
-
-/// What the voice bar's mark shows while dictating (DESIGN.md D-008: never a red dot). The
-/// mark only turns red once the first real audio block arrived, so it never claims to listen
-/// while the microphone is still opening.
-nonisolated enum RecordingMark: Equatable, Sendable {
-    /// Not dictating: no mark.
-    case hidden
-    /// Recording has started, no audio yet: the filled apple in ink, still ("Bereit").
-    case waiting
-    /// Audio is arriving: the vermilion apple, breathing with the voice.
-    case live
-
-    /// A level from a real audio block. A digital-zero block (a muted or unplugged input)
-    /// isn't one.
-    static func isRealAudio(_ level: Float) -> Bool { level > 0.001 }
-
-    static func state(recording: Bool, heardAudio: Bool) -> RecordingMark {
-        guard recording else { return .hidden }
-        return heardAudio ? .live : .waiting
-    }
-
-    /// The mark's scale for a level: rests at 1, grows at most 6 % for loud speech.
-    static func scale(for level: Float) -> CGFloat {
-        1 + MarkBreath.maxGrowth * CGFloat(min(1, max(0, level)))
-    }
-
-    var markState: TellMarkState {
-        switch self {
-        case .hidden: .cold
-        case .waiting: .ready
-        case .live: .listening
-        }
     }
 }

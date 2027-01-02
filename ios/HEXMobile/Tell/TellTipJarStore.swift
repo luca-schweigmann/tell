@@ -98,6 +98,8 @@ protocol TellTipJarClient: AnyObject {
 enum TellTipJarError: Error {
     case unknownProduct
     case unknownResult
+    /// The App Store gave no answer in time.
+    case timedOut
 }
 
 /// StoreKit 2 itself. Creating it asks nothing of the App Store.
@@ -192,7 +194,7 @@ final class TellTipJarStore {
         case idle
         case loading
         case ready([Offer])
-        /// No products from the App Store (not set up yet, offline): say so honestly.
+        /// No products from the App Store (not set up yet, offline, no answer): say so honestly.
         case unavailable
     }
 
@@ -220,10 +222,14 @@ final class TellTipJarStore {
     private let client: any TellTipJarClient
     /// Written only on the main actor; `deinit` reads it once nothing else can.
     @ObservationIgnored nonisolated(unsafe) private var updates: Task<Void, Never>?
-    @ObservationIgnored private var sweptLeftovers = false
+    /// The one sweep of `finishLeftovers`. A load that gave up on it leaves it running; the next waits for the same one.
+    @ObservationIgnored private var leftovers: Task<Void, Never>?
+    /// How long the App Store may take to answer before the sheet offers a retry.
+    private let loadTimeout: Duration
 
-    init(client: (any TellTipJarClient)? = nil) {
+    init(client: (any TellTipJarClient)? = nil, loadTimeout: Duration = .seconds(15)) {
         self.client = client ?? TellStoreKitTipClient()
+        self.loadTimeout = loadTimeout
     }
 
     deinit {
@@ -284,9 +290,8 @@ final class TellTipJarStore {
     private func load() async {
         catalog = .loading
         listen()
-        await finishLeftovers()
         do {
-            let products = try await client.products(for: TellTipTier.productIDs)
+            let products = try await answeredProducts()
             let offers = TellTipTier.allCases.compactMap { tier in
                 products.first { $0.id == tier.rawValue }.map { Offer(tier: tier, displayPrice: $0.displayPrice) }
             }
@@ -296,14 +301,42 @@ final class TellTipJarStore {
         }
     }
 
+    /// The products once leftovers are finished, or `timedOut` after `loadTimeout`. StoreKit need not honor
+    /// cancellation, so the wait ends without it and a late answer goes nowhere.
+    private func answeredProducts() async throws -> [TellTipProduct] {
+        let (answers, answer) = AsyncThrowingStream.makeStream(of: [TellTipProduct].self)
+        let sweep = finishLeftovers()
+        let request = Task { [client] in
+            await sweep.value
+            do {
+                answer.yield(try await client.products(for: TellTipTier.productIDs))
+            } catch {
+                answer.finish(throwing: error)
+            }
+        }
+        let timer = Task { [loadTimeout] in
+            try await Task.sleep(for: loadTimeout)
+            answer.finish(throwing: TellTipJarError.timedOut)
+        }
+        defer {
+            request.cancel()
+            timer.cancel()
+        }
+        for try await products in answers { return products }
+        throw CancellationError()
+    }
+
     /// Leftovers are finished before any tip can be tapped, so a sweep never overlaps a purchase.
     /// On the simulator's StoreKit an overlapping sweep sometimes undid the purchase's `finish()`.
-    private func finishLeftovers() async {
-        guard !sweptLeftovers else { return }
-        sweptLeftovers = true
-        for leftover in await client.unfinishedTransactions() {
-            await handle(leftover)
+    private func finishLeftovers() -> Task<Void, Never> {
+        if let leftovers { return leftovers }
+        let sweep = Task { [weak self, client] in
+            for leftover in await client.unfinishedTransactions() {
+                await self?.handle(leftover)
+            }
         }
+        leftovers = sweep
+        return sweep
     }
 
     private func listen() {

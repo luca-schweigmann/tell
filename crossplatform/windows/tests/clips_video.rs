@@ -4,7 +4,7 @@ use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 use tell_win::clip_share::{
     self, tests_support::tiny_mp4, HttpBody, HttpRequest, HttpResponse, HttpTransport, ShareError, WorkerConfig,
@@ -43,9 +43,13 @@ impl HttpTransport for Recorder {
     }
 }
 
+/// Hält den Abschluss an: meldet sich und wartet auf das Zeichen. Kommt keins mehr, bricht er mit einer Panik ab.
+type Hold = (mpsc::Sender<()>, mpsc::Receiver<()>);
+
 struct FakeRec {
     store: ClipStore,
     partial: PartialVideo,
+    hold: Option<Hold>,
 }
 
 impl ActiveVideoClip for FakeRec {
@@ -56,6 +60,10 @@ impl ActiveVideoClip for FakeRec {
         VideoRecordStatus { elapsed_sec: 1.5, mic: true, frames: 45, ..Default::default() }
     }
     fn stop(self: Box<Self>) -> Result<(Clip, Option<String>), String> {
+        if let Some((reached, go)) = &self.hold {
+            reached.send(()).unwrap();
+            go.recv().expect("synthetische Panik beim Abschluss");
+        }
         // wie der Windows-Recorder: Studio-Bild → PNG, MP4 im Entwurf, dann finalize
         let mut r = StudioRenderer::new(StudioStyle::Obsidian, 64, 36, 64, 36);
         let src = vec![200u8; 64 * 36 * 4];
@@ -80,6 +88,7 @@ impl ActiveVideoClip for FakeRec {
 struct FakeRuntime {
     transport: Arc<Recorder>,
     last_request: Mutex<Option<VideoRecordRequest>>,
+    hold: Mutex<Option<Hold>>,
 }
 
 impl ClipRuntime for FakeRuntime {
@@ -99,7 +108,7 @@ impl ClipRuntime for FakeRuntime {
         request: &VideoRecordRequest,
     ) -> Result<Box<dyn ActiveVideoClip>, String> {
         *self.last_request.lock().unwrap() = Some(request.clone());
-        Ok(Box::new(FakeRec { store: store.clone(), partial }))
+        Ok(Box::new(FakeRec { store: store.clone(), partial, hold: self.hold.lock().unwrap().take() }))
     }
     fn share_transport(&self) -> Option<Arc<dyn HttpTransport>> {
         Some(self.transport.clone())
@@ -107,7 +116,7 @@ impl ClipRuntime for FakeRuntime {
 }
 
 fn app_for(home: &Path, transport: Arc<Recorder>) -> (App, Arc<FakeRuntime>) {
-    let runtime = Arc::new(FakeRuntime { transport, last_request: Mutex::new(None) });
+    let runtime = Arc::new(FakeRuntime { transport, last_request: Mutex::default(), hold: Mutex::default() });
     let exts = Extensions { clips: Some(Arc::new(ClipsExtension::new(home, runtime.clone()))), ..Default::default() };
     (App::new(home, Arc::new(NoPlatform), exts), runtime)
 }
@@ -395,4 +404,294 @@ fn recovery_after_crash_finalizes_or_keeps_audio() {
     assert_eq!(items["recoverable"][0]["id"], q.clip.id);
     assert_eq!(items["recoverable"][0]["audioSec"], 1.0);
     assert!(store.partial_audio_path(&q.clip.id).unwrap().is_file());
+}
+
+// ---------------------------------------------------------------------------
+// Härtung: ein kaputter Clip, MCP-Sperre, alter Upload-Fehler, liegengebliebener Ton
+// ---------------------------------------------------------------------------
+
+/// Genau ein Aufruf des MCP-Werkzeugs, wie ihn ein Agent stellt
+fn mcp_clips(home: &Path) -> Value {
+    let server = tell_win::mcp::McpServer::new(home);
+    let line = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "tell_list_clips", "arguments": {}}}).to_string();
+    let answer: Value = serde_json::from_str(&server.handle_json_line(&line).unwrap()).unwrap();
+    answer["result"]["structuredContent"].clone()
+}
+
+fn share_with_agents(home: &Path, ids: &[&str]) {
+    let mut access = tell_win::mcp::McpAccess::load(home);
+    access.shared_clips = ids.iter().map(|s| s.to_string()).collect();
+    access.save(home).unwrap();
+}
+
+#[test]
+fn one_corrupt_clip_never_hides_the_others() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (app, _) = app_for(tmp.path(), Arc::default());
+    let good = record_clip(&app, json!({"title": "Heil"}));
+    let store = ClipStore::new(tmp.path());
+    let root = tmp.path().join("data/clips");
+    for (dir, body) in [("kaputt", "{halb".to_string()), ("leer", String::new()), ("fremd", json!({"id": "andere-id"}).to_string())] {
+        std::fs::create_dir_all(root.join(dir)).unwrap();
+        std::fs::write(root.join(dir).join("clip.json"), body).unwrap();
+    }
+    let ids: Vec<String> = store.list().expect("Liste darf an einem Clip nicht scheitern").into_iter().map(|c| c.id).collect();
+    assert_eq!(ids, [good.clone()]);
+    let listed = app.route("GET", "/api/clips", &Value::Null).expect("Galerie bleibt erreichbar");
+    assert_eq!(listed["items"].as_array().unwrap().len(), 1);
+    share_with_agents(tmp.path(), &[&good, "kaputt"]);
+    assert_eq!(mcp_clips(tmp.path())["count"], 1);
+    // Übersprungen heißt nicht gelöscht
+    assert_eq!(std::fs::read(root.join("kaputt/clip.json")).unwrap(), b"{halb");
+}
+
+#[test]
+fn agents_only_see_standard_unsealed_clips_without_protected_labels() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (app, _) = app_for(tmp.path(), Arc::default());
+    let store = ClipStore::new(tmp.path());
+    let open = record_clip(&app, json!({"title": "Header neu"}));
+    let mut ids = vec![open.clone()];
+    for privacy in ["local", "confidential", "point", "kunde"] {
+        ids.push(record_clip(&app, json!({"title": format!("Profil {}", ids.len()), "privacy": privacy})));
+    }
+    // Nur die Sperrmarke verrät den Schutz: clip.json sagt standard
+    let sealed = record_clip(&app, json!({"title": "Versiegelt"}));
+    std::fs::write(store.dir(&sealed).unwrap().join(SEAL_FILE), b"local").unwrap();
+    ids.push(sealed);
+    for title in ["POINT Planung", "Vertrag Kunde Muster", "Projekt Nordlicht"] {
+        ids.push(record_clip(&app, json!({"title": title})));
+    }
+    for text in ["Hier spricht ein Kunde.", "Das ist für POINT gedacht.", "Nordlicht startet morgen."] {
+        let id = record_clip(&app, json!({"title": "Harmlos"}));
+        let mut c = store.get(&id).unwrap();
+        c.transcript = text.into();
+        store.save(&c).unwrap();
+        ids.push(id);
+    }
+    share_with_agents(tmp.path(), &ids.iter().map(String::as_str).collect::<Vec<_>>());
+    let mut access = tell_win::mcp::McpAccess::load(tmp.path());
+    access.protected_labels = vec!["Nordlicht".into()];
+    access.save(tmp.path()).unwrap();
+
+    let got = mcp_clips(tmp.path());
+    let seen: Vec<&str> = got["clips"].as_array().unwrap().iter().map(|c| c["id"].as_str().unwrap()).collect();
+    assert_eq!(seen, [open.as_str()], "{got}");
+    assert_eq!((got["total"].as_u64(), got["count"].as_u64()), (Some(1), Some(1)));
+    let clip = &got["clips"][0];
+    assert_eq!((clip["kind"].as_str(), clip["title"].as_str(), clip["duration_sec"].as_f64()), (Some("video"), Some("Header neu"), Some(61.6)));
+    assert!(clip.get("transcript").is_none(), "Transkript bleibt im Gerät: {clip}");
+    assert!(tell_win::mcp::SCOPE_LABELS.iter().any(|(_, l)| *l == "Freigegebene Videos lesen"));
+}
+
+#[test]
+fn tightening_privacy_clears_a_stale_share_error() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (app, _) = app_for(tmp.path(), Arc::new(Recorder { fail_video: true, ..Default::default() }));
+    app.route("POST", "/api/clips/worker", &json!({"url": "https://clips.example.com", "token": "geheim"})).unwrap();
+    for privacy in ["local", "confidential"] {
+        let id = record_clip(&app, json!({}));
+        app.route("POST", &format!("/api/clips/{id}/share"), &Value::Null).unwrap();
+        assert_eq!(wait_share(&app, &id)["state"], "error");
+        let item = app.route("POST", &format!("/api/clips/{id}/privacy"), &json!({"privacy": privacy})).unwrap();
+        assert_eq!(item["item"]["shareState"], "none", "{item}");
+        assert!(item["item"].get("shareError").is_none());
+        // Auch nach dem Lockern kommt der alte Fehler nicht zurück
+        let item = app.route("POST", &format!("/api/clips/{id}/privacy"), &json!({"privacy": "standard"})).unwrap();
+        assert_eq!(item["item"]["shareState"], "none");
+    }
+}
+
+/// Wartet beim Video-Upload auf `go` und scheitert dann
+struct Held {
+    entered: std::sync::mpsc::SyncSender<()>,
+    go: Mutex<std::sync::mpsc::Receiver<()>>,
+}
+impl HttpTransport for Held {
+    fn send(&self, r: &HttpRequest) -> Result<HttpResponse, String> {
+        if r.method == "PUT" {
+            let _ = self.entered.send(());
+            let _ = self.go.lock().unwrap().recv_timeout(Duration::from_secs(10));
+            return Err("Verbindung weg".into());
+        }
+        Ok(HttpResponse { status: 200, body: b"{\"ok\":true}".to_vec() })
+    }
+}
+
+#[test]
+fn upload_failing_after_the_clip_went_local_leaves_no_error_behind() {
+    struct Rt(Arc<Held>);
+    impl ClipRuntime for Rt {
+        fn shot_contexts(&self, _: &tell_win::extensions::ShotTarget) -> Vec<tell_win::appshot::ShotContext> {
+            vec![]
+        }
+        fn capture(&self, _: &tell_win::extensions::ShotTarget) -> Result<(String, Vec<u8>), String> {
+            Err("nie".into())
+        }
+        fn copy_clip(&self, _: &str, _: &Path) -> Result<(), String> {
+            Ok(())
+        }
+        fn start_video(&self, store: &ClipStore, partial: PartialVideo, _: &VideoRecordRequest) -> Result<Box<dyn ActiveVideoClip>, String> {
+            Ok(Box::new(FakeRec { store: store.clone(), partial, hold: None }))
+        }
+        fn share_transport(&self) -> Option<Arc<dyn HttpTransport>> {
+            Some(self.0.clone())
+        }
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let (entered, started) = std::sync::mpsc::sync_channel(4);
+    let (release, go) = std::sync::mpsc::channel();
+    let runtime = Arc::new(Rt(Arc::new(Held { entered, go: Mutex::new(go) })));
+    let exts = Extensions { clips: Some(Arc::new(ClipsExtension::new(tmp.path(), runtime))), ..Default::default() };
+    let app = App::new(tmp.path(), Arc::new(NoPlatform), exts);
+    app.route("POST", "/api/clips/worker", &json!({"url": "https://clips.example.com", "token": "geheim"})).unwrap();
+    let id = record_clip(&app, json!({}));
+    app.route("POST", &format!("/api/clips/{id}/share"), &Value::Null).unwrap();
+    started.recv_timeout(Duration::from_secs(5)).unwrap();
+    app.route("POST", &format!("/api/clips/{id}/privacy"), &json!({"privacy": "local"})).unwrap();
+    release.send(()).unwrap();
+    let s = wait_share(&app, &id);
+    assert_eq!(s["state"], "none", "{s}");
+}
+
+#[test]
+fn audio_only_leftovers_stay_visible_and_can_be_discarded() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = ClipStore::new(tmp.path());
+    let wav = tell_core::wav::encode(&vec![0i16; 48_000], 48_000);
+    let keep = store.begin_video("Nur Ton".into(), String::new(), ClipPrivacy::Standard, StudioStyle::Obsidian, 4.).unwrap();
+    std::fs::write(keep.audio_path(), &wav).unwrap();
+    // Entwurf beim Absturz zerstört: die Stimme ist trotzdem da und darf nicht unsichtbar liegen bleiben
+    let torn = store.begin_video("Zerrissen".into(), String::new(), ClipPrivacy::Confidential, StudioStyle::Obsidian, 5.).unwrap();
+    std::fs::write(torn.audio_path(), &wav).unwrap();
+    std::fs::write(torn.dir.join("pending.json"), b"{").unwrap();
+
+    let (app, _) = app_for(tmp.path(), Arc::default());
+    let ids = |app: &App| -> Vec<String> {
+        let v = app.route("GET", "/api/clips", &Value::Null).unwrap();
+        let mut ids: Vec<String> = v["recoverable"].as_array().unwrap().iter().map(|r| {
+            assert_eq!(r["audioSec"], 1.0, "{r}");
+            r["id"].as_str().unwrap().to_string()
+        }).collect();
+        ids.sort();
+        ids
+    };
+    let mut want = vec![keep.clip.id.clone(), torn.clip.id.clone()];
+    want.sort();
+    assert_eq!(ids(&app), want);
+    app.route("DELETE", &format!("/api/clips/{}", torn.clip.id), &Value::Null).unwrap();
+    assert_eq!(ids(&app), [keep.clip.id.clone()]);
+    assert!(!tmp.path().join("data/clips").join(&torn.clip.id).exists());
+    assert!(store.partial_audio_path(&keep.clip.id).unwrap().is_file(), "andere Aufnahme unberührt");
+}
+
+/// Zwischen „Stopp“ und fertigem Clip gehört die Aufnahme niemandem sonst: nicht als unterbrochen gelistet, nicht löschbar.
+/// Bricht der Abschluss ab, ist ihr Ton wieder sichtbar.
+#[test]
+fn a_recording_being_saved_is_neither_offered_as_interrupted_nor_deletable() {
+    for crash in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let (app, runtime) = app_for(tmp.path(), Arc::default());
+        let (reached, saving) = mpsc::channel();
+        let (go, wait) = mpsc::channel();
+        *runtime.hold.lock().unwrap() = Some((reached, wait));
+        let started = app.route("POST", "/api/clips/record/start", &json!({})).unwrap();
+        let id = started["recording"]["id"].as_str().unwrap();
+        let voice = ClipStore::new(tmp.path()).partial_audio_path(id).unwrap();
+        std::fs::write(&voice, tell_core::wav::encode(&[1i16; 48_000], 48_000)).unwrap();
+        let list = || app.route("GET", "/api/clips", &Value::Null).unwrap();
+        let delete = || app.route("DELETE", &format!("/api/clips/{id}"), &Value::Null).map_err(|e| e.0);
+        let discard = || app.route("DELETE", &format!("/api/clips/{id}/partial"), &Value::Null).map_err(|e| e.0);
+        std::thread::scope(|s| {
+            let stop = s.spawn(|| app.route("POST", "/api/clips/record/stop", &Value::Null));
+            saving.recv_timeout(Duration::from_secs(10)).unwrap();
+            let (listed, deleted, discarded, kept) = (list(), delete(), discard(), voice.is_file());
+            if crash { drop(go) } else { go.send(()).unwrap() }
+            let stopped = stop.join();
+            assert_eq!((&listed["recoverable"], deleted, discarded, kept), (&json!([]), Err(409), Err(409), true), "Liste, Löschen, Verwerfen, Ton noch da");
+            assert_eq!(stopped.is_err(), crash);
+        });
+        let listed = list();
+        if crash {
+            assert!(listed["recoverable"][0]["id"] == id && voice.is_file(), "{listed}");
+        } else {
+            assert!(listed["items"][0]["id"] == id && listed["recoverable"] == json!([]), "{listed}");
+        }
+        delete().unwrap();
+    }
+}
+
+/// „Verwerfen“ meint die unterbrochene Aufnahme aus der Liste. Ist sie bis zur Bestätigung gerettet, bleibt das Video.
+#[test]
+fn discarding_an_interrupted_recording_never_deletes_the_finished_video() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = ClipStore::new(tmp.path());
+    let (app, _) = app_for(tmp.path(), Arc::default());
+    let list = || app.route("GET", "/api/clips", &Value::Null).unwrap();
+    let discard = |id: &str| app.route("DELETE", &format!("/api/clips/{id}/partial"), &Value::Null).map_err(|e| e.0);
+    let interrupted = |title: &str| {
+        let p = store.begin_video(title.into(), String::new(), ClipPrivacy::Standard, StudioStyle::Obsidian, 4.).unwrap();
+        std::fs::write(p.audio_path(), tell_core::wav::encode(&[1i16; 48_000], 48_000)).unwrap();
+        p
+    };
+    let p = interrupted("Gerettet");
+    let asked = list()["recoverable"][0]["id"].as_str().unwrap().to_string();
+    // Während der Rückfrage rettet ein Neustart die Aufnahme
+    std::fs::write(p.video_path(), tiny_mp4()).unwrap();
+    app_for(tmp.path(), Arc::default());
+    assert_eq!(discard(&asked), Err(409));
+    let listed = list();
+    assert!(listed["items"][0]["id"] == asked.as_str() && listed["recoverable"] == json!([]), "{listed}");
+    assert_eq!(std::fs::read(store.video_path(&asked).unwrap()).unwrap(), tiny_mp4());
+
+    let q = interrupted("Nur Ton");
+    discard(&q.clip.id).unwrap();
+    assert!(!store.dir(&q.clip.id).unwrap().exists());
+    let listed = list();
+    assert!(listed["items"].as_array().unwrap().len() == 1 && listed["recoverable"] == json!([]), "{listed}");
+    assert_eq!((discard(&q.clip.id), discard("..")), (Err(409), Err(400)));
+}
+
+/// Eine Panik in der Laufzeit (vergiftete Sperre) darf die Videos nicht bis zum Neustart lahmlegen
+#[test]
+fn a_panicking_recorder_does_not_lock_up_the_gallery() {
+    struct Boom;
+    impl ActiveVideoClip for Boom {
+        fn id(&self) -> &str {
+            "boom"
+        }
+        fn status(&self) -> VideoRecordStatus {
+            panic!("synthetische Panik")
+        }
+        fn stop(self: Box<Self>) -> Result<(Clip, Option<String>), String> {
+            Err("Aufnahme abgebrochen.".into())
+        }
+        fn cancel(self: Box<Self>) {}
+    }
+    struct Rt(std::sync::atomic::AtomicBool);
+    impl ClipRuntime for Rt {
+        fn shot_contexts(&self, _: &tell_win::extensions::ShotTarget) -> Vec<tell_win::appshot::ShotContext> {
+            vec![]
+        }
+        fn capture(&self, _: &tell_win::extensions::ShotTarget) -> Result<(String, Vec<u8>), String> {
+            Err("nie".into())
+        }
+        fn copy_clip(&self, _: &str, _: &Path) -> Result<(), String> {
+            Ok(())
+        }
+        fn start_video(&self, store: &ClipStore, partial: PartialVideo, _: &VideoRecordRequest) -> Result<Box<dyn ActiveVideoClip>, String> {
+            if self.0.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                return Ok(Box::new(FakeRec { store: store.clone(), partial, hold: None }));
+            }
+            Ok(Box::new(Boom))
+        }
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let ext = Arc::new(ClipsExtension::new(tmp.path(), Arc::new(Rt(Default::default()))));
+    let exts = Extensions { clips: Some(ext), ..Default::default() };
+    let app = Arc::new(App::new(tmp.path(), Arc::new(NoPlatform), exts));
+    let other = app.clone();
+    assert!(std::thread::spawn(move || other.route("POST", "/api/clips/record/start", &json!({}))).join().is_err(), "Panik erwartet");
+    assert!(app.route("GET", "/api/clips", &Value::Null).is_ok());
+    record_clip(&app, json!({"title": "danach"}));
 }

@@ -2,7 +2,8 @@ import Foundation
 
 /// Record typing logs' files: `TypingLogs/yyyy-MM-dd.ndjson` in the App Group, one per
 /// local day, kept 14 days and at most 64 MB each. Events are encoded and appended on one
-/// serial utility queue; every failure (no Full Access, a full disk) drops events silently.
+/// serial utility queue; every failure (no Full Access, a full disk, a file that stays in the
+/// backup or unprotected) drops events silently.
 nonisolated final class TypingLogStore: @unchecked Sendable {
     static let folderName = "TypingLogs"
     static let fileExtension = "ndjson"
@@ -10,6 +11,7 @@ nonisolated final class TypingLogStore: @unchecked Sendable {
     static let dailyCap = 64 * 1024 * 1024
     /// Room kept under the cap so the `cap_reached` line always fits.
     static let capReserve = 1024
+    private static let fileProtection = FileProtectionType.completeUntilFirstUserAuthentication
 
     static var defaultDirectory: URL? {
         FileManager.default
@@ -27,6 +29,8 @@ nonisolated final class TypingLogStore: @unchecked Sendable {
     let directory: URL?
     let cap: Int
     private let calendar: Calendar
+    private let requireBackupExcluded: @Sendable (URL) throws -> Void
+    private let requireFileProtection: @Sendable (URL) throws -> Void
     private let queue = DispatchQueue(label: "app.usetell.typing-log.writer", qos: .utility)
 
     private struct OpenFile {
@@ -45,10 +49,19 @@ nonisolated final class TypingLogStore: @unchecked Sendable {
     /// Touched only on `queue`.
     private var file: OpenFile?
 
-    init(directory: URL? = TypingLogStore.defaultDirectory, cap: Int = TypingLogStore.dailyCap, calendar: Calendar = TypingLogStore.localCalendar) {
+    /// `requireBackupExcluded` and `requireFileProtection` let a test fail either step.
+    init(
+        directory: URL? = TypingLogStore.defaultDirectory,
+        cap: Int = TypingLogStore.dailyCap,
+        calendar: Calendar = TypingLogStore.localCalendar,
+        requireBackupExcluded: @escaping @Sendable (URL) throws -> Void = TypingLogStore.requireBackupExcluded,
+        requireFileProtection: @escaping @Sendable (URL) throws -> Void = TypingLogStore.requireFileProtection
+    ) {
         self.directory = directory
         self.cap = cap
         self.calendar = calendar
+        self.requireBackupExcluded = requireBackupExcluded
+        self.requireFileProtection = requireFileProtection
     }
 
     // MARK: - Writing
@@ -145,9 +158,13 @@ nonisolated final class TypingLogStore: @unchecked Sendable {
         let manager = FileManager.default
         do {
             try manager.createDirectory(at: directory, withIntermediateDirectories: true)
+            try requireBackupExcluded(directory)
+            try requireFileProtection(directory)
             if !manager.fileExists(atPath: url.path) {
-                guard manager.createFile(atPath: url.path, contents: nil) else { return nil }
+                guard manager.createFile(atPath: url.path, contents: nil, attributes: [.protectionKey: Self.fileProtection]) else { return nil }
             }
+            try requireBackupExcluded(url)
+            try requireFileProtection(url)
             let handle = try FileHandle(forWritingTo: url)
             let bytes = Int(try handle.seekToEnd())
             return OpenFile(
@@ -162,6 +179,23 @@ nonisolated final class TypingLogStore: @unchecked Sendable {
         } catch {
             return nil
         }
+    }
+
+    static func requireBackupExcluded(_ url: URL) throws {
+        var target = url
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try target.setResourceValues(values)
+        // A fresh URL: `target` answers from its cache.
+        let stored = try URL(fileURLWithPath: url.path).resourceValues(forKeys: [.isExcludedFromBackupKey])
+        guard stored.isExcludedFromBackup == true else { throw CocoaError(.fileWriteUnknown) }
+    }
+
+    static func requireFileProtection(_ url: URL) throws {
+        try FileManager.default.setAttributes([.protectionKey: fileProtection], ofItemAtPath: url.path)
+        // `attributesOfItem` has no protection class in the Simulator; the URL's value does.
+        let stored = try URL(fileURLWithPath: url.path).resourceValues(forKeys: [.fileProtectionKey])
+        guard stored.fileProtection == .completeUntilFirstUserAuthentication else { throw CocoaError(.fileWriteUnknown) }
     }
 
     /// Whether a file already holds its `cap_reached` line (another process wrote it).

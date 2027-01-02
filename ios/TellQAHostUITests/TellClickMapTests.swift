@@ -4,8 +4,7 @@ import XCTest
 /// tap changes must show, and a setting must still be there after the settings were closed. What
 /// each setting then does to the keyboard and the text is `SettingsEffectTests`' part.
 ///
-/// Simulator only: the demo data is in memory and the settings belong to the fixture, while an
-/// iPhone has someone's own.
+/// Simulator only. Only the disposable smoke simulator writes to Tell's real store.
 @MainActor
 final class TellClickMapTests: XCTestCase {
     private var app: XCUIApplication!
@@ -35,12 +34,23 @@ final class TellClickMapTests: XCTestCase {
         expect("Tastatur", is: "Diktierleiste")
 
         // Only the dictation bar starts by itself; what only the full keyboard has is gone.
+        XCTAssertFalse(toggleElement("Live-Vorschau").exists)
         open("Erweitert", title: "Erweitert")
         row("Autostart")
         XCTAssertFalse(app.switches["Autokorrektur"].exists)
         pick("Immer", in: "Autostart")
         back()
         pick("Vollständig", in: "Tastatur")
+        let preview = isOn("Live-Vorschau")
+        flip("Live-Vorschau")
+        reopenSettings()
+        XCTAssertEqual(isOn("Live-Vorschau"), !preview)
+        // The dictation bar only hides the choice.
+        pick("Diktierleiste", in: "Tastatur")
+        XCTAssertTrue(toggleElement("Live-Vorschau").waitForNonExistence(timeout: 3))
+        pick("Vollständig", in: "Tastatur")
+        XCTAssertEqual(isOn("Live-Vorschau"), !preview)
+        flip("Live-Vorschau")
         pick("Ausformuliert", in: "Stil")
         open("Erweitert", title: "Erweitert")
         XCTAssertTrue(toggle("Autokorrektur").exists)
@@ -49,7 +59,7 @@ final class TellClickMapTests: XCTestCase {
 
     func test21_InstantStartStaysAsChosen() {
         app = QALab.launchTell(fixture: "settings-start")
-        let label = "Automatisch bereithalten"
+        let label = "Sofortstart"
         let before = isOn(label)
         flip(label)
         reopenSettings()
@@ -64,7 +74,7 @@ final class TellClickMapTests: XCTestCase {
         app = QALab.launchTell(fixture: "settings-advanced-changed")
         app.navigationBars["Erweitert"].qaWait(10, "Erweitert")
         let switches = ["Übersetzen", "Autokorrektur", "Kraftausdrücke vorschlagen", "Zahlenreihe", "Haptik", "Mein Tippen lernen"]
-        let menus = [("Mitlesen", ["Aus", "Vorschau"]), ("Mikrofon", ["iPhone", "Automatisch"]), ("Tell-Taste", ["Links", "Rechts"])]
+        let menus = [("Mikrofon", ["iPhone", "Automatisch"]), ("Tell-Taste", ["Links", "Rechts"])]
         // „Von dir geändert“ goes back to what Tell does and then no longer shows.
         let changed = ["Ähms entfernen", "Zahlen als Ziffern"].filter { find(toggleElement($0)) }
         XCTAssertEqual(changed, ["Ähms entfernen", "Zahlen als Ziffern"])
@@ -86,6 +96,41 @@ final class TellClickMapTests: XCTestCase {
         XCTAssertTrue(find(learned), "Previously learned data stays accessible with learning off")
         learned.tap()
         app.navigationBars["Gelerntes"].qaWait(5, "Gelerntes")
+    }
+
+    func test28_LearnedCorrectionsAreFoundChangedAndDeleted() {
+        app = QALab.launchTell(fixture: "settings-advanced-changed")
+        app.navigationBars["Erweitert"].qaWait(10, "Erweitert")
+        let learned = app.buttons["typing-learned-open"]
+        find(learned)
+        learned.tap()
+        let all = app.buttons["typing-corrections-open"]
+        all.qaWait(5, "Alle ansehen und bearbeiten")
+        find(all)
+        all.tap()
+        let rows = app.buttons.matching(identifier: "typing-correction-row")
+        let search = app.searchFields.firstMatch.qaWait(5, "Suche")
+        search.tap()
+        search.typeText("xyz")
+        XCTAssertTrue(rows.firstMatch.waitForNonExistence(timeout: 3), "Nothing matches")
+        search.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: 3) + "teh")
+        let row = rows.firstMatch.qaWait(3, "teh → the")
+        XCTAssertGreaterThanOrEqual(row.frame.height, 44)
+
+        row.tap()
+        let save = app.buttons["typing-correction-save"].firstMatch.qaWait(5, "Sichern")
+        XCTAssertFalse(save.isEnabled, "Nothing changed yet")
+        let target = app.alerts.textFields.firstMatch
+        target.typeText(" zwei")
+        XCTAssertFalse(save.isEnabled, "One word only")
+        target.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: 8) + "Telefon")
+        XCTAssertTrue(save.isEnabled)
+        save.tap()
+        rows.matching(NSPredicate(format: "label CONTAINS 'Telefon'")).firstMatch.qaWait(5, "teh → Telefon")
+
+        rows.firstMatch.swipeLeft()
+        app.buttons["Löschen"].firstMatch.qaWait(3, "Löschen").tap()
+        XCTAssertTrue(rows.firstMatch.waitForNonExistence(timeout: 5), "Deleted")
     }
 
     func test23_ClearingTheEmojiHistoryAsksFirst() {
@@ -208,8 +253,7 @@ final class TellClickMapTests: XCTestCase {
         let last = history("Viele Grüße und bis Donnerstag!")
         XCTAssertTrue(find(last), "Demo history")
         last.swipeLeft()
-        // Every row now also has a visible share button. Only the revealed swipe
-        // action sits next to Delete. A global firstMatch shared the first dictation.
+        // The share action belongs to this row and sits next to Delete.
         let delete = app.buttons["Löschen"].firstMatch.qaWait(4, "Swipe actions").frame
         let actions = app.buttons.matching(NSPredicate(format: "label == %@", "Teilen"))
             .allElementsBoundByIndex.filter { $0.frame.midX > delete.maxX && abs($0.frame.midY - delete.midY) < 1 }
@@ -248,23 +292,36 @@ final class TellClickMapTests: XCTestCase {
     // MARK: Wörter und Suche
 
     func test31_WordsAndSnippetsComeAndGo() {
-        app = QALab.launchTell(fixture: "build13-woerter")
+        let persistent = ProcessInfo.processInfo.environment["TELL_QA_PERSISTENCE"] == "1"
+        if persistent {
+            app = XCUIApplication(bundleIdentifier: QALab.tellBundleID)
+            app.launchArguments = ["-onboarding.completed", "YES", "-tell.sync.bonjourEnabled", "NO",
+                                   "-tell.sync.relayURL", "http://127.0.0.1:9"]
+            app.launch()
+            app.buttons["Wörter"].firstMatch.qaWait(10, "Words tab").tap()
+        } else {
+            app = QALab.launchTell(fixture: "build13-woerter")
+        }
         let field = app.textFields.matching(NSPredicate(format: "placeholderValue BEGINSWITH 'Neues Wort'")).firstMatch
         field.qaWait(10, "Wörter")
         XCTAssertFalse(app.buttons["Wort hinzufügen"].isEnabled, "Nothing to add yet")
         field.tap()
         field.typeText("Zwirbelfix")
         app.buttons["Wort hinzufügen"].tap()
-        app.buttons["Zwirbelfix entfernen"].qaWait(4, "Added")
+        // The restored keyboard otherwise covers the middle of the row during the swipe.
+        let done = app.keyboards.buttons["Done"].firstMatch
+        if done.exists { done.tap() }
+        XCTAssertFalse(app.buttons["Zwirbelfix entfernen"].exists)
 
         // The word alone: what Tell hears is added by tapping it (the row says so in its hint and the footer).
         app.buttons.matching(NSPredicate(format: "label == 'Zwirbelfix'")).firstMatch.qaWait(4, "The word's row").tap()
         let alias = app.alerts["Gehört als"].qaWait(4, "Heard as")
         alias.textFields.firstMatch.typeText("zwirbel fix")
         alias.buttons["Sichern"].tap()
-        app.buttons.matching(NSPredicate(format: "label CONTAINS 'zwirbel fix'")).firstMatch.qaWait(4, "The alias shows")
-        app.buttons["Zwirbelfix entfernen"].tap()
-        XCTAssertTrue(app.buttons["Zwirbelfix entfernen"].waitForNonExistence(timeout: 4))
+        let word = app.buttons.matching(NSPredicate(format: "label CONTAINS 'zwirbel fix'")).firstMatch
+        word.qaWait(4, "The alias shows").swipeLeft()
+        app.buttons["Zwirbelfix entfernen"].qaWait(4, "Remove word").tap()
+        XCTAssertTrue(word.waitForNonExistence(timeout: 4))
 
         app.buttons["Snippets"].firstMatch.tap()
         let trigger = app.textFields.matching(NSPredicate(format: "placeholderValue BEGINSWITH 'Neues Kürzel'")).firstMatch
@@ -274,8 +331,19 @@ final class TellClickMapTests: XCTestCase {
         text.qaWait(4, "What it becomes").tap()
         text.typeText("Schöne Grüße")
         app.buttons["Snippet sichern"].tap()
-        app.buttons["gruss entfernen"].qaWait(4, "Added").tap()
-        XCTAssertTrue(app.buttons["gruss entfernen"].waitForNonExistence(timeout: 4))
+        let snippet = app.descendants(matching: .any)
+            .matching(NSPredicate(format: "identifier == 'snippet-row' AND label BEGINSWITH 'gruss'")).firstMatch
+        XCTAssertTrue(find(snippet), "Added")
+        if persistent {
+            app.terminate()
+            app.launch()
+            app.buttons["Wörter"].firstMatch.qaWait(10, "Words after relaunch").tap()
+            app.buttons["Snippets"].firstMatch.qaWait(4, "Snippets after relaunch").tap()
+            XCTAssertTrue(snippet.qaWait(4, "Saved snippet").label.contains("Schöne Grüße"))
+        }
+        snippet.swipeLeft()
+        app.buttons["gruss entfernen"].qaWait(4, "Remove snippet").tap()
+        XCTAssertTrue(snippet.waitForNonExistence(timeout: 4))
     }
 
     func test32_SearchFindsFiltersAndCopies() {

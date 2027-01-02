@@ -63,6 +63,7 @@ impl LocalModel {
             runtime: self.home.join("runtime/libonnxruntime.so"),
             threads: asr::auto_threads(config.int("num-threads")),
             language: config.string("cohere-language"),
+            config: Some(paths.config()),
             mode: asr::CohereMode::parse(&config.string("cohere-mode")),
         }
     }
@@ -82,21 +83,22 @@ impl Recognition for LocalModel {
     }
 }
 
+/// Stand einer [`Engine`]
 enum Loading {
     Running,
     Ready(SharedEngine),
     Failed(Instant),
 }
 
-/// Erkennung eines Meetings: lädt im Hintergrund ab dem Start, endet mit dem Meeting (und gibt den Speicher frei)
-struct Engine {
+/// Erkennung eines Meetings oder Videos: lädt im Hintergrund ab dem Start, endet mit ihm (und gibt den Speicher frei)
+pub(crate) struct Engine {
     source: Arc<dyn Recognition>,
     state: Mutex<Loading>,
     loaded: Condvar,
 }
 
 impl Engine {
-    fn prepare(source: Arc<dyn Recognition>) -> Arc<Self> {
+    pub(crate) fn prepare(source: Arc<dyn Recognition>) -> Arc<Self> {
         let engine = Arc::new(Self { source, state: Mutex::new(Loading::Running), loaded: Condvar::new() });
         engine.load();
         engine
@@ -113,7 +115,7 @@ impl Engine {
             *me.state() = match result {
                 Ok(engine) => Loading::Ready(engine),
                 Err(e) => {
-                    eprintln!("tell: Spracherkennung für das Meeting lädt nicht: {e}");
+                    eprintln!("tell: Spracherkennung lädt nicht: {e}");
                     Loading::Failed(Instant::now())
                 }
             };
@@ -136,7 +138,7 @@ impl Engine {
         None
     }
     /// Für den Abschluss: ein noch ladendes Modell abwarten, sonst wäre bei „Nur Text“ alles Gesagte weg
-    fn wait(&self) -> Option<SharedEngine> {
+    pub(crate) fn wait(&self) -> Option<SharedEngine> {
         let waiting = self.loaded.wait_timeout_while(self.state(), LOAD_PATIENCE, |s| matches!(s, Loading::Running));
         match &*waiting.unwrap_or_else(PoisonError::into_inner).0 {
             Loading::Ready(engine) => Some(engine.clone()),
@@ -152,7 +154,7 @@ impl Engine {
 
 /// Gibt die Sperre ausdrücklich frei: Ein gerade gestarteter Prozess erbt die Datei bis zu seinem `exec` und hielte sie sonst
 /// über das Schließen hinaus gesperrt.
-struct LockGuard(File);
+pub(crate) struct LockGuard(File);
 
 impl Drop for LockGuard {
     fn drop(&mut self) {
@@ -162,7 +164,11 @@ impl Drop for LockGuard {
 
 /// Nur ein Tell je Datenordner nimmt auf: `tell ui` kann mehrfach laufen. Endet der Prozess, ist die Sperre frei.
 fn recording_lock(home: &Path) -> io::Result<Option<LockGuard>> {
-    let file = File::options().create(true).truncate(false).read(true).write(true).open(home.join("meeting.lock"))?;
+    lock_file(&home.join("meeting.lock"))
+}
+
+pub(crate) fn lock_file(path: &Path) -> io::Result<Option<LockGuard>> {
+    let file = File::options().create(true).truncate(false).read(true).write(true).open(path)?;
     match file.try_lock() {
         Ok(()) => Ok(Some(LockGuard(file))),
         Err(std::fs::TryLockError::WouldBlock) => Ok(None),
@@ -170,9 +176,19 @@ fn recording_lock(home: &Path) -> io::Result<Option<LockGuard>> {
     }
 }
 
+impl LockGuard {
+    /// Kennung der laufenden Aufnahme, für [`locked_by`] in anderen Prozessen
+    pub(crate) fn name(&mut self, id: &str) -> io::Result<()> {
+        self.0.set_len(0)?;
+        self.0.seek(SeekFrom::Start(0))?;
+        self.0.write_all(id.as_bytes())?;
+        self.0.flush()
+    }
+}
+
 /// Läuft `id` gerade in einem anderen Prozess? Fail-closed bei nicht öffenbarer Sperrdatei oder leerer/unlesbarer Kennung.
-fn locked_meeting_matches(home: &Path, id: &str) -> bool {
-    let mut file = match File::open(home.join("meeting.lock")) {
+pub(crate) fn locked_by(path: &Path, id: &str) -> bool {
+    let mut file = match File::open(path) {
         Ok(file) => file,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return false,
         Err(_) => return true,
@@ -213,13 +229,7 @@ impl LinuxMeetingLauncher {
             .ok_or("In einem anderen Tell-Fenster läuft schon ein Meeting.")?;
         let m = session.meeting();
         let (id, title, started, privacy) = (m.id.clone(), m.title.clone(), m.started, m.privacy);
-        (|| -> io::Result<()> {
-            lock.0.set_len(0)?;
-            lock.0.seek(SeekFrom::Start(0))?;
-            lock.0.write_all(id.as_bytes())?;
-            lock.0.flush()
-        })()
-        .map_err(|e| format!("Meeting-Sperre nicht schreibbar: {e}"))?;
+        lock.name(&id).map_err(|e| format!("Meeting-Sperre nicht schreibbar: {e}"))?;
         capture_command(&*self.audio.runner, None).map_err(|e| e.to_string())?;
         if !session.mode().keeps_audio() {
             // Ohne Erkennung bliebe von „Nur Text“ nichts übrig. Das sagt Tell vorher, nicht nach dem Gespräch.
@@ -290,7 +300,8 @@ impl ActiveMeetingHandle for LinuxActiveMeeting {
     }
     fn levels(&self) -> (f32, f32, Option<String>) {
         let status = self.capture.status();
-        let warning = [status.warning, self.engine.problem()].into_iter().flatten().reduce(|a, b| format!("{a} {b}"));
+        let muted = self.capture.newly_muted().then(|| "Mikrofon ist stumm. Stummschaltung oder Gerät prüfen.".to_string());
+        let warning = [muted, status.warning, self.engine.problem()].into_iter().flatten().reduce(|a, b| format!("{a} {b}"));
         (status.mic_level, status.sys_level, warning)
     }
     fn mark(&mut self, text: String) -> Result<(), String> {
@@ -298,6 +309,12 @@ impl ActiveMeetingHandle for LinuxActiveMeeting {
     }
     fn write_note(&mut self, note_id: &str, text: &str, anchor_sec: f64) -> Result<(), String> {
         self.capture.write_note(Some(note_id.to_string()).filter(|n| !n.is_empty()), text.to_string(), anchor_sec)
+    }
+    fn pause(&mut self) -> Result<(), String> {
+        self.capture.pause()
+    }
+    fn resume(&mut self) -> Result<(), String> {
+        self.capture.resume()
     }
     fn stop(self: Box<Self>) -> Result<(Meeting, Option<String>), String> {
         let Self { capture, engine, _active, _lock, .. } = *self;
@@ -317,9 +334,9 @@ impl Extension for LinuxMeetings {
         if method != "GET" {
             if let Some(tail) = path.strip_prefix("/api/meetings/") {
                 let id = tail.split('/').next().unwrap_or("");
-                if !matches!(id, "" | "start" | "stop" | "notice") {
+                if !matches!(id, "" | "start" | "pause" | "resume" | "stop" | "notice") {
                     let owned_here = self.local_active.lock().unwrap_or_else(PoisonError::into_inner).as_deref() == Some(id);
-                    if !owned_here && locked_meeting_matches(&self.home, id) {
+                    if !owned_here && locked_by(&self.home.join("meeting.lock"), id) {
                         return Err(RpcError(409, "Laufendes Meeting erst beenden.".into()));
                     }
                 }

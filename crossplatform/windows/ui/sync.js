@@ -1,6 +1,6 @@
 function pageSync(root) {
   let sy = null, phaseSig = "";
-  const body = el("div", null, el("div", { class: "skel", style: "height:90px" }));
+  const body = el("div", null, el("div", { class: "skel tall" }));
   // Geräte-Sync gehört in der neuen Einstellungs-Navigation (Track A) zu „Allgemein“
   const head = backHead("Geräte-Sync", "#/einstellungen/allgemein", "Zurück zu Einstellungen");
   $(".grow", head).append(el("p", { class: "sub" }, "Wörter, Snippets und Meetings auf deinen Geräten."));
@@ -57,10 +57,10 @@ function pageSync(root) {
     };
     pair.onclick = doPair; input.addEventListener("keydown", e => { if (e.key === "Enter") doPair(); });
     const pairCard = el("div", { class: "card pair" },
-      el("div", { style: "font-weight:600" }, "Mit Mac oder iPhone koppeln"),
-      el("div", { style: "color:var(--ink-2);font-size:12.5px;margin-top:2px" }, "Kopplungs-Link oder die 12 Wiederherstellungs-Wörter von deinem anderen Gerät."),
+      el("div", { class: "pair-t" }, "Mit Mac oder iPhone koppeln"),
+      el("div", { class: "pair-s" }, "Kopplungs-Link oder die 12 Wiederherstellungs-Wörter von deinem anderen Gerät."),
       el("div", { class: "row-in" }, input, pair), err);
-    body.replaceChildren(off, el("div", { style: "height:12px" }), pairCard);
+    body.replaceChildren(off, pairCard);
   }
 
   // Schlüssel auf der Platte unlesbar: nichts anbieten, was ihn braucht. Beiseitegelegt wird er nur nach Rückfrage.
@@ -68,7 +68,7 @@ function pageSync(root) {
     const again = el("button", { class: "btn primary", type: "button" }, "Erneut prüfen");
     const reset = el("button", { class: "btn danger", type: "button" }, "Neu einrichten …");
     reset.onclick = async () => {
-      if (!await confirmDialog({ title: "Sync neu einrichten?", body: "Legt nur den unlesbaren Sync-Schlüssel auf diesem PC beiseite. Wörter, Snippets und Meetings bleiben. Danach koppelst du mit deinen 12 Wörtern oder dem Kopplungs-Link von einem anderen Gerät. Fehlt dir beides, startest du einen neuen Sync.", confirm: "Schlüssel beiseitelegen", danger: true })) return;
+      if (!await confirmDialog({ title: "Sync neu einrichten?", body: "Legt nur den unlesbaren Sync-Schlüssel auf diesem Gerät beiseite. Wörter, Snippets und Meetings bleiben. Danach koppelst du mit deinen 12 Wörtern oder dem Kopplungs-Link von einem anderen Gerät. Fehlt dir beides, startest du einen neuen Sync.", confirm: "Schlüssel beiseitelegen", danger: true })) return;
       // Ob er weicht, entscheidet der Server im selben Schritt: Ein wieder lesbarer Schlüssel bleibt.
       settle(async () => (await POST("/api/sync/disable", { onlyIfUnreadable: true })).removed);
     };
@@ -87,7 +87,7 @@ function pageSync(root) {
     again.onclick = () => settle();
     const actions = el("div", { class: "sync-actions" }, again, reset);
     const card = el("div", { class: "card sync-unreadable", role: "alert" }, emptyState("warn", "Sync-Schlüssel nicht lesbar",
-      "Der Abgleich pausiert. Deine Wörter, Snippets und Meetings auf diesem PC sind davon nicht betroffen.", actions));
+      "Der Abgleich pausiert. Deine Wörter, Snippets und Meetings auf diesem Gerät sind davon nicht betroffen.", actions));
     if (sy.lastError) actions.before(el("div", { class: "err" }, sy.lastError));
     body.replaceChildren(card);
   }
@@ -95,7 +95,7 @@ function pageSync(root) {
   function renderOn() {
     const syncing = /sync|run|busy/i.test(sy.phase || "");
     const now = el("button", { class: "btn primary", type: "button", disabled: syncing || null }, syncing ? "Gleicht ab …" : "Jetzt abgleichen");
-    now.onclick = async () => { now.disabled = true; now.textContent = "Gleicht ab …"; try { await POST("/api/sync/now"); await load(true); toast("Abgeglichen"); } catch (e) { fail(e); now.disabled = false; now.textContent = "Jetzt abgleichen"; } };
+    now.onclick = async () => { now.disabled = true; now.textContent = "Gleicht ab …"; try { const result = await POST("/api/sync/now"); await load(true); toast(result.quarantined ? "Einige Pakete sind noch nicht lesbar." : "Abgeglichen"); } catch (e) { fail(e); now.disabled = false; now.textContent = "Jetzt abgleichen"; } };
     const last = toDate(sy.lastSync);
     const lastLine = last ? `Zuletzt abgeglichen ${relTime(last)}` : "Zuletzt abgeglichen: noch nie";
     // Ehrlich: ein einzelner lokaler Schlüssel richtet dieses Gerät ein, er koppelt noch keine anderen Geräte.
@@ -107,8 +107,8 @@ function pageSync(root) {
       try { await POST("/api/sync/background", { enabled: v }); toast(v ? "Hintergrund-Sync an" : "Hintergrund-Sync aus"); await load(true); }
       catch (e) { b.setAttribute("aria-checked", String(!v)); fail(e); } finally { b.disabled = false; }
     }, "Im Hintergrund abgleichen");
-    const backgroundCard = el("div", { class: "card", style: "margin-top:12px" },
-      row("Im Hintergrund abgleichen", `Alle ${sy.intervalMin || 15} Minuten und kurz nach dem Aufwachen des PCs.`, background));
+    const backgroundCard = el("div", { class: "card sync-card" },
+      row("Im Hintergrund abgleichen", `Alle ${sy.intervalMin || 15} Minuten und kurz nach dem Aufwachen.`, background));
 
     // QR und Kopplungs-Link enthalten die 12 Wörter: erst auf Klick geladen, beim Ausblenden wieder weg.
     let loading = false;
@@ -155,10 +155,10 @@ function pageSync(root) {
       };
       advBody.append(el("div", { class: "blk" }, el("div", { class: "top" }, el("div", { class: "t" }, "Wiederherstellungs-Wörter"), reveal), el("div", { class: "s" }, "Die 12 Wörter lassen sich hier mit Bestätigung erneut anzeigen. Wer sie kennt, kann den Sync auf einem neuen Gerät einrichten.")));
     }
-    advBody.append(el("div", { class: "blk" }, el("div", { class: "top" }, el("div", { class: "t" }, "Relay-Adresse")), el("div", { class: "mono", style: "color:var(--ink-2)" }, sy.relayUrl || "Standard")));
+    advBody.append(el("div", { class: "blk" }, el("div", { class: "top" }, el("div", { class: "t" }, "Relay-Adresse")), el("div", { class: "mono quiet" }, sy.relayUrl || "Standard")));
     const rotate = el("button", { class: "btn", type: "button" }, "Schlüssel wechseln …");
     rotate.onclick = async () => {
-      if (!await confirmDialog({ title: "Sync-Schlüssel wechseln?", body: "Der alte Tresor auf dem Relay wird geleert, dieser PC lädt alles mit dem neuen Schlüssel hoch. Andere Geräte koppelst du danach mit den neuen 12 Wörtern.", confirm: "Schlüssel wechseln" })) return;
+      if (!await confirmDialog({ title: "Sync-Schlüssel wechseln?", body: "Der alte Tresor auf dem Relay wird geleert, dieses Gerät lädt alles mit dem neuen Schlüssel hoch. Andere Geräte koppelst du danach mit den neuen 12 Wörtern.", confirm: "Schlüssel wechseln" })) return;
       rotate.disabled = true;
       try {
         const r = await POST("/api/sync/rotate-key", { confirm: true });
@@ -170,23 +170,23 @@ function pageSync(root) {
     advBody.append(el("div", { class: "blk" }, el("div", { class: "top" }, el("div", { class: "t" }, "Schlüssel wechseln"), rotate), el("div", { class: "s" }, "Wenn die 12 Wörter in falsche Hände geraten sein könnten.")));
     const clear = el("button", { class: "btn danger", type: "button" }, "Sync-Tresor leeren …");
     clear.onclick = async () => {
-      if (!await typedConfirm({ title: "Sync-Tresor leeren?", body: "Löscht alle verschlüsselten Daten dieses Tresors auf dem Relay und trennt diesen PC. Lokale Wörter, Snippets und Meetings bleiben. Noch gekoppelte Geräte laden ihren Stand beim nächsten Abgleich wieder hoch.", word: "LEEREN", confirm: "Tresor leeren" })) return;
+      if (!await typedConfirm({ title: "Sync-Tresor leeren?", body: "Löscht alle verschlüsselten Daten dieses Tresors auf dem Relay und trennt dieses Gerät. Lokale Wörter, Snippets und Meetings bleiben. Noch gekoppelte Geräte laden ihren Stand beim nächsten Abgleich wieder hoch.", word: "LEEREN", confirm: "Tresor leeren" })) return;
       clear.disabled = true;
       try { const r = await POST("/api/sync/clear-vault", { confirm: "LEEREN" }); toast(`Tresor geleert (${plural(r.deleted || 0, "Eintrag", "Einträge")})`); await load(true); refreshStatus(); }
       catch (e) { fail(e); clear.disabled = false; }
     };
-    advBody.append(el("div", { class: "blk" }, el("div", { class: "top" }, el("div", { class: "t" }, "Sync-Tresor leeren")), el("div", { class: "s", style: "margin-bottom:10px" }, "Entfernt alle Sync-Daten vom Relay. Zum Bestätigen LEEREN eintippen."), clear));
-    const disc = el("button", { class: "btn danger", type: "button" }, "Sync auf diesem PC trennen …");
+    advBody.append(el("div", { class: "blk" }, el("div", { class: "top" }, el("div", { class: "t" }, "Sync-Tresor leeren")), el("div", { class: "s gap" }, "Entfernt alle Sync-Daten vom Relay. Zum Bestätigen LEEREN eintippen."), clear));
+    const disc = el("button", { class: "btn danger", type: "button" }, "Sync auf diesem Gerät trennen …");
     disc.onclick = async () => {
-      if (!await confirmDialog({ title: "Sync auf diesem PC trennen?", body: "Löscht nur den Sync-Schlüssel auf diesem PC. Wörterbuch, Snippets und Meetings bleiben.", confirm: "Trennen", danger: true })) return;
+      if (!await confirmDialog({ title: "Sync auf diesem Gerät trennen?", body: "Löscht nur den Sync-Schlüssel auf diesem Gerät. Wörterbuch, Snippets und Meetings bleiben.", confirm: "Trennen", danger: true })) return;
       try { await POST("/api/sync/disable"); toast("Sync getrennt"); await load(true); refreshStatus(); } catch (e) { fail(e); }
     };
-    advBody.append(el("div", { class: "blk" }, el("div", { class: "top" }, el("div", { class: "t" }, "Trennen")), el("div", { class: "s", style: "margin-bottom:10px" }, "Andere Geräte gleichen danach ohne diesen PC weiter ab."), disc));
+    advBody.append(el("div", { class: "blk" }, el("div", { class: "top" }, el("div", { class: "t" }, "Trennen")), el("div", { class: "s gap" }, "Andere Geräte gleichen danach ohne dieses Gerät weiter ab."), disc));
     // Jeder neue Stand baut die Seite um. Aufgeklapptes bleibt dabei offen, sonst verschwinden Knöpfe unter der Maus.
     const advOpen = $("button.disclose", body)?.getAttribute("aria-expanded") === "true";
     const [advBtn, advPanel] = accordion("Erweitert", advBody, "Wörter, Relay, Schlüssel, Tresor, Trennen", advOpen);
-    const advCard = el("div", { class: "card", style: "margin-top:12px" }, advBtn, advPanel);
-    body.replaceChildren(status, el("div", { style: "height:12px" }), addCard, advCard);
+    const advCard = el("div", { class: "card sync-card" }, advBtn, advPanel);
+    body.replaceChildren(status, addCard, advCard);
     status.after(backgroundCard);
   }
   load(true);

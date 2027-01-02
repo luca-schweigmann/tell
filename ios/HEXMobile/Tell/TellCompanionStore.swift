@@ -26,7 +26,7 @@ final class TellCompanionStore {
         didSet {
             regroupHistory()
             searchRevision &+= 1
-            publishRecentDictationsIfNeeded()
+            publishRecentDictationsNow()
         }
     }
     /// `history` by day, made only when `history` or the day changes (never per frame in `TellVerlaufView.body`).
@@ -45,13 +45,34 @@ final class TellCompanionStore {
     /// Meeting lookup by ID for detail views and sync (O(1) instead of scanning the whole list
     /// on every `body` access).
     @ObservationIgnored private var meetingLookup: [String: TellMeeting] = [:]
-    var glossary: TellGlossary = TellGlossary() { didSet { searchRevision &+= 1 } }
+    var glossary = TellGlossary() {
+        didSet {
+            wordRows = nil
+            searchRevision &+= 1
+        }
+    }
+    @ObservationIgnored private var wordRows: (locale: Locale, entries: [TellWordEntry])?
     var snippets: TellSnippetBook = TellSnippetBook() { didSet { searchRevision &+= 1 } }
+
+    /// Why `Wörter` or the snippets on screen are not what is, or should be, on disk.
+    enum StorageProblem: Equatable {
+        /// The file exists but can't be read: nothing is written and nothing is synced until it can be.
+        case unreadable
+        /// The last change could not be written and was not kept.
+        case notSaved
+    }
+    private(set) var glossaryProblem: StorageProblem?
+    private(set) var snippetsProblem: StorageProblem?
+    /// Whether this process has read `glossary.json` and `snippets.json`. Until then `glossary` and `snippets` are not
+    /// what is stored, so they are never written or synced.
+    @ObservationIgnored private var glossaryLoaded = true
+    @ObservationIgnored private var snippetsLoaded = true
     /// Set to `true` during `--snap-state build13-*` so demo fixtures never overwrite user files.
     private(set) var isSnapshotFixture = false
-    /// Mirrors the newest three dictations into the App Group for the keyboard's long-press
-    /// history. Unit tests turn this off so they never write the real App Group defaults.
-    @ObservationIgnored private var publishesRecentDictations = true
+    /// Reopen the suite after a locked launch. A private defaults store cannot reach the keyboard.
+    @ObservationIgnored private let keyboardDefaults: () -> UserDefaults?
+    /// Whether the keyboard has the current `history`. Until then every drain tries again.
+    @ObservationIgnored private var recentDictationsPublished = false
     /// Meetings being summarized right now.
     private(set) var summarizingMeetingIDs: Set<String> = []
 
@@ -99,7 +120,8 @@ final class TellCompanionStore {
         snippetStore: TellSnippetStore = TellSnippetStore(),
         sync: TellSyncController? = nil,
         agents: MobileAgents? = nil,
-        makeSummarizer: (() -> TellMeetingSummarizer)? = nil
+        makeSummarizer: (() -> TellMeetingSummarizer)? = nil,
+        keyboardDefaults: (() -> UserDefaults?)? = nil
     ) {
         self.historyStore = historyStore
         self.meetingStore = meetingStore
@@ -113,7 +135,12 @@ final class TellCompanionStore {
             isTesting ? TellMeetingSummarizer(enricher: ExtractiveEnricher()) : TellMeetingSummarizer()
         }
 
-        publishesRecentDictations = !isTesting
+        self.keyboardDefaults = keyboardDefaults ?? {
+            guard !isTesting, FileManager.default.containerURL(
+                forSecurityApplicationGroupIdentifier: TellAppGroup.identifier
+            ) != nil else { return nil }
+            return TellAppGroup.sharedGroupDefaults ?? UserDefaults(suiteName: TellAppGroup.identifier)
+        }
         if !isTesting {
             reloadAll()
         }
@@ -129,9 +156,9 @@ final class TellCompanionStore {
         for observer in dayChangeObservers { NotificationCenter.default.removeObserver(observer) }
     }
 
-    private func publishRecentDictationsIfNeeded() {
-        guard publishesRecentDictations, !isSnapshotFixture else { return }
-        KeyboardRecentDictations.publish(history)
+    private func publishRecentDictationsNow() {
+        guard !isSnapshotFixture else { return }
+        recentDictationsPublished = KeyboardRecentDictations.publish(history, defaults: keyboardDefaults())
     }
 
     private func regroupHistory() {
@@ -147,7 +174,13 @@ final class TellCompanionStore {
     }
 
     var words: [TellWordEntry] {
-        TellWordEntry.list(glossary)
+        // Read the observable property even on a hit so SwiftUI tracks subsequent edits.
+        let source = glossary
+        let locale = Locale.current
+        if let wordRows, wordRows.locale == locale { return wordRows.entries }
+        let entries = TellWordEntry.list(source)
+        wordRows = (locale, entries)
+        return entries
     }
 
     func meeting(id: String) -> TellMeeting? {
@@ -163,7 +196,7 @@ final class TellCompanionStore {
 
     func reloadAll() {
         guard !isSnapshotFixture else { return }
-        history = historyStore.ingestSpool()
+        refreshHistory()
         lockedIDs = try? meetingStore.loadLockedIDs()
         let removedIsReadable = refreshRemovedOnMacIDs()
         let rawStandard: [TellMeeting]
@@ -182,20 +215,72 @@ final class TellCompanionStore {
         // A copy that belongs to a `Lokal` meeting, or one the Mac removed, leaves the syncable file right away.
         if standardMeetings == .loaded, meetings.filter({ !$0.isLocalOnly }).count != rawStandard.count { persistMeetings() }
         retryPendingFolderDeletions()
-        let storedGlossary = glossaryStore.load()
-        // Words the keyboard added on its own join the glossary first, so the mirror below never drops them.
-        glossary = glossaryStore.adoptingKeyboardWords(storedGlossary)
-        if glossary != storedGlossary {
-            try? glossaryStore.save(glossary, defaults: glossaryStore.vocabularySuite.flatMap(UserDefaults.init(suiteName:)))
+        glossaryLoaded = false
+        snippetsLoaded = false
+        refreshGlossary()
+        refreshSnippets()
+    }
+
+    private func refreshHistory() {
+        // A locked launch could wipe the keyboard's recent items.
+        // On a failed write keep showing the readable archive, with the spool still pending.
+        guard let latest = (try? historyStore.ingestSpoolDurably()) ?? (try? historyStore.loadForMutation()) else { return }
+        if latest != history {
+            history = latest
+        } else {
+            regroupHistoryIfDayChanged()
+            if !recentDictationsPublished { publishRecentDictationsNow() }
         }
-        // „Wörter“ a sync or an older build wrote reach dictation without waiting for a save.
-        TellGlossaryStore.mirrorToCustomVocabulary(glossary)
-        snippets = snippetStore.load()
     }
 
     func drainKeyboardSpool() {
         guard !isSnapshotFixture else { return }
-        history = historyStore.ingestSpool()
+        refreshHistory()
+        // Tell comes to the front: a file that was unreadable at launch may be readable now.
+        if !glossaryLoaded { refreshGlossary() }
+        if !snippetsLoaded { refreshSnippets() }
+    }
+
+    /// Whether `glossary.json` is missing or readable, taking its words over if this process hasn't yet.
+    @discardableResult
+    private func refreshGlossary() -> Bool {
+        guard !isSnapshotFixture else { return true }
+        guard let stored = try? glossaryStore.loadForMutation() else {
+            glossaryProblem = .unreadable
+            return false
+        }
+        if glossaryProblem == .unreadable { glossaryProblem = nil }
+        guard !glossaryLoaded else { return true }
+        glossaryLoaded = true
+        // Words the keyboard added on its own join the glossary first, so the mirror below never drops them.
+        glossary = glossaryStore.adoptingKeyboardWords(stored)
+        if glossary != stored {
+            try? glossaryStore.save(glossary, defaults: glossaryStore.vocabularySuite.flatMap(UserDefaults.init(suiteName:)))
+        }
+        // „Wörter“ a sync or an older build wrote reach dictation without waiting for a save.
+        TellGlossaryStore.mirrorToCustomVocabulary(glossary)
+        return true
+    }
+
+    /// Whether `snippets.json` is missing or readable, taking its snippets over if this process hasn't yet.
+    @discardableResult
+    private func refreshSnippets() -> Bool {
+        guard !isSnapshotFixture else { return true }
+        guard let stored = try? snippetStore.loadForMutation() else {
+            snippetsProblem = .unreadable
+            return false
+        }
+        if snippetsProblem == .unreadable { snippetsProblem = nil }
+        guard !snippetsLoaded else { return true }
+        snippetsLoaded = true
+        snippets = stored
+        return true
+    }
+
+    /// Whether `glossary` and `snippets` may be synced. An unreadable file would go out as „all deleted“.
+    func wordsReadyForSync() -> Bool {
+        let glossaryReady = refreshGlossary()
+        return refreshSnippets() && glossaryReady
     }
 
     // MARK: - Verlauf
@@ -288,11 +373,13 @@ final class TellCompanionStore {
 
     // MARK: - Wörterbuch & Snippets
 
+    /// `false`, with `glossary` as it was, when the word is refused or could not be saved (`glossaryProblem`).
     @discardableResult
     func addTerm(_ raw: String) -> Bool {
-        guard glossary.addTerm(raw) else { return false }
-        persistGlossary()
-        return true
+        guard refreshGlossary() else { return false }
+        var updated = glossary
+        guard updated.addTerm(raw) else { return false }
+        return persistGlossary(updated)
     }
 
     /// What onboarding's „Mauritz-Moment“ did with a word.
@@ -301,7 +388,7 @@ final class TellCompanionStore {
         case saved(String)
         /// Already in `Wörter` exactly so: nothing changed.
         case alreadyKnown(String)
-        /// Empty, too long or more than one line.
+        /// Not kept: empty, too long, more than one line, or not saved (`glossaryProblem`).
         case invalid
     }
 
@@ -312,6 +399,7 @@ final class TellCompanionStore {
     func rememberWord(_ rawTerm: String, heardAs rawHeard: String = "") -> RememberedWord {
         let term = rawTerm.trimmingCharacters(in: .whitespacesAndNewlines)
         let heard = rawHeard.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard refreshGlossary() else { return .invalid }
         let known = glossary.terms.first { $0.caseInsensitiveCompare(term) == .orderedSame }
         var updated = glossary
         if known == nil {
@@ -322,38 +410,45 @@ final class TellCompanionStore {
             _ = updated.setAlias(heard: heard, written: written)
         }
         guard updated != glossary else { return .alreadyKnown(written) }
-        glossary = updated
-        persistGlossary()
-        return .saved(written)
+        return persistGlossary(updated) ? .saved(written) : .invalid
     }
 
     func removeWord(_ entry: TellWordEntry) {
-        glossary.removeTerm(entry.written)
-        persistGlossary()
+        guard refreshGlossary() else { return }
+        var updated = glossary
+        updated.removeTerm(entry.written)
+        persistGlossary(updated)
     }
 
     @discardableResult
     func setAlias(heard: String, written: String) -> Bool {
-        guard glossary.setAlias(heard: heard, written: written) else { return false }
-        persistGlossary()
-        return true
+        guard refreshGlossary() else { return false }
+        var updated = glossary
+        guard updated.setAlias(heard: heard, written: written) else { return false }
+        return persistGlossary(updated)
     }
 
     func removeAlias(heard: String) {
-        glossary.removeAlias(heard: heard)
-        persistGlossary()
+        guard refreshGlossary() else { return }
+        var updated = glossary
+        updated.removeAlias(heard: heard)
+        persistGlossary(updated)
     }
 
+    /// `false`, with `snippets` as they were, when the snippet is refused or could not be saved (`snippetsProblem`).
     @discardableResult
     func addSnippet(trigger: String, text: String) -> Bool {
-        guard snippets.add(trigger: trigger, text: text) else { return false }
-        persistSnippets()
-        return true
+        guard refreshSnippets() else { return false }
+        var updated = snippets
+        guard updated.add(trigger: trigger, text: text) else { return false }
+        return persistSnippets(updated)
     }
 
     func removeSnippet(_ snippet: TellSnippet) {
-        snippets.remove(id: snippet.id)
-        persistSnippets()
+        guard refreshSnippets() else { return }
+        var updated = snippets
+        updated.remove(id: snippet.id)
+        persistSnippets(updated)
     }
 
     // MARK: - Meetings (1-Lock Privacy System U5)
@@ -783,6 +878,7 @@ final class TellCompanionStore {
         guard let lockedIDs = refreshLockRegistry(), standardMeetings == .loaded, refreshRemovedOnMacIDs() else {
             throw TellMeetingStoreError.localStorageUnavailable
         }
+        guard wordsReadyForSync() else { throw TellMeetingStoreError.localStorageUnavailable }
 
         let previousGlossary = glossary
         let previousSnippets = snippets
@@ -864,6 +960,41 @@ final class TellCompanionStore {
         // Recordings of meetings the round removed go once the meeting list without them is on disk; a folder that
         // can't be removed now stays booked and goes on the next launch or round.
         retryPendingFolderDeletions()
+    }
+
+    /// Called on launch/foreground while capture is idle. Only completed, checkpointed recordings
+    /// can expire. A locked phone, unresolved write or missing file leaves recovery untouched.
+    func expireTranscribedAudio(now: Date, excluding: Set<String> = []) {
+        guard !isSnapshotFixture, standardMeetings == .loaded, localMeetings == .loaded, pendingLocalMeetings == .loaded else { return }
+        let fm = FileManager.default
+        var changed = false
+        for i in meetings.indices {
+            let m = meetings[i]
+            guard !excluding.contains(m.id), !m.needsTranscription, !m.transcript.isEmpty,
+                  let folder = audioFolder(of: m),
+                  let manifest = TellAudioSpool.readManifest(in: folder), manifest.meetingID == m.id,
+                  manifest.state == .completed, !manifest.needsTranscription,
+                  // A phone call pauses capture. A stalled microphone or overflow still needs review.
+                  manifest.gaps?.allSatisfy({ $0.reason == .interruption }) != false,
+                  let start = manifest.audioRetentionStart, now.timeIntervalSince(start) >= m.privacyProfile.capabilities.audioRetention,
+                  let files = try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil),
+                  let checkpoints = try? TellTranscriptCheckpoints.load(in: folder) else { continue }
+            let wavs = files.filter { $0.pathExtension == "wav" }
+            guard wavs.count == m.audioChunkCount, wavs.count == checkpoints.chunks.count,
+                  checkpoints.chunks.values.contains(where: { !$0.text.isEmpty }),
+                  files.count == wavs.count + 2, // manifest and checkpoints only, no partials or new files
+                  wavs.allSatisfy({ url in
+                      guard let entry = checkpoints.chunks[url.lastPathComponent],
+                            TellAudioSpool.verifiedWavSampleCount(at: url) == entry.sampleCount else { return false }
+                      let id = url.deletingPathExtension().lastPathComponent
+                      return entry.text.isEmpty || m.transcript.contains { $0.chunkID == id && $0.text == entry.text }
+                  }) else { continue }
+            do { try fm.removeItem(at: folder) } catch { continue }
+            meetings[i].audioDirectoryName = nil
+            meetings[i].audioChunkCount = 0
+            changed = true
+        }
+        if changed { persistMeetings() }
     }
 
     /// Deletes recording folders booked after a sync round removed their meeting. A meeting that is on this iPhone
@@ -1054,14 +1185,38 @@ final class TellCompanionStore {
         }
     }
 
-    private func persistGlossary() {
-        guard !isSnapshotFixture else { return }
-        if (try? glossaryStore.save(glossary)) != nil { noteLocalChange() }
+    /// Saves `updated` and only then shows it. `false`, with memory and disk as they were, when it could not be written.
+    @discardableResult
+    private func persistGlossary(_ updated: TellGlossary) -> Bool {
+        if !isSnapshotFixture {
+            do {
+                try glossaryStore.save(updated)
+            } catch {
+                glossaryProblem = .notSaved
+                return false
+            }
+        }
+        glossary = updated
+        glossaryProblem = nil
+        if !isSnapshotFixture { noteLocalChange() }
+        return true
     }
 
-    private func persistSnippets() {
-        guard !isSnapshotFixture else { return }
-        if (try? snippetStore.save(snippets)) != nil { noteLocalChange() }
+    /// Like `persistGlossary`, for the snippets.
+    @discardableResult
+    private func persistSnippets(_ updated: TellSnippetBook) -> Bool {
+        if !isSnapshotFixture {
+            do {
+                try snippetStore.save(updated)
+            } catch {
+                snippetsProblem = .notSaved
+                return false
+            }
+        }
+        snippets = updated
+        snippetsProblem = nil
+        if !isSnapshotFixture { noteLocalChange() }
+        return true
     }
 
     private func noteLocalChange() {

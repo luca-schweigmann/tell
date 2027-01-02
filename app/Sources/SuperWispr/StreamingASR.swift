@@ -43,7 +43,7 @@ final class StreamingASR {
     /// bestätigte Bereiche (Sample-Indizes), lückenlos ab 0
     private(set) var regions: [Range<Int>] = []
     private(set) var failed = false
-    /// Rewrite (Auswahl umschreiben) oder Parakeet-Vokabel-Boosting: nichts bestätigen, in einem Stück erkennen.
+    /// Parakeet-Vokabel-Boosting: nichts bestätigen, in einem Stück erkennen.
     /// Cohere streamt trotz aktivem Glossar weiter; das Glossar greift am Ende auf den ganzen Text.
     var enabled = true
     var poll: Duration = .milliseconds(600)

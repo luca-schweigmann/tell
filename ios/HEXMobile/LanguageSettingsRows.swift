@@ -1,4 +1,5 @@
 import SwiftUI
+import TellShared
 import UIKit
 
 /// Einstellungen › Sprachen › Diktat: Automatic, the first iPhone language Apple Speech
@@ -165,9 +166,7 @@ struct DictationLanguageRow: View {
 
     /// Every language this row names, as the keyboard names it (`SpeechLanguagePicker.shortNames`).
     private func name(for id: String) -> String {
-        if let hinglish = HinglishSettings().name(for: id) { return hinglish }
-        if let greeklish = GreeklishSettings().name(for: id) { return greeklish }
-        return SpeechLanguagePicker.shortNames(for: [id], among: options.map(\.id))[id]
+        SpeechLanguagePicker.shortNames(for: [id], among: options.map(\.id))[id]
             ?? SpeechLanguagePicker.displayName(for: id)
     }
 }
@@ -193,8 +192,10 @@ struct LanguagesSettingsPage: View {
     @State private var chosen = LanguageSettings().keyboardLanguages
     @State private var switchDictation = LanguageSettings().dictationFollowsKeyboard
     @State private var letterLayouts = LanguageSettings().letterLayouts
-    #if DEBUG
+    /// The offline model takes several languages at once, Apple Speech one.
     @State private var cohereNano = CohereNanoSettings().isEnabled
+    private let preciseDenglisch = KeyboardParakeetSettings.isPreciseDenglischEnabled()
+    #if DEBUG
     @State private var showsCohere = CohereNanoSettings().isEnabled || CohereOffer.isOffered()
     #endif
     private let automatic = automaticKeyboardLanguage()
@@ -203,16 +204,34 @@ struct LanguagesSettingsPage: View {
         preferred: Locale.preferredLanguages
     )
 
+    /// Only with Apple's recognition: Mixed languages already takes several at once.
+    static func showsSeveralLanguagesHint(cohere: Bool, denglisch: Bool, fits: Bool) -> Bool {
+        fits && OfflineSpeechModel.current(cohere: cohere, denglisch: denglisch) == .apple
+    }
+
     var body: some View {
         let onPhone = suggested.filter { !chosen.contains($0) }
         let others = KeyboardLanguage.allCases.filter { !chosen.contains($0) && !onPhone.contains($0) }
         List {
             Section {
+                if cohereNano {
+                    SpokenLanguagesRow(dictation: dictation)
+                        .listRowInsets(EdgeInsets())
+                        .listRowBackground(HexTheme.bgBase)
+                }
                 DictationLanguageRow(dictation: dictation, divided: false)
                     .listRowInsets(EdgeInsets())
                     .listRowBackground(HexTheme.bgBase)
             } header: {
                 if fullKeyboard { LanguageSectionHeader(title: "What do you speak?") }
+            } footer: {
+                if Self.showsSeveralLanguagesHint(
+                    cohere: cohereNano, denglisch: preciseDenglisch, fits: MultilingualParakeetSettings.fits()
+                ) {
+                    Text("For multiple languages, choose Advanced › Speech recognition › Best accuracy.")
+                        .font(.footnote)
+                        .foregroundStyle(HexTheme.textMuted)
+                }
             }
 
             #if DEBUG
@@ -242,6 +261,7 @@ struct LanguagesSettingsPage: View {
             LanguageSettings().dictationFollowsKeyboard = on
         }
         .onAppear {
+            cohereNano = CohereNanoSettings().isEnabled
             chosen = LanguageSettings().keyboardLanguages
             switchDictation = LanguageSettings().dictationFollowsKeyboard
             letterLayouts = LanguageSettings().letterLayouts
@@ -291,7 +311,7 @@ struct LanguagesSettingsPage: View {
                             .foregroundStyle(HexTheme.textMuted)
                     }
                 }
-                .tint(HexTheme.success)
+                .tint(nil)
                 .listRowBackground(HexTheme.bgBase)
             }
         }
@@ -506,5 +526,62 @@ private struct LanguageMenuValue: View {
         }
         .padding(.vertical, 6)
         .contentShape(Rectangle())
+    }
+}
+
+/// Every language spoken: one, several, or Automatic; the menu stays open to pick more than one.
+/// The same row under Sprachen and under Erweitert › Spracherkennung, while the offline model
+/// (`CohereNanoSettings`) dictates.
+struct SpokenLanguagesRow: View {
+    let dictation: DictationController
+    @State private var languages = CohereNanoSettings().languages
+
+    var body: some View {
+        SettingsIconRow(icon: nil) {
+            SettingsAdaptiveRow(stacksFrom: .accessibility1) {
+                SettingsRowLabel(
+                    title: String(localized: "Language"),
+                    detail: String(localized: "Choose every language you speak.")
+                )
+            } control: {
+                Menu {
+                    Toggle(String(localized: "Automatic"), isOn: Binding(
+                        get: { languages.codes.isEmpty },
+                        set: { _ in choose(LanguageSelection()) }
+                    ))
+                    ForEach(CohereLanguage.allCases, id: \.self) { language in
+                        Toggle(language.displayName, isOn: Binding(
+                            get: { languages.codes.contains(language.rawValue) },
+                            set: { _ in choose(languages.toggling(language.rawValue)) }
+                        ))
+                    }
+                } label: {
+                    SettingsMenuValue(value: languages.settingsName)
+                }
+                .menuActionDismissBehavior(.disabled)
+                .accessibilityLabel(String(localized: "Language"))
+                .accessibilityValue(languages.settingsName)
+            }
+        }
+        .accessibilityIdentifier("settings-spoken-languages")
+        // The other page's row may have changed them.
+        .onAppear { languages = CohereNanoSettings().languages }
+    }
+
+    private func choose(_ picked: LanguageSelection) {
+        // The languages also name the one the steps after recognition use, so Tell gets ready anew.
+        CohereNanoSettings().languages = picked
+        languages = CohereNanoSettings().languages
+        dictation.cohereLanguageChanged()
+    }
+}
+
+extension LanguageSelection {
+    /// "Automatic", "German, English", or "German, English +2".
+    @MainActor var settingsName: String {
+        let names = codes.map { CohereLanguage(rawValue: $0)?.displayName ?? $0 }
+        guard !names.isEmpty else { return String(localized: "Automatic") }
+        let shown = names.prefix(2).joined(separator: ", ")
+        return names.count > 2 ? "\(shown) +\(names.count - 2)" : shown
     }
 }

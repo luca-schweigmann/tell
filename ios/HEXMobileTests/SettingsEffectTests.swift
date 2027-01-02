@@ -241,7 +241,8 @@ final class SettingsEffectTests: XCTestCase {
     func testLevelTickAndBridgePollAreSeparateCadences() {
         XCTAssertEqual(KeyboardPolling.levelInterval, 1.0 / 30, accuracy: 0.0001)
         XCTAssertEqual(KeyboardPolling.activeBridgeInterval, 0.25, accuracy: 0.0001)
-        XCTAssertGreaterThanOrEqual(KeyboardPolling.idleBridgeInterval, 1.0)
+        XCTAssertEqual(KeyboardPolling.idleBridgeInterval, 5)
+        XCTAssertLessThan(KeyboardPolling.idleBridgeInterval, KeyboardPresence.heartbeatWindow)
         XCTAssertGreaterThanOrEqual(KeyboardPolling.settingsSyncInterval, 2.0)
         XCTAssertLessThanOrEqual(KeyboardPolling.settingsSyncInterval, 5.0)
     }

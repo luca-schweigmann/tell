@@ -33,18 +33,17 @@ final class CohereStreamingGlossaryTests: XCTestCase {
         XCTAssertNil(chunk.gated)
     }
 
-    func testCohereStreamsWithActiveGlossaryWhileParakeetBoostAndRewriteStayWholeClip() async {
-        XCTAssertTrue(LocalSTT.allowsStreaming(rewrite: false, boostTerms: ["Nordwind"], engine: .cohereNano))
-        XCTAssertTrue(LocalSTT.allowsStreaming(rewrite: false, boostTerms: [], engine: .cohereNano))
-        XCTAssertFalse(LocalSTT.allowsStreaming(rewrite: true, boostTerms: ["Nordwind"], engine: .cohereNano))
-        XCTAssertFalse(LocalSTT.allowsStreaming(rewrite: false, boostTerms: ["Nordwind"], engine: .parakeet))
-        XCTAssertTrue(LocalSTT.allowsStreaming(rewrite: false, boostTerms: [], engine: .parakeet))
+    func testCohereStreamsWithActiveGlossaryWhileParakeetBoostStaysWholeClip() async {
+        XCTAssertTrue(LocalSTT.allowsStreaming(boostTerms: ["Nordwind"], engine: .cohereNano))
+        XCTAssertTrue(LocalSTT.allowsStreaming(boostTerms: [], engine: .cohereNano))
+        XCTAssertFalse(LocalSTT.allowsStreaming(boostTerms: ["Nordwind"], engine: .parakeet))
+        XCTAssertTrue(LocalSTT.allowsStreaming(boostTerms: [], engine: .parakeet))
 
         let cohere = LocalSTT()
         await cohere.configure(engine: { CohereConfig(engine: .cohereNano) }, cohere: NoOpCohere())
-        let cohereAllows = await cohere.allowsStreaming(rewrite: false, boostTerms: ["Nordwind", "Supabase"])
+        let cohereAllows = await cohere.allowsStreaming(boostTerms: ["Nordwind", "Supabase"])
         let parakeet = LocalSTT()
-        let parakeetAllows = await parakeet.allowsStreaming(rewrite: false, boostTerms: ["Nordwind"])
+        let parakeetAllows = await parakeet.allowsStreaming(boostTerms: ["Nordwind"])
         XCTAssertTrue(cohereAllows, "Cohere + aktives Glossar streamt weiter")
         XCTAssertFalse(parakeetAllows, "Parakeet-Boosting braucht weiterhin den ganzen Clip")
     }
@@ -53,7 +52,7 @@ final class CohereStreamingGlossaryTests: XCTestCase {
         let glossaryTerms = ["Nordwind", "Supabase"]
         let glossaryAliases = ["nord wind": "Nordwind"]
         // dieselbe Entscheidung wie AppController beim Start/applyContext
-        let enabled = LocalSTT.allowsStreaming(rewrite: false, boostTerms: glossaryTerms, engine: .cohereNano)
+        let enabled = LocalSTT.allowsStreaming(boostTerms: glossaryTerms, engine: .cohereNano)
         XCTAssertTrue(enabled)
 
         let audio = StreamingContracts.speech(seconds: 60, pauses: stride(from: 3.0, to: 60, by: 3.3).map { ($0, 0.4) })
@@ -78,7 +77,7 @@ final class CohereStreamingGlossaryTests: XCTestCase {
         XCTAssertFalse(pasted.contains("DOPPELT"), "keine zweite volle Erkennung nach dem Loslassen")
 
         // Gegenfall Parakeet + Glossar: Streaming bleibt aus, volle Erkennung übernimmt.
-        let parakeetEnabled = LocalSTT.allowsStreaming(rewrite: false, boostTerms: glossaryTerms, engine: .parakeet)
+        let parakeetEnabled = LocalSTT.allowsStreaming(boostTerms: glossaryTerms, engine: .parakeet)
         XCTAssertFalse(parakeetEnabled)
         let fakeOff = StreamingContracts.Fake()
         let (sOff, rOff) = await StreamingContracts.replay(audio, fake: fakeOff, enabled: parakeetEnabled)

@@ -36,21 +36,12 @@ extension FullKeyboardEngine {
     }
 
     /// The letter keys Spatial autocorrect scores taps against: this layout's, moved by
-    /// `tapOffsets`; with Adaptive touch on, by its personal centres instead (none while it
-    /// has too little evidence), with the others beside them as the baseline no correction
-    /// may go past (`AutocorrectEngine.decoderBaselineKeys`). Off the letters page the last
-    /// letters page's stay: a closing mark from the 123 page still reads the word's taps
+    /// `tapOffsets`. Off the letters page the last letters page's stay: a closing mark from the 123 page still reads the word's taps
     /// ("ofthe." -> "of the.").
     func syncDecoderKeys() {
         guard let keys = TypingDecoder.Keys(layout: layout, offsets: tapOffsets) else { return }
-        guard let adaptive = adaptiveTouch?.offsets(for: layout),
-              let personal = TypingDecoder.Keys(layout: layout, offsets: adaptive) else {
-            autocorrect.decoderKeys = keys
-            autocorrect.decoderBaselineKeys = nil
-            return
-        }
-        autocorrect.decoderKeys = personal
-        autocorrect.decoderBaselineKeys = personal == keys ? nil : keys
+        autocorrect.decoderKeys = keys
+        autocorrect.decoderGeometricKeys = tapOffsets.isEmpty ? keys : TypingDecoder.Keys(layout: layout)
     }
 
     /// Hands the layout and shift to typing logs, which writes a line when either changed.
@@ -165,16 +156,26 @@ extension FullKeyboardEngine {
         }
     }
 
+    /// Whether the word before the cursor is under way and typed key by key: a drag there is
+    /// more likely a rolling thumb than a slide or a swipe.
+    var isMidTappedWord: Bool {
+        guard swipedWord == nil, !spacePending else { return false }
+        if !tokenTaps.isEmpty { return true }
+        guard let last = typingContext?.last else { return false }
+        return last.isLetter || last == "'"
+    }
+
     /// A thumb that landed low on row 2 and slides predominantly down onto the space bar: the
     /// touch retargeted to space, or nil for any other move. Reading `.space` here covers the
     /// band over the bar too, so a slide that stays just above the keycap still types a space.
+    /// Inside a word it takes a longer slide, so a thumb's wobble keeps its letter.
     func rowTwoSlideToSpace(_ touch: ActiveTouch, at point: CGPoint) -> ActiveTouch? {
         guard touch.key.character != nil, !touch.committed, touch.key.row == 2,
               touch.downPoint.y >= touch.key.frame.midY,
               let space = layout.hitTest(point), space.kind == .space else { return nil }
         let dx = point.x - touch.downPoint.x
         let dy = point.y - touch.downPoint.y
-        guard dy >= 8, dy > abs(dx) else { return nil }
+        guard dy >= (isMidTappedWord ? 14 : 8), dy > abs(dx) else { return nil }
         var retargeted = touch
         retargeted.claimed = false
         retargeted.key = space

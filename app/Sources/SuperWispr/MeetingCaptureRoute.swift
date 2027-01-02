@@ -37,6 +37,10 @@ final class RoutedMeetingCapture: MeetingCapture, @unchecked Sendable {
         }
     }
 
+    func restartStalledTrack(_ track: CaptureRouteEvent.Track) {
+        inner.restartStalledTrack(track)
+    }
+
     func stop() {
         inner.stop()
         restoreDefaultIfNeeded()

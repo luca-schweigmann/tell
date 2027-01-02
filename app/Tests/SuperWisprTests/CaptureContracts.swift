@@ -186,7 +186,7 @@ enum CaptureContracts {
                    "Datei nach 1,3 s \(size) B, gerettet \(rescued.count), \(audio?.count ?? -1) Samples")
         } catch { report("Spool", false, "\(error)") }
 
-        // 4) Aufbewahrung: neueste 20, nichts > 7 Tage, erledigte erst ab Platz 6
+        // 4) Aufbewahrung: nur erledigte Aufnahmen ab Platz 6 oder nach 7 Tagen löschen
         do {
             let now = Date()
             let recs = (0..<25).map { i in
@@ -196,13 +196,13 @@ enum CaptureContracts {
             let del = Set(RecordingStore.toDelete(recs, now: now).map(\.url.lastPathComponent))
             let keepsNewestDone = !del.contains("r0.wav") && !del.contains("r4.wav")
             let dropsOldDone = del.contains("r6.wav") && !del.contains("r7.wav")
-            // nicht zugestellte nie nach Anzahl (r21, r23 bleiben), nur nach Alter oder 8-h-Grenze
-            let undeliveredKept = !del.contains("r21.wav") && !del.contains("r23.wav") && del.contains("old.wav")
+            // Offene Aufnahmen behalten, auch nach einer Woche oder bei mehr als 8 h Audio.
+            let undeliveredKept = !del.contains("r21.wav") && !del.contains("r23.wav") && !del.contains("old.wav")
             let big = [RecordingStore.Recording(url: URL(fileURLWithPath: "/tmp/a.wav"), date: now, seconds: 5 * 3600, done: false),
                        RecordingStore.Recording(url: URL(fileURLWithPath: "/tmp/b.wav"), date: now.addingTimeInterval(-60), seconds: 4 * 3600, done: false)]
             let bigDel = RecordingStore.toDelete(big, now: now).map(\.url.lastPathComponent)
-            report("Aufbewahrung: erledigte nach Platz 5 weg; nicht zugestellte nie nach Anzahl, nur 7 Tage oder > 8 h (älteste zuerst)",
-                   keepsNewestDone && dropsOldDone && undeliveredKept && bigDel == ["b.wav"], "\(del.count) zu löschen, Grenze → \(bigDel)")
+            report("Aufbewahrung: erledigte nach Platz 5 weg; offene bleiben auch nach 7 Tagen und über 8 h",
+                   keepsNewestDone && dropsOldDone && undeliveredKept && bigDel.isEmpty, "\(del.count) zu löschen, Grenze → \(bigDel)")
         }
 
         // 5) Textspeicher: 0600, höchstens 200 (+20 Puffer), letzter Eintrag nach „Neustart“ lesbar

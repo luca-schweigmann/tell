@@ -117,14 +117,17 @@ Windows-Datenordner: alle Befehle des Kerns (`status`, `config`, `postprocess`, 
 ```powershell
 $env:RUSTFLAGS = '-C target-feature=+crt-static'
 cargo build --release --target x86_64-pc-windows-msvc --features sherpa
-./packaging/fetch-model.ps1 -Destination C:\models
 dotnet tool install -g vpk
-./packaging/package.ps1 -Exe target\x86_64-pc-windows-msvc\release\tell.exe -ModelDir C:\models\parakeet-tdt-0.6b-v3-int8
+./packaging/package.ps1 -Exe target\x86_64-pc-windows-msvc\release\tell.exe
 ```
 
 Ergebnis in `dist\`: `Tell-win-x64-Setup.exe`, `Tell-win-x64-portable.zip`, `SHA256SUMS.txt`, `updates\` (Velopack-Feed)
-und `winget\` (Manifest für `winget install LucaSchweigmann.Tell --scope user`). Das Modell liegt im Paket neben
-`tell.exe`; ein Modell unter `<Datenordner>\models\` oder die Einstellung `model-dir` gehen vor. Signiert wird noch nicht.
+und `winget\` (Manifest für `winget install LucaSchweigmann.Tell --scope user`). Das Setup und die portable ZIP
+sind unsignierte Vorschauen. Der Microsoft Store signiert das MSIX. Bei allen drei Varianten lädt Tell das Sprachmodell
+beim ersten Start, sofern es noch fehlt. Danach funktioniert das Diktieren offline.
+
+Für ein separates Offline-Paket nutze `-BundleModel -ModelDir <Modellordner> -OutDir dist-offline`.
+Nur diese Variante liefert das Modell mit.
 
 ## Prüfen
 

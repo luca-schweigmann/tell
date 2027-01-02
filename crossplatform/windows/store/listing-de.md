@@ -6,7 +6,7 @@ Du redest, Tell tippt.
 
 Halte AltGr gedrückt und sprich. Sobald du loslässt, steht dein Text da, wo der Cursor ist. So schreibst du Mails, Chatnachrichten und ganze Dokumente.
 
-Tell erkennt deine Sprache direkt auf deinem PC. Deine Aufnahmen bleiben dort. Weil das Sprachmodell schon dabei ist, kannst du auch ohne Internet diktieren. Tell ist kostenlos und braucht kein Konto.
+Tell erkennt deine Sprache direkt auf deinem PC. Deine Aufnahmen bleiben dort. Beim ersten Start lädt Tell das Sprachmodell aus dem Internet. Danach kannst du offline diktieren. Tell ist kostenlos und braucht kein Konto.
 
 Du kannst Deutsch oder Englisch sprechen. Tell setzt die Satzzeichen. Namen und Fachwörter, die es falsch schreibt, trägst du einmal ins Wörterbuch ein. Wenn du lieber eine Maustaste hältst, stellst du das in den Einstellungen um. @ und € tippst du mit AltGr weiter ganz normal.
 
@@ -26,7 +26,7 @@ Du redest, Tell tippt. Diktiere direkt in deine Windows-Programme. Tell läuft a
 ## Features
 
 - Mit AltGr direkt in Mails, Chats und Dokumente diktieren
-- Spracherkennung auf deinem PC, auch ohne Internet
+- Nach dem ersten Download offline auf deinem PC diktieren
 - Deutsch und Englisch mit Satzzeichen
 - Wörterbuch für Namen und Fachwörter
 - Textbausteine, die du per Stichwort einfügst

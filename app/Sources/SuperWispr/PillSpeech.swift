@@ -23,7 +23,7 @@ struct PillSpeech: Equatable {
         }
     }
 
-    static func of(_ phase: HUDPhase, badge: ContextBadge = .none, elapsed: TimeInterval = 0, t3Hint: String? = nil,
+    static func of(_ phase: HUDPhase, elapsed: TimeInterval = 0, t3Hint: String? = nil,
                    audio: AudioWatchdog.State = .live) -> PillSpeech {
         func joined(_ parts: String?...) -> String { parts.compactMap { $0 }.joined(separator: ", ") }
         func shot(_ on: Bool) -> String? { on ? "mit Bildschirmfoto" : nil }
@@ -33,7 +33,7 @@ struct PillSpeech: Equatable {
         switch phase {
         case .hidden: return PillSpeech(label: "Tell")
         case .recording(_, let locked):
-            return PillSpeech(label: joined(listening, locked ? "Daueraufnahme" : nil, badge == .selection ? "Umschreiben" : nil, time),
+            return PillSpeech(label: joined(listening, locked ? "Daueraufnahme" : nil, time),
                               actions: [cancel])
         case .recordingT3(let target, let armed, let permMissing):
             let chip = AppShotChipMode.parse(target)
@@ -55,7 +55,7 @@ struct PillSpeech: Equatable {
         case .copiedAppShot(let armed):
             return PillSpeech(label: joined("App-Shot kopiert", shot(armed), "mit Befehl V einfügen"))
         case .processing(_, let duration):
-            return PillSpeech(label: joined(badge == .selection ? "Tell schreibt um" : "Tell wandelt um", duration))
+            return PillSpeech(label: joined("Tell wandelt um", duration))
         case .working(let text), .message(let text), .info(let text):
             return PillSpeech(label: text)
         case .done: return PillSpeech(label: "Eingefügt")
@@ -80,7 +80,8 @@ extension RescueReason {
     func spoken(privateUntil: String?) -> String {
         let line = message(privateUntil: privateUntil)
         switch self {
-        case .appSwitched, .focusChanged, .sendUnconfirmed: return line
+        case .appSwitched, .focusChanged, .sendUnconfirmed, .saveFailed: return line
+        case .fieldUnreadable where privateUntil == nil: return line
         case .notDelivered where privateUntil == nil: return detail
         default: return "\(line.trimmingCharacters(in: CharacterSet(charactersIn: "."))). \(detail)"
         }

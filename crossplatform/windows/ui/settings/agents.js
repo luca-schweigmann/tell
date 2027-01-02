@@ -1,8 +1,11 @@
 [
-  ["mcp", "Agent & API (MCP)", ["KI", "Agents", "Claude", "Freigabe"]],
+  ["agents-read", "KI-Agents dürfen Tell lesen", ["Zugriff", "Erlauben", "Sperren", "Codex", "Claude", "Cursor"]],
+  ["agents-dictations", "Diktate", ["Freigabe", "Lesen", "Agents", "Verlauf"]],
+  ["agents-meetings", "Meetings", ["Freigabe", "Lesen", "Agents"]],
+  ["agents-clips", "App-Shots und Videos", ["Freigabe", "Lesen", "Agents", "Fotos"]],
+  ["agents-words", "Wörter", ["Freigabe", "Lesen", "Agents", "Wörterbuch", "Snippets"]],
   ["webhooks", "Agents & Webhooks", ["Token", "API", "Verbinden", "Claude", "Codex", "Cursor", "Endpunkt", "Zustellung"], "#/einstellungen/webhooks"],
-  ["meeting-privacy", "Neue Meetings", ["Datenschutz", "Nur auf diesem Gerät"]],
-  ["privacy-policy", "Datenschutzerklärung", ["Datenschutz"]],
+  ["meeting-import", "Meetings von Agents importieren lassen", ["Import", "Granola", "Schreibrecht"], "#/einstellungen/webhooks"],
 ].forEach(([id, title, keywords, anchor]) => registerSetting({ tab: "agents", id, title, keywords, anchor }));
 // Agents & Webhooks (#/einstellungen/webhooks): Tokens mit Rechten, 1-Klick-Verbinden, Kommandozeile, Webhooks und die
 // Sperre für jeden Agent-Zugriff. Geheimnisse (Token, Webhook-Secret) zeigt die Seite genau einmal nach dem Anlegen.
@@ -12,24 +15,29 @@ const HOOK_DEFAULT_EVENTS = ["meeting.started", "meeting.completed", "transcript
 function agentSecretBox(label, value, note) {
   const copy = btnI("copy", "Kopieren", "", async () => (await copyText(value)) ? flashCopied(copy) : toast("Kopieren ging nicht", "err"));
   return el("div", { class: "row once", role: "status", "aria-label": label },
-    el("div", { class: "lab" }, el("div", { class: "t" }, label), el("code", { class: "mono secret", style: "display:block;overflow-wrap:anywhere;user-select:text;margin-top:4px" }, value),
+    el("div", { class: "lab" }, el("div", { class: "t" }, label), el("code", { class: "mono secret" }, value),
       el("div", { class: "s" }, note)), el("div", { class: "ctl" }, copy));
 }
 function agentChecks(options, chosen, label) {
-  const box = el("div", { role: "group", "aria-label": label, style: "display:flex;flex-wrap:wrap;gap:6px 14px;padding:4px 18px 10px" });
-  options.forEach(o => box.append(el("label", { style: "display:flex;gap:6px;align-items:center;font-size:13px" },
+  const box = el("div", { role: "group", "aria-label": label, class: "agent-checks" });
+  options.forEach(o => box.append(el("label", null,
     el("input", { type: "checkbox", value: o.id, checked: chosen.includes(o.id) || null }), o.label)));
   box.values = () => [...box.querySelectorAll("input:checked")].map(i => i.value);
   return box;
 }
+// Unter Linux hält die Agent-Sperre auch den Abgleich an
+const lockPausesSync = () => { const cp = platformCaps(); return cp.platform === "linux" && cp.sync; };
 function webhookView(root) {
   const head = backHead("Agents & Webhooks", "#/einstellungen/agents", "Zurück zu KI-Agents");
-  const body = el("div", null, el("div", { class: "skel", style: "height:90px" }));
+  const body = el("div", null, el("div", { class: "skel tall" }));
   root.append(head, body);
   let fresh = null; // einmal angezeigtes Geheimnis nach dem Anlegen
   async function load() {
     let a;
-    try { a = await GET("/api/agents"); } catch (e) { body.replaceChildren(emptyState("warn", "Agents-Einstellungen laden nicht", e.message)); return; }
+    try {
+      const [agents, grants] = await Promise.all([GET("/api/agents"), GET("/api/mcp/access").catch(() => null)]);
+      a = { ...agents, meetingImport: grants?.meetingImport };
+    } catch (e) { body.replaceChildren(emptyState("warn", "Agents-Einstellungen laden nicht", e.message)); return; }
     render(a);
   }
   const act = async (b, fn) => { b.disabled = true; try { await fn(); } catch (e) { fail(e); } finally { b.disabled = false; } };
@@ -47,8 +55,19 @@ function webhookView(root) {
     }, "Agent-Zugriff sperren");
     const where = a.apiUrl ? `REST ${a.apiUrl} · MCP ${a.mcpUrl}${a.fixedPort ? "" : " (Ausweich-Port)"}` : "Die lokale API startet mit Tell.";
     const access = el("div", { class: "card" },
-      row("Agent-Zugriff sperren", a.locked ? "Gesperrt: REST und MCP über HTTP antworten mit 503." : "Sperrt sofort jeden Zugriff mit Token.", lock),
-      row("Lokale Adresse", el("div", { class: "s mono", style: "overflow-wrap:anywhere" }, where)));
+      row("Agent-Zugriff sperren", a.locked ? `Gesperrt: REST und MCP über HTTP antworten mit 503, Webhooks senden nichts.${lockPausesSync() ? " Auch der Geräte-Sync pausiert." : ""}`
+        : `Sperrt sofort jeden Zugriff mit Token und alle Webhooks.${lockPausesSync() ? " Gesperrt pausiert auch der Geräte-Sync." : ""}`, lock),
+      row("Lokale Adresse", el("div", { class: "s mono" }, where)));
+    if (platformCaps().meetings) {
+      const imports = switchEl(!!a.meetingImport, async (v, b) => {
+        b.disabled = true;
+        try {
+          if ((await POST("/api/mcp/access", { meetingImport: v })).meetingImport !== v) throw new Error("Freigabe konnte nicht geändert werden.");
+          toast(v ? "Import erlaubt" : "Import gesperrt");
+        } catch (e) { b.setAttribute("aria-checked", String(!v)); fail(e); } finally { b.disabled = false; }
+      }, "Meetings von Agents importieren lassen", typeof a.meetingImport !== "boolean");
+      access.append(row("Meetings von Agents importieren lassen", "Nur für Tokens mit Schreibrecht.", imports));
+    }
     // Verbinden
     const connect = el("div", { class: "card connect" });
     for (const c of a.clients || []) {
@@ -60,11 +79,11 @@ function webhookView(root) {
         const text = r.command || JSON.stringify(r.snippet, null, 2);
         const copy = btnI("copy", "Kopieren", "", async () => (await copyText(text)) ? flashCopied(copy) : toast("Kopieren ging nicht", "err"));
         out.replaceChildren(el("div", { class: "s", role: "status" }, r.reason || "Bitte selbst eintragen:"),
-          el("pre", { class: "mono", style: "white-space:pre-wrap;overflow-wrap:anywhere;user-select:text;margin:6px 0" }, text), copy);
+          el("pre", { class: "mono agent-snippet" }, text), copy);
       });
       const hint = c.kind === "command" ? (c.available ? "Trägt Tell als lokalen MCP-Server ein (ohne Token)." : "Programm nicht gefunden: Befehl zum Kopieren.")
         : c.kind === "file" ? "Ergänzt ~/.cursor/mcp.json." : "Eintrag zum Kopieren.";
-      connect.append(row(c.label, hint, b), el("div", { style: "padding:0 18px" }, out));
+      connect.append(row(c.label, hint, b), el("div", { class: "connect-out" }, out));
     }
     // Kommandozeile
     const cli = a.cli || {};
@@ -90,7 +109,7 @@ function webhookView(root) {
           el("div", { class: "s" }, el("span", { class: "mono" }, t.prefix), " · ", (t.scopes || []).map(s => scopeLabel[s] || s).join(", "))),
         el("div", { class: "ctl" }, revoke)));
     }
-    const name = el("input", { class: "field", placeholder: "Name, z. B. Claude Code", "aria-label": "Token-Name", maxlength: 64, autocomplete: "off", style: "flex:1 1 180px;min-width:0" });
+    const name = el("input", { class: "field", placeholder: "Name, z. B. Claude Code", "aria-label": "Token-Name", maxlength: 64, autocomplete: "off" });
     const scopes = agentChecks(a.scopes || [], AGENT_DEFAULT_SCOPES, "Rechte des Tokens");
     const create = el("button", { class: "btn primary", type: "button" }, "Token erstellen");
     create.onclick = () => act(create, async () => {
@@ -98,7 +117,7 @@ function webhookView(root) {
       fresh = agentSecretBox("Neues Token", r.token, "Nur jetzt sichtbar. Tell speichert nur einen Prüfwert.");
       toast("Token erstellt"); await load();
     });
-    tokens.append(el("div", { class: "row" }, el("div", { class: "lab" }, el("div", { class: "t" }, "Neues Token")), el("div", { class: "ctl", style: "flex:1 1 220px;gap:8px;flex-wrap:wrap;justify-content:flex-end" }, name, create)), scopes);
+    tokens.append(el("div", { class: "row" }, el("div", { class: "lab" }, el("div", { class: "t" }, "Neues Token")), el("div", { class: "ctl new-entry" }, name, create)), scopes);
     // Webhooks
     const hooks = el("div", { class: "card hooks" });
     for (const w of a.webhooks || []) {
@@ -113,11 +132,11 @@ function webhookView(root) {
         act(del, async () => { await DEL(`/api/agents/webhooks/${encodeURIComponent(w.id)}`); fresh = null; toast("Webhook gelöscht"); await load(); });
       };
       hooks.append(el("div", { class: "row hook", "data-hook": w.id },
-        el("div", { class: "lab" }, el("div", { class: "t mono", style: "overflow-wrap:anywhere" }, w.url),
+        el("div", { class: "lab" }, el("div", { class: "t mono" }, w.url),
           el("div", { class: "s" }, eventNames(w.events).join(", "), w.secretOk === false ? " · Secret fehlt" : "")),
         el("div", { class: "ctl" }, toggle, del)));
     }
-    const url = el("input", { class: "field", placeholder: "https://…", "aria-label": "Webhook-Adresse", autocomplete: "off", spellcheck: "false", style: "flex:1 1 180px;min-width:0" });
+    const url = el("input", { class: "field", placeholder: "https://…", "aria-label": "Webhook-Adresse", autocomplete: "off", spellcheck: "false" });
     const events = agentChecks(a.events || [], HOOK_DEFAULT_EVENTS, "Ereignisse");
     const add = el("button", { class: "btn primary", type: "button" }, "Webhook hinzufügen");
     add.onclick = () => act(add, async () => {
@@ -125,59 +144,73 @@ function webhookView(root) {
       fresh = agentSecretBox("Signatur-Secret", r.secret, "Nur jetzt sichtbar. Damit prüft dein Server die Signatur.");
       toast("Webhook hinzugefügt"); await load();
     });
-    hooks.append(el("div", { class: "row" }, el("div", { class: "lab" }, el("div", { class: "t" }, "Neuer Webhook")), el("div", { class: "ctl", style: "flex:1 1 220px;gap:8px;flex-wrap:wrap;justify-content:flex-end" }, url, add)), events,
+    hooks.append(el("div", { class: "row" }, el("div", { class: "lab" }, el("div", { class: "t" }, "Neuer Webhook")), el("div", { class: "ctl new-entry" }, url, add)), events,
       row("Zustellungen prüfen", el("code", null, "tell webhook status"), btnI("copy", "Statusbefehl kopieren", "", async e => (await copyText("tell webhook status")) ? flashCopied(e.currentTarget) : toast("Kopieren ging nicht", "err"))));
-    body.replaceChildren(...[access, fresh ? el("div", { class: "card", style: "margin-top:12px" }, fresh) : null,
+    body.replaceChildren(...[access, fresh ? el("div", { class: "card fresh-secret" }, fresh) : null,
       el("div", { class: "sect" }, "Verbinden"), connect, el("div", { class: "sect" }, "Kommandozeile"), cliCard,
       el("div", { class: "sect" }, "Tokens"), tokens, el("div", { class: "sect" }, "Webhooks"), hooks].filter(Boolean));
   }
   load();
 }
-function tabPrivacy() {
-  const st = S.status || {}, c = S.config || {}, cp = platformCaps();
-  const card = el("div", { class: "card agent-card" });
-  const statusLine = el("div", { class: "s" }, "Wird geprüft …");
-  let cfgText = mcpConfig(null);
-  const copy = btnI("copy", "Konfiguration kopieren", "", async () => (await copyText(cfgText)) ? flashCopied(copy) : toast("Kopieren ging nicht", "err"));
-  const dictRow = el("div", { class: "row grant" });
-  const pre = el("pre", null, cfgText);
-  const det = el("div", { class: "det" }, el("div", { class: "t" }, "Für Claude Code, Codex oder Cursor"), pre, el("div", { class: "t" }, "Im Terminal"), el("pre", null, CLI_HELP));
-  const paintDict = (on, can) => {
-    dictRow.replaceChildren(el("div", { class: "lab" }, el("div", { class: "t" }, "Diktate für Agents freigeben"), el("div", { class: "s" }, "Gilt auch für konfigurierte Diktat-Webhooks.")),
-      el("div", { class: "ctl" }, switchEl(on, async (v, b) => {
-        b.disabled = true;
-        try {
-          const saved = await POST("/api/mcp/access", { dictationsShared: v });
-          if (pick(saved, "dictationsShared", "dictations_shared") !== v) throw new Error("Freigabe konnte nicht geändert werden.");
-          toast(v ? "Diktate freigegeben" : "Diktate gesperrt");
-        } catch (e) { b.setAttribute("aria-checked", String(!v)); fail(e); }
-        finally { b.disabled = false; }
-      }, "Diktate für Agents freigeben", !can)));
-  };
-  paintDict(false, false);
-  const devBody = el("div", null, row("Agent & API (MCP)", statusLine, copy), det);
-  const [devBtn, devPanel] = accordion("Für Entwickler", devBody, "Agent & API (MCP), JSON und Befehle");
-  card.append(dictRow, row("Agents & Webhooks", "Tokens, 1-Klick-Verbinden, Kommandozeile und Webhooks.",
-    btnI("link", "Agents verwalten", "", () => go("#/einstellungen/webhooks"))), devBtn, devPanel);
-  GET("/api/mcp/access").then(a => {
-    const n = (pick(a, "sharedMeetings", "shared_meetings") || []).length;
-    cfgText = mcpConfig(a.mcpCommand ?? a.mcp_command); pre.textContent = cfgText;
-    statusLine.textContent = cp.meetings && n ? `${plural(n, "Meeting", "Meetings")} freigegeben.` : "Mit tell mcp verbinden.";
-    paintDict(!!pick(a, "dictationsShared", "dictations_shared"), true);
-  }).catch(() => { statusLine.textContent = "Verbindet sich über tell mcp. Meetings gibst du einzeln frei."; });
-
-  const deviceRows = [];
-  if (cp.meetings) {
-    const privacy = seg(Object.entries(PRIV), defaultMeetingPrivacy(), async v => {
-      if (!await saveConfig({ meetingPrivacy: v })) privacy.set(defaultMeetingPrivacy());
-    }, "Standard für neue Meetings", "sm");
-    deviceRows.push(row("Neue Meetings", "Auch bei erkannten Anrufen.", privacy));
+/* Reiter „KI-Agents“ wie Mac 5.11: ein Hauptschalter, darunter vier Bereiche. Die Schalter zeigen nur, was der Server sagt. */
+function tabAgents() {
+  const cp = platformCaps();
+  const main = el("div", { class: "card" }), areas = el("div", { class: "card" });
+  const AREAS = [
+    ["dictationsShared", "Diktate", "Diktate für Agents freigeben", () => "Gilt auch für konfigurierte Diktat-Webhooks."],
+    cp.meetings && ["meetings", "Meetings", "Meetings für Agents freigeben", a => singles(a.meetings, (pick(a, "sharedMeetings", "shared_meetings") || []).length)],
+    cp.clips && ["clips", "App-Shots und Videos", "App-Shots und Videos für Agents freigeben", a => singles(a.clips, a.sharedClipCount || 0)],
+    ["words", "Wörter", "Wörter für Agents freigeben", () => null],
+  ].filter(Boolean);
+  /* Nur wenn der Schalter allein nicht die ganze Wahrheit sagt */
+  const singles = (level, n) => level !== "selected" || !n ? null : n === 1 ? "Nur 1 einzeln freigegebenes." : `Nur die ${n} einzeln freigegebenen.`;
+  const isOn = v => v === true || v === "on" || v === "selected";
+  let now = null;
+  function toggle(on, label, send, confirmed, done) {
+    return switchEl(on, async (v, b) => {
+      b.disabled = true;
+      try {
+        const r = await send(v);
+        if (confirmed(r) !== v) throw new Error("Freigabe konnte nicht geändert werden.");
+        now = { ...now, ...r }; toast(done(v));
+      } catch (e) { fail(e); }
+      const focused = document.activeElement === b || document.activeElement === document.body;
+      paint();
+      if (focused) $(`[role=switch][aria-label="${label}"]`, b.closest(".settings-body") || document)?.focus({ preventScroll: true });
+    }, label, !now);
   }
-  if (cp.meetings || cp.clips) deviceRows.push(row("Lokale und vertrauliche Aufnahmen", "Kein Sync, Upload oder Zugriff durch Agents."));
-  if (cp.platform === "linux") deviceRows.push(row("Lokale Erkennung", "Tell wandelt deine Sprache auf diesem Gerät in Text um."));
-  deviceRows.push(row("Datenschutzerklärung", "Was Tell speichert und wo.", btnI("link", "Öffnen", "", async () => { try { await POST("/api/privacy/open"); } catch (e) { fail(e); } })));
-  const deviceCard = el("div", { class: "card" }, ...deviceRows);
-  return [el("div", { class: "sect" }, "KI-Agents"), card, el("div", { class: "sect" }, "Geräte & Datenschutz"), deviceCard];
+  function paint() {
+    const open = !!now && !now.locked;
+    const pausesSync = lockPausesSync();
+    main.replaceChildren(row("KI-Agents dürfen Tell lesen",
+      !now ? "Wird geprüft …" : open ? (pausesSync ? "Ausgeschaltet pausiert auch der Geräte-Sync." : null)
+        : `Im Moment sieht kein Agent etwas.${pausesSync ? " Auch der Geräte-Sync pausiert." : ""}`,
+      toggle(open, "KI-Agents dürfen Tell lesen", v => POST("/api/agents/lock", { locked: !v }), r => !r.locked, v => v ? "KI-Agents dürfen lesen" : "Kein Agent liest mehr mit")));
+    areas.replaceChildren(...AREAS.map(([key, title, label, note]) => {
+      const sw = toggle(isOn(now?.[key]), label, v => POST("/api/mcp/access", { [key]: v }), r => isOn(r[key]), v => `${title} ${v ? "freigegeben" : "gesperrt"}`);
+      if (!open) sw.disabled = true;
+      const r = row(title, now && note(now), sw);
+      r.classList.add("grant"); r.dataset.area = key;
+      return r;
+    }));
+  }
+  paint();
+  GET("/api/mcp/access").then(a => { now = a; paint(); }).catch(e => {
+    $(".s", main).textContent = "Freigaben sind gerade nicht abrufbar.";
+  });
+  return [main, el("div", { class: "sect" }, "Das dürfen sie lesen"), areas,
+    el("div", { class: "sect" }, "Verbinden"), el("div", { class: "card" },
+      row("Agents & Webhooks", "Tokens, 1-Klick-Verbinden, Kommandozeile und Webhooks.", btnI("link", "Agents verwalten", "", () => go("#/einstellungen/webhooks"))))];
+}
+/* „Für Entwickler“ unter Erweitert: MCP-Eintrag und Terminal-Befehle zum Kopieren */
+function developerCard() {
+  let cfgText = mcpConfig(null);
+  const statusLine = el("div", { class: "s" }, "Mit tell mcp verbinden."), pre = el("pre", null, cfgText);
+  const copy = btnI("copy", "Konfiguration kopieren", "", async () => (await copyText(cfgText)) ? flashCopied(copy) : toast("Kopieren ging nicht", "err"));
+  const det = el("div", { class: "det" }, el("div", { class: "t" }, "Für Claude Code, Codex oder Cursor"), pre, el("div", { class: "t" }, "Im Terminal"), el("pre", null, CLI_HELP));
+  const [button, panel] = accordion("Für Entwickler", el("div", null, row("Agent & API (MCP)", statusLine, copy), det), "Agent & API (MCP), JSON und Befehle");
+  GET("/api/mcp/access").then(a => { cfgText = mcpConfig(a.mcpCommand ?? a.mcp_command); pre.textContent = cfgText; }).catch(() => {});
+  return el("div", { class: "card agent-card" }, button, panel);
 }
 function mcpConfig(cmd) {
   let entry;

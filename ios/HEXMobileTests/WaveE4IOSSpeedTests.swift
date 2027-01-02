@@ -242,4 +242,73 @@ final class WaveE4IOSSpeedTests: XCTestCase {
         XCTAssertTrue(relay.allBlobs().isEmpty, "old vault wiped from the relay")
         XCTAssertFalse(phone.hasUnwipedOldVault)
     }
+
+    // MARK: - Learn how I type writes off the main thread
+
+    private func makeJournal() throws -> (TypingJournal, URL, TypingJournalSettings) {
+        let dir = try makeTempDir()
+        let settings = TypingJournalSettings(defaults: try makeDefaults())
+        settings.isEnabled = true
+        return (TypingJournal(directory: dir, settings: settings), dir, settings)
+    }
+
+    private func tapKey(_ letter: String, in journal: TypingJournal, times: Int) throws {
+        let key = try XCTUnwrap(KeyboardLayout(width: 390, language: .english).key(.character(letter)))
+        for _ in 0..<times { journal.recordTap(on: key, at: CGPoint(x: key.frame.midX + 3, y: key.frame.midY)) }
+    }
+
+    func testQueuedJournalWritesAllReachTheDisk() throws {
+        let (journal, dir, settings) = try makeJournal()
+        let url = dir.appendingPathComponent(TypingJournal.fileName)
+        for round in 0..<25 {
+            try tapKey("a", in: journal, times: 41)
+            journal.record(.picked, typed: "typed\(round)", final: "final\(round)")
+        }
+        try tapKey("b", in: journal, times: 7)
+        XCTAssertEqual(journal.current.tapCount, 1_032, "memory never waits for the disk")
+        XCTAssertEqual(journal.current.corrections.count, 25)
+
+        TypingJournal.waitForWrites()
+        XCTAssertEqual(TypingJournal.load(from: url).tapCount, 1_025, "all but the taps since the last write")
+        journal.save()
+        TypingJournal.waitForWrites()
+        let stored = try JSONDecoder().decode(TypingJournalSnapshot.self, from: Data(contentsOf: url))
+        XCTAssertEqual(stored, journal.current, "save writes the rest")
+        XCTAssertEqual(stored.corrections.map(\.typed), (0..<25).map { "typed\($0)" }, "in order")
+        XCTAssertEqual(TypingJournal(directory: dir, settings: settings).current, stored)
+    }
+
+    /// Two journals on one file, as the keyboard and the app's preview are: each writes while
+    /// the other's writes are still queued, and neither takes the other's back.
+    func testTwoJournalsWritingAtOnceLoseNothing() throws {
+        let (keyboard, dir, settings) = try makeJournal()
+        let app = TypingJournal(directory: dir, settings: settings)
+        for round in 0..<20 {
+            try tapKey("a", in: keyboard, times: 40)
+            app.record(.picked, typed: "app\(round)", final: "x\(round)")
+            try tapKey("b", in: app, times: 40)
+            keyboard.record(.picked, typed: "keyboard\(round)", final: "y\(round)")
+        }
+        keyboard.save()
+        app.save()
+        TypingJournal.waitForWrites()
+        let stored = TypingJournal.load(from: dir.appendingPathComponent(TypingJournal.fileName))
+        XCTAssertEqual(stored.keys["a"]?.count, 800)
+        XCTAssertEqual(stored.keys["b"]?.count, 800)
+        XCTAssertEqual(stored.corrections.count, 40)
+        _ = keyboard.typingLearning
+        XCTAssertEqual(keyboard.current, stored, "and each picks up the other's")
+    }
+
+    func testDeletingWhatTellLearnedDropsQueuedWrites() async throws {
+        let (journal, dir, settings) = try makeJournal()
+        let url = dir.appendingPathComponent(TypingJournal.fileName)
+        for round in 0..<20 { journal.record(.picked, typed: "old\(round)", final: "x\(round)") }
+        _ = await TypingJournal.delete(in: dir, settings: settings)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path), "no queued write brings the file back")
+        journal.record(.picked, typed: "new", final: "word")
+        journal.save()
+        TypingJournal.waitForWrites()
+        XCTAssertEqual(TypingJournal.load(from: url).corrections.map(\.typed), ["new"])
+    }
 }

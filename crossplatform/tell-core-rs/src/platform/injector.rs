@@ -662,9 +662,11 @@ pub struct XdotoolInjector {
 
 /// Kurze Pause, damit die Ziel-App die Auswahl nach der X11-Tastenkombination gelesen hat, bevor der alte Inhalt zurückkommt.
 const X11_RESTORE_DELAY: Duration = Duration::from_millis(20);
-const X11_TERMINALS: [&str; 13] = [
+/// `WM_CLASS` unter X11; GNOME Terminal und Konsole heißen dort anders als ihre App-ID unter Wayland.
+const X11_TERMINALS: [&str; 14] = [
     "alacritty", "foot", "footclient", "kitty", "com.mitchellh.ghostty", "org.wezfurlong.wezterm", "org.kde.konsole",
-    "org.gnome.terminal", "gnome-terminal-server", "org.gnome.ptyxis", "xfce4-terminal", "terminator", "xterm",
+    "org.gnome.terminal", "gnome-terminal-server", "org.gnome.ptyxis", "xfce4-terminal", "terminator", "gnome-terminal",
+    "konsole",
 ];
 
 enum FastPaste {
@@ -747,16 +749,22 @@ impl XdotoolInjector {
     }
 
     fn window_class(&self, window: &str) -> Option<String> {
-        let out = self.runner.run("xdotool", &["getwindowclassname", window], &RunOptions::default()).ok()?;
-        out.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_ascii_lowercase())
+        let out = self.runner.run("xdotool", &["getwindowclassname", window], &RunOptions::default()).ok();
+        let class = out.filter(CmdOutput::success).map(|o| o.stdout_str().trim().to_string());
+        // Das `xdotool` aus Ubuntu 24.04 kennt den Befehl nicht; dann antwortet der X-Server selbst.
+        #[cfg(target_os = "linux")]
+        let class = class.or_else(|| super::x11::window_class(window.parse().ok()?));
+        class.map(|c| c.to_ascii_lowercase())
     }
 
-    fn chord_for(&self, window: Option<&str>) -> PasteChord {
+    /// `None`: tippen. xterm fügt mit Umschalt+Einfg die Markierung ein statt der Zwischenablage, und in einem unbekannten
+    /// Fenster, vielleicht einem Terminal, wäre Strg+V nur ein Steuerzeichen und das Diktat weg.
+    fn chord_for(&self, window: Option<&str>) -> Option<PasteChord> {
         let class = window.and_then(|w| self.window_class(w));
         match class.as_deref() {
-            Some("xterm") | Some("uxterm") => PasteChord::ShiftInsert,
-            Some(c) if X11_TERMINALS.contains(&c) => PasteChord::CtrlShiftV,
-            _ => self.paste_chord,
+            None | Some("xterm") | Some("uxterm") => None,
+            Some(c) if X11_TERMINALS.contains(&c) => Some(PasteChord::CtrlShiftV),
+            _ => Some(self.paste_chord),
         }
     }
 
@@ -800,6 +808,7 @@ impl XdotoolInjector {
         if !self.runner.exists("xclip") {
             return Ok(FastPaste::Fallback);
         }
+        let Some(chord) = self.chord_for(expected.as_deref()) else { return Ok(FastPaste::Fallback) };
         let Some(backup) = self.x11_backup() else { return Ok(FastPaste::Fallback) };
         if let Err(e) = self.check_focus(expected) {
             return Err(e);
@@ -820,7 +829,6 @@ impl XdotoolInjector {
         if !x11_owns(&*self.runner, text) {
             return Ok(FastPaste::Fallback);
         }
-        let chord = self.chord_for(expected.as_deref());
         let args: &[&str] = match chord {
             PasteChord::CtrlV => &["key", "--clearmodifiers", "ctrl+v"],
             PasteChord::CtrlShiftV => &["key", "--clearmodifiers", "ctrl+shift+v"],
@@ -1025,6 +1033,48 @@ mod tests {
         WtypeInjector::new(r.clone()).without_delays().insert("Hallo Welt").unwrap();
         assert!(r.lines().contains(&"wtype -M ctrl -k v -m ctrl".to_string()));
         assert_eq!(clip.get(), restored("alt"));
+    }
+
+    /// Diktieren über einer Auswahl ersetzt sie wie Tippen: Unter Wayland und X11 kommt genau eine Eingabe im Fenster an, keine Taste
+    /// davor (Pfeil, Esc, Entf) löst die Auswahl auf oder löscht sie doppelt.
+    #[test]
+    fn dictating_over_a_selection_replaces_it_with_a_single_input() {
+        for (tool, clipboard, class) in [("wtype", true, ""), ("xdotool", true, "firefox"), ("xdotool", true, "xterm"), ("xdotool", true, ""), ("xdotool", false, "firefox")] {
+            let field = Arc::new(Mutex::new(["Hallo ", "alter Text", ", danke."].map(String::from)));
+            let (clip, seen) = (Clipboard::new(TEXT, "alt"), field.clone());
+            let (c, own, serve) = (clip.clone(), clip.clone(), clip.clone());
+            let input = move |text: &str| {
+                let mut f = seen.lock().unwrap();
+                f[1].clear();
+                f[0].push_str(text);
+            };
+            let tools: &[&str] = if tool == "wtype" { &["wl-copy", "wl-paste", "wtype"] } else if clipboard { &["xdotool", "xclip"] } else { &["xdotool"] };
+            let runner = ScriptedRunner::new(tools, move |call| {
+                let args = call.args.join(" ");
+                match (call.program.as_str(), args.as_str()) {
+                    ("wtype", "-M ctrl -k v -m ctrl") | ("xdotool", "key --clearmodifiers ctrl+v") => input(&c.get().1),
+                    ("xdotool", "getactivewindow") => return Ok(CmdOutput::ok("101\n")),
+                    ("xdotool", a) if a.starts_with("getwindowclassname") => return Ok(if class.is_empty() { CmdOutput::fail(1, "Unknown command: getwindowclassname") } else { CmdOutput::ok(class) }),
+                    ("xdotool", a) if a.starts_with("type ") => input(call.stdin.as_deref().unwrap_or_default()),
+                    ("wtype" | "xdotool", a) => panic!("unerwartete Taste: {a}"),
+                    ("xclip", a) if a.contains("TARGETS") => return Ok(CmdOutput::ok(&c.get().0)),
+                    ("xclip", a) if a.contains("-i") => c.set(TEXT, call.stdin.as_deref().unwrap_or_default()),
+                    ("xclip", _) => return Ok(CmdOutput::ok(&c.get().1)),
+                    _ => return Ok(c.answer(call)),
+                }
+                Ok(CmdOutput::default())
+            })
+            .with_owner(move |call| Ok(Some(own.claim(call.stdin.as_deref().unwrap_or_default()))))
+            .with_formats(move |f, expect| Ok(serve.serve(f, expect)));
+            let runner = Arc::new(runner);
+            if tool == "wtype" {
+                WtypeInjector::new(runner).without_delays().insert("neuer Satz").unwrap();
+            } else {
+                XdotoolInjector::new(runner).without_delays().insert("neuer Satz").unwrap();
+            }
+            assert_eq!(field.lock().unwrap().concat(), "Hallo neuer Satz, danke.", "{tool} {class}, Zwischenablage {clipboard}");
+            assert_eq!(clip.get().1, "alt", "Zwischenablage zurück");
+        }
     }
 
     #[test]

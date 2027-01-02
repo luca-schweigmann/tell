@@ -7,7 +7,8 @@
 
 use crate::insert::{InsertOs, Outcome, SafeInjector, Target, NOTICE_HISTORY_ONLY};
 use crate::rescue::RescueCause;
-use std::collections::HashMap;
+use crate::server::RpcError;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
@@ -20,7 +21,7 @@ use tell_core::glossary::{GlossaryData, GlossaryStore, Learned};
 use tell_core::home::Paths;
 use tell_core::pipeline::{self, FinishOptions, PostprocessStyle};
 use tell_core::platform::{TextInjector, TriggerId};
-use tell_core::recorder::{DeliverError, Recording, RecordingStore, SafeRecorder};
+use tell_core::recorder::{DeliverError, RawText, Recording, RecordingStore, SafeRecorder};
 use tell_core::snippets::{self, PlaceholderValues, Snippet, SnippetStore};
 
 pub const SAMPLE_RATE: u32 = 16_000;
@@ -449,13 +450,19 @@ pub fn partial_notice(on_clipboard: bool) -> &'static str {
     }
 }
 
-/// Fehler eines Erkennungs-/Zustelllaufs in die Pille übersetzen; die Aufnahme bleibt in jedem Fall gesichert.
-fn report_failure(rec: &Recording, result: DeliverError, outcome: Option<Outcome>) -> Report {
+/// Fehler eines Erkennungs-/Zustelllaufs in die Pille übersetzen; die Aufnahme bleibt gesichert. Ausnahme: nicht verstanden
+/// im Inkognito-Modus. Dann gäbe es nur Audio und Text, die niemand mehr sehen soll: Beides verschwindet.
+fn report_failure(dir: &Path, rec: &Recording, result: DeliverError, outcome: Option<Outcome>, incognito: bool) -> Report {
     match result {
         DeliverError::Inject { text, .. } => {
             Report { text: Some(text), notice: Some(NOTICE_HISTORY_ONLY.into()), rescue: Some(RescueCause::NotDelivered), ..Report::default() }
         }
         DeliverError::NothingRecognized { .. } => failed("Nichts erkannt. Die Aufnahme bleibt im Verlauf.".into()),
+        DeliverError::NotUnderstood { .. } if incognito => {
+            forget_recording(dir, &rec.id);
+            failed("Nicht verstanden. Inkognito sichert keine Aufnahme, bitte diktiere noch einmal.".into())
+        }
+        DeliverError::NotUnderstood { .. } => failed("Nicht verstanden. Die Aufnahme bleibt im Verlauf.".into()),
         DeliverError::Asr { source: AsrError::Hung(_), .. } => failed("Erkennung hing – Aufnahme gesichert".into()),
         DeliverError::Asr { source: AsrError::Incomplete { text, .. }, .. } => {
             let has_text = !text.trim().is_empty();
@@ -495,8 +502,8 @@ pub fn deliver<O: InsertOs>(store: &RecordingStore, home: &Path, rec: &Recording
 }
 
 /// Wie `deliver`, mit Diktierprofil, Bildschirm-Begriffen und Inkognito. Inkognito: Sobald der Text feststeht, verschwinden
-/// Text, Rohtext, Metadaten und Audio dieser Aufnahme; ohne Text bleibt nur das Audio zum Nachholen. Inkognito-Text kommt nie
-/// auf die Rettungskarte, und Webhooks bekommen inkognito nie etwas.
+/// Text, Metadaten und Audio dieser Aufnahme, ebenso bei fremder Schrift („nicht verstanden“); der Rohtext kommt gar nicht erst
+/// auf die Platte. Wurde nichts erkannt, bleibt nur das Audio zum Nachholen. Inkognito-Text kommt nie auf die Rettungskarte, und Webhooks bekommen inkognito nie etwas.
 #[allow(clippy::too_many_arguments)]
 pub fn deliver_with<O: InsertOs>(
     store: &RecordingStore,
@@ -571,6 +578,43 @@ pub fn forget_recording(dir: &Path, id: &str) {
     }
 }
 
+/// Aufnahmen, an denen gerade gearbeitet wird: laufende und eingereihte Diktate, beim Nachholen die aktuelle
+pub type LiveIds = Arc<Mutex<HashSet<String>>>;
+
+/// Belegt eine Aufnahme beim Nachholen, bis der Wert fällt (auch bei einem Panic)
+pub struct Claim {
+    live: LiveIds,
+    id: String,
+}
+
+impl Claim {
+    /// `None`: an der Aufnahme arbeitet schon jemand
+    pub fn take(live: &LiveIds, id: &str) -> Option<Self> {
+        let free = live.lock().unwrap_or_else(|e| e.into_inner()).insert(id.to_string());
+        free.then(|| Self { live: live.clone(), id: id.to_string() })
+    }
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        self.live.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.id);
+    }
+}
+
+/// `delete` nur ausführen, wenn niemand an der Aufnahme arbeitet; solange es läuft, fängt auch niemand damit an
+pub fn delete_unless_live(live: &LiveIds, id: &str, delete: &dyn Fn() -> Result<(), RpcError>) -> Result<(), RpcError> {
+    let live = live.lock().unwrap_or_else(|e| e.into_inner());
+    if live.contains(id) { Err(RpcError::still_converting()) } else { delete() }
+}
+
+/// Zähler offener Diktate nach einem Lauf: Eine Aufnahme zählt nur, solange ihr Audio wartet (`.wav`, zurückgestellt
+/// `.hang.wav`). Zugestellt (`.done.wav`), inkognito vergessen oder gelöscht zählt sie nicht mehr.
+pub fn settle_pending(open: &mut HashSet<String>, dir: &Path, id: &str) {
+    if ![".wav", ".hang.wav"].iter().any(|suffix| dir.join(format!("{id}{suffix}")).exists()) {
+        open.remove(id);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn deliver_inner<O: InsertOs>(
     store: &RecordingStore,
@@ -583,6 +627,7 @@ fn deliver_inner<O: InsertOs>(
     incognito: bool,
 ) -> Report {
     let partial = rec.partial();
+    let raw_text = if incognito { RawText::Never } else { RawText::Keep };
     // Erst nach dem Einfügen entscheiden: der Ausgang sagt, ob das Ziel ein Passwortfeld war
     let created = |id: &str, text: &str, outcome: Option<Outcome>| {
         if webhook_allowed(incognito, outcome) {
@@ -607,14 +652,14 @@ fn deliver_inner<O: InsertOs>(
     });
     if partial {
         // Teilaufnahmen bleiben als offene `.wav` erhalten (nicht vorzeitig als `.done` wegräumbar).
-        let text = match store.transcribe_only(rec, asr, post) {
+        let text = match store.transcribe_only_as(rec, asr, post, raw_text) {
             Ok(text) => text,
-            Err(e) => return report_failure(rec, e, injector.take_outcome()),
+            Err(e) => return report_failure(store.dir(), rec, e, injector.take_outcome(), incognito),
         };
         if let Err(e) = injector.insert(&text) {
             let outcome = injector.take_outcome();
             created(&rec.id, &text, outcome);
-            return report_failure(rec, DeliverError::Inject { wav: rec.wav.clone(), txt: rec.text_path(), text, source: e }, None);
+            return report_failure(store.dir(), rec, DeliverError::Inject { wav: rec.wav.clone(), txt: rec.text_path(), text, source: e }, None, incognito);
         }
         let outcome = injector.take_outcome();
         created(&rec.id, &text, outcome);
@@ -622,7 +667,7 @@ fn deliver_inner<O: InsertOs>(
         let rescue = (outcome != Some(Outcome::PasswordField)).then_some(RescueCause::Partial);
         return Report { text: Some(text), notice: Some(partial_notice(on_clipboard).to_string()), on_clipboard, rescue, literal: None };
     }
-    let result = store.deliver(rec, asr, post, injector);
+    let result = store.deliver_as(rec, asr, post, injector, raw_text);
     let outcome = injector.take_outcome();
     match &result {
         Ok(d) => created(&d.id, &d.text, outcome),
@@ -641,7 +686,7 @@ fn deliver_inner<O: InsertOs>(
                 literal: None,
             }
         }
-        Err(e) => report_failure(rec, e, outcome),
+        Err(e) => report_failure(store.dir(), rec, e, outcome, incognito),
     }
 }
 
@@ -976,6 +1021,15 @@ pub fn to_mono_16k(samples: &[i16], rate: u32, channels: u16, max_samples: usize
     Ok(out)
 }
 
+/// WAV und Media Foundation liefern häufig schon das Zielformat.
+pub fn into_mono_16k(mut samples: Vec<i16>, rate: u32, channels: u16, max_samples: usize) -> Result<Vec<i16>, String> {
+    if rate == SAMPLE_RATE && channels == 1 {
+        samples.truncate(max_samples);
+        return Ok(samples);
+    }
+    to_mono_16k(&samples, rate, channels, max_samples)
+}
+
 /// Größte WAV-Datei, die die Datei-Transkription liest (über dem Upload-Limit, unter jedem Speicherproblem)
 pub const MAX_WAV_BYTES: u64 = 512 * 1024 * 1024;
 
@@ -1000,7 +1054,7 @@ pub fn decode_wav(path: &Path) -> Result<Option<Vec<i16>>, String> {
         return Err("WAV-Datei zu groß".into());
     }
     let pcm = tell_core::wav::read_pcm16(path).map_err(|e| format!("Datei nicht lesbar ({e})"))?;
-    to_mono_16k(&pcm.samples, pcm.sample_rate, pcm.channels, MAX_FILE_SAMPLES).map(Some)
+    into_mono_16k(pcm.samples, pcm.sample_rate, pcm.channels, MAX_FILE_SAMPLES).map(Some)
 }
 
 /// Temp-Datei, die beim Verlassen des Gültigkeitsbereichs gelöscht wird, auch bei Fehler oder Panic (`keep` gibt sie ab)
@@ -1133,6 +1187,17 @@ mod tests {
         let other = dir.path().join("x.mp3");
         std::fs::write(&other, b"ID3\x03\x00 kein RIFF, aber lang genug fuer den Kopf .....").unwrap();
         assert_eq!(decode_wav(&other), Ok(None));
+    }
+
+    #[test]
+    fn native_mono_reuses_the_input_and_respects_the_limit() {
+        let pcm = vec![i16::MIN, 0, i16::MAX, 42];
+        let original = pcm.as_ptr();
+        let mono = into_mono_16k(pcm, 16_000, 1, 3).unwrap();
+        assert_eq!(mono, [i16::MIN, 0, i16::MAX]);
+        assert_eq!(mono.as_ptr(), original);
+        assert_eq!(into_mono_16k(vec![2, 4, -10, 0], 16_000, 2, 2).unwrap(), [3, -5]);
+        assert!(into_mono_16k(vec![1], 16_000, 0, 1).is_err());
     }
 
     #[test]
@@ -1298,6 +1363,118 @@ mod tests {
         assert!(session.is_recording(), "altes Cancel bricht die neue Aufnahme nicht ab");
         assert_eq!(session.release_bound(second), Released::TooShort);
         assert_eq!(session.release_bound(second), Released::Idle, "doppeltes Loslassen ist harmlos");
+    }
+
+    /// Immer dieselbe Antwort, gewählt sind Deutsch und Englisch
+    struct GermanEnglish(Result<&'static str, &'static str>);
+    impl AsrEngine for GermanEnglish {
+        fn name(&self) -> String {
+            "de,en".into()
+        }
+        fn languages(&self) -> tell_core::asr::LanguageSelection {
+            tell_core::asr::LanguageSelection::parse("de,en")
+        }
+        fn transcribe(&self, _: &[f32], _: u32) -> Result<String, AsrError> {
+            self.0.map(str::to_string).map_err(|part| AsrError::Incomplete { text: part.into(), reason: "abgebrochen".into() })
+        }
+    }
+
+    /// Der Zähler im Infobereich nach jedem Ausgang: Inkognito vergisst auch `.done.wav`, trotzdem bleibt kein offenes Diktat stehen
+    #[test]
+    fn the_open_count_drops_as_soon_as_no_audio_waits() {
+        for (recognized, incognito, still_open) in [
+            (Ok("Hallo"), false, false),
+            (Ok("Hallo"), true, false),
+            (Ok("Hallo 先生"), true, false),
+            (Ok("Hallo 先生"), false, true),
+        ] {
+            let home = tempfile::tempdir().unwrap();
+            let store = RecordingStore::new(home.path().join("rec"));
+            let mut recorder = store.start(SAMPLE_RATE).unwrap();
+            recorder.write_block(&vec![500i16; 64_000]).unwrap();
+            let rec = recorder.finish().unwrap();
+            let mut open = HashSet::from([rec.id.clone(), "rec-andere".to_string()]);
+            std::fs::write(store.dir().join("rec-andere.wav"), "x").unwrap();
+            let injector = SafeInjector::new(crate::insert::fake::FakeOs::with(|s| s.foreground = Some(5)), true);
+            let ctx = DictationContext { incognito, ..Default::default() };
+            deliver_with(&store, home.path(), &rec, &GermanEnglish(recognized), &injector, Target::Window(5), &ctx);
+            settle_pending(&mut open, store.dir(), &rec.id);
+            assert_eq!(open.contains(&rec.id), still_open, "{recognized:?}, inkognito: {incognito}");
+            assert_eq!(open.len(), store.pending().len(), "{recognized:?}, inkognito: {incognito}: so viele, wie wirklich offen sind");
+        }
+        // Zurückgestellt (`.hang.wav`) wartet weiter, vergessen nicht mehr
+        let dir = tempfile::tempdir().unwrap();
+        let mut open = HashSet::from(["rec-1".to_string()]);
+        std::fs::write(dir.path().join("rec-1.hang.wav"), "x").unwrap();
+        settle_pending(&mut open, dir.path(), "rec-1");
+        assert!(open.contains("rec-1"));
+        std::fs::remove_file(dir.path().join("rec-1.hang.wav")).unwrap();
+        settle_pending(&mut open, dir.path(), "rec-1");
+        assert!(open.is_empty());
+    }
+
+    #[test]
+    fn a_recording_in_work_is_not_deleted_until_the_work_ends() {
+        let live = LiveIds::default();
+        let deleted = AtomicU64::new(0);
+        let delete = || -> Result<(), RpcError> {
+            deleted.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        };
+        let claim = Claim::take(&live, "rec-1").unwrap();
+        assert!(Claim::take(&live, "rec-1").is_none(), "nur einer arbeitet daran");
+        assert_eq!(delete_unless_live(&live, "rec-1", &delete).unwrap_err().0, 409);
+        assert_eq!(deleted.load(Ordering::SeqCst), 0);
+        delete_unless_live(&live, "rec-2", &delete).unwrap();
+        drop(claim);
+        delete_unless_live(&live, "rec-1", &delete).unwrap();
+        assert_eq!(deleted.load(Ordering::SeqCst), 2);
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _claim = Claim::take(&live, "rec-1").unwrap();
+            panic!("Erkennung bricht ab");
+        }));
+        assert!(panicked.is_err() && live.lock().unwrap().is_empty(), "ein Panic gibt die Aufnahme frei");
+    }
+
+    /// Fremde Schrift durch die ganze Zustellung: normal bleiben Audio und Rohtext zum Nachholen, inkognito bleibt nichts.
+    #[test]
+    fn foreign_script_keeps_the_recording_normally_and_leaves_nothing_in_incognito() {
+        for recognized in [Ok("Hallo 先生"), Err("Hallo 先生")] {
+            for partial in [false, true] {
+                for incognito in [false, true] {
+                    let what = format!("{recognized:?}, Teilaufnahme: {partial}, inkognito: {incognito}");
+                    let home = tempfile::tempdir().unwrap();
+                    let store = RecordingStore::new(home.path().join("rec"));
+                    let mut recorder = store.start(SAMPLE_RATE).unwrap();
+                    recorder.write_block(&vec![500i16; 64_000]).unwrap();
+                    if partial {
+                        recorder.mark_partial();
+                    }
+                    let rec = recorder.finish().unwrap();
+                    assert_eq!(rec.partial(), partial);
+                    std::fs::write(store.dir().join(format!("{}.meta.json", rec.id)), "{}").unwrap();
+                    let injector = SafeInjector::new(crate::insert::fake::FakeOs::with(|s| s.foreground = Some(5)), true);
+                    let ctx = DictationContext { incognito, ..Default::default() };
+                    let (report, webhooks) = observe_dictation_created(|| {
+                        deliver_with(&store, home.path(), &rec, &GermanEnglish(recognized), &injector, Target::Window(5), &ctx)
+                    });
+                    assert_eq!((&report.text, &report.rescue, &report.literal, webhooks.len()), (&None, &None, &None, 0), "{what}");
+                    let os = injector.os().0.lock().unwrap();
+                    assert!(os.typed.is_empty() && os.clipboard == Some(crate::insert::ClipboardContent::Empty), "{what}: nichts eingefügt, nichts kopiert");
+                    let notice = report.notice.unwrap();
+                    assert!(notice.starts_with("Nicht verstanden."), "{what}: {notice}");
+                    if incognito {
+                        let left: Vec<_> = std::fs::read_dir(store.dir()).unwrap().map(|e| e.unwrap().file_name()).collect();
+                        assert!(left.is_empty(), "{what}: {left:?}");
+                        assert!(notice.contains("Inkognito sichert keine Aufnahme"), "{what}: {notice}");
+                    } else {
+                        assert!(rec.wav.exists(), "{what}");
+                        assert_eq!(std::fs::read_to_string(rec.raw_text_path()).unwrap(), "Hallo 先生", "{what}");
+                        assert!(notice.contains("bleibt im Verlauf"), "{what}: {notice}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

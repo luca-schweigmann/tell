@@ -5,7 +5,7 @@
 //! Aufteilung nach Zonen: `meetings.rs` (Meetings), `sync.rs` (TellSync), `clips.rs` (Clips und Videos). Hier liegen nur
 //! gemeinsame Helfer; die Routen verteilt [`crate::server`] über [`Extension`](crate::server::Extension).
 
-mod clips;
+pub(crate) mod clips;
 mod meetings;
 mod sync;
 
@@ -123,6 +123,7 @@ mod tests {
             Ok(SyncReport {
                 uploaded: 2,
                 downloaded: 1,
+                quarantined: 0,
             })
         }
     }

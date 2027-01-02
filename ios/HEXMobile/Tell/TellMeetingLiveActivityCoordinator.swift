@@ -1,5 +1,6 @@
 import ActivityKit
 import Foundation
+import TellShared
 import UIKit
 
 /// Manages the Lock-Screen & Dynamic Island Live Activity for both (every state goes through
@@ -7,7 +8,7 @@ import UIKit
 /// - **Warm Ready**: legacy only. Build 20 never shows a meeting activity for the warm session;
 ///   `endWarmReady()` still clears orphaned pre-Build-20 warm activities.
 /// - **Active Meeting**: Signal Vermilion dot, live duration timer, `"+60s"` pre-roll badge,
-///   marker count, interruption state, and interactive **Marker** / **Stopp** buttons.
+///   marker count, pause and interruption state, and interactive **Marker** / **Pause** / **Stopp** buttons.
 @MainActor
 protocol TellMeetingActivityManaging: AnyObject {
     /// True when at least one `TellMeetingActivityAttributes` Live Activity is currently registered
@@ -25,6 +26,7 @@ protocol TellMeetingActivityManaging: AnyObject {
     func updateMeeting(
         stage: TellMeetingActivityAttributes.Stage,
         startedAt: Date,
+        pausedAt: Date?,
         includedPreRollSeconds: Int,
         markerCount: Int,
         isLocalOnly: Bool,
@@ -36,10 +38,14 @@ protocol TellMeetingActivityManaging: AnyObject {
     /// The meeting could not be committed: its audio stays on the iPhone for the next launch.
     func failMeeting(startedAt: Date, includedPreRollSeconds: Int, markerCount: Int, isLocalOnly: Bool, localLabel: String?)
     func endImmediately()
+    /// Returns once every update so far is with iOS, so an intent's process may be suspended.
+    func flushPendingUpdates() async
 }
 
 extension TellMeetingActivityManaging {
     var hasOrphanedLiveActivity: Bool { false }
+
+    func flushPendingUpdates() async {}
 
     func failMeeting(startedAt: Date, includedPreRollSeconds: Int, markerCount: Int, isLocalOnly: Bool, localLabel: String?) {
         endImmediately()
@@ -50,6 +56,19 @@ extension TellMeetingActivityManaging {
 final class TellMeetingLiveActivityCoordinator: TellMeetingActivityManaging {
     private var currentActivityID: String?
     private var currentStage: TellMeetingActivityAttributes.Stage?
+    private var pendingUpdate: Task<Void, Never>?
+
+    static func safeStatus(_ text: String, for stage: TellMeetingActivityAttributes.Stage) -> String {
+        switch stage {
+        case .warmReady: "Tell · Bereit"
+        case .recording: (MeetingAudibility.Status(rawValue: text) ?? .audible).rawValue
+        case .interrupted: TellMeetingRecorder.pausedMarker
+        case .paused: TellMeetingMarker.pauseLabel
+        case .saving: TellMeetingRecorder.savingStatus
+        case .saved: "Gesichert"
+        case .unsaved: unsavedStatus
+        }
+    }
 
     var hasOrphanedLiveActivity: Bool {
         !Self.activityIDs().isEmpty
@@ -57,7 +76,7 @@ final class TellMeetingLiveActivityCoordinator: TellMeetingActivityManaging {
 
     func showWarmReady(expiresAt: Date, isLocalOnly: Bool, localLabel: String?) {
         guard ActivityAuthorizationInfo().areActivitiesEnabled else { return }
-        if currentStage == .recording || currentStage == .interrupted {
+        if currentStage == .recording || currentStage == .interrupted || currentStage == .paused {
             return
         }
         let state = TellMeetingActivityAttributes.lockScreenState(
@@ -103,6 +122,7 @@ final class TellMeetingLiveActivityCoordinator: TellMeetingActivityManaging {
     func updateMeeting(
         stage: TellMeetingActivityAttributes.Stage,
         startedAt: Date,
+        pausedAt: Date?,
         includedPreRollSeconds: Int,
         markerCount: Int,
         isLocalOnly: Bool,
@@ -114,15 +134,14 @@ final class TellMeetingLiveActivityCoordinator: TellMeetingActivityManaging {
         let state = TellMeetingActivityAttributes.lockScreenState(
             stage: stage,
             startedAt: startedAt,
+            pausedAt: pausedAt,
             warmExpiresAt: nil,
             includedPreRollSeconds: includedPreRollSeconds,
             markerCount: markerCount,
             isLocalOnly: isLocalOnly,
-            statusText: statusText
+            statusText: Self.safeStatus(statusText, for: stage)
         )
-        Task.detached {
-            await Self.updateActivity(id: id, state: state, staleDate: nil)
-        }
+        scheduleUpdate(id: id, state: state, staleDate: nil)
     }
 
     func finishMeeting(
@@ -207,6 +226,10 @@ final class TellMeetingLiveActivityCoordinator: TellMeetingActivityManaging {
         }
     }
 
+    func flushPendingUpdates() async {
+        await pendingUpdate?.value
+    }
+
     // MARK: - Private
 
     private func upsert(
@@ -215,9 +238,7 @@ final class TellMeetingLiveActivityCoordinator: TellMeetingActivityManaging {
         staleDate: Date?
     ) {
         if let id = currentActivityID, Self.isActive(id) {
-            Task.detached {
-                await Self.updateActivity(id: id, state: state, staleDate: staleDate)
-            }
+            scheduleUpdate(id: id, state: state, staleDate: staleDate)
             return
         }
 
@@ -238,9 +259,21 @@ final class TellMeetingLiveActivityCoordinator: TellMeetingActivityManaging {
         }
     }
 
+    // An earlier signal update must never overtake a pause, marker, or stop.
+    private func scheduleUpdate(id: String, state: TellMeetingActivityAttributes.ContentState, staleDate: Date?) {
+        let previous = pendingUpdate
+        pendingUpdate = Task {
+            await previous?.value
+            await Self.updateActivity(id: id, state: state, staleDate: staleDate)
+        }
+    }
+
     private func runEnding(_ work: @escaping @Sendable () async -> Void) {
         let assertion = MeetingBackgroundAssertion(name: "Tell Meeting Live Activity end")
+        let previous = pendingUpdate
+        pendingUpdate = nil
         Task { @MainActor in
+            await previous?.value
             await work()
             assertion.end()
         }

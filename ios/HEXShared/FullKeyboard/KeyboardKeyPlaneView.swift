@@ -10,6 +10,7 @@ final class KeyboardKeyPlaneView: UIView {
         didSet {
             guard palette != oldValue else { return }
             swipe?.trail.palette = palette
+            syncCharacterLabelLayers(animatedPageChangeFrom: nil)
             setNeedsDisplay()
         }
     }
@@ -84,9 +85,8 @@ final class KeyboardKeyPlaneView: UIView {
         let uppercase: Bool
         let pressed: Set<KeyKind>
         let flicks: [Int: CGFloat]
+        let flicksEnabled: Bool
         let tracking: Bool
-        let selecting: Bool
-        let actions: Bool
         let swiping: Bool
     }
     private var lastDrawing: KeyDrawing?
@@ -96,17 +96,32 @@ final class KeyboardKeyPlaneView: UIView {
         let drawing = KeyDrawing(
             layout: engine.layout, shift: engine.shift, uppercase: engine.keycapsUppercase,
             pressed: engine.pressedKinds, flicks: engine.touches.compactMapValues(\.flick),
-            tracking: engine.isTrackpadActive, selecting: engine.isSelectionActive,
-            actions: engine.selectionActionsShown, swiping: engine.isSwiping
+            flicksEnabled: KeyboardFlicks.isEnabled,
+            tracking: engine.isTrackpadActive, swiping: engine.isSwiping
         )
         guard drawing != lastDrawing else { return false }
         let previous = lastDrawing
-        if let previous, previous.uppercase != drawing.uppercase,
-           previous.layout.layer == drawing.layout.layer {
-            endKeyPlaneRoll()
-        }
         lastDrawing = drawing
-        syncKeyPlaneRoll()
+        let layerChanged = previous != nil && previous?.layout.layer != drawing.layout.layer
+        let fullLabelsChanged = previous == nil
+            || previous?.layout != drawing.layout
+            || previous?.uppercase != drawing.uppercase
+            || previous?.flicksEnabled != drawing.flicksEnabled
+        if fullLabelsChanged {
+            syncCharacterLabelLayers(animatedPageChangeFrom: layerChanged ? previous?.layout.layer : nil)
+        } else if previous?.flicks != drawing.flicks {
+            // Only re-render label slots of keys actually involved in the current or previous flick gesture.
+            let activeKinds = (previous?.pressed ?? []).union(drawing.pressed)
+            var dirtySlots = Set<Int>()
+            for key in drawing.layout.keys where activeKinds.contains(key.kind) {
+                if let slot = Self.labelLayerSlot(for: key.row) {
+                    dirtySlots.insert(slot)
+                }
+            }
+            if !dirtySlots.isEmpty {
+                syncCharacterLabelLayers(animatedPageChangeFrom: nil, onlySlots: dirtySlots)
+            }
+        }
         // Pressing, releasing and a flick only change the affected keycaps: dirty only their
         // rects (the plane's full backing store used to be repainted on every key event).
         if let previous,
@@ -114,8 +129,6 @@ final class KeyboardKeyPlaneView: UIView {
            previous.shift == drawing.shift,
            previous.uppercase == drawing.uppercase,
            previous.tracking == drawing.tracking,
-           previous.selecting == drawing.selecting,
-           previous.actions == drawing.actions,
            previous.swiping == drawing.swiping {
             var kinds = previous.pressed.symmetricDifference(drawing.pressed)
             if previous.flicks != drawing.flicks {
@@ -153,9 +166,47 @@ final class KeyboardKeyPlaneView: UIView {
         return true
     }
 
-    private var lastLayer: KeyboardLayer
-    private(set) var activeRoll: KeyPlaneRoll?
-    private var rollLink: CADisplayLink?
+    private let characterLabelsContainer = CALayer()
+    /// 5 row label layers: slot 0 = optional number row (`row == -2`), slots 1...4 = rows 0...3.
+    private let rowLabelLayers: [CALayer] = [CALayer(), CALayer(), CALayer(), CALayer(), CALayer()]
+    private var leavingRowLayers: [CALayer] = []
+    private var pageRollGeneration = 0
+    private var lastLabelBounds: CGSize = .zero
+
+    static func labelLayerSlot(for row: Int) -> Int? {
+        if row == KeyboardLayout.numberRowIndex { return 0 }
+        if (0...3).contains(row) { return row + 1 }
+        return nil
+    }
+
+    var debugRenderedCharacterRowSlots: [Int] {
+        rowLabelLayers.enumerated().compactMap { $0.element.contents != nil ? $0.offset : nil }
+    }
+
+    /// 120 Hz ProMotion tokens for `123 ↔ ABC ↔ #+=` row cross-roll (GPU layer animation only).
+    private static let pageRollFrameRate = CAFrameRateRange(minimum: 80, maximum: 120, preferred: 120)
+    private static let pageRollCurve = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
+    private static let pageRollInDuration: CFTimeInterval = 0.165
+    private static let pageRollOutDuration: CFTimeInterval = 0.125
+    private static let pageRollRowStagger: CFTimeInterval = 0.010
+    private static let pageRollTravel: CGFloat = 6.5
+
+    var debugHasActivePageRollAnimation: Bool {
+        if !leavingRowLayers.isEmpty { return true }
+        return rowLabelLayers.contains { $0.animationKeys()?.isEmpty == false }
+    }
+
+    var debugActivePageRollPreferredFPS: Float? {
+        for layer in leavingRowLayers + rowLabelLayers {
+            for key in layer.animationKeys() ?? [] {
+                if let anim = layer.animation(forKey: key) {
+                    return anim.preferredFrameRateRange.preferred
+                }
+            }
+        }
+        return nil
+    }
+
     /// Settings › Keyboard › Swipe typing, while it's on for the layout's language; its trail draws
     /// above the keys.
     var swipe: SwipeTyping? {
@@ -173,13 +224,16 @@ final class KeyboardKeyPlaneView: UIView {
 
     init(engine: FullKeyboardEngine) {
         self.engine = engine
-        self.lastLayer = engine.layout.layer
         super.init(frame: .zero)
         isOpaque = false
         backgroundColor = .clear
         isMultipleTouchEnabled = true
         contentMode = .redraw
         isAccessibilityElement = false
+        for rowLayer in rowLabelLayers {
+            characterLabelsContainer.addSublayer(rowLayer)
+        }
+        layer.insertSublayer(characterLabelsContainer, at: 0)
     }
 
     #if DEBUG
@@ -209,10 +263,32 @@ final class KeyboardKeyPlaneView: UIView {
     }
     #endif
 
+    override func setNeedsDisplay() {
+        super.setNeedsDisplay()
+        if let last = lastDrawing, last.flicksEnabled != KeyboardFlicks.isEnabled {
+            lastDrawing = KeyDrawing(
+                layout: last.layout, shift: last.shift, uppercase: last.uppercase,
+                pressed: last.pressed, flicks: last.flicks,
+                flicksEnabled: KeyboardFlicks.isEnabled,
+                tracking: last.tracking, swiping: last.swiping
+            )
+            syncCharacterLabelLayers(animatedPageChangeFrom: nil)
+        }
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        guard abs(bounds.width - lastLabelBounds.width) > 0.5 || abs(bounds.height - lastLabelBounds.height) > 0.5 else {
+            return
+        }
+        lastLabelBounds = bounds.size
+        syncCharacterLabelLayers(animatedPageChangeFrom: nil)
+    }
+
     override func didMoveToWindow() {
         super.didMoveToWindow()
         if window == nil {
-            endKeyPlaneRoll()
+            clearLeavingRowLayers()
             endGlyphFade(at: glyphAlpha)
         }
     }
@@ -224,20 +300,12 @@ final class KeyboardKeyPlaneView: UIView {
     /// this view lies over the strip, so it gets those touches before the suggestions.
     override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
         engine.layout.touchAreaFrame.contains(point) || engine.takesStripTouch(at: point)
-            || (engine.startsTwoThumbSelection && engine.layout.stripFrame.contains(point))
     }
 
     // MARK: - Drawing
 
     override func draw(_ rect: CGRect) {
         guard let context = UIGraphicsGetCurrentContext() else { return }
-        syncKeyPlaneRoll()
-        let rollNow = CACurrentMediaTime()
-        let currentRoll: KeyPlaneRoll? = if let roll = activeRoll, !roll.isFinished(at: rollNow, slow: MotionDebug.slow, reduced: StripMotion.reduced) {
-            roll
-        } else {
-            nil
-        }
         let layout = engine.layout
         // An iPad's keys are as large turned as upright, so they keep the portrait labels.
         let isLandscape = layout.orientation == .landscape && layout.metrics.pad == nil
@@ -247,8 +315,12 @@ final class KeyboardKeyPlaneView: UIView {
         pressed.formUnion(lingeringFunctionKinds)
         // Like Apple's spacebar trackpad, key glyphs fade out while sliding the cursor, and the
         // keycaps fade most of the way to blank (`trackpadKeycapAlpha`).
-        let hideGlyphs = engine.isTrackpadActive || (engine.isSelectionActive && !engine.selectionActionsShown)
+        let hideGlyphs = engine.isTrackpadActive
         let glyphAlpha = currentGlyphAlpha()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        characterLabelsContainer.opacity = Float(glyphAlpha)
+        CATransaction.commit()
         let keycapAlpha = 1 - (1 - Self.trackpadKeycapAlpha) * (1 - glyphAlpha)
         let showGlyphs = { () -> Bool in
             context.setAlpha(glyphAlpha)
@@ -273,53 +345,10 @@ final class KeyboardKeyPlaneView: UIView {
                 continue
             case .character:
                 // The pressed key stays in place, grey, under iOS 27's floating pop-up.
+                // Character labels are composited once per layout/case change in `rowLabelLayers`
+                // so `123 ↔ ABC ↔ #+=` rolls cleanly on the GPU at 120 Hz without per-frame CPU redraws.
                 let fill = pressed.contains(key.kind) ? palette.keyHeldFill : palette.keyFill
                 context.fillKeycap(frame, fill: fill, shadow: palette.keyShadow, radius: radius)
-                guard showGlyphs() else { continue }
-                let rollSample = currentRoll?.sample(
-                    row: key.row,
-                    at: rollNow,
-                    slow: MotionDebug.slow,
-                    reduced: StripMotion.reduced
-                )
-                let drawLabelFrame = rollSample.map { labelFrame.offsetBy(dx: 0, dy: $0.offsetY) } ?? labelFrame
-                if let rollSample {
-                    context.saveGState()
-                    context.clip(to: frame)
-                    context.setAlpha(glyphAlpha * rollSample.alpha)
-                }
-                defer {
-                    if rollSample != nil {
-                        context.restoreGState()
-                    }
-                }
-                if let upper = key.shifted, let lower = key.character, layout.metrics.pad?.isDocked == true {
-                    // The docked iPad's two-symbol keys: the shifted one over the one typed, as Apple's.
-                    let font = UIFont.systemFont(ofSize: 18, weight: .regular)
-                    let half = drawLabelFrame.height / 2
-                    drawText(upper, in: CGRect(x: drawLabelFrame.minX, y: drawLabelFrame.minY + 0.2 * half, width: drawLabelFrame.width, height: half), font: font, color: palette.keyText)
-                    drawText(lower, in: CGRect(x: drawLabelFrame.minX, y: drawLabelFrame.midY - 0.2 * half, width: drawLabelFrame.width, height: half), font: font, color: palette.keyText)
-                    continue
-                }
-                if KeyboardFlicks.isEnabled, let flick = key.flick, layout.metrics.pad?.isDocked == true {
-                    drawFlickKey(key, flick: flick, in: drawLabelFrame)
-                    continue
-                }
-                var label = Self.keycapLabel(engine.keycapLabel(for: key))
-                let isUpperLetter = layout.layer == .letters && engine.keycapsUppercase && label.first?.isUppercase == true
-                let style = isLandscape
-                    ? (isUpperLetter ? Self.landscapeCapital
-                        : label.first?.isLetter == true ? Self.landscapeLowercase
-                        : Self.landscapeSymbolOverrides[label] ?? Self.landscapeSymbol)
-                    : isUpperLetter ? LabelStyle.capital
-                    : label.first?.isLetter == true ? LabelStyle.lowercase
-                    : LabelStyle.symbolOverrides[label] ?? LabelStyle.symbol
-                if let shown = style.shows { label = shown }
-                if !isLandscape, layout.layer == .letters, label.first?.isLetter == true {
-                    drawLetter(label, in: drawLabelFrame, style: style, capital: isUpperLetter)
-                } else {
-                    drawText(label, in: drawLabelFrame, font: style.font, color: palette.keyText, yOffset: style.yOffset)
-                }
             case .space:
                 // Apple's space bar unshades as it becomes the trackpad.
                 let fill = pressed.contains(.space) && !hideGlyphs ? palette.spaceHeldFill : palette.keyFill
@@ -432,7 +461,7 @@ final class KeyboardKeyPlaneView: UIView {
         if digit {
             context.fillKeycap(frame, fill: pressed ? palette.keyHeldFill : palette.keyFill, shadow: palette.keyShadow, radius: radius)
         } else if pressed {
-            context.fillKeycap(frame, fill: palette.systemHeldFill, shadow: .clear, radius: radius)
+            context.fillKeycap(frame, fill: palette.keyHeldFill, shadow: .clear, radius: radius)
         }
         let ink = digit ? palette.keyText : palette.textBase
         guard showGlyphs() else { return }
@@ -551,7 +580,7 @@ final class KeyboardKeyPlaneView: UIView {
         mouth.addCurve(to: CGPoint(x: 0, y: 6.5), control1: CGPoint(x: w, y: 0.5 + 6 * kappa), control2: CGPoint(x: w * kappa, y: 6.5))
         mouth.addCurve(to: CGPoint(x: -w, y: 0.5), control1: CGPoint(x: -w * kappa, y: 6.5), control2: CGPoint(x: -w, y: 0.5 + 6 * kappa))
         mouth.closeSubpath()
-        if palette.keysAreDark {
+        if palette.isDark {
             // A solid face, its eyes and mouth cut through to the keycap.
             let face = CGMutablePath()
             face.addEllipse(in: CGRect(x: -9.5, y: -9.5, width: 19, height: 19))
@@ -581,7 +610,7 @@ final class KeyboardKeyPlaneView: UIView {
         context.addPath(mouth)
         context.addPath(mouth.copy(strokingWithWidth: 1.8, lineCap: .butt, lineJoin: .round, miterLimit: 10))
         context.clip(using: .evenOdd)
-        context.setFillColor(palette.keysAreDark ? ink : keyFill.cgColor)
+        context.setFillColor(palette.isDark ? ink : keyFill.cgColor)
         context.addPath(band)
         context.fillPath()
         context.restoreGState()
@@ -793,19 +822,8 @@ final class KeyboardKeyPlaneView: UIView {
     // and after a move, so the line names the key the finger slid onto.
 
     func began(id: Int, sample: TypingLogTouchSample) {
-        // A second finger on the trackpad: Two-thumb selection takes it, or it's ignored as
-        // before (no click, no key). While its actions show, a touch only dismisses them.
-        if engine.selectionActionsShown {
-            engine.touchBegan(id: id, at: sample.point, time: sample.timestamp)
-            return
-        }
-        if engine.isSelectionActive { return }
-        if engine.isTrackpadActive {
-            guard engine.startsTwoThumbSelection else { return }
-            typingLog?.touch(.began, id: id, sample: sample, key: engine.key(at: sample.point), under: engine.layout.hitTest(sample.point))
-            engine.touchBegan(id: id, at: sample.point, time: sample.timestamp)
-            return
-        }
+        // A second finger on the trackpad is ignored: no click, no key.
+        if engine.isTrackpadActive { return }
         // A swipe still under way types its word before this key's letter.
         swipe?.touchWillBegin()
         // The key's tick and click go first, on touch-down as Apple's do: the press's own work
@@ -917,7 +935,7 @@ final class KeyboardKeyPlaneView: UIView {
 
     /// The labels' opacity for this frame, easing toward hidden while the trackpad is on.
     private func currentGlyphAlpha() -> CGFloat {
-        let target: CGFloat = engine.isTrackpadActive || (engine.isSelectionActive && !engine.selectionActionsShown) ? 0 : 1
+        let target: CGFloat = engine.isTrackpadActive ? 0 : 1
         if glyphFade?.to != target, glyphFade != nil || glyphAlpha != target {
             if window == nil || UIAccessibility.isReduceMotionEnabled {
                 endGlyphFade(at: target)
@@ -951,46 +969,216 @@ final class KeyboardKeyPlaneView: UIView {
         glyphFadeLink = nil
     }
 
-    // MARK: - Page transitions only. Shift changes the glyphs in one frame.
+    // MARK: - Character label layers (120 Hz GPU page cross-roll on 123 ↔ ABC ↔ #+=)
 
-    private func syncKeyPlaneRoll() {
-        let nextLayer = engine.layout.layer
-        defer { lastLayer = nextLayer }
-        guard !engine.layout.isNumberPad else {
-            endKeyPlaneRoll()
+    private static func layerRank(_ layer: KeyboardLayer) -> Int {
+        switch layer {
+        case .letters: 0
+        case .numbers: 1
+        case .symbols: 2
+        }
+    }
+
+    private func clearLeavingRowLayers() {
+        pageRollGeneration += 1
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for layer in leavingRowLayers {
+            layer.removeAllAnimations()
+            layer.removeFromSuperlayer()
+        }
+        leavingRowLayers.removeAll(keepingCapacity: true)
+        for rowLayer in rowLabelLayers {
+            rowLayer.removeAllAnimations()
+            rowLayer.transform = CATransform3DIdentity
+            rowLayer.opacity = 1
+        }
+        CATransaction.commit()
+    }
+
+    private func syncCharacterLabelLayers(animatedPageChangeFrom previousLayer: KeyboardLayer?, onlySlots: Set<Int>? = nil) {
+        let layout = engine.layout
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        characterLabelsContainer.frame = bounds
+        if layout.isNumberPad || bounds.width < 1 || bounds.height < 1 {
+            clearLeavingRowLayers()
+            for rowLayer in rowLabelLayers { rowLayer.contents = nil }
+            CATransaction.commit()
             return
         }
-        if nextLayer != lastLayer {
-            let upward = KeyPlaneRoll.layerRank(nextLayer) > KeyPlaneRoll.layerRank(lastLayer)
-            startKeyPlaneRoll(upward: upward)
+
+        let animateRoll = previousLayer != nil && window != nil && !StripMotion.reduced
+        let direction: CGFloat = previousLayer.map {
+            Self.layerRank(layout.layer) > Self.layerRank($0) ? 1 : -1
+        } ?? 1
+
+        // Capture visible presentation transform/opacity before overwriting so rapid 123↔ABC never jumps.
+        let previousSnapshots: [(contents: Any?, frame: CGRect, ty: CGFloat, opacity: Float)] = animateRoll
+            ? rowLabelLayers.map { layer in
+                let presented = layer.presentation() ?? layer
+                return (layer.contents, layer.frame, presented.transform.m42, presented.opacity)
+            }
+            : []
+
+        if animateRoll {
+            pageRollGeneration += 1
+            for stale in leavingRowLayers {
+                stale.removeAllAnimations()
+                stale.removeFromSuperlayer()
+            }
+            leavingRowLayers.removeAll(keepingCapacity: true)
+        } else if onlySlots == nil {
+            clearLeavingRowLayers()
+        }
+
+        let scale = max(1, traitCollection.displayScale)
+        let isLandscape = layout.orientation == .landscape && layout.metrics.pad == nil
+        var keysBySlot: [[KeyboardKey]] = Array(repeating: [], count: rowLabelLayers.count)
+        for key in layout.keys {
+            if case .character = key.kind, let slot = Self.labelLayerSlot(for: key.row) {
+                keysBySlot[slot].append(key)
+            }
+        }
+
+        let now = CACurrentMediaTime()
+        for slot in 0..<rowLabelLayers.count {
+            if let onlySlots, !onlySlots.contains(slot) { continue }
+            let rowLayer = rowLabelLayers[slot]
+            let rowKeys = keysBySlot[slot]
+            guard !rowKeys.isEmpty else {
+                rowLayer.contents = nil
+                continue
+            }
+
+            // Number row (slot 0) rolls with row 0 (stagger 0); rows 0..3 stagger across 0, 1, 2.
+            let staggerIndex = slot == 0 ? 0 : min(slot - 1, 2)
+            let delay = Double(staggerIndex) * Self.pageRollRowStagger
+
+            if animateRoll, let oldImage = previousSnapshots[slot].contents {
+                let prev = previousSnapshots[slot]
+                let leaving = CALayer()
+                leaving.contents = oldImage
+                leaving.contentsScale = scale
+                leaving.frame = prev.frame
+                leaving.opacity = 0
+                leaving.transform = CATransform3DMakeTranslation(0, -direction * Self.pageRollTravel, 0)
+                characterLabelsContainer.addSublayer(leaving)
+                leavingRowLayers.append(leaving)
+
+                let group = CAAnimationGroup()
+                let move = CABasicAnimation(keyPath: "transform.translation.y")
+                move.fromValue = prev.ty
+                move.toValue = -direction * Self.pageRollTravel
+                let fade = CABasicAnimation(keyPath: "opacity")
+                fade.fromValue = prev.opacity
+                fade.toValue = 0
+                group.animations = [move, fade]
+                group.duration = Self.pageRollOutDuration
+                group.beginTime = delay > 0 ? now + delay : 0
+                group.fillMode = .backwards
+                group.timingFunction = Self.pageRollCurve
+                group.preferredFrameRateRange = Self.pageRollFrameRate
+                leaving.add(group, forKey: "pageRollOut")
+            }
+
+            var rowBounds = CGRect.null
+            for key in rowKeys {
+                let aligned = pixelAligned(key.frame)
+                let labelFrame = key.row == 3
+                    ? CGRect(x: aligned.minX, y: aligned.minY, width: aligned.width, height: aligned.height + layout.metrics.bottomRowTrim)
+                    : aligned
+                rowBounds = rowBounds.union(labelFrame)
+            }
+            let imageBounds = rowBounds.integral
+            let format = UIGraphicsImageRendererFormat()
+            format.scale = scale
+            format.opaque = false
+            let rendered = UIGraphicsImageRenderer(size: imageBounds.size, format: format).image { ctx in
+                ctx.cgContext.translateBy(x: -imageBounds.minX, y: -imageBounds.minY)
+                for key in rowKeys {
+                    let frame = pixelAligned(key.frame)
+                    let labelFrame = key.row == 3
+                        ? CGRect(x: frame.minX, y: frame.minY, width: frame.width, height: frame.height + layout.metrics.bottomRowTrim)
+                        : frame
+                    drawCharacterLabel(for: key, in: labelFrame, layout: layout, isLandscape: isLandscape)
+                }
+            }
+            rowLayer.frame = imageBounds
+            rowLayer.contentsScale = scale
+            rowLayer.contents = rendered.cgImage
+            rowLayer.opacity = 1
+            rowLayer.transform = CATransform3DIdentity
+
+            if animateRoll {
+                rowLayer.removeAnimation(forKey: "pageRollIn")
+                let group = CAAnimationGroup()
+                let move = CABasicAnimation(keyPath: "transform.translation.y")
+                move.fromValue = direction * Self.pageRollTravel
+                move.toValue = 0
+                let fade = CABasicAnimation(keyPath: "opacity")
+                fade.fromValue = 0
+                fade.toValue = 1
+                group.animations = [move, fade]
+                group.duration = Self.pageRollInDuration
+                group.beginTime = delay > 0 ? now + delay : 0
+                group.fillMode = .backwards
+                group.timingFunction = Self.pageRollCurve
+                group.preferredFrameRateRange = Self.pageRollFrameRate
+                rowLayer.add(group, forKey: "pageRollIn")
+            }
+        }
+        CATransaction.commit()
+
+        if animateRoll {
+            let generation = pageRollGeneration
+            let cleanupDelay = Self.pageRollInDuration + 2 * Self.pageRollRowStagger + 0.03
+            DispatchQueue.main.asyncAfter(deadline: .now() + cleanupDelay) { [weak self] in
+                guard let self, self.pageRollGeneration == generation else { return }
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                for layer in self.leavingRowLayers {
+                    layer.removeAllAnimations()
+                    layer.removeFromSuperlayer()
+                }
+                self.leavingRowLayers.removeAll(keepingCapacity: true)
+                CATransaction.commit()
+            }
         }
     }
 
-    private func startKeyPlaneRoll(upward: Bool) {
-        guard window != nil, !StripMotion.reduced else {
-            endKeyPlaneRoll()
+    private func drawCharacterLabel(
+        for key: KeyboardKey,
+        in labelFrame: CGRect,
+        layout: KeyboardLayout,
+        isLandscape: Bool
+    ) {
+        if let upper = key.shifted, let lower = key.character, layout.metrics.pad?.isDocked == true {
+            let font = UIFont.systemFont(ofSize: 18, weight: .regular)
+            let half = labelFrame.height / 2
+            drawText(upper, in: CGRect(x: labelFrame.minX, y: labelFrame.minY + 0.2 * half, width: labelFrame.width, height: half), font: font, color: palette.keyText)
+            drawText(lower, in: CGRect(x: labelFrame.minX, y: labelFrame.midY - 0.2 * half, width: labelFrame.width, height: half), font: font, color: palette.keyText)
             return
         }
-        activeRoll = KeyPlaneRoll(upward: upward, startTime: CACurrentMediaTime())
-        if rollLink == nil {
-            let link = CADisplayLink(target: KeyPlaneRollTicker(self), selector: #selector(KeyPlaneRollTicker.tick))
-            link.add(to: .main, forMode: .common)
-            rollLink = link
+        if KeyboardFlicks.isEnabled, let flick = key.flick, layout.metrics.pad?.isDocked == true {
+            drawFlickKey(key, flick: flick, in: labelFrame)
+            return
         }
-    }
-
-    fileprivate func keyPlaneRollTick() {
-        guard let roll = activeRoll else { return endKeyPlaneRoll() }
-        if roll.isFinished(at: CACurrentMediaTime(), slow: MotionDebug.slow, reduced: StripMotion.reduced) {
-            endKeyPlaneRoll()
+        var label = Self.keycapLabel(engine.keycapLabel(for: key))
+        let isUpperLetter = layout.layer == .letters && engine.keycapsUppercase && label.first?.isUppercase == true
+        let style = isLandscape
+            ? (isUpperLetter ? Self.landscapeCapital
+                : label.first?.isLetter == true ? Self.landscapeLowercase
+                : Self.landscapeSymbolOverrides[label] ?? Self.landscapeSymbol)
+            : isUpperLetter ? LabelStyle.capital
+            : label.first?.isLetter == true ? LabelStyle.lowercase
+            : LabelStyle.symbolOverrides[label] ?? LabelStyle.symbol
+        if let shown = style.shows { label = shown }
+        if !isLandscape, layout.layer == .letters, label.first?.isLetter == true {
+            drawLetter(label, in: labelFrame, style: style, capital: isUpperLetter)
+        } else {
+            drawText(label, in: labelFrame, font: style.font, color: palette.keyText, yOffset: style.yOffset)
         }
-        setNeedsDisplay()
-    }
-
-    private func endKeyPlaneRoll() {
-        activeRoll = nil
-        rollLink?.invalidate()
-        rollLink = nil
     }
 
     func cancelled(id: Int, sample: TypingLogTouchSample) {
@@ -1094,70 +1282,6 @@ private final class GlyphFadeTicker: NSObject {
     @objc func tick(_ link: CADisplayLink) {
         guard let plane else { return link.invalidate() }
         plane.glyphFadeTick()
-    }
-}
-
-/// Drives `KeyboardKeyPlaneView`'s `123 ↔ ABC ↔ #+=` glyph roll without retaining the plane.
-@MainActor
-private final class KeyPlaneRollTicker: NSObject {
-    weak var plane: KeyboardKeyPlaneView?
-    init(_ plane: KeyboardKeyPlaneView) { self.plane = plane }
-    @objc func tick(_ link: CADisplayLink) {
-        guard let plane else { return link.invalidate() }
-        plane.keyPlaneRollTick()
-    }
-}
-
-/// Critically damped vertical glyph roll between keyboard pages.
-nonisolated struct KeyPlaneRoll: Equatable, Sendable {
-    let duration: TimeInterval = 0.180
-    let travel: CGFloat = 6
-    let rowStagger: TimeInterval = 0.012
-    let upward: Bool
-    let startTime: CFTimeInterval
-
-    static func layerRank(_ layer: KeyboardLayer) -> Int {
-        switch layer {
-        case .letters: 0
-        case .numbers: 1
-        case .symbols: 2
-        }
-    }
-
-    var direction: CGFloat { upward ? 1 : -1 }
-
-    var totalDuration: TimeInterval { duration + 2 * rowStagger }
-
-    /// Normalized critically damped spring progress (ζ = 1, zero bounce) in `[0, 1]`.
-    static func criticallyDampedProgress(_ u: Double) -> Double {
-        let t = min(1, max(0, u))
-        if t <= 0 { return 0 }
-        if t >= 1 { return 1 }
-        let k = 7.0
-        let raw = 1.0 - (1.0 + k * t) * exp(-k * t)
-        let end = 1.0 - (1.0 + k) * exp(-k)
-        return raw / end
-    }
-
-    func sample(
-        row: Int,
-        at now: CFTimeInterval,
-        slow: Double = 1,
-        reduced: Bool
-    ) -> (offsetY: CGFloat, alpha: CGFloat) {
-        guard !reduced else { return (0, 1) }
-        let clampedRow = max(0, min(2, row))
-        let elapsed = (now - startTime) / max(1, slow)
-        let localElapsed = elapsed - Double(clampedRow) * rowStagger
-        if localElapsed <= 0 {
-            return (direction * travel, 0.45)
-        }
-        let p = CGFloat(Self.criticallyDampedProgress(localElapsed / duration))
-        return (direction * travel * (1 - p), 0.45 + 0.55 * p)
-    }
-
-    func isFinished(at now: CFTimeInterval, slow: Double = 1, reduced: Bool) -> Bool {
-        reduced || ((now - startTime) / max(1, slow)) >= totalDuration
     }
 }
 
@@ -1268,9 +1392,7 @@ final class KeyCalloutView: UIView {
         context.setFillColor(palette.bubbleFill.withAlphaComponent(1).cgColor)
         context.fillPath()
         context.restoreGState()
-        // The system cutout's lightening gradient only makes sense on the system look;
-        // a theme paints its own flat bubble.
-        if palette.theme == .automatic, palette.isDark {
+        if palette.isDark {
             // Apple's dark bubble lightens toward its bottom (63 to 85 grey).
             context.saveGState()
             context.addPath(path)

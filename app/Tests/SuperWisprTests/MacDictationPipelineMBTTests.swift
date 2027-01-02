@@ -6,7 +6,7 @@ import XCTest
 @testable import SuperWispr
 
 /// Welle T4: Model-Based Tests über die echten macOS-Typen der Diktat-Pipeline (`DictationPipeline`, `RescueBuffer`,
-/// `PillPhaseGate`, `DeliveryGate`, `TriggerEngine`, `VoiceEditTarget`, `PasteResult` inkl. `.sentUnconfirmed`).
+/// `PillPhaseGate`, `DeliveryGate`, `TriggerEngine`, `PasteResult` inkl. `.sentUnconfirmed`).
 /// Deterministisch: XorShift64 mit festem Seed; bei Fehlschlag stehen Seed und Ereignisfolge in der Meldung.
 
 private struct MacXorShift64 {
@@ -117,7 +117,7 @@ final class MacDictationPipelineMBTTests: XCTestCase {
     private static func pill(_ out: DictationOutcome, sttReady: Bool) -> HUDPhase {
         if case .rescued(let r) = out.kind { return .rescued(r) }
         if case .sttFailed = out.kind, !sttReady, out.privacy == nil, out.recordingKept {
-            return .message("Sprachmodell lädt noch. Aufnahme gesichert, wird automatisch nachgeholt.")
+            return .message("Modell lädt noch. Aufnahme gesichert.")
         }
         if let msg = out.hudMessage { return .message(msg) }
         return out.sent ? .sent(ms: 0) : .done(ms: 0)
@@ -472,8 +472,8 @@ final class MacDictationPipelineMBTTests: XCTestCase {
         let base: UInt64 = 0x7E11_4003
         let deferred: [HUDPhase] = [.processing(mode: .default), .sendingT3(target: "T3")]
         let immediate: [HUDPhase] = [.recording(mode: .default, locked: false), .recording(mode: .default, locked: true),
-                                     .done(ms: 120), .sent(ms: 90), .message("Nichts erkannt"), .rescued(.notDelivered),
-                                     .rescued(.focusChanged), .working("Erkennung lädt"), .hidden, .clipboard]
+                                     .done(ms: 120), .sent(ms: 90), .message("Nichts gehört"), .rescued(.notDelivered),
+                                     .rescued(.focusChanged), .working("Modell lädt noch …"), .hidden, .clipboard]
         let finals: [HUDPhase] = [.done(ms: 80), .sent(ms: 70), .rescued(.notDelivered), .message("Feld prüfen."), .hidden]
         for i in 0..<300 {
             let seed = MacXorShift64.caseSeed(base, i)
@@ -665,59 +665,6 @@ final class MacDictationPipelineMBTTests: XCTestCase {
             feed(.flags(keyCode: 61, flags: 0, t: t + 1.5), "probe-up")
             XCTAssertEqual(starts, ends, "Probe-Diktat nicht sauber: \(ctx())")
             XCTAssertGreaterThan(starts, 0, "\(ctx())")
-        }
-    }
-
-    // fängt: Voice-Edit ersetzt Text, obwohl App, PID, Feld, Auswahlbereich, Ausgangstext oder Secure-Status nach dem
-    // Lesen abweichen (jede einzelne Abweichung muss fail-closed `false` liefern), oder verwirft ein exakt passendes Ziel.
-    func testVoiceEditTargetVerifiesOnlyExactMatch() {
-        let base: UInt64 = 0x7E11_4006
-        let pool = ["Hallo Welt", "Straße und Größe", "👋 Emoji 😀 hier", "a", "Zeile eins\nZeile zwei", "Tab\tgetrennt",
-                    "Projekt Termin Bericht", "ÄÖÜ äöü ß", "naïve café", "日本語テキスト"]
-        for i in 0..<400 {
-            let seed = MacXorShift64.caseSeed(base, i)
-            var g = MacXorShift64(seed: seed)
-            let value = (0..<g.int(1...4)).map { _ in g.pick(pool) }.joined(separator: " ")
-            let ns = value as NSString
-            let loc = g.int(0...(ns.length - 1))
-            var len = g.int(1...(ns.length - loc))
-            // Auswahl nie mitten in einem Surrogatpaar
-            var range = ns.rangeOfComposedCharacterSequences(for: NSRange(location: loc, length: len))
-            if range.length == 0 { range = NSRange(location: loc, length: 1) }
-            len = range.length
-            let selected = ns.substring(with: range)
-            let app: String? = g.chance(0.2) ? nil : "com.example.notes"
-            let pid = pid_t(g.int(100...60_000))
-            func check(app cApp: String? = "com.example.notes", pid cPID: pid_t?? = nil, sameField: Bool = true,
-                       value cValue: String?? = nil, loc cLoc: Int?? = nil, len cLen: Int?? = nil, secure: Bool = false,
-                       selected sel: String? = nil, valueBefore: String?? = nil) -> Bool {
-                VoiceEditTarget.verifies(app: app, pid: pid, selectedText: sel ?? selected, rangeLocation: range.location,
-                                         rangeLength: len, valueBefore: valueBefore ?? value,
-                                         currentApp: cApp, currentPID: cPID ?? pid, sameField: sameField,
-                                         currentValue: cValue ?? value, currentRangeLocation: cLoc ?? range.location,
-                                         currentRangeLength: cLen ?? len, secure: secure)
-            }
-            let ctx = "seed=0x\(String(seed, radix: 16)) fall=\(i) value=\(value.debugDescription) range=\(range)"
-            XCTAssertTrue(check(app: app ?? "com.any"), "exaktes Ziel verworfen: \(ctx)")
-            let mutation = g.int(0...9)
-            let mutated: Bool
-            switch mutation {
-            case 0: mutated = check(app: "com.example.other")
-            case 1: mutated = check(pid: .some(pid + 1))
-            case 2: mutated = check(sameField: false)
-            case 3: mutated = check(value: .some(value + "x"))
-            case 4: mutated = check(loc: .some(range.location + 1))
-            case 5: mutated = check(len: .some(len + 1))
-            case 6: mutated = check(secure: true)
-            case 7: mutated = check(value: .some(nil))
-            case 8: mutated = check(pid: .some(nil))
-            default: mutated = check(selected: selected + "!")
-            }
-            if mutation == 0, app == nil {
-                XCTAssertTrue(mutated, "ohne gebundene App zählt nur die PID: \(ctx)")
-            } else {
-                XCTAssertFalse(mutated, "Abweichung \(mutation) nicht erkannt: \(ctx)")
-            }
         }
     }
 }

@@ -5,6 +5,8 @@ import XCTest
 extension FullKeyboardEngineTests {
     func testSpacebarTrackpadMovesCaretWithoutInsertingSpace() {
         type("helo")
+        var steps = 0
+        engine.onSelectionStep = { steps += 1 }
         let spaceStart = point(.space)
         engine.touchBegan(id: 1, at: spaceStart)
         // Held still, then dragged left by 16 pt (-2 chars: before "lo"). A slide before the
@@ -15,6 +17,7 @@ extension FullKeyboardEngineTests {
         engine.touchEnded(id: 1, at: CGPoint(x: spaceStart.x - 16, y: spaceStart.y))
         XCTAssertFalse(engine.isTrackpadActive)
         XCTAssertEqual(target.cursorIndex, 2)
+        XCTAssertEqual(steps, 1)
         tap(.character("l"))
         XCTAssertEqual(target.text, "hello")
     }
@@ -251,12 +254,12 @@ extension FullKeyboardEngineTests {
         )
         XCTAssertEqual(
             AccentCatalog.options(for: ".", uppercase: false, language: .german, field: .text),
-            [".", "…"],
+            [".", "?", "!", "…"],
             "normal text fields keep punctuation variants on ."
         )
         XCTAssertEqual(
             AccentCatalog.options(for: ".", uppercase: false, language: .english, field: .text),
-            [".", "…"]
+            [".", "?", "!", "…"]
         )
 
         target.keyboardType = .URL

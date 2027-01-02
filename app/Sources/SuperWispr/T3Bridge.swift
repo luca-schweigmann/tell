@@ -209,47 +209,6 @@ enum T3Bridge {
         return .saved(url)
     }
 
-    /// Zeichnet einen dezenten Vermilion-Fokusring an der exakten Mausposition in das aufgenommene PNG,
-    /// damit sowohl Luca als auch der Agent sofort sehen, worauf gezeigt wurde.
-    static func annotateCursor(pngURL: URL, captureBounds: CGRect?, mouseCG: CGPoint?) -> Data? {
-        guard let raw = try? Data(contentsOf: pngURL) else { return nil }
-        guard let bounds = captureBounds, let mouse = mouseCG,
-              bounds.width > 0, bounds.height > 0, bounds.contains(mouse),
-              let rep = NSBitmapImageRep(data: raw), let cgImg = rep.cgImage else { return raw }
-        let pw = CGFloat(cgImg.width), ph = CGFloat(cgImg.height)
-        let sx = pw / bounds.width, sy = ph / bounds.height
-        let cx = (mouse.x - bounds.minX) * sx
-        // CGContext hat Ursprung unten links, CG-Screen-Koordinaten oben links
-        let cy = ph - (mouse.y - bounds.minY) * sy
-        let scale = max(1, min(sx, sy))
-        guard let ctx = CGContext(data: nil, width: cgImg.width, height: cgImg.height,
-                                  bitsPerComponent: 8, bytesPerRow: 0,
-                                  space: CGColorSpaceCreateDeviceRGB(),
-                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return raw }
-        ctx.draw(cgImg, in: CGRect(x: 0, y: 0, width: pw, height: ph))
-        // Weicher Halo
-        let rHalo = 18 * scale
-        ctx.setFillColor(CGColor(srgbRed: 1.0, green: 0.34, blue: 0.20, alpha: 0.18))
-        ctx.fillEllipse(in: CGRect(x: cx - rHalo, y: cy - rHalo, width: rHalo * 2, height: rHalo * 2))
-        // Klarer Ring + weißer Kontrast-Außenrand (auf hellen und dunklen UIs sofort lesbar)
-        let rRing = 14 * scale
-        ctx.setStrokeColor(CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.90))
-        ctx.setLineWidth(4.0 * scale)
-        ctx.strokeEllipse(in: CGRect(x: cx - rRing, y: cy - rRing, width: rRing * 2, height: rRing * 2))
-        ctx.setStrokeColor(CGColor(srgbRed: 0.98, green: 0.31, blue: 0.16, alpha: 0.96))
-        ctx.setLineWidth(2.4 * scale)
-        ctx.strokeEllipse(in: CGRect(x: cx - rRing, y: cy - rRing, width: rRing * 2, height: rRing * 2))
-        // Feiner Mittelpunkt
-        let rDot = 3.2 * scale
-        ctx.setFillColor(CGColor(srgbRed: 0.98, green: 0.31, blue: 0.16, alpha: 1.0))
-        ctx.fillEllipse(in: CGRect(x: cx - rDot, y: cy - rDot, width: rDot * 2, height: rDot * 2))
-        guard let outImg = ctx.makeImage(),
-              let png = NSBitmapImageRep(cgImage: outImg).representation(using: .png, properties: [:]) else { return raw }
-        try? png.write(to: pngURL, options: .atomic)
-        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: pngURL.path)
-        return png
-    }
-
     /// Nur die neuesten 20 Bildschirmfotos und 20 Kontextpakete bleiben.
     static func prune(dir: URL = capturesDir, keep: Int = keepShots) {
         let fm = FileManager.default

@@ -26,10 +26,8 @@ extension FullKeyboardEngine {
     /// Words taken back right after a swipe typed them, at one place in the text: the next
     /// swipe there types its next reading instead, and the strip may still offer them (Record
     /// typing logs: "two" swiped three times running for "yep", with "yep" in the strip). Taken
-    /// back: delete took the whole word back, or deletes took out all its letters (Settings ›
-    /// Labs › Delete swiped words letter by letter), with nothing else typed since the
-    /// swipe. One place: the text before it is the same, trailing spaces aside, in the same
-    /// field. Every word taken back there in a row counts. Any other edit (a letter, a space,
+    /// back: delete took the whole word back, with nothing else typed since the swipe.
+    /// One place: the text before it is the same, trailing spaces aside, in the same field. Every word taken back there in a row counts. Any other edit (a letter, a space,
     /// punctuation, a pick from the strip), a swipe somewhere else or another field forgets
     /// them. Only which reading goes in changes; the decoder's readings for a path don't.
     @MainActor
@@ -37,9 +35,6 @@ extension FullKeyboardEngine {
         private var place: String?
         /// Lowercased, the first taken back first.
         private var words: [String] = []
-        /// A swiped word deletes are taking out one character at a time: its place, the word,
-        /// the characters left (the word and the space the swipe added) and that space's length.
-        private var deleting: (place: String?, word: String, left: Int, space: Int)?
         /// The next edit is this record's own (a swipe here, or a delete taking a swiped word
         /// back), not one that forgets it.
         private var ownEdit = false
@@ -53,7 +48,6 @@ extension FullKeyboardEngine {
         /// `reordered`, for a swipe going in now; one somewhere else forgets the words.
         func typing(_ readings: [String], before: String?) -> [String] {
             guard !readings.isEmpty else { return readings }
-            deleting = nil
             if Self.place(of: before) == place { ownEdit = true } else { forget() }
             return reordered(readings, before: before)
         }
@@ -61,20 +55,6 @@ extension FullKeyboardEngine {
         /// Delete took back the whole word `swiped` typed.
         func tookBack(_ swiped: SwipedWord) {
             took(swiped.word, at: Self.place(of: swiped.before.map { String($0.dropLast(swiped.inserted.count)) }))
-        }
-
-        /// A delete is about to go; `swiped` is the word a swipe just typed when this delete
-        /// starts taking it out one character at a time.
-        func willDelete(letterOf swiped: SwipedWord?) {
-            if let swiped {
-                let place = Self.place(of: swiped.before.map { String($0.dropLast(swiped.inserted.count)) })
-                deleting = (place, swiped.word, swiped.inserted.count, swiped.inserted.count - swiped.word.count)
-            }
-            guard var pending = deleting else { return }
-            pending.left -= 1
-            ownEdit = true
-            if pending.left == pending.space { took(pending.word, at: pending.place) }
-            deleting = pending.left > 0 ? pending : nil
         }
 
         /// The keys edited the text (`FullKeyboardEngine.didEdit`).
@@ -85,7 +65,6 @@ extension FullKeyboardEngine {
         func forget() {
             place = nil
             words = []
-            deleting = nil
             ownEdit = false
         }
 

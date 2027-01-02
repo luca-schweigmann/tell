@@ -5,8 +5,9 @@
 //! also sofort; fehlt oder ist kaputt: alles aus):
 //! - Meetings: nur IDs in `sharedMeetings`. Alles andere gibt es für den Agenten nicht (nicht in Listen, Suche, Zählern).
 //!   Lokale Meetings bleiben auch mit einem veralteten Freigabeeintrag gesperrt.
-//! - Clips: nur IDs in `sharedClips`, nie mit Bildpfad; Clips, die POINT, Kunde oder ein eigenes Lokal-Label nennen,
-//!   fallen immer heraus.
+//! - Videos und App-Shots: nur IDs in `sharedClips` mit Profil Standard und ohne Sperrmarke, nie mit Dateipfad oder
+//!   Transkript; was in Titel, Fenstertitel, Notiz oder Transkript POINT, Kunde oder ein eigenes Lokal-Label nennt,
+//!   fällt immer heraus.
 //! - Diktatverlauf: nur mit `dictations: true` (wie Mac `AgentDictationAccess`). Diktate aus geschützten Apps und
 //!   solche mit POINT, Kunde oder eigenem Lokal-Label fehlen immer. `since`/`until` (Aliase `from`/`after`/`start_date`,
 //!   `to`/`before`/`end_date`) nehmen ISO 8601 oder relativ (`30m`, `24h`, `7d`, `2w`) und teilen sich den Parser mit
@@ -15,17 +16,17 @@
 //!
 //! `McpServer::handle_json_line` verarbeitet genau eine Zeile (Tests ohne Prozess), `serve` ist die stdio-Schleife.
 
-use tell_core::connections::{self, Connections, Identity, Scope, TokenStore};
+use tell_core::history::{Areas, Level, WORDS_OFF_HINT};
+use tell_core::connections::{self, Connections, Identity, MeetingWrite, Scope, TokenStore};
 
 use crate::{
-    clips::ClipStore,
-    meetings::{Meeting, MeetingPrivacy, MeetingStore},
+    clips::{ClipPrivacy, ClipStore},
+    meetings::{Meeting, MeetingPrivacy},
     search::{excerpt, fold, history_rows},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::{
-    collections::HashSet,
     fs,
     io::{self, BufRead, Read, Write},
     path::{Path, PathBuf},
@@ -75,6 +76,20 @@ pub struct McpAccess {
     /// eigene Lokal-Labels zusätzlich zu POINT und Kunde
     #[serde(default, alias = "protected_labels")]
     pub protected_labels: Vec<String>,
+    /// Agenten mit `write:meetings` dürfen Meetings importieren. Lesbar wird ein Import erst durch seine eigene Freigabe.
+    #[serde(default, alias = "meeting_import")]
+    pub meeting_import: bool,
+    /// Bereiche Meetings, App-Shots und Videos, Wörter. Fehlt der Eintrag, gilt der Stand von vor den Bereichen.
+    #[serde(default)]
+    pub areas: Areas,
+}
+
+/// Schaltbarer Bereich der Einstellungen „KI-Agents“ (Diktate haben ihr eigenes Feld)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Area {
+    Meetings,
+    Clips,
+    Words,
 }
 
 impl McpAccess {
@@ -84,14 +99,55 @@ impl McpAccess {
         home.join(Self::FILE_NAME)
     }
 
-    /// Fehlt, unlesbar oder kaputt: alles aus (fail-closed)
+    /// Unlesbar oder kaputt: alles aus (fail-closed)
     pub fn load(home: &Path) -> Self {
-        fs::read(Self::path(home))
-            .ok()
-            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-            .filter(Value::is_object)
-            .and_then(|v| serde_json::from_value(v).ok())
-            .unwrap_or_default()
+        match fs::read(Self::path(home)) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Some(Self::default()),
+            Err(_) => None,
+            Ok(b) => serde_json::from_slice::<Value>(&b).ok().filter(Value::is_object).and_then(|v| serde_json::from_value(v).ok()),
+        }
+        .unwrap_or_else(|| Self { areas: Areas::closed(), ..Self::default() })
+    }
+
+    /// Alle Änderungen im Speicher, dann genau einmal schreiben. Lehnt `change` ab, bleibt die Datei unberührt.
+    pub fn update(home: &Path, change: impl FnOnce(&mut Self) -> io::Result<()>) -> io::Result<Self> {
+        let mut a = Self::load(home);
+        change(&mut a)?;
+        a.save(home)?;
+        Ok(a)
+    }
+
+    /// Einen Bereich schalten. Aus beendet auch alle Einzelfreigaben darin; Ausgenommenes bleibt ausgenommen.
+    pub fn switch(&mut self, area: Area, on: bool) {
+        let level = if on { Level::On } else { Level::Off };
+        match area {
+            Area::Meetings => {
+                self.areas.meetings = level;
+                if !on { self.shared_meetings.clear(); }
+            }
+            Area::Clips => {
+                self.areas.clips = level;
+                if !on { self.shared_clips.clear(); }
+            }
+            Area::Words => self.areas.words = level,
+        }
+    }
+
+    pub fn set_area(home: &Path, area: Area, on: bool) -> io::Result<Self> {
+        Self::update(home, |a| {
+            a.switch(area, on);
+            Ok(())
+        })
+    }
+
+    /// Stand eines Bereichs für die Oberfläche: „nur einzeln“ ohne eine einzige Freigabe heißt aus.
+    pub fn level(&self, area: Area) -> Level {
+        let (level, singles) = match area {
+            Area::Meetings => (self.areas.meetings, self.shared_meetings.len()),
+            Area::Clips => (self.areas.clips, self.shared_clips.len()),
+            Area::Words => (self.areas.words, 0),
+        };
+        if level == Level::Selected && singles == 0 { Level::Off } else { level }
     }
 
     pub fn save(&self, home: &Path) -> io::Result<()> {
@@ -100,31 +156,48 @@ impl McpAccess {
     }
 
     /// Meeting freigeben. Lokale Meetings (POINT/Kunde) lassen sich nicht freigeben.
-    pub fn share_meeting(home: &Path, meeting: &Meeting) -> io::Result<Self> {
+    pub fn share(&mut self, home: &Path, meeting: &Meeting) -> io::Result<()> {
         if !meeting.exportable() {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "Lokale Meetings bleiben lokal"));
         }
-        let mut a = Self::load(home);
-        if !a.shared_meetings.contains(&meeting.id) {
-            a.shared_meetings.push(meeting.id.clone());
+        if Connections::new(home).is_protected(&meeting.id) {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "Dieses Meeting nennt ein geschütztes Wort und bleibt für Agents unsichtbar."));
         }
-        a.save(home)?;
-        Ok(a)
+        if !self.shared_meetings.contains(&meeting.id) {
+            self.shared_meetings.push(meeting.id.clone());
+        }
+        self.areas.excluded_meetings.retain(|m| *m != meeting.id);
+        // Eine Einzelfreigabe öffnet einen ausgeschalteten Bereich nur für dieses eine Meeting
+        if self.areas.meetings == Level::Off {
+            self.areas.meetings = Level::Selected;
+        }
+        Ok(())
+    }
+
+    pub fn share_meeting(home: &Path, meeting: &Meeting) -> io::Result<Self> {
+        Self::update(home, |a| a.share(home, meeting))
     }
 
     /// Freigabe widerrufen; gilt sofort, auch in einem laufenden `tell.exe mcp`
+    pub fn revoke(&mut self, id: &str) {
+        self.shared_meetings.retain(|m| m != id);
+        if self.areas.meetings == Level::On && !self.areas.excluded_meetings.iter().any(|m| m == id) {
+            self.areas.excluded_meetings.push(id.to_string());
+        }
+    }
+
     pub fn revoke_meeting(home: &Path, id: &str) -> io::Result<Self> {
-        let mut a = Self::load(home);
-        a.shared_meetings.retain(|m| m != id);
-        a.save(home)?;
-        Ok(a)
+        Self::update(home, |a| {
+            a.revoke(id);
+            Ok(())
+        })
     }
 
     pub fn set_dictations(home: &Path, enabled: bool) -> io::Result<Self> {
-        let mut a = Self::load(home);
-        a.dictations = enabled;
-        a.save(home)?;
-        Ok(a)
+        Self::update(home, |a| {
+            a.dictations = enabled;
+            Ok(())
+        })
     }
 }
 
@@ -208,6 +281,8 @@ impl RpcError {
 
     /// Dem Token fehlt der Scope (HTTP 403)
     pub const FORBIDDEN: i64 = -32003;
+    /// Meeting oder Ressource fehlt oder ist nicht freigegeben (beides sieht gleich aus)
+    pub const NOT_FOUND: i64 = -32002;
     /// Agent-Zugriff in Tell gesperrt (HTTP 503)
     pub const LOCKED: i64 = -32004;
 
@@ -301,8 +376,8 @@ pub fn tools() -> Value {
         },
         {
             "name": "tell_list_clips",
-            "title": "Clips auflisten",
-            "description": "Freigegebene App-Shots (Fenstertitel, Notiz, Zeit), neueste zuerst. Nie ein Bild oder Dateipfad. Clips mit Lokal-Label gibt es für Agents nicht.",
+            "title": "Videos auflisten",
+            "description": "Freigegebene Videos und App-Shots (Art, Titel, Dauer, Fenstertitel, Notiz, Zeit), neueste zuerst. Nie ein Bild, Transkript oder Dateipfad. Lokale, vertrauliche und mit Lokal-Label versehene gibt es für Agents nicht.",
             "inputSchema": {"type": "object", "additionalProperties": false, "properties": {"limit": limit(200, 20)}},
             "annotations": read_only()
         },
@@ -439,7 +514,7 @@ impl McpServer {
     /// Darf der Aufrufer dieses Tool? stdio darf alle (die Freigaben in `mcp-access.json` gelten trotzdem).
     fn permits(&self, tool: &str) -> bool {
         match (&self.caller, tool_scope(tool)) {
-            (None, _) => tool != "tell_add_note",
+            (None, _) => !token_only(tool),
             (Some(who), Some(scope)) => who.allows(scope),
             (Some(_), None) => false,
         }
@@ -527,7 +602,7 @@ impl McpServer {
             "resources/read" => {
                 self.require(Scope::ReadMeetings)?;
                 Connections::new(&self.home).resource(params["uri"].as_str().ok_or_else(|| RpcError::params("uri fehlt"))?)
-                .map_err(|_| RpcError {code:-32002,message:"Resource not found".into()})
+                .map_err(|_| RpcError {code:RpcError::NOT_FOUND,message:"Resource not found".into()})
             }
             "tools/list" => {
                 let mut all = tools();
@@ -545,7 +620,10 @@ impl McpServer {
                     .and_then(Value::as_str)
                     .ok_or_else(|| RpcError::params("name fehlt"))?;
                 if let Some(scope) = tool_scope(name).filter(|_| !self.permits(name)) {
-                    return Err(if self.caller.is_some() { RpcError::forbidden(scope) } else { RpcError::params("tell_add_note gibt es nur über HTTP mit Token") });
+                    return Err(if self.caller.is_some() { RpcError::forbidden(scope) } else { RpcError::params(format!("{name} gibt es nur über HTTP mit Token")) });
+                }
+                if let Some(op) = MeetingWrite::ALL.into_iter().find(|op| op.name() == name) {
+                    return self.write_meeting(op, p.get("arguments").unwrap_or(&Value::Null));
                 }
                 if name == "tell_add_note" {
                     return self.add_note(p.get("arguments").unwrap_or(&Value::Null));
@@ -587,7 +665,7 @@ impl McpServer {
                     return Err(RpcError::params("tell_list_meetings: profile muss standard oder local sein"));
                 }
                 let all: Vec<Meeting> = self
-                    .visible_meetings(&access)
+                    .visible_meetings()
                     .into_iter()
                     .filter(|m| want.is_none_or(|p| profile(m.privacy) == p))
                     .collect();
@@ -597,7 +675,7 @@ impl McpServer {
                 let a = Args::new(tool, map, &["id", "include_transcript"])?;
                 let id = a.req_str("id")?;
                 let transcript = a.opt_bool("include_transcript", true)?;
-                match self.visible_meetings(&access).into_iter().find(|m| m.id == id) {
+                match self.visible_meetings().into_iter().find(|m| m.id == id) {
                     Some(m) => full(&m, transcript),
                     None => return Ok(tool_error("not_found", "meeting", id, "Kein freigegebenes Meeting gefunden. IDs liefert tell_list_meetings.")),
                 }
@@ -620,24 +698,33 @@ impl McpServer {
                     }
                     Some(_) => return Err(RpcError::params("tell_search: fields muss eine Liste sein")),
                 };
-                self.search(&access, q, fields.as_deref(), n)
+                self.search(q, fields.as_deref(), n)
             }
             "tell_list_clips" => {
                 let a = Args::new(tool, map, &["limit"])?;
                 let n = a.limit(200, 20)?;
                 let labels = protected_labels(&access);
-                let clips: Vec<Value> = ClipStore::new(&self.home)
+                let store = ClipStore::new(&self.home);
+                let clips: Vec<Value> = store
                     .list()
                     .unwrap_or_default()
                     .into_iter()
-                    .filter(|c| access.shared_clips.contains(&c.id))
-                    .filter(|c| !mentions_label(&c.window_title, &labels) && !mentions_label(&c.note, &labels))
-                    .map(|c| json!({"id": c.id, "window_title": c.window_title, "note": c.note, "created_at": iso(c.created), "created": c.created}))
+                    .filter(|c| match access.areas.clips {
+                        Level::Off => false,
+                        Level::Selected => access.shared_clips.contains(&c.id),
+                        Level::On => true,
+                    })
+                    .filter(|c| c.privacy == ClipPrivacy::Standard && !store.is_sealed(&c.id))
+                    .filter(|c| [&c.title, &c.window_title, &c.note, &c.transcript].iter().all(|t| !mentions_label(t, &labels)))
+                    .map(|c| json!({"id": c.id, "kind": c.kind, "title": c.display_title(), "duration_sec": c.duration_sec, "window_title": c.window_title, "note": c.note, "created_at": iso(c.created), "created": c.created}))
                     .collect();
                 json!({"total": clips.len(), "count": clips.len().min(n), "clips": clips.into_iter().take(n).collect::<Vec<_>>()})
             }
             "tell_list_snippets" => {
                 Args::new(tool, map, &[])?;
+                if access.areas.words != Level::On {
+                    return Ok(tool_result(json!({"enabled": false, "count": 0, "snippets": [], "hint": WORDS_OFF_HINT})));
+                }
                 let all = SnippetStore::at_home(&self.home).active();
                 let open: Vec<Value> = all
                     .iter()
@@ -648,6 +735,9 @@ impl McpServer {
             }
             "tell_list_glossary" => {
                 Args::new(tool, map, &[])?;
+                if access.areas.words != Level::On {
+                    return Ok(tool_result(json!({"enabled": false, "terms": [], "aliases": [], "hint": WORDS_OFF_HINT})));
+                }
                 let g = GlossaryStore::new(Paths::new(&self.home).glossary()).load();
                 json!({
                     "terms": g.terms,
@@ -670,31 +760,23 @@ impl McpServer {
         Ok(tool_result(payload))
     }
 
-    /// Nur freigegebene Standard-Meetings, neueste zuerst
-    fn visible_meetings(&self, access: &McpAccess) -> Vec<Meeting> {
-        if access.shared_meetings.is_empty() {
-            return vec![];
-        }
-        let store = MeetingStore::new(&self.home);
-        let mut seen = HashSet::new();
-        let mut meetings = access.shared_meetings.iter()
-            .filter(|id| seen.insert(id.as_str()))
-            .filter_map(|id| store.get_optional(id).ok().flatten())
-            .filter(Meeting::exportable).collect::<Vec<_>>();
-        meetings.sort_by(|a,b| b.started.total_cmp(&a.started));
+    /// Nur was die Prüfstelle des Kerns freigibt, in genau dem geprüften Stand, neueste zuerst
+    fn visible_meetings(&self) -> Vec<Meeting> {
+        let mut meetings: Vec<Meeting> = Connections::new(&self.home).shared_as();
+        meetings.retain(Meeting::exportable);
         meetings
     }
 
-    fn search(&self, access: &McpAccess, q: &str, fields: Option<&[String]>, limit: usize) -> Value {
+    fn search(&self, q: &str, fields: Option<&[String]>, limit: usize) -> Value {
         let terms = crate::search::terms(q);
         let want = |f: &str| fields.is_none_or(|fs| fs.iter().any(|x| x == f));
         let mut hits = vec![];
-        'outer: for m in self.visible_meetings(access) {
+        'outer: for m in self.visible_meetings() {
             let mut cands: Vec<SearchField> = vec![("title", None, None, None, m.title.as_str())];
             cands.extend(m.notes.iter().map(|n| ("note", None, Some(n.anchor_sec), None, n.text.as_str())));
             cands.extend(m.markers.iter().map(|k| ("marker", None, Some(k.ts_sec), None, k.text.as_str())));
             cands.extend(m.segments.iter().enumerate().map(|(i, s)| {
-                ("transcript", Some(i), Some(s.ts_sec), Some(crate::meetings::speaker_name(s.speaker, crate::meetings::is_room(&m.segments))), s.text.as_str())
+                ("transcript", Some(i), Some(s.ts_sec), Some(m.speaker_of(s)), s.text.as_str())
             }));
             for (field, seg, t, speaker, text) in cands {
                 if !want(field) || terms.is_empty() {
@@ -831,7 +913,7 @@ impl McpServer {
 }
 
 /// Durchsuchbares Feld: (Feld, Segment-Index, Meeting-Sekunde, Sprecher, Text)
-type SearchField<'a> = (&'static str, Option<usize>, Option<f64>, Option<&'static str>, &'a str);
+type SearchField<'a> = (&'static str, Option<usize>, Option<f64>, Option<&'a str>, &'a str);
 
 fn tool_result(payload: Value) -> Value {
     let text = serde_json::to_string_pretty(&payload).unwrap_or_default();
@@ -882,7 +964,7 @@ fn full(m: &Meeting, transcript: bool) -> Value {
             .enumerate()
             .map(|(i, s)| json!({
                 "segment_index": i, "ts_sec": s.ts_sec, "end_sec": s.end_sec, "time": stamp(s.ts_sec),
-                "speaker": crate::meetings::speaker_name(s.speaker, crate::meetings::is_room(&m.segments)), "text": s.text,
+                "speaker": m.speaker_of(s), "text": s.text,
             }))
             .collect::<Vec<_>>());
     }
@@ -900,12 +982,18 @@ pub fn tool_scope(name: &str) -> Option<Scope> {
         "tell_list_snippets" | "tell_list_glossary" | "tell_get_glossary" => Scope::ReadVocabulary,
         "tell_list_dictations" | "tell_search_dictations" | "tell_list_history" => Scope::ReadDictations,
         "add_meeting_marker" => Scope::WriteMarkers,
-        "tell_add_note" => Scope::WriteMeetings,
+        "tell_add_note" | "update_meeting" | "import_meeting" => Scope::WriteMeetings,
         _ => return None,
     })
 }
 
-/// Zusätzliche Tools nur für angemeldete Agenten: `tell_list_history` (Name wie auf dem Mac) und `tell_add_note`
+/// Schreibt im Namen eines Tokens (Besitzer der Notiz). Über stdio gibt es kein Token, also auch diese Tools nicht.
+fn token_only(tool: &str) -> bool {
+    tool == "tell_add_note" || MeetingWrite::ALL.iter().any(|op| op.name() == tool)
+}
+
+/// Zusätzliche Tools nur für angemeldete Agenten: `tell_list_history` (Name wie auf dem Mac), `tell_add_note`,
+/// `update_meeting` und `import_meeting`
 fn agent_tools(list: &[Value]) -> Vec<Value> {
     let mut history = list.iter().find(|t| t["name"] == "tell_list_dictations").cloned().unwrap_or_default();
     history["name"] = json!("tell_list_history");
@@ -923,10 +1011,23 @@ fn agent_tools(list: &[Value]) -> Vec<Value> {
         }},
         "annotations": {"readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}
     });
-    vec![history, note]
+    [history, note].into_iter().chain(MeetingWrite::ALL.map(MeetingWrite::tool)).collect()
 }
 
 impl McpServer {
+    /// Fehlende und gesperrte Meetings ergeben denselben Fehler `-32002` ohne ID, wie auf dem Mac
+    fn write_meeting(&self, op: MeetingWrite, args: &Value) -> Result<Value, RpcError> {
+        let who = self.caller.as_ref().ok_or_else(|| RpcError::params(format!("{} gibt es nur über HTTP mit Token", op.name())))?;
+        match Connections::new(&self.home).write_meeting(op, who, args) {
+            Ok(data) => Ok(tool_result(data)),
+            Err(connections::RpcError(400, m)) => Err(RpcError::params(m)),
+            Err(connections::RpcError(403, m)) => Err(RpcError { code: RpcError::FORBIDDEN, message: format!("Forbidden: {m}") }),
+            Err(connections::RpcError(404, _)) => Err(RpcError { code: RpcError::NOT_FOUND, message: "not_found".into() }),
+            Err(connections::RpcError(503, _)) => Err(RpcError::locked()),
+            Err(e) => Ok(tool_error("conflict", "tool", op.name(), &e.1)),
+        }
+    }
+
     fn add_note(&self, args: &Value) -> Result<Value, RpcError> {
         let who = self.caller.as_ref().ok_or_else(|| RpcError::params("tell_add_note gibt es nur über HTTP mit Token"))?;
         let mut body = args.as_object().cloned().ok_or_else(|| RpcError::params("tell_add_note: arguments muss ein Objekt sein"))?;
@@ -1035,12 +1136,12 @@ fn v1_open(home: &Path, version: &str, who: &Identity, method: &str, target: &st
 /// Scope und Beschriftung für die Oberfläche
 pub const SCOPE_LABELS: [(Scope, &str); 8] = [
     (Scope::ReadMeetings, "Freigegebene Meetings lesen"),
-    (Scope::WriteMeetings, "Agent-Notizen in Meetings schreiben"),
+    (Scope::WriteMeetings, "Agent-Notizen und Meeting-Angaben schreiben, Meetings importieren"),
     (Scope::WriteMarkers, "Markierungen setzen"),
     (Scope::ReadDictations, "Diktatverlauf lesen"),
     (Scope::ReadVocabulary, "Wörterbuch und Snippets lesen"),
     (Scope::WriteVocabulary, "Wörterbuch ändern"),
-    (Scope::ReadClips, "Freigegebene Clips lesen"),
+    (Scope::ReadClips, "Freigegebene Videos lesen"),
     (Scope::Mcp, "MCP über HTTP"),
 ];
 

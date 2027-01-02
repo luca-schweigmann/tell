@@ -189,7 +189,6 @@ nonisolated enum TrackpadCursor {
         private var lastContext: Context?
         private var contextAtCrossing: Context?
         private var hasKnownText = false
-        private(set) var detector = TrackpadBoundaryDetector()
 
         struct Context: Equatable {
             var before: String?
@@ -200,7 +199,6 @@ nonisolated enum TrackpadCursor {
             before: String?,
             after: String?,
             hasText: Bool? = nil,
-            hapticsEnabled: Bool = false,
             wrapWidth: CGFloat,
             lineHeight: CGFloat,
             width: (Character) -> CGFloat
@@ -218,23 +216,6 @@ nonisolated enum TrackpadCursor {
             lastContext = Context(before: before, after: after)
             point = .zero
             point = caret
-            detector.seed(
-                cursor: cursor,
-                row: layout.row(of: cursor),
-                hasAfterContext: after != nil && !hiddenNonEmpty,
-                isEnabled: hapticsEnabled
-            )
-        }
-
-        mutating func setBoundaryHapticsEnabled(_ enabled: Bool) {
-            detector.isEnabled = enabled
-            if !enabled {
-                detector.pendingEvents.removeAll()
-            }
-        }
-
-        mutating func drainHapticEvents() -> [TrackpadHapticEvent] {
-            detector.drainEvents()
         }
 
         /// The cursor's UTF-16 offset from the known text's start: while crossing, one before it
@@ -284,38 +265,10 @@ nonisolated enum TrackpadCursor {
             if crossing != nil || waiting {
                 point.x = min(max(0, point.x + delta.dx), layout.wrapWidth)
                 cross(at: time)
-                let offset = position - start
-                detector.recordMove(
-                    delta: delta,
-                    time: time,
-                    appliedOffset: offset,
-                    layout: layout,
-                    cursor: cursor,
-                    point: point,
-                    knowsStart: knowsStart,
-                    knowsEnd: knowsEnd,
-                    endsLine: endsLine,
-                    crossing: crossing,
-                    waiting: waiting
-                )
-                return offset
+                return position - start
             }
             place(dx: delta.dx)
-            let offset = position - start
-            detector.recordMove(
-                delta: delta,
-                time: time,
-                appliedOffset: offset,
-                layout: layout,
-                cursor: cursor,
-                point: point,
-                knowsStart: knowsStart,
-                knowsEnd: knowsEnd,
-                endsLine: endsLine,
-                crossing: crossing,
-                waiting: waiting
-            )
-            return offset
+            return position - start
         }
 
         /// Waiting past the known rows with the host where this copy's cursor is (so no move of
@@ -402,7 +355,6 @@ nonisolated enum TrackpadCursor {
                 point.y = min(max(0, point.y), height - 0.001)
             }
             place(dx: 0)
-            detector.syncAfterSettle(cursor: cursor, row: layout.row(of: cursor))
             return position - start
         }
 
@@ -460,9 +412,6 @@ nonisolated enum TrackpadCursor {
                     endsLine = true
                     learned = true
                 }
-                if !afterWasNil {
-                    detector.hasAfterContext = true
-                }
                 return learned || waiting
             }
             let shift = max(0, -low)
@@ -486,13 +435,6 @@ nonisolated enum TrackpadCursor {
                 // Elsewhere the point stays beside the cursor, which the host has where it was.
                 point = CGPoint(x: caret.x + offset.dx, y: caret.y + offset.dy)
             }
-            detector.rebase(
-                shift: shift,
-                cursor: cursor,
-                row: layout.row(of: cursor),
-                textCount: layout.text.count,
-                hasAfterContext: detector.hasAfterContext || !afterWasNil
-            )
             return true
         }
 

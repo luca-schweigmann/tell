@@ -8,16 +8,12 @@ import SwiftUI
 /// data on the line that says so lets that one model's download use any connection until it is
 /// on the iPhone, a stop and a try again included; picking the other model asks again
 /// (`forgetMobileData`). The decision is kept in the App Group, so a download Hex picks up at
-/// the next launch keeps it. `--simulate-cellular` (simulator scenes) reads as off Wi-Fi.
+/// the next launch keeps it.
 @MainActor
 @Observable
 final class SpeechModelDownloadNetwork {
-    static let shared = SpeechModelDownloadNetwork(
-        isUnmetered: ProcessInfo.processInfo.arguments.contains(cellularLaunchArgument) ? false : nil,
-        watchesConnection: !ProcessInfo.processInfo.arguments.contains(cellularLaunchArgument)
-    )
+    static let shared = SpeechModelDownloadNetwork()
     static let mobileDataKey = "settings.speechModel.mobileData"
-    static let cellularLaunchArgument = "--simulate-cellular"
 
     /// Whether the connection is one to download on by itself; nil until the monitor says.
     private(set) var isUnmetered: Bool?
@@ -112,7 +108,7 @@ final class KeyboardParakeetDownload {
 
     /// Why it doesn't download by itself yet.
     enum Hold: Equatable {
-        /// Two-language dictation or the Multilingual model takes the keyboard's dictation.
+        /// The Multilingual model takes the keyboard's dictation.
         case otherEngine
         case notEnglish
         /// The keyboard hasn't opened on this iPhone yet, so its memory limit isn't known.
@@ -198,7 +194,7 @@ final class KeyboardParakeetDownload {
         mobileData: Bool = false
     ) -> Hold? {
         switch plan {
-        case .twoLanguage, .multilingual:
+        case .multilingual:
             return .otherEngine
         case .notEnglish:
             return .notEnglish
@@ -213,7 +209,7 @@ final class KeyboardParakeetDownload {
         }
     }
 
-    /// Never downloads English V2 when another engine (Multilingual / Two-language) or a non-English
+    /// Never downloads English V2 when the Multilingual model or a non-English
     /// language is active, or when the keyboard measured too little memory — even if the user
     /// toggled "Speech model in keyboard" on by hand (prevents the V2 delete/re-download loop!).
     nonisolated static func downloads(turnedOnByHand: Bool, hold: Hold?) -> Bool {
@@ -265,29 +261,6 @@ final class KeyboardParakeetDownload {
                 self.task = nil
                 self.state = .failed(String(localized: "The speech model didn't download. Check your connection and try again."))
             }
-        }
-    }
-
-    /// `--snap-state model-card-waiting|downloading|ready`: Home's card in each state on the
-    /// simulator. The keyboard's limit is cleared, so nothing really downloads.
-    func applyFixture(_ scene: String) {
-        let group = UserDefaults(suiteName: KeyboardBridge.appGroup)
-        for key in [KeyboardParakeetSettings.enabledKey, KeyboardParakeetSettings.keyboardLimitKey, SpeechModelHomeCard.dismissedKey] {
-            group?.removeObject(forKey: key)
-        }
-        // English dictation, whatever the iPhone's language, so the card shows in every locale.
-        LanguageSettings().dictationLanguage = "en-US"
-        SpeechModelStore.clearComplete(ParakeetTranscriber.cacheDirectory)
-        KeyboardParakeetSettings().setKeyboardState(nil)
-        switch scene {
-        case "model-card-downloading":
-            state = .downloading(0.42)
-        case "model-card-ready":
-            try? FileManager.default.createDirectory(at: ParakeetTranscriber.cacheDirectory, withIntermediateDirectories: true)
-            SpeechModelStore.markComplete(ParakeetTranscriber.cacheDirectory)
-            KeyboardParakeetSettings().setKeyboardState(.ready)
-        default:
-            break
         }
     }
 
@@ -350,18 +323,6 @@ final class KeyboardParakeetDownload {
 }
 
 extension DictationController {
-    /// The switch in Settings › Dictation: on downloads Parakeet V2 for the keyboard unless it's there;
-    /// off stops the download and deletes it, unless Hex itself dictates with Parakeet V2.
-    func keyboardParakeetChanged() {
-        let settings = KeyboardParakeetSettings()
-        settings.setKeyboardState(nil)
-        if settings.isEnabled {
-            startKeyboardParakeetDownloadIfWanted()
-            return
-        }
-        deleteKeyboardParakeet()
-    }
-
     /// Whether Hex itself dictates with Parakeet V2, which turning the switch off and Remove
     /// leave in place.
     var dictatesWithKeyboardParakeet: Bool {
@@ -520,7 +481,7 @@ struct KeyboardParakeetStatus: View {
     }
 
     /// What the row says. The keyboard's word is about English: dictating in another language
-    /// (Hinglish, French), Apple's speech recognition takes it, so a downloaded model says
+    /// (Hindi, French), Apple's speech recognition takes it, so a downloaded model says
     /// it's only for English rather than "Ready in the keyboard".
     static func line(
         state: KeyboardParakeetDownload.State,
@@ -625,117 +586,5 @@ struct KeyboardParakeetStatus: View {
         case .otherEngine, nil:
             nil
         }
-    }
-}
-
-/// Home's card about Speech model in keyboard: what it is, then where its download stands in
-/// the status lines Settings › Dictation shows; a tap opens that page. Only where the keyboard
-/// would use it (the switch on, an iPhone that fits, none of the holds that mean it never
-/// will); once it's ready it can be dismissed, and a dismissed card never comes back.
-struct SpeechModelHomeCard: View {
-    let download: KeyboardParakeetDownload
-    /// Opens Settings › Dictation, where the switch is.
-    let open: () -> Void
-    @State private var dismissed = SpeechModelHomeCard.isDismissed()
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    static let dismissedKey = "home.speechModelCard.dismissed"
-
-    static func isDismissed(_ defaults: UserDefaults? = UserDefaults(suiteName: KeyboardBridge.appGroup)) -> Bool {
-        defaults?.bool(forKey: dismissedKey) ?? false
-    }
-
-    static func dismiss(_ defaults: UserDefaults? = UserDefaults(suiteName: KeyboardBridge.appGroup)) {
-        defaults?.set(true, forKey: dismissedKey)
-    }
-
-    /// Not where the model can never run in this keyboard (a limit under 131 MB, or no Neural
-    /// Engine), where the card couldn't be dismissed either; still where trying again can help
-    /// (short of memory, a load that failed, with Try again).
-    static func shows(
-        enabled: Bool,
-        fits: Bool,
-        hold: KeyboardParakeetDownload.Hold?,
-        dismissed: Bool,
-        unavailable: KeyboardParakeetSettings.UnavailableReason? = nil
-    ) -> Bool {
-        guard enabled, fits, !dismissed, unavailable != .noNeuralEngine else { return false }
-        switch hold {
-        case .otherEngine?, .notEnglish?, .keyboardTooSmall?:
-            return false
-        default:
-            return true
-        }
-    }
-
-    var body: some View {
-        TimelineView(.periodic(from: .now, by: 2)) { _ in
-            let settings = KeyboardParakeetSettings()
-            if Self.shows(
-                enabled: settings.isEnabled,
-                fits: KeyboardParakeetSettings.fits(),
-                hold: download.hold,
-                dismissed: dismissed,
-                unavailable: settings.unavailableReason
-            ) {
-                card(ready: download.isDownloaded && settings.keyboardState?.state == .ready)
-                    .transition(.opacity.combined(with: .scale(scale: 0.98)))
-            }
-        }
-        .animation(HexMotion.settleAnimation(reduceMotion: reduceMotion), value: dismissed)
-    }
-
-    private func card(ready: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .top, spacing: 10) {
-                Image(systemName: "waveform")
-                    .font(.body)
-                    .foregroundStyle(HexTheme.textMuted)
-                    .padding(.top, 1)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("New: Tell's own speech model")
-                        .font(.callout.weight(.medium))
-                        .foregroundStyle(HexTheme.textBase)
-                    Text("English dictation, right in the keyboard.")
-                        .font(.footnote)
-                        .foregroundStyle(HexTheme.textMuted)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                Spacer(minLength: 4)
-                if !ready {
-                    Image(systemName: "chevron.right")
-                        .font(.footnote.weight(.semibold))
-                        .foregroundStyle(HexTheme.textMuted)
-                        .frame(width: 28, height: 28)
-                }
-                if ready {
-                    Button {
-                        Self.dismiss()
-                        dismissed = true
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(HexTheme.textMuted)
-                            .frame(width: 28, height: 28)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Dismiss")
-                }
-            }
-            KeyboardParakeetStatus(download: download, framed: false)
-                .padding(.leading, 25)
-        }
-        .padding(14)
-        .background(
-            TellTheme.surfaceSubtle,
-            in: RoundedRectangle(cornerRadius: 14, style: .continuous)
-        )
-        .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .onTapGesture(perform: open)
-        .accessibilityElement(children: .contain)
-        .accessibilityAddTraits(.isButton)
-        .accessibilityAction(named: Text("Dictation"), open)
-        .accessibilityIdentifier("speech-model-card")
     }
 }

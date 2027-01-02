@@ -374,6 +374,23 @@ fn stdio_mcp_offers_the_core_and_the_desktop_tools_behind_the_same_lock_and_rele
     assert!(!json!(locked).to_string().contains(SECRET));
 }
 
+/// `tell setup` nennt Funktionen und die Zahl der MCP-Werkzeuge: beides muss zur ausgelieferten Binärdatei passen
+#[test]
+fn setup_describes_what_this_binary_really_offers() {
+    let b = Sandbox::new(&[]);
+    let out = b.tell(&["setup", "--json"]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let feature = |name: &str| v["features"].as_array().unwrap().iter().map(|f| f.as_str().unwrap()).find(|f| f.starts_with(name)).unwrap();
+
+    let listed = stdio(&b, &[json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})]);
+    let count = listed[0]["result"]["tools"].as_array().unwrap().len();
+    assert_eq!(count, 18);
+    assert!(feature("Agent-Verbindung").contains(&format!("{count} Werkzeuge")));
+    assert!(feature("Meetings").contains("tell ui") && feature("Meetings").contains("Clips gibt es dort noch nicht"));
+    assert!(feature("Geräte-Sync").contains("tell ui") && !feature("Geräte-Sync").contains("noch nicht"));
+}
+
 #[test]
 fn version_and_core_commands_are_those_of_the_core() {
     let b = Sandbox::new(&[]);

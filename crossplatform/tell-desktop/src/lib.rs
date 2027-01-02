@@ -22,6 +22,7 @@ pub mod clips;
 pub mod extensions;
 pub mod insert;
 pub mod mcp;
+pub mod meeting_audio;
 pub mod meeting_synthesis;
 pub mod meetings;
 pub mod model_download;

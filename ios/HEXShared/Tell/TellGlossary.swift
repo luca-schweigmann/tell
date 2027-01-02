@@ -134,17 +134,25 @@ nonisolated struct TellGlossaryStore: Sendable {
         return merged
     }
 
+    /// Words for dictation: the keyboard's own when `glossary.json` can't be read. Never the base of a write; that is
+    /// `loadForMutation`.
     func load() -> TellGlossary {
-        guard let data = try? Data(contentsOf: url),
-              let loaded = try? JSONDecoder.tell.decode(TellGlossary.self, from: data) else {
-            // Seed from any existing Hex CustomVocabulary terms so nothing is lost on upgrade.
-            let existing = CustomVocabularySettings().terms
-            return TellGlossary(terms: existing)
-        }
-        return loaded
+        (try? loadForMutation()) ?? Self.keyboardWords
     }
 
-    func save(_ glossary: TellGlossary, mirrorToCustomVocabulary: Bool = true, defaults: UserDefaults? = UserDefaults(suiteName: KeyboardBridge.appGroup)) throws {
+    /// Words as the base of a write or a sync. Only a missing file counts as new, any other error throws.
+    func loadForMutation() throws -> TellGlossary {
+        try TellStoredJSON.read(TellGlossary.self, from: url) ?? Self.keyboardWords
+    }
+
+    /// Seed from any existing Hex CustomVocabulary terms so nothing is lost on upgrade.
+    private static var keyboardWords: TellGlossary {
+        TellGlossary(terms: CustomVocabularySettings().terms)
+    }
+
+    /// Throws, with the stored file and the keyboard's words untouched, while that file can't be read.
+    func save(_ glossary: TellGlossary, mirrorToCustomVocabulary: Bool = true, defaults: UserDefaults? = TellAppGroup.sharedGroupDefaults) throws {
+        _ = try TellStoredJSON.read(TellGlossary.self, from: url)
         try FileManager.default.createDirectory(
             at: url.deletingLastPathComponent(),
             withIntermediateDirectories: true
@@ -161,7 +169,7 @@ nonisolated struct TellGlossaryStore: Sendable {
     /// Writes and notifies only on a change.
     static func mirrorToCustomVocabulary(
         _ glossary: TellGlossary,
-        defaults: UserDefaults? = UserDefaults(suiteName: KeyboardBridge.appGroup)
+        defaults: UserDefaults? = TellAppGroup.sharedGroupDefaults
     ) {
         let vocab = CustomVocabularySettings(defaults: defaults)
         let merged = CustomVocabularySettings.sanitize(glossary.terms + Array(glossary.aliases.values))

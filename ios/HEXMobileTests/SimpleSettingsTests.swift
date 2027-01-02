@@ -47,6 +47,47 @@ final class SimpleSettingsTests: XCTestCase {
         XCTAssertTrue(AdvancedSettingsPage.showsHapticStrength(hapticsOn: keyboard.haptics))
     }
 
+    private enum LivePreviewStep: CaseIterable {
+        case switchOn, switchOff, oldBuildTypingOn, oldBuildTypingOff, fullKeyboard, dictationBar, reopen
+    }
+
+    /// Live preview across the old "into field" switch and the keyboard choice: looking never
+    /// rewrites an old choice, the switch ends it, and the dictation bar only hides the row.
+    func testLivePreviewSurvivesMigrationAndModeSwitchesMBT() {
+        XCTAssertFalse(LiveDictationSettings(defaults: defaults).showsPreview, "off for a new install")
+        for index in 0..<64 {
+            let seed = XorShift64.seed(base: 0x11FE, index: index)
+            var random = XorShift64(seed: seed)
+            var trace = MBTTrace(suite: "live-preview", seed: seed)
+            defaults.removePersistentDomain(forName: suite)
+            var preview: Bool?, typing: Bool?
+            var full = FullKeyboardSettings(defaults: defaults).isEnabled
+            for _ in 0..<24 {
+                let step = random.pick(LivePreviewStep.allCases)
+                trace.record("\(step)")
+                let settings = LiveDictationSettings(defaults: defaults)
+                switch step {
+                case .switchOn: settings.showsPreview = true; preview = true; typing = nil
+                case .switchOff: settings.showsPreview = false; preview = false; typing = nil
+                case .oldBuildTypingOn: defaults.set(true, forKey: LiveDictationSettings.typingKey); typing = true
+                case .oldBuildTypingOff: defaults.set(false, forKey: LiveDictationSettings.typingKey); typing = false
+                case .fullKeyboard: FullKeyboardSettings(defaults: defaults).isEnabled = true; full = true
+                case .dictationBar: FullKeyboardSettings(defaults: defaults).isEnabled = false; full = false
+                case .reopen: break
+                }
+                XCTAssertEqual(LiveDictationSettings(defaults: defaults).showsPreview, preview == true || typing == true, trace.failure("the choice"))
+                XCTAssertEqual(defaults.object(forKey: LiveDictationSettings.previewKey) as? Bool, preview, trace.failure("preview untouched by looking"))
+                XCTAssertEqual(defaults.object(forKey: LiveDictationSettings.typingKey) as? Bool, typing, trace.failure("old switch untouched by looking"))
+                let row = TellSettingsSheet.offersLivePreview(fullKeyboard: FullKeyboardSettings(defaults: defaults).isEnabled)
+                if #available(iOS 26.0, *) {
+                    XCTAssertEqual(row, full, trace.failure("row only with the full keyboard"))
+                } else {
+                    XCTAssertFalse(row, trace.failure("no row before iOS 26"))
+                }
+            }
+        }
+    }
+
     private nonisolated static func stored(in suite: String) -> CleanupTaggerSettings {
         CleanupTaggerSettings(defaults: UserDefaults(suiteName: suite)!)
     }
@@ -125,6 +166,148 @@ final class SimpleSettingsTests: XCTestCase {
         XCTAssertEqual(OfflineSpeechModel.current(cohere: false, denglisch: true), .denglisch)
         XCTAssertEqual(OfflineSpeechModel.current(cohere: true, denglisch: false), .cohere)
         XCTAssertEqual(OfflineSpeechModel.current(cohere: true, denglisch: true), .cohere)
+    }
+
+    /// The best choice keeps the multilingual fallback on; only the ticked row shows a status.
+    func testOnlyTheChoiceInUseShowsItsStatus() {
+        XCTAssertEqual(OfflineSpeechModel.current(cohere: true, denglisch: true), .cohere)
+        XCTAssertFalse(OfflineSpeechModel.showsMultilingualStatus(cohere: true, denglisch: true), "only the fallback")
+        XCTAssertFalse(OfflineSpeechModel.showsMultilingualStatus(cohere: true, denglisch: false))
+        XCTAssertFalse(OfflineSpeechModel.showsMultilingualStatus(cohere: false, denglisch: false))
+        XCTAssertTrue(OfflineSpeechModel.showsMultilingualStatus(cohere: false, denglisch: true))
+    }
+
+    /// „Mehrere zugleich: Wähle …“ under Sprachen: only while Apple recognizes one language at a time.
+    func testTheSeveralLanguagesHintShowsOnlyWithApple() {
+        let shows = LanguagesSettingsPage.showsSeveralLanguagesHint
+        XCTAssertTrue(shows(false, false, true))
+        XCTAssertFalse(shows(false, true, true), "Mixed languages already takes several")
+        XCTAssertFalse(shows(true, false, true), "Best accuracy is on")
+        XCTAssertFalse(shows(true, true, true))
+        XCTAssertFalse(shows(false, false, false), "an iPhone 13 can't choose it")
+    }
+
+    /// Mixed languages tapped, then Best accuracy: the 632 MB download must not go on unseen.
+    func testChoosingTheBestModelKeepsOnlyADownloadedMultilingualFallback() {
+        let keeps = OfflineSpeechModel.keepsMultilingualFallbackWhenChoosingCohere
+        XCTAssertFalse(keeps(true, false), "still downloading: off, so the download stops")
+        XCTAssertTrue(keeps(true, true), "on the iPhone: stays as the fallback")
+        XCTAssertFalse(keeps(false, true), "off stays off, even with its files on the iPhone")
+        XCTAssertFalse(keeps(false, false))
+    }
+
+    /// Turning Multilingual off after Cohere is on drops Cohere's load: off always comes first.
+    func testSwitchingTheOfflineModelTurnsOffBeforeOn() {
+        func steps(
+            to choice: OfflineSpeechModel, cohere: Bool, multilingual: Bool, downloaded: Bool
+        ) -> [OfflineSpeechModel.ToggleStep] {
+            OfflineSpeechModel.switchSteps(
+                to: choice,
+                currentCohere: cohere,
+                currentMultilingual: multilingual,
+                isMultilingualDownloaded: downloaded
+            )
+        }
+        XCTAssertEqual(
+            steps(to: .cohere, cohere: false, multilingual: true, downloaded: false),
+            [.setMultilingual(false), .setCohere(true)],
+            "still downloading: stops before the best one loads"
+        )
+        XCTAssertEqual(
+            steps(to: .cohere, cohere: false, multilingual: true, downloaded: true),
+            [.setCohere(true)],
+            "on the iPhone: the fallback stays untouched"
+        )
+        XCTAssertEqual(
+            steps(to: .denglisch, cohere: true, multilingual: false, downloaded: false),
+            [.setCohere(false), .setMultilingual(true)]
+        )
+        XCTAssertEqual(
+            steps(to: .apple, cohere: true, multilingual: true, downloaded: true),
+            [.setCohere(false), .setMultilingual(false)]
+        )
+        XCTAssertEqual(
+            steps(to: .cohere, cohere: true, multilingual: true, downloaded: true),
+            [],
+            "the choice in use tapped again changes nothing"
+        )
+    }
+
+    func testAnIPhoneWithoutTheMemorySaysWhyThereIsNoChoice() {
+        let small = OfflineSpeechModel.availableModels(fitsLargeOffline: false, cohere: false, denglisch: false)
+        XCTAssertEqual(small, [.apple], "an iPhone 13")
+        XCTAssertTrue(OfflineSpeechModel.showsSingleOptionNote(small))
+
+        let large = OfflineSpeechModel.availableModels(fitsLargeOffline: true, cohere: false, denglisch: false)
+        XCTAssertEqual(large, [.cohere, .denglisch, .apple], "8 GB")
+        XCTAssertFalse(OfflineSpeechModel.showsSingleOptionNote(large))
+
+        // One already on stays, so it can still be turned off.
+        let kept: [(cohere: Bool, denglisch: Bool, expected: [OfflineSpeechModel])] = [
+            (true, false, [.cohere, .apple]),
+            (false, true, [.denglisch, .apple]),
+        ]
+        for (cohere, denglisch, expected) in kept {
+            let models = OfflineSpeechModel.availableModels(fitsLargeOffline: false, cohere: cohere, denglisch: denglisch)
+            XCTAssertEqual(models, expected)
+            XCTAssertFalse(OfflineSpeechModel.showsSingleOptionNote(models))
+        }
+    }
+
+    /// What Erweitert › Spracherkennung says, in both languages, whatever language the test runs in.
+    func testSpeechRecognitionTextsArePlainInEnglishAndGerman() throws {
+        let catalogURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("HEXMobile/Localizable.xcstrings")
+        let catalog = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: catalogURL)) as? [String: Any])
+        let strings = try XCTUnwrap(catalog["strings"] as? [String: Any])
+
+        var shown = [OfflineSpeechModel.singleOptionNote]
+        for model in OfflineSpeechModel.allCases { shown += [model.label, model.detail] }
+        for choice in SpeechModelChoice.allCases where choice != .english { shown += [choice.label, choice.detail] }
+
+        let sizes = [CohereNanoDownload.downloadSize, ParakeetUltraTranscriber.downloadSize]
+        let forbidden = ["denglisch", "parakeet", "cohere", "hex", "debug", "lab", "model", "\u{2014}", "\u{2013}", " -- "]
+        let keys = [
+            "Best accuracy (Recommended)",
+            "German, English and 12 more languages offline (%@).",
+            "Mixed languages",
+            "Mix German and English. 25 languages offline (%@).",
+            "Apple (ready now)",
+            "No download. Less accurate with technical terms.",
+            "Ready right away with no download. Higher-accuracy offline recognition needs an iPhone with at least 8 GB of memory.",
+            "For multiple languages, choose Advanced › Speech recognition › Best accuracy.",
+        ]
+        var catalogTexts: Set<String> = []
+        for key in keys {
+            let entry = try XCTUnwrap(strings[key] as? [String: Any], "missing: \(key)")
+            let localizations = try XCTUnwrap(entry["localizations"] as? [String: Any])
+            for language in ["en", "de"] {
+                let localization = try XCTUnwrap(localizations[language] as? [String: Any], "\(language) missing: \(key)")
+                let unit = try XCTUnwrap(localization["stringUnit"] as? [String: Any])
+                let text = try XCTUnwrap(unit["value"] as? String)
+                XCTAssertEqual(text.contains("%@"), key.contains("%@"), "\(language) loses the size: \(text)")
+                for word in forbidden {
+                    XCTAssertFalse(text.lowercased().contains(word), "\(language) shows \(word): \(text)")
+                }
+                catalogTexts.insert(text)
+                for size in sizes { catalogTexts.insert(text.replacingOccurrences(of: "%@", with: size)) }
+            }
+        }
+        // Sprachen sends people to this choice: by the name it has there.
+        for (language, name) in [("en", "Best accuracy"), ("de", "Beste Genauigkeit")] {
+            for key in [keys[0], keys[keys.count - 1]] {
+                let entry = strings[key] as? [String: Any]
+                let texts = entry?["localizations"] as? [String: [String: [String: String]]]
+                let text = try XCTUnwrap(texts?[language]?["stringUnit"]?["value"])
+                XCTAssertTrue(text.contains(name), "\(language) names another choice: \(text)")
+            }
+        }
+        // The checked texts are the ones on screen.
+        for text in shown {
+            XCTAssertTrue(catalogTexts.contains(text), "not checked: \(text)")
+        }
     }
 
     /// Release settings speak plain user language: no internal model names or developer terms.

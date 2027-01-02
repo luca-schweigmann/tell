@@ -1,4 +1,5 @@
 import Foundation
+import TellCore
 import XCTest
 @testable import SuperWispr
 
@@ -177,7 +178,7 @@ extension ModelSelectionTests {
         var count = 0
         let products = Bundle(for: ModelSelectionTests.self).bundleURL.deletingLastPathComponent()
         let kernels = try XCTUnwrap(Bundle(url: products.appendingPathComponent("SuperWispr_CohereMetal.bundle")))
-        for name in ["Kernels", "Alignment", "Compact"] {
+        for name in ["Kernels", "Alignment"] {
             XCTAssertNotNil(kernels.url(forResource: name, withExtension: "metal"), name)
         }
         await CohereContracts.runModelContract { name, passed, _ in
@@ -253,7 +254,7 @@ extension ModelSelectionTests {
 
         let probe = TimestampProbe()
         let stt = LocalSTT()
-        await stt.configure(engine: { CohereConfig(engine: .cohereNano, mode: .clean, language: .de) }, cohere: probe)
+        await stt.configure(engine: { CohereConfig(engine: .cohereNano, mode: .clean, languages: LanguageSelection("de")) }, cohere: probe)
         let plain = try await stt.transcribe(samples: [0.1], gate: .off)
         XCTAssertTrue(plain.tokens.isEmpty && plain.pieces.isEmpty)
         let pieces = try await stt.pieces(samples: [Int16](repeating: 0, count: 1_600))

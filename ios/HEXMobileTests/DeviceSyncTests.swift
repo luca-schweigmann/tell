@@ -270,6 +270,152 @@ final class DeviceSyncTests: DeviceStoreTestCase {
         XCTAssertEqual(phone.meetingStore.loadStandardOnly().map(\.id), ["mx"])
     }
 
+    // MARK: - Unreadable or unwritable words and snippets
+
+    func testDamagedWordsAndSnippetsStayAsTheyAreAndAreNeverSyncedAsDeleted() async throws {
+        let dir = try makeTempDir()
+        let relay = RecordingRelay()
+        let before = try makeCompanion(in: dir)
+        before.sync.setupNewVault()
+        before.sync.relayURLString = "https://relay.test"
+        XCTAssertTrue(before.addTerm("Birkenhof"))
+        XCTAssertTrue(before.addSnippet(trigger: "mfg", text: "Mit freundlichen Grüßen"))
+        await before.sync.syncNow(companion: before, httpClient: relay, discoverSeconds: 0)
+        XCTAssertNil(before.sync.errorMessage, before.sync.errorMessage ?? "")
+        let key = try XCTUnwrap(before.sync.store.key())
+        let uploaded = relay.allBlobs().count
+
+        let files = [before.glossaryStore.url, before.snippetStore.url]
+        for damagedFile in files {
+            let intact = try Data(contentsOf: damagedFile)
+            let damaged = Data(intact.dropLast(3))
+            try damaged.write(to: damagedFile)
+
+            // The next launch reads the damaged file.
+            let phone = try makeCompanion(in: dir, sync: before.sync)
+            phone.reloadAll()
+            let isGlossary = damagedFile == phone.glossaryStore.url
+            XCTAssertEqual(phone.glossaryProblem, isGlossary ? .unreadable : nil)
+            XCTAssertEqual(phone.snippetsProblem, isGlossary ? nil : .unreadable)
+
+            if isGlossary {
+                XCTAssertFalse(phone.addTerm("Neu"))
+                XCTAssertFalse(phone.setAlias(heard: "noi", written: "Neu"))
+                XCTAssertEqual(phone.rememberWord("Neu"), .invalid)
+            } else {
+                XCTAssertFalse(phone.addSnippet(trigger: "neu", text: "Neuer Text"))
+            }
+            XCTAssertThrowsError(try phone.applySyncedData(
+                glossary: phone.glossary.syncData, snippets: [], meetingNotes: []
+            ))
+            XCTAssertEqual(try Data(contentsOf: damagedFile), damaged, "never replaced")
+
+            await phone.sync.syncNow(companion: phone, httpClient: relay, discoverSeconds: 0)
+            XCTAssertTrue(phone.sync.errorMessage?.contains("Es wird nichts gelöscht") == true, phone.sync.errorMessage ?? "nil")
+            let replica = SyncExport.snapshot(of: phone.sync.store.loadReplica(key: key).replica)
+            XCTAssertEqual(replica.glossary.terms, ["Birkenhof"], "no tombstone")
+            XCTAssertEqual(replica.snippets.map(\.trigger), ["mfg"], "no tombstone")
+            XCTAssertEqual(relay.allBlobs().count, uploaded, "nothing went out")
+
+            // Readable again: the stored entries are taken over before anything is added.
+            try intact.write(to: damagedFile)
+            if isGlossary {
+                XCTAssertTrue(phone.addTerm("Neu"))
+                XCTAssertEqual(phone.glossaryStore.load().terms, ["Birkenhof", "Neu"])
+                phone.removeWord(TellWordEntry(written: "Neu", heard: []))
+            } else {
+                XCTAssertTrue(phone.addSnippet(trigger: "neu", text: "Neuer Text"))
+                XCTAssertEqual(phone.snippetStore.load().snippets.map(\.trigger), ["mfg", "neu"])
+            }
+            XCTAssertNil(phone.glossaryProblem)
+            XCTAssertNil(phone.snippetsProblem)
+        }
+    }
+
+    func testOnlyAMissingWordsFileCountsAsEmpty() throws {
+        let dir = try makeTempDir()
+        let glossaryStore = TellGlossaryStore(directory: dir)
+        let snippetStore = TellSnippetStore(directory: dir)
+        XCTAssertEqual(try snippetStore.loadForMutation(), TellSnippetBook())
+        XCTAssertEqual(try glossaryStore.loadForMutation().terms, CustomVocabularySettings().terms)
+
+        let damaged = Data("{\"terms\": [\"Birk".utf8)
+        for url in [glossaryStore.url, snippetStore.url] { try damaged.write(to: url) }
+        XCTAssertThrowsError(try snippetStore.loadForMutation())
+        XCTAssertThrowsError(try glossaryStore.loadForMutation())
+        XCTAssertThrowsError(try snippetStore.save(TellSnippetBook()))
+        XCTAssertThrowsError(try glossaryStore.save(TellGlossary(), mirrorToCustomVocabulary: false))
+        for url in [glossaryStore.url, snippetStore.url] { XCTAssertEqual(try Data(contentsOf: url), damaged) }
+
+        // Dictation goes on without them.
+        XCTAssertEqual(snippetStore.load(), TellSnippetBook())
+        XCTAssertEqual(glossaryStore.load().terms, CustomVocabularySettings().terms)
+    }
+
+    func testAFailedSaveReportsFalseAndKeepsWordsAndSnippetsAsStored() throws {
+        let dir = try makeTempDir()
+        let phone = try makeCompanion(in: dir)
+        XCTAssertTrue(phone.addTerm("Birkenhof"))
+        XCTAssertTrue(phone.addSnippet(trigger: "mfg", text: "Mit freundlichen Grüßen"))
+        let glossary = phone.glossary, snippets = phone.snippets
+        var changes = 0
+        phone.onLocalChange = { changes += 1 }
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: dir.path)
+        XCTAssertFalse(phone.addTerm("Neu"))
+        XCTAssertFalse(phone.setAlias(heard: "birken hof", written: "Birkenhof"))
+        XCTAssertEqual(phone.rememberWord("Neu"), .invalid)
+        phone.removeWord(TellWordEntry(written: "Birkenhof", heard: []))
+        XCTAssertFalse(phone.addSnippet(trigger: "neu", text: "Neuer Text"))
+        phone.removeSnippet(try XCTUnwrap(snippets.snippets.first))
+        XCTAssertEqual(phone.glossary, glossary)
+        XCTAssertEqual(phone.snippets, snippets)
+        XCTAssertEqual(phone.glossaryProblem, .notSaved)
+        XCTAssertEqual(phone.snippetsProblem, .notSaved)
+        XCTAssertEqual(changes, 0, "nothing to sync")
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dir.path)
+        XCTAssertTrue(phone.addTerm("Neu"))
+        XCTAssertTrue(phone.addSnippet(trigger: "neu", text: "Neuer Text"))
+        XCTAssertNil(phone.glossaryProblem)
+        XCTAssertNil(phone.snippetsProblem)
+        XCTAssertEqual(changes, 2)
+    }
+
+    func testARefusedSnippetSaysWhy() {
+        var book = TellSnippetBook()
+        XCTAssertTrue(book.add(trigger: "mfg", text: "Mit freundlichen Grüßen"))
+        let longest = String(repeating: "a", count: TellSnippetBook.maxTriggerLength)
+        XCTAssertEqual(book.rejection(trigger: " MFG "), .duplicate)
+        XCTAssertEqual(book.rejection(trigger: longest + "a"), .tooLong)
+        XCTAssertNil(book.rejection(trigger: longest))
+        XCTAssertFalse(book.add(trigger: " MFG ", text: "Doppelt"))
+        XCTAssertFalse(book.add(trigger: longest + "a", text: "Zu lang"))
+        XCTAssertTrue(book.add(trigger: longest, text: "Passt"))
+    }
+
+    /// `TellWordsView` asks `rejection` again after a removal: „Schon in der Liste“ goes only with the duplicate itself.
+    func testARemovedSnippetNoLongerRefusesItsTrigger() throws {
+        let dir = try makeTempDir()
+        let phone = try makeCompanion(in: dir)
+        XCTAssertTrue(phone.addSnippet(trigger: "mfg", text: "Mit freundlichen Grüßen"))
+        XCTAssertTrue(phone.addSnippet(trigger: "termin", text: "Passt dir Montag?"))
+        let mfg = try XCTUnwrap(phone.snippets.snippets.first { $0.trigger == "mfg" })
+        let termin = try XCTUnwrap(phone.snippets.snippets.first { $0.trigger == "termin" })
+
+        phone.removeSnippet(termin)
+        XCTAssertEqual(phone.snippets.rejection(trigger: "mfg"), .duplicate, "another snippet")
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: dir.path)
+        phone.removeSnippet(mfg)
+        XCTAssertEqual(phone.snippets.rejection(trigger: "mfg"), .duplicate, "not removed")
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dir.path)
+        phone.removeSnippet(mfg)
+        XCTAssertNil(phone.snippets.rejection(trigger: "mfg"))
+        XCTAssertTrue(phone.addSnippet(trigger: "mfg", text: "Mit freundlichem Gruß"))
+    }
+
     func testOfflineRoundReportsTransportErrorsAndAutoSyncGate() async throws {
         let dir = try makeTempDir()
         let phone = try makeCompanion(in: dir)

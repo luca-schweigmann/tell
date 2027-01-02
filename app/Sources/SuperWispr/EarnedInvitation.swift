@@ -37,9 +37,23 @@ enum EarnedInvitation {
         var text: String { "\(headline) \(Self.pitch)" }
     }
 
-    /// Wörter eines Diktats (Leerraum und Zeilenumbruch trennen)
-    static func words(_ text: String) -> Int {
-        text.split { $0.isWhitespace || $0.isNewline }.count
+    /// Beim Laden einmal zählen. Die Wochenfrist wird weiterhin bei jeder Anzeige geprüft.
+    struct Sample: Sendable {
+        let ts: Double?
+        let words: Int
+
+        init(_ item: HistoryItem) {
+            ts = item.ts
+            let text = item.corrected ?? item.text ?? ""
+            var inWord = false
+            var count = 0
+            for character in text {
+                let space = character.isWhitespace || character.isNewline
+                if !space && !inWord { count += 1 }
+                inWord = !space
+            }
+            words = count
+        }
     }
 
     /// Gesparte Tipp-Minuten für `words` Wörter.
@@ -51,11 +65,8 @@ enum EarnedInvitation {
         Int((Double(max(0, words)) / 56.0).rounded())
     }
 
-    /// Text, wie er wirklich eingefügt wurde (Korrektur zählt)
-    static func text(of item: HistoryItem) -> String { item.corrected ?? item.text ?? "" }
-
     /// Erster Start: gespeicherter Zeitpunkt, außer der Verlauf reicht weiter zurück (ältestes Diktat). nil = unbekannt.
-    static func firstUse(stored: TimeInterval, items: [HistoryItem]) -> TimeInterval? {
+    static func firstUse(stored: TimeInterval, items: [Sample]) -> TimeInterval? {
         let earliest = items.compactMap(\.ts).filter { $0 > 0 }.min()
         switch (stored > 0 ? stored : nil, earliest) {
         case let (s?, e?): return min(s, e)
@@ -66,7 +77,7 @@ enum EarnedInvitation {
     }
 
     /// Ob die Einladung jetzt verdient ist (ohne Minuten-Prüfung)
-    static func qualifies(items: [HistoryItem], firstUse: TimeInterval, dismissed: Bool, now: Date) -> Bool {
+    static func qualifies(items: [Sample], firstUse: TimeInterval, dismissed: Bool, now: Date) -> Bool {
         guard !dismissed else { return false }
         if items.count >= minDictations { return true }
         guard let start = Self.firstUse(stored: firstUse, items: items) else { return false }
@@ -79,13 +90,13 @@ enum EarnedInvitation {
     /// für `minMinutes` (z. B. 100 ältere Diktate, diese Woche kaum gesprochen), zählt der ganze lokale Verlauf und der
     /// Satz sagt `bisher` statt `diese Woche`. Liegt auch das unter `minMinutes`, bleibt die Karte weg: keine
     /// aufgerundete Schönrechnung.
-    static func evaluate(items: [HistoryItem], firstUse: TimeInterval, dismissed: Bool, now: Date = Date()) -> Offer? {
+    static func evaluate(items: [Sample], firstUse: TimeInterval, dismissed: Bool, now: Date = Date()) -> Offer? {
         guard qualifies(items: items, firstUse: firstUse, dismissed: dismissed, now: now) else { return nil }
         let t = now.timeIntervalSince1970
-        let weekWords = items.filter { ($0.ts ?? 0) >= t - week && ($0.ts ?? 0) <= t }.reduce(0) { $0 + words(text(of: $1)) }
+        let weekWords = items.lazy.filter { ($0.ts ?? 0) >= t - week && ($0.ts ?? 0) <= t }.reduce(0) { $0 + $1.words }
         let weekMinutes = savedMinutes(words: weekWords)
         if weekMinutes >= minMinutes { return Offer(minutes: weekMinutes, period: .week) }
-        let totalMinutes = savedMinutes(words: items.reduce(0) { $0 + words(text(of: $1)) })
+        let totalMinutes = savedMinutes(words: items.reduce(0) { $0 + $1.words })
         return totalMinutes >= minMinutes ? Offer(minutes: totalMinutes, period: .total) : nil
     }
 

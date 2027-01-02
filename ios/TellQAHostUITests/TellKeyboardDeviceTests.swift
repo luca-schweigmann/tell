@@ -10,7 +10,8 @@ import XCTest
 final class TellKeyboardDeviceTests: XCTestCase {
     private static let sentence = "Morgen um neun treffen wir uns im Studio und planen die nächste Folge."
     private static let full = "experiments.fullKeyboard", autoStart = "settings.dictationBarAutoStart"
-    private static let typesLive = "settings.liveDictationTyping"
+    /// Live words in the keyboard, and the switch of builds before 35 that still turns them on.
+    private static let preview = "settings.liveDictationPreview", typesLive = "settings.liveDictationTyping"
     private static let keyboardMissing = "Missing: the Tell keyboard is off. Switch it on under Settings › Apps › Tell › Keyboards."
     private static let warm = "settings.warmDuration"
 
@@ -22,6 +23,7 @@ final class TellKeyboardDeviceTests: XCTestCase {
     }
     private var audioEvents: String { host.descendants(matching: .any)["qa-hold-events"].firstMatch.label }
     private var done: XCUIElement { button("label IN {'Fertig', 'Done'}") }
+    private var livePreview: XCUIElement { host.descendants(matching: .any)["tell.recording.livePreview"].firstMatch }
     private var micNotice: XCUIElement {
         host.descendants(matching: .any).matching(NSPredicate(
             format: "label CONTAINS 'Mikro offen' OR label CONTAINS 'Microphone open'"
@@ -89,7 +91,7 @@ final class TellKeyboardDeviceTests: XCTestCase {
     /// Independent of where speech recognition happens to stop returning partial words.
     func test50_QuietBurstsShowErrorInsteadOfMicCountdown() throws {
         open(["--qa-hold", "--qa-quiet-bursts", "--qa-audio-level", "-62"],
-             set: [Self.full: "true", Self.warm: "fifteenMinutes", Self.typesLive: "false"])
+             set: [Self.full: "true", Self.warm: "fifteenMinutes"])
         try begin()
         pause(4)
         done.qaWait(3, "Fertig").tap()
@@ -122,29 +124,52 @@ final class TellKeyboardDeviceTests: XCTestCase {
         XCTAssertFalse(suggestion.exists, "Only the dictation bar")
     }
 
-    /// By what it writes: the bar's hidden Fertig is in the tree, and hittable, without a dictation too.
+    /// By the capture itself (`--qa-hold`): the bar's hidden Fertig is in the tree, and hittable,
+    /// without a dictation too, so finding it says nothing.
     func test44_AutoStartStartsTheDictationBar() throws {
-        func typed() -> XCTestExpectation {
-            XCTNSPredicateExpectation(predicate: NSPredicate { [self] _, _ in !text.isEmpty }, object: nil)
-        }
         // The file is there first, so the keyboard takes it and never the microphone.
-        open(set: [Self.full: "false", Self.autoStart: "never", Self.typesLive: "true"])
+        open(["--qa-hold"], set: [Self.full: "false", Self.autoStart: "never"])
         try QALab.requireDigitalAudio("keyboard", in: host)
-        XCTAssertEqual(XCTWaiter.wait(for: [typed()], timeout: 12), .timedOut, "Never waits for a tap: «\(text)»")
-        open(set: [Self.full: "false", Self.autoStart: "always", Self.typesLive: "true"])
-        XCTAssertEqual(XCTWaiter.wait(for: [typed()], timeout: 12), .completed, "Always starts by itself")
-        done.tap()
+        XCTAssertFalse(captureStarts(within: 12), "Never waits for a tap: \(audioEvents)")
+        XCTAssertEqual(text, "", "Never writes nothing")
+
+        open(["--qa-hold"], set: [Self.full: "false", Self.autoStart: "always"])
+        XCTAssertTrue(captureStarts(within: 12), "Always starts by itself: \(audioEvents)")
+        pause(8)
+        XCTAssertEqual(text, "", "Nothing goes in before Fertig. \(audioEvents)")
+        done.qaWait(3, "Fertig").tap()
+        insertedOnce()
     }
 
-    func test45_LiveTypingWritesWhileYouSpeak() throws {
-        for live in [false, true] {
-            open(["--qa-hold"], set: [Self.full: "true", Self.typesLive: "\(live)"])
+    /// Off, on, and an earlier build's "into field" switch, which now means the preview: the words
+    /// show in the keyboard, never in the note, and the sentence goes in once, after Fertig.
+    func test45_LiveWordsReplaceTheKeysAndGoInOnceAfterDone() throws {
+        let cases: [(name: String, preview: String, typesLive: String, shows: Bool)] = [
+            ("on", "true", "false", true),
+            ("old switch", "", "true", true),
+            ("off", "false", "false", false),
+        ]
+        let sentence = Set(words(Self.sentence))
+        for live in cases {
+            open(["--qa-hold"], set: [Self.full: "true", Self.preview: live.preview, Self.typesLive: live.typesLive])
             try begin()
-            pause(8)
-            XCTAssertEqual(text.isEmpty, !live, "Before Fertig, live \(live): «\(text)». \(audioEvents)")
+            XCTAssertTrue(captureStarts(within: 12), "\(live.name): \(audioEvents)")
+            if live.shows {
+                // Words of the sentence, not just the placeholder.
+                let spoken = NSPredicate { [self] _, _ in
+                    livePreview.exists && sentence.intersection(words(livePreview.label)).count >= 3
+                }
+                XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: spoken, object: nil)], timeout: 12),
+                               .completed, "\(live.name): no spoken words in the preview. \(audioEvents)")
+                pause(6)   // the rest of the sentence
+            } else {
+                pause(8)
+                XCTAssertFalse(livePreview.exists, "\(live.name): the keys stay")
+            }
+            XCTAssertEqual(text, "", "\(live.name): nothing goes in before Fertig. \(audioEvents)")
             done.qaWait(3, "Fertig").tap()
-            finished()
-            XCTAssertEqual(words(text), words(Self.sentence))
+            insertedOnce(live.name)
+            XCTAssertTrue(livePreview.waitForNonExistence(timeout: 3), "\(live.name): the keys are back")
         }
     }
 
@@ -182,7 +207,7 @@ final class TellKeyboardDeviceTests: XCTestCase {
 
     /// On the full keyboard the open microphone must be visible and close on its own.
     func test49_InstantStartShowsAndExpiresWithoutAnotherTap() throws {
-        open(["--qa-hold"], set: [Self.full: "true", Self.warm: "fifteenMinutes", Self.typesLive: "false"])
+        open(["--qa-hold"], set: [Self.full: "true", Self.warm: "fifteenMinutes"])
         try begin()
         pause(7)
         done.qaWait(3, "Fertig").tap()
@@ -202,8 +227,7 @@ final class TellKeyboardDeviceTests: XCTestCase {
 
     /// Keep the same note, extension and audio track across both taps.
     func test51_SecondDictationReusesMicrophoneAndHoldsAgain() throws {
-        open(["--qa-hold"], set: [Self.full: "true", Self.warm: "fifteenMinutes",
-                                  Self.typesLive: "false"])
+        open(["--qa-hold"], set: [Self.full: "true", Self.warm: "fifteenMinutes"])
         for turn in 1...2 {
             try begin()
             pause(7)
@@ -253,7 +277,7 @@ final class TellKeyboardDeviceTests: XCTestCase {
     func test52_WarmDictationKeepsMusicPlaying() throws {
         let tell = try prepareWarmApp()
         defer { tell.terminate() }
-        open(["--qa-music", "--qa-progress", "--qa-hold"], set: [Self.full: "true", Self.typesLive: "false"])
+        open(["--qa-music", "--qa-progress", "--qa-hold"], set: [Self.full: "true"])
         let music = host.descendants(matching: .any)["qa-music"].firstMatch
         let length = host.descendants(matching: .any)["qa-warm-length"].firstMatch
         let before = length.label
@@ -302,7 +326,7 @@ final class TellKeyboardDeviceTests: XCTestCase {
     /// Dictations the closing keyboard cut short are tried again once it is back and quiet. The
     /// heaviest moment for its memory: the keyboard comes up, a try runs, and someone dictates.
     func test48_ANewDictationGetsThroughWhileLeftRecordingsAreTried() throws {
-        let heavy = [Self.full: "true", Self.typesLive: "false"]
+        let heavy = [Self.full: "true"]
         for wait in [2.0, 4, 12] {
             open(["--qa-hold", "--qa-audio-level", "-26"], set: heavy)
             try begin()
@@ -331,7 +355,9 @@ final class TellKeyboardDeviceTests: XCTestCase {
 
     private func open(_ arguments: [String] = [], set settings: [String: String] = [:]) {
         host.terminate()
-        host.launchArguments = ["--qa-note"] + arguments + settings.flatMap { ["--qa-set", "\($0.key)=\($0.value)"] }
+        // Test 45 left the old switch on for the music test.
+        let options = [Self.preview: "false", Self.typesLive: "false"].merging(settings) { _, choice in choice }
+        host.launchArguments = ["--qa-note"] + arguments + options.flatMap { ["--qa-set", "\($0.key)=\($0.value)"] }
         host.launch()
         note.qaWait(10, "The note")
         switchToTell()
@@ -350,7 +376,7 @@ final class TellKeyboardDeviceTests: XCTestCase {
     }
 
     private func dictate(at level: Int) throws {
-        open(["--qa-hold", "--qa-audio-level", "\(level)"], set: [Self.full: "true", Self.typesLive: "false"])
+        open(["--qa-hold", "--qa-audio-level", "\(level)"], set: [Self.full: "true"])
         try begin()
         pause(7)
         done.qaWait(3, "Fertig").tap()
@@ -369,6 +395,23 @@ final class TellKeyboardDeviceTests: XCTestCase {
     private func finished(within seconds: TimeInterval = 30) {
         let idle = XCTNSPredicateExpectation(predicate: NSPredicate { [self] _, _ in !done.exists && start.exists && !text.isEmpty }, object: nil)
         XCTAssertEqual(XCTWaiter.wait(for: [idle], timeout: seconds), .completed, "The text goes in: «\(text)»")
+    }
+
+    /// Whether the keyboard really records, from its own log since the note opened.
+    private func captureStarts(within seconds: TimeInterval) -> Bool {
+        let started = NSPredicate { [self] _, _ in
+            let events = audioEvents
+            return events.contains("web capture started in") || events.contains("warm start: recorder running")
+        }
+        return XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: started, object: nil)], timeout: seconds) == .completed
+    }
+
+    /// The exact sentence, and still only once a moment later. Not by Fertig: the bar keeps it in the tree.
+    private func insertedOnce(_ name: String = "") {
+        let some = XCTNSPredicateExpectation(predicate: NSPredicate { [self] _, _ in !text.isEmpty }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [some], timeout: 30), .completed, "\(name) The text goes in. \(audioEvents)")
+        pause(3)
+        XCTAssertEqual(words(text), words(Self.sentence), name)
     }
 
     /// "neun", "9" and "9 Uhr" are the same words said.

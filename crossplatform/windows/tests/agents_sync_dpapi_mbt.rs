@@ -31,10 +31,13 @@
 //!
 //! `e2e_fixture_server` (ignoriert) startet denselben Aufbau für `tests/ui_agents_sync_e2e.mjs`.
 
+#[path = "support/fixture_end.rs"]
+mod fixture_end;
+
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io::{Read, Write},
+    io::{ErrorKind, Read, Write},
     net::TcpStream,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -190,7 +193,11 @@ impl Fixture {
     fn send(&self, method: &str, path: &str, headers: &str, body: Option<&Value>) -> (u16, Value) {
         let body = body.map(Value::to_string).unwrap_or_default();
         let mut s = TcpStream::connect(&self.addr).unwrap();
-        write!(s, "{method} {path} HTTP/1.1\r\nHost: {}\r\n{headers}Content-Length: {}\r\n\r\n{body}", self.addr, body.len()).unwrap();
+        let request = format!("{method} {path} HTTP/1.1\r\nHost: {}\r\n{headers}Content-Length: {}\r\n\r\n{body}", self.addr, body.len());
+        // Lehnt der Server früh ab und schließt, bricht das Schreiben ab. Seine Antwort wird trotzdem gelesen und geprüft
+        if let Err(e) = s.write_all(request.as_bytes()) {
+            assert!(matches!(e.kind(), ErrorKind::BrokenPipe | ErrorKind::ConnectionReset), "{method} {path}: {e}");
+        }
         let mut raw = String::new();
         s.read_to_string(&mut raw).unwrap_or_else(|e| panic!("{method} {path}: {e}"));
         let code = raw.get(9..12).and_then(|c| c.parse().ok()).unwrap_or(0);
@@ -339,6 +346,35 @@ fn shown_pairing(f: &Fixture) -> Result<SyncPairing, String> {
     let (code, r) = f.owner("POST", "/api/sync/pairing", None);
     let pairing = r["pairingUri"].as_str().and_then(|u| SyncPairing::from_uri(u).ok());
     pairing.filter(|_| code == 200 && r["qrSvg"].as_str().is_some_and(|s| s.starts_with("<svg"))).ok_or_else(|| format!("Kopplung zeigen: {code} {r}"))
+}
+
+#[test]
+fn confirmed_reset_replaces_a_vault_with_a_permanently_unreadable_packet() {
+    let f = start();
+    assert_eq!(f.owner("POST", "/api/sync/create", None).0, 200);
+    let old = shown_pairing(&f).unwrap().key;
+    {
+        let mut relay = f.relay.0.lock().unwrap();
+        relay.seq += 1;
+        let seq = relay.seq;
+        relay.vaults.entry(old.vault_id()).or_default().push((seq, "00000000000000000000000000000001.tsb".into(), vec![0; 560]));
+    }
+    for _ in 0..2 {
+        assert_eq!(f.owner("POST", "/api/sync/now", None).1["quarantined"], 1);
+    }
+    let (code, error) = f.owner("POST", "/api/sync/rotate-key", Some(json!({"confirm": true})));
+    assert_eq!(code, 409);
+    assert!(error.to_string().contains("Sync-Tresor leeren"));
+    assert_eq!(f.owner("POST", "/api/sync/clear-vault", Some(json!({"confirm": true}))).0, 400);
+    assert!(f.relay.blobs(&old) > 0);
+    assert_eq!(f.owner("POST", "/api/sync/clear-vault", Some(json!({"confirm": CLEAR_CONFIRMATION}))).0, 200);
+    assert_eq!(f.relay.blobs(&old), 0);
+    assert!(!f.home.join("data/sync/pairing.json").exists());
+    assert_eq!(f.owner("POST", "/api/sync/create", None).0, 200);
+    let new = shown_pairing(&f).unwrap().key;
+    assert_ne!(old.vault_id(), new.vault_id());
+    assert!(f.relay.blobs(&new) > 0, "Das lokale Wörterbuch muss wieder hochgeladen werden");
+    assert_eq!(f.relay.blobs(&old), 0);
 }
 
 fn scope_subset(rng: &mut Rng) -> Vec<Scope> {
@@ -967,4 +1003,15 @@ fn e2e_fixture_server() {
     );
     std::io::stdout().flush().unwrap();
     let _ = std::io::stdin().read_to_end(&mut Vec::new());
+    fixture_end::clean_up_test(f._dir, "e2e_fixture_server");
+}
+
+/// Das Fixture-Ende darf den Prozess nur ersetzen, wenn darin sicher kein anderer Test läuft
+#[test]
+fn fixture_end_replaces_only_a_lone_fixture_process() {
+    let alone = |line: &str| fixture_end::runs_alone(line.split_whitespace().map(str::to_owned), "fx");
+    assert!(alone("--ignored --exact fx --nocapture") && alone("--quiet --ignored fx --exact --nocapture"));
+    for line in ["", "--ignored", "--include-ignored", "fx", "--ignored fx", "--exact fx other", "--exact --test-threads 1", "--ignored --exact --skip fx"] {
+        assert!(!alone(line), "{line:?}");
+    }
 }

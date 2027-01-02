@@ -9,11 +9,82 @@ final class TellKeyboardMissingTests: XCTestCase {
     private let settings = XCUIApplication(bundleIdentifier: "com.apple.Preferences")
     private var notice: XCUIElement { tell.buttons["keyboard-missing-open-settings"].firstMatch }
 
+    private var host: XCUIApplication?
+    private var addedKeyboard = false
+
     override func setUp() async throws {
         continueAfterFailure = false
         try XCTSkipIf(!QALab.isSimulator, "Switches a keyboard on and off")
         try QALab.requireTellInstalled()
         settings.terminate()  // each test starts on its first page
+    }
+
+    func testTypingWithTellWithoutFullAccess() {
+        let host = XCUIApplication()
+        self.host = host
+        tell.launchArguments = ["-onboarding.completed", "YES", "-tell.sync.relayEnabled", "NO", "-tell.sync.bonjourEnabled", "NO"]
+        tell.launch()
+        tell.buttons["Einstellungen"].firstMatch.qaWait(15, "Tell is ready")
+        tell.terminate()
+        settings.launch()
+        openKeyboards()
+        let keyboard = settings.switches["Tell"].firstMatch.qaWait(5, "Tell's switch")
+        if keyboard.value as? String == "0" {
+            addedKeyboard = true
+            turn(on: true)
+        }
+        let access = settings.switches.matching(NSPredicate(
+            format: "label CONTAINS[c] 'Zugriff' OR label CONTAINS[c] 'Full Access'"
+        )).firstMatch.qaWait(5, "Full Access switch")
+        XCTAssertEqual(access.value as? String, "0")
+        host.launchArguments = ["--qa-note", "--qa-keys-only"]
+        host.launch()
+        let field = host.textViews["qa-note"].firstMatch.qaWait(10, "The empty note")
+        let space = host.buttons["tell.row.space"].firstMatch
+        if !space.waitForExistence(timeout: 3) {
+            let switcher = host.buttons.matching(NSPredicate(
+                format: "label IN %@", ["Emoji-Symbole", "Emoji", "Nächste Tastatur", "Next keyboard", "Tastatur wechseln", "Switch Keyboard"]
+            )).firstMatch
+            switcher.qaWait(4, "System input switcher").press(forDuration: 1)
+            host.descendants(matching: .any).matching(NSPredicate(
+                format: "label == 'Tell' OR label BEGINSWITH 'Tell – ' OR label ENDSWITH ' – Tell'"
+            )).firstMatch.qaWait(4, "Tell in the system picker").tap()
+        }
+        space.qaWait(15, "Tell must own the keyboard")
+        XCTAssertTrue(field.qaText.isEmpty)
+        // After switching keyboards iOS 27 reports the extension's buttons in
+        // local coordinates. The bottom row ends just above the system microphone.
+        let screen = host.frame
+        let key = space.frame
+        let keyboardTop = host.otherElements["inputView"].firstMatch.frame.minY
+        let systemRow = host.buttons["dictation"].firstMatch.frame.minY
+        let offset = key.midY < keyboardTop ? systemRow - key.maxY : 0
+        func tap(_ x: CGFloat, _ y: CGFloat) {
+            let point = CGVector(dx: x / screen.width, dy: (offset + y) / screen.height)
+            host.coordinate(withNormalizedOffset: point).tap()
+        }
+        let top = key.midY - 3 * (key.height + 11)
+        let pitch = screen.width / 10
+        tap(4.5 * pitch, top)
+        tap(2.5 * pitch, top)
+        XCTAssertEqual(field.qaText.lowercased(), "te")
+        let completion = host.buttons.matching(NSPredicate(format: "label MATCHES[c] 'te[[:alpha:]]+'")).firstMatch
+        completion.qaWait(6, "Tell offers a completion")
+        let word = completion.label
+        tap(completion.frame.midX, completion.frame.midY)
+        XCTAssertEqual(field.qaText.trimmingCharacters(in: .whitespaces), word)
+        let inserted = field.qaText
+        let page = key.minX / 4
+        tap(page, key.midY)
+        tap(0.5 * pitch, top)
+        XCTAssertEqual(field.qaText, inserted + "1")
+        tap(page, key.midY)
+        tap(3 * page, key.midY)
+        let letters = host.buttons["tell.emoji.letters"].firstMatch.qaWait(6, "Emoji")
+        tap(letters.frame.midX, letters.frame.midY)
+        space.qaWait(5, "Back on letters")
+        tap(4.5 * pitch, top)
+        XCTAssertEqual(field.qaText, inserted + "1t")
     }
 
     func testKeyboardGoneIsNoticedAndLeadsToItsSwitch() {
@@ -53,12 +124,21 @@ final class TellKeyboardMissingTests: XCTestCase {
     }
 
     override func tearDown() async throws {
-        if QALab.isSimulator { fullAccess("gone") }
+        if let host {
+            host.terminate()
+            if addedKeyboard {
+                settings.activate()
+                let keyboard = settings.switches["Tell"].firstMatch.qaWait(5, "Tell's switch")
+                if keyboard.value as? String != "0" { turn(on: false) }
+            }
+        } else if QALab.isSimulator {
+            fullAccess("gone")
+        }
     }
 
     private func fullAccess(_ report: String) {
         let host = XCUIApplication(bundleIdentifier: QALab.hostBundleID)
-        host.launchArguments = ["--qa-note", "--qa-full-access", report]
+        host.launchArguments = ["--qa-note", "--qa-keys-only", "--qa-full-access", report]
         host.launch()
         host.textViews["qa-note"].firstMatch.qaWait(10, "The note")
         let state = host.descendants(matching: .any)["qa-keyboard"].firstMatch
@@ -79,10 +159,24 @@ final class TellKeyboardMissingTests: XCTestCase {
     private func openKeyboards() {
         let keyboards = row("Tastaturen", "Keyboards")
         if !keyboards.waitForExistence(timeout: 4) {
-            reach(row("Apps")).tap()
+            openApps()
+            // On first boot Settings can open an empty Apps list that never updates.
+            if !settings.cells.firstMatch.waitForExistence(timeout: 6) {
+                settings.terminate()
+                settings.launch()
+                openApps()
+                settings.cells.firstMatch.qaWait(10, "The system app list has loaded")
+            }
             reach(row("Tell")).tap()
         }
         keyboards.qaWait(5, "Keyboards on Tell's page").tap()
+    }
+
+    private func openApps() {
+        // Scroll past the floating search field even if Apps is already hittable.
+        settings.swipeUp(velocity: .fast)
+        reach(row("Apps")).tap()
+        settings.navigationBars["Apps"].qaWait(6, "Apps in Settings")
     }
 
     private func row(_ names: String...) -> XCUIElement {

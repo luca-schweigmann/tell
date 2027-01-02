@@ -63,7 +63,6 @@ extension FullKeyboardEngine {
         }
         tokenTaps.removeAll()
         finishedWord = nil
-        adaptiveLearning?.undone(original: correction.original)
         target.insertText(smartened(correction.original))
         for change in correction.changes {
             if change.isRetroactiveRevision {

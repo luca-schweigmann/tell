@@ -179,7 +179,7 @@ final class HexKeyControl: UIControl {
         // iOS already provides the glass underneath the extension. The key is
         // a single ink-bearing surface, with no second blur or nested material.
         let fill = palette.triggerFill
-        (isHighlighted ? palette.systemPressedFill : fill).setFill()
+        (isHighlighted ? palette.keyPressedFill : fill).setFill()
         UIBezierPath(roundedRect: pill, cornerRadius: height / 2).fill()
         let attributes: [NSAttributedString.Key: Any] = [
             .font: UIFont.systemFont(ofSize: 15, weight: .semibold),
@@ -206,7 +206,7 @@ final class HexKeyControl: UIControl {
     private func drawTranslationBadge(_ code: String, keycap cap: CGRect, mark: CGRect) {
         let attributes: [NSAttributedString.Key: Any] = [
             .font: UIFont.systemFont(ofSize: 8.5, weight: .bold),
-            .foregroundColor: (inStrip ? palette.isDark : palette.keysAreDark) ? UIColor.black : UIColor.white,
+            .foregroundColor: palette.isDark ? UIColor.black : UIColor.white,
         ]
         let size = (code as NSString).size(withAttributes: attributes)
         let height: CGFloat = 12
@@ -222,19 +222,6 @@ final class HexKeyControl: UIControl {
             withAttributes: attributes
         )
     }
-}
-
-/// Launch arguments for the snapshot stage's motion scenes (`ios/scripts/motion-capture.sh`):
-/// `--motion-slow 4` plays the strip at a quarter speed, `--motion-trace` writes per-frame
-/// samples, and `--reduce-motion` plays it as Reduce Motion would.
-enum MotionDebug {
-    nonisolated static let slow: Double = {
-        let args = ProcessInfo.processInfo.arguments
-        guard let i = args.firstIndex(of: "--motion-slow"), i + 1 < args.count else { return 1 }
-        return max(1, Double(args[i + 1]) ?? 1)
-    }()
-    nonisolated static let tracing = ProcessInfo.processInfo.arguments.contains("--motion-trace")
-    nonisolated static let reduceMotion = ProcessInfo.processInfo.arguments.contains("--reduce-motion")
 }
 
 /// The recording strip's one spring family (Kit's motion tokens, no bounce): the bar, its
@@ -257,13 +244,11 @@ enum StripMotion {
     @MainActor static var reduceMotionOverrideForTesting: Bool?
     @MainActor static var reduced: Bool {
         if let override = reduceMotionOverrideForTesting { return override }
-        return UIAccessibility.isReduceMotionEnabled || MotionDebug.reduceMotion
+        return UIAccessibility.isReduceMotionEnabled
     }
 
-    /// A no-bounce spring. Durations stretch with `--motion-slow` through the window's layer
-    /// speed; UIKit counts delays in real time, so those are stretched here. `fresh`: the values
-    /// were only just set (nothing on screen yet), so the spring starts from them, not from what
-    /// the layer last showed.
+    /// A no-bounce spring. `fresh`: the values were only just set (nothing on screen yet), so
+    /// the spring starts from them, not from what the layer last showed.
     @MainActor static func animate(
         _ duration: TimeInterval,
         delay: TimeInterval = 0,
@@ -272,7 +257,7 @@ enum StripMotion {
         completion: (@MainActor @Sendable (Bool) -> Void)? = nil
     ) {
         UIView.animate(
-            springDuration: duration, bounce: 0, initialSpringVelocity: 0, delay: delay * MotionDebug.slow,
+            springDuration: duration, bounce: 0, initialSpringVelocity: 0, delay: delay,
             options: fresh ? [.allowUserInteraction] : [.beginFromCurrentState, .allowUserInteraction],
             animations: changes, completion: completion
         )
@@ -325,7 +310,7 @@ final class HexKeyRecordingPanel: UIView {
     var elapsedFrame: CGRect { elapsed.frame }
 
     init(loudness: @escaping () -> Float) {
-        scope = TellVoiceWaveView(style: TellVoiceWaveStyle.resolved())
+        scope = TellVoiceWaveView()
         super.init(frame: .zero)
         scope.look = .ios
         scope.edgeFade = TellRecordingCapsule.edgeFade
@@ -462,7 +447,7 @@ final class HexKeyRecordingPanel: UIView {
         }
         UIView.animate(
             springDuration: StripMotion.settle, bounce: 0, initialSpringVelocity: 0,
-            delay: (toSpinner ? 0.06 : 0) * MotionDebug.slow,
+            delay: toSpinner ? 0.06 : 0,
             options: [.beginFromCurrentState, .allowUserInteraction], animations: changes
         ) { _ in
             if !toSpinner, !self.showsSpinner { self.doneSpinner.stopAnimating() }
@@ -526,30 +511,6 @@ final class HexKeyRecordingPanel: UIView {
 
     @objc private func done() { onDone?() }
     @objc private func cancel() { onCancel?() }
-
-    func debugMotionSample() -> [String: Double] {
-        func layer(_ view: UIView) -> CALayer { view.layer.presentation() ?? view.layer }
-        let pose = scope.debugPose
-        return [
-            "cancel": view(cancelButton),
-            "cancelX": layer(cancelButton).frame.midX,
-            "cancelScale": Double(layer(cancelButton).transform.m11),
-            "done": view(doneButton),
-            "doneScale": Double(layer(doneButton).transform.m11),
-            "spinner": doneSpinner.isAnimating ? view(doneSpinner) : 0,
-            "doneSymbol": showsSpinner ? 0 : 1,
-            "doneEnabled": doneButton.isEnabled ? 1 : 0,
-            "scopeOpacity": Double(pose.opacity),
-            "scopeLive": Double(pose.live),
-            "scopeCool": Double(pose.cool),
-            "scopeGrid": Double(pose.grid),
-            "scopeGlow": Double(pose.glow),
-        ]
-    }
-
-    private func view(_ v: UIView) -> Double {
-        v.isHidden ? 0 : Double((v.layer.presentation() ?? v.layer).opacity)
-    }
 }
 
 /// A keycap-styled button for the recording panel.
@@ -593,12 +554,12 @@ class PanelKeyButton: UIControl {
     override func draw(_ rect: CGRect) {
         guard let context = UIGraphicsGetCurrentContext() else { return }
         if let stageFill {
-            let pressed = isPrimary ? palette.primaryPressedFill : palette.systemPressedFill
+            let pressed = isPrimary ? palette.primaryPressedFill : palette.keyPressedFill
             (isHighlighted ? pressed : stageFill).setFill()
             UIBezierPath(roundedRect: bounds, cornerRadius: cornerRadius).fill()
         } else if isHighlighted {
             // A plain one (the emoji panel's ABC and delete) is on the glass, not a key.
-            context.fillKeycap(bounds, fill: isPlain ? palette.systemPressedFill : palette.keyPressedFill, radius: cornerRadius)
+            context.fillKeycap(bounds, fill: palette.keyPressedFill, radius: cornerRadius)
         } else if !isPlain {
             context.fillKeycap(bounds, fill: isPrimary ? palette.keyFill : palette.functionFill, radius: cornerRadius)
         }
@@ -1174,7 +1135,7 @@ final class HexStyleMenuView: UIView {
             let lit = isChosen || activeHover
             if lit {
                 // The menu is on the system look, so its pressed row is the system's grey.
-                let fill = activeHover ? palette.systemPressedFill : palette.selectFill
+                let fill = activeHover ? palette.keyPressedFill : palette.selectFill
                 fill.setFill()
                 UIBezierPath(roundedRect: bounds, cornerRadius: 8.5).fill()
             }

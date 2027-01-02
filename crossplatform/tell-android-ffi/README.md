@@ -21,6 +21,28 @@ Jeder String-Aufruf nimmt ein JSON-Objekt mit `op` an und liefert ein JSON-Objek
 Ungültige Aufrufe werfen `IllegalStateException` mit einem kurzen Code.
 Anfragen, Antworten, QR-Inhalt und Fehler des HTTPS-Clients gehören in kein Log.
 
+## Diktiersprachen und „Nicht verstanden“
+
+`{"op":"setLanguages","languages":"de,en"}` speichert die Sprachen, in denen
+diktiert wird. `auto` hebt die Auswahl auf, ein einzelnes `de` bleibt gültig.
+Unbekannte Sprachen melden `language` und ändern nichts. `dictation` liefert die
+Auswahl als `languages` und alles Wählbare als `languageOptions`. Fehlt der Wert
+in älteren Einstellungen, gilt `auto`. Nennt das aktive Profil über den Abgleich
+eine eigene Sprache, kommt sie zur Auswahl hinzu.
+
+Für jedes Diktat gelten die Regeln aus `asr-outcome-v1.json`. Eine Kopie liegt
+unter `tests/fixtures`. Ein Test vergleicht sie mit `contract/`.
+
+- Passt eine Schrift zu keiner gewählten Sprache, meldet `decode`
+  `notUnderstood`. Es entsteht kein Verlaufseintrag und kein Abgleich. Die
+  Aufnahme bleibt in `pending`. Ein neuer Versuch gilt mit der dann gewählten
+  Sprache. Eine Aufnahme aus Inkognito (`private-…`) verwirft der Kern.
+- Enthält eine Aufnahme ab 4 Sekunden weniger als 8 Zeichen je Sekunde, erkennt
+  der Kern sie an den Sprechpausen geteilt ein zweites Mal. Scheitert das oder
+  bringt es nicht mehr Text, bleibt der erste Text.
+
+Meetings laufen ohne diese Regeln.
+
 ## Ein Meeting aufnehmen
 
 1. Die App holt vor dem Start die Einwilligung ein. `consent` ist Pflicht und
@@ -39,7 +61,12 @@ Anfragen, Antworten, QR-Inhalt und Fehler des HTTPS-Clients gehören in kein Log
    kann sie fortsetzen, stoppen oder direkt transkribieren.
 5. Für `{"op":"meetingTranscribe","id":"m"}` muss das lokale Parakeet-Modell
    bereitliegen. Der Kern speichert nach jedem Abschnitt von bis zu 30 Sekunden
-   das Transkript und die nächste Sampleposition. Nach einem Fehler liefert
+   das Transkript und die nächste Sampleposition. Eine Pause beendet den
+   Abschnitt, sofern auf beiden Seiten mindestens 100 ms Audio bleiben (kürzere
+   Reste werden zusammengefasst). Leise Stille ohne Worte wird übersprungen;
+   laute Abschnitte ohne Text blockieren spätere Sprache nicht, bleiben im
+   Status `stopped` über `partial_text` sichtbar und werden beim nächsten
+   Versuch einzeln erneut erkannt. Nach einem Fehler liefert
    `meetingDetail` den gesicherten Stand. Ein erneuter Versuch überspringt
    fertige Abschnitte. Bei `complete` liefert er das gespeicherte Ergebnis.
 
@@ -87,7 +114,7 @@ solange weder ihr Abgleich noch der Webhook eingeschaltet ist.
 
 - `syncStatus` liefert `{"paired":false}` oder `paired`, `vault`, `relay`, die
   Schalter `dictations` und `profiles`, `paused` bei Inkognito, `waiting` als Zahl
-  wartender Diktate, `last` mit `at`, `uploaded` und `downloaded` oder `null` sowie
+  wartender Diktate, `last` mit `at`, `uploaded`, `downloaded` und `quarantined` oder `null` sowie
   `cleanup`, solange ein alter Tresor noch zu leeren ist.
 - `syncCreate` erstellt einen neuen Tresor. Optional wählt `relay` eine eigene
   HTTPS-Basisadresse. `syncQr` gibt den geheimen Kopplungslink als `{"uri":"…"}`
@@ -106,7 +133,9 @@ solange weder ihr Abgleich noch der Webhook eingeschaltet ist.
 HTTPS-Verbindungen, sonst kein Befehl. Die Host-App benötigt dafür
 `android.permission.INTERNET`. `{"op":"syncRun"}` gleicht die Bibliothek ab, dazu
 Profile und wartende Diktate, wenn ihr Schalter an ist. Die Antwort `{"uploaded":1,"downloaded":2}`
-zählt Pakete. Die App kann den Aufruf nach einem Netzfehler wiederholen.
+zählt Pakete. Bei unlesbaren Paketen gibt `quarantined` zusätzlich ihre Anzahl an.
+Tell merkt sich ihre Namen mit dem Cursor und versucht sie beim nächsten Abgleich erneut.
+Solange Pakete fehlen, bleibt der bisherige Schlüssel erhalten. Die App kann den Aufruf nach einem Netzfehler wiederholen.
 Bis zur Bestätigung bleiben Name und verschlüsselte Bytes eines unveränderten
 Pakets erhalten. Jede Übertragung prüft erneut die lokalen Freigaben. Bei
 stehender Verbindung liest der Kern Profil, Status und `.local`-Datei jedes
@@ -179,7 +208,7 @@ Inkognito hält Wartendes ohne Netzverkehr an. Alles andere verwirft es, auch
 
 - `request`, `path`, `pcm`, `session`, `meeting` und `busy` betreffen Eingabe,
   App-Verzeichnis oder Aufnahmezustand.
-- Bei `storage`, `model`, `asr` und `empty` den lokalen Stand erneut lesen.
+- Bei `storage`, `model`, `asr`, `empty` und `notUnderstood` den lokalen Stand erneut lesen.
   Vorhandene Aufnahmen bleiben verfügbar.
 - Bei `pairing`, `checksum`, `paired`, `unpaired` oder `keystore` den
   Kopplungsstatus prüfen. `replica`, `privacy`, `envelope`, `record` und

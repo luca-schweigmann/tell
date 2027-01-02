@@ -3,11 +3,13 @@ import TellCore
 import ApplicationServices
 
 /// Warum ein fertiges Diktat im Rettungs-Puffer liegt (Reliability P0 #5).
-enum RescueReason: String, Sendable, Equatable {
+enum RescueReason: String, Sendable, Equatable, CaseIterable {
     /// nach dem Loslassen in eine andere App gewechselt: nie am falschen Ziel einfügen
     case appSwitched
     /// Passwortfeld / Secure Input
     case secureField
+    case fieldUnreadable
+    case saveFailed
     case clipboardChanged
     /// Das Feld hat den Schreibversuch noch nicht bestätigt.
     case notDelivered
@@ -21,8 +23,13 @@ enum RescueReason: String, Sendable, Equatable {
 
     var mayAlreadyBeInserted: Bool { self == .sendUnconfirmed || self == .notDelivered }
     /// Tell hat noch nichts eingefügt, also auch noch nichts in die Zwischenablage gelegt.
-    var beforeAnyPaste: Bool { self == .appSwitched || self == .focusChanged || self == .modelWasLoading }
-    var copyOnly: Bool { mayAlreadyBeInserted || self == .privateCopyRequired }
+    var beforeAnyPaste: Bool {
+        switch self {
+        case .appSwitched, .focusChanged, .modelWasLoading, .fieldUnreadable, .saveFailed: true
+        default: false
+        }
+    }
+    var copyOnly: Bool { mayAlreadyBeInserted || self == .privateCopyRequired || self == .saveFailed }
     var actionTitle: String { copyOnly ? "Kopieren" : "Einfügen" }
     func message(privateUntil: String?) -> String {
         if let privateUntil {
@@ -31,13 +38,15 @@ enum RescueReason: String, Sendable, Equatable {
             return "\(prefix). Privat bis \(privateUntil)"
         }
         switch self {
+        case .fieldUnreadable: return "Feld nicht lesbar. Text im Menü."
+        case .saveFailed: return "Text nicht gespeichert. Jetzt kopieren."
         case .sendUnconfirmed: return "Nicht gesendet. Feld prüfen."
         case .notDelivered: return "Feld prüfen."
         case .privateCopyRequired: return "Nicht eingefügt. Privat gesichert."
         case .clipboardChanged: return "Nicht eingefügt. Diktat gesichert."
-        case .appSwitched: return "App gewechselt. Im Tell-Menü gesichert."
-        case .focusChanged: return "Feld gewechselt. Im Tell-Menü gesichert."
-        case .modelWasLoading: return "Diktat bereit. Im Tell-Menü gesichert."
+        case .appSwitched: return "App gewechselt. Diktat gesichert."
+        case .focusChanged: return "Feld gewechselt. Diktat gesichert."
+        case .modelWasLoading: return "Diktat bereit. Im Menü gesichert."
         case .secureField: return "Privates Diktat im Tell-Menü"
         }
     }
@@ -46,6 +55,8 @@ enum RescueReason: String, Sendable, Equatable {
     var detail: String {
         switch self {
         case .appSwitched: return "App gewechselt"
+        case .fieldUnreadable: return "Feld nicht lesbar"
+        case .saveFailed: return "Text nicht gespeichert"
         case .secureField: return "Passwortfeld"
         case .notDelivered: return "Einfügen unklar, bitte Feld prüfen"
         case .privateCopyRequired: return "Nur auf Wunsch für 30 Sekunden kopieren"
@@ -58,44 +69,140 @@ enum RescueReason: String, Sendable, Equatable {
 }
 
 /// Merkt sich nicht-private Aufnahmen, die diktiert wurden, während das Sprachmodell beim Start noch lud.
-/// Sobald das Modell bereit ist, holt `AppController` sie automatisch nach (ohne in ein fremdes Fenster einzufügen).
+/// Sobald das Modell bereit ist, holt `ModelCatchup` sie automatisch nach (ohne in ein fremdes Fenster einzufügen).
 struct PendingModelCatchup: Sendable {
     struct Item: Equatable, Sendable {
         var url: URL
         var app: String?
         var mode: String
         var queuedAt: Date
+        /// gescheiterte Erkennungen
+        var failures = 0
     }
 
     static let maxItems = 5
     static let maxAge: TimeInterval = 600
     private(set) var items: [Item] = []
+    /// Nicht nachgeholt (verdrängt, abgelaufen oder ohne Text). Die Aufnahme liegt weiter im Tell-Menü.
+    private(set) var missed: [Item] = []
 
     var isEmpty: Bool { items.isEmpty }
 
+    static func fileExists(_ url: URL) -> Bool { FileManager.default.fileExists(atPath: url.path) }
+    static func isDone(_ url: URL) -> Bool {
+        url.lastPathComponent.hasSuffix(".done.wav")
+            || fileExists(url.deletingPathExtension().appendingPathExtension("done.wav"))
+    }
+
     mutating func enqueue(url: URL, app: String?, mode: String, now: Date = Date()) {
         let key = url.standardizedFileURL
-        items.removeAll { $0.url.standardizedFileURL == key || now.timeIntervalSince($0.queuedAt) > Self.maxAge }
+        items.removeAll { $0.url.standardizedFileURL == key }
+        missed += items.filter { now.timeIntervalSince($0.queuedAt) > Self.maxAge }
+        items.removeAll { now.timeIntervalSince($0.queuedAt) > Self.maxAge }
         items.append(Item(url: key, app: app, mode: mode, queuedAt: now))
-        if items.count > Self.maxItems {
-            items.removeFirst(items.count - Self.maxItems)
-        }
+        dropOverflow()
     }
 
-    mutating func takeEligible(now: Date = Date(),
-                               exists: (URL) -> Bool = { FileManager.default.fileExists(atPath: $0.path) },
-                               isDone: (URL) -> Bool = {
-                                   $0.lastPathComponent.hasSuffix(".done.wav")
-                                       || FileManager.default.fileExists(atPath: $0.deletingPathExtension().appendingPathExtension("done.wav").path)
-                               }) -> [Item] {
-        let all = items
+    mutating func takeEligible(now: Date = Date(), exists: (URL) -> Bool = Self.fileExists,
+                               isDone: (URL) -> Bool = Self.isDone) -> [Item] {
+        let open = items.filter { exists($0.url) && !isDone($0.url) }
         items.removeAll()
-        return all.filter { item in
-            now.timeIntervalSince(item.queuedAt) <= Self.maxAge && exists(item.url) && !isDone(item.url)
-        }
+        missed += open.filter { now.timeIntervalSince($0.queuedAt) > Self.maxAge }
+        return open.filter { now.timeIntervalSince($0.queuedAt) <= Self.maxAge }
     }
 
-    mutating func clear() { items.removeAll() }
+    /// Entnommenes zurücklegen, vor inzwischen neu Eingereihtes. `queuedAt` bleibt, der Verfall läuft also weiter.
+    mutating func putBack(_ taken: [Item]) {
+        items = taken.filter { old in !items.contains { $0.url == old.url } } + items
+        dropOverflow()
+    }
+
+    mutating func miss(_ item: Item) { missed.append(item) }
+
+    /// Anzahl der nicht nachgeholten Aufnahmen, die noch offen im Menü liegen (von Hand Umgewandeltes zählt nicht)
+    mutating func takeMissed(exists: (URL) -> Bool = Self.fileExists, isDone: (URL) -> Bool = Self.isDone) -> Int {
+        defer { missed.removeAll() }
+        return Set(missed.map(\.url)).filter { exists($0) && !isDone($0) }.count
+    }
+
+    private mutating func dropOverflow() {
+        guard items.count > Self.maxItems else { return }
+        missed += items.prefix(items.count - Self.maxItems)
+        items.removeFirst(items.count - Self.maxItems)
+    }
+}
+
+/// Holt wartende Aufnahmen nach. Jede endet als Text oder zählt als nicht nachgeholt, keine fällt still weg.
+@MainActor
+final class ModelCatchup {
+    struct Text: Equatable, Sendable {
+        var raw: String
+        var text: String
+        var ms: Double
+    }
+
+    enum Attempt: Equatable, Sendable {
+        case text(Text)
+        /// Stille, nichts erkannt, nicht verstanden oder Datei unlesbar: ein neuer Versuch brächte dasselbe
+        case nothing
+        /// Erkennung abgebrochen: ein neuer Versuch lohnt sich
+        case failed
+    }
+
+    static let maxFailures = 2
+    private(set) var queue = PendingModelCatchup()
+
+    var isEmpty: Bool { queue.isEmpty }
+
+    func enqueue(url: URL, app: String?, mode: String, now: Date = Date()) {
+        queue.enqueue(url: url, app: app, mode: mode, now: now)
+    }
+
+    /// Rückgabe: Anzahl der Aufnahmen, die nicht nachgeholt wurden.
+    func drain(isReady: @MainActor () -> Bool, isPrivate: @MainActor () -> Bool,
+               allows: @MainActor (PendingModelCatchup.Item) -> Bool,
+               attempt: @MainActor (PendingModelCatchup.Item) async -> Attempt,
+               deliver: @MainActor (PendingModelCatchup.Item, Text) -> Void) async -> Int {
+        while isReady(), !isPrivate() {
+            let batch = queue.takeEligible()
+            guard !batch.isEmpty else { break }
+            items: for (index, item) in batch.enumerated() {
+                let rest = Array(batch[index...])
+                guard isReady(), !isPrivate() else { queue.putBack(rest); break items }
+                guard allows(item) else { queue.miss(item); continue }
+                let result = await attempt(item)
+                // Inkognito kam während der Erkennung: nichts speichern, später erneut
+                guard !isPrivate() else { queue.putBack(rest); break items }
+                guard allows(item) else { queue.miss(item); continue }
+                switch result {
+                case .text(let found): deliver(item, found)
+                case .nothing: queue.miss(item)
+                case .failed:
+                    guard isReady() else { queue.putBack(rest); break items }
+                    var again = item
+                    again.failures += 1
+                    if again.failures < Self.maxFailures { queue.putBack([again]) } else { queue.miss(again) }
+                }
+            }
+        }
+        return queue.takeMissed()
+    }
+
+    static func attempt(_ url: URL, terms: [String], aliases: [String: String], speechGate: Bool = SpeechGate.enabled,
+                        transcribe: @MainActor ([Float]) async throws -> LocalSTT.Output) async -> Attempt {
+        guard let pcm = try? WavReader.read16kMono(url.path), !pcm.isEmpty else { return .nothing }
+        if speechGate, SpeechGate.pre(pcm) != nil { return .nothing }
+        guard let output = try? await transcribe(LocalSTT.floats(pcm)) else { return .failed }
+        guard output.status != .notUnderstood else { return .nothing }
+        let raw = StreamCut.collapseRepetitionLoops(output.text).trimmingCharacters(in: .whitespacesAndNewlines)
+        let text = LocalPostprocess.process(raw, terms: terms, aliases: aliases).trimmingCharacters(in: .whitespacesAndNewlines)
+        return raw.isEmpty || text.isEmpty ? .nothing : .text(Text(raw: raw, text: text, ms: output.ms))
+    }
+
+    static func missedMessage(_ count: Int) -> String? {
+        guard count > 0 else { return nil }
+        return "\(count == 1 ? "Eine Aufnahme" : "\(count) Aufnahmen") nicht nachgeholt. Im Menü gesichert."
+    }
 }
 
 /// Das Kürzel folgt nur dem jüngsten Ergebnis. Ältere Unterbrechungen bleiben gezielt über das
@@ -348,70 +455,10 @@ struct VerifiedInsertion {
     let inserted: String
 }
 
-/// Ursprüngliches Ziel eines Voice-Edits: App/PID, Fokus-Element, Auswahlbereich und Ausgangstext werden vor dem
-/// Umschreiben gebunden und unmittelbar vor dem Ersetzen erneut geprüft. Bei jeder Abweichung wird nichts
-/// überschrieben; der Text landet im Rettungs-Puffer/Zwischenablage.
-struct VoiceEditTarget: @unchecked Sendable {
-    let app: String?
-    let pid: pid_t
-    let element: AXRef
-    let rangeLocation: Int
-    let rangeLength: Int
-    let selectedText: String
-    let valueBefore: String?
-
-    var range: NSRange { NSRange(location: rangeLocation, length: rangeLength) }
-
-    @MainActor static func capture(element: AXUIElement, app: String?, selectedText: String) -> VoiceEditTarget? {
-        guard !selectedText.isEmpty, !ContextCapture.isSecure(element), let front = FrontApp.current(),
-              app == nil || front.bundleID == app else { return nil }
-        var pid: pid_t = 0
-        guard AXUIElementGetPid(element, &pid) == .success, pid == front.pid,
-              !ContextCapture.secureNow(pid: pid, bundleID: front.bundleID) else { return nil }
-        let (value, range) = ContextCapture.cursorState(of: element)
-        guard let value, let range, range.location >= 0, range.length > 0,
-              range.location + range.length <= (value as NSString).length else { return nil }
-        let selection = NSRange(location: range.location, length: range.length)
-        guard (value as NSString).substring(with: selection) == selectedText else { return nil }
-        return VoiceEditTarget(app: front.bundleID ?? app, pid: pid, element: AXRef(element: element),
-                               rangeLocation: selection.location, rangeLength: selection.length,
-                               selectedText: selectedText, valueBefore: value)
-    }
-
-    /// Rein & testbar: App/PID, Feld, Auswahlbereich und unveränderter Ausgangstext müssen exakt übereinstimmen.
-    nonisolated static func verifies(app: String?, pid: pid_t, selectedText: String, rangeLocation: Int, rangeLength: Int,
-                                     valueBefore: String?, currentApp: String?, currentPID: pid_t?, sameField: Bool,
-                                     currentValue: String?, currentRangeLocation: Int?, currentRangeLength: Int?,
-                                     secure: Bool) -> Bool {
-        guard !secure, sameField, currentPID == pid, app == nil || currentApp == app,
-              currentRangeLocation == rangeLocation, currentRangeLength == rangeLength,
-              let currentValue, let valueBefore, currentValue == valueBefore else { return false }
-        let ns = currentValue as NSString
-        let len = (selectedText as NSString).length
-        guard len > 0, rangeLength == len, rangeLocation >= 0, rangeLocation <= ns.length,
-              rangeLocation + rangeLength <= ns.length else { return false }
-        return ns.substring(with: NSRange(location: rangeLocation, length: rangeLength)) == selectedText
-    }
-
-    /// Positive Prüfung am lebenden Feld. false = Ziel nicht mehr eindeutig -> nichts überschreiben.
-    @MainActor func verify() -> Bool {
-        guard let current = FrontApp.current(),
-              !ContextCapture.secureNow(pid: current.pid, bundleID: current.bundleID),
-              let el = ContextCapture.focusedElement(), !ContextCapture.isSecure(el) else { return false }
-        let sameField = CFEqual(el, element.element)
-        let (value, range) = ContextCapture.cursorState(of: el)
-        return Self.verifies(app: app, pid: pid, selectedText: selectedText, rangeLocation: rangeLocation, rangeLength: rangeLength,
-                             valueBefore: valueBefore, currentApp: current.bundleID, currentPID: current.pid,
-                             sameField: sameField, currentValue: value,
-                             currentRangeLocation: range.map { Int($0.location) },
-                             currentRangeLength: range.map { Int($0.length) }, secure: false)
-    }
-}
-
-/// Eben eingefügten Text gezielt ersetzen oder markieren, ohne die Zwischenablage zu brauchen: nur über einen
+/// Eben eingefügten Text gezielt ersetzen, ohne die Zwischenablage zu brauchen: nur über einen
 /// positiven Einfügebeleg (Prozess, Feld, Textbereich/Text). Blindes ⇧← gibt es nicht mehr; ohne Beleg bleibt der
 /// Text unangetastet und die App bietet sicheres Kopieren an.
-/// Für `Wörtlich` (Snippet), `Original` (Chamäleon) und die stehende Markierung nach dem Voice-Edit (D-007).
+/// Für `Wörtlich` (Snippet) und `Original` (Chamäleon).
 @MainActor
 enum TextReplacer {
     /// Wo steht `inserted` direkt links vom Cursor? (UTF-16, rein, testbar). nil = Feld wurde inzwischen geändert.
@@ -448,25 +495,6 @@ enum TextReplacer {
         }
         if let result = await Paster.insertDirectAX(replacement, target: target.element, app: target.app) { return result == .pasted }
         return await paste(replacement) == .pasted
-    }
-
-    /// Rein: steht der Cursor (leere Auswahl) noch exakt am Ende des eingefügten Texts?
-    nonisolated static func cursorAtSelectionEnd(range: NSRange, cursorLocation: Int?, cursorLength: Int?) -> Bool {
-        guard cursorLength == 0, let cursorLocation else { return false }
-        return cursorLocation == range.location + range.length
-    }
-
-    /// Nach dem Voice-Edit: neuen Text markiert lassen, aber nur mit positivem Einfügebeleg, bestätigter Auswahl
-    /// und Cursor noch am Ende des eben eingefügten Texts (sonst hat der Nutzer/eine App weitergeschrieben).
-    @discardableResult
-    static func selectJustInserted(_ inserted: String, app: String?, proof: InsertionProof? = nil) -> Bool {
-        guard let front = FrontApp.current(), front.bundleID == app, !ModeTable.isTerminal(app),
-              !ContextCapture.secureNow(), let proof, proof.inserted == inserted,
-              let target = proof.verify() else { return false }
-        let (_, cursor) = ContextCapture.cursorState(of: target.element)
-        guard Self.cursorAtSelectionEnd(range: target.range, cursorLocation: cursor.map { Int($0.location) },
-                                        cursorLength: cursor.map { Int($0.length) }) else { return false }
-        return selectRange(CFRange(location: target.range.location, length: target.range.length), in: target.element)
     }
 
     private static func selectRange(_ range: CFRange, in element: AXUIElement) -> Bool {

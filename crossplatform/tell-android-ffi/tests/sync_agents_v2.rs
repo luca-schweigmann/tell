@@ -1469,6 +1469,36 @@ fn new_words_move_everything_and_empty_the_old_vaults() {
 }
 
 #[test]
+fn confirmed_reset_replaces_a_vault_with_a_permanently_unreadable_packet() {
+    let phone = Phone::paired();
+    let old = pairing(&phone.uri()).key;
+    phone
+        .local(json!({"op":"addWord","word":"Eisvogel"}), "")
+        .unwrap();
+    phone.world.put(&old, b"unreadable");
+    for _ in 0..2 {
+        assert_eq!(
+            phone.try_sync(json!({"op":"syncRotate"})),
+            Err("quarantined")
+        );
+        assert_eq!(pairing(&phone.uri()).key.vault_id(), old.vault_id());
+    }
+    assert_eq!(phone.sync(json!({"op":"syncErase"}))["paired"], true);
+    assert!(phone.world.open(&old).is_empty());
+    assert_eq!(phone.sync(json!({"op":"syncDisconnect"}))["paired"], false);
+    phone.sync(json!({"op":"syncCreate"}));
+    let new = pairing(&phone.uri()).key;
+    assert_ne!(new.vault_id(), old.vault_id());
+    phone.sync(json!({"op":"syncRun"}));
+    assert_eq!(
+        phone.local(json!({"op":"library"}), "").unwrap()["words"],
+        json!(["Eisvogel"])
+    );
+    assert!(!phone.world.open(&new).is_empty());
+    assert!(phone.world.open(&old).is_empty());
+}
+
+#[test]
 fn erasing_stops_the_uploads_first_and_can_be_repeated() {
     let phone = Phone::paired();
     phone.share(true);
@@ -1568,4 +1598,56 @@ fn unreadable_outbox_fails_revocation_and_never_revives_stale_deliveries_on_both
     fs::write(&outbox, &saved2).unwrap();
     assert_eq!(phone.deliver()["sent"], 0);
     assert!(phone.world.posts.borrow().is_empty());
+}
+
+/// Offline from the first try to the reconnect, with a dictation that first was not understood.
+#[test]
+fn a_dictation_understood_only_later_arrives_exactly_once_after_the_reconnect() {
+    let phone = Phone::paired();
+    phone.share(true);
+    phone.agent(true, false);
+    phone
+        .local(json!({"op":"setLanguages","languages":"de"}), "")
+        .unwrap();
+    let id = phone.local(json!({"op":"begin"}), "").unwrap()["id"].clone();
+    let name = id.as_str().unwrap();
+    phone.tell.borrow_mut().append(name, &[2500; 8000]).unwrap();
+    phone
+        .local(json!({"op":"seal","id":id,"interrupted":false}), "")
+        .unwrap();
+    let decode = json!({"op":"decode","id":id,"clean":true});
+    let quiet = phone.world.traffic();
+    for _ in 0..3 {
+        let reply = phone.local(decode.clone(), "Привет.");
+        assert_eq!(reply, Err("notUnderstood"));
+        assert_eq!(phone.deliver(), json!({"sent":0,"next":null}));
+    }
+    assert!(phone.queue().is_empty());
+    assert_eq!(phone.world.traffic(), quiet, "nothing about it left the phone");
+
+    phone
+        .local(json!({"op":"setLanguages","languages":"de,ru"}), "")
+        .unwrap();
+    phone.local(decode.clone(), "Привет.").unwrap();
+    assert_eq!(phone.local(decode, "Привет."), Err("session"));
+    assert_eq!(phone.queue().len(), 2, "one for the vault, one for the agent");
+    *phone.world.broken.borrow_mut() = Some("PUT".into());
+    for _ in 0..3 {
+        phone.world.answers.borrow_mut().push_back(Err("network"));
+        let reply = phone.deliver();
+        assert_eq!(reply["sent"], 0);
+        assert!(reply["next"].as_f64().unwrap() > 0.0, "it tries again by itself");
+        assert_eq!(phone.queue().len(), 2);
+        phone.hurry();
+    }
+    *phone.world.broken.borrow_mut() = None;
+    assert_eq!(phone.deliver(), json!({"sent":2,"next":null}));
+    assert_eq!(phone.deliver(), json!({"sent":0,"next":null}));
+    let arrived = phone.shared_dictations();
+    assert_eq!(arrived.len(), 1);
+    assert_eq!(arrived[0]["text"], "Привет.");
+    let posts = phone.world.posts.borrow();
+    let ids: Vec<_> = posts.iter().map(|p| p.json()["id"].clone()).collect();
+    assert_eq!(ids.len(), 4, "three failures and one success");
+    assert!(ids.iter().all(|id| *id == ids[0]), "the same event every time");
 }

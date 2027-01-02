@@ -5,13 +5,17 @@ use crate::clip_share::{HttpTransport, ShareError, WorkerConfig};
 use crate::clips::{Clip, ClipKind, ClipPrivacy, ClipStore, PartialVideo, StudioStyle};
 use crate::server::{Extension, RpcError, RpcResult};
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
-
-type ActiveSlot = Arc<Mutex<Option<Box<dyn ActiveVideoClip>>>>;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use super::epoch_sec;
+
+/// Sperre auch nach einer Panik weiter benutzen: sonst wären alle Videos bis zum Neustart unerreichbar
+fn lock<T: ?Sized>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 /// Optionen einer Videoaufnahme (aus `POST /api/clips/record/start`)
 #[derive(Debug, Clone, PartialEq)]
@@ -45,6 +49,42 @@ pub trait ActiveVideoClip: Send {
     fn cancel(self: Box<Self>);
 }
 
+/// Aufnahmen, die noch niemand löschen oder als unterbrochen anbieten darf. Eine Sperre für beide Felder: Beim Stopp wechselt
+/// die Aufnahme ohne Lücke von `active` nach `finalizing`.
+#[derive(Default)]
+struct Recordings {
+    active: Option<Box<dyn ActiveVideoClip>>,
+    /// Gestoppt, aber noch nicht fertig zusammengefügt, transkribiert und gesichert
+    finalizing: HashSet<String>,
+}
+
+impl Recordings {
+    fn busy(&self, id: &str) -> bool {
+        self.finalizing.contains(id) || self.active.as_ref().is_some_and(|r| r.id() == id)
+    }
+}
+
+/// Hält die Aufnahme in `finalizing`, auch wenn der Abschluss scheitert oder mit einer Panik endet
+struct Finalizing {
+    recordings: Arc<Mutex<Recordings>>,
+    id: String,
+}
+
+impl Drop for Finalizing {
+    fn drop(&mut self) {
+        lock(&self.recordings).finalizing.remove(&self.id);
+    }
+}
+
+/// Laufende Aufnahme zum Stoppen oder Abbrechen herausnehmen. Der Wächter muss bis zum Ende davon leben.
+fn take_active(recordings: &Arc<Mutex<Recordings>>) -> Option<(Box<dyn ActiveVideoClip>, Finalizing)> {
+    let mut all = lock(recordings);
+    let rec = all.active.take()?;
+    let id = rec.id().to_string();
+    all.finalizing.insert(id.clone());
+    Some((rec, Finalizing { recordings: recordings.clone(), id }))
+}
+
 /// Ziel eines Fotos, einmal festgelegt: genau dieses Ziel wird geprüft und aufgenommen
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShotTarget {
@@ -63,7 +103,7 @@ pub trait ClipRuntime: Send + Sync {
     /// Ziel für `POST /api/clips/capture` festlegen (`window` braucht die Plattform, `region` lässt aufziehen)
     fn shot_target(&self, mode: &str) -> Result<ShotTarget, String> {
         match mode {
-            "region" => self.pick_region().map(|(x, y, w, h)| ShotTarget::Region(x, y, w, h)).ok_or_else(|| "Kein Bereich gewählt.".into()),
+            "region" => self.choose_region().map(|(x, y, w, h)| ShotTarget::Region(x, y, w, h)),
             "window" => Err("Fensterfotos sind auf diesem System nicht verfügbar.".into()),
             _ => Ok(ShotTarget::Screen),
         }
@@ -91,6 +131,10 @@ pub trait ClipRuntime: Send + Sync {
     fn pick_region(&self) -> Option<(i32, i32, i32, i32)> {
         None
     }
+    /// Wie [`pick_region`](Self::pick_region), aber mit Grund: fehlt das Werkzeug, soll das nicht „nicht gewählt“ heißen.
+    fn choose_region(&self) -> Result<(i32, i32, i32, i32), String> {
+        self.pick_region().ok_or_else(|| "Kein Bereich gewählt.".into())
+    }
     /// Video nach `dst` schreiben; mit `trim` nur den Abschnitt (Sekunden). Ohne Zuschnitt reicht eine Kopie.
     fn export_video(&self, src: &Path, dst: &Path, trim: Option<(f64, f64)>) -> Result<(), String> {
         match trim {
@@ -113,7 +157,7 @@ struct VideoControl {
     home: PathBuf,
     store: ClipStore,
     runtime: Arc<dyn ClipRuntime>,
-    active: ActiveSlot,
+    recordings: Arc<Mutex<Recordings>>,
 }
 
 static VIDEO: Mutex<Option<VideoControl>> = Mutex::new(None);
@@ -121,14 +165,13 @@ static VIDEO: Mutex<Option<VideoControl>> = Mutex::new(None);
 /// Video-Taste/Deep-Link: läuft eine Aufnahme, wird sie beendet und gesichert, sonst startet eine neue
 /// (Art aus den App-Shot-Einstellungen, Mikrofon an, Kamera aus).
 pub fn toggle_video() -> Result<VideoToggle, String> {
-    let control = VIDEO.lock().unwrap().clone().ok_or("Tell ist noch nicht bereit.")?;
+    let control = lock(&VIDEO).clone().ok_or("Tell ist noch nicht bereit.")?;
     control.toggle()
 }
 
 impl VideoControl {
     fn toggle(&self) -> Result<VideoToggle, String> {
-        let running = self.active.lock().unwrap().take();
-        if let Some(rec) = running {
+        if let Some((rec, _finalizing)) = take_active(&self.recordings) {
             let (clip, warning) = rec
                 .stop()
                 .map_err(|e| format!("{e} Die Aufnahme bleibt gesichert und wird beim nächsten Start wiederhergestellt."))?;
@@ -139,7 +182,7 @@ impl VideoControl {
             mode,
             region: None,
             title: String::new(),
-            privacy: ClipPrivacy::Standard,
+            privacy: default_privacy(&self.home),
             studio_style: StudioStyle::Obsidian,
             camera: false,
             mic: true,
@@ -150,18 +193,18 @@ impl VideoControl {
     /// Aufnahme starten. Ein Bereich wird vorher (ohne Sperre) gewählt; Abbruch dort ⇒ 409, nichts angelegt.
     fn start(&self, mut request: VideoRecordRequest) -> Result<Value, RpcError> {
         let busy = || RpcError(409, "Es läuft schon eine Aufnahme.".into());
-        if self.active.lock().unwrap().is_some() {
+        if lock(&self.recordings).active.is_some() {
             return Err(busy());
         }
         if request.mode == "region" && request.region.is_none() {
             request.region = Some(
                 self.runtime
-                    .pick_region()
-                    .ok_or_else(|| RpcError(409, "Kein Bereich gewählt. Nichts aufgenommen.".into()))?,
+                    .choose_region()
+                    .map_err(|e| RpcError(409, format!("{e} Nichts aufgenommen.")))?,
             );
         }
-        let mut active = self.active.lock().unwrap();
-        if active.is_some() {
+        let mut recordings = lock(&self.recordings);
+        if recordings.active.is_some() {
             return Err(busy());
         }
         let (privacy, studio_style) = (request.privacy, request.studio_style);
@@ -178,9 +221,15 @@ impl VideoControl {
             }
         };
         let json = ClipsExtension::recording_json(rec.as_ref());
-        *active = Some(rec);
+        recordings.active = Some(rec);
         Ok(json)
     }
+}
+
+/// Speicherort neuer Videos aus den Einstellungen (`videoPrivacy`): gilt für Knopf, Video-Taste und `tell://video`
+pub fn default_privacy(home: &Path) -> ClipPrivacy {
+    let shell: Value = fs::read(crate::theme::shell_path(home)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null);
+    if shell["videoPrivacy"] == "local" { ClipPrivacy::Local } else { ClipPrivacy::Standard }
 }
 
 fn region_from(v: &Value) -> Option<(i32, i32, i32, i32)> {
@@ -239,7 +288,7 @@ pub struct ClipsExtension {
     store: ClipStore,
     export_dir: PathBuf,
     runtime: Arc<dyn ClipRuntime>,
-    active: ActiveSlot,
+    recordings: Arc<Mutex<Recordings>>,
     shares: Arc<Mutex<std::collections::HashMap<String, ShareJob>>>,
     lang: String,
 }
@@ -259,25 +308,33 @@ fn share_status(e: &ShareError) -> u16 {
     }
 }
 
+fn busy_recording() -> RpcError {
+    RpcError(409, "Diese Aufnahme läuft noch oder wird gerade gesichert.".into())
+}
+
 fn share_error(e: ShareError) -> RpcError {
     RpcError(share_status(&e), e.to_string())
 }
 
 impl ClipsExtension {
     pub fn new(home: &Path, runtime: Arc<dyn ClipRuntime>) -> Self {
-        let store = ClipStore::new(home);
         // Liegengebliebene Aufnahmen (Absturz) werden beim Start zu Clips; ohne gültiges Video bleibt das Audio liegen.
-        let _ = store.recover_partials();
+        let _ = ClipStore::new(home).recover_partials();
+        Self::without_recovery(home, runtime)
+    }
+
+    /// Für Plattformen mit mehreren Tell-Prozessen je Datenordner: Sie retten selbst, unter ihrer Aufnahme-Sperre.
+    pub fn without_recovery(home: &Path, runtime: Arc<dyn ClipRuntime>) -> Self {
         let ext = Self {
             home: home.to_path_buf(),
-            store,
+            store: ClipStore::new(home),
             export_dir: export_dir(home),
             runtime,
-            active: Arc::default(),
+            recordings: Arc::default(),
             shares: Arc::default(),
             lang: "de".into(),
         };
-        *VIDEO.lock().unwrap() = Some(ext.control());
+        *lock(&VIDEO) = Some(ext.control());
         ext
     }
 
@@ -286,7 +343,7 @@ impl ClipsExtension {
             home: self.home.clone(),
             store: self.store.clone(),
             runtime: self.runtime.clone(),
-            active: self.active.clone(),
+            recordings: self.recordings.clone(),
         }
     }
 
@@ -383,7 +440,7 @@ impl ClipsExtension {
     }
 
     fn share_job(&self, id: &str) -> Option<ShareJob> {
-        self.shares.lock().unwrap().get(id).cloned()
+        lock(&self.shares).get(id).cloned()
     }
 
     fn clip_json(&self, c: &Clip) -> Value {
@@ -459,7 +516,7 @@ impl ClipsExtension {
             return Err(RpcError::bad("Ungültiger Modus"));
         }
         let privacy = match body["privacy"].as_str() {
-            None => ClipPrivacy::Standard,
+            None => default_privacy(&self.home),
             Some(p) => ClipPrivacy::parse(p).ok_or_else(|| RpcError::bad("Ungültiges Profil"))?,
         };
         let studio_style = match body["studioStyle"].as_str() {
@@ -488,7 +545,7 @@ impl ClipsExtension {
             .share_transport()
             .ok_or_else(|| RpcError(503, "Teilen ist auf diesem System nicht verfügbar.".into()))?;
         {
-            let mut shares = self.shares.lock().unwrap();
+            let mut shares = lock(&self.shares);
             if shares.get(id) == Some(&ShareJob::Uploading) {
                 return Err(RpcError(409, "Das Video wird schon geteilt.".into()));
             }
@@ -498,9 +555,13 @@ impl ClipsExtension {
         let (store, shares, id_owned, lang) = (self.store.clone(), self.shares.clone(), id.to_string(), self.lang.clone());
         let spawned = std::thread::Builder::new().name("tell-clip-share".into()).spawn(move || {
             let result = crate::clip_share::upload_clip(&store, &id_owned, Some(&config), transport.as_ref(), &lang);
-            let mut shares = shares.lock().unwrap();
+            let mut shares = lock(&shares);
             match result {
                 Ok(_) => {
+                    shares.remove(&id_owned);
+                }
+                // Inzwischen nur noch lokal: der Abbruch ist gewollt, kein Fehler
+                Err(_) if crate::clip_share::privacy_gate(&store, &id_owned).is_err() => {
                     shares.remove(&id_owned);
                 }
                 Err(e) => {
@@ -510,7 +571,7 @@ impl ClipsExtension {
             }
         });
         if let Err(e) = spawned {
-            self.shares.lock().unwrap().remove(id);
+            lock(&self.shares).remove(id);
             return Err(RpcError::failed(e.to_string()));
         }
         Ok(json!({ "ok": true, "state": "uploading" }))
@@ -535,7 +596,7 @@ impl Extension for ClipsExtension {
         match (method, path) {
             ("GET", "/api/clips") => {
                 // Aufträge vor den Clips lesen, siehe `get_with_job`
-                let jobs = self.shares.lock().unwrap().clone();
+                let jobs = lock(&self.shares).clone();
                 let items: Vec<Value> = self
                     .store
                     .list()
@@ -544,13 +605,14 @@ impl Extension for ClipsExtension {
                     .map(|c| self.clip_json_with(c, jobs.get(&c.id).cloned()))
                     .collect();
                 // Liegengebliebene Aufnahmen (Absturz, Encoder-Fehler): Audio ist gesichert, die UI kann sie anbieten
-                let active = self.active.lock().unwrap().as_ref().map(|r| r.id().to_string());
+                // Sperre beim Lesen halten: Sonst endete ein Abschluss zwischen Liste und Filter und stünde als unterbrochen da
+                let recordings = lock(&self.recordings);
                 let recoverable: Vec<Value> = self
                     .store
                     .list_partials()
                     .unwrap_or_default()
                     .into_iter()
-                    .filter(|(c, _)| Some(&c.id) != active.as_ref())
+                    .filter(|(c, _)| !recordings.busy(&c.id))
                     .map(|(c, sec)| json!({ "id": c.id, "title": c.display_title(), "timestamp": c.created, "audioSec": sec }))
                     .collect();
                 Ok(json!({ "ok": true, "items": items, "recoverable": recoverable }))
@@ -576,31 +638,23 @@ impl Extension for ClipsExtension {
             }
             ("POST", "/api/clips/record/start") => self.start_recording(body),
             ("GET", "/api/clips/record/status") => {
-                let active = self.active.lock().unwrap();
+                let recordings = lock(&self.recordings);
                 Ok(json!({
                     "ok": true,
-                    "recording": active.as_deref().map(Self::recording_json),
+                    "recording": recordings.active.as_deref().map(Self::recording_json),
                 }))
             }
             ("POST", "/api/clips/record/stop") => {
-                let rec = self
-                    .active
-                    .lock()
-                    .unwrap()
-                    .take()
-                    .ok_or_else(|| RpcError(409, "Keine Aufnahme aktiv.".into()))?;
+                let (rec, _finalizing) =
+                    take_active(&self.recordings).ok_or_else(|| RpcError(409, "Keine Aufnahme aktiv.".into()))?;
                 let (clip, warning) = rec.stop().map_err(|e| {
                     RpcError::failed(format!("{e} Die Aufnahme bleibt gesichert und wird beim nächsten Start wiederhergestellt."))
                 })?;
                 Ok(json!({ "ok": true, "item": self.clip_json(&clip), "warning": warning }))
             }
             ("POST", "/api/clips/record/cancel") => {
-                let rec = self
-                    .active
-                    .lock()
-                    .unwrap()
-                    .take()
-                    .ok_or_else(|| RpcError(409, "Keine Aufnahme aktiv.".into()))?;
+                let (rec, _finalizing) =
+                    take_active(&self.recordings).ok_or_else(|| RpcError(409, "Keine Aufnahme aktiv.".into()))?;
                 rec.cancel();
                 Ok(json!({ "ok": true }))
             }
@@ -680,7 +734,7 @@ impl Extension for ClipsExtension {
                     }
                     ("DELETE", "share") => {
                         let clip = self.revoke_share(id)?;
-                        self.shares.lock().unwrap().remove(id);
+                        lock(&self.shares).remove(id);
                         Ok(json!({ "ok": true, "item": self.clip_json(&clip) }))
                     }
                     ("POST", "privacy") => {
@@ -694,6 +748,13 @@ impl Extension for ClipsExtension {
                             .store
                             .set_privacy(id, privacy)
                             .map_err(|e| RpcError::failed(e.to_string()))?;
+                        // Ein alter Fehlschlag sagt bei einem lokalen Video nichts mehr.
+                        if privacy.is_offline() {
+                            let mut shares = lock(&self.shares);
+                            if matches!(shares.get(id), Some(ShareJob::Failed(..))) {
+                                shares.remove(id);
+                            }
+                        }
                         let mut warning = None;
                         if privacy.is_offline() && clip.share_id.is_some() {
                             match self.revoke_share(id) {
@@ -703,9 +764,23 @@ impl Extension for ClipsExtension {
                         }
                         Ok(json!({ "ok": true, "item": self.clip_json(&clip), "warning": warning }))
                     }
+                    ("DELETE", "partial") => {
+                        // Sperre bis nach dem Löschen halten: Sonst begänne dazwischen ein Abschluss
+                        let recordings = lock(&self.recordings);
+                        if recordings.busy(id) {
+                            return Err(busy_recording());
+                        }
+                        let partial = self
+                            .store
+                            .partial(id)
+                            .map_err(|e| RpcError::bad(e.to_string()))?
+                            .ok_or_else(|| RpcError(409, "Diese Aufnahme ist schon gesichert oder verworfen.".into()))?;
+                        self.store.discard_partial(&partial).map_err(|e| RpcError::failed(e.to_string()))?;
+                        Ok(json!({ "ok": true }))
+                    }
                     ("DELETE", "") => {
-                        if self.active.lock().unwrap().as_ref().is_some_and(|r| r.id() == id) {
-                            return Err(RpcError(409, "Aufnahme läuft noch. Erst stoppen oder abbrechen.".into()));
+                        if lock(&self.recordings).busy(id) {
+                            return Err(busy_recording());
                         }
                         let clip = match self.store.get(id) {
                             Ok(c) => Some(c),
@@ -727,7 +802,7 @@ impl Extension for ClipsExtension {
                         if !existed {
                             return Err(RpcError(404, "Video nicht gefunden.".into()));
                         }
-                        self.shares.lock().unwrap().remove(id);
+                        lock(&self.shares).remove(id);
                         Ok(json!({ "ok": true }))
                     }
                     _ => Err(RpcError(404, "Diese Anfrage kennt Tell nicht.".into())),
@@ -948,6 +1023,32 @@ mod tests {
         assert_eq!(crate::appshot::Settings::load(tmp.path()).video_key, "ctrl+shift+f9");
         assert_eq!(ext.handle("POST", "/api/clips/settings", &json!({"videoKey": "ctrl"})).unwrap_err().0, 400);
         assert_eq!(ext.handle("POST", "/api/clips/settings", &json!({"videoMode": "kamera"})).unwrap_err().0, 400);
+    }
+
+    #[test]
+    fn new_videos_take_the_default_privacy_from_the_settings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fake = Arc::new(Fake::default());
+        let ext = ClipsExtension::new(tmp.path(), fake.clone());
+        let last = || fake.requests.lock().unwrap().last().unwrap().privacy;
+        let shell = crate::theme::shell_path(tmp.path());
+        fs::create_dir_all(shell.parent().unwrap()).unwrap();
+        for (raw, want) in [(None, ClipPrivacy::Standard), (Some("local"), ClipPrivacy::Local), (Some("standard"), ClipPrivacy::Standard)] {
+            if let Some(v) = raw {
+                fs::write(&shell, json!({"videoPrivacy": v}).to_string()).unwrap();
+            }
+            // Knopf ohne eigene Angabe
+            ext.handle("POST", "/api/clips/record/start", &json!({})).unwrap();
+            assert_eq!(last(), want, "Knopf {raw:?}");
+            ext.handle("POST", "/api/clips/record/cancel", &Value::Null).unwrap();
+            // Video-Taste und tell://video
+            assert_eq!(ext.control().toggle(), Ok(VideoToggle::Started));
+            assert_eq!(last(), want, "Taste {raw:?}");
+            ext.handle("POST", "/api/clips/record/cancel", &Value::Null).unwrap();
+        }
+        // Was im Dialog gewählt ist, geht vor
+        ext.handle("POST", "/api/clips/record/start", &json!({"privacy": "confidential"})).unwrap();
+        assert_eq!(last(), ClipPrivacy::Confidential);
     }
 
     #[test]

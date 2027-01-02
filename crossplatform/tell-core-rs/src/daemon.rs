@@ -17,7 +17,7 @@
 //! der Platte: Ton und Text bleiben im Arbeitsspeicher. Jede Aufnahme endet spätestens nach `MAX_RECORDING`.
 
 use crate::activation::{self, ActivationEngine, ActivationMode, CancelKind, Input};
-use crate::asr::{AsrEngine, AsrError, Continued, DecodeGate, Early, Gated, SharedEngine, Watchdog};
+use crate::asr::{AsrEngine, AsrError, AsrOutcome, AsrStatus, Continued, DecodeGate, Early, Gated, SharedEngine, Watchdog};
 use crate::config::{profiles, Config};
 use crate::escape::{Action, Escape, EscapeGuard};
 use crate::history::{self, Access};
@@ -525,7 +525,7 @@ impl Shared {
                "cancel_hint_seconds": s.recording.as_ref().and_then(|r| r.cancel_until)
                    .and_then(|until| until.checked_duration_since(Instant::now())).map(|t| t.as_secs_f64()),
                "level": s.level, "model": model, "model_error": error, "pid": std::process::id(), "version": env!("CARGO_PKG_VERSION"),
-               "model_loaded": loaded, "hotkey": hotkey})
+               "model_loaded": loaded, "hotkey": hotkey, "recovering": s.recovering})
     }
 
     /// Wartet, bis das Modell geladen ist
@@ -1238,10 +1238,14 @@ impl Shared {
                 return;
             }
         };
+        let mut second_run_hung = false;
         let result = self.engine().map(|engine| {
             // Zeitgrenze je Stück um die innere Engine; das Tor hält die ganze Erkennung (Vorrang vor der Vorab-Erkennung)
-            let asr = Continued::new(Arc::new(Watchdog::new(engine, self.patience)), early);
-            self.store.deliver(&recording, &Gated::new(&asr, &self.gate), &post, &injector)
+            let dog = Arc::new(Watchdog::new(engine, self.patience));
+            let asr = Continued::new(dog.clone(), early);
+            let delivered = self.store.deliver(&recording, &Gated::new(&asr, &self.gate), &post, &injector);
+            second_run_hung = dog.hung();
+            delivered
         });
         let (hung, stuck) = match &result {
             Ok(Err(e)) => (e.hung(), matches!(e, DeliverError::Stuck { .. })),
@@ -1277,6 +1281,10 @@ impl Shared {
                 (self.notify)("Nichts erkannt. Die Aufnahme ist gesichert.");
                 fail("nothing_recognized", "Nichts erkannt. Die Aufnahme ist gesichert.")
             }
+            Ok(Err(DeliverError::NotUnderstood { .. })) => {
+                (self.notify)("Nicht verstanden. Die Aufnahme ist gesichert.");
+                fail("not_understood", "Nicht verstanden. Die Aufnahme ist gesichert.")
+            }
             Ok(Err(_)) if hung => {
                 let message = if stuck { STUCK_MESSAGE } else { "Die Erkennung hing. Deine Aufnahme ist gesichert, Tell startet mit frischer Erkennung neu." };
                 (self.notify)(message);
@@ -1302,7 +1310,8 @@ impl Shared {
         if let (Some((id, text)), Some(hook), Retention::Normal) = (saved, self.on_dictation.get(), policy.retention) {
             hook(&id, &text);
         }
-        if hung {
+        // Hing nur der zweite Lauf (`with_pause_rerun`), ist der Text da, die Engine aber verbraucht
+        if hung || second_run_hung {
             self.give_up_hung_engine(stuck);
         }
         self.restart_if_idle();
@@ -1311,21 +1320,26 @@ impl Shared {
     /// Inkognito: erkennen und einfügen, ohne dass Ton, Text oder Meta-Daten je die Platte berühren. Antwort und ob die
     /// Erkennung hing. Lässt sich der Text nicht einfügen, bleibt er für `insert_last` im Arbeitsspeicher.
     fn deliver_from_memory(&self, pcm: &[i16], early: Option<Early>, post: &dyn Fn(&str) -> String, injector: &dyn TextInjector, held_back: bool, partial: bool) -> (Value, bool) {
+        let mut second_run_hung = false;
         let recognized = self.engine().and_then(|engine| {
-            let asr = Continued::new(Arc::new(Watchdog::new(engine, self.patience)), early);
+            let dog = Arc::new(Watchdog::new(engine, self.patience));
+            let asr = Continued::new(dog.clone(), early);
             let asr = Gated::new(&asr, &self.gate);
-            asr.transcribe_in_memory(pcm.len() as u64, RATE).unwrap_or_else(|| {
+            let raw = asr.transcribe_in_memory(pcm.len() as u64, RATE).unwrap_or_else(|| {
                 let samples: Vec<f32> = pcm.iter().map(|s| *s as f32 / 32_768.0).collect();
                 crate::asr::transcribe_long(&asr, &samples, RATE)
-            })
+            });
+            second_run_hung = dog.hung();
+            let raw = raw?;
+            Ok(AsrOutcome::judge(Ok(&raw), &asr.languages(), || false))
         });
-        let (code, message) = match recognized.map(|raw| post(raw.trim())) {
-            Ok(text) if !text.trim().is_empty() => {
+        let (code, message) = match recognized.map(|o| (o.status != AsrStatus::NotUnderstood).then(|| post(&o.text))) {
+            Ok(Some(text)) if !text.trim().is_empty() => {
                 let pasted = injector.insert(&text);
                 // eine Warnung des Einfügens gehört zu diesem Diktat, ihr Text spricht aber vom Verlauf
                 let _ = self.injector.take_warning();
                 let Err(source) = pasted else {
-                    return (json!({"ok": true, "text": text}), false);
+                    return (json!({"ok": true, "text": text}), second_run_hung);
                 };
                 let at_ms = self.card_name();
                 *self.unsaved.lock().unwrap() = Some(Unsaved { at_ms, text: text.clone() });
@@ -1334,14 +1348,15 @@ impl Shared {
                 (self.notify)(message);
                 let mut answer = fail("not_pasted", message);
                 answer["text"] = json!(text);
-                return (answer, false);
+                return (answer, second_run_hung);
             }
-            Ok(_) => ("nothing_recognized", "Nichts erkannt. Inkognito sichert keine Aufnahme."),
+            Ok(None) => ("not_understood", "Nicht verstanden. Inkognito sichert keine Aufnahme, bitte diktiere noch einmal."),
+            Ok(Some(_)) => ("nothing_recognized", "Nichts erkannt. Inkognito sichert keine Aufnahme."),
             Err(AsrError::Hung(_)) => ("hung", HUNG_INCOGNITO),
             Err(_) => ("transcribe_failed", "Das Diktat ist fehlgeschlagen. Inkognito sichert keine Aufnahme, bitte diktiere noch einmal."),
         };
         (self.notify)(message);
-        (fail(code, message), code == "hung")
+        (fail(code, message), code == "hung" || second_run_hung)
     }
 
     // MARK: Tasten
@@ -1663,7 +1678,8 @@ impl Daemon {
 
         let work = WorkQueue::new();
         // Rückstand von vor dem Start (Absturz, fehlendes Modell): nach dem Laden erkennen, nie einfügen
-        // Aufnahmen in Quarantäne (die Erkennung hing an ihnen) nie automatisch: jeder Neustart hinge sonst wieder
+        // Aufnahmen in Quarantäne (die Erkennung hing an ihnen) und nicht verstandene nie automatisch: jeder Neustart hinge
+        // sonst wieder oder hörte dasselbe noch einmal
         let backlog: Vec<String> = RecordingStore::new(services.recordings.clone())
             .recover()
             .unwrap_or_default()

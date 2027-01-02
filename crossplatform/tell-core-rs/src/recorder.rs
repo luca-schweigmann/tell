@@ -19,9 +19,11 @@
 //! lässt sie aus (sonst hinge jeder Neustart wieder an ihr), `tell recover --transcribe` versucht sie zuletzt. Lässt sich die
 //! Markierung nicht anlegen (Platte voll), wird die Aufnahme selbst zu `<id>.hang.wav` (Umbenennen braucht keinen Platz);
 //! scheitert auch das, meldet `DeliverError::Stuck` den Speicherfehler, statt sie beim nächsten Start wieder anzustoßen.
+//! Nicht verstanden (Schrift, die keine gewählte Sprache benutzt): `<id>.raw.txt` ohne `<id>.txt` neben der offenen WAV. Auch
+//! das automatische Nachholen lässt sie aus, sonst hörte jeder Neustart dasselbe noch einmal.
 //! Modellaufrufe und Einfügen laufen über die Traits `AsrEngine` und `TextInjector` (in Tests gemockt).
 
-use crate::asr::{AsrEngine, AsrError};
+use crate::asr::{AsrEngine, AsrError, AsrOutcome, AsrStatus};
 use crate::fsutil::{ensure_private_dir, set_mode, short_id, write_atomic};
 use crate::platform::{InjectError, TextInjector};
 use crate::wav;
@@ -257,11 +259,30 @@ impl SafeRecorder {
             return Ok(None);
         }
         // Auch wenn das Abschließen scheitert, erkennt recover den Abbruch am Dateinamen.
-        self.id += "-aborted";
-        let part = self.part.with_file_name(format!("{}.wav.part", self.id));
-        fs::rename(&self.part, &part)?;
-        self.part = part;
+        let id = format!("{}-aborted", self.id);
+        let part = self.part.with_file_name(format!("{id}.wav.part"));
+        if let Err(renaming) = fs::rename(&self.part, &part) {
+            return self.abort_in_place(renaming);
+        }
+        (self.id, self.part) = (id, part);
         self.finish().map(Some)
+    }
+
+    /// Der Name lässt sich nicht ändern: Dann hält die Markierung `<id>.quarantine` die Aufnahme vom automatischen Nachholen ab.
+    /// Ohne sie käme der abgebrochene Text beim nächsten Start doch noch an.
+    fn abort_in_place(mut self, renaming: io::Error) -> Result<Option<Recording>, RecorderError> {
+        // Die Markierung gilt für genau diese ID: kein `-teil` mehr anhängen
+        (self.failure, self.partial) = (None, false);
+        let marker = sibling(&self.part, &self.id, "quarantine");
+        if write_atomic(&marker, b"abgebrochen").is_ok() {
+            return self.finish().map(Some);
+        }
+        // Kein Platz für die Markierung: derselbe Ausweg wie bei einer hängenden Erkennung
+        let hung = sibling(&self.part, &self.id, &HUNG_WAV[1..]);
+        wav::write_header(self.file.as_mut().expect("Aufnahme ist schon beendet"), self.samples * 2, self.sample_rate, 1)?;
+        fs::rename(&self.part, &hung).map_err(|_| renaming)?;
+        self.file.take();
+        Ok(Some(Recording { id: self.id.clone(), wav: hung, samples: self.samples, sample_rate: self.sample_rate }))
     }
 
     /// Verwerfen (z. B. Esc nach höchstens 3 s): Datei löschen
@@ -356,6 +377,8 @@ pub struct PendingSession {
     pub partial: bool,
     /// die Erkennung hing an ihr: nie automatisch wiederholen
     pub quarantined: bool,
+    /// erkannt, aber in einer Schrift, die keine gewählte Sprache benutzt: nur auf ausdrücklichen Wunsch wiederholen
+    pub not_understood: bool,
 }
 
 impl PendingSession {
@@ -363,8 +386,30 @@ impl PendingSession {
         self.id.contains("-aborted")
     }
 
+    /// Endgültig gescheitert oder abgebrochen: Von selbst kommt kein Text mehr, der Nutzer darf sie löschen
+    pub fn deletable(&self) -> bool {
+        self.quarantined || self.not_understood || self.is_aborted()
+    }
+
     pub fn auto_recover(&self) -> bool {
-        self.state == SessionState::Recorded && !self.quarantined && !self.is_aborted()
+        self.state == SessionState::Recorded && !self.quarantined && !self.not_understood && !self.is_aborted()
+    }
+}
+
+/// Darf das wörtlich Erkannte (`<id>.raw.txt`) auf die Platte?
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RawText {
+    Keep,
+    /// Inkognito: auf keinem Weg schreiben, auch nicht kurz
+    Never,
+}
+
+impl RawText {
+    fn save(self, rec: &Recording, raw: &str) -> io::Result<()> {
+        match self {
+            RawText::Keep => write_atomic(&rec.raw_text_path(), raw.as_bytes()),
+            RawText::Never => Ok(()),
+        }
     }
 }
 
@@ -374,6 +419,9 @@ pub enum DeliverError {
     Asr { wav: PathBuf, #[source] source: AsrError },
     #[error("nichts erkannt; Audio bleibt unter {wav} gesichert")]
     NothingRecognized { wav: PathBuf },
+    /// Fremde Schrift (`AsrOutcome`): nichts einfügen. Audio und das Erkannte (`<id>.raw.txt`, nur mit `RawText::Keep`) bleiben.
+    #[error("nicht verstanden: {reason}; Audio bleibt unter {wav} gesichert")]
+    NotUnderstood { wav: PathBuf, reason: String },
     #[error("Text konnte nicht gespeichert werden ({source}); Audio bleibt unter {wav} gesichert")]
     Persist { wav: PathBuf, #[source] source: io::Error },
     #[error("Einfügen fehlgeschlagen ({source}); Text bleibt unter {txt} gespeichert")]
@@ -456,6 +504,7 @@ impl RecordingStore {
                 let _ = fs::remove_file(&path);
                 continue;
             }
+            // Die Rate aus dem Kopf gilt weiter, 16 kHz nur, wenn dort keine brauchbare steht
             wav::repair(&mut file, 16_000)?;
             let mut target = path.with_extension("");
             if target.exists() {
@@ -505,12 +554,16 @@ impl RecordingStore {
             let wav_path = e.path();
             let txt = wav_path.with_file_name(format!("{id}.txt"));
             let text = fs::read_to_string(&txt).ok();
+            // Rohtext ohne fertigen Text schreibt nur `text_of` bei fremder Schrift
+            let raw = wav_path.with_file_name(format!("{id}.raw.txt"));
+            let not_understood = text.is_none() && fs::read_to_string(raw).is_ok_and(|t| !t.trim().is_empty());
             let info = wav::read_info(&wav_path).ok().flatten();
             let size = e.metadata().map(|m| m.len()).unwrap_or(0);
             let rate = info.map(|i| i.sample_rate).unwrap_or(16_000).max(1);
             out.push(PendingSession {
                 partial: id.ends_with(PARTIAL),
                 quarantined: hung || wav_path.with_file_name(format!("{id}.quarantine")).is_file(),
+                not_understood,
                 id,
                 state: if text.is_some() { SessionState::Transcribed } else { SessionState::Recorded },
                 wav: wav_path,
@@ -540,17 +593,29 @@ impl RecordingStore {
         post: &dyn Fn(&str) -> String,
         injector: &dyn TextInjector,
     ) -> Result<Delivered, DeliverError> {
-        let (raw, text, raw_needs_save) = self.text_of(rec, asr, post)?;
+        self.deliver_as(rec, asr, post, injector, RawText::Keep)
+    }
+
+    /// Wie `deliver`; `raw_text` sagt, ob der Rohtext auf die Platte darf (Inkognito: nie).
+    pub fn deliver_as(
+        &self,
+        rec: &Recording,
+        asr: &dyn AsrEngine,
+        post: &dyn Fn(&str) -> String,
+        injector: &dyn TextInjector,
+        raw_text: RawText,
+    ) -> Result<Delivered, DeliverError> {
+        let (raw, text, raw_needs_save) = self.text_of(rec, asr, post, raw_text)?;
         // Vor `inject` liegt nur `<id>.txt` atomar auf der Platte (ein Schreibvorgang). Der Rohtext für Diagnose/Verlauf
         // folgt danach – auch im Fehlerpfad, damit er nie verloren geht.
         if let Err(source) = injector.insert(&text) {
             if raw_needs_save {
-                let _ = write_atomic(&rec.raw_text_path(), raw.as_bytes());
+                let _ = raw_text.save(rec, &raw);
             }
             return Err(DeliverError::Inject { wav: rec.wav.clone(), txt: rec.text_path(), text, source });
         }
         if raw_needs_save {
-            let _ = write_atomic(&rec.raw_text_path(), raw.as_bytes());
+            let _ = raw_text.save(rec, &raw);
         }
         let done_wav = self.mark_done(rec)?;
         Ok(Delivered { id: rec.id.clone(), raw, text, done_wav })
@@ -559,9 +624,14 @@ impl RecordingStore {
     /// Erkennen und den Text sichern, ohne einzufügen (Rückstand beim Start, `tell recover --transcribe`). Die Aufnahme bleibt
     /// offen; liegt ihr Text schon, wird nicht neu erkannt. Gibt den Text zurück.
     pub fn transcribe_only(&self, rec: &Recording, asr: &dyn AsrEngine, post: &dyn Fn(&str) -> String) -> Result<String, DeliverError> {
-        let (raw, text, raw_needs_save) = self.text_of(rec, asr, post)?;
+        self.transcribe_only_as(rec, asr, post, RawText::Keep)
+    }
+
+    /// Wie `transcribe_only`; `raw_text` sagt, ob der Rohtext auf die Platte darf (Inkognito: nie).
+    pub fn transcribe_only_as(&self, rec: &Recording, asr: &dyn AsrEngine, post: &dyn Fn(&str) -> String, raw_text: RawText) -> Result<String, DeliverError> {
+        let (raw, text, raw_needs_save) = self.text_of(rec, asr, post, raw_text)?;
         if raw_needs_save {
-            write_atomic(&rec.raw_text_path(), raw.as_bytes()).map_err(|source| DeliverError::Persist { wav: rec.wav.clone(), source })?;
+            raw_text.save(rec, &raw).map_err(|source| DeliverError::Persist { wav: rec.wav.clone(), source })?;
         }
         Ok(text)
     }
@@ -653,7 +723,7 @@ impl RecordingStore {
 
     /// (Rohtext, finaler Text, Rohtext noch zu sichern): gespeicherter Text, sonst erkennen, nachbearbeiten und
     /// **vor** allem anderen den finalen Text speichern.
-    fn text_of(&self, rec: &Recording, asr: &dyn AsrEngine, post: &dyn Fn(&str) -> String) -> Result<(String, String, bool), DeliverError> {
+    fn text_of(&self, rec: &Recording, asr: &dyn AsrEngine, post: &dyn Fn(&str) -> String, raw_text: RawText) -> Result<(String, String, bool), DeliverError> {
         let txt = rec.text_path();
         if let Ok(saved) = fs::read_to_string(&txt) {
             if !saved.trim().is_empty() {
@@ -672,6 +742,8 @@ impl RecordingStore {
         };
         let raw = match decoded {
             Ok(raw) => raw,
+            // Auch ein Teiltext mit fremder Schrift ist nicht verstanden: gleicher Weg wie unten
+            Err(AsrError::Incomplete { text, .. }) if asr.languages().foreign_script(&text).is_some() => text,
             Err(source) => {
                 let mut wav = rec.wav.clone();
                 if let AsrError::Hung(why) = &source {
@@ -684,7 +756,13 @@ impl RecordingStore {
                 return Err(DeliverError::Asr { wav, source });
             }
         };
-        let text = post(raw.trim());
+        // `post` und die Meldung für leeren Text bleiben, wie sie sind: hier zählt nur die fremde Schrift
+        let outcome = AsrOutcome::judge(Ok(&raw), &asr.languages(), || false);
+        if outcome.status == AsrStatus::NotUnderstood {
+            let _ = raw_text.save(rec, &raw);
+            return Err(DeliverError::NotUnderstood { wav: rec.wav.clone(), reason: outcome.reason.unwrap_or_default() });
+        }
+        let text = post(&outcome.text);
         if text.trim().is_empty() {
             return Err(DeliverError::NothingRecognized { wav: rec.wav.clone() });
         }

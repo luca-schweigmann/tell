@@ -72,7 +72,6 @@ final class LiveWordsView: UIView {
 
     /// Where the words are now (their top in this view's scrolled coordinates), for tests.
     var scrollOffset: CGFloat { scroller.bounds.origin.y }
-    var drawnHeight: CGFloat { canvas.bounds.height }
 
     func takeCost() -> (updates: Int, averageMS: Double, slowestMS: Double) {
         defer { updates = 0; updateTime = 0; slowestUpdate = 0 }

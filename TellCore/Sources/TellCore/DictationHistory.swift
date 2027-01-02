@@ -40,12 +40,18 @@ public final class DictationHistory: @unchecked Sendable {
     public static let shared = DictationHistory()
 
     private let fixedURL: URL?
+    private let excludedFromBackup: Bool
     private let lock = NSLock()
     private var db: OpaquePointer?
     private var openedPath: String?
 
     /// `url` nil: `TellHome.url/data/history.db` (zur Laufzeit gelesen, damit Selftests mit `SUPERWISPR_HOME` isoliert sind)
-    public init(url: URL? = nil) { fixedURL = url }
+    /// `excludedFromBackup`: Datenbank samt WAL bleibt aus Time Machine heraus („Nur auf diesem Mac“). Ohne nachgewiesene
+    /// Kennung kommt kein Text hinein, vorhandener bleibt lesbar und löschbar.
+    public init(url: URL? = nil, excludedFromBackup: Bool = false) {
+        fixedURL = url
+        self.excludedFromBackup = excludedFromBackup
+    }
 
     public var url: URL { fixedURL ?? TellHome.url.appendingPathComponent("data/history.db") }
 
@@ -57,7 +63,7 @@ public final class DictationHistory: @unchecked Sendable {
     @discardableResult
     public func record(app: String?, mode: String?, raw: String, text: String, sttMs: Double?, polishMs: Double?,
                        ts: Double = Date().timeIntervalSince1970, recording: String? = nil, sourceFile: String? = nil) -> Int? {
-        withDB { db in
+        withDB(storing: true) { db in
             let sql = "insert into dictations (ts, app, mode, raw, text, stt_ms, polish_ms, recording, source_file) values (?,?,?,?,?,?,?,?,?)"
             guard let st = Self.prepare(db, sql) else { return nil }
             defer { sqlite3_finalize(st) }
@@ -72,7 +78,7 @@ public final class DictationHistory: @unchecked Sendable {
 
     /// Keep the receipt after deletion so a full relay replay cannot resurrect a deleted dictation.
     public func importText(id: UUID, text: String, source: String, ts: Double) throws -> Int? {
-        let result: Int? = withDB { db in
+        let result: Int? = withDB(storing: true) { db in
             guard sqlite3_exec(db, "create table if not exists sync_receipts (uuid text primary key); begin immediate", nil, nil, nil) == SQLITE_OK else { return nil }
             defer { if sqlite3_get_autocommit(db) == 0 { sqlite3_exec(db, "rollback", nil, nil, nil) } }
             guard let receipt = Self.prepare(db, "insert or ignore into sync_receipts values (?)") else { return nil }
@@ -95,7 +101,7 @@ public final class DictationHistory: @unchecked Sendable {
 
     @discardableResult
     public func setCorrected(id: Int, corrected: String) -> Bool {
-        withDB { db in
+        withDB(storing: true) { db in
             guard let st = Self.prepare(db, "update dictations set corrected=? where id=?") else { return false }
             defer { sqlite3_finalize(st) }
             Self.bind(st, 1, corrected)
@@ -161,15 +167,18 @@ public final class DictationHistory: @unchecked Sendable {
     private static let columns = "id, ts, app, mode, raw, text, corrected, stt_ms, polish_ms, recording, source_file"
     private static let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
-    private func withDB<T>(_ body: (OpaquePointer) -> T) -> T? {
+    /// `storing`: `body` legt Text ab.
+    private func withDB<T>(storing: Bool = false, _ body: (OpaquePointer) -> T) -> T? {
         lock.lock(); defer { lock.unlock() }
         let path = url.path
+        let files = ["", "-wal", "-shm"].map { URL(fileURLWithPath: path + $0) }
+        var fresh = false
         if db == nil || openedPath != path {
             if let db { sqlite3_close_v2(db) }
             db = nil
             let fm = FileManager.default
             try? fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-            let fresh = !fm.fileExists(atPath: path)
+            fresh = !fm.fileExists(atPath: path)
             var handle: OpaquePointer?
             guard sqlite3_open_v2(path, &handle, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK,
                   let handle else {
@@ -191,9 +200,24 @@ public final class DictationHistory: @unchecked Sendable {
                     sqlite3_exec(handle, "alter table dictations add column \(column) text", nil, nil, nil)
                 }
             }
-            if fresh { for suffix in ["", "-wal", "-shm"] { chmod(path + suffix, 0o600) } }
+            for file in files {
+                if fresh { chmod(file.path, 0o600) }
+                // Bei jedem Öffnen: SQLite legt `-wal` und `-shm` nach dem letzten Schließen neu an.
+                if excludedFromBackup { BackupExclusion.apply(to: file) }
+            }
             db = handle
             openedPath = path
+        }
+        if storing, excludedFromBackup {
+            do { try files.forEach(BackupExclusion.require) } catch {
+                NSLog("Tell: Geräteverlauf ohne Backup-Ausschluss, nichts gespeichert")
+                if fresh {
+                    sqlite3_close_v2(db)
+                    db = nil
+                    for file in files { unlink(file.path) }
+                }
+                return nil
+            }
         }
         return db.map(body)
     }

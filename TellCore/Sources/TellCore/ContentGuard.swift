@@ -116,16 +116,6 @@ public enum ContentGuard {
         return nil
     }
 
-    /// `rewrite_violation`: leeres Ergebnis oder erfundene Zahlen (Übersetzung darf ein Zahlwort in Ziffern wandeln).
-    public static func rewriteViolation(source: String, output: String, instruction: String) -> String? {
-        guard !output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return "leer" }
-        let new = Set(all(digitsRegex, output)).subtracting(all(digitsRegex, source)).sorted()
-        let translation = instruction.range(of: "englisch|english|deutsch|german", options: [.regularExpression, .caseInsensitive]) != nil
-        if !new.isEmpty, !translation { return "neue Zahlen " + new.joined(separator: ",") }
-        if translation, new.count > 1 { return "neue Zahlen " + new.joined(separator: ",") }
-        return nil
-    }
-
     /// Alle Politur-Prüfungen in fester Reihenfolge: Halluzination → Verneinung/Zahl → Länge.
     public static func validatePolish(raw: String, polished: String) -> String? {
         hallucinationViolation(raw: raw, polished: polished)

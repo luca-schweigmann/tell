@@ -48,8 +48,8 @@ public final class RecordingSpool: @unchecked Sendable {
     private var timer: DispatchSourceTimer?
     private(set) var finalURL: URL?
 
-    public init(directory: URL, date: Date = Date()) throws {
-        try RecordingStore.ensureDir(directory)
+    public init(directory: URL, date: Date = Date(), requireBackupExclusion: Bool = false) throws {
+        try RecordingStore.ensureDir(directory, requireBackupExclusion: requireBackupExclusion)
         let f = DateFormatter(); f.dateFormat = "yyyyMMdd-HHmmss"; f.locale = Locale(identifier: "en_US_POSIX")
         let stamp = f.string(from: date)
         // 12 Hex-Zeichen aus der UUID plus exklusives Anlegen (`O_EXCL`): zwei Aufnahmen in derselben Sekunde
@@ -199,13 +199,10 @@ public final class RecordingSpool: @unchecked Sendable {
     }
 }
 
-/// Gesicherte Aufnahmen. Erledigte (eingefügte): höchstens Platz 1–20 der Liste, und nach den neuesten 5 weg.
-/// Nicht zugestellte (Fehler, nichts erkannt, Abbruch): nie nach Anzahl, nur nach Alter (7 Tage) oder wenn sie
-/// zusammen über 8 h Audio (~0,9 GB) liegen, dann die ältesten zuerst.
+/// Nur erledigte Aufnahmen laufen ab. Eine offene WAV kann die einzige Kopie sein.
 public enum RecordingStore {
     public static var dir: URL { TellHome.url.appendingPathComponent("data/recordings", isDirectory: true) }
-    public static let keepNewest = 20, keepDoneNewest = 5
-    public static let maxUndeliveredSeconds: Double = 8 * 3600
+    public static let keepDoneNewest = 5
     public static let maxAge: TimeInterval = 7 * 24 * 3600
     public static let keepAbortedAbove: TimeInterval = 3
 
@@ -218,12 +215,12 @@ public enum RecordingStore {
         public init(url: URL, date: Date, seconds: Double, done: Bool) { self.url = url; self.date = date; self.seconds = seconds; self.done = done }
     }
 
-    public static func ensureDir(_ d: URL) throws {
+    /// Normale Aufnahmen gehen vor: Dort ist die Backup-Kennung ein Versuch. `requireBackupExclusion` wirft ohne sie.
+    public static func ensureDir(_ d: URL, requireBackupExclusion: Bool = false) throws {
         try FileManager.default.createDirectory(at: d, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         chmod(d.path, 0o700)
+        if requireBackupExclusion { try BackupExclusion.require(on: d) } else { BackupExclusion.apply(to: d) }
     }
-
-    public static func newSpool(in d: URL = dir) -> RecordingSpool? { try? RecordingSpool(directory: d) }
 
     /// Kopf an die Dateigröße anpassen und `.wav.part` -> `.wav`. nil = Kopf, Sync oder Schließen gescheitert; die
     /// `.part` bleibt dann unverändert liegen.
@@ -319,17 +316,26 @@ public enum RecordingStore {
 
     /// Welche Dateien weg dürfen (rein, testbar).
     public static func toDelete(_ recs: [Recording], now: Date = Date()) -> [Recording] {
-        var undelivered = 0.0   // Summe der neueren, nicht zugestellten (Liste ist neueste zuerst)
-        return recs.enumerated().filter { i, r in
-            if now.timeIntervalSince(r.date) > maxAge { return true }
-            if r.done { return i >= keepNewest || i >= keepDoneNewest }
-            undelivered += r.seconds
-            return undelivered > maxUndeliveredSeconds
-        }.map(\.element)
+        recs.enumerated().compactMap { index, recording in
+            guard recording.done else { return nil }
+            return index >= keepDoneNewest || now.timeIntervalSince(recording.date) > maxAge ? recording : nil
+        }
     }
 
-    public static func prune(in d: URL = dir, now: Date = Date()) {
-        for r in toDelete(list(in: d), now: now) { try? FileManager.default.removeItem(at: r.url) }
+    /// Den Bestand fürs Menü direkt weitergeben, ohne den Ordner ein zweites Mal zu lesen.
+    @discardableResult
+    public static func prune(in d: URL = dir, now: Date = Date()) -> [Recording] {
+        let records = list(in: d)
+        let expired = toDelete(records, now: now)
+        guard !expired.isEmpty else { return records }
+        var removed = Set<URL>()
+        for r in expired {
+            do {
+                try FileManager.default.removeItem(at: r.url)
+                removed.insert(r.url)
+            } catch { continue }
+        }
+        return records.filter { !removed.contains($0.url) }
     }
 
     public static func duration(_ seconds: Double) -> String {
@@ -351,8 +357,15 @@ public enum RecordingLimits {
     }
 
     public static func freeBytes(at url: URL = TellHome.url) -> Int64 {
-        let v = try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey])
-        if let b = v?.volumeAvailableCapacityForImportantUsage, b > 0 { return b }
-        return Int64(v?.volumeAvailableCapacity ?? Int.max)
+        let available = try? url.resourceValues(forKeys: [.volumeAvailableCapacityKey]).volumeAvailableCapacity
+        return freeBytes(available: available) {
+            try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]).volumeAvailableCapacityForImportantUsage
+        }
+    }
+
+    static func freeBytes(available: Int?, important: () -> Int64?) -> Int64 {
+        if let available, available >= minFreeBytes { return Int64(available) }
+        if let reclaimable = important(), reclaimable > 0 { return reclaimable }
+        return Int64(available ?? Int.max)
     }
 }

@@ -62,7 +62,7 @@ Erfolg und Fehler:
 Konfigurationsschlüssel (Standard): `avoid-bluetooth-mic` (`true`), `pre-roll` (ms, `300`), `auto-learn` (`true`),
 `hud-anchor` (`topCenter`; `topLeft|topCenter|topRight|bottomLeft|bottomCenter|bottomRight`), `model`, `model-dir`,
 `num-threads` (`0` = physische Kerne, höchstens 8), `asr-engine` (`parakeet|cohere-nano`), `cohere-mode` (`clean|verbatim`),
-`cohere-language` (`auto` oder ISO-Code), `mic`, `paste-chord`, `restore-clipboard`, `paste-restore-delay` (ms, `650`), `trigger.primary` (`rightalt`), `trigger.secondary`, `trigger.appshot`.
+`cohere-language` (Diktiersprachen: `auto`, ein ISO-Code oder mehrere mit Komma, `de,en`; Text in einer Schrift, die zu keiner passt, gilt als nicht verstanden und wird nie eingefügt), `mic`, `paste-chord`, `restore-clipboard`, `paste-restore-delay` (ms, `650`), `trigger.primary` (`rightalt`), `trigger.secondary`, `trigger.appshot`.
 Tastenkombinationen: `rightalt`, `ctrl+alt+space`, `super+shift+d` …; `none` schaltet secondary/appshot ab.
 
 `doctor --json` liefert: `ok`, `os`, `arch`, `backend` (`kind`: `hyprland|wayland_portal|x11|windows|unsupported`), `model`

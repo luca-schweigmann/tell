@@ -387,7 +387,7 @@ impl Blocked {
     }
 }
 
-/// Immer gesperrt: Passwortmanager und Windows-Anmeldedialoge
+/// Immer gesperrt: Passwortmanager, Anmeldedialoge und Sperrbildschirme (Windows, darunter Linux)
 pub const DEFAULT_EXCLUDED: &[&str] = &[
     "1password.exe",
     "bitwarden.exe",
@@ -400,6 +400,20 @@ pub const DEFAULT_EXCLUDED: &[&str] = &[
     "credentialuibroker.exe",
     "consent.exe",
     "logonui.exe",
+    "pinentry",
+    "pinentry-gtk",
+    "pinentry-gtk-2",
+    "pinentry-gnome3",
+    "pinentry-qt",
+    "pinentry-qt5",
+    "pinentry-qt6",
+    "gcr-prompter",
+    "polkit-gnome-authentication-agent-1",
+    "polkit-kde-authentication-agent-1",
+    "hyprpolkitagent",
+    "ksshaskpass",
+    "hyprlock",
+    "swaylock",
 ];
 
 /// `C:\\Programme\\KeePass\\KeePass.exe` → `keepass.exe`

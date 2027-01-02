@@ -1,6 +1,6 @@
 //! Local meeting metadata and durable dual-track recording. No network access.
 use chrono::{Local, TimeZone, Utc};
-use tell_core::{meeting::{Lifecycle, Phase}, webhooks::{meeting_event, MeetingEvent}};
+use tell_core::{meeting::{Lifecycle, PauseMark, Pauses, Phase}, webhooks::{meeting_event, MeetingEvent}};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -13,6 +13,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+use crate::meeting_audio::{for_recognition, is_pause, VoiceMeter};
 use tell_core::{
     asr::{transcribe_long, SharedEngine, MIN_DECODE_SAMPLES},
     fsutil::{ensure_private_dir, uuid_v4, write_atomic},
@@ -40,6 +41,9 @@ pub enum MeetingError {
     Asr(#[from] tell_core::asr::AsrError),
     #[error("Ungültige Meeting-ID oder Metadaten")]
     Invalid,
+    /// Fortsetzen ohne eine einzige offene Spur, mit dem Hinweis der Geräte
+    #[error("{0} Das Meeting bleibt pausiert. Klick danach noch einmal auf „Fortsetzen“.")]
+    NoTrack(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -183,6 +187,22 @@ pub struct RecordingConsent {
 pub struct MeetingMarker {
     pub ts_sec: f64,
     pub text: String,
+    /// Pause oder Fortsetzung, gesetzt nur von der Aufnahme. Eigene Marker haben keine Art.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<PauseMark>,
+}
+
+impl MeetingMarker {
+    pub fn new(ts_sec: f64, text: impl Into<String>) -> Self {
+        Self { ts_sec, text: text.into(), kind: None }
+    }
+    fn pause(ts_sec: f64, mark: PauseMark) -> Self {
+        Self { ts_sec, text: mark.label().into(), kind: Some(mark) }
+    }
+}
+
+pub fn pauses(markers: &[MeetingMarker]) -> Pauses {
+    Pauses::new(markers.iter().filter_map(|m| Some((m.ts_sec, m.kind?))))
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -193,8 +213,12 @@ pub struct Meeting {
     pub title: String,
     pub started: f64,
     pub privacy: MeetingPrivacy,
+    /// Aufgenommene Zeit, ohne die Pausen
     #[serde(default)]
     pub duration_sec: f64,
+    /// Stelle auf der Zeitachse, an der in einer Pause gestoppt wurde. Das Ende selbst liefert [`Meeting::end_sec`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) stopped_sec: Option<f64>,
     #[serde(default)]
     pub segments: Vec<MeetingSegment>,
     #[serde(default)]
@@ -257,6 +281,7 @@ impl Meeting {
             started,
             privacy,
             duration_sec: 0.,
+            stopped_sec: None,
             segments: vec![],
             markers: vec![],
             finished: false,
@@ -274,9 +299,39 @@ impl Meeting {
         }
     }
 
+    /// Ende des Meetings in Sekunden seit dem Start, mit den Pausen
+    pub fn end_sec(&self) -> f64 {
+        let anchors = self.notes.iter().map(|n| n.anchor_sec).chain(self.markers.iter().map(|k| k.ts_sec));
+        pauses(&self.markers).end(self.duration_sec, self.stopped_sec, anchors)
+    }
+
     pub fn exportable(&self) -> bool {
         self.privacy == MeetingPrivacy::Standard &&
             tell_core::meeting::exportable("standard", self.sync_profile.as_deref())
+    }
+
+    /// Aus einer anderen Quelle importiert (`POST /v1/meetings/import`), nicht mit Tell aufgenommen
+    fn imported(&self) -> bool {
+        self.metadata.external_source_id.is_some()
+    }
+
+    /// Sprechername eines Segments: bei Importen der Name aus der Quelle, sonst [`speaker_name`]
+    pub fn speaker_of<'a>(&self, s: &'a MeetingSegment) -> &'a str {
+        if self.imported() {
+            return s.wire_speaker.as_deref().unwrap_or(tell_core::connections::UNKNOWN_SPEAKER);
+        }
+        speaker_name(s.speaker, is_room(&self.segments))
+    }
+
+    /// Der Geräte-Sync überträgt keine Segment-IDs und nummeriert sie beim Empfang neu. Bei einem Import mit eigenen IDs zeigten
+    /// die Belege der Agent-Notizen danach ins Leere: gleiche Segmente behalten deshalb ihre ID.
+    fn keep_segment_ids(&mut self, old: &Meeting) {
+        let same = |a: &MeetingSegment, b: &MeetingSegment| a.ts_sec == b.ts_sec && a.end_sec == b.end_sec && a.text == b.text;
+        if self.imported() && self.segments.len() == old.segments.len() && self.segments.iter().zip(&old.segments).all(|(a, b)| same(a, b)) {
+            for (new, old) in self.segments.iter_mut().zip(&old.segments) {
+                new.segment_id.clone_from(&old.segment_id);
+            }
+        }
     }
 
     fn transition(&mut self, phase: Phase) {
@@ -300,16 +355,13 @@ impl Meeting {
     pub fn to_markdown(&self) -> String {
         if !self.exportable() { return String::new(); }
         let mut out = format!("# {}\n\n", self.title);
+        // Marker zuerst: „Fortgesetzt“ steht vor dem Satz, der zur selben Zeit beginnt.
         let mut lines: Vec<_> = self
-            .segments
+            .markers
             .iter()
-            .map(|s| (s.ts_sec, format!("**{:?}:** {}", s.speaker, s.text)))
+            .map(|m| (m.ts_sec, if m.kind.is_some() { format!("*{}*", m.text) } else { format!("**Marker:** {}", m.text) }))
             .collect();
-        lines.extend(
-            self.markers
-                .iter()
-                .map(|m| (m.ts_sec, format!("**Marker:** {}", m.text))),
-        );
+        lines.extend(self.segments.iter().map(|s| (s.ts_sec, format!("**{:?}:** {}", s.speaker, s.text))));
         lines.sort_by(|a, b| a.0.total_cmp(&b.0));
         if let Some(s) = &self.synthesis {
             out.push_str(&crate::meeting_synthesis::to_markdown(s));
@@ -388,6 +440,7 @@ impl MeetingStore {
         if !m.started.is_finite()
             || !m.duration_sec.is_finite()
             || m.duration_sec < 0.
+            || m.stopped_sec.is_some_and(|e| !e.is_finite() || e < 0.)
             || m.segments.iter().any(|s| {
                 !s.ts_sec.is_finite()
                     || s.ts_sec < 0.
@@ -402,6 +455,7 @@ impl MeetingStore {
         {
             return Err(MeetingError::Invalid);
         }
+        let mut kept = std::borrow::Cow::Borrowed(m);
         // Privacy is chosen before capture and immutable. Standard -> local would not
         // make already-shared copies private, and local -> standard would release protected content.
         if let Some(old) = self.get_optional(&m.id)? {
@@ -411,9 +465,12 @@ impl MeetingStore {
             {
                 return Err(MeetingError::Invalid);
             }
+            if m.imported() {
+                kept.to_mut().keep_segment_ids(&old);
+            }
         }
         ensure_private_dir(&self.root)?;
-        write_atomic(&path, &serde_json::to_vec_pretty(m)?)?;
+        write_atomic(&path, &serde_json::to_vec_pretty(kept.as_ref())?)?;
         Ok(())
     }
     pub(crate) fn update(&self, id: &str, change: impl FnOnce(&mut Meeting) -> Result<()>) -> Result<Meeting> {
@@ -599,6 +656,8 @@ impl MeetingStore {
 
     fn transcribe_tracks(&self, mut meeting: Meeting, engine: &SharedEngine) -> Result<Meeting> {
         let dir = self.audio_dir(&meeting.id)?;
+        let pauses = pauses(&meeting.markers);
+        let cuts = cuts(&pauses);
         let mut has_audio = false;
         for (track, speaker, live_through) in [
             ("mic", Speaker::Du, meeting.live_through.mic),
@@ -633,10 +692,10 @@ impl MeetingStore {
                     .max(samples as f64 / SAMPLE_RATE as f64);
                 self.save(&meeting)?;
                 while offset < samples {
-                    let count = (samples - offset).min(CHUNK as u64) as usize;
+                    let count = (piece_end(&cuts, offset, samples) - offset).min(CHUNK as u64) as usize;
                     let mut bytes = vec![0; count * 2];
                     file.read_exact(&mut bytes)?;
-                    let ts = offset as f64 / SAMPLE_RATE as f64;
+                    let (ts, end) = on_axis(&pauses, offset, count as u64);
                     offset += count as u64;
                     let chunk: Vec<i16> = bytes
                         .chunks_exact(2)
@@ -645,16 +704,13 @@ impl MeetingStore {
                     if meeting
                         .segments
                         .iter()
-                        .any(|s| s.speaker == speaker && s.ts_sec == ts)
+                        .any(|s| s.speaker == speaker && (s.ts_sec - ts).abs() < 0.5 / SAMPLE_RATE as f64)
                     {
                         continue;
                     }
-                    // Compare mean square before padding. A quiet 10 ms tail must not
+                    // Judge silence before padding. A quiet 10 ms tail must not
                     // turn a decoder's silence hallucination into a transcript.
-                    let energy: i64 = chunk.iter().map(|&s| i64::from(s).pow(2)).sum();
-                    if energy < 32 * 32 * chunk.len() as i64 {
-                        continue;
-                    }
+                    let Some(chunk) = for_recognition(chunk) else { continue };
                     // Pad only the decoder input. Keep timestamps on the original sample clock.
                     let mut input = wav::to_f32(&chunk);
                     if input.len() < MIN_DECODE_SAMPLES {
@@ -664,7 +720,7 @@ impl MeetingStore {
                     if !text.trim().is_empty() {
                         meeting.segments.push(MeetingSegment::new(
                             ts,
-                            ts + chunk.len() as f64 / SAMPLE_RATE as f64,
+                            end,
                             speaker,
                             text,
                         ));
@@ -746,6 +802,24 @@ pub fn speaker_code(s: Speaker, room: bool) -> &'static str {
     }
 }
 
+/// Aufgenommene Proben vor jeder Pause. Kein Fenster reicht über eine solche Grenze, sonst stünde Text in der Pause.
+fn cuts(pauses: &Pauses) -> Vec<u64> {
+    pauses.starts().map(|t| (pauses.recorded(t) * SAMPLE_RATE as f64).round() as u64).collect()
+}
+
+fn piece_end(cuts: &[u64], start: u64, samples: u64) -> u64 {
+    cuts.iter().copied().find(|&cut| cut > start).map_or(samples, |cut| cut.min(samples))
+}
+
+/// Ein aufgenommenes Stück auf der Zeitachse des Meetings: (Anfang, Ende) in Sekunden
+fn on_axis(pauses: &Pauses, start: u64, len: u64) -> (f64, f64) {
+    let paused = pauses.offset(start as f64 / SAMPLE_RATE as f64);
+    (start as f64 / SAMPLE_RATE as f64 + paused, (start + len) as f64 / SAMPLE_RATE as f64 + paused)
+}
+
+const QUIET_VOICE: &str = "Mikrofon ist sehr leise. Näher herangehen oder den Eingangspegel erhöhen.";
+/// So lange nach hörbarem Call-Ton kann im Mikrofon noch sein Echo liegen
+const CALL_ECHO_MS: u64 = 1_500;
 /// Nach so langer Stille oder Datenlücke warnt die Spur.
 pub const TRACK_ALERT_MS: u64 = 2_000;
 pub const SILENCE_DBFS: f32 = -80.;
@@ -755,7 +829,6 @@ const RATE: usize = SAMPLE_RATE as usize;
 const LIVE_MAX: usize = 10 * RATE;
 const LIVE_MIN: usize = 3 * RATE;
 const LIVE_TAIL: usize = RATE * 2 / 5;
-const LIVE_QUIET_RMS: f32 = 0.01;
 const MAX_PENDING: usize = 10 * 60 * RATE;
 /// So viele Fenster dürfen bei der Live-Erkennung warten oder laufen; der Rest folgt in späteren Takten.
 const LIVE_QUEUE: usize = 8;
@@ -819,14 +892,19 @@ fn track_warning(speaker: Speaker, health: TrackHealth, sec: u64) -> Option<Stri
     })
 }
 
-/// Gerätehinweis der Aufnahme und Spurwarnung der Sitzung zusammen: eine aktive Mikrofon-Warnung (über 2 s Stille oder
-/// Ausfall) steht immer vorn, ein fehlendes Ausgabegerät verdeckt sie nie.
+/// Beginnt der Hinweis mit dem Call-Ton? Dann läuft das Mikrofon weiter und er bleibt ruhig; alles andere gefährdet die Aufnahme.
+pub fn call_only(warning: &str) -> bool {
+    let rest = warning.trim_start_matches("Kein ").trim_start_matches("Windows blockiert den Zugriff auf ");
+    ["Call-Ton", "Systemton", "Ausgabegerät"].iter().any(|track| rest.starts_with(track))
+}
+
+/// Gerätehinweis der Aufnahme und Spurwarnung der Sitzung zusammen: Was die Aufnahme gefährdet, steht vorn, ein fehlendes
+/// Ausgabegerät verdeckt es nie.
 pub fn merge_warnings(device: Option<String>, live: Option<&LiveView>) -> Option<String> {
     let session = live.and_then(|v| v.warning.clone());
-    let mic_alert = live.is_some_and(|v| v.tracks[0].health != TrackHealth::Ok);
     match (device, session) {
         (Some(d), Some(s)) if d == s => Some(d),
-        (Some(d), Some(s)) if mic_alert && !d.starts_with("Mikrofon") => Some(format!("{s} {d}")),
+        (Some(d), Some(s)) if call_only(&d) && !call_only(&s) => Some(format!("{s} {d}")),
         (Some(d), Some(s)) => Some(format!("{d} {s}")),
         (d, s) => d.or(s),
     }
@@ -855,7 +933,8 @@ pub fn calm_capture_error(track: &str, raw: &str) -> String {
     }
 }
 
-/// Fortlaufende Absätze: aufeinanderfolgende Stücke derselben Person mit höchstens 1,5 s Pause.
+/// Fortlaufende Absätze: aufeinanderfolgende Stücke derselben Person mit höchstens 1,5 s Abstand. Nach „Fortgesetzt“ beginnt
+/// immer ein neuer.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Paragraph {
     pub speaker: Speaker,
@@ -864,14 +943,18 @@ pub struct Paragraph {
     pub text: String,
 }
 
-pub fn paragraphs(segments: &[MeetingSegment]) -> Vec<Paragraph> {
+pub fn paragraphs(segments: &[MeetingSegment], pauses: &Pauses) -> Vec<Paragraph> {
     let mut sorted: Vec<&MeetingSegment> = segments.iter().collect();
     sorted.sort_by(|a, b| a.ts_sec.total_cmp(&b.ts_sec));
     let mut out: Vec<Paragraph> = vec![];
     for s in sorted {
         let end = s.end_sec.unwrap_or(s.ts_sec);
         match out.last_mut() {
-            Some(p) if p.speaker == s.speaker && s.ts_sec - p.end_sec <= PARAGRAPH_GAP_SEC => {
+            Some(p)
+                if p.speaker == s.speaker
+                    && s.ts_sec - p.end_sec <= PARAGRAPH_GAP_SEC
+                    && !pauses.starts().any(|t| p.ts_sec <= t && t < s.ts_sec) =>
+            {
                 p.text = format!("{} {}", p.text, s.text.trim());
                 p.end_sec = p.end_sec.max(end);
             }
@@ -929,7 +1012,9 @@ pub struct LiveView {
     pub mode: RecordingMode,
     pub segments: Vec<MeetingSegment>,
     pub markers: Vec<MeetingMarker>,
+    /// Aufgenommene Sekunden, in der Pause steht die Zahl
     pub elapsed_sec: f64,
+    pub paused: bool,
     pub saved_through_sec: Option<f64>,
     pub backlog_sec: f64,
     /// `[Mikrofon, Systemton]`
@@ -941,6 +1026,9 @@ pub struct LiveView {
 impl LiveView {
     /// Mac-Reihenfolge: Rückstand vor „Gesichert bis“ (Wanduhr HH:MM).
     pub fn status(&self, started: f64) -> Option<String> {
+        if self.paused {
+            return Some("Pausiert".into());
+        }
         if self.backlog_sec >= BACKLOG_WARN_SEC {
             return Some(format!("Text hängt {} s zurück", self.backlog_sec.round() as u64));
         }
@@ -1004,10 +1092,7 @@ struct LiveResult {
 
 /// Ein Fenster erkennen. Das Audio endet mit dieser Funktion.
 fn recognize(engine: Option<&SharedEngine>, pcm: Vec<i16>) -> LiveOutcome {
-    let energy: i64 = pcm.iter().map(|&s| i64::from(s).pow(2)).sum();
-    if pcm.is_empty() || energy < 32 * 32 * pcm.len() as i64 {
-        return LiveOutcome::Silent;
-    }
+    let Some(pcm) = for_recognition(pcm) else { return LiveOutcome::Silent };
     let Some(engine) = engine else {
         return LiveOutcome::Failed("Spracherkennung ist noch nicht bereit.".into());
     };
@@ -1072,6 +1157,23 @@ impl Clock {
             Self::Manual(now) => now.load(Ordering::Acquire),
         }
     }
+    /// Uhrzeit in Millisekunden: Anders als `now_ms` läuft sie weiter, während der Rechner schläft.
+    fn wall_ms(&self) -> u64 {
+        match self {
+            Self::Real(_) => crate::rescue::now_ms(),
+            Self::Manual(_) => self.now_ms(),
+        }
+    }
+}
+
+/// Laufende Pause
+struct Pause {
+    /// Aufgenommene Proben beim Pausieren, für beide Spuren gleich
+    at: u64,
+    since_ms: u64,
+    since_wall_ms: u64,
+    /// Gerätehinweis von vor der Pause: Auch wer in der Pause stoppt, erfährt vom Ausfall.
+    warning: Option<String>,
 }
 
 /// Eine Spur (Mikrofon oder Systemton). `pending` hält das noch nicht erkannte Audio ab `checkpoint` nur im RAM.
@@ -1088,6 +1190,7 @@ struct TrackState {
     live: bool,
     level: f32,
     monitor: TrackMonitor,
+    voice: VoiceMeter,
 }
 
 impl TrackState {
@@ -1105,6 +1208,7 @@ impl TrackState {
             live,
             level: 0.,
             monitor: TrackMonitor::new(0),
+            voice: VoiceMeter::default(),
         }
     }
     /// Vom Rückstand verworfene Fenster und Fehlversuche starten wieder am Checkpoint.
@@ -1140,7 +1244,12 @@ pub struct MeetingSession {
     live_error: Option<String>,
     lost_sec: f64,
     system_heard: bool,
+    /// Zuletzt Call-Ton gehört, seit dem Start oder der letzten Pause: Erst dann fällt sein Ausbleiben auf.
+    call_heard_ms: Option<u64>,
     segments_changed: bool,
+    /// Uhrstand, zu dem die Aufnahme ohne Pausen begonnen hätte
+    origin_ms: u64,
+    pause: Option<Pause>,
 }
 
 impl MeetingSession {
@@ -1186,7 +1295,10 @@ impl MeetingSession {
             live_error: None,
             lost_sec: 0.,
             system_heard: false,
+            call_heard_ms: None,
             segments_changed: true,
+            origin_ms: 0,
+            pause: None,
         };
         session.refresh();
         Ok(session)
@@ -1228,6 +1340,7 @@ impl MeetingSession {
     pub fn use_manual_clock(&mut self, now_ms: Arc<AtomicU64>) {
         let now = now_ms.load(Ordering::Acquire);
         self.clock = Clock::Manual(now_ms);
+        self.origin_ms = now;
         for t in &mut self.tracks {
             t.monitor = TrackMonitor::new(now);
         }
@@ -1258,6 +1371,76 @@ impl MeetingSession {
         }
         Ok(line)
     }
+    fn recorded_samples(&self) -> u64 {
+        let clock = || self.clock.now_ms().saturating_sub(self.origin_ms) * RATE as u64 / 1000;
+        self.pause.as_ref().map_or_else(|| self.tracks.iter().map(|t| t.samples).fold(clock(), u64::max), |p| p.at)
+    }
+    fn paused_ms(&self, pause: &Pause) -> u64 {
+        let monotonic = self.clock.now_ms().saturating_sub(pause.since_ms);
+        monotonic.max(self.clock.wall_ms().saturating_sub(pause.since_wall_ms))
+    }
+    /// Aufnahme pausieren. Vorher die Geräte schließen und ihren Rest einsortieren: Ab hier nimmt die Sitzung keinen Ton an,
+    /// nur die Erkennung des Gesagten läuft zu Ende. `warning` ist der letzte Gerätehinweis. Doppelt pausieren ändert nichts.
+    pub fn pause(&mut self, warning: Option<String>) {
+        if self.pause.is_some() {
+            return;
+        }
+        let at = self.recorded_samples();
+        self.pause = Some(Pause { at, since_ms: self.clock.now_ms(), since_wall_ms: self.clock.wall_ms(), warning });
+        self.meeting.duration_sec = at as f64 / SAMPLE_RATE as f64;
+        let end = self.axis(at);
+        (self.mic_level, self.sys_level) = (0., 0.);
+        self.set_mark(MeetingMarker::pause(end, PauseMark::Paused));
+    }
+    /// Im selben Meeting weiter aufnehmen, mit derselben Einwilligung und demselben Modus. Vorher die Geräte öffnen: `capture`
+    /// sagt, ob mindestens eine Spur offen ist, sonst bleibt die Sitzung pausiert. Gibt zurück, bei welcher aufgenommenen Probe
+    /// es weitergeht; `None`: nicht pausiert.
+    pub fn resume(&mut self, capture: std::result::Result<(), String>) -> Result<Option<u64>> {
+        let (now, resumed) = (self.clock.now_ms(), self.axis_now());
+        if self.paused() {
+            capture.map_err(MeetingError::NoTrack)?;
+        }
+        let Some(pause) = self.pause.take() else { return Ok(None) };
+        // Mindestens eine Probe lang, damit Ende und Anfang nie auf dieselbe Stelle fallen
+        let resumed = resumed.max(self.axis(pause.at + 1));
+        self.origin_ms = now.saturating_sub(pause.at * 1000 / RATE as u64);
+        self.call_heard_ms = None;
+        for t in &mut self.tracks {
+            t.monitor = TrackMonitor::new(now);
+            t.voice = VoiceMeter::default();
+        }
+        self.set_mark(MeetingMarker::pause(resumed, PauseMark::Resumed));
+        for speaker in TRACKS {
+            // Scheitert das (Platte voll), füllt und meldet es der nächste Block der Spur.
+            let _ = self.fill(speaker, pause.at);
+        }
+        Ok(Some(pause.at))
+    }
+    pub fn paused(&self) -> bool {
+        self.pause.is_some()
+    }
+    /// Scheitert das Speichern, gilt die Marke trotzdem (die Geräte sind schon zu oder gleich offen) und der nächste Text
+    /// sichert sie mit.
+    fn set_mark(&mut self, mark: MeetingMarker) {
+        self.meeting.markers.push(mark);
+        self.save_live();
+        self.tick();
+    }
+    fn save_live(&mut self) {
+        if let Err(error) = self.store.save(&self.meeting) {
+            self.live_error = Some(format!("Text konnte nicht gesichert werden: {error}"));
+        }
+    }
+    fn axis(&self, sample: u64) -> f64 {
+        pauses(&self.meeting.markers).on_axis(sample as f64 / SAMPLE_RATE as f64)
+    }
+    /// Jetzt auf der Zeitachse des Meetings (Sekunden seit dem Start, mit Pausen)
+    fn axis_now(&self) -> f64 {
+        self.axis(self.recorded_samples()) + self.pause.as_ref().map_or(0., |p| self.paused_ms(p) as f64 / 1000.)
+    }
+    pub fn mark_now(&mut self, text: String) -> Result<()> {
+        self.mark(self.axis_now(), text)
+    }
     pub fn samples(&self, speaker: Speaker) -> u64 {
         self.tracks[track_index(speaker)].samples
     }
@@ -1269,22 +1452,30 @@ impl MeetingSession {
     /// Insert silence for packets received after an idle loopback gap; alignment is on a common sample timeline.
     pub fn push_at(&mut self, speaker: Speaker, start_sample: u64, pcm: &[i16]) -> Result<()> {
         let current = self.samples(speaker);
-        let mut gap = start_sample.saturating_sub(current);
+        self.fill(speaker, start_sample)?;
+        let overlap = current.saturating_sub(start_sample).min(pcm.len() as u64) as usize;
+        self.push(speaker, &pcm[overlap..])
+    }
+    fn fill(&mut self, speaker: Speaker, until: u64) -> Result<()> {
+        let mut gap = until.saturating_sub(self.samples(speaker));
         let zeros = [0; RATE];
-        while gap > 0 {
+        while gap > 0 && self.pause.is_none() {
             let n = gap.min(zeros.len() as u64) as usize;
             self.append(speaker, &zeros[..n], false)?;
             gap -= n as u64;
         }
-        let overlap = current.saturating_sub(start_sample).min(pcm.len() as u64) as usize;
-        self.push(speaker, &pcm[overlap..])
+        Ok(())
     }
 
     /// Gap-Füllung (`real = false`) zählt nicht als Lebenszeichen der Spur.
     fn append(&mut self, speaker: Speaker, pcm: &[i16], real: bool) -> Result<()> {
+        if self.pause.is_some() {
+            return Ok(());
+        }
         let now = self.clock.now_ms();
         let keeps_audio = self.mode().keeps_audio();
         let i = track_index(speaker);
+        let call_audible = self.call_heard_ms.is_some_and(|heard| now.saturating_sub(heard) < CALL_ECHO_MS);
         let t = &mut self.tracks[i];
         if let Some(disk) = &mut t.disk {
             disk.write_block(pcm)?;
@@ -1292,17 +1483,28 @@ impl MeetingSession {
         t.samples += pcm.len() as u64;
         // Ohne Live-Erkennung liegt das Audio nur auf der Platte; der Checkpoint bleibt, wo live aufgehört hat.
         let buffered = t.live || !keeps_audio;
-        if buffered {
+        if !real && buffered && t.pending.is_empty() {
+            // Alles Gesagte ist erkannt: Eine Lücke braucht weder Speicher noch Erkennung.
+            t.checkpoint = t.samples;
+            t.submitted = t.samples;
+        } else if buffered {
             t.pending.extend_from_slice(pcm);
         }
         if real && !pcm.is_empty() {
             t.monitor.observe(now, pcm);
             t.level = rms(pcm);
             match speaker {
-                Speaker::Du => self.mic_level = t.level,
+                Speaker::Du => {
+                    self.mic_level = t.level;
+                    t.voice.observe(pcm, call_audible);
+                }
                 Speaker::Gegenüber => {
                     self.sys_level = t.level;
-                    self.system_heard |= dbfs(pcm) > SILENCE_DBFS;
+                    let heard = dbfs(pcm) > SILENCE_DBFS;
+                    self.system_heard |= heard;
+                    if heard {
+                        self.call_heard_ms = Some(now);
+                    }
                 }
             }
         }
@@ -1365,18 +1567,22 @@ impl MeetingSession {
     fn submit(&mut self, i: usize, flush: bool) {
         let Some(provider) = &self.provider else { return };
         let now = self.clock.now_ms();
+        let cuts = cuts(&pauses(&self.meeting.markers));
         let t = &mut self.tracks[i];
         if !t.live || now < t.retry_at_ms {
             return;
         }
         // Höchstens `LIVE_QUEUE` Fenster unterwegs; was nicht passt, folgt im nächsten Takt.
         while self.inflight < LIVE_QUEUE {
-            let available = (t.samples - t.submitted) as usize;
+            // Vor einer Pause endet jedes Fenster; was davor gesagt ist, wartet nicht auf eine Sprechpause.
+            let until = piece_end(&cuts, t.submitted, t.samples);
+            let flush = flush || self.pause.is_some() || cuts.contains(&until);
+            let available = (until - t.submitted) as usize;
             let offset = (t.submitted - t.checkpoint) as usize;
             let end = offset + available;
             let take = if available >= LIVE_MAX {
                 LIVE_MAX
-            } else if available > 0 && (flush || (available >= LIVE_MIN && rms(&t.pending[end - LIVE_TAIL..end]) < LIVE_QUIET_RMS)) {
+            } else if available > 0 && (flush || (available >= LIVE_MIN && is_pause(&t.pending[offset..end], LIVE_TAIL))) {
                 available
             } else {
                 return;
@@ -1419,16 +1625,14 @@ impl MeetingSession {
         let advance = end.saturating_sub(t.checkpoint);
         t.pending.drain(..(advance as usize).min(t.pending.len()));
         t.checkpoint += advance;
-        let (start, end) = (result.start as f64 / SAMPLE_RATE as f64, end as f64 / SAMPLE_RATE as f64);
         self.live_error = None;
         if let Some(text) = text {
+            let (start, end) = on_axis(&pauses(&self.meeting.markers), result.start, result.len);
             let segment = MeetingSegment::new(start, end, TRACKS[result.track], text);
             self.segments_changed |= add_live_segment(&mut self.meeting, segment);
         }
         self.meeting.live_through = LiveCheckpoint { mic: self.tracks[0].checkpoint, system: self.tracks[1].checkpoint };
-        if let Err(error) = self.store.save(&self.meeting) {
-            self.live_error = Some(format!("Text konnte nicht gesichert werden: {error}"));
-        }
+        self.save_live();
     }
 
     fn apply_title_request(&mut self) {
@@ -1453,16 +1657,17 @@ impl MeetingSession {
             .map(|t| t.checkpoint)
             .min()
             .filter(|&c| c > 0)
-            .map(|c| c as f64 / SAMPLE_RATE as f64);
+            .map(|c| self.axis(c));
         let backlog_sec = live_tracks
             .iter()
             .map(|t| (t.samples - t.checkpoint) as f64 / SAMPLE_RATE as f64)
             .fold(0., f64::max);
+        let paused = self.pause.is_some();
         let tracks = [0, 1].map(|i| {
             let t = &self.tracks[i];
             TrackView {
-                level: if now.saturating_sub(t.monitor.last_data_ms) <= LEVEL_HOLD_MS { t.level } else { 0. },
-                health: t.monitor.health(now),
+                level: if !paused && now.saturating_sub(t.monitor.last_data_ms) <= LEVEL_HOLD_MS { t.level } else { 0. },
+                health: if paused { TrackHealth::Ok } else { t.monitor.health(now) },
                 has_data: t.samples > 0,
                 live: t.live,
             }
@@ -1472,17 +1677,18 @@ impl MeetingSession {
             .zip(&tracks)
             .find_map(|(&speaker, view)| {
                 // Loopback liefert bei Stille keine Pakete: Call-Ton warnt nur, wenn er schon zu hören war und dann ausbleibt.
-                if speaker == Speaker::Gegenüber && (view.health != TrackHealth::NoData || !self.system_heard) {
+                if speaker == Speaker::Gegenüber && (view.health != TrackHealth::NoData || self.call_heard_ms.is_none()) {
                     return None;
                 }
                 track_warning(speaker, view.health, self.tracks[track_index(speaker)].monitor.quiet_sec(now, view.health))
             })
             .or_else(|| self.live_error.clone())
+            .or_else(|| (!paused && self.tracks[0].voice.too_quiet()).then(|| QUIET_VOICE.into()))
             .or_else(|| (self.lost_sec > 0.).then(|| format!(
                 "Spracherkennung kam nicht hinterher: {} s Ton ohne Text verworfen.",
                 self.lost_sec.round() as u64
             )));
-        let elapsed_sec = self.tracks.iter().map(|t| t.samples).max().unwrap_or(0) as f64 / SAMPLE_RATE as f64;
+        let elapsed_sec = self.recorded_samples() as f64 / SAMPLE_RATE as f64;
         let mut view = self.shared.view.lock().unwrap_or_else(PoisonError::into_inner);
         if self.shared.title.lock().unwrap_or_else(PoisonError::into_inner).is_none() {
             view.title = self.meeting.title.clone();
@@ -1493,6 +1699,7 @@ impl MeetingSession {
         }
         view.markers = self.meeting.markers.clone();
         view.elapsed_sec = elapsed_sec;
+        view.paused = paused;
         view.saved_through_sec = saved_through_sec;
         view.backlog_sec = backlog_sec;
         view.tracks = tracks;
@@ -1504,7 +1711,7 @@ impl MeetingSession {
         if !ts_sec.is_finite() || ts_sec < 0. {
             return Err(MeetingError::Invalid);
         }
-        self.meeting.markers.push(MeetingMarker { ts_sec, text });
+        self.meeting.markers.push(MeetingMarker::new(ts_sec, text));
         if let Err(error) = self.store.save(&self.meeting) {
             self.meeting.markers.pop();
             return Err(error);
@@ -1517,13 +1724,25 @@ impl MeetingSession {
         self.finish_with_warning(engine, None)
     }
 
+    /// Die Geräte sind zu, hier endet das Meeting. Ein Stopp in der Pause liegt damit hinter der letzten Notiz, und was danach
+    /// noch dauert (Modell laden, Rest erkennen), zählt nicht mit. Dauer und Ende stehen sofort auf der Platte: Ein Absturz in
+    /// dieser Zeit ändert sie nicht mehr.
+    pub fn close(&mut self) {
+        let paused_at = self.pause.as_ref().map_or(0, |p| p.at);
+        self.meeting.duration_sec = self.tracks.iter().map(|t| t.samples).fold(paused_at, u64::max) as f64 / SAMPLE_RATE as f64;
+        if self.pause.is_some() && self.meeting.stopped_sec.is_none() {
+            self.meeting.stopped_sec = Some(self.axis_now());
+        }
+        self.save_live();
+    }
+
     pub fn finish_with_warning(mut self, engine: Option<&SharedEngine>, warning: Option<String>) -> Result<Meeting> {
+        self.close();
         self.settle();
         self.apply_title_request();
         let cancelled = self.cancelled.load(Ordering::Acquire);
-        let Self { store, mut meeting, tracks, provider, .. } = self;
-        meeting.duration_sec = tracks.iter().map(|t| t.samples).max().unwrap_or(0) as f64 / SAMPLE_RATE as f64;
-        meeting.capture_warning = warning;
+        let Self { store, mut meeting, tracks, provider, pause, .. } = self;
+        meeting.capture_warning = warning.or_else(|| pause.and_then(|p| p.warning));
         meeting.live_through = LiveCheckpoint { mic: tracks[0].checkpoint, system: tracks[1].checkpoint };
         if meeting.recording_mode.keeps_audio() {
             meeting.transition(Phase::FinalizingAudio);
@@ -1543,17 +1762,19 @@ impl MeetingSession {
         store.save(&meeting)?;
         // Abbruch: keine Resterkennung, die Minuten dauern könnte.
         let engine = if cancelled { None } else { engine.cloned().or_else(|| provider.and_then(|p| p())) };
+        let pauses = pauses(&meeting.markers);
+        let cuts = cuts(&pauses);
         let mut lost = false;
         for (i, mut t) in tracks.into_iter().enumerate() {
             let mut start = t.checkpoint;
             let mut pending = std::mem::take(&mut t.pending);
             while !pending.is_empty() && !lost {
-                let rest = pending.split_off(pending.len().min(LIVE_MAX));
+                let piece = (piece_end(&cuts, start, t.samples) - start) as usize;
+                let rest = pending.split_off(piece.min(LIVE_MAX));
                 let len = pending.len() as u64;
                 match recognize(engine.as_ref(), std::mem::replace(&mut pending, rest)) {
                     LiveOutcome::Text(text) => {
-                        let ts = start as f64 / SAMPLE_RATE as f64;
-                        let end = (start + len) as f64 / SAMPLE_RATE as f64;
+                        let (ts, end) = on_axis(&pauses, start, len);
                         add_live_segment(&mut meeting, MeetingSegment::new(ts, end, TRACKS[i], text));
                     }
                     LiveOutcome::Silent | LiveOutcome::Skipped => {}
@@ -1606,6 +1827,11 @@ mod tests {
         assert!(merged.starts_with("Mikrofon ist seit 3 s stumm"), "{merged}");
         assert!(merged.contains("Systemton wurde getrennt"), "{merged}");
         view.tracks[0].health = TrackHealth::Ok;
+        view.warning = Some(QUIET_VOICE.into());
+        assert!(merge_warnings(sys.clone(), Some(&view)).unwrap().starts_with("Mikrofon ist sehr leise"));
+        for raw in ["0x88890004", "0x80070005", "0x80070490", "0x88890008", "x"] {
+            assert!(!call_only(&calm_capture_error("Mikrofon", raw)) && call_only(&calm_capture_error("Systemton", raw)), "{raw}");
+        }
         view.warning = None;
         assert_eq!(merge_warnings(sys.clone(), Some(&view)), sys);
         assert_eq!(merge_warnings(None, None), None);
@@ -1662,6 +1888,249 @@ mod tests {
             assert_eq!(meeting.segments[0].ts_sec, 30.);
             assert_eq!(meeting.segments[0].end_sec, Some(30.02));
             assert!(reopened.exportable().unwrap().is_empty());
+        }
+    }
+
+    /// Nennt jedes Stück nach seinem Pegel: So zeigt der Text, aus welchem Abschnitt der Ton stammt.
+    struct ByLevel;
+    impl tell_core::asr::AsrEngine for ByLevel {
+        fn name(&self) -> String {
+            "level".into()
+        }
+        fn transcribe(&self, samples: &[f32], _: u32) -> std::result::Result<String, tell_core::asr::AsrError> {
+            let mut levels: Vec<i32> = samples.iter().map(|s| (s * 32768.).round() as i32).filter(|l| *l != 0).collect();
+            levels.dedup();
+            Ok(format!("Pegel {levels:?}"))
+        }
+    }
+
+    /// (Sitzung, Uhr in ms): Sprache `level` auf der Spur, Uhr läuft mit
+    fn paused_session(home: &Path, mode: RecordingMode, live: bool) -> (MeetingSession, Arc<AtomicU64>) {
+        let consent = RecordingConsent { given_at: 1_000., by: ConsentChannel::Verbal };
+        let mut s = MeetingSession::start(MeetingStore::new(home), MeetingPrivacy::Standard, mode, 1_000., consent).unwrap();
+        let clock = Arc::new(AtomicU64::new(7_000));
+        s.use_manual_clock(clock.clone());
+        if live {
+            s.set_engine_provider(Arc::new(|| Some(Arc::new(ByLevel) as SharedEngine)));
+        }
+        (s, clock)
+    }
+
+    fn speak(s: &mut MeetingSession, clock: &AtomicU64, speaker: Speaker, level: i16, ms: u64) {
+        clock.fetch_add(ms, Ordering::SeqCst);
+        s.push(speaker, &vec![level; (ms * 16) as usize]).unwrap();
+    }
+
+    /// Drei Abschnitte mit zwei Pausen. Live, nachträglich aus der WAV und als Rest aus dem RAM muss dasselbe herauskommen.
+    #[test]
+    fn a_pause_splits_text_and_leaves_no_trace_in_duration_or_audio() {
+        for (mode, live) in [
+            (RecordingMode::MemoryOnlyTranscript, true),
+            (RecordingMode::MemoryOnlyTranscript, false),
+            (RecordingMode::LocalAudio, true),
+            (RecordingMode::LocalAudio, false),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let (mut s, clock) = paused_session(tmp.path(), mode, live);
+            let id = s.meeting().id.clone();
+            speak(&mut s, &clock, Speaker::Du, 1000, 2_000);
+            s.pause(None);
+            s.pause(None); // doppelt: ändert nichts
+            s.push(Speaker::Du, &[9000; 1600]).unwrap(); // verspäteter Block
+            clock.fetch_add(600_000, Ordering::SeqCst);
+            s.mark_now("in der Pause".into()).unwrap();
+            s.tick();
+            let view = s.live().view();
+            assert!(view.paused && view.warning.is_none() && view.elapsed_sec == 2., "{view:?}");
+            assert_eq!(view.status(1_000.).as_deref(), Some("Pausiert"));
+            assert_eq!(s.resume(Ok(())).unwrap(), Some(32_000));
+            assert_eq!(s.resume(Ok(())).unwrap(), None);
+            speak(&mut s, &clock, Speaker::Du, 2000, 1_000);
+            speak(&mut s, &clock, Speaker::Gegenüber, 3000, 1_000);
+            s.settle();
+            s.pause(None);
+            clock.fetch_add(60_000, Ordering::SeqCst);
+            s.resume(Ok(())).unwrap();
+            speak(&mut s, &clock, Speaker::Gegenüber, 4000, 500);
+            let engine: SharedEngine = Arc::new(ByLevel);
+            let m = s.finish(Some(&engine)).unwrap();
+            let at = format!("{mode:?} live={live}");
+            assert_eq!(m.duration_sec, 4.5, "{at}: Dauer enthält eine Pause");
+            let marks: Vec<_> = m.markers.iter().map(|k| (k.ts_sec, k.text.as_str())).collect();
+            assert_eq!(marks, [(2., "Pausiert"), (602., "in der Pause"), (602., "Fortgesetzt"), (604., "Pausiert"), (664., "Fortgesetzt")], "{at}");
+            let mut segments: Vec<_> = m.segments.iter().map(|s| (s.ts_sec, s.end_sec.unwrap(), s.text.clone())).collect();
+            segments.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.2.cmp(&b.2)));
+            assert!(segments.iter().all(|(ts, end, _)| *end <= 2. || (*ts >= 602. && *end <= 604.) || *ts >= 664.), "{at}: {segments:?}");
+            let texts: Vec<_> = segments.iter().map(|s| s.2.as_str()).collect();
+            assert_eq!(texts, ["Pegel [1000]", "Pegel [2000]", "Pegel [3000]", "Pegel [4000]"], "{at}: {segments:?}");
+            if mode.keeps_audio() {
+                for track in ["mic", "system"] {
+                    let wavs = RecordingStore::new(MeetingStore::new(tmp.path()).audio_dir(&id).unwrap().join(track)).recover().unwrap();
+                    assert_eq!(wavs.len(), 1, "{at}");
+                    assert!(fs::metadata(&wavs[0].wav).unwrap().len() <= wav::HEADER_LEN + 2 * 72_000, "{at}: Pause in der Aufnahme");
+                }
+            }
+        }
+    }
+
+    /// Ohne eine offene Spur bleibt die Pause, wie sie war. Der nächste Versuch nimmt im selben Meeting weiter auf.
+    #[test]
+    fn a_resume_without_any_open_track_stays_paused_and_says_why() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut s, clock) = paused_session(tmp.path(), RecordingMode::MemoryOnlyTranscript, true);
+        speak(&mut s, &clock, Speaker::Du, 1000, 2_000);
+        s.pause(None);
+        clock.fetch_add(5_000, Ordering::SeqCst);
+        let error = s.resume(Err("Mikrofon fehlt.".into())).unwrap_err().to_string();
+        assert!(error.starts_with("Mikrofon fehlt.") && error.contains("bleibt pausiert"), "{error}");
+        clock.fetch_add(5_000, Ordering::SeqCst);
+        s.push(Speaker::Du, &[9000; 1600]).unwrap();
+        s.tick();
+        let view = s.live().view();
+        assert!(s.paused() && view.paused && view.elapsed_sec == 2., "{view:?}");
+        assert_eq!(s.meeting().markers.len(), 1, "keine Marke „Fortgesetzt“");
+        assert_eq!(s.resume(Ok(())).unwrap(), Some(32_000));
+        assert_eq!(s.meeting().markers[1].ts_sec, 12.);
+        assert_eq!(s.resume(Err("Mikrofon fehlt.".into())).unwrap(), None, "nicht pausiert, also auch kein Fehler");
+    }
+
+    /// Nach 10 s pausiert, bei 60 s notiert, bei 90 s gestoppt: Die Dauer zählt nur den Ton, das Ende die Uhr.
+    #[test]
+    fn stopping_in_a_pause_ends_the_meeting_at_the_clock_not_at_the_last_sound() {
+        for mode in [RecordingMode::MemoryOnlyTranscript, RecordingMode::LocalAudio] {
+            let tmp = tempfile::tempdir().unwrap();
+            let (mut s, clock) = paused_session(tmp.path(), mode, true);
+            speak(&mut s, &clock, Speaker::Du, 1000, 10_000);
+            s.pause(None);
+            clock.fetch_add(50_000, Ordering::SeqCst);
+            s.write_note(Some("n"), "Angebot bis Freitag", 60.).unwrap();
+            // Was ein Absturz genau jetzt zurückließe: Die Notiz liegt nie hinter dem Ende.
+            let crashed = MeetingStore::new(tmp.path()).get_optional(&s.meeting().id).unwrap().unwrap();
+            assert_eq!((crashed.duration_sec, crashed.end_sec()), (10., 60.));
+            clock.fetch_add(30_000, Ordering::SeqCst);
+            s.close();
+            clock.fetch_add(20_000, Ordering::SeqCst); // das Modell lädt noch
+            let engine: SharedEngine = Arc::new(ByLevel);
+            let id = s.finish(Some(&engine)).unwrap().id;
+            let m = MeetingStore::new(tmp.path()).get_optional(&id).unwrap().unwrap();
+            assert_eq!((m.duration_sec, m.end_sec()), (10., 90.), "{mode:?}");
+        }
+    }
+
+    /// Nach dem Stopp lädt das Modell bis zu zwei Minuten. Stürzt Tell dabei ab, steht das Ende schon auf der Platte.
+    #[test]
+    fn a_crash_while_the_model_loads_keeps_the_stop() {
+        for mode in [RecordingMode::MemoryOnlyTranscript, RecordingMode::LocalAudio] {
+            let tmp = tempfile::tempdir().unwrap();
+            let store = MeetingStore::new(tmp.path());
+            let (mut s, clock) = paused_session(tmp.path(), mode, false);
+            let id = s.meeting().id.clone();
+            speak(&mut s, &clock, Speaker::Du, 1000, 10_000);
+            s.pause(None);
+            clock.fetch_add(50_000, Ordering::SeqCst);
+            s.write_note(Some("n"), "Angebot bis Freitag", 60.).unwrap();
+            clock.fetch_add(30_000, Ordering::SeqCst);
+            s.close();
+            drop(s);
+            let span = || store.get_optional(&id).unwrap().map(|m| (m.duration_sec, m.end_sec())).unwrap();
+            assert_eq!(span(), (10., 90.), "{mode:?}: direkt nach dem Stopp");
+            store.recover_interrupted().unwrap();
+            assert_eq!(span(), (10., 90.), "{mode:?}: nach der Wiederherstellung");
+            if mode.keeps_audio() {
+                let engine: SharedEngine = Arc::new(ByLevel);
+                store.transcribe_saved(&id, &engine).unwrap();
+                assert_eq!(span(), (10., 90.), "{mode:?}: nach dem Nachholen des Texts");
+            }
+        }
+    }
+
+    /// Auch ohne Pause davor zählt beim Absturz alles, was bis zum Stopp aufgenommen war.
+    #[test]
+    fn a_crash_after_a_stop_without_a_pause_keeps_the_duration() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut s, clock) = paused_session(tmp.path(), RecordingMode::MemoryOnlyTranscript, false);
+        let id = s.meeting().id.clone();
+        speak(&mut s, &clock, Speaker::Du, 1000, 10_000);
+        s.close();
+        drop(s);
+        let m = MeetingStore::new(tmp.path()).get_optional(&id).unwrap().unwrap();
+        assert_eq!((m.duration_sec, m.end_sec()), (10., 10.));
+    }
+
+    /// Absturz oder Stopp in der Pause verlieren nichts und melden keinen Ausfall. Ein echter Ausfall davor bleibt sichtbar.
+    #[test]
+    fn ending_in_a_pause_keeps_everything_and_reports_only_real_failures() {
+        for warning in [None, Some("Mikrofon wurde getrennt.".to_string())] {
+            let tmp = tempfile::tempdir().unwrap();
+            let (mut s, clock) = paused_session(tmp.path(), RecordingMode::MemoryOnlyTranscript, true);
+            speak(&mut s, &clock, Speaker::Du, 1000, 2_000);
+            s.pause(warning.clone());
+            s.settle();
+            clock.fetch_add(60_000, Ordering::SeqCst);
+            // Was ein Absturz genau jetzt zurückließe
+            let crashed = MeetingStore::new(tmp.path()).get_optional(&s.meeting().id).unwrap().unwrap();
+            assert_eq!((crashed.duration_sec, crashed.segments.len(), crashed.markers.len()), (2., 1, 1));
+            let m = s.finish(None).unwrap();
+            assert_eq!((m.duration_sec, m.segments.len()), (2., 1));
+            assert_eq!(m.capture_warning, warning);
+            assert_eq!(m.lifecycle.unwrap().phase, if warning.is_none() { Phase::Ready } else { Phase::PartialRecovery });
+        }
+    }
+
+    #[test]
+    fn the_first_sentence_after_a_pause_starts_a_new_paragraph() {
+        let segments = [(0., 2.), (2.5, 3.), (3.4, 5.)].map(|(a, b)| MeetingSegment::new(a, b, Speaker::Du, format!("ab {a}")));
+        assert_eq!(paragraphs(&segments, &Pauses::default()).len(), 1);
+        let short = pauses(&[MeetingMarker::pause(3., PauseMark::Paused), MeetingMarker::pause(3.4, PauseMark::Resumed)]);
+        let mut m = Meeting::new(MeetingPrivacy::Standard, 0.);
+        (m.segments, m.markers) = (segments.to_vec(), vec![MeetingMarker::pause(3., PauseMark::Paused), MeetingMarker::pause(3.4, PauseMark::Resumed)]);
+        let text = m.to_markdown();
+        let at = |part: &str| text.find(part).unwrap();
+        assert!(at("ab 2.5") < at("*Pausiert*") && at("*Pausiert*") < at("*Fortgesetzt*") && at("*Fortgesetzt*") < at("ab 3.4"), "{text}");
+        let split: Vec<_> = paragraphs(&segments, &short).into_iter().map(|p| p.ts_sec).collect();
+        assert_eq!(split, [0., 3.4]);
+    }
+
+    /// Wer leise spricht, landet trotzdem im Text, live wie aus der Datei, und erfährt nach 8 s davon. Die WAV bleibt, wie sie war.
+    #[test]
+    fn a_quiet_voice_is_recognized_and_warned_about_while_the_recording_stays_untouched() {
+        struct Loud;
+        impl tell_core::asr::AsrEngine for Loud {
+            fn name(&self) -> String {
+                "loud".into()
+            }
+            fn transcribe(&self, pcm: &[f32], _: u32) -> std::result::Result<String, tell_core::asr::AsrError> {
+                let heard = pcm.chunks(320).any(|f| (f.iter().map(|s| s * s).sum::<f32>() / f.len() as f32).sqrt() > 0.01);
+                Ok(if heard { "Stimme".into() } else { String::new() })
+            }
+        }
+        let engine: SharedEngine = Arc::new(Loud);
+        // Silben mit −54 dBFS: unverstärkt hört das Modell nichts
+        let voice: Vec<i16> = (0..12 * RATE)
+            .map(|i| i as f64 / RATE as f64 * std::f64::consts::TAU)
+            .map(|t| (92. * (3. * t).sin().max(0.) * (210. * t).sin()).round() as i16)
+            .collect();
+        for live in [true, false] {
+            let tmp = tempfile::tempdir().unwrap();
+            let (mut s, clock) = paused_session(tmp.path(), RecordingMode::LocalAudio, false);
+            if live {
+                let engine = engine.clone();
+                s.set_engine_provider(Arc::new(move || Some(engine.clone())));
+            }
+            for block in voice.chunks(1600) {
+                clock.fetch_add(100, Ordering::SeqCst);
+                s.push(Speaker::Du, block).unwrap();
+            }
+            s.settle();
+            assert_eq!(s.live().view().warning.as_deref(), Some(QUIET_VOICE));
+            assert_eq!(!s.live().view().segments.is_empty(), live);
+            let id = s.meeting().id.clone();
+            let m = s.finish(Some(&engine)).unwrap();
+            assert!(m.segments.iter().any(|s| s.text.contains("Stimme")), "live={live}");
+            let wavs = RecordingStore::new(MeetingStore::new(tmp.path()).audio_dir(&id).unwrap().join("mic")).recover().unwrap();
+            let bytes = fs::read(&wavs[0].wav).unwrap();
+            let stored: Vec<i16> = bytes[wav::HEADER_LEN as usize..].chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
+            assert!(stored == voice, "Aufnahme verändert");
         }
     }
 

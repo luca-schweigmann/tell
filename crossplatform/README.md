@@ -1,5 +1,25 @@
 # Tell Cross-Platform PoC (Linux + Windows)
 
+> **Heutiger Stand:** Tell für Linux ist als `0.3.0` veröffentlicht (`linux-v0.3.0`, 23.12.2026), mit `tell ui`, Meetings, Geräte-Sync
+> und lokalem MCP-Server; nur Clips fehlen dort noch. Maßgeblich sind `linux/README.md` und `linux/RELEASE.md`. Der Text
+> unten ist der Bericht zum Machbarkeitsnachweis samt damaligem Plan.
+> Für Windows ist heute der [Microsoft Store (MSIX)](windows/packaging/SIGNPATH.md) der signierte Hauptweg.
+> Setup und portable ZIP auf GitHub bleiben unsignierte Vorschauen.
+
+## Geräteverlust bei blockiertem Schlüsselwechsel
+
+Windows und Linux behalten den bisherigen Schlüssel, solange Pakete unlesbar sind. Versuche zunächst einen neuen Abgleich.
+Musst du ein verlorenes Gerät sofort ausschließen, sichere die lokalen Daten der erreichbaren Geräte.
+Änderungen, die nur auf dem Relay liegen, gehen beim Leeren verloren.
+
+1. Öffne im Geräte-Sync **Erweitert** und bestätige **Sync-Tresor leeren** mit `LEEREN`. Tell trennt diesen Rechner und behält die lokale Bibliothek.
+2. Wähle **Neuen Sync starten**. Sichere die neuen zwölf Wörter und kopple nur die verbliebenen Geräte mit dem neuen Tresor.
+
+Das verlorene Gerät behält seine lokalen Kopien. Geräte mit den alten Wörtern können wieder in den alten Tresor schreiben.
+Für Android gilt der [Ablauf mit separatem Entkoppeln](../android/README.md#geräte-sync).
+
+## Historischer Machbarkeitsnachweis
+
 Stand 29.11.2026, Branch `feat/tell-crossplatform-poc`. Nichts hier ist Teil von Tell macOS: `TellCore/`, `app/` und
 `/Applications/Tell.app` bleiben unberührt. Dieser Ordner hält einen schlanken Rust-Kern (`tell-core-rs/`), die
 Benchmark-Skripte (`bench/`) und den Plan für Linux und Windows 11.
@@ -23,7 +43,7 @@ Python und ohne PyTorch. Default-Features und bestehende Builds bleiben unverän
 cargo build --release --manifest-path tell-core-rs/Cargo.toml --features sherpa,cohere-onnx
 tell config set asr-engine cohere-nano     # zurück: parakeet
 tell config set cohere-mode clean          # oder verbatim
-tell config set cohere-language auto       # oder de, en, …
+tell config set cohere-language auto       # oder de, mehrere mit Komma: de,en
 tell doctor                                # sagt, was für Cohere noch fehlt
 ```
 
@@ -65,9 +85,11 @@ dem Bundle bei.
 
 - **Modell:** Parakeet TDT 0.6B v3 als sherpa-onnx-Export (`csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8`,
   Encoder-SHA256 `1afbe69c1ffdabee…`, auf allen drei Maschinen identisch) und FP32 (`csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3`).
-  Unter Linux wird seit 14.12.2026 der korrigierte INT8-Encoder `269c3819b33395c9…` ausgeliefert (29 Faltungen bleiben FP32,
-  k2-fsa/sherpa-onnx#4510), unter Windows Parakeet Ultra aus `windows/packaging/build-ultra-int8.py`: 6,2 statt 12,5 %
-  Wortfehler auf 465 Diktaten, keine englischen Passagen. Die Tabellen unten stammen noch vom alten Encoder, der bei
+  Unter Linux laden Installer und AppImage über [fetch-model.sh](linux/share/fetch-model.sh) den hier gemessenen
+  INT8-Encoder `1afbe69c1ffdabee…` aus Revision `ed5d745623472f97cfc2e6c2916ee248798fc5a8`. Am 14.12.2026 wechselte
+  der Modellzweig `main` auf `269c3819b33395c9…`. Ein Wechsel in Tell erfordert eine neue Messung.
+  Unter Windows kommt Parakeet Ultra aus `windows/packaging/build-ultra-int8.py` zum Einsatz (6,2 statt 12,5 %
+  Wortfehler auf 465 Diktaten, keine englischen Passagen). Die Tabellen unten stammen vom alten Encoder, der bei
   Pausen ganze Sätze ausließ.
   Ein offizielles FP16-Export für sherpa-onnx gibt es nicht (das HF-Repo `…-v3-fp16` ist leer); auf CPU wäre FP16 in
   ONNX Runtime ohnehin langsamer als INT8, weil x86 ohne AVX512-FP16 intern auf FP32 hochrechnet.
@@ -220,8 +242,7 @@ baut die Crate `linux/`.
   aller 10 Clips: Text identisch mit der Python-Messung (WER 5,67 %), 0 leere Ergebnisse.
 - **Offen:** Wayland-Portal-Hotkey nur erkannt, nicht gebunden. X11-Griff und Mehrformat-Zwischenablage laufen gegen echte
   Server (Xvfb mit XTEST, sway headless; `linux/live-check.sh`), warmes Mikrofon und Windows-Vorab-Erkennung nur in Tests;
-  nichts davon an echter Hardware mit Mikrofon. Auto-Lernen ohne Feldbeobachtung (nur `tell correct`); Kontext-Chamäleon
-  nicht portiert.
+  nichts davon an echter Hardware mit Mikrofon. Auto-Lernen unter Linux ohne Feldbeobachtung (nur `tell correct`).
 
 ## Windows-11-Umsetzungsplan
 

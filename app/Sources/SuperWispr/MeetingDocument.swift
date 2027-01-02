@@ -123,8 +123,8 @@ struct MeetingDocumentView: View {
         if meetings.isFinished && meetings.tab == .enhanced {
             MeetingEnhancedView(meetings: meetings)
         } else {
-            MeetingNotesEditor(meetings: meetings, showStamps: meetings.isRecording || meetings.isFinished,
-                               stampsOnHover: meetings.isRecording)
+            MeetingNotesEditor(meetings: meetings, showStamps: meetings.isActive || meetings.isFinished,
+                               stampsOnHover: meetings.isActive)
         }
     }
 }
@@ -181,12 +181,15 @@ struct MeetingHeaderView: View {
                     .help(title.isEmpty ? "Meeting benennen" : title)
                     .accessibilityLabel("Meeting-Titel")
             }
-            if meetings.isRecording { live }
+            if meetings.isActive {
+                live
+                pauseButton
+            }
             primary
         }
         // außerhalb der Spalte und ohne eigene Breite: der Titel springt nie
         .overlay(alignment: .leading) {
-            if !meetings.isRecording {
+            if !meetings.isActive {
                 IconButton(systemImage: "chevron.left", label: "Alle Meetings", help: "Alle Meetings") { meetings.showList() }
                     .frame(width: MeetingLayout.backSlot)
                     .offset(x: -(MeetingLayout.backSlot + 10))
@@ -194,32 +197,49 @@ struct MeetingHeaderView: View {
         }
     }
 
-    /// Zwei Spuren, Signet und Uhr: nur während der Aufnahme
+    /// Zwei Spuren, Signet und Uhr. In der Pause „Pausiert“ und die stehende Uhr.
     private var live: some View {
         HStack(spacing: 14) {
             if meetings.videoState.isRecording { RecVideoBadge() }
-            HStack(spacing: 12) {
-                MeetingLevelMeter(label: "Du", level: meetings.micLevel, warn: meetings.micHealth.isProblem, now: meetings.monotonic)
-                MeetingLevelMeter(label: "Gegenüber", level: meetings.systemLevel, warn: meetings.callSilent, now: meetings.monotonic)
+            if meetings.isRecording {
+                HStack(spacing: 12) {
+                    MeetingLevelMeter(label: "Du", level: meetings.micLevel, warn: meetings.micHealth.isProblem, now: meetings.monotonic)
+                    MeetingLevelMeter(label: "Gegenüber", level: meetings.systemLevel, warn: meetings.systemLevelWarning, now: meetings.monotonic)
+                }
             }
             HStack(spacing: 6) {
-                let live = meetings.liveSignal && !meetings.finishing
-                TimelineView(.animation(minimumInterval: 1 / MeetingLevelMeter.fps, paused: !live)) { _ in
-                    let t = meetings.monotonic()
-                    MeetingHeaderMark(isLive: live, level: max(meetings.micLevel.perceptual(now: t), meetings.systemLevel.perceptual(now: t)))
+                if meetings.isPaused {
+                    Text("Pausiert").fixedSize().accessibilityHidden(true)
+                } else {
+                    let live = meetings.liveSignal && !meetings.finishing
+                    TimelineView(.animation(minimumInterval: 1 / MeetingLevelMeter.fps, paused: !live)) { _ in
+                        let t = meetings.monotonic()
+                        MeetingHeaderMark(isLive: live, level: max(meetings.micLevel.perceptual(now: t), meetings.systemLevel.perceptual(now: t)))
+                    }
                 }
                 TimelineView(.periodic(from: .now, by: 1)) { _ in
-                    Text(MeetingTime.label(meetings.elapsed))
-                        .font(.system(size: 12.5, weight: .medium))
+                    Text(MeetingTime.label(meetings.recorded))
                         .monospacedDigit()
                         .fixedSize()
                         .foregroundStyle(DS.detail)
                         .contentTransition(.identity)   // s. `PillContent.timerText`
-                        .accessibilityLabel("Aufnahme läuft, \(MeetingTime.label(meetings.elapsed))")
+                        .accessibilityLabel("Aufnahme \(meetings.isPaused ? "pausiert" : "läuft"), \(MeetingTime.label(meetings.recorded))")
                 }
             }
+            .font(.system(size: 12.5, weight: .medium))
         }
         .transition(.opacity)
+    }
+
+    private var pauseButton: some View {
+        Button(meetings.isPaused ? "Fortsetzen" : "Pausieren") {
+            if meetings.isPaused { meetings.resume() } else { Task { await meetings.pause() } }
+        }
+        .buttonStyle(TellSecondaryButtonStyle(height: 30))
+        .frame(minWidth: 88)
+        .disabled(meetings.pausing || meetings.finishing)
+        .help(meetings.isPaused ? "Im selben Meeting weiter mitschreiben" : "Mikrofon und Systemton ausschalten, das Meeting bleibt offen")
+        .accessibilityIdentifier(meetings.isPaused ? "tell.meetings.resume" : "tell.meetings.pause")
     }
 
     @ViewBuilder private var primary: some View {
@@ -233,7 +253,7 @@ struct MeetingHeaderView: View {
 
     private var primaryButton: some View {
         Button(meetings.primaryTitle) {
-            if meetings.isRecording {
+            if meetings.isActive {
                 Task { await meetings.stop() }
             } else if meetings.isFinished {
                 if meetings.drawer == .followUp { meetings.drawer = nil } else { Task { await meetings.showFollowUp() } }
@@ -244,15 +264,15 @@ struct MeetingHeaderView: View {
             }
         }
         .frame(minWidth: 96)
-        .disabled(meetings.finishing || (!meetings.isRecording && !meetings.isFinished && !state.sttReady && !state.previewMeetings)
-                  || (meetings.isFinished && meetings.summary == nil))
+        .disabled(meetings.finishing || (!meetings.isActive && !meetings.isFinished && !state.sttReady && !state.preparingLocalSpeechModel && !state.previewMeetings)
+                  || (meetings.isFinished && (!meetings.canExport || (meetings.summary == nil && meetings.summarizing))))
         .help(help)
     }
 
     private var help: String {
-        if meetings.isRecording { return "Aufnahme beenden, Tell ergänzt danach deine Notizen" }
+        if meetings.isActive { return "Aufnahme beenden, Tell ergänzt danach deine Notizen" }
         if meetings.isFinished { return "Mail-Entwurf mit Beschlüssen und Zusagen, Tell sendet nichts" }
-        return state.sttReady || state.previewMeetings ? "Mitschreiben starten" : "Die Spracherkennung lädt noch."
+        return state.sttReady || state.preparingLocalSpeechModel || state.previewMeetings ? "Mitschreiben starten" : "Das Sprachmodell fehlt noch."
     }
 }
 
@@ -290,7 +310,7 @@ struct MeetingMetaRow: View {
             }
             Toggle("Audio behalten", isOn: Binding(get: { meetings.mode.keepsAudio },
                                                     set: { meetings.mode = $0 ? (meetings.mode.recordsVideo ? .consentVideo : .consentAudio) : .memoryOnlyTranscript }))
-                .disabled(meetings.isRecording || meetings.isFinished)
+                .disabled(meetings.isActive || meetings.isFinished)
             Button(copied ? "Hinweis kopiert" : "Hinweis kopieren") {
                 meetings.copyNotice()
                 copied = true
@@ -302,7 +322,7 @@ struct MeetingMetaRow: View {
                     Button(meetings.shareMenuTitle) {
                         if meetings.isSharedWithAgent { meetings.revokeAgentShare() } else { meetings.shareWithAgent() }
                     }
-                    .disabled(!meetings.isRecording && !meetings.isFinished)
+                    .disabled(!meetings.isActive && !meetings.isFinished)
                 } else {
                     Text(meetings.shareMenuTitle)
                 }
@@ -322,7 +342,7 @@ struct MeetingMetaRow: View {
         .buttonStyle(.plain)
         .menuIndicator(.hidden)
         .fixedSize()
-        .help(meetings.isRecording ? "Datenschutz während der Aufnahme nur strenger" : "Datenschutz, Audio und Freigabe")
+        .help(meetings.isActive ? "Datenschutz während der Aufnahme nur strenger" : "Datenschutz, Audio und Freigabe")
         .accessibilityLabel("Datenschutz: \(words)")
     }
 
@@ -334,14 +354,14 @@ struct MeetingMetaRow: View {
                     Task { try? await Task.sleep(for: .seconds(1.6)); marked = false }
                 }
             } label: {
-                Label(marked ? "Markiert \(MeetingTime.label(meetings.lastMoment ?? 0))" : "Wichtiger Moment",
+                Label(marked ? "Markiert \(MeetingTime.label(meetings.lastMoment ?? 0))" : "Marker",
                       systemImage: marked ? "star.fill" : "star")
                     .monospacedDigit()
                     .contentTransition(.symbolEffect(.replace))
             }
             .buttonStyle(MeetingQuietButtonStyle())
             .help("Markiert diese Stelle im Transkript, für dich und für deinen Agenten")
-            .accessibilityLabel("Wichtigen Moment markieren")
+            .accessibilityLabel("Marker setzen")
         } else if meetings.isFinished {
             HStack(spacing: 14) {
                 Button(meetings.tab == .enhanced ? "Meine Notizen" : "Ergänzt") {
@@ -349,15 +369,15 @@ struct MeetingMetaRow: View {
                 }
                 .buttonStyle(MeetingQuietButtonStyle())
                 Button {
-                    if case .done = meetings.exportState { meetings.revealExport() } else { meetings.export() }
+                    if case .done = meetings.exportState { meetings.revealExport() } else { Task { await meetings.exportWithSummary() } }
                 } label: {
                     if case .done = meetings.exportState { Text("Im Finder zeigen") } else { Text("Exportieren") }
                 }
                 .buttonStyle(MeetingQuietButtonStyle())
-                .disabled(meetings.summary == nil || !meetings.canExport)
+                .disabled(!meetings.canExport || (meetings.summary == nil && meetings.summarizing))
                 .help("Legt Notizen und Transkript als Dateien in deinen Dokumenten ab")
             }
-        } else {
+        } else if !meetings.isPaused {
             Button {
                 meetings.copyNotice()
                 copied = true
@@ -428,9 +448,11 @@ struct MeetingNoticeArea: View {
             MeetingNoticeLine(icon: notice.phase == .ready ? "checkmark.circle" : "exclamationmark.circle",
                               text: label + ", " + time.formatted(date: .abbreviated, time: .standard),
                               urgent: notice.phase != .ready, action: "Gelesen", perform: meetings.acknowledgeResult)
-        } else if !meetings.isRecording && !meetings.isFinished && !state.sttReady && !state.previewMeetings {
-            if state.sttLoading {
-                MeetingNoticeLine(icon: "waveform", text: "Sprachmodell wird geladen … gleich kannst du starten.", urgent: false)
+        } else if !meetings.isFinished && !state.sttReady && !state.previewMeetings {
+            if state.preparingLocalSpeechModel {
+                MeetingNoticeLine(icon: "waveform", text: "Sprachmodell lädt. Tell puffert beim Start bis zu zwei Minuten lokal.", urgent: false)
+            } else if state.sttLoading {
+                MeetingNoticeLine(icon: "arrow.down.circle", text: "Tell lädt das Sprachmodell herunter. Danach kannst du starten.", urgent: false)
             } else {
                 MeetingNoticeLine(icon: "exclamationmark.circle", text: "Das Sprachmodell fehlt noch.", urgent: true,
                                   action: OnboardingCopy.retryLoad) { state.onWarmModel() }
@@ -475,15 +497,15 @@ struct MeetingNoticeLine: View {
     var body: some View {
         HStack(spacing: 7) {
             Image(systemName: icon).font(.system(size: 11.5, weight: .medium))
-            Text(text).font(.system(size: 12.5))
+            Text(text).font(.system(size: 12.5)).fixedSize(horizontal: false, vertical: true)
             if let action {
-                Button(action, action: perform).buttonStyle(MeetingQuietButtonStyle(size: 12.5)).padding(.leading, 6)
+                Button(action, action: perform).buttonStyle(MeetingQuietButtonStyle(size: 12.5)).fixedSize().padding(.leading, 6)
             }
             Spacer(minLength: 0)
         }
         .foregroundStyle(urgent ? DS.warning : DS.detail)
         .padding(.leading, MeetingLayout.gutter)
-        .frame(height: 26)
+        .frame(minHeight: 26)
         .padding(.bottom, 4)
         .accessibilityElement(children: .combine)
     }
@@ -515,14 +537,16 @@ struct MeetingFooter: View {
                 Text(n == 1 ? "1 Aussage ohne sicheren Beleg weggelassen" : "\(n) Aussagen ohne sicheren Beleg weggelassen")
                     .font(.system(size: 11.5))
                     .foregroundStyle(DS.detail)
-            } else if !meetings.isRecording && !meetings.isFinished {
+            } else if meetings.isPaused {
+                Text("Mikrofon und Systemton sind aus").font(.system(size: 12.5)).foregroundStyle(DS.detail)
+            } else if !meetings.isFinished {
                 Text(meetings.mode == .memoryOnlyTranscript ? "Nur Text, kein Audio auf Platte"
                      : meetings.mode.recordsVideo ? "Mit Bild und Ton, nur nach Zustimmung aller" : "Mit Audio, nur nach Zustimmung aller")
                     .font(.system(size: 11.5))
                     .foregroundStyle(DS.detail)
             }
             Spacer(minLength: 12)
-            if meetings.isRecording || meetings.isFinished {
+            if meetings.isActive || meetings.isFinished {
                 Button { meetings.toggleTranscript() } label: {
                     Label("Transkript", systemImage: "sidebar.right")
                         .foregroundStyle(meetings.drawer == .transcript ? Color.primary : DS.detail)

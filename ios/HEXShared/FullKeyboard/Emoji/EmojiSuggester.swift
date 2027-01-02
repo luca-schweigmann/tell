@@ -42,23 +42,13 @@ nonisolated struct EmojiContext: Equatable, Sendable {
 }
 
 /// Ranks emoji for the text before the cursor, on the iPhone: the words' own emoji
-/// (CLDR names and keywords, Hex's chat words), then, when a semantic index is given,
-/// emoji for words near them in meaning, then what you use most.
+/// (CLDR names and keywords, Hex's chat words), then what you use most.
 nonisolated enum EmojiSuggester {
-    /// Finds vocabulary words near a word in meaning, with their similarity (0...1).
-    typealias Neighbors = (String) -> [(word: String, similarity: Float)]
-
     static let minimumScore: Float = 0.12
-    /// A word near in meaning counts this much of a word that matches.
-    static let semanticScale: Float = 0.6
 
     /// Scores every emoji the context points at. Each word adds its best match per emoji;
     /// an emoji several words point at gains a third of the rest.
-    static func contextScores(
-        _ context: EmojiContext,
-        library: EmojiLibrary,
-        neighbors: Neighbors? = nil
-    ) -> [Int: Float] {
+    static func contextScores(_ context: EmojiContext, library: EmojiLibrary) -> [Int: Float] {
         var perWord: [[Int: Float]] = []
 
         for word in context.words {
@@ -71,17 +61,6 @@ nonisolated enum EmojiSuggester {
                 }
                 // The word itself, or its first form that has emoji, is enough.
                 if !best.isEmpty { break }
-            }
-            // Words near in meaning only stand in for a word with no emoji of its own,
-            // so they never push out what the words themselves say.
-            if let neighbors, best.isEmpty {
-                for (near, similarity) in neighbors(word.text) where near != word.text {
-                    guard let hits = library.hits(forWord: near) else { continue }
-                    for hit in hits.prefix(12) {
-                        let value = hit.weight * similarity * semanticScale * word.weight
-                        if value > best[Int(hit.entry), default: 0] { best[Int(hit.entry)] = value }
-                    }
-                }
             }
             perWord.append(best)
         }
@@ -135,12 +114,11 @@ nonisolated enum EmojiSuggester {
     static func suggestions(
         context: EmojiContext,
         library: EmojiLibrary,
-        neighbors: Neighbors? = nil,
         usage: [Int: Float] = [:],
         limit: Int = 8,
         fill: Bool = true
     ) -> [Int] {
-        let scores = contextScores(context, library: library, neighbors: neighbors)
+        let scores = contextScores(context, library: library)
         var ranked = scores
             .filter { $0.value >= minimumScore }
             .map { (entry: $0.key, score: $0.value + 0.1 * min(1, usage[$0.key] ?? 0)) }

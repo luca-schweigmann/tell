@@ -29,7 +29,7 @@ final class MeetingHintPanelController {
     }
 
     private func update(_ s: MeetingSuggestion?) {
-        if let s, !meetings.isRecording { show(s) } else { hide() }
+        if let s, !meetings.isActive { show(s) } else { hide() }
     }
 
     private func show(_ s: MeetingSuggestion) {

@@ -4,13 +4,7 @@ import UIKit
 /// UITextView with each trait on and off, and in a text field):
 /// - The ' and " keys type an opening quote at the start, after a space or a new line, after
 ///   ( [ { or after an opening quote (‘Hi’, (“ok”), ‘“b”’), else a closing one (it’s, 5’9”).
-/// - The keys' language picks the marks (`SmartQuotes.forLanguage`), as each of Apple's
-///   keyboards does: „ “ and ‚ ‘ in German (Swiss too, the apostrophe key typing ‘ even in a
-///   word), « » with no-break spaces inside in French (France, Canada and Switzerland), „ ”
-///   and ‚ ’ in Polish, « » without spaces in Norwegian, Russian and Ukrainian, ” and ’ both
-///   opening and closing in Swedish (”Hej” sa hon, ’ok’), and “ ” and
-///   ‘ ’ in English, Spanish, Italian, Portuguese and Romanian. Serbian, which the simulator
-///   has no keyboard for, gets those too.
+/// - German uses „ “ and ‚ ‘, English uses “ ” and ‘ ’.
 /// - Autocorrect's and suggestions' apostrophes (don’t, I’d) are ’.
 /// - A hyphen typed after a hyphen makes the two an em dash (a--b is a—b, a third stays a hyphen:
 ///   a—-b); delete then takes the dash whole.
@@ -26,15 +20,11 @@ nonisolated struct SmartQuotes: Equatable, Sendable {
 
     static let english = SmartQuotes(openDouble: "\u{201C}", closeDouble: "\u{201D}", openSingle: "\u{2018}", closeSingle: "\u{2019}")
     static let german = SmartQuotes(openDouble: "\u{201E}", closeDouble: "\u{201C}", openSingle: "\u{201A}", closeSingle: "\u{2018}")
-    static let french = SmartQuotes(openDouble: "\u{00AB}\u{00A0}", closeDouble: "\u{00A0}\u{00BB}", openSingle: "\u{2018}", closeSingle: "\u{2019}")
-    static let polish = SmartQuotes(openDouble: "\u{201E}", closeDouble: "\u{201D}", openSingle: "\u{201A}", closeSingle: "\u{2019}")
-    static let swedish = SmartQuotes(openDouble: "\u{201D}", closeDouble: "\u{201D}", openSingle: "\u{2019}", closeSingle: "\u{2019}")
-    static let guillemets = SmartQuotes(openDouble: "\u{00AB}", closeDouble: "\u{00BB}", openSingle: "\u{2018}", closeSingle: "\u{2019}")
 
     static func forLanguage(_ language: KeyboardLanguage) -> SmartQuotes {
         switch language {
         case .german: .german
-        default: .english
+        case .english: .english
         }
     }
 }

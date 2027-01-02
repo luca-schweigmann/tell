@@ -20,6 +20,8 @@ use windows_sys::Win32::{
 #[cfg(target_env = "msvc")]
 use crate::hud::Rect;
 #[cfg(target_env = "msvc")]
+use crate::webview_recovery::{Action, Failure, Recovery};
+#[cfg(target_env = "msvc")]
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 
 /// Datenordner (für das gespeicherte Theme); gesetzt beim ersten `open`
@@ -30,6 +32,11 @@ thread_local! { static WINDOW: RefCell<HWND> = const { RefCell::new(null_mut()) 
 // Zuletzt minimiert: nur der Übergang zurück holt den WebView-Fokus, nicht jedes Bild beim Ziehen der Fenstergröße
 thread_local! { static MINIMIZED: Cell<bool> = const { Cell::new(false) }; }
 thread_local! { static BRUSH: RefCell<HBRUSH> = const { RefCell::new(null_mut()) }; }
+#[cfg(target_env = "msvc")]
+thread_local! { static RECOVERY: RefCell<Recovery> = const { RefCell::new(Recovery::new()) }; }
+// Adresse der Oberfläche, für den Neuaufbau nach einem Absturz
+#[cfg(target_env = "msvc")]
+thread_local! { static URL: RefCell<String> = const { RefCell::new(String::new()) }; }
 #[cfg(target_env = "msvc")]
 thread_local! { static VIEW: RefCell<Option<webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Controller>> = const { RefCell::new(None) }; }
 
@@ -209,8 +216,12 @@ pub fn open(url: &str, home: &Path, route: &str) {
         return;
     }
     #[cfg(target_env = "msvc")]
-    if native(url, home, route).is_ok() {
-        return;
+    {
+        // Selbst geöffnet: Das neue Fenster bekommt wieder einen automatischen Versuch
+        RECOVERY.with(|r| *r.borrow_mut() = Recovery::new());
+        if native(url, home, route, true).is_ok() {
+            return;
+        }
     }
     let _ = home;
     // Edge app mode, otherwise the default browser. No command interpreter.
@@ -256,6 +267,64 @@ unsafe fn work_area(hwnd: HWND) -> Option<Rect> {
     known.then_some(Rect { left: w.left, top: w.top, right: w.right, bottom: w.bottom })
 }
 
+/// `ProcessFailed` als Nachricht an das eigene Fenster (`wparam` = Art): WebView2 verbietet, im Ereignis selbst eine neue
+/// WebView anzulegen
+#[cfg(target_env = "msvc")]
+const WM_PROCESS_FAILED: u32 = WM_APP + 1;
+
+#[cfg(target_env = "msvc")]
+fn note(line: &str) {
+    if let Some(home) = HOME.get() {
+        super::log(home, line);
+    }
+}
+
+/// Fenster und Controller verwerfen; das nächste `open` baut beides neu auf
+#[cfg(target_env = "msvc")]
+fn discard(hwnd: HWND) {
+    let controller = VIEW.with(|v| v.borrow_mut().take());
+    WINDOW.with(|w| *w.borrow_mut() = null_mut());
+    MINIMIZED.with(|m| m.set(false));
+    // SAFETY: eigenes Fenster und eigener Controller im UI-Thread; `CoUninitialize` gehört zum `CoInitializeEx` in `native`.
+    unsafe {
+        if let Some(c) = controller {
+            let _ = c.Close(); // nach einem Browser-Absturz ist er schon zu
+        }
+        DestroyWindow(hwnd);
+        windows::Win32::System::Com::CoUninitialize();
+    }
+}
+
+/// Nach einem WebView2-Absturz: neu laden, neu aufbauen oder verwerfen (`webview_recovery`). Nur im UI-Thread.
+#[cfg(target_env = "msvc")]
+fn recover(hwnd: HWND, kind: i32) {
+    // SAFETY: reine Abfragen auf dem eigenen Fenster.
+    let showing = unsafe { IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 };
+    let action = RECOVERY.with(|r| r.borrow_mut().failed(Failure::from_kind(kind), showing, std::time::Instant::now()));
+    note(&format!("WebView2-Prozess ausgefallen (Art {kind}): {action:?}"));
+    match action {
+        Action::Ignore => {}
+        Action::Reload => {
+            let web = VIEW.with(|v| v.borrow().as_ref().and_then(|c| unsafe { c.CoreWebView2() }.ok()));
+            // SAFETY: COM-Aufruf im UI-Thread auf der WebView dieses Fensters.
+            if !web.is_some_and(|web| unsafe { web.Reload() }.is_ok()) {
+                note("Tell-Fenster ließ sich nicht neu laden, es wird verworfen");
+                discard(hwnd);
+            }
+        }
+        Action::Rebuild => {
+            // SAFETY: reine Abfrage.
+            let active = unsafe { GetForegroundWindow() } == hwnd;
+            discard(hwnd);
+            let (url, home) = (URL.with(|u| u.borrow().clone()), HOME.get());
+            if let Some(Err(e)) = home.map(|home| native(&url, home, "", active)) {
+                note(&format!("Tell-Fenster ließ sich nicht neu aufbauen: {e}"));
+            }
+        }
+        Action::Discard => discard(hwnd),
+    }
+}
+
 #[cfg(target_env = "msvc")]
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match msg {
@@ -279,6 +348,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             }
             let r = &*(l as *const RECT);
             SetWindowPos(hwnd, null_mut(), r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+            0
+        }
+        WM_PROCESS_FAILED => {
+            recover(hwnd, w as i32);
             0
         }
         WM_CLOSE => {
@@ -327,13 +400,14 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
         _ => DefWindowProcW(hwnd, msg, w, l),
     }
 }
+/// `activate`: nach vorn holen. Ein Neuaufbau im Hintergrund nimmt der App, in die gerade diktiert wird, nicht den Fokus.
 #[cfg(target_env = "msvc")]
-fn native(url: &str, home: &Path, route: &str) -> Result<(), Box<dyn std::error::Error>> {
+fn native(url: &str, home: &Path, route: &str, activate: bool) -> Result<(), Box<dyn std::error::Error>> {
     use std::sync::mpsc::channel;
     use webview2_com::{
         CreateCoreWebView2ControllerCompletedHandler,
         CreateCoreWebView2EnvironmentCompletedHandler, Microsoft::Web::WebView2::Win32::*,
-        NavigationStartingEventHandler, NewWindowRequestedEventHandler,
+        NavigationCompletedEventHandler, NavigationStartingEventHandler, NewWindowRequestedEventHandler, ProcessFailedEventHandler,
     };
     use windows::core::PCWSTR;
     use windows::Win32::{
@@ -352,8 +426,12 @@ fn native(url: &str, home: &Path, route: &str) -> Result<(), Box<dyn std::error:
         // Fensterhintergrund in der Farbe der Oberfläche, damit vor dem ersten Paint nichts Weißes aufblitzt
         let dark = dark_now();
         wc.hbrBackground = CreateSolidBrush(theme::colorref(theme::background(dark)));
-        BRUSH.with(|b| *b.borrow_mut() = wc.hbrBackground);
-        RegisterClassW(&wc);
+        let first = RegisterClassW(&wc) != 0;
+        if first {
+            BRUSH.with(|b| *b.borrow_mut() = wc.hbrBackground);
+        } else {
+            DeleteObject(wc.hbrBackground); // Neuaufbau: Die Klasse steht schon und behält ihren Pinsel
+        }
         let hwnd = CreateWindowExW(
             0,
             class.as_ptr(),
@@ -380,6 +458,9 @@ fn native(url: &str, home: &Path, route: &str) -> Result<(), Box<dyn std::error:
         };
         set_window_icons(hwnd);
         chrome(hwnd, dark);
+        if !first {
+            paint_background(hwnd, dark); // das Theme kann ohne Fenster gewechselt haben
+        }
         let result = (|| -> Result<(), Box<dyn std::error::Error>> {
             let (tx, rx) = channel();
             let profile = wide(&home.join("webview").to_string_lossy());
@@ -447,6 +528,31 @@ fn native(url: &str, home: &Path, route: &str) -> Result<(), Box<dyn std::error:
                 })),
                 &mut event,
             )?;
+            let window = hwnd as isize;
+            web.add_ProcessFailed(
+                &ProcessFailedEventHandler::create(Box::new(move |_, args| {
+                    if let Some(args) = args {
+                        let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND::default();
+                        args.ProcessFailedKind(&mut kind)?;
+                        PostMessageW(window as HWND, WM_PROCESS_FAILED, kind.0 as WPARAM, 0);
+                    }
+                    Ok(())
+                })),
+                &mut event,
+            )?;
+            web.add_NavigationCompleted(
+                &NavigationCompletedEventHandler::create(Box::new(|_, args| {
+                    if let Some(args) = args {
+                        let mut ok = windows::core::BOOL::default();
+                        args.IsSuccess(&mut ok)?;
+                        if ok.as_bool() {
+                            RECOVERY.with(|r| r.borrow_mut().loaded());
+                        }
+                    }
+                    Ok(())
+                })),
+                &mut event,
+            )?;
             let mut r: RECT = std::mem::zeroed();
             GetClientRect(hwnd, &mut r);
             controller.SetBounds(windows::Win32::Foundation::RECT {
@@ -466,8 +572,11 @@ fn native(url: &str, home: &Path, route: &str) -> Result<(), Box<dyn std::error:
             windows::Win32::System::Com::CoUninitialize();
             return result;
         }
-        ShowWindow(hwnd, SW_SHOW);
-        SetForegroundWindow(hwnd);
+        URL.with(|u| *u.borrow_mut() = url.to_string());
+        ShowWindow(hwnd, if activate { SW_SHOW } else { SW_SHOWNOACTIVATE });
+        if activate {
+            SetForegroundWindow(hwnd);
+        }
         Ok(())
     }
 }

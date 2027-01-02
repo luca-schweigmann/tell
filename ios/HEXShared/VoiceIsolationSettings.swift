@@ -7,7 +7,7 @@ import Foundation
 nonisolated struct VoiceIsolationSettings {
     static let enabledKey = "experiments.voiceIsolation"
 
-    init(defaults: UserDefaults? = UserDefaults(suiteName: KeyboardBridge.appGroup)) {}
+    init(defaults: UserDefaults? = TellAppGroup.sharedGroupDefaults) {}
 
     var isEnabled: Bool { false }
 }

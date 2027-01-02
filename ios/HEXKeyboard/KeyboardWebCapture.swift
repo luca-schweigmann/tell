@@ -35,6 +35,16 @@ nonisolated enum KeyboardLockdownMode {
     static func userMessage(for detail: String) -> String? {
         isBlocked(detail) ? message : nil
     }
+
+    /// Lockdown Mode turned off since, for the iPhone or for Tell alone: the keyboard dictates by
+    /// itself again. While it can't, no capture page loads that would find out.
+    @MainActor
+    static func forgetIfTurnedOff() {
+        let known = KeyboardCaptureAvailability()
+        guard known.isUnavailable,
+              !WKWebViewConfiguration().defaultWebpagePreferences.isLockdownModeEnabled else { return }
+        known.forget()
+    }
 }
 
 /// One in-keyboard start, from the Hex key's touch-down (or the start call without one) to
@@ -169,6 +179,7 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKUIDelegate, WK
         self.voiceIsolation = voiceIsolation
         if webView.configuration.defaultWebpagePreferences.isLockdownModeEnabled {
             KeyboardProbeLog.shared.write("capture: Lockdown Mode is on")
+            KeyboardCaptureAvailability().record(available: false)
             onEvent?(.failed("\(KeyboardLockdownMode.errorPrefix): Lockdown Mode is enabled"))
             return
         }
@@ -331,6 +342,15 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKUIDelegate, WK
         // The hold outlives its dictation: whichever capture number, it is this page's.
         if let type = body["type"] as? String, type == "held" || type == "released" {
             noteHold(body)
+            return
+        }
+        // Posted once as the page loads, before any capture asks for the microphone.
+        if body["type"] as? String == "capability" {
+            let microphone = body["mic"] as? Bool == true, audio = body["audio"] as? Bool == true
+            KeyboardCaptureAvailability().record(available: microphone && audio)
+            if !microphone || !audio {
+                KeyboardProbeLog.shared.write("web capture unavailable: mic=\(microphone) audio=\(audio)")
+            }
             return
         }
         guard body["capture"] as? Int == captureNumber,
@@ -1266,6 +1286,11 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKUIDelegate, WK
         closeParked(why || "asked");
       }
     }
+    post({
+      type: "capability",
+      mic: !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia),
+      audio: typeof AudioContext !== "undefined"
+    });
     </script>
     """
 }

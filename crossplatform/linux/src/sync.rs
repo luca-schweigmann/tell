@@ -20,8 +20,8 @@ use tell_desktop::{
 };
 use url::Url;
 
-pub const FILE_WARNING: &str = "Kein Schlüsselbund gefunden: Der Sync-Schlüssel liegt als Datei auf diesem PC, geschützt nur durch die Dateirechte (0600). Richte GNOME Keyring, KWallet oder KeePassXC ein, dann zieht er beim nächsten Abgleich um.";
-pub const FILE_NOTICE: &str = "Kein Schlüsselbund gefunden: Der Sync-Schlüssel käme als Datei auf diesen PC, geschützt nur durch die Dateirechte (0600). Mit GNOME Keyring, KWallet oder KeePassXC liegt er sicherer.";
+pub const FILE_WARNING: &str = "Kein Schlüsselbund gefunden: Der Sync-Schlüssel liegt als Datei auf diesem Gerät, geschützt nur durch die Dateirechte (0600). Richte GNOME Keyring, KWallet oder KeePassXC ein, dann zieht er beim nächsten Abgleich um.";
+pub const FILE_NOTICE: &str = "Kein Schlüsselbund gefunden: Der Sync-Schlüssel käme als Datei auf dieses Gerät, geschützt nur durch die Dateirechte (0600). Mit GNOME Keyring, KWallet oder KeePassXC liegt er sicherer.";
 
 /// Darf dieser PC gerade abgleichen? Fail-closed: Datenschutzsperre, Inkognito oder unlesbare/kaputte `config.json`
 /// blockieren jeden Upload (0 Bytes ans Relay).

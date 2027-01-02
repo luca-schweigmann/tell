@@ -8,7 +8,7 @@ use std::{
     net::{TcpListener, TcpStream},
     path::{Path, PathBuf},
     sync::{Arc, Condvar, Mutex},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tell_core::{
     config::{self, Config},
@@ -32,6 +32,10 @@ impl RpcError {
     /// Der Klick galt einer Rettungskarte, die nicht mehr die aktuelle ist. Die Antwort nennt die aktuelle ([`App::error_body`]).
     pub fn card_changed() -> Self {
         Self(409, "Diese Karte ist nicht mehr aktuell. Es wurde nichts verändert.".into())
+    }
+    /// Die Aufnahme, die gelöscht werden soll, geht gerade durch die Erkennung
+    pub fn still_converting() -> Self {
+        Self(409, "Die Aufnahme wird gerade umgewandelt. Lösche sie, sobald das fertig ist.".into())
     }
 }
 type R<T> = Result<T, RpcError>;
@@ -145,6 +149,10 @@ pub trait Platform: Send + Sync {
     fn recover(&self) -> R<()> {
         Err(RpcError(503, "Wiederherstellung nicht verfügbar.".into()))
     }
+    /// Eine offene Aufnahme löschen (`delete`). Wer sie gerade umwandelt, lehnt ab ([`RpcError::still_converting`]).
+    fn delete_open(&self, _id: &str, delete: &dyn Fn() -> R<()>) -> R<()> {
+        delete()
+    }
     fn mics(&self) -> RpcResult {
         Ok(json!({"ok":true,"mics":[]}))
     }
@@ -218,7 +226,7 @@ fn insert_card(
     insert: &dyn Fn(&str, Option<isize>) -> R<()>,
 ) -> RpcResult {
     use crate::rescue::Begin;
-    match rescue.begin_insert_of(only, crate::rescue::now_ms()) {
+    match rescue.begin_insert_of(only, Instant::now()) {
         Begin::Changed => Err(RpcError::card_changed()),
         Begin::Go(ticket, r) => {
             let target = match via {
@@ -278,7 +286,14 @@ struct CachedHistory {
 
 struct CachedPending {
     fingerprint: DirStamp,
-    count: usize,
+    count: PendingCount,
+}
+
+/// Offene Aufnahmen und wie viele davon nicht verstanden wurden (die warten auf den Nutzer, nicht auf Text)
+#[derive(Clone, Copy)]
+struct PendingCount {
+    open: usize,
+    not_understood: usize,
 }
 
 struct CachedConfig {
@@ -329,9 +344,10 @@ pub fn mcp_command_for(exe: &Path) -> String {
         format!("{exe} mcp")
     }
 }
-const CONFIG_KEYS: [(&str, &str); 12] = [
+const CONFIG_KEYS: [(&str, &str); 13] = [
     ("hotkey", "trigger.primary"),
     ("activationMode", "activation-mode"),
+    ("languages", "cohere-language"),
     ("mic", "mic"),
     ("avoidBluetooth", "avoid-bluetooth-mic"),
     ("preRollMs", "pre-roll"),
@@ -380,7 +396,7 @@ impl App {
     /// Rettungskarte, wie die Oberfläche sie sieht (vorher mit dem zustellenden Prozess abgeglichen)
     fn rescue_view(&self) -> Option<crate::rescue::RescueView> {
         self.platform.sync_rescue(&self.rescue);
-        self.rescue.view(crate::rescue::now_ms())
+        self.rescue.view(Instant::now())
     }
     /// Die angezeigte Karte, sofern sie noch die aktuelle ist; sonst 409
     fn shown_card(&self, id: &str) -> R<crate::rescue::Rescue> {
@@ -440,7 +456,7 @@ impl App {
         guard.history = Some(CachedHistory { fingerprint, rows: Arc::clone(&rows) });
         rows
     }
-    fn cached_pending_count(&self, store: &RecordingStore) -> usize {
+    fn cached_pending_count(&self, store: &RecordingStore) -> PendingCount {
         let fingerprint = recordings_fingerprint(store);
         {
             let guard = self.ui_cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -448,7 +464,8 @@ impl App {
                 return count;
             }
         }
-        let count = store.pending().len();
+        let pending = store.pending();
+        let count = PendingCount { open: pending.len(), not_understood: pending.iter().filter(|p| p.not_understood).count() };
         let mut guard = self.ui_cache.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(hit) = guard.pending.as_ref().filter(|p| p.fingerprint == fingerprint) {
             return hit.count;
@@ -474,11 +491,18 @@ impl App {
         fields
     }
     fn mcp_access_json(&self) -> Value {
+        use crate::mcp::Area;
         let a = crate::mcp::McpAccess::load(&self.home);
         json!({
             "ok": true,
             "dictationsShared": a.dictations,
             "sharedMeetings": a.shared_meetings,
+            "sharedClipCount": a.shared_clips.len(),
+            "meetingImport": a.meeting_import,
+            "meetings": a.level(Area::Meetings),
+            "clips": a.level(Area::Clips),
+            "words": a.level(Area::Words),
+            "locked": tell_core::connections::privacy_locked(&self.home),
             "mcpCommand": self.mcp_command,
             "apiEnabled": tell_core::connections::api_enabled(&self.home),
             "webhooksEnabled": tell_core::connections::webhooks_enabled(&self.home),
@@ -486,11 +510,13 @@ impl App {
     }
     /// `POST /api/mcp/access`: alles prüfen, dann schreiben. Lokale Meetings (POINT/Kunde) bleiben lokal (403).
     fn save_mcp_access(&self, body: &Value) -> RpcResult {
-        use crate::mcp::McpAccess;
+        use crate::mcp::{Area, McpAccess};
         let obj = body
             .as_object()
             .ok_or_else(|| RpcError::bad("Objekt erwartet."))?;
         let mut dictations = None;
+        let mut import = None;
+        let mut areas = vec![];
         let mut share = None;
         let mut revoke = None;
         let mut meeting_id = None;
@@ -499,6 +525,10 @@ impl App {
             match (k.as_str(), v) {
                 ("ok", _) => {}
                 ("dictationsShared", Value::Bool(b)) => dictations = Some(*b),
+                ("meetingImport", Value::Bool(b)) => import = Some(*b),
+                ("meetings", Value::Bool(b)) => areas.push((Area::Meetings, *b)),
+                ("clips", Value::Bool(b)) => areas.push((Area::Clips, *b)),
+                ("words", Value::Bool(b)) => areas.push((Area::Words, *b)),
                 ("shareMeetingId", Value::String(id)) if !id.is_empty() && id.len() <= 128 => share = Some(id.clone()),
                 ("revokeMeetingId", Value::String(id)) if !id.is_empty() && id.len() <= 128 => revoke = Some(id.clone()),
                 ("meetingId", Value::String(id)) if !id.is_empty() && id.len() <= 128 => meeting_id = Some(id.clone()),
@@ -531,15 +561,25 @@ impl App {
                 io_error(e)
             }
         };
-        if let Some(on) = dictations {
-            McpAccess::set_dictations(&self.home, on).map_err(fail)?;
-        }
-        if let Some(m) = &meeting {
-            McpAccess::share_meeting(&self.home, m).map_err(fail)?;
-        }
-        if let Some(id) = &revoke {
-            McpAccess::revoke_meeting(&self.home, id).map_err(fail)?;
-        }
+        McpAccess::update(&self.home, |a| {
+            if let Some(on) = dictations {
+                a.dictations = on;
+            }
+            if let Some(on) = import {
+                a.meeting_import = on;
+            }
+            for (area, on) in areas {
+                a.switch(area, on);
+            }
+            if let Some(m) = &meeting {
+                a.share(&self.home, m)?;
+            }
+            if let Some(id) = &revoke {
+                a.revoke(id);
+            }
+            Ok(())
+        })
+        .map_err(fail)?;
         Ok(self.mcp_access_json())
     }
     fn shell_path(&self) -> PathBuf {
@@ -567,7 +607,7 @@ impl App {
             .as_str()
             .filter(|p| matches!(*p, "standard" | "local"))
             .unwrap_or("standard");
-        let mut out = json!({"onboardingDone":self.onboarding_done(),"style":style,"theme":theme,"meetingPrivacy":meeting_privacy,"autostart":self.platform.autostart()?});
+        let mut out = json!({"onboardingDone":self.onboarding_done(),"style":style,"theme":theme,"meetingPrivacy":meeting_privacy,"videoPrivacy":crate::extensions::clips::default_privacy(&self.home).as_str(),"autostart":self.platform.autostart()?});
         for (external, internal) in CONFIG_KEYS {
             out[external] = c
                 .get(internal)
@@ -595,7 +635,8 @@ impl App {
                     (
                         config::ValueType::String
                         | config::ValueType::Chord
-                        | config::ValueType::Enum { .. },
+                        | config::ValueType::Enum { .. }
+                        | config::ValueType::List { .. },
                         Value::String(s),
                     ) => s.clone(),
                     (config::ValueType::Bool, Value::Bool(_))
@@ -624,7 +665,7 @@ impl App {
                     }
                     "onboardingDone" if v.is_boolean() => shell[k] = v.clone(),
                     "theme" if v.as_str().is_some_and(|t| THEMES.contains(&t)) => shell[k] = v.clone(),
-                    "meetingPrivacy" if v.as_str().is_some_and(|p| matches!(p, "standard" | "local")) => shell[k] = v.clone(),
+                    "meetingPrivacy" | "videoPrivacy" if v.as_str().is_some_and(|p| matches!(p, "standard" | "local")) => shell[k] = v.clone(),
                     "autostart" if v.is_boolean() => autostart = v.as_bool(),
                     _ => return Err(RpcError::bad(format!("Unbekannte oder ungültige Einstellung: {k}"))),
                 }
@@ -698,7 +739,9 @@ impl App {
                 status["platform"] = json!(info.name);
                 status["capabilities"] = json!(info.capabilities);
                 status["capabilities"]["platform"] = json!(info.name);
-                status["pending"] = json!(self.cached_pending_count(&store));
+                let pending = self.cached_pending_count(&store);
+                status["pending"] = json!(pending.open);
+                status["notUnderstood"] = json!(pending.not_understood);
                 if let Some(page) = take_requested_page() {
                     status["openPage"] = json!(page);
                 }
@@ -725,6 +768,7 @@ impl App {
                 // `error`: eingerichtet, aber der Schlüssel ist nicht lesbar
                 status["syncPhase"] = sync["phase"].clone();
                 status["meetingActive"] = json!(meeting_active);
+                status["meetingPaused"] = json!(meetings.as_ref().is_some_and(|v| v["active"]["paused"] == true));
                 status["detectedCall"] = detected_call;
                 if let Some(model) = &self.model {
                     status["modelDownload"] = model.status();
@@ -810,7 +854,7 @@ impl App {
                 Ok(json!({"ok":true,"terms":merged.terms,"aliases":merged.aliases}))
             }
             ("POST", "/api/history/recover") => {
-                let pending = self.cached_pending_count(&store);
+                let pending = self.cached_pending_count(&store).open;
                 self.platform.recover()?;
                 self.ui_cache.lock().unwrap_or_else(|e| e.into_inner()).invalidate_history();
                 Ok(json!({"ok":true,"queued":true,"pending":pending}))
@@ -822,7 +866,7 @@ impl App {
             }
             ("POST", "/api/glossary") => {
                 if body.get("heard").is_some() {
-                    if !g.set_alias(required(body, "heard")?, required(body, "fixed")?) {
+                    if !g.try_set_alias(required(body, "heard")?, required(body, "fixed")?).map_err(glossary_unsaved)? {
                         return Err(RpcError::bad("Eintrag unverändert oder ungültig."));
                     }
                 } else {
@@ -842,7 +886,8 @@ impl App {
                     {
                         return Err(RpcError::bad("Ungültiger Begriff oder Alias."));
                     }
-                    let _ = g.add_term(term);
+                    // `Ok(false)`: war schon da, kein Fehler
+                    g.try_add_term(term).map_err(glossary_unsaved)?;
                     if let Some(aliases) = aliases {
                         let wanted: Vec<String> = aliases
                             .iter()
@@ -854,11 +899,11 @@ impl App {
                             if fixed.eq_ignore_ascii_case(term)
                                 && !wanted.iter().any(|w| w.eq_ignore_ascii_case(&heard))
                             {
-                                let _ = g.remove_alias(&heard);
+                                g.try_remove_alias(&heard).map_err(glossary_unsaved)?;
                             }
                         }
                         for a in wanted {
-                            let _ = g.set_alias(&a, term);
+                            g.try_set_alias(&a, term).map_err(glossary_unsaved)?;
                         }
                     }
                 }
@@ -997,7 +1042,11 @@ impl App {
                     self.ui_cache.lock().unwrap_or_else(|e| e.into_inner()).invalidate_history();
                     Ok(json!({"ok":true,"id":id,"text":text}))
                 } else if method == "DELETE" && valid_id(tail) {
-                    delete_history(&store, tail)?;
+                    if store.pending().iter().any(|p| p.id == tail) {
+                        self.platform.delete_open(tail, &|| delete_history(&store, tail))?;
+                    } else {
+                        delete_history(&store, tail)?;
+                    }
                     self.rescue.forget(tail);
                     self.ui_cache.lock().unwrap_or_else(|e| e.into_inner()).invalidate_history();
                     Ok(json!({"ok":true}))
@@ -1103,6 +1152,10 @@ fn required<'a>(v: &'a Value, k: &str) -> R<&'a str> {
 fn io_error(e: io::Error) -> RpcError {
     RpcError::failed(e.to_string())
 }
+/// Das Wort steht nicht auf der Platte: nie als gespeichert bestätigen
+fn glossary_unsaved(e: io::Error) -> RpcError {
+    RpcError::failed(format!("Wörterbuch wurde nicht gespeichert. Prüfe Speicherplatz und Schreibrechte des Tell-Ordners. ({e})"))
+}
 fn now() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1190,13 +1243,16 @@ fn recordings_fingerprint(store: &RecordingStore) -> DirStamp {
 fn load_history(store: &RecordingStore, home: &Path) -> Vec<Value> {
     let icons = crate::app_icons::AppIconCache::new(home);
     let mut rows = BTreeMap::new();
+    let writing = |id: &str| store.dir().join(format!("{id}.wav.part")).exists();
     for p in store.pending() {
         let ts = id_timestamp_ms(&p.id)
             .or_else(|| file_mtime_ms(&store.dir().join(format!("{}.wav", p.id))))
             .or_else(|| file_mtime_ms(&store.dir().join(format!("{}.wav.part", p.id))));
+        // Nicht verstanden: zeigen, was die Erkennung gehört hat
+        let raw = if p.not_understood { fs::read_to_string(store.dir().join(format!("{}.raw.txt", p.id))).unwrap_or_default() } else { String::new() };
         rows.insert(
             p.id.clone(),
-            json!({"id":p.id,"timestamp":ts,"text":p.text,"rawText":"","seconds":p.seconds,"durationSec":p.seconds,"state":p.state,"status":"pending","partial":p.partial,"quarantined":p.quarantined}),
+            json!({"id":p.id,"timestamp":ts,"text":p.text,"rawText":raw.trim(),"seconds":p.seconds,"durationSec":p.seconds,"state":p.state,"status":"pending","partial":p.partial,"quarantined":p.quarantined,"aborted":p.is_aborted(),"deletable":p.deletable() && !writing(&p.id),"notUnderstood":p.not_understood}),
         );
     }
     if let Ok(entries) = fs::read_dir(store.dir()) {
@@ -1253,8 +1309,11 @@ fn updated_history_text(store: &RecordingStore, id: &str, body: &Value) -> R<Str
     Ok(text.to_string())
 }
 fn delete_history(store: &RecordingStore, id: &str) -> R<()> {
-    // Never delete pending audio (may be actively decoding). User can recover it first.
-    if store.pending().iter().any(|p| p.id == id)
+    // Never delete pending audio (may be actively decoding). User can recover it first. Exceptions are recordings no text
+    // will come from by itself: not understood, recognition hung, or cancelled (`PendingSession::deletable`). The caller
+    // (`Platform::delete_open`) refuses while one of them is being converted.
+    let open = store.pending().into_iter().find(|p| p.id == id);
+    if open.as_ref().is_some_and(|p| !p.deletable())
         || store.dir().join(format!("{id}.wav.part")).exists()
     {
         return Err(RpcError(
@@ -1262,10 +1321,12 @@ fn delete_history(store: &RecordingStore, id: &str) -> R<()> {
             "Offene Aufnahme erst wiederherstellen, bevor sie gelöscht wird.".into(),
         ));
     }
-    if store.dictation_text(Some(id)).is_none() {
+    if open.is_none() && store.dictation_text(Some(id)).is_none() {
         return Err(RpcError(404, "Aufnahme nicht gefunden.".into()));
     }
-    for suffix in [".done.wav", ".raw.txt", ".meta.json", ".txt"] {
+    // Das Audio zuerst: scheitert es, fehlt nichts und der Eintrag bleibt, wie er war
+    let audio: &[&str] = if open.is_some() { &[".wav", ".hang.wav", ".quarantine"] } else { &[] };
+    for suffix in audio.iter().copied().chain([".done.wav", ".raw.txt", ".meta.json", ".txt"]) {
         let p = store.dir().join(format!("{id}{suffix}"));
         match fs::remove_file(p) {
             Ok(()) => {}
@@ -1295,9 +1356,10 @@ fn decode(s: &str) -> R<String> {
     String::from_utf8(out).map_err(|_| RpcError::bad("Ungültiges UTF-8."))
 }
 
-/// Höchstens so viele Verbindungen werden gleichzeitig bedient. Der Rest wartet im Listen-Backlog des Betriebssystems (kein
+/// Höchstens so viele Verbindungen werden gleichzeitig bedient. Genug für mehrere `<video>` (je bis zu 6 Bereichs-Anfragen),
+/// Pegel und Abfragen zugleich, sonst wartet `/api/status` und die Oberfläche hält Tell für aus. Der Rest wartet im Listen-Backlog des Betriebssystems (kein
 /// Fehler, nur kurz Warten); jede Verbindung ist durch die 3-s-Fristen in `serve` zeitlich begrenzt.
-const MAX_CONNECTIONS: usize = 8;
+const MAX_CONNECTIONS: usize = 24;
 
 /// Zählsemaphor für gleichzeitige Verbindungen
 struct Slots {
@@ -1979,6 +2041,159 @@ mod tests {
         c.set("trigger.primary", "f10").unwrap();
         assert_eq!(app.route("GET", "/api/status", &Value::Null).unwrap()["hotkey"], "f10");
     }
+    /// Nicht verstanden ist keine Sackgasse: Der Verlauf sagt es, und der Eintrag lässt sich löschen, außer während er
+    /// gerade umgewandelt wird. Jede andere offene Aufnahme bleibt geschützt.
+    #[test]
+    fn a_dictation_that_was_not_understood_is_named_and_can_be_deleted() {
+        #[derive(Default)]
+        struct Converting(AtomicBool);
+        impl Platform for Converting {
+            fn delete_open(&self, _: &str, delete: &dyn Fn() -> R<()>) -> R<()> {
+                if self.0.load(Ordering::SeqCst) { Err(RpcError::still_converting()) } else { delete() }
+            }
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let platform = Arc::new(Converting::default());
+        let app = App::new(tmp.path(), platform.clone(), Extensions::default());
+        let dir = Paths::new(tmp.path()).recordings();
+        fs::create_dir_all(&dir).unwrap();
+        let wav = tell_core::wav::header(0, 16_000, 1);
+        for id in ["rec-1", "rec-2", "rec-3"] {
+            fs::write(dir.join(format!("{id}.wav")), wav).unwrap();
+        }
+        // rec-1 wartet noch auf Text, rec-2 kam in fremder Schrift, rec-3 hat Text und wartet aufs Einfügen
+        fs::write(dir.join("rec-2.raw.txt"), "Спасибо за внимание\n").unwrap();
+        fs::write(dir.join("rec-2.meta.json"), r#"{"app":"Notizen"}"#).unwrap();
+        fs::write(dir.join("rec-3.raw.txt"), "offener text").unwrap();
+        fs::write(dir.join("rec-3.txt"), "Offener Text").unwrap();
+        let rows = || app.route("GET", "/api/history", &Value::Null).unwrap()["items"].as_array().unwrap().clone();
+        let counts = || {
+            let s = app.route("GET", "/api/status", &Value::Null).unwrap();
+            (s["pending"].clone(), s["notUnderstood"].clone())
+        };
+        let shown: Vec<_> = rows().iter().map(|r| (r["id"].clone(), r["status"].clone(), r["notUnderstood"].clone(), r["rawText"].clone())).collect();
+        assert_eq!(shown, [
+            (json!("rec-3"), json!("pending"), json!(false), json!("")),
+            (json!("rec-2"), json!("pending"), json!(true), json!("Спасибо за внимание")),
+            (json!("rec-1"), json!("pending"), json!(false), json!("")),
+        ]);
+        assert_eq!(counts(), (json!(3), json!(1)));
+
+        let delete = |id: &str| app.route("DELETE", &format!("/api/history/{id}"), &Value::Null);
+        for id in ["rec-1", "rec-3"] {
+            assert_eq!(delete(id).unwrap_err().0, 409, "{id} wartet noch");
+        }
+        platform.0.store(true, Ordering::SeqCst);
+        assert_eq!(delete("rec-2").unwrap_err().0, 409, "wird gerade umgewandelt");
+        assert!(dir.join("rec-2.wav").exists() && dir.join("rec-2.raw.txt").exists());
+        platform.0.store(false, Ordering::SeqCst);
+        fs::write(dir.join("rec-2.quarantine"), "hing").unwrap();
+        delete("rec-2").unwrap();
+        let left: Vec<_> = fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.starts_with("rec-2")).collect();
+        assert!(left.is_empty(), "{left:?}");
+        assert_eq!(counts(), (json!(2), json!(0)));
+        assert!(rows().iter().all(|r| r["id"] != "rec-2"));
+        assert!(dir.join("rec-1.wav").exists() && dir.join("rec-3.wav").exists());
+        assert_eq!(delete("rec-2").unwrap_err().0, 404);
+    }
+    /// Endgültig gescheitert (Erkennung hing) oder abgebrochen ist keine Sackgasse: löschbar samt Ton und Markierung. Was noch
+    /// läuft oder gerade umgewandelt wird, bleibt.
+    #[test]
+    fn quarantined_and_aborted_recordings_can_be_deleted_but_running_ones_never() {
+        #[derive(Default)]
+        struct Converting(AtomicBool);
+        impl Platform for Converting {
+            fn delete_open(&self, _: &str, delete: &dyn Fn() -> R<()>) -> R<()> {
+                if self.0.load(Ordering::SeqCst) { Err(RpcError::still_converting()) } else { delete() }
+            }
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let platform = Arc::new(Converting::default());
+        let app = App::new(tmp.path(), platform.clone(), Extensions::default());
+        let store = RecordingStore::new(Paths::new(tmp.path()).recordings());
+        fs::create_dir_all(store.dir()).unwrap();
+        let wav = tell_core::wav::header(0, 16_000, 1);
+        let put = |name: &str| fs::write(store.dir().join(name), wav).unwrap();
+        for name in ["rec-1.wav", "rec-2.hang.wav", "rec-3-aborted.wav", "rec-4.wav", "rec-5-aborted.wav", "rec-5-aborted.wav.part"] {
+            put(name);
+        }
+        fs::write(store.dir().join("rec-1.quarantine"), "hing").unwrap();
+        let mut running = store.start(16_000).unwrap();
+        running.write_block(&[9; 1600]).unwrap();
+
+        let rows = app.route("GET", "/api/history", &Value::Null).unwrap()["items"].as_array().unwrap().clone();
+        let deletable: Vec<_> = rows.iter().filter(|r| r["deletable"] == true).map(|r| r["id"].as_str().unwrap().to_string()).collect();
+        assert_eq!(deletable, ["rec-3-aborted", "rec-2", "rec-1"], "{rows:?}");
+
+        let delete = |id: &str| app.route("DELETE", &format!("/api/history/{id}"), &Value::Null);
+        platform.0.store(true, Ordering::SeqCst);
+        for id in ["rec-1", "rec-2", "rec-3-aborted"] {
+            assert_eq!(delete(id).unwrap_err().0, 409, "{id} wird gerade umgewandelt");
+        }
+        platform.0.store(false, Ordering::SeqCst);
+        for id in ["rec-1", "rec-2", "rec-3-aborted"] {
+            delete(id).unwrap_or_else(|e| panic!("{id}: {e:?}"));
+            assert_eq!(delete(id).unwrap_err().0, 404, "{id} ist ganz weg");
+        }
+        assert_eq!(delete("rec-4").unwrap_err().0, 409, "wartet noch auf Text");
+        assert_eq!(delete("rec-5-aborted").unwrap_err().0, 409, "dieselbe Aufnahme wird noch geschrieben");
+        assert!(delete(running.id()).is_err(), "laufende Aufnahme");
+        let mut left: Vec<_> = fs::read_dir(store.dir()).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        left.sort();
+        let part = running.part_path().file_name().unwrap().to_string_lossy().into_owned();
+        assert_eq!(left, [part, "rec-4.wav".into(), "rec-5-aborted.wav".into(), "rec-5-aborted.wav.part".into()]);
+    }
+    /// Der Schreibfehler entsteht wie beim Nutzer: `glossary.json` lässt sich nicht ersetzen (hier liegt dort ein Ordner)
+    #[test]
+    fn glossary_write_failure_is_a_500_not_a_silent_ok() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = App::new(tmp.path(), Arc::new(Fake::default()), Extensions::default());
+        fs::create_dir_all(Paths::new(tmp.path()).glossary()).unwrap();
+        for body in [json!({"term":"Acme"}), json!({"term":"Acme","aliases":["akme"]}), json!({"heard":"akme","fixed":"Acme"})] {
+            let e = app.route("POST", "/api/glossary", &body).expect_err("still verlorenes Wort");
+            assert_eq!(e.0, 500, "{body}: {e:?}");
+            assert!(e.1.contains("nicht gespeichert"), "{body}: {e:?}");
+        }
+        // Eine ungültige Eingabe bleibt ein Eingabefehler
+        assert_eq!(app.route("POST", "/api/glossary", &json!({"heard":"acme","fixed":"acme"})).unwrap_err().0, 400);
+    }
+    /// Schreibgeschützter Datenordner: Schon Gespeichertes bleibt 200, jede echte Änderung (auch nur ein Alias) ist 500
+    #[cfg(unix)]
+    #[test]
+    fn glossary_in_a_read_only_folder_only_confirms_what_is_already_saved() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let app = App::new(tmp.path(), Arc::new(Fake::default()), Extensions::default());
+        let post = |body: Value| app.route("POST", "/api/glossary", &body);
+        let known = json!({"term":"Acme","aliases":["akme"]});
+        let saved = post(known.clone()).unwrap()["terms"].clone();
+        assert_eq!(saved, json!([{"term":"Acme","aliases":["akme"]}]));
+        assert_eq!(post(known.clone()).unwrap()["terms"], saved, "zweimal speichern ändert nichts");
+
+        let dir = Paths::new(tmp.path()).glossary().parent().unwrap().to_path_buf();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+        let protected = fs::write(dir.join("probe"), "").is_err();
+        let same = [known, json!({"term":"Acme"}), json!({"heard":"akme","fixed":"Acme"})].map(&post);
+        let changed = [
+            json!({"term":"Neu"}),
+            json!({"term":"Acme","aliases":["akme","ackme"]}),
+            json!({"term":"Acme","aliases":[]}),
+            json!({"heard":"ackme","fixed":"Acme"}),
+        ]
+        .map(&post);
+        let after = app.route("GET", "/api/glossary", &Value::Null).unwrap()["terms"].clone();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert!(protected, "root umgeht den Schreibschutz: Test als normaler Nutzer starten (scripts/cloud-setup.sh)");
+        for r in same {
+            assert_eq!(r.expect("schon gespeichert ist kein Fehler")["terms"], saved);
+        }
+        for r in changed {
+            assert_eq!(r.expect_err("nicht gespeichert, aber bestätigt").0, 500);
+        }
+        assert_eq!(after, saved);
+        assert!(post(json!({"term":"Neu"})).is_ok(), "nach dem Schreibschutz geht es weiter");
+    }
     #[test]
     fn crud_and_validation() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2042,6 +2257,14 @@ mod tests {
         assert_eq!(c["onboardingDone"], true);
         assert_eq!(c["autostart"], true);
         assert_eq!(c["style"], "auto");
+        assert_eq!(c["languages"], "auto");
+        for (sent, stored) in [("de", "de"), ("de,en", "de,en"), ("auto", "auto")] {
+            assert_eq!(route("POST", "/api/config", json!({"languages": sent}))["languages"], stored);
+            assert_eq!(Config::load(&Paths::new(tmp.path()).config()).string("cohere-language"), stored);
+        }
+        for bad in [json!("de,xx"), json!(""), json!(["de"]), Value::Null] {
+            assert!(app.route("POST", "/api/config", &json!({"languages": bad})).is_err(), "{bad}");
+        }
         let st = route("GET", "/api/status", Value::Null);
         assert_eq!(st["ok"], true);
         assert_eq!(st["onboardingDone"], true);
@@ -2338,6 +2561,28 @@ mod tests {
         for t in threads {
             assert!(t.join().unwrap().starts_with("HTTP/1.1 200"));
         }
+    }
+
+    /// Mehrere `<video>` laden in Stücken, dazu Pegel und Abfragen: Solange sie ihre Plätze halten, antwortet der Status sofort.
+    /// Sonst hält die Oberfläche Tell für aus.
+    #[test]
+    fn busy_video_and_poll_connections_never_delay_the_status() {
+        let tmp = tempfile::tempdir().unwrap();
+        let server = Server::start(App::new(tmp.path(), Arc::new(Fake::default()), Extensions::default())).unwrap();
+        let token = token_of(&server);
+        let authority = server.url.strip_prefix("http://").unwrap();
+        // Angefangene Anfragen belegen je einen Platz bis zur 3-s-Frist
+        let held: Vec<_> = (0..16)
+            .map(|_| {
+                let mut s = TcpStream::connect(authority).unwrap();
+                write!(s, "GET /api/clips/media HTTP/1.1\r\n").unwrap();
+                s
+            })
+            .collect();
+        let asked = std::time::Instant::now();
+        assert!(http_with(&server, &token, "GET", "/api/status", "", "").starts_with("HTTP/1.1 200"));
+        assert!(asked.elapsed() < Duration::from_secs(1), "Status wartete {:?}", asked.elapsed());
+        drop(held);
     }
 
     #[test]
@@ -2737,7 +2982,7 @@ mod tests {
         let offer = |at_ms: u64, text: &str| {
             let cause = crate::rescue::RescueCause::NoTarget;
             rescue.offer(crate::rescue::Rescue { id: String::new(), text: text.into(), cause, at_ms, target: None });
-            rescue.view(crate::rescue::now_ms()).unwrap().card_id
+            rescue.view(Instant::now()).unwrap().card_id
         };
         let a = offer(1, "A");
         let b = offer(2, "B");
@@ -2757,6 +3002,29 @@ mod tests {
         assert_eq!(rescue.text().as_deref(), Some("B"));
         assert_eq!(post("/api/rescue/dismiss", json!({"id": b})).1["dismissed"], true);
         assert_eq!(post("/api/rescue/dismiss", json!({"id": b})).1["dismissed"], false, "Doppelklick ist kein Fehler");
+    }
+
+    /// Die Rechneruhr springt während eines Einfügens (Zeitabgleich). Die Zeitgrenze misst vergangene Zeit, nicht die Uhrzeit:
+    /// Die Karte gilt weder zu früh als frei (zweites Einfügen) noch hängt sie.
+    #[test]
+    fn a_clock_jump_neither_frees_nor_blocks_a_running_insert() {
+        for jump in [3_600_000, -3_600_000] {
+            let rescue = crate::rescue::RescueStore::new();
+            let card = crate::rescue::Rescue { id: "rec-1".into(), text: "Hallo".into(), cause: crate::rescue::RescueCause::NoTarget, at_ms: 1, target: None };
+            rescue.offer(card);
+            let tmp = tempfile::tempdir().unwrap();
+            let app = App::new(tmp.path(), Arc::new(Fake::default()), Extensions::default()).with_rescue(Arc::new(rescue));
+            let second = Mutex::new(None);
+            insert_last(app.rescue(), tmp.path(), InsertVia::HistoryButton, &|_, _| {
+                crate::rescue::set_wall_clock_skew(jump);
+                assert_eq!(app.rescue_view().unwrap().inserting, true, "Uhr springt um {jump} ms");
+                *second.lock().unwrap() = Some(insert_last(app.rescue(), tmp.path(), InsertVia::HistoryButton, &|_, _| Ok(())));
+                Ok(())
+            })
+            .unwrap();
+            crate::rescue::set_wall_clock_skew(0);
+            assert_eq!(second.into_inner().unwrap().unwrap().unwrap_err().0, 409, "kein zweites Einfügen");
+        }
     }
 
     /// Plattform, die hochgeladene Dateien annimmt (wie der Transkriptions-Job)

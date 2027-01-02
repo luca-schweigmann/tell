@@ -56,6 +56,41 @@ final class DictationDurabilityTests: XCTestCase {
         XCTAssertEqual(controller.pendingRecoveries.map(\.id), [url.lastPathComponent])
     }
 
+    /// Apple Speech wrote in a script the dictation language doesn't use: nothing is inserted or
+    /// saved, neither after the dictation nor by recovery, and the recording waits.
+    func testAppleSpeechsForeignScriptKeepsTheRecordingAndSavesNothing() async throws {
+        let languages = LanguageSettings()
+        let before = languages.dictationLanguage
+        languages.dictationLanguage = "de-DE"
+        defer { languages.dictationLanguage = before }
+        XCTAssertEqual(CohereNanoSettings().expectedLanguages.codes, ["de"], "the check reads this setting")
+
+        let (controller, audio, transcriber, _, recordings) = try await makeController()
+        var saved: [String] = []
+        controller.onDictationRecorded = { text, _, _, _, _ in
+            saved.append(text)
+            return true
+        }
+        await transcriber.setText("Hallo 先生")
+        controller.startRecording()
+        try await waitUntil { controller.phase == .recording }
+        let url = try XCTUnwrap(audio.captures.last?.url)
+        controller.finishRecording()
+        try await waitUntil { if case .failed = controller.phase { true } else { false } }
+        XCTAssertTrue(controller.transcript.isEmpty)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: url.path))
+        XCTAssertEqual(recordings.note(for: url)?.needsRecovery, true)
+
+        await controller.recoverPendingRecordings()
+        XCTAssertEqual(saved, [])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: url.path), "recovery holds to the same rule")
+
+        await transcriber.setText("Hallo Welt")
+        await controller.recoverPendingRecordings()
+        XCTAssertEqual(saved.count, 1)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+    }
+
     func testARecorderThatEndsUnsuccessfullyIsTranscribedAndItsAudioKept() async throws {
         let (controller, audio, transcriber, _, recordings) = try await makeController()
 
@@ -966,6 +1001,41 @@ final class DictationDurabilityTests: XCTestCase {
                         KeyboardInterruptedRecording.historyEntryID(jobID: "draft")])
     }
 
+    func testDismissingDraftAfterSpoolFailureKeepsAudioForHistoryOnly() throws {
+        let defaults = try makeDefaults()
+        let record = try makeKeyboardRecording(jobID: "dismiss", at: 1_000, defaults: defaults)
+        let dir = try makeTempDir()
+        let blocked = dir.appendingPathComponent("blocked")
+        try Data().write(to: blocked)
+        let entry = KeyboardInterruptedRecording.historyEntry(
+            jobID: record.jobID, text: "Hallo.", language: "de-DE", seconds: record.seconds,
+            createdAt: Date(timeIntervalSince1970: record.at)
+        )
+        XCTAssertFalse(KeyboardInterruptedRecording.persistTranscript(
+            entry, jobID: record.jobID, delivered: false, spool: TellDictationSpool(container: blocked), defaults: defaults
+        ))
+
+        let bridge = KeyboardBridge(defaults: defaults)
+        bridge.heldDictation = KeyboardHeldDictation(
+            id: "draft", text: entry.text, heard: "hallo", document: nil, finishedAt: record.at, recordingID: record.jobID
+        )
+        XCTAssertEqual(bridge.heldDictation?.recordingID, record.jobID)
+        bridge.dismissHeldDictation()
+        XCTAssertNil(bridge.heldDictation)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: record.url.path))
+        let kept = try XCTUnwrap(KeyboardInterruptedRecording.load(defaults: defaults))
+        XCTAssertEqual(kept.delivered, true, "Recovery must not offer the dismissed draft again")
+        XCTAssertEqual(kept.spooled, false)
+
+        let spool = TellDictationSpool(container: dir)
+        XCTAssertTrue(KeyboardInterruptedRecording.persistTranscript(
+            entry, jobID: record.jobID, delivered: true, spool: spool, defaults: defaults
+        ))
+        XCTAssertEqual(spool.peekPending().entries, [entry])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: record.url.path))
+        XCTAssertNil(KeyboardInterruptedRecording.load(defaults: defaults))
+    }
+
     func testPerJobQueueKeysPreventCrossProcessLostUpdates() throws {
         let defaults = try makeDefaults()
         let a = try makeKeyboardRecording(jobID: "job-a", at: 100, defaults: defaults)
@@ -999,32 +1069,6 @@ final class DictationDurabilityTests: XCTestCase {
         KeyboardInterruptedRecording.forget(jobID: "valid-sibling", defaults: defaults)
         let afterForget = KeyboardInterruptedRecording.loadAll(defaults: defaults)
         XCTAssertFalse(afterForget.contains(where: { $0.jobID == "valid-sibling" }), "migrated element removed from legacy array so forget stays forgotten")
-    }
-
-    func testASentTypeAsISpeakSegmentStaysQueuedAndTheNextGetsItsOwnJobAndFile() throws {
-        let defaults = try makeDefaults()
-        let first = try makeKeyboardRecording(jobID: "segment-1", at: 1_000, defaults: defaults)
-        KeyboardInterruptedRecording.finishSentSegment(
-            jobID: first.jobID, fileName: first.fileName, document: nil, seconds: 6, framesWritten: 96_000, at: 1_006, defaults: defaults
-        )
-        let next = KeyboardInterruptedRecording.beginSegment(document: nil, at: 1_006, defaults: defaults)
-        addTeardownBlock { try? FileManager.default.removeItem(at: KeyboardInterruptedRecording.recordingURL(for: next.jobID)) }
-
-        XCTAssertNotEqual(next.jobID, first.jobID, "a new job")
-        XCTAssertNotEqual(KeyboardInterruptedRecording.recordingURL(for: next.jobID), first.url, "and a new file")
-        XCTAssertTrue(FileManager.default.fileExists(atPath: first.url.path), "the sent segment's WAV stays")
-        let kept = try XCTUnwrap(KeyboardInterruptedRecording.loadAll(defaults: defaults).first { $0.jobID == first.jobID })
-        XCTAssertEqual(kept.delivered, true, "its words already went in: a later try only stores them in Verlauf")
-        XCTAssertEqual(kept.inProgress, false)
-        XCTAssertEqual(kept.seconds, 6)
-        XCTAssertEqual(KeyboardInterruptedRecording.loadAll(defaults: defaults).map(\.jobID), [first.jobID, next.jobID])
-        XCTAssertEqual(KeyboardInterruptedRecording.nextDue(now: 1_010, excluding: [next.jobID], defaults: defaults)?.jobID, first.jobID)
-
-        // A segment that wrote nothing has nothing to keep.
-        KeyboardInterruptedRecording.finishSentSegment(
-            jobID: next.jobID, fileName: next.fileName, document: nil, seconds: 0, framesWritten: 0, defaults: defaults
-        )
-        XCTAssertEqual(KeyboardInterruptedRecording.loadAll(defaults: defaults).map(\.jobID), [first.jobID])
     }
 
     func testAusDuringAConfirmedDictationEndsOnlyReadinessAndWarmReadyHidesWhileItRecords() async throws {
@@ -1261,6 +1305,9 @@ private actor DurabilityTranscriber: LocalTranscribing {
     let languageName = "English"
     private var failure: Error?
     private var failsAlways = false
+    private var text = "ship the build"
+
+    func setText(_ text: String) { self.text = text }
 
     func setFailure(_ error: Error?, always: Bool = false) {
         failure = error
@@ -1276,7 +1323,7 @@ private actor DurabilityTranscriber: LocalTranscribing {
             if !failsAlways { self.failure = nil }
             throw failure
         }
-        return "ship the build"
+        return text
     }
 }
 
@@ -1288,6 +1335,7 @@ private final class DurabilityMeetingActivity: TellMeetingActivityManaging {
     func updateMeeting(
         stage: TellMeetingActivityAttributes.Stage,
         startedAt: Date,
+        pausedAt: Date?,
         includedPreRollSeconds: Int,
         markerCount: Int,
         isLocalOnly: Bool,

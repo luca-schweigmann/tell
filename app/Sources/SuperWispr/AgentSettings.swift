@@ -166,21 +166,6 @@ final class AgentSettings: ObservableObject {
         }
     }
 
-    static func setHistory(_ key: String, appShot: Bool, shared: Bool) throws {
-        let area: AgentAccess.Area = appShot ? .captures : .dictations
-        if shared { try openForSingle(area) }
-        let level = AgentAccessStore().load()[area]
-        try AgentPrivacyStore().update { p in
-            if shared {
-                p.hiddenDictations.remove(key)
-                if level == .selected { p.selectedDictations = (p.selectedDictations ?? []).union([key]) }
-            } else {
-                p.hiddenDictations.insert(key)
-                p.selectedDictations?.remove(key)
-            }
-        }
-    }
-
     // MARK: Text
 
     /// Unterzeile eines Bereichs, nur wenn der Schalter allein nicht die ganze Wahrheit sagt

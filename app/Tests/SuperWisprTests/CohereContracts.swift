@@ -23,6 +23,34 @@ enum CohereContracts {
         }
     }
 
+    /// Liefert je Durchgang den nächsten Text und merkt sich, was die Engine bekam. Danach wirft sie.
+    private actor Script: CohereRecognizing {
+        private var texts: [String]
+        private(set) var runs: [(samples: Int, language: CohereLanguage)] = []
+        init(_ texts: String...) { self.texts = texts }
+        var loadedBackend: CohereBackend? { .metal }
+        var hasWordTimes: Bool { false }
+        func warmUp() async {}
+        func recognize(_ samples: [Float], config: CohereConfig, loadTimeout: TimeInterval) async throws -> CohereResult {
+            runs.append((samples.count, config.language))
+            guard !texts.isEmpty else { throw CohereSTT.Failure.loadFailed("Attrappe") }
+            return CohereResult(text: texts.removeFirst(), ms: 1, backend: .metal)
+        }
+    }
+
+    /// Erster Durchgang sofort, jeder weitere hängt
+    private actor Stuck: CohereRecognizing {
+        private var calls = 0
+        var loadedBackend: CohereBackend? { .metal }
+        var hasWordTimes: Bool { false }
+        func warmUp() async {}
+        func recognize(_ samples: [Float], config: CohereConfig, loadTimeout: TimeInterval) async throws -> CohereResult {
+            calls += 1
+            if calls > 1 { try await Task.sleep(for: .seconds(20)) }
+            return CohereResult(text: "Ich komme.", ms: 1, backend: .metal)
+        }
+    }
+
     static func runModelContract(report: @escaping Report) async {
         let root = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("tell-cohere-\(UUID().uuidString)", isDirectory: true)
         let suiteName = "app.usetell.Tell.cohere-selftest-\(UUID().uuidString)"
@@ -37,6 +65,7 @@ enum CohereContracts {
         selection(report, root: root.appendingPathComponent("paths"))
         pieces(report)
         await fallback(report, root: root.appendingPathComponent("empty"))
+        await outcome(report)
         await download(report, root: root.appendingPathComponent("download"))
         cli(report, root: root, suite: suite, suiteName: suiteName)
     }
@@ -136,8 +165,8 @@ enum CohereContracts {
         let goodCalls = await good.calls
         let ready = await ok.isReady
         let streaming = await ok.streamingReady
-        report("Cohere-Text (2 Wörter, Konfidenz 0) kommt durch das Sprach-Gate, mit Wortzeiten",
-               out?.text == "Ja bitte." && out?.gated == nil && out?.confidence == 0 && out?.engine == "cohere-nano-metal"
+        report("Cohere-Text (2 Wörter, ohne Konfidenz) kommt durch das Sprach-Gate, mit Wortzeiten",
+               out?.text == "Ja bitte." && out?.gated == nil && out?.confidence == nil && out?.engine == "cohere-nano-metal"
                && out?.pieces == [" Ja", " bitte."] && out?.tokens.count == 2 && out?.boostSkipped == "Cohere" && ready && streaming,
                "\(out?.text ?? "-") · \(out?.gated ?? "kein Gate")")
         report("Pegel-Gate läuft vor Cohere: Stille erreicht das Modell nie",
@@ -158,6 +187,54 @@ enum CohereContracts {
         let plain = LocalSTT()
         let plainConfig = await plain.config
         report("Ohne App-Konfiguration rechnet LocalSTT mit Parakeet (Benches, Selftest unverändert)", plainConfig == .parakeet, "")
+    }
+
+    /// Einheitliches Ergebnis: fremde Schrift, zweiter Lauf an den Sprechpausen, mehrere Sprachen
+    private static func outcome(_ report: Report) async {
+        func tone(_ seconds: Double) -> [Float] {
+            (0..<Int(seconds * 16_000)).map { Float(sin(2 * Double.pi * 220 * Double($0) / 16_000)) * 0.3 }
+        }
+        let twoSentences = tone(3) + [Float](repeating: 0, count: 16_000) + tone(3)
+        func run(_ languages: String, _ engine: Script, _ samples: [Float], timestamps: Bool = false) async -> LocalSTT.Output? {
+            let stt = LocalSTT()
+            await stt.configure(engine: { CohereConfig(engine: .cohereNano, languages: LanguageSelection(languages)) }, cohere: engine)
+            return try? await stt.transcribe(samples: samples, gate: .full, timestamps: timestamps)
+        }
+
+        let foreign = Script("先生。", "erfunden")
+        let blocked = await run("de,en", foreign, twoSentences)
+        let foreignRuns = await foreign.runs
+        report("Fremde Schrift: nicht verstanden, kein Text, kein zweiter Lauf",
+               blocked?.result == TranscriptionResult(text: "", status: .notUnderstood, reason: "fremde Schrift (han)")
+               && blocked?.gatedText == "先生。" && foreignRuns.count == 1 && foreignRuns.first?.language == .auto, blocked?.gated ?? "-")
+        let auto = await run("auto", Script("先生。"), speech)
+        let japanese = Script("先生。")
+        let chosen = await run("ja", japanese, speech)
+        let fixed = await japanese.runs.first?.language
+        report("Automatisch sperrt nichts, eine gewählte Sprache geht fest an die Engine",
+               auto?.text == "先生。" && auto?.status == .ok && chosen?.text == "先生。" && fixed == .ja, "")
+
+        let lost = Script("Ich komme morgen.", "Ich komme morgen.", "Please send me the file.")
+        let found = await run("de,en", lost, twoSentences)
+        let pieces = await lost.runs
+        report("Zu wenig Text: zweiter Lauf an der Sprechpause bringt den verlorenen Satz zurück",
+               found?.text == "Ich komme morgen. Please send me the file." && found?.confidence == nil
+               && pieces.count == 3 && pieces.dropFirst().map(\.samples).reduce(0, +) == twoSentences.count, found?.text ?? "-")
+        let failing = await run("de", Script("Ich komme."), twoSentences)
+        report("Zweiter Lauf scheitert: der erste Text bleibt", failing?.text == "Ich komme." && failing?.rerunTimedOut == false, failing?.text ?? "-")
+        let slow = LocalSTT()
+        await slow.configure(engine: { CohereConfig(engine: .cohereNano, languages: LanguageSelection("de")) }, cohere: Stuck(), deadline: { _ in 2 })
+        let began = Date()
+        let hung = try? await slow.transcribe(samples: twoSentences, gate: .full)
+        let waited = Date().timeIntervalSince(began)
+        report("Zweiter Lauf hängt: der erste Text kommt nach der Frist, das Ergebnis nennt sie",
+               hung?.text == "Ich komme." && hung?.status == .ok && hung?.rerunTimedOut == true && waited < 10, String(format: "%.1f s", waited))
+        let normal = Script("Das ist ein ganz normaler Satz mit genug Text, damit nichts passiert.")
+        _ = await run("de", normal, twoSentences)
+        let stream = Script("Ja.")
+        _ = await run("de", stream, twoSentences, timestamps: true)
+        let (normalRuns, streamRuns) = (await normal.runs.count, await stream.runs.count)
+        report("Normale Diktate und Streaming-Stücke laufen genau einmal", normalRuns == 1 && streamRuns == 1, "\(normalRuns)/\(streamRuns)")
     }
 
     private static func download(_ report: Report, root: URL) async {
@@ -259,13 +336,21 @@ enum CohereContracts {
         let mode = call(["config", "set", "cohere-mode", "verbatim"])
         let lang = call(["config", "set", "cohere-language", "de"])
         let bad = call(["config", "set", "cohere-language", "xx"])
+        let both = call(["config", "set", "cohere-language", "de,en", "--json"])
+        let list = CohereConfig.current(suite)
+        let badLists = ["", "de,xx", "de,,en", "auto,de"].map { call(["config", "set", "cohere-language", $0]).code }
+        let all = call(["config", "set", "cohere-language", LanguageSelection.offered.joined(separator: ","), "--json"])
+        report("tell config set cohere-language: mehrere Sprachen, alle = auto, unbekannte abgelehnt",
+               both.json?["value"] as? String == "de,en" && list.languages.codes == ["de", "en"] && list.language == .auto
+               && !badLists.contains(0) && all.json?["value"] as? String == "auto", "\(both.json ?? [:])")
+        _ = call(["config", "set", "cohere-language", "de"])
         let badEngine = call(["config", "set", "asr-engine", "whisper"])
         let settings = Settings(defaults: suite)
         let expectedDefault = CohereSTT.metal4Available ? "cohere-nano" : "parakeet"
         report("tell config set asr-engine / cohere-mode / cohere-language: gespeichert, geprüft, Standard bleibt wählbar",
                defaultEngine == expectedDefault && keep.code == 0 && kept == "parakeet" && set.code == 0 && set.json?["value"] as? String == "cohere-nano"
                && mode.code == 0 && lang.code == 0 && bad.code != 0 && badEngine.code != 0
-               && settings.asrEngine == .cohereNano && settings.cohereMode == .verbatim && settings.cohereLanguage == .de,
+               && settings.asrEngine == .cohereNano && settings.cohereMode == .verbatim && settings.languages.stored == "de",
                "\(defaultEngine ?? "-") \(kept ?? "-") \(set.json ?? [:])")
 
         let without = asr()

@@ -102,8 +102,17 @@ fn repetition_loops_match_python() {
 #[test]
 fn raw_mode_end_to_end_matches_python() {
     let (total, bad) = run("full", |c| {
-        let got = postprocess::process(&text(c), &strings(c, "terms"), &aliases(c), &strings(c, "screen"));
-        (got != expected(c)).then(|| format!("„{}“ → „{got}“ statt „{}“", text(c), expected(c)))
+        let process = |screen: &[String]| postprocess::process(&text(c), &strings(c, "terms"), &aliases(c), screen);
+        let got = process(&strings(c, "screen"));
+        // Wie in Swift: Mit Bildschirmbeleg gilt die korrigierte Erwartung, ohne Beleg weiterhin die alte.
+        let want = match c["expectedWithEvidence"].as_str() {
+            Some(with_evidence) => {
+                assert_eq!(process(&[]), expected(c));
+                with_evidence.to_string()
+            }
+            None => expected(c),
+        };
+        (got != want).then(|| format!("„{}“ → „{got}“ statt „{want}“", text(c)))
     });
     report("full", total, &bad, 0);
 }

@@ -399,7 +399,7 @@ final class SettingsStateMachineTests: XCTestCase {
                 return state.micAuthorized == false || !state.hotkeyActive ||
                     (state.previewScreenCapture == .missing && state.settings.triggers.t3Quick != nil)
             case .access, .connect: return state.agents.access.enabled
-            case .language, .fillers: return state.settings.asrEngine == .cohereNano
+            case .fillers: return state.settings.asrEngine == .cohereNano
             case .shotTarget: return state.settings.triggers.t3Quick != nil
             case .dictationSync: return state.deviceSync.isEnabled && !state.deviceSync.deviceOnly
             default: return true

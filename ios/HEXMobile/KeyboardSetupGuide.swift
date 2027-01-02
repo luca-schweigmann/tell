@@ -87,14 +87,13 @@ struct KeyboardSettingsPreview: View {
     // At accessibility sizes a cycling sentence would reserve several blank
     // lines and could change before the reader has scrolled to the instruction.
     private var staticGuide: Bool {
-        systemReduceMotion || typeSize.isAccessibilitySize || TellMomentFixture.name == "onboarding-keyboard-reduced"
+        systemReduceMotion || typeSize.isAccessibilitySize
     }
     @State private var demonstration = 0
     @State private var pressed = false
 
     private var active: Int {
         guard guide == .add, !staticGuide, !missingHint else { return guide.completed }
-        if TellMomentFixture.name == "onboarding-keyboard-third" { return 2 }
         if OnboardingFixture.current == .keyboard { return 0 }
         if OnboardingFixture.current == .permissions { return 1 }
         return demonstration

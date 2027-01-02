@@ -406,7 +406,7 @@ enum ResourcePressureContracts {
         var calls: Int { lock.withLock { n } }
         var name: String { "Hängt" }
         var isAvailable: Bool { true }
-        func respond(task: PolishTask, instructions: String, prompt: String) async throws -> String {
+        func respond(instructions: String, prompt: String) async throws -> String {
             lock.withLock { n += 1 }
             await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
                 DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(holdMs)) { c.resume() }

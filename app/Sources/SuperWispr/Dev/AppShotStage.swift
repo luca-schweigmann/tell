@@ -38,7 +38,6 @@ final class AppShotStage: NSObject, NSApplicationDelegate {
         @Published var paid = 0
         @Published var spoken = ""
         @Published var grips: [Grip] = []
-        @Published var showsGrips = false
     }
     /// Aus jedem Thread lesbar, weil die Sitzung nebenher fragt
     private final class Shared: @unchecked Sendable {
@@ -181,7 +180,7 @@ final class AppShotStage: NSObject, NSApplicationDelegate {
             target: { _, _ in .init(window: nil, display: box, windowBounds: box) },
             mouse: { nil }, isDark: { false },
             photo: { [weak self] _, _ in (await MainActor.run { self?.shopPhoto() }).map { .success($0) } ?? .failure(.failed("kein Foto")) },
-            secure: { _ in w.page == .pin },
+            fieldSafety: { _ in w.page == .pin ? .sensitive : .safe },
             facts: { _, _, _, dark in
                 let p = w.page
                 var c = DictationContext(bundleID: "com.example.kasse", appName: "Testshop")

@@ -11,7 +11,7 @@
 //!   gerechnet ab jetzt). Ein Datum ohne Uhrzeit gilt in UTC; als `until` schließt es den ganzen Tag ein. Alles andere ist
 //!   ungültig und wird nie still ignoriert (und nie im Fehler zurückgespiegelt).
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::fs;
 use std::path::Path;
@@ -259,6 +259,47 @@ fn contains_seq(tokens: &[String], needle: &[String]) -> bool {
     !needle.is_empty() && needle.len() <= tokens.len() && tokens.windows(needle.len()).any(|w| w == needle)
 }
 
+/// Wie weit ein Bereich für KI-Agents offen ist (Mac: `AgentAccess.Level`)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Level {
+    Off,
+    /// nur einzeln Freigegebenes
+    Selected,
+    /// alles im Bereich außer Lokalem, Geschütztem und einzeln Ausgenommenem
+    On,
+}
+
+/// Bereiche neben den Diktaten (`"areas"` in `mcp-access.json`). Ohne den Eintrag gilt der Stand von vor den Bereichen:
+/// Meetings und Videos nur einzeln freigegeben, Wörter lesbar. Nie mehr als vorher.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Areas {
+    pub meetings: Level,
+    /// App-Shots und Videos
+    pub clips: Level,
+    /// Wörterbuch und Textbausteine: nur `On` gibt sie frei
+    pub words: Level,
+    /// Einzeln zurückgenommen, während der Bereich ganz offen ist
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub excluded_meetings: Vec<String>,
+}
+
+impl Default for Areas {
+    fn default() -> Self {
+        Self { meetings: Level::Selected, clips: Level::Selected, words: Level::On, excluded_meetings: vec![] }
+    }
+}
+
+impl Areas {
+    /// Alles zu: für eine Freigabedatei, die da ist und sich nicht lesen lässt
+    pub fn closed() -> Self {
+        Self { meetings: Level::Off, clips: Level::Off, words: Level::Off, excluded_meetings: vec![] }
+    }
+}
+
+pub const WORDS_OFF_HINT: &str = "Wörter sind für Agents ausgeschaltet. Einschalten in Tell unter Einstellungen, KI-Agents.";
+
 /// Freigaben aus `<home>/mcp-access.json`. Standard: alles aus.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -269,12 +310,19 @@ pub struct Access {
     pub protected_apps: Vec<String>,
     #[serde(default, alias = "protected_labels")]
     pub protected_labels: Vec<String>,
+    #[serde(default)]
+    pub areas: Areas,
 }
 
 impl Access {
-    /// Fehlt, unlesbar oder kaputt: alles aus (fail-closed). Legt nie etwas an.
+    /// Unlesbar oder kaputt: alles aus (fail-closed). Legt nie etwas an.
     pub fn load(home: &Path) -> Self {
-        Self::read(home).unwrap_or_default()
+        Self::read(home).unwrap_or_else(|| Self { areas: Areas::closed(), ..Self::default() })
+    }
+
+    /// Dürfen Agents Wörterbuch und Textbausteine nutzen?
+    pub fn words(&self) -> bool {
+        self.areas.words == Level::On
     }
 
     /// Wie `load`, aber `None`, wenn die Datei da ist und sich nicht lesen lässt: dann ist unbekannt, welche Apps geschützt sind.
@@ -293,8 +341,16 @@ impl Access {
 
     /// Nennt der Text ein geschütztes Label (ganze Wortfolge)?
     pub fn mentions_label(&self, text: &str) -> bool {
-        let t = tokens(text);
-        self.labels().iter().any(|l| contains_seq(&t, l))
+        self.label_filter()(text)
+    }
+
+    /// `mentions_label` für viele Texte: die Labels werden nur einmal zerlegt
+    pub fn label_filter(&self) -> impl Fn(&str) -> bool + use<> {
+        let labels = self.labels();
+        move |text| {
+            let t = tokens(text);
+            labels.iter().any(|l| contains_seq(&t, l))
+        }
     }
 
     /// Gehört die App (Anzeigename oder Programm) zu den ausgeschlossenen?

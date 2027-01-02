@@ -17,7 +17,7 @@
 //!   er `null`. Der Log enthält nie Inhalte, auch keine URL.
 //! - **Secret:** nie in `webhooks.json`, sondern als Datei `<home>/webhook-secrets/<secret_ref>` (Unix: Rechte 0600).
 
-use crate::fsutil;
+use crate::{connections, fsutil};
 use crate::history::{self, Access};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -596,13 +596,19 @@ fn headers_for(event: &str, delivery: &str, timestamp: u64, signature: String) -
 
 const REVOKED: &str = "Freigabe zurückgenommen";
 
+/// Ein Meeting meldet sich nur, wenn Agents es auch lesen dürfen. Liest den Stand jedes Mal neu von der Platte.
+fn meeting_permitted(home: &Path, id: &str) -> bool {
+    connections::Connections::new(home).is_shared(id)
+}
+
 fn permits_attempt(home: &Path, event: &str, body: &str) -> bool {
+    if connections::privacy_locked(home) { return false; }
     let Ok(data) = serde_json::from_str::<Value>(body) else { return false };
     if data["event"] != event { return false; }
     match event {
         "meeting.started" | "meeting.completed" | "transcript.ready" | "meeting.failed" =>
             data["data"] == json!({"resource":"meeting"}) && data["payload_mode"] == "id_only"
-                && data["resource_id"].as_str().is_some_and(|id| crate::meeting::permits_delivery(home, id)),
+                && data["resource_id"].as_str().is_some_and(|id| meeting_permitted(home, id)),
         "dictation.created" => data["data"]["resource"] == "dictation" && Access::load(home).dictations,
         "webhook.test" => data["data"]["resource"] == "test",
         _ => false,
@@ -763,7 +769,7 @@ fn enqueue_meeting(home: &Path, id: &str, event: MeetingEvent) -> Vec<String> {
         MeetingEvent::Failed => "meeting.failed",
     };
     let Some(config) = Config::load(home) else { return vec![] };
-    if !crate::meeting::permits_delivery(home, id) {
+    if connections::privacy_locked(home) || !meeting_permitted(home, id) {
         return vec![];
     }
     let event_id = fsutil::uuid_v4();
@@ -784,7 +790,7 @@ fn enqueue_meeting(home: &Path, id: &str, event: MeetingEvent) -> Vec<String> {
 /// Darf dieses Diktat überhaupt ein Ereignis auslösen? Gleiche Freigabe und Filter wie `tell history`.
 pub fn dictation_permitted(home: &Path, recordings: &Path, id: &str, text: &str) -> bool {
     let access = Access::load(home);
-    if !access.dictations {
+    if !access.dictations || connections::privacy_locked(home) {
         return false;
     }
     // ohne lesbare Meta-Daten (App) und ohne Rohtext gilt nur der fertige Text; ein Fehler dort sperrt nie weniger
@@ -847,6 +853,8 @@ pub enum TestError {
     NotConfigured,
     #[error("{0}")]
     Secret(#[from] SecretError),
+    #[error("Agent-Zugriff ist in Tell gesperrt. Solange geht auch kein Test hinaus.")]
+    Locked,
     #[error("{0}")]
     Send(String),
 }
@@ -857,6 +865,7 @@ impl TestError {
             TestError::Url(e) => e.code(),
             TestError::NotConfigured => "not_configured",
             TestError::Secret(_) => "secret",
+            TestError::Locked => "locked",
             TestError::Send(_) => "send_failed",
         }
     }
@@ -882,6 +891,9 @@ pub fn send_test(home: &Path, url_or_id: &str, transport: &dyn Transport) -> Res
         resolve(&parse_url(url)?)?;
     }
     let (cfg, ep) = (cfg.as_ref().ok_or(TestError::NotConfigured)?, ep.ok_or(TestError::NotConfigured)?);
+    if connections::privacy_locked(home) {
+        return Err(TestError::Locked);
+    }
     let secret = load_secret(home, &ep.secret_ref)?;
     let (delivery, event_id) = (fsutil::uuid_v4(), fsutil::uuid_v4());
     let body = envelope(&cfg.source_device, "webhook.test", &event_id, &ep.id, "test", None);
@@ -979,7 +991,8 @@ mod tests {
         let dir = home.join("data/meetings");
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("fixture.json");
-        std::fs::write(&file, br#"{"id":"fixture","privacy":"standard"}"#).unwrap();
+        std::fs::write(&file, br#"{"id":"fixture","title":"T","started":1,"privacy":"standard"}"#).unwrap();
+        std::fs::write(home.join(history::ACCESS_FILE), r#"{"sharedMeetings":["fixture"]}"#).unwrap();
         let job = enqueue_meeting(home, "fixture", MeetingEvent::Started).pop().unwrap();
         std::thread::scope(|scope| {
             let sender = scope.spawn(|| run_delivery(home, &job, &SystemTransport, &[0; 4]));
@@ -1001,7 +1014,7 @@ mod tests {
             let mut body = vec![0; header("Content-Length: ").parse().unwrap()];
             request.read_exact(&mut body).unwrap();
             assert_eq!(header("X-Tell-Signature-256: "), signature(b"0123456789abcdef", header("X-Tell-Timestamp: ").parse().unwrap(), &body));
-            std::fs::write(&file, br#"{"id":"fixture","privacy":"local"}"#).unwrap();
+            std::fs::write(&file, br#"{"id":"fixture","title":"T","started":1,"privacy":"local"}"#).unwrap();
             socket.write_all(b"HTTP/1.1 503 Busy\r\nContent-Length: 0\r\n\r\n").unwrap();
             sender.join().unwrap();
         });
@@ -1031,8 +1044,9 @@ mod tests {
                 "enabled":true,"secret_ref":"tell.webhook.ep-1"
             }]}).to_string()).unwrap();
             let write = |privacy: &str, profile: Option<&str>| std::fs::write(&path, json!({
-                "id":"fixture","privacy":privacy,"sync_profile":profile,"title":"NEVER SEND"
+                "id":"fixture","privacy":privacy,"sync_profile":profile,"title":"NEVER SEND","started":1
             }).to_string()).unwrap();
+            std::fs::write(home.join(history::ACCESS_FILE), r#"{"sharedMeetings":["fixture"]}"#).unwrap();
             let transport = Recorder(Mutex::new(vec![]), Mutex::new(vec![503, 204]));
             write(privacy, profile);
             for event in events {
@@ -1062,6 +1076,116 @@ mod tests {
                 assert_eq!(log(home)[0]["attempts"], 0);
             }
         }
+    }
+
+    /// Bereich „Meetings“ aus: kein neuer Auftrag, und ein schon wartender geht nicht mehr hinaus
+    #[test]
+    fn a_closed_meeting_area_stops_waiting_and_new_deliveries() {
+        let tmp = setup(false, "0123456789abcdef");
+        let home = tmp.path();
+        std::fs::create_dir_all(home.join("data/meetings")).unwrap();
+        std::fs::write(home.join("data/meetings/m.json"), r#"{"id":"m","title":"T","started":1,"privacy":"standard"}"#).unwrap();
+        std::fs::write(home.join(CONFIG_FILE), json!({"schema":1,"endpoints":[{"id":"a","url":"http://127.0.0.1:9/hook","events":EVENTS,
+            "payload_mode":"inline","enabled":true,"secret_ref":"tell.webhook.ep-1"}]}).to_string()).unwrap();
+        let access = |v: &str| std::fs::write(home.join(history::ACCESS_FILE), v).unwrap();
+        let transport = Recorder(Mutex::new(vec![]), Mutex::new(vec![204]));
+        access(r#"{"sharedMeetings":["m"]}"#);
+        let waiting = enqueue_meeting(home, "m", MeetingEvent::Ready).pop().expect("einzeln freigegeben");
+        access(r#"{"areas":{"meetings":"off"}}"#);
+        run_delivery(home, &waiting, &transport, &[0]);
+        assert!(transport.0.lock().unwrap().is_empty());
+        assert!(enqueue_meeting(home, "m", MeetingEvent::Ready).is_empty());
+        access(r#"{"areas":{"meetings":"on"}}"#);
+        assert_eq!(enqueue_meeting(home, "m", MeetingEvent::Ready).len(), 1);
+    }
+
+    /// Ein Endpunkt für jedes Ereignis, ein freigegebenes Standard-Meeting `m`, Diktate frei
+    fn open_home() -> tempfile::TempDir {
+        let tmp = setup(true, "0123456789abcdef");
+        let home = tmp.path();
+        std::fs::create_dir_all(home.join("data/meetings")).unwrap();
+        std::fs::write(home.join("data/meetings/m.json"), r#"{"id":"m","title":"Ausflug","started":1,"privacy":"standard","finished":true}"#).unwrap();
+        std::fs::write(home.join(CONFIG_FILE), json!({"schema":1,"endpoints":[{"id":"ep-1","url":"http://127.0.0.1:9/hook","events":EVENTS,
+            "payload_mode":"inline","enabled":true,"secret_ref":"tell.webhook.ep-1"}]}).to_string()).unwrap();
+        std::fs::write(home.join(history::ACCESS_FILE), r#"{"dictations":true,"sharedMeetings":["m"]}"#).unwrap();
+        tmp
+    }
+
+    /// „Agent-Zugriff sperren“ und eine unlesbare Freigabedatei halten alles zurück: neue Diktate und Meetings, schon
+    /// Wartendes und den letzten Schritt vor dem Senden.
+    #[test]
+    fn the_privacy_lock_stops_new_and_waiting_deliveries() {
+        let recordings = |home: &Path| home.join("data/recordings");
+        let locks: [(&str, fn(&Path)); 2] = [
+            ("Schalter", |home| crate::connections::set_privacy_lock(home, true).unwrap()),
+            ("kaputte Freigabedatei", |home| std::fs::write(home.join(history::ACCESS_FILE), "{kaputt").unwrap()),
+        ];
+        for (name, lock) in locks {
+            let tmp = open_home();
+            let home = tmp.path();
+            // Vor der Sperre eingereiht: ein Diktat, dessen erster Versuch scheitert, und ein Meeting
+            let busy = Arc::new(Recorder(Mutex::new(vec![]), Mutex::new(vec![503])));
+            dictation_created_with(home, &recordings(home), "rec-1", "Hallo Welt", busy.clone(), vec![1]);
+            let waiting = wait_for(home, |l| l.first().is_some_and(|r| r["attempts"] == 1));
+            assert_eq!((waiting[0]["event"].as_str(), waiting[0]["status"].as_str()), (Some("dictation.created"), Some("pending")), "{name}");
+            let meeting = enqueue_meeting(home, "m", MeetingEvent::Ready).pop().unwrap();
+            let body = envelope("test", "dictation.created", "e", "rec-1", "dictation", None);
+            lock(home);
+
+            let sent = Arc::new(Recorder(Mutex::new(vec![]), Mutex::new(vec![])));
+            run_delivery(home, &meeting, &*sent, &[0]);
+            let after_dns = attempt(home, &*sent, "http://127.0.0.1:9/hook", b"0123456789abcdef", "dictation.created", "d", &body);
+            let rows = wait_for(home, |l| l.iter().all(|r| r["status"] != "pending"));
+            assert_eq!(busy.0.lock().unwrap().len(), 1, "{name}: wartendes Diktat ging trotz Sperre hinaus");
+            assert!(rows.iter().all(|r| r["status"] == "cancelled"), "{name}: {rows:?}");
+            assert_eq!(after_dns, Err(REVOKED.to_string()), "{name}");
+
+            assert!(!dictation_permitted(home, &recordings(home), "rec-1", "Hallo Welt"), "{name}");
+            dictation_created_with(home, &recordings(home), "rec-1", "Hallo Welt", sent.clone(), vec![0]);
+            assert!(enqueue_meeting(home, "m", MeetingEvent::Started).is_empty(), "{name}");
+            std::thread::sleep(Duration::from_millis(150));
+            assert_eq!(log(home).len(), rows.len(), "{name}: trotz Sperre eingereiht");
+            assert!(sent.0.lock().unwrap().is_empty(), "{name}: trotz Sperre gesendet");
+        }
+    }
+
+    #[test]
+    fn the_privacy_lock_stops_the_test_event() {
+        let tmp = open_home();
+        let sent = Recorder(Mutex::new(vec![]), Mutex::new(vec![]));
+        assert!(send_test(tmp.path(), "ep-1", &sent).unwrap().delivered);
+        crate::connections::set_privacy_lock(tmp.path(), true).unwrap();
+        assert_eq!(send_test(tmp.path(), "ep-1", &sent).map_err(|e| e.code()), Err("locked"));
+        assert_eq!(sent.0.lock().unwrap().len(), 1);
+    }
+
+    /// Meeting-Ereignisse folgen derselben Freigabe wie das Lesen: nur einzeln Freigegebenes, nie Zurückgenommenes
+    #[test]
+    fn meeting_events_need_the_same_grant_as_reading() {
+        for (access, permitted) in [
+            (r#"{}"#, false),
+            (r#"{"sharedMeetings":[]}"#, false),
+            (r#"{"areas":{"meetings":"selected"},"sharedMeetings":[]}"#, false),
+            (r#"{"areas":{"meetings":"selected"},"sharedMeetings":["andere"]}"#, false),
+            (r#"{"areas":{"meetings":"on","excludedMeetings":["m"]}}"#, false),
+            (r#"{"areas":{"meetings":"off"},"sharedMeetings":["m"]}"#, false),
+            (r#"{"areas":{"meetings":"selected"},"sharedMeetings":["m"]}"#, true),
+            (r#"{"areas":{"meetings":"on"}}"#, true),
+        ] {
+            let tmp = open_home();
+            let home = tmp.path();
+            let waiting = enqueue_meeting(home, "m", MeetingEvent::Ready).pop().unwrap();
+            std::fs::write(home.join(history::ACCESS_FILE), access).unwrap();
+            let sent = Recorder(Mutex::new(vec![]), Mutex::new(vec![]));
+            run_delivery(home, &waiting, &sent, &[0]);
+            assert_eq!(sent.0.lock().unwrap().len(), usize::from(permitted), "wartend, {access}");
+            for event in [MeetingEvent::Started, MeetingEvent::Completed, MeetingEvent::Ready, MeetingEvent::Failed] {
+                assert_eq!(enqueue_meeting(home, "m", event).len(), usize::from(permitted), "neu, {access}");
+            }
+        }
+        let tmp = open_home();
+        std::fs::remove_file(tmp.path().join(history::ACCESS_FILE)).unwrap();
+        assert!(enqueue_meeting(tmp.path(), "m", MeetingEvent::Ready).is_empty(), "ohne Freigabedatei ist nichts freigegeben");
     }
 
     #[test]

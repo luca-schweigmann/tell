@@ -47,16 +47,15 @@ enum AppShotMessage {
         var hidden = AppShotSession.Hidden(unsure: r.hasBlur)
         if let h = r.hidden, case .done(let v) = await LocalSTT.withBudget(ms: 1_500, { await h.value }) { hidden = v }
         var out = Collected(result: r)
-        if let t = r.factsOnly, case .done(let f) = await LocalSTT.withBudget(ms: left(), { await t.value }), !f.ctx.secure {
+        if let t = r.factsOnly, case .done(let f) = await LocalSTT.withBudget(ms: left(), { await t.value }), f.ctx.fieldSafety == .safe {
             out.only = protect(f, hidden)
         }
         for im in r.images {
             var facts = AppShotFacts(ctx: DictationContext(), missing: ["Kontext (App antwortet zu langsam)"])
             if case .done(let f) = await LocalSTT.withBudget(ms: left(), { await im.facts.value }) { facts = f }
-            // Passwortfeld erst beim Nachlesen gesehen: auch das Bild bleibt hier
-            guard !facts.ctx.secure else {
+            if let block = facts.ctx.fieldSafety.photoBlock {
                 out.result.images.removeAll { $0.number == im.number }
-                out.result.dropped.append(.init(at: im.visits.first?.from ?? 0, why: "Passwortfeld"))
+                out.result.dropped.append(.init(at: im.visits.first?.from ?? 0, why: block.reason))
                 continue
             }
             if case .done(let o) = await LocalSTT.withBudget(ms: left(), { await im.ocr.value }) { facts.ocr = o.lines }
@@ -110,11 +109,11 @@ enum AppShotMessage {
         let annotated = AppShotReferences.annotate(text: text, words: words, shots: shots(items), duration: result.duration)
         var lines: [String] = []
         for (k, i) in items.enumerated() { lines.append(line(i, previous: k > 0 ? items[k - 1] : nil, first: items)) }
-        if items.isEmpty, let only, !only.ctx.secure { lines.append("Vorne war: " + source(only)) }
+        if items.isEmpty, let only, only.ctx.fieldSafety == .safe { lines.append("Vorne war: " + source(only)) }
         if let why = result.missingImage { lines.append("Ohne Bild: \(why).") }
         else if !result.dropped.isEmpty { lines.append(notTaken(result.dropped)) }
         var out = AppShotPackage(annotated: annotated, imageCount: items.count, missingImage: result.missingImage)
-        out.hasDocument = detail && (!items.isEmpty || only.map { !$0.ctx.secure } == true)
+        out.hasDocument = detail && (!items.isEmpty || only?.ctx.fieldSafety == .safe)
         if out.hasDocument { lines.append("Mehr dazu (Fenstertext, Elemente, Fehler, Zeitleiste): \(AppShotFolder.packetName) im Anhang.") }
         out.message = lines.isEmpty ? annotated.text : annotated.text + "\n\n" + lines.joined(separator: "\n")
         return out
@@ -357,7 +356,7 @@ enum AppShotMessage {
     }
 
     static func document(_ a: AppShotReferences.Result, words: [AppShotReferences.Word], items: [Item], only: AppShotFacts?, date: Date) -> String {
-        guard !items.isEmpty || only.map({ !$0.ctx.secure }) == true else { return "" }
+        guard !items.isEmpty || only?.ctx.fieldSafety == .safe else { return "" }
         let df = DateFormatter(); df.locale = Locale(identifier: "de_DE"); df.dateFormat = "d. MMMM yyyy, HH:mm"
         var o = ["# App-Shot, \(df.string(from: date))", "",
                  (items.count > 1 ? "Gesprochene Anweisung mit Bildschirmfotos. „(Bild 2, ③)“ im Text meint die Markierung ③ in Bild 2."

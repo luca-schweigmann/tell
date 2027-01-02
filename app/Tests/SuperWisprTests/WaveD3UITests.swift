@@ -5,29 +5,9 @@ import TellMeetings
 import XCTest
 @testable import SuperWispr
 
-/// Welle D3 (macOS): adaptiver Indigo-Text, Video-Treffer in ⌘K, Rettungs-Karte im Verlauf und weitere UI-Copy.
+/// Welle D3 (macOS): Video-Treffer in ⌘K, Rettungs-Karte im Verlauf und weitere UI-Copy.
 @MainActor
 final class WaveD3UITests: XCTestCase {
-    private func rgb(_ color: NSColor, in appearance: NSAppearance) -> (CGFloat, CGFloat, CGFloat) {
-        var out: (CGFloat, CGFloat, CGFloat) = (0, 0, 0)
-        appearance.performAsCurrentDrawingAppearance {
-            let c = color.usingColorSpace(.sRGB) ?? color
-            out = (c.redComponent, c.greenComponent, c.blueComponent)
-        }
-        return out
-    }
-
-    func testRewriteIndigoTextAdaptsToLightAndDarkGlass() throws {
-        let light = rgb(DS.rewriteIndigoTextNS, in: try XCTUnwrap(NSAppearance(named: .aqua)))
-        let dark = rgb(DS.rewriteIndigoTextNS, in: try XCTUnwrap(NSAppearance(named: .darkAqua)))
-        XCTAssertEqual(light.0, CGFloat(0x4B) / 255, accuracy: 0.005)
-        XCTAssertEqual(light.1, CGFloat(0x3B) / 255, accuracy: 0.005)
-        XCTAssertEqual(light.2, CGFloat(0xD9) / 255, accuracy: 0.005)
-        XCTAssertEqual(dark.0, CGFloat(0xB6) / 255, accuracy: 0.005)
-        XCTAssertEqual(dark.1, CGFloat(0xAB) / 255, accuracy: 0.005)
-        XCTAssertEqual(dark.2, 1, accuracy: 0.005)
-    }
-
     func testCommandSearchFindsVideoTitleAndTranscriptAndJumpsToVideo() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("tell-waved3-search-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: root) }

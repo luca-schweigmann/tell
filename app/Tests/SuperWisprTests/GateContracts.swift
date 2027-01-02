@@ -69,10 +69,10 @@ enum GateContracts {
             var on = r.pipeline(local: phantom); on.speechGate = true
             let a = await on.run(samples: hiss, r.req("x", raw: true))
             let aOK = a.kind == .nothingRecognized && r.pasted.isEmpty && calls.items.isEmpty && r.history.count() == 0
-                && a.hudMessage?.hasPrefix("Nichts erkannt") == true && r.audioKept
+                && a.hudMessage == "Nichts gehört. Aufnahme gesichert." && r.audioKept
             var off = r.pipeline(local: phantom); off.speechGate = false
             let b = await off.run(samples: hiss, r.req("x", raw: true))
-            report("Sprach-Gate an: Rauschen → „Nichts erkannt“, Aufnahme bleibt, kein Modell; aus: Phantom wird eingefügt",
+            report("Sprach-Gate an: Rauschen → „Nichts gehört“, Aufnahme bleibt, kein Modell; aus: Phantom wird eingefügt",
                    aOK && b.kind == .pasted(.pasted) && r.pasted == ["Vielen Dank fürs Zuschauen."], "an: \(a.kind), aus: \(b.kind)")
         }
 

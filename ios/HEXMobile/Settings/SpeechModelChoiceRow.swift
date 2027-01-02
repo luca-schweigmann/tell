@@ -17,8 +17,8 @@ enum SpeechModelChoice: String, CaseIterable, Hashable {
     var label: String {
         switch self {
         case .english: String(localized: "English")
-        case .multilingual: String(localized: "Multilingual")
-        case .cohereNano: String(localized: "Standard (Recommended)")
+        case .multilingual: String(localized: "Mixed languages")
+        case .cohereNano: String(localized: "Best accuracy (Recommended)")
         }
     }
 
@@ -29,10 +29,8 @@ enum SpeechModelChoice: String, CaseIterable, Hashable {
         switch self {
         case .english:
             String(localized: "A \(KeyboardParakeetDownload.format(KeyboardParakeetDownload.bytes)) download on Wi-Fi")
-        case .multilingual:
-            String(localized: "25 European languages, even mixed in one sentence. A \(ParakeetUltraTranscriber.downloadSize) download on Wi-Fi.")
-        case .cohereNano:
-            String(localized: "14 languages, detected by itself. Runs on this iPhone. A \(CohereNanoDownload.downloadSize) download on Wi-Fi.")
+        case .multilingual: OfflineSpeechModel.denglisch.detail
+        case .cohereNano: OfflineSpeechModel.cohere.detail
         }
     }
 

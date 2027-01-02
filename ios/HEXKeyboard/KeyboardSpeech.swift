@@ -208,7 +208,6 @@ enum KeyboardSpeech {
                 KeyboardProbeLog.shared.write("speech warmup: \(picked.identifier) \(picked.module.rawValue) not installed")
                 return
             }
-            if TwoLanguageDictationSettings().isEnabled { return }
             let available = os_proc_available_memory()
             guard KeyboardLaunchWork.hasRoom(headroom: available, needed: warmupHeadroomNeeded) else {
                 KeyboardProbeLog.shared.write(
@@ -257,24 +256,6 @@ enum KeyboardSpeech {
         }
         if language != picked || Date().timeIntervalSince(started) > 0.5 {
             log.write("speech assets ready (\(language.module.rawValue) \(language.identifier)) after \(String(format: "%.1f", Date().timeIntervalSince(started))) s \(KeyboardProbeLog.memory())")
-        }
-
-        // Labs › Two-language dictation: the same recording read by a second installed
-        // language too, merged word by word; the pipeline still runs as the primary language.
-        let twoLanguage = TwoLanguageDictationSettings()
-        if twoLanguage.isEnabled,
-           let pair = await AppleSpeechTwoLanguage.usablePair(for: language),
-           let merged = await AppleSpeechTwoLanguage.transcribe(
-               url,
-               pair: pair,
-               vocabulary: speechHints,
-               lingeringModels: false
-           ) {
-            cancelWarmup()
-            try Task.checkCancellation()
-            guard !merged.text.isEmpty else { throw await SpeechCheck.emptyError(Failure.empty, for: url) }
-            log.write("two-language \(pair.secondary.identifier(.bcp47)) won=\(merged.winner.rawValue) \(KeyboardProbeLog.memory())")
-            return (merged.text, language)
         }
 
         let text: String

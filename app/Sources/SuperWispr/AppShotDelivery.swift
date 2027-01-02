@@ -18,6 +18,9 @@ final class AppShotDelivery {
 
     static func wire(_ pipeline: inout DictationPipeline, keepInClipboard: Bool,
                      deliver: @escaping @MainActor (String, ClipboardPolicy) async -> PasteResult) {
+        // Das Ziel ist der gewählte Chat, nicht das fokussierte Eingabefeld.
+        let safety = pipeline.fieldSafetyNow
+        pipeline.fieldSafetyNow = { safety() == .sensitive ? .sensitive : .safe }
         pipeline.paste = { await deliver($0, keepInClipboard ? .keep : .restore) }
         pipeline.pastePrivately = { await deliver($0, .privateShot) }
     }
@@ -33,8 +36,23 @@ final class AppShotDelivery {
     nonisolated static let maxBytes = 78_000_000
     nonisolated static func fileLimit(_ bundleID: String?) -> Int { bundleID?.lowercased() == "com.anthropic.claudefordesktop" ? 20 : maxFiles }
 
+    /// Ein privater App-Shot liegt nur so lange auf der Platte, wie ein Agent ihn lesen muss (Inkognito: keine Spur).
+    nonisolated static func write(_ result: AppShotResult, policy: ClipboardPolicy, home: URL = SuperWisprHome.url,
+                                  privateLifetime: TimeInterval = RescueBuffer.privateLifetime,
+                                  document: @escaping @Sendable ([Int: [String]], [String]) -> String?) -> Task<Files, Never> {
+        let files = write(result, root: AppShotFolder.root(policy, home: home), document: document)
+        if policy == .privateShot {
+            Task.detached(priority: .utility) {
+                guard let folder = await files.value.folder else { return }
+                try? await Task.sleep(for: .seconds(privateLifetime))
+                AppShotFolder.remove(folder)
+            }
+        }
+        return files
+    }
+
     /// Bilder und Kontext in einen eigenen Ordner schreiben. `document` bekommt die wirklichen Dateinamen.
-    nonisolated static func write(_ result: AppShotResult, root: URL = T3Bridge.capturesDir,
+    nonisolated static func write(_ result: AppShotResult, root: URL,
                                   document: @escaping @Sendable ([Int: [String]], [String]) -> String?) -> Task<Files, Never> {
         Task.detached(priority: .userInitiated) {
             var groups: [(number: Int, files: [AppShotRender.File])] = []

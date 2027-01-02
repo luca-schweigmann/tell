@@ -46,12 +46,16 @@
 //!   src/session.rs  `undo_last_learned_if` ignoriert die Kennung                                → I10
 //! Zusätzlich `ui_fixture` (ignoriert): echter Loopback-Server für `tests/ui_dictation_parity_e2e.mjs`.
 
+#[path = "support/fixture_end.rs"]
+mod fixture_end;
+
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tell_core::asr::MockAsr;
 use tell_core::recorder::{RecordingStore, SafeRecorder};
 use tell_win::insert::fake::FakeOs;
@@ -110,6 +114,8 @@ struct Target2 {
     clipboard: Mutex<String>,
     /// Hochgeladene Dateien (Name, Bytes); die Kopie wird wie vom Transkriptions-Job sofort weggeräumt
     imports: Mutex<Vec<(String, u64)>>,
+    /// Aufträge „umwandeln“ aus dem Verlauf
+    recovers: AtomicUsize,
 }
 
 impl Platform for Target2 {
@@ -125,6 +131,10 @@ impl Platform for Target2 {
             return Err(RpcError(409, "Zielfeld nicht erreichbar.".into()));
         }
         self.inserted.lock().unwrap().push((text.into(), target));
+        Ok(())
+    }
+    fn recover(&self) -> Result<(), RpcError> {
+        self.recovers.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
     fn transcribe_file(&self, path: &Path, name: &str) -> Result<Value, RpcError> {
@@ -224,7 +234,7 @@ struct World {
     /// Diktierprofil für `notepad.exe`: (ID, Name)
     profile: Option<(String, String)>,
     /// Ein eingefügter, nie beendeter Vorgang (abgestürztes Einfügen): Ticket und Start
-    hung: Option<(Ticket, u64)>,
+    hung: Option<(Ticket, Instant)>,
     stale: Vec<Ticket>,
     /// Kennungen aller Lern-Vorgänge und die eine, die noch rücknehmbar ist
     undo_ids: Vec<String>,
@@ -276,7 +286,7 @@ impl World {
     }
 
     fn hang_window_open(&self) -> bool {
-        self.hung.is_some_and(|(_, since)| now_ms().saturating_sub(since) + 1_000 < INSERT_TIMEOUT_MS)
+        self.hung.is_some_and(|(_, since)| since.elapsed() + Duration::from_secs(1) < Duration::from_millis(INSERT_TIMEOUT_MS))
     }
 
     fn step(&mut self, rng: &mut Rng, cov: &mut Coverage) -> Result<String, String> {
@@ -496,11 +506,11 @@ impl World {
     }
 
     fn dismiss(&mut self) -> Result<String, String> {
-        let shown = self.rescue.view(now_ms()).map(|v| v.card_id);
+        let shown = self.rescue.view(Instant::now()).map(|v| v.card_id);
         if shown.is_some() {
             for path in ["/api/rescue/dismiss", "/api/history/last/insert"] {
                 let r = self.app.route("POST", path, &json!({"id": "0-frühere-karte"}));
-                if err_code(&r) != Some(409) || self.rescue.view(now_ms()).map(|v| v.card_id) != shown {
+                if err_code(&r) != Some(409) || self.rescue.view(Instant::now()).map(|v| v.card_id) != shown {
                     return Err(format!("I4 {path} für eine fremde Karte: {r:?}"));
                 }
             }
@@ -552,7 +562,7 @@ impl World {
 
     /// Einfügen beginnt und stirbt (Fenster hängt, Prozess abgeschossen): nie beendet
     fn hang(&mut self) -> Result<String, String> {
-        let now = now_ms();
+        let now = Instant::now();
         match (self.rescue.begin_insert(now), &self.card, self.hung) {
             (Begin::Go(t, r), Some(card), None) if r.text == card.text => {
                 self.hung = Some((t, now));
@@ -565,7 +575,7 @@ impl World {
 
     fn time_passes(&mut self, cov: &mut Coverage) -> Result<String, String> {
         let Some((t, since)) = self.hung.take() else { return Ok("Zeit vergeht".into()) };
-        self.rescue.tick(since + INSERT_TIMEOUT_MS);
+        self.rescue.tick(since + Duration::from_millis(INSERT_TIMEOUT_MS));
         if self.rescue.inserting_since().is_some() {
             return Err("I5 Einfügen hängt nach INSERT_TIMEOUT_MS weiter".into());
         }
@@ -884,6 +894,11 @@ fn ui_fixture() {
         std::fs::write(rec.join(format!("{id}.txt")), text).unwrap();
     }
     std::fs::write(rec.join("rec-20261221-094200-cd34.meta.json"), r#"{"literal":"termin morgen um neun bestätigt"}"#).unwrap();
+    // Zwei offene Aufnahmen: eine kam in fremder Schrift zurück, eine wartet noch auf die Erkennung
+    for id in ["rec-20261221-091500-gh78", "rec-20261221-091000-ij90"] {
+        std::fs::write(rec.join(format!("{id}.wav")), [&tell_core::wav::header(32_000, 16_000, 1)[..], &[0; 32_000]].concat()).unwrap();
+    }
+    std::fs::write(rec.join("rec-20261221-091500-gh78.raw.txt"), "Спасибо за внимание").unwrap();
     app.route("POST", "/api/glossary", &json!({"term": "Kubernetes", "aliases": ["kuber netis", "kuba netes"]})).unwrap();
     app.route("POST", "/api/snippets", &json!({"trigger": "mein gruss", "text": "Viele Grüße aus dem Tell-Team"})).unwrap();
     let offer = || {
@@ -907,10 +922,11 @@ fn ui_fixture() {
             Ok("state") => {
                 let inserted = platform.inserted.lock().unwrap().clone();
                 let imports = platform.imports.lock().unwrap().clone();
-                println!("state:{}", json!({"clipboard": *platform.clipboard.lock().unwrap(), "inserted": inserted, "imports": imports}));
+                println!("state:{}", json!({"clipboard": *platform.clipboard.lock().unwrap(), "inserted": inserted, "imports": imports, "recovers": platform.recovers.load(Ordering::SeqCst)}));
             }
             Ok(_) => {}
             Err(_) => break,
         }
     }
+    fixture_end::clean_up_test(dir, "ui_fixture");
 }

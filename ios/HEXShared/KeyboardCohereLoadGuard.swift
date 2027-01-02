@@ -41,27 +41,49 @@ nonisolated struct KeyboardCohereLoadGuard {
     }
 }
 
-/// Notes Parakeet loads in the keyboard that iOS ended (Jetsam) before the model returned.
-/// Two interrupted loads in a row for the same app build and reset lock Parakeet in the
-/// keyboard, which then cleanly uses Apple's speech recognition instead of entering a
-/// keyboard crash loop. A later app update, a settings toggle or "Try again" changes the
-/// identity and grants fresh attempts. An atomic marker is written before the load and
-/// removed once loading returns, so only a killed process leaves it behind.
+/// Notes Parakeet loads and transcriptions in the keyboard that iOS ended (Jetsam) before they
+/// returned. Two in a row for the same app build and reset lock that model in the keyboard,
+/// which then cleanly uses Apple's speech recognition instead of entering a keyboard crash
+/// loop. A later app update, a settings toggle or "Try again" changes the identity and grants
+/// fresh attempts. An atomic marker is written before the work and settled once it returns, so
+/// only a killed process leaves it behind.
+///
+/// V2 and Ultra each have their own record, and so do loading and transcribing: a model that
+/// loads every time but ends the keyboard when it transcribes would otherwise clear its count
+/// with each load and never lock.
 nonisolated struct KeyboardParakeetLoadGuard: Sendable {
+    enum Work: String, CaseIterable, Sendable {
+        case load
+        case transcription
+    }
+
     static let interruptionsBeforeLock = 2
+    let multilingual: Bool
+    let work: Work
     private let marker: URL
     private let identity: String
 
     init(
+        multilingual: Bool,
+        work: Work,
         directory: URL = SpeechModelStore.root,
         build: String = "\(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") ?? "")-\(Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") ?? "")",
         reset: String = KeyboardParakeetSettings().keyboardReset
     ) {
-        marker = directory.appendingPathComponent(".keyboard-parakeet-load")
+        self.multilingual = multilingual
+        self.work = work
+        marker = directory.appendingPathComponent(".keyboard-parakeet\(multilingual ? "-ultra" : "")-\(work.rawValue)")
         identity = "\(build):\(reset)"
     }
 
-    private func loading(_ attempt: Int) -> String { "loading:\(attempt):\(identity)" }
+    /// Both models' records, for a launch and for Try again.
+    static func all(directory: URL = SpeechModelStore.root, reset: String) -> [KeyboardParakeetLoadGuard] {
+        [false, true].flatMap { multilingual in
+            Work.allCases.map { KeyboardParakeetLoadGuard(multilingual: multilingual, work: $0, directory: directory, reset: reset) }
+        }
+    }
+
+    private func running(_ attempt: Int) -> String { "loading:\(attempt):\(identity)" }
     private func interrupted(_ count: Int) -> String { "interrupted:\(count):\(identity)" }
     private var record: String? { try? String(contentsOf: marker, encoding: .utf8) }
 
@@ -75,30 +97,35 @@ nonisolated struct KeyboardParakeetLoadGuard: Sendable {
         return (String(parts[0]), count)
     }
 
-    /// Consecutive interrupted loads recorded for this build/reset.
-    var interruptedLoads: Int { parsedRecord?.count ?? 0 }
+    /// Consecutive interruptions recorded for this build/reset.
+    var interruptions: Int { parsedRecord?.count ?? 0 }
 
-    /// Parakeet stays disabled in the keyboard after two interrupted loads until an app
-    /// update or an explicit reset (settings toggle / Try again) changes the identity.
-    var isLocked: Bool { interruptedLoads >= Self.interruptionsBeforeLock }
+    /// The model stays out of the keyboard after two interruptions until an app update or an
+    /// explicit reset (settings toggle / Try again) changes the identity.
+    var isLocked: Bool { interruptions >= Self.interruptionsBeforeLock }
 
-    /// Only called on launch, never while this process is loading. A marker still saying
-    /// "loading" belongs to a process that ended mid-load.
+    /// Only called on launch, never while this process is loading or transcribing. A marker
+    /// still saying "loading" belongs to a process that ended meanwhile.
     func noteLaunch() {
         guard let parsed = parsedRecord, parsed.kind == "loading" else { return }
         try? Data(interrupted(parsed.count).utf8).write(to: marker, options: .atomic)
     }
 
-    /// Fail closed: no model load if the crash marker cannot be persisted.
+    /// Fail closed: neither a load nor a transcription if the crash marker cannot be persisted.
     func begin() throws {
-        try Data(loading(interruptedLoads + 1).utf8).write(to: marker, options: .atomic)
+        try Data(running(interruptions + 1).utf8).write(to: marker, options: .atomic)
     }
 
-    /// A load that returned (loaded or failed normally) clears the in-progress marker and
-    /// the interrupted count; only a killed load leaves it for `noteLaunch`.
-    func end() {
+    /// The work returned. Only success clears earlier interruptions; an error or a cancelled
+    /// load is no interruption itself but no evidence that the model works either.
+    func end(succeeded: Bool) {
         guard let parsed = parsedRecord, parsed.kind == "loading" else { return }
-        try? FileManager.default.removeItem(at: marker)
+        let earlier = parsed.count - 1
+        if succeeded || earlier < 1 {
+            try? FileManager.default.removeItem(at: marker)
+        } else {
+            try? Data(interrupted(earlier).utf8).write(to: marker, options: .atomic)
+        }
     }
 
     /// Explicit reset (settings toggle, Try again, or a new identity already ignoring it).

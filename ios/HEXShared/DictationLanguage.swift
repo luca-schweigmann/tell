@@ -69,7 +69,11 @@ nonisolated struct LanguageSettings {
     /// A BCP 47 identifier such as `nb-NO`, or nil for Automatic.
     var dictationLanguage: String? {
         get {
-            if let profile = MobileProfiles(defaults).active { return profile.language == "auto" ? nil : profile.language }
+            if let profile = MobileProfiles(defaults).active {
+                // One language at a time for Apple Speech: a profile's first of several.
+                let languages = LanguageSelection(profile.language).codes
+                return languages.count > 1 ? languages[0] : languages.isEmpty ? nil : profile.language
+            }
             return defaults?.string(forKey: Key.dictation)
         }
         nonmutating set { defaults?.set(newValue, forKey: Key.dictation) }
@@ -105,8 +109,6 @@ nonisolated struct LanguageSettings {
     /// Settings › Dictation alike.
     func keyboardLanguageChoices(
         preferred: [String] = Locale.preferredLanguages,
-        hinglish: Bool = HinglishSettings().isEnabled,
-        greeklish: Bool = GreeklishSettings().isEnabled,
         region: String? = Locale.current.region?.identifier
     ) -> [String] {
         DictationLanguageSwitch.choices(
@@ -114,8 +116,6 @@ nonisolated struct LanguageSettings {
             recent: recentDictationLanguages,
             preferred: preferred,
             supported: supportedDictationLanguages,
-            hinglish: hinglish,
-            greeklish: greeklish,
             removed: removedDictationLanguages,
             region: region
         )
@@ -416,7 +416,7 @@ nonisolated struct LanguageSettings {
     /// A choice made in Hex or the keyboard: the setting, and the front of the recents. The
     /// other variants of that language leave the recents, so es-US and es-ES never both take
     /// a chip (`DictationLanguageSwitch.choices` offers one per language); Norwegian's
-    /// nb/nn/no aliases are one language, as Hinglish's Hindi is one, and Chinese's variants
+    /// nb/nn/no aliases are one language, and Chinese's variants
     /// stay apart (`DictationLanguageSwitch.variantKey`), so picking Mandarin's zh-CN leaves
     /// Cantonese's zh-HK in the recents.
     func chooseDictationLanguage(_ identifier: String?) {

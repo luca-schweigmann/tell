@@ -5,12 +5,19 @@ struct TypingInsightsView: View {
     @State private var snapshot = TypingJournalSnapshot()
     @State private var disabledFixes: Set<String> = []
     @State private var confirmingDelete = false
+    @State private var unreadable = false
+    @State private var deleteFailed = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             Text(summary)
                 .font(.footnote)
                 .foregroundStyle(HexTheme.textMuted)
+
+            if unreadable {
+                Button("Try again", action: reload)
+                    .frame(minHeight: 44)
+            }
 
             if !dictationFixes.isEmpty {
                 section("Dictation fixes Tell learned") {
@@ -26,7 +33,7 @@ struct TypingInsightsView: View {
                                     .foregroundStyle(HexTheme.textMuted)
                             }
                         }
-                        .tint(HexTheme.success)
+                        .tint(nil)
                     }
                 }
             }
@@ -38,11 +45,30 @@ struct TypingInsightsView: View {
                 }
             }
 
-            if !topFixes.isEmpty {
+            let typingFixes = snapshot.learnedTypingFixes
+            if !typingFixes.isEmpty {
                 section("Words you fix most") {
-                    ForEach(topFixes, id: \.label) { fix in
-                        row(fix.label, detail: "\(fix.count)×")
+                    ForEach(typingFixes.prefix(5)) { fix in
+                        row("\(fix.typed) → \(fix.final)", detail: "\(fix.count)×")
                     }
+                    NavigationLink {
+                        TypingCorrectionsView()
+                    } label: {
+                        HStack {
+                            Text("Show and edit all")
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(HexTheme.textBase)
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.footnote.weight(.semibold))
+                                .foregroundStyle(HexTheme.textMuted)
+                                .accessibilityHidden(true)
+                        }
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("typing-corrections-open")
                 }
             }
 
@@ -60,19 +86,26 @@ struct TypingInsightsView: View {
                 Text("Delete what Tell learned")
                     .font(.subheadline.weight(.medium))
             }
-            .disabled(snapshot.isEmpty && disabledFixes.isEmpty)
+            .disabled(!unreadable && snapshot.isEmpty && disabledFixes.isEmpty)
             .confirmationDialog("Delete what Tell learned?", isPresented: $confirmingDelete) {
                 Button("Delete", role: .destructive) {
-                    TypingJournal.delete()
-                    AdaptiveTouchSettings().requestReset()
-                    reload()
+                    Task {
+                        deleteFailed = await !TypingJournal.delete()
+                        reload()
+                    }
                 }
+            }
+            .alert("Couldn't delete everything. Try again.", isPresented: $deleteFailed) {
+                Button("OK", role: .cancel) {}
             }
         }
         .onAppear(perform: reload)
     }
 
     private var summary: String {
+        if unreadable {
+            return String(localized: "Tell couldn’t read your corrections.")
+        }
         if snapshot.isEmpty {
             return String(localized: "Nothing learned yet")
         }
@@ -84,13 +117,9 @@ struct TypingInsightsView: View {
             : String(localized: "\(taps) taps, \(fixes) typing fixes and \(dictations) dictations learned")
     }
 
-    /// Learned fixes, most used first; each can be switched off. With Learn each language
-    /// separately on, every language's are listed, so a fix only one language learned shows too.
+    /// Learned fixes, most used first; each can be switched off.
     private var dictationFixes: [DictationLearnedFix] {
-        let learned = TypingJournalSettings().learnsPerLanguage
-            ? snapshot.learnedDictationFixesByLanguage()
-            : snapshot.learnedDictationFixes
-        return Array(learned
+        Array(snapshot.learnedDictationFixes
             .sorted { $0.count == $1.count ? $0.id < $1.id : $0.count > $1.count }
             .prefix(12))
     }
@@ -114,16 +143,6 @@ struct TypingInsightsView: View {
         guard total > 0 else { return "–" }
         let percent = (Double(snapshot.count(of: outcome)) / Double(total) * 100).rounded()
         return "\(Int(percent))%"
-    }
-
-    private var topFixes: [(label: String, count: Int)] {
-        var counts: [String: Int] = [:]
-        for correction in snapshot.corrections where correction.kind != .undone && correction.kind != .keptTyped && correction.teaches {
-            counts["\(correction.typed) → \(correction.final)", default: 0] += 1
-        }
-        return counts.sorted { $0.value == $1.value ? $0.key < $1.key : $0.value > $1.value }
-            .prefix(5)
-            .map { (label: $0.key, count: $0.value) }
     }
 
     private var missedKeys: [(key: String, direction: String)] {
@@ -156,9 +175,9 @@ struct TypingInsightsView: View {
     }
 
     private func reload() {
-        snapshot = TypingJournal.load(from: FileManager.default
-            .containerURL(forSecurityApplicationGroupIdentifier: KeyboardBridge.appGroup)?
-            .appendingPathComponent(TypingJournal.fileName))
+        let stored = TypingJournal.read()
+        unreadable = stored == nil
+        snapshot = stored ?? TypingJournalSnapshot()
         disabledFixes = TypingJournalSettings().disabledDictationFixes
     }
 

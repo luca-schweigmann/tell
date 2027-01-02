@@ -89,8 +89,8 @@ async function key(key, code, vk, modifiers = 0) {
   for (const type of ["rawKeyDown", "keyUp"]) await cdp("Input.dispatchKeyEvent", { type, key, code, windowsVirtualKeyCode: vk, modifiers });
 }
 const CTRL = 2;
-async function open(theme, hash) {
-  await cdp("Page.navigate", { url: `${base}/?mock=default&theme=${theme}${hash}` });
+async function open(theme, hash, platform = "default") {
+  await cdp("Page.navigate", { url: `${base}/?mock=${platform}&theme=${theme}${hash}` });
   await until(`document.readyState === "complete" && document.documentElement.dataset.theme === ${JSON.stringify(theme)} && !!document.querySelector("#view .page") && !document.querySelector("#view .skel")`, `Seite ${hash} (${theme})`);
   await js(`document.fonts.ready.then(() => true)`);
 }
@@ -118,6 +118,22 @@ async function gate(name, fn) {
   catch (e) { results.push([false, name, e.message]); console.log(`FAIL ${name}\n     ${e.message.split("\n").join("\n     ")}`); }
 }
 const expect = (ok, msg) => { if (!ok) throw new Error(msg); };
+
+async function checkSettings(page) {
+  const current = await js(`(() => {
+    const visible = selector => [...document.querySelectorAll(selector)].filter(n => n.getClientRects().length);
+    return {
+      searches: visible("#findBtn, .set-search").length,
+      rows: visible(".settings-body .row, .settings-body .anchor-wrap, .set-results .row").map(r => r.querySelector(".t")?.textContent),
+      labels: document.querySelector(".set-detail").innerText,
+      overflow: __overflow()
+    };
+  })()`);
+  expect(current.rows.length <= 6, `${page}: ${current.rows.length} Zeilen (${current.rows.join(", ")})`);
+  expect(current.searches === 1, `${page}: ${current.searches} Suchfelder`);
+  expect(!/Pille|Inkognito/.test(current.labels), `${page}: alte Bezeichnung`);
+  expect(current.overflow === 0, `${page}: seitlicher Überlauf ${current.overflow} px`);
+}
 
 const SIZES = [[820, 600], [720, 520]];
 for (const theme of ["light", "dark"]) {
@@ -162,6 +178,8 @@ for (const theme of ["light", "dark"]) {
         top: s.classList.contains("fade-top"), bottom: s.classList.contains("fade-bottom"),
         mask: cs.maskImage || cs.webkitMaskImage, fadeTop: cs.getPropertyValue("--fade-top").trim(), fadeBottom: cs.getPropertyValue("--fade-bottom").trim(),
         more: s.scrollHeight - s.clientHeight }; })()`;
+      // Der ResizeObserver setzt die Kante erst nach dem Layout der geladenen Einträge.
+      await until(`!!document.querySelector("#scroll.fade-bottom")`, "Maske unter dem geladenen Verlauf");
       const atTop = await js(state);
       expect(/linear-gradient/.test(atTop.mask), `keine mask-image auf .scroll: ${atTop.mask}`);
       expect(!atTop.top && atTop.fadeTop === "0px", `oben schon ausgeblendet ohne Scrollen (${atTop.fadeTop})`);
@@ -179,7 +197,7 @@ for (const theme of ["light", "dark"]) {
       if (w !== 820) return;
       // Kurze Seite ohne Überlauf: keine Ausblendung und keine Maske, die Kanten bleiben scharf
       await open(theme, "#/einstellungen/erweitert");
-      await sleep(150);
+      await until(`!!document.querySelector(".settings-body .row") && !document.querySelector("#scroll.fade-top, #scroll.fade-bottom")`, "Erweitert ohne Scroll-Kanten");
       const short = await js(state);
       expect(short.more <= 0, `Erweitert ist bei ${w}×${h} nicht kurz (${short.more} px Überlauf)`);
       expect(!short.top && !short.bottom, `kurze Seite mit Ausblendung: fade-top=${short.top} fade-bottom=${short.bottom}`);
@@ -216,12 +234,48 @@ for (const theme of ["light", "dark"]) {
       for (const v of ["diktieren", "aufnehmen", "agents", "erweitert", "allgemein"]) {
         await clickSelector(`.set-tabs [role="tab"][data-v="${v}"]`);
         await until(`location.hash === "#/einstellungen/${v}" && document.querySelector('.set-tabs [data-v="${v}"]').getAttribute("aria-selected") === "true" && document.querySelectorAll(".settings-body .row").length > 0`, `Reiter ${v}`);
-        const o = await js(`__overflow()`);
-        expect(o === 0, `Reiter ${v}: seitlicher Überlauf ${o} px`);
+        if (v === "aufnehmen") await until(`!!document.querySelector(".settings-body .row.stack")`, "App-Shots geladen");
+        await checkSettings(v);
         await shot(`${theme}-${w}x${h}-einstellungen-${v}`);
       }
       return `${m.tabs.join(", ")}`;
     });
+
+    for (const platform of ["default", "linux"]) {
+      await gate(`${tag} ${platform}: Tastenhilfe folgt dem Modus, Text und Profile bleiben erreichbar`, async () => {
+        await open(theme, "#/einstellungen/diktieren", platform);
+        await until(`!!document.querySelector('#activationMode [data-v="toggle"]')?.getClientRects().length`, "Tastenmodus sichtbar");
+        for (const [mode, hint] of [["toggle", "Tippen, sprechen, nochmal tippen."], ["hold", "Halten, sprechen, loslassen."]]) {
+          await clickSelector(`#activationMode [data-v="${mode}"]`);
+          await until(`document.querySelector('#activationMode:not([aria-busy]) [data-v="${mode}"]')?.getAttribute("aria-pressed") === "true"`, mode);
+          await clickSelector(".hotkey-btn");
+          const text = await js(`document.querySelector("dialog[open] .caps-hint").textContent`);
+          expect(text.includes(hint), `${mode}: ${text}`);
+          await clickSelector("dialog[open] .primary");
+        }
+        await checkSettings("Eingabe");
+        await clickSelector('.dict-pages [data-v="text"]');
+        await until(`!!document.querySelector('.dict-privacy [aria-label="Ohne Verlauf"]')`, "Ohne Verlauf");
+        await checkSettings("Text");
+        await js(`(async () => { for (let i = 0; i < 5; i++) await POST("/api/profiles", { name: "Test " + i, id: "p" + i, apps: [] }); })()`);
+        await clickSelector('.dict-pages [data-v="profiles"]');
+        await until(`!!document.querySelector(".profiles .profile-add")`, "Profile");
+        await checkSettings("Profile");
+        await clickSelector(".profiles .row:first-child .btn:last-child");
+        await until(`!!document.querySelector('.profiles [data-profile="p4"]')`, "Fünftes Profil");
+        await checkSettings("Profile 2");
+        await clickSelector(".set-search");
+        await cdp("Input.insertText", { text: "Diktieren" });
+        await checkSettings("Suchergebnisse");
+        await clickSelector(".set-detail .head .btn:last-child");
+        await checkSettings("Suchergebnisse 2");
+        await clickSelector(".set-search");
+        await key("Escape", "Escape", 27);
+        await cdp("Input.insertText", { text: "Verlauf" });
+        await clickSelector('.set-hit[data-id="incognito"]');
+        await until(`!!document.querySelector(".dict-privacy .row.flash")`, "Datenschutz über die Suche");
+      });
+    }
 
     await gate(`${tag} Vermilion nur fürs Aufnehmen: aktiver Schalter und Tastaturfokus sind nicht rot`, async () => {
       await open(theme, "#/einstellungen/allgemein");
@@ -269,6 +323,174 @@ for (const theme of ["light", "dark"]) {
     });
   }
 }
+
+/* ---------- Ruhige Köpfe, Suche ohne Begriff, KI-Agents, Erweitert, Bewegung, Einfügen unter Linux ---------- */
+const mock = async path => (await fetch(`${base}/__mock/${path}`)).json();
+// Gleiche Adresse hieße sonst: kein Neuladen, und der Stand des vorigen Tests bliebe stehen
+const fresh = async (...args) => { await cdp("Page.navigate", { url: "about:blank" }); await open(...args); };
+const visible = sel => `!!document.querySelector(${JSON.stringify(sel)})?.getClientRects().length`;
+const sw = label => `document.querySelector('[role=switch][aria-label="${label}"]')`;
+const isOn = (label, on) => `${sw(label)}?.disabled === false && ${sw(label)}.getAttribute("aria-checked") === "${on}"`;
+await cdp("Emulation.setDeviceMetricsOverride", { width: 820, height: 600, deviceScaleFactor: 1, mobile: false });
+
+for (const theme of ["light", "dark"]) {
+  await gate(`[${theme}] Kopf-Aktionen liegen im „…“-Menü: Tastatur, Esc und Klick daneben`, async () => {
+    for (const [hash, platform, items] of [["#/verlauf", "default", [".practice", ".import-file"]], ["#/verlauf", "linux", [".practice", ".insert-last"]],
+      ["#/woerter", "default", [".glossary-import", ".glossary-export-json", ".glossary-export-csv"]]]) {
+      await fresh(theme, hash, platform);
+      await until(visible(".head .more-btn"), `Menüknopf ${hash}`);
+      const loose = await js(`[...document.querySelectorAll(".head .btn")].filter(b => b.getClientRects().length).map(b => b.textContent)`);
+      expect(!loose.length, `${hash}: lose Kopf-Knöpfe ${loose}`);
+      expect(!(await js(visible(items[0]))), `${hash}: Menü steht schon offen`);
+      await js(`document.querySelector(".more-btn").focus(); true`);
+      await key("Enter", "Enter", 13);
+      await js(`document.querySelector(".menu").hidden && document.querySelector(".more-btn").click(); true`);   // headless löst Enter nicht überall als Klick aus
+      for (const item of items) expect(await js(visible(item)), `${hash}: ${item} fehlt im Menü`);
+      const focused = () => js(`document.activeElement.className`);
+      expect((await focused()).includes(items[0].slice(1)), `Fokus auf ${await focused()}`);
+      await key("ArrowUp", "ArrowUp", 38);
+      expect((await focused()).includes(items.at(-1).slice(1)), `Pfeil hoch landet auf ${await focused()}`);
+      await shot(`${theme}-menue-${hash.slice(2)}-${platform}`);
+      await key("Escape", "Escape", 27);
+      expect(await js(`document.querySelector(".menu").hidden && document.activeElement === document.querySelector(".more-btn")`), "Esc schließt und gibt den Fokus zurück");
+      await clickSelector(".more-btn");
+      await click(400, 560);
+      expect(await js(`document.querySelector(".menu").hidden && document.querySelector(".more-btn").getAttribute("aria-expanded") === "false"`), "Klick daneben schließt");
+    }
+    await clickSelector('.seg.tabs [data-v="snippets"]');
+    expect(!(await js(visible(".more-btn"))), "Snippets ohne Datei-Aktionen");
+  });
+
+  await gate(`[${theme}] Wörterbuch: jede Schreibweise genau einmal, Entfernen über das Feld`, async () => {
+    await fresh(theme, "#/woerter");
+    await until(`!!document.querySelector('.w-item[data-key="GraphQL"]')`, "Begriff");
+    const text = await js(`document.querySelector('.w-item[data-key="GraphQL"]').textContent`);
+    expect(text === "GraphQLgehört als: graph ql, graf kuelSichern", `Zeile: ${text}`);
+    await clickSelector('.w-item[data-key="GraphQL"] .w-row .t');
+    await js(`(() => { const i = document.querySelector('[aria-label="Gehört als für GraphQL"]'); i.value = "graph ql"; i.nextElementSibling.click(); })()`);
+    await until(`document.querySelector('.w-item[data-key="GraphQL"] .heard-as')?.textContent === "gehört als: graph ql"`, "eine Schreibweise entfernt");
+  });
+
+  await gate(`[${theme}] Strg+K ohne Begriff: letzte Diktate und Sprungziele; „Keine Treffer“; Videos nur mit Fähigkeit`, async () => {
+    const groups = `[...document.querySelectorAll(".cmdk-g")].map(n => n.textContent).join()`, rows = `[...document.querySelectorAll(".cmdk-row .x")].map(n => n.textContent)`;
+    await fresh(theme, "#/woerter");
+    await key("k", "KeyK", 75, CTRL);
+    await until(`${groups} === "Letzte Diktate,Gehe zu"`, "beide Gruppen");
+    const all = await js(rows);
+    expect(all.length === 10 && all.slice(-5).join() === "Verlauf,Meetings,Videos,Wörter,Einstellungen", `Zeilen: ${all}`);
+    await shot(`${theme}-suche-ohne-begriff`);
+    await key("ArrowUp", "ArrowUp", 38);
+    await key("Enter", "Enter", 13);
+    await until(`location.hash.startsWith("#/einstellungen") && !document.querySelector(".cmdk")`, "Pfeil hoch und Enter springen zu den Einstellungen");
+    await key("k", "KeyK", 75, CTRL);
+    await until(`${groups}.startsWith("Letzte Diktate")`, "Diktate");
+    await key("Enter", "Enter", 13);
+    await until(`location.hash === "#/verlauf" && !!document.querySelector(".h-item.flash")`, "Enter öffnet das letzte Diktat");
+    await key("k", "KeyK", 75, CTRL);
+    await cdp("Input.insertText", { text: "xyzzy" });
+    await until(`document.querySelector(".cmdk-list").textContent === "Keine Treffer"`, "neutraler Leerzustand");
+    await fresh(theme, "#/verlauf");
+    await js(`S.status.capabilities = { ...S.status.capabilities, clips: false, meetings: false }; openSearch(); true`);
+    await until(`${groups}.endsWith("Gehe zu")`, "Ziele ohne Videos");
+    expect(!/Videos|Meetings/.test(await js(`document.querySelector(".cmdk-in").placeholder + ${rows}.slice(-3)`)), "Videos oder Meetings angeboten, die es hier nicht gibt");
+    await js(`window.GET_ = api; api = async (m, p, ...r) => p.startsWith("/api/search") ? { ok: true, clips: [{ id: "c", text: "Release-Video", route: "clips", targetId: "c" }] } : GET_(m, p, ...r); true`);
+    await cdp("Input.insertText", { text: "Release" });
+    await until(`document.querySelector(".cmdk-list").textContent === "Keine Treffer"`, "Videos-Treffer ohne Fähigkeit");
+  });
+
+  await gate(`[${theme}] KI-Agents: Hauptschalter oben, vier Bereiche, Stand kommt vom Server`, async () => {
+    const MAIN = "KI-Agents dürfen Tell lesen", AREAS = [["dictationsShared", "Diktate"], ["meetings", "Meetings"], ["clips", "App-Shots und Videos"], ["words", "Wörter"]];
+    await fresh(theme, "#/einstellungen/agents");
+    await until(isOn(MAIN, true), "Hauptschalter an");
+    expect(await js(`document.querySelector(".settings-body [role=switch]") === ${sw(MAIN)}`), "der Hauptschalter steht nicht zuoberst");
+    expect((await js(`[...document.querySelectorAll(".grant .t")].map(n => n.textContent).join("|")`)) === AREAS.map(a => a[1]).join("|"), "vier Bereiche");
+    expect(await js(`document.querySelector('[data-area="meetings"] .s')?.textContent`) === "Nur 1 einzeln freigegebenes.", "Hinweis auf die Einzelfreigabe");
+    for (const [field, name] of AREAS) {
+      const label = `${name} für Agents freigeben`, was = (await js(`${sw(label)}.getAttribute("aria-checked")`)) === "true";
+      await clickSelector(`[role=switch][aria-label="${label}"]`);
+      await until(isOn(label, !was), `${name} umgeschaltet`);
+      const saved = (await mock("state")).mcp[field];
+      expect(saved === (field === "dictationsShared" ? !was : was ? "off" : "on"), `${name}: Server sagt ${saved}`);
+    }
+    await clickSelector(`[role=switch][aria-label="${MAIN}"]`);
+    await until(isOn(MAIN, false), "Hauptschalter aus");
+    expect((await mock("state")).mcp.locked === true, "Sperre nicht gespeichert");
+    expect(await js(`[...document.querySelectorAll(".grant [role=switch]")].every(b => b.disabled) && document.querySelector(".settings-body").textContent.includes("Im Moment sieht kein Agent etwas.")`), "Bereiche bleiben bedienbar, obwohl alles zu ist");
+    await shot(`${theme}-agents-aus`);
+    await js(`api_ = api; api = async (m, p, ...r) => { if (p === "/api/agents/lock") throw new Error("Platte voll"); return api_(m, p, ...r); }; true`);
+    await clickSelector(`[role=switch][aria-label="${MAIN}"]`);
+    await until(`document.querySelector("#toast").textContent === "Platte voll"`, "Fehler gemeldet");
+    await until(isOn(MAIN, false), "nach dem Fehler zeigt der Schalter den echten Stand");
+  });
+
+  for (const platform of ["default", "linux"]) await gate(`[${theme} ${platform}] Aufnehmen: Vorgaben „nur auf diesem Gerät“ bleiben; Erweitert hat Zeilen`, async () => {
+    await fresh(theme, "#/einstellungen/aufnehmen", platform);
+    for (const [key_, label] of [["videoPrivacy", "Neue Videos nur auf diesem Gerät"], ...(platform === "default" ? [["meetingPrivacy", "Neue Meetings nur auf diesem Gerät"]] : [])]) {
+      await until(isOn(label, false), label);
+      await clickSelector(`[role=switch][aria-label="${label}"]`);
+      await until(isOn(label, true), `${label} an`);
+      expect((await mock("state")).config[key_] === "local", `${key_} nicht gespeichert`);
+    }
+    await js(`go("#/clips"); true`);
+    await until(`document.querySelector('.rec-opts [aria-label="Profil"] [aria-pressed=true]')?.dataset.v === "local"`, "neues Video beginnt mit der Vorgabe");
+    await js(`go("#/einstellungen/erweitert"); true`);
+    await until(`document.querySelectorAll(".settings-body .row").length >= 2 && !document.querySelector(".settings-body .empty")`, "Zeilen statt Leerzustand");
+    await clickSelector(".agent-card .disclose");
+    await until(`/mcpServers/.test(document.querySelector(".agent-card pre").textContent) && ${visible(".agent-card pre")}`, "MCP-Eintrag");
+    await shot(`${theme}-erweitert-${platform}`);
+  });
+
+  await gate(`[${theme}] Karten-Elevation und Wortmarke`, async () => {
+    await fresh(theme, "#/einstellungen/allgemein");
+    const m = await js(`({ shadow: getComputedStyle(document.querySelector(".settings-body .card")).boxShadow, word: document.querySelector(".wordmark").textContent, dot: getComputedStyle(document.querySelector(".wordmark i")).color })`);
+    expect(theme === "light" ? /rgba\(0, 0, 0, 0\.035\) 0px 1px 2\.5px 0px, rgba\(0, 0, 0, 0\.075\) 0px 0px 0px 1px/.test(m.shadow) : /rgba\(255, 255, 255, 0\.0\d+\) 0px 1px 0px 0px inset, .*0px 0px 0px 1px inset/.test(m.shadow), `Schatten ${m.shadow}`);
+    expect(m.word === "tell." && await js(`__vermilion(${JSON.stringify(m.dot)})`), `Wortmarke ${m.word} ${m.dot}`);
+  });
+}
+
+await gate("„Bewegung reduzieren“ wirkt sofort, ohne Neuladen", async () => {
+  const motion = value => cdp("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value }] });
+  await motion("no-preference");
+  await fresh("light", "#/verlauf");
+  await js(`Element.prototype.scrollIntoView = function (o) { window.scrolled = o.behavior; }; true`);
+  for (const [value, want] of [["reduce", "auto"], ["no-preference", "smooth"], ["reduce", "auto"]]) {
+    await motion(value);
+    await sleep(60);
+    expect(await js(`flashInto(document.querySelector(".h-item")), window.scrolled`) === want, `${value}: scrollt ${await js("window.scrolled")}`);
+  }
+  await motion("no-preference");
+});
+
+await gate("Abgebrochene und gescheiterte Aufnahmen heißen beim Namen und lassen sich löschen, laufende nicht", async () => {
+  await fresh("light", "#/verlauf");
+  const row = (id, more) => ({ id, status: "pending", text: "", timestamp: Date.now() / 1000, ...more });
+  await js(`api_ = api; api = async (m, p, ...r) => p === "/api/history" ? { ok: true, items: ${JSON.stringify([row("a", { aborted: true, deletable: true }), row("q", { quarantined: true, deletable: true }), row("w", { deletable: false })])} } : api_(m, p, ...r); go("#/verlauf"); true`);
+  await until(`document.querySelectorAll(".h-item").length === 3`, "drei Aufnahmen");
+  const rows = await js(`[...document.querySelectorAll(".h-item")].map(n => [n.querySelector(".h-text").textContent, n.querySelector(".h-more .danger").disabled].join())`);
+  expect(rows.join(" | ") === "Abgebrochen,false | Nicht umgewandelt,false | Wird noch umgewandelt,true", rows.join(" | "));
+});
+
+/* Einfügen unter Linux wartet, bis das Zielfeld den Cursor hat. Andere Seite, andere oder verworfene Karte: nichts geht mehr raus. */
+const startInsert = async card => {
+  await mock(`rescue?card=${card}`);
+  await until(`document.querySelector(".rescue-text")?.textContent === "Karte ${card}"`, `Karte ${card}`);
+  await js(`document.hasFocus = () => !window.left; window.left = false; true`);
+  await clickSelector(".rescue-insert");
+  await until(`document.querySelector("#toast").textContent.includes("Klick jetzt in das Feld")`, "Wartefenster offen");
+};
+const leaveTell = async () => { await js("window.left = true"); await sleep(1100); return (await mock("state")).inserts; };
+for (const [name, want, act] of [
+  ["Zielfeld angeklickt: fügt genau einmal ein", 1, async () => {}],
+  ["weggeklickt auf eine andere Seite: bricht sofort ab", 0, () => js(`go("#/woerter"); true`)],
+  ["neue Karte: bricht sofort ab", 0, async () => { await mock("rescue?card=B"); await until(`document.querySelector(".rescue-text")?.textContent === "Karte B"`, "Karte B"); }],
+  ["Karte verworfen: bricht sofort ab", 0, async () => { await clickSelector(".rescue-dismiss"); await until(`!document.querySelector(".rescue")`, "Karte weg"); }],
+]) await gate(`Linux-Einfügen · ${name}`, async () => {
+  await fresh("light", "#/verlauf", "linux");
+  await startInsert("A");
+  await act();
+  const inserts = await leaveTell();
+  expect(inserts === want, `${inserts} Einfüge-Aufträge statt ${want}`);
+});
 
 const failed = results.filter(r => !r[0]);
 console.log(`\n${results.length - failed.length}/${results.length} Gates grün`);

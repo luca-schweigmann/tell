@@ -5,10 +5,10 @@
 The Tell iOS app, keyboard extension, shared engine, Live Activity, and widgets (`ios/HEXMobile/`,
 `ios/HEXKeyboard/`, `ios/HEXShared/`, `ios/HEXActivity/`, `ios/HEXWidgets/`, `ios/HEXMobileTests/`)
 are built directly on the open-source iOS codebase of **Hex** by Anomaly
-(https://github.com/anomalyco/hex), including the full iOS Liquid Glass keyboard, Metal `DotScope`
-shader, `StripRevealMask`, `SlotButton` & `Glide`, swipe decoder, spacebar trackpad and two-thumb
-selection, live dictation preview, retroactive word repair, emoji search, OKLCH themes, and German/English
-HXTM typing-model assets (`de.hextm`, `de.capitals`, `en.hextm`, `en.spellings`).
+(https://github.com/anomalyco/hex), including the full iOS Liquid Glass keyboard, the Metal shader of
+the swipe-home cue, `StripRevealMask`, `SlotButton` & `Glide`, swipe decoder, spacebar trackpad, live
+dictation preview, retroactive word repair, emoji search, and German/English HXTM typing-model assets
+(`de.hextm`, `de.capitals`, `en.hextm`, `en.spellings`, `en.names`).
 
 ```
 MIT License

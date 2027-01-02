@@ -53,6 +53,8 @@ struct TriggerEngine {
         case toggled(Int)
         case autoPressed(Int, since: TimeInterval)
         case autoLatched(Int)
+        /// Aufnahme, die nicht über einen Auslöser begann (Kurztaste eines Profils)
+        case external
     }
 
     static let autoHoldThreshold: TimeInterval = 0.35
@@ -108,7 +110,7 @@ struct TriggerEngine {
     private var t3Active: Bool {
         guard let t = t3Index else { return false }
         switch phase {
-        case .idle: return false
+        case .idle, .external: return false
         case .hold(let i), .toggled(let i), .autoLatched(let i), .autoPressed(let i, _): return i == t
         }
     }
@@ -122,8 +124,18 @@ struct TriggerEngine {
         case .hold:
             if case .holding = holdMachine.state { return true }
             return holdMachine.state == .locked
-        case .toggled, .autoPressed, .autoLatched: return true
+        case .toggled, .autoPressed, .autoLatched, .external: return true
         }
+    }
+
+    /// Eine Aufnahme übernehmen, die an der Engine vorbei begann. Ohne das ginge Esc an die App davor, und ein kurzer
+    /// Tipp auf den Halten-Auslöser verwürfe die laufende Aufnahme.
+    mutating func adoptRecording(t: TimeInterval) {
+        holdMachine = HotkeyStateMachine()
+        t3CmdTapStart = nil
+        t3FreeMode = false
+        phase = .external
+        recording = Recording(startedAt: t)
     }
 
     /// Aufnahme wurde von außen beendet (Menüleisten-Klick, Eingang weg).
@@ -133,6 +145,12 @@ struct TriggerEngine {
         t3CmdTapStart = nil
         t3FreeMode = false
         resetIfIdle()
+    }
+
+    /// Nach jedem Startversuch: Kam keine Aufnahme zustande, geht die Engine in den Leerlauf. Sonst hielte sie die
+    /// Aufnahme für laufend und verschluckte S, C, B, D, Y, Z, Leertaste, Tab und ⌫ in jeder App.
+    mutating func settle(started: Bool) {
+        if !started { forceIdle() }
     }
 
     mutating func setConfig(_ c: TriggerConfig) {
@@ -184,7 +202,8 @@ struct TriggerEngine {
                 let down = flags & mask != 0
                 if down != (modifierDown[k] ?? false) {
                     modifierDown[k] = down
-                    if down, isRecording { r.actions += stop(send: true) }
+                    // ⌃⌥Ziffer besteht aus Modifiern: allein beenden sie eine Profil-Aufnahme nicht
+                    if down, isRecording, phase != .external { r.actions += stop(send: true) }
                 }
             }
             if wasT3, isT3Recording {
@@ -337,16 +356,16 @@ struct TriggerEngine {
 
     private func isActive(_ i: Int) -> Bool {
         switch phase {
-        case .idle: return false
+        case .idle, .external: return false
         case .hold(let j), .toggled(let j), .autoLatched(let j): return i == j
         case .autoPressed(let j, _): return i == j
         }
     }
 
-    /// Freihändige Aufnahme (toggle, auto eingerastet): jeder Diktier-Auslöser darf stoppen, nicht nur der startende.
+    /// Freihändige Aufnahme (toggle, auto eingerastet, Profil-Kurztaste): jeder Diktier-Auslöser darf stoppen, nicht nur der startende.
     private var latched: Bool {
         switch phase {
-        case .toggled, .autoLatched: return true
+        case .toggled, .autoLatched, .external: return true
         default: return false
         }
     }
@@ -395,6 +414,10 @@ struct TriggerEngine {
             return []
         case .autoLatched:
             guard down else { return [] }
+            return stop(send: sends(flags, binding: i))
+        case .external:
+            // Modifier allein gehören zu ⌃⌥Ziffer: sonst stoppte schon das Greifen der Kurztaste
+            guard down, !bindings[i].trigger.isModifierOnly else { return [] }
             return stop(send: sends(flags, binding: i))
         }
     }

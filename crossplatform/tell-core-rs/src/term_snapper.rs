@@ -6,7 +6,7 @@
 
 use crate::text_kit::*;
 use crate::wordlists::{COMMON_WORDS, FUNCTION_WORDS};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
@@ -46,13 +46,15 @@ pub(crate) struct Term {
     pub own_words: HashSet<String>,
     pub distinctive: bool,
     pub casing: bool,
+    pub from_screen: bool,
     pub label: bool,
     pub fuzzy: bool,
     pub phon_key: PhonKey,
 }
 
 impl Term {
-    fn new(term: &str, from_screen: bool) -> Term {
+    /// `in_glossary`: Ein eigener Begriff bleibt auch dann einer, wenn er gerade auf dem Bildschirm steht („LUMA“).
+    fn new(term: &str, from_screen: bool, in_glossary: bool) -> Term {
         let term_scalars: Scalars = term.chars().collect();
         let words: Vec<&str> = term.split(is_space).filter(|w| !w.is_empty()).collect();
         let mut ps: Vec<String> = Vec::new();
@@ -73,12 +75,13 @@ impl Term {
         let distinctive = camel || caps || proper || !digits.is_empty() || term.contains('-');
         let casing = distinctive || (starts_upper(&term_scalars) && key.len() >= 5);
         let label = from_screen
+            && !in_glossary
             && caps
             && is_alpha_string(term)
             && term_scalars.iter().any(|c| "AEIOUÄÖÜ".contains(*c));
         let fuzzy = key.len() >= MIN_FUZZY && !label;
         let phon_key = phon_pair(&key);
-        Term { term: term.to_string(), term_scalars, key, parts, digits, own_words, distinctive, casing, label, fuzzy, phon_key }
+        Term { term: term.to_string(), term_scalars, key, parts, digits, own_words, distinctive, casing, from_screen, label, fuzzy, phon_key }
     }
 }
 
@@ -87,10 +90,30 @@ struct Index {
     exact: HashMap<Scalars, Arc<Term>>,
     key_lengths: HashSet<usize>,
     fuzzy: HashMap<Option<char>, Vec<Arc<Term>>>,
+    /// Verhörte Fassung (klein) → Kurzname, der gerade auf dem Bildschirm steht
+    short_names: HashMap<String, Arc<Term>>,
     window: usize,
 }
 
-fn build_index(terms: &[String], screen: &HashSet<&str>) -> Index {
+/// Nur bekannte Namensvarianten: Ein allgemeiner Edit-Abstand träfe schon „im“ oder „Ton“.
+const SHORT_VARIANTS: [(&str, &[&str]); 13] = [
+    ("Tim", &["Timm", "Thim", "Tym"]),
+    ("Tom", &["Thom", "Tomm"]),
+    ("Max", &["Maks"]),
+    ("Lia", &["Liah", "Lya"]),
+    ("Ben", &["Benn"]),
+    ("Kai", &["Kay", "Cai"]),
+    ("Lena", &["Leena"]),
+    ("Finn", &["Fynn"]),
+    ("Luis", &["Luiz"]),
+    ("Mia", &["Miah"]),
+    ("Luca", &["Luka"]),
+    ("Jan", &["Jann"]),
+    ("Nils", &["Niels"]),
+];
+
+fn build_index(terms: &[String], screen: &HashSet<&str>, glossary: &[String]) -> Index {
+    let glossary: HashSet<&str> = glossary.iter().map(String::as_str).collect();
     let mut idx = Index::default();
     let mut max_parts = 1usize;
     for t in terms {
@@ -98,7 +121,7 @@ fn build_index(terms: &[String], screen: &HashSet<&str>) -> Index {
         if !is_term_shaped(&scalars) {
             continue; // „C++“, „a/b“, „foo_bar“: spricht niemand
         }
-        let x = Arc::new(Term::new(t, screen.contains(t.as_str())));
+        let x = Arc::new(Term::new(t, screen.contains(t.as_str()), glossary.contains(t.as_str())));
         if x.key.len() < 3 || !x.key.iter().any(|c| is_alpha(*c)) || idx.exact.contains_key(&x.key) {
             continue; // erster gewinnt: Glossar
         }
@@ -107,6 +130,18 @@ fn build_index(terms: &[String], screen: &HashSet<&str>) -> Index {
         max_parts = max_parts.max(x.parts.len());
         if x.fuzzy {
             idx.fuzzy.entry(x.phon_key.0.first().copied()).or_default().push(x);
+        }
+    }
+    for (name, variants) in SHORT_VARIANTS.iter().filter(|(name, _)| screen.contains(name)) {
+        let Some(target) = idx.exact.get(&collapse(&[name])).filter(|t| t.term == *name).cloned() else { continue };
+        // Ein zweites Homophon (Glossar oder Bildschirm) sperrt: Dann ist nicht klar, wer gemeint ist.
+        if idx.exact.values().any(|t| !Arc::ptr_eq(t, &target) && t.phon_key.0 == target.phon_key.0) {
+            continue;
+        }
+        for variant in *variants {
+            if phon_pair(&variant.chars().collect::<Vec<_>>()).0 == target.phon_key.0 {
+                idx.short_names.insert(variant.to_lowercase(), target.clone());
+            }
         }
     }
     idx.window = if idx.exact.is_empty() { 0 } else { max_parts.saturating_add(1).min(5).max(3) };
@@ -132,12 +167,18 @@ pub struct SnapResult {
 }
 
 pub fn snap(text: &str, terms: &[String], screen: &[String]) -> SnapResult {
+    snap_with_glossary(text, terms, screen, &[], &BTreeMap::new())
+}
+
+/// `terms` enthält Glossar und Bildschirm, `glossary` nur die eigenen Begriffe. Ziele gelernter `aliases` sind so gewollt und
+/// werden nie zum ähnlich klingenden Kurznamen.
+pub fn snap_with_glossary(text: &str, terms: &[String], screen: &[String], glossary: &[String], aliases: &BTreeMap<String, String>) -> SnapResult {
     let unchanged = || SnapResult { text: text.to_string(), snapped: vec![] };
     if text.is_empty() || terms.is_empty() {
         return unchanged();
     }
     let screen_set: HashSet<&str> = screen.iter().map(|s| s.as_str()).collect();
-    let index = build_index(terms, &screen_set);
+    let index = build_index(terms, &screen_set, glossary);
     let s: Scalars = text.chars().collect();
     let ranges = atoms_of(&s);
     if index.exact.is_empty() || ranges.is_empty() {
@@ -223,6 +264,23 @@ pub fn snap(text: &str, terms: &[String], screen: &[String]) -> SnapResult {
             }
         }
     }
+    if !index.short_names.is_empty() {
+        let protected: HashSet<String> = aliases
+            .values()
+            .flat_map(|v| v.to_lowercase().split(|c| !is_alpha(c)).map(str::to_string).collect::<Vec<_>>())
+            .collect();
+        for i in 0..n {
+            let atom = &atoms[i];
+            let (a, b) = (atom.range.start, atom.range.end);
+            if used[i] || !atom.upper_start || common_words().contains(atom.low.as_str()) || protected.contains(&atom.low) {
+                continue;
+            }
+            let Some(target) = index.short_names.get(&atom.low) else { continue };
+            if s[a + 1..b].iter().all(|c| is_lower(*c)) && !in_path(&s, a, b) && (a == 0 || s[a - 1] != '-') && s.get(b) != Some(&'-') {
+                take(i, i + 1, Some(target), &mut used, &mut edits);
+            }
+        }
+    }
     if !index.fuzzy.is_empty() {
         let mut found: Vec<(f64, usize, usize, usize, Arc<Term>)> = Vec::new();
         for i in 0..n {
@@ -254,6 +312,8 @@ pub fn snap(text: &str, terms: &[String], screen: &[String]) -> SnapResult {
                 .then(l.1.cmp(&r.1))
                 .then(l.2.cmp(&r.2))
                 .then(l.3.cmp(&r.3))
+                // Ein aktueller Beleg entscheidet nur bei gleicher Punktzahl und gleichem Fenster.
+                .then(r.4.from_screen.cmp(&l.4.from_screen))
                 .then_with(|| l.4.term_scalars.cmp(&r.4.term_scalars))
         });
         for (_, _, i, j, x) in &found {
@@ -922,7 +982,7 @@ mod tests {
     #[test]
     fn prefilter_upper_bound_holds_for_400_term_glossary() {
         let terms = glossary_400();
-        let index = build_index(&terms, &HashSet::new());
+        let index = build_index(&terms, &HashSet::new(), &[]);
         let all: Vec<&Arc<Term>> = index.exact.values().collect();
         assert_eq!(all.len(), 400);
         for (i, x) in all.iter().enumerate().step_by(5) {
@@ -951,7 +1011,7 @@ mod tests {
     fn prefilter_and_window_phon_cache_match_reference_on_400_term_glossary() {
         let terms = glossary_400();
         let screen: HashSet<&str> = HashSet::new();
-        let index = build_index(&terms, &screen);
+        let index = build_index(&terms, &screen, &[]);
         let probe = "läuft auf Superbase und linear app mit github, kubernetis, postgresql, quartalsbudget und projet süd für das ganze team";
         let s: Scalars = probe.chars().collect();
         let ranges = atoms_of(&s);

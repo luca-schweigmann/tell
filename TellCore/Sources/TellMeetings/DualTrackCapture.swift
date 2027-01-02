@@ -11,17 +11,26 @@ public struct MeetingClock: Sendable {
     public let startHostTime: UInt64
     private let numer: Double
     private let denom: Double
+    private let initialSleep: UInt64
+
+    // CoreAudio stempelt in Host-Zeit ohne Suspend. Notizen und Marker laufen währenddessen weiter.
+    private static var sleptTicks: UInt64 {
+        let host = mach_absolute_time()
+        return mach_continuous_time() - host
+    }
 
     public init(startHostTime: UInt64 = mach_absolute_time()) {
         var tb = mach_timebase_info_data_t()
         mach_timebase_info(&tb)
         self.startHostTime = startHostTime
+        initialSleep = Self.sleptTicks
         numer = Double(tb.numer); denom = Double(tb.denom)
     }
 
     public func seconds(hostTime: UInt64) -> Double {
         guard hostTime >= startHostTime else { return 0 }
-        return Double(hostTime - startHostTime) * numer / denom / 1_000_000_000
+        let sleep = max(initialSleep, Self.sleptTicks) - initialSleep
+        return (Double(hostTime - startHostTime) + Double(sleep)) * numer / denom / 1_000_000_000
     }
 }
 
@@ -85,11 +94,6 @@ public enum CoreAudioProcesses {
     /// Für die Call-Erkennung: (Bundle-ID, nutzt gerade das Mikrofon). Öffnet kein Gerät.
     public static func inputUsage() -> [(bundleID: String, runningInput: Bool)] {
         allProcessObjects().compactMap { o in bundleID(o).map { ($0, isRunningInput(o)) } }
-    }
-
-    /// Prozessobjekte zu Bundle-IDs (für einen gezielten Tap nur auf den Call-Prozess)
-    public static func processObjects(bundleIDs: Set<String>) -> [AudioObjectID] {
-        allProcessObjects().filter { o in bundleID(o).map(bundleIDs.contains) ?? false }
     }
 
     static func defaultDevice(input: Bool) -> AudioDeviceID? {
@@ -187,11 +191,15 @@ public final class SystemAudioTap: @unchecked Sendable {
     }
 
     /// Standardausgabe gewechselt oder Gerät verschwunden: Aggregat neu bauen, bis es klappt (alle 0,5 s).
-    func recover() {
+    fileprivate func restartStalled() {
+        recoverQueue.async { [weak self] in self?.recover(stalled: true) }
+    }
+
+    func recover(stalled: Bool = false) {
         lock.lock()
         guard let h = handler, !recovering else { lock.unlock(); return }
         let current = try? CoreAudioProcesses.defaultOutputUID()
-        if current == outputUID, procID != nil { lock.unlock(); return }   // anderes Gerät kam dazu, unseres läuft weiter
+        if !stalled, current == outputUID, procID != nil { lock.unlock(); return }   // anderes Gerät kam dazu, unseres läuft weiter
         recovering = true
         cleanupLocked()
         lock.unlock()
@@ -406,12 +414,16 @@ public final class MicrophoneTrack: @unchecked Sendable {
     }
 
     /// Läuft auf der Recovery-Queue. Mehrfache Meldungen während einer Neuverbindung zählen einmal.
-    func recover() {
+    fileprivate func restartStalled() {
+        recoverQueue.async { [weak self] in self?.recover(stalled: true) }
+    }
+
+    func recover(stalled: Bool = false) {
         lock.lock()
         guard running, let h = handler, !recovering else { lock.unlock(); return }
         // Meldung ohne echten Wechsel (z. B. Voice Processing direkt nach dem eigenen Start): Engine läuft, Gerät gleich.
         // Ohne diese Prüfung könnte jeder Neustart den nächsten auslösen.
-        if engine.isRunning && CoreAudioProcesses.defaultDevice(input: true) == boundDevice { lock.unlock(); return }
+        if !stalled, engine.isRunning && CoreAudioProcesses.defaultDevice(input: true) == boundDevice { lock.unlock(); return }
         recovering = true
         teardownLocked()
         lock.unlock()
@@ -532,6 +544,10 @@ public final class DualTrackCapture: @unchecked Sendable {
             guard let self else { return }
             self.lock.withLock { self.routes.connected(track, device: name) }
         }
+    }
+
+    public func restartStalledTrack(_ track: CaptureRouteEvent.Track) {
+        if track == .microphone { mic.restartStalled() } else { system.restartStalled() }
     }
 
     private func arrived(_ track: CaptureRouteEvent.Track, t: Double, count: Int) {

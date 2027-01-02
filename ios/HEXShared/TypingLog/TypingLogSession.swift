@@ -11,7 +11,7 @@ nonisolated struct TypingLogSettings {
 
     private let defaults: UserDefaults?
 
-    init(defaults: UserDefaults? = UserDefaults(suiteName: KeyboardBridge.appGroup)) {
+    init(defaults: UserDefaults? = TellAppGroup.sharedGroupDefaults) {
         self.defaults = defaults
     }
 
@@ -30,15 +30,6 @@ nonisolated struct TypingLogSettings {
         guard let defaults, !defaults.bool(forKey: Self.turnedOffKey) else { return }
         if isEnabled { isEnabled = false }
         defaults.set(true, forKey: Self.turnedOffKey)
-    }
-
-    static let launchArgument = "--experiment-typing-logs"
-
-    /// Simulator scenes pass `--experiment-typing-logs` to turn the experiment on.
-    func applyLaunchArguments(_ arguments: [String] = ProcessInfo.processInfo.arguments) {
-        if arguments.contains(Self.launchArgument) {
-            isEnabled = true
-        }
     }
 }
 

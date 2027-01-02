@@ -120,15 +120,12 @@ struct DictationPage: View {
                     MicLevelRow(meter: state.micMeter, bluetooth: selectedIsBluetooth) { state.onMicTest() }
                 }
             }
-            if cohere {
-                TellSection(title: nil) {
-                    TellRow(title: "Sprache", namedControl: true) {
-                        Picker("Sprache", selection: $settings.cohereLanguage) {
-                            ForEach(CohereLanguage.allCases) { Text($0.title).tag($0) }
-                        }
-                        .labelsHidden().fixedSize()
-                    }
-                    .settingsTarget(.language)
+            TellSection(title: nil) {
+                TellRow(title: "Sprache", subtitle: "Wähle alle Sprachen, die du sprichst.", namedControl: true) {
+                    LanguageMenu(languages: $settings.languages)
+                }
+                .settingsTarget(.language)
+                if cohere {
                     TellDivider()
                     ToggleRow(title: "Füllwörter weglassen", subtitle: "Ohne „äh“ und doppelte Wörter.",
                               isOn: Binding(get: { settings.cohereMode == .clean }, set: { settings.cohereMode = $0 ? .clean : .verbatim }))

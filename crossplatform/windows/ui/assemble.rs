@@ -1,4 +1,4 @@
-// Zusammenbau der Oberfläche aus `ui/template.html` und den Modulen, eingebunden per `include!` in `windows/build.rs` und
+// Zusammenbau der Oberfläche aus `ui/template.html` und den Modulen, eingebunden per `include!` in
 // `tell-desktop/build.rs`. Jede Zeile `/*__ui:<Pfad>__*/` im Template wird durch den Inhalt von `ui/<Pfad>` ersetzt (ohne
 // dessen letzten Zeilenumbruch). `ui/assemble.mjs` macht dasselbe für Node; `tests/ui_assemble.test.mjs` hält beide gleich.
 
@@ -11,10 +11,13 @@ fn assemble_ui(ui: &std::path::Path) -> std::io::Result<(String, Vec<std::path::
     let template_path = ui.join("template.html");
     let template = read(&template_path)?;
     let mut sources = vec![template_path];
-    let mut lines = Vec::new();
-    for line in template.split('\n') {
+    let mut html = String::with_capacity(template.len());
+    for (i, line) in template.split('\n').enumerate() {
+        if i > 0 {
+            html.push('\n');
+        }
         let Some(part) = ui_marker(line) else {
-            lines.push(line.to_string());
+            html.push_str(line);
             continue;
         };
         if part.split('/').any(|seg| seg == "..") {
@@ -23,10 +26,10 @@ fn assemble_ui(ui: &std::path::Path) -> std::io::Result<(String, Vec<std::path::
         let path = ui.join(part);
         let text = read(&path)?;
         let text = text.strip_suffix('\n').map(|t| t.strip_suffix('\r').unwrap_or(t)).unwrap_or(&text);
-        lines.push(text.to_string());
+        html.push_str(text);
         sources.push(path);
     }
-    Ok((lines.join("\n"), sources))
+    Ok((html, sources))
 }
 
 /// `/*__ui:<Pfad>__*/` allein auf der Zeile; Pfad aus Buchstaben, Ziffern und `_-./`

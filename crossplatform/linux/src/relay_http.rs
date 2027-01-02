@@ -18,7 +18,7 @@ use url::Url;
 
 pub const ARGS: [&str; 3] = ["--disable", "--config", "-"];
 /// Beendet `curl` sich nach `max_time` nicht selbst, wird es nach dieser Frist abgeschossen
-const GRACE: Duration = Duration::from_secs(5);
+pub(crate) const GRACE: Duration = Duration::from_secs(5);
 
 #[derive(Clone)]
 pub struct CurlHttp {
@@ -36,10 +36,10 @@ impl CurlHttp {
 }
 
 /// Inhalt einer laufenden Anfrage. Verschwindet auf jedem Weg hinaus.
-struct Upload(PathBuf);
+pub(crate) struct Upload(pub(crate) PathBuf);
 
 impl Upload {
-    fn new(dir: &Path, body: &[u8]) -> io::Result<Self> {
+    pub(crate) fn new(dir: &Path, body: &[u8]) -> io::Result<Self> {
         tell_core::fsutil::ensure_private_dir(dir)?;
         let upload = Self(dir.join(format!(".relay-{}.tmp", tell_core::fsutil::uuid_v4())));
         fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&upload.0)?.write_all(body)?;
@@ -54,7 +54,7 @@ impl Drop for Upload {
 }
 
 /// `name = "wert"`. Steuerzeichen könnten eine weitere Zeile oder Kopfzeile einschleusen.
-fn option(name: &str, value: &str) -> Result<String> {
+pub(crate) fn option(name: &str, value: &str) -> Result<String> {
     if value.chars().any(char::is_control) {
         return Err(SyncError::Response);
     }

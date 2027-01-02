@@ -7,6 +7,30 @@ nonisolated struct SpeechModelFile: Sendable, Equatable {
     let sha256: String
 }
 
+/// Cohere Transcribe 2 Nano's raw text, as the app and the keyboard both take it.
+nonisolated enum CohereTranscriptText {
+    /// One chunk's transcript without a pair of quotes wrapping all of it. The model sometimes
+    /// puts a whole dictation in quotation marks nobody said, and this is its raw text: a
+    /// quotation the person did dictate is still the words for the marks, which turn into marks
+    /// further on (`SpokenPunctuation`). Half a pair, a pair with nothing inside, and quotes
+    /// around only part of it ("„Ja“, sagte er, „nein“") stay.
+    static func unwrapped(_ text: String) -> String {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count > 2, let open = trimmed.first, let close = trimmed.last,
+              wrappingPairs.contains(where: { $0.open == open && $0.close == close }) else { return trimmed }
+        let inner = trimmed.dropFirst().dropLast()
+        // The same marks inside: the first one closes before the end, so no pair wraps it all.
+        guard !inner.contains(open), !inner.contains(close) else { return trimmed }
+        let words = inner.trimmingCharacters(in: .whitespacesAndNewlines)
+        return words.isEmpty ? trimmed : words
+    }
+
+    /// Straight, English and German quotation marks.
+    private static let wrappingPairs: [(open: Character, close: Character)] = [
+        ("\"", "\""), ("\u{201C}", "\u{201D}"), ("\u{201E}", "\u{201C}"),
+    ]
+}
+
 /// Read-only metadata for both the downloader and keyboard. No transfer or compilation.
 nonisolated enum CohereNanoCache {
     static let folderName = "cohere-transcribe-2.0-nano-coreml"
@@ -77,8 +101,8 @@ nonisolated enum CohereTranscriptMode: String, CaseIterable, Hashable, Sendable 
     }
 }
 
-/// The 14 languages Cohere Transcribe 2.0 knows. Settings store one, or nothing for
-/// language detection.
+/// The 14 languages Cohere Transcribe 2.0 knows. Settings store one, several ("de,en"), or
+/// nothing for language detection (`LanguageSelection`).
 nonisolated enum CohereLanguage: String, CaseIterable, Hashable, Sendable {
     case german = "de"
     case english = "en"
@@ -123,7 +147,7 @@ nonisolated struct CohereNanoSettings: @unchecked Sendable {
     /// `UserDefaults` is thread-safe; the transcriber reads these on its own actor.
     private let defaults: UserDefaults?
 
-    init(defaults: UserDefaults? = UserDefaults(suiteName: KeyboardBridge.appGroup)) {
+    init(defaults: UserDefaults? = TellAppGroup.sharedGroupDefaults) {
         self.defaults = defaults
     }
 
@@ -145,13 +169,23 @@ nonisolated struct CohereNanoSettings: @unchecked Sendable {
         nonmutating set { defaults?.set(newValue.rawValue, forKey: Self.transcriptModeKey) }
     }
 
-    /// nil: Cohere detects the language itself.
-    var language: CohereLanguage? {
+    /// The languages spoken: none is Automatic. Text in a script none of them uses isn't inserted.
+    var languages: LanguageSelection {
         get {
-            if let profile = MobileProfiles(defaults).active { return CohereLanguage(rawValue: profile.language) }
-            return defaults?.string(forKey: Self.languageKey).flatMap(CohereLanguage.init(rawValue:))
+            if let profile = MobileProfiles(defaults).active { return LanguageSelection(profile.language) }
+            return LanguageSelection(defaults?.string(forKey: Self.languageKey))
         }
-        nonmutating set { defaults?.set(newValue?.rawValue, forKey: Self.languageKey) }
+        nonmutating set { defaults?.set(newValue.codes.isEmpty ? nil : newValue.stored, forKey: Self.languageKey) }
+    }
+
+    /// The one language Cohere is told, or nil: it detects the language itself (none or several).
+    var language: CohereLanguage? { CohereLanguage(rawValue: languages.engineLanguage) }
+
+    /// The languages a dictation may come back in, whichever engine wrote it: the active profile's,
+    /// the offline model's while that is on, else the dictation language set (Automatic: any).
+    var expectedLanguages: LanguageSelection {
+        if isEnabled || MobileProfiles(defaults).active != nil { return languages }
+        return LanguageSelection(LanguageSettings(defaults: defaults).dictationLanguage)
     }
 
     /// The language (BCP 47) the steps after recognition use (formatting, lists, cleanup) while
@@ -159,8 +193,10 @@ nonisolated struct CohereNanoSettings: @unchecked Sendable {
     /// dictation language is one it doesn't know (then it would guess one of its 14).
     func dictationLanguage(wanted: String?) -> String? {
         guard isEnabled else { return nil }
-        if let language {
-            return CohereLanguage(identifier: wanted) == language ? wanted : language.rawValue
+        let chosen = languages.codes.compactMap(CohereLanguage.init(rawValue:))
+        if let first = chosen.first {
+            guard let known = CohereLanguage(identifier: wanted), chosen.contains(known) else { return first.rawValue }
+            return wanted
         }
         guard let wanted else { return "en-US" }
         return CohereLanguage(identifier: wanted) == nil ? nil : wanted

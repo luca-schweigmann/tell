@@ -26,8 +26,6 @@ final class AppUpdater: ObservableObject {
     @Published private(set) var pendingAction: String?
 
     var isAvailable: Bool { sparkle != nil || preview || checkStatus != nil }
-    /// Nur für den Selftest: ob Sparkle in diesem Prozess wirklich läuft
-    var sparkleStarted: Bool { sparkle != nil }
     var checkTitle: String { Self.checkTitle(availableVersion: availableVersion) }
 
     init() {

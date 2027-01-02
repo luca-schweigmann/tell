@@ -41,6 +41,7 @@ struct Rules {
     anthropic_cloud: Regex,
     cloud_after_peer: Regex,
     cloud_before_peer: Regex,
+    claude_evidence: Regex,
     bare_cloud: Regex,
     sentence_gap: Regex,
     aufs_sport: Regex,
@@ -63,7 +64,7 @@ fn rules() -> &'static Rules {
             cloud_protected: rx(
                 &[
                     r"(?:\b(?:iCloud|Nextcloud|OwnCloud|SoundCloud|Cloudflare|Schwarz[-\s]?cloud)\b",
-                    r"|\b(?:Google|AWS|Azure|Oracle|IBM|Alibaba|Lidl|Schwarz)\s+Cloud(?:\s+\w+)?",
+                    r"|\b(?:Google|Point|AWS|Azure|Oracle|IBM|Alibaba|Lidl|Schwarz)\s+Cloud(?:\s+\w+)?",
                     r"|\bCloud[-\s]?(?:Speicher\w*|Backup\w*|Sync\w*|Server\w*|Dienst\w*|Anbieter\w*|Daten\w*|Lösung\w*|",
                     r"Modell\w*|LLM\w*|Computing|Hosting|Infrastruktur\w*|Plattform\w*|Storage|Drive|Infra\w*)\b",
                     r"|\b(?:in\s+(?:der|die)|aus\s+der|über\s+die|auf\s+der|per)\s+Cloud\b)",
@@ -95,6 +96,7 @@ fn rules() -> &'static Rules {
             anthropic_cloud: rx(r"\bAnthropic[-\s]Cloud\b", true),
             cloud_after_peer: rx(&format!(r"\b({peer}\s+(?:und|oder|vs\.?|statt|wie|über)\s+)Cloud\b"), false),
             cloud_before_peer: rx(&format!(r"\bCloud(\s+(?:und|oder|vs\.?|statt|wie)\s+{peer})\b"), false),
+            claude_evidence: rx(r"\bClaude(?:Code)?\b", true),
             bare_cloud: rx(r"\bCloud\b", false),
             sentence_gap: rx(r"(?<=[.!?…\n])\s+", false),
             aufs_sport: rx(r"\b(aufs|ins)(\s+)Sport\b", true),
@@ -154,7 +156,7 @@ pub fn apply(input: &str, screen_terms: &[String]) -> Disambiguated {
             text = sub(re, template, &text, Some(&r.cloud_protected), &mut rec, label);
         }
         // nacktes „Cloud“ → „Claude“ nur mit KI-Kontext (Text oder Bildschirm) und nie in einem Infrastruktur-Satz
-        let screen_has_claude = screen_terms.iter().any(|t| t.to_lowercase().contains("claude"));
+        let screen_has_claude = screen_terms.iter().any(|t| first(&r.claude_evidence, t));
         if text.contains("Cloud") && (screen_has_claude || first(&r.claude_context, &text)) {
             let gaps: Vec<(usize, usize)> = r.sentence_gap.find_iter(&text).flatten().map(|m| (m.start(), m.end())).collect();
             let mut rebuilt = String::new();
@@ -208,7 +210,7 @@ pub fn apply_text(text: &str) -> String {
 
 // MARK: Bildschirm-Begriffe
 
-/// Höchstzahl Bildschirm-Begriffe je Diktat (die Nachbearbeitung nutzt davon ohnehin nur die ersten zwölf neuen)
+/// Höchstzahl Bildschirm-Begriffe je Diktat (die Nachbearbeitung nutzt davon ohnehin nur die ersten 18 neuen)
 pub const MAX_SCREEN_TERMS: usize = 200;
 
 /// Kandidaten-Begriffe aus sichtbaren Beschriftungen des aktiven Fensters (UI-Automation-Namen, nie Feldinhalte):

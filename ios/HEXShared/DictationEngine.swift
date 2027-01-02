@@ -26,10 +26,6 @@ nonisolated enum DictationEngine: Equatable, Sendable {
         }
     }
 
-    var isAppleSpeech: Bool {
-        self == .appleSpeech || self == .onDeviceRecognizer
-    }
-
     /// Whether getting this engine ready downloads a model in Hex (not `SFSpeechRecognizer`,
     /// whose model iOS keeps).
     var downloads: Bool {

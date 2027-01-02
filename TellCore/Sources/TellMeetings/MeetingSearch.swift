@@ -3,7 +3,7 @@ import TellCore
 
 /// Volltextsuche über alle Meetings: Titel, Notizen und Transkript, ohne Groß-/Kleinschreibung und ohne Akzente
 /// („Budget“ findet „budget“, „Ubung“ findet „Übung“). Jeder Treffer trägt ein wörtliches Zitat-Snippet mit Zeit und
-/// Sprecher, damit App und Agents direkt zur Stelle springen können. Mehrere Wörter müssen alle im selben Feld stehen.
+/// Sprecher, damit App und Agents direkt zur Stelle springen können. Standardmäßig stehen alle Suchwörter im selben Feld.
 /// Geschützte Profile (POINT, Kunde) werden ohne `includeProtected` nicht durchsucht: sonst verrät schon die Trefferzahl
 /// Inhalt. Die App sucht lokal und darf das, Agents nur mit ausdrücklicher Freigabe.
 public enum MeetingSearch {
@@ -56,7 +56,7 @@ public enum MeetingSearch {
     }
 
     public static func search(_ query: String, in meetings: [Meeting], includeProtected: Bool, filter: Filter = .none,
-                              limit: Int = 50) -> Result {
+                              limit: Int = 50, acrossTranscript: Bool = false) -> Result {
         let q = terms(query)
         guard !q.isEmpty else { return Result(hits: [], withheldMeetings: 0) }
         var hits: [Hit] = []
@@ -66,41 +66,61 @@ public enum MeetingSearch {
             if let f = filter.from, m.startedAt < f { continue }
             if let t = filter.to, m.startedAt > t { continue }
             if MeetingAgentJSON.isProtected(m.profile) && !includeProtected { withheld += 1; continue }
-            func want(_ f: Field) -> Bool { filter.fields?.contains(f) ?? true }
+            // Nach dem letzten Treffer nur noch gesperrte Meetings zählen.
+            guard hits.count < limit else {
+                if includeProtected { break }
+                continue
+            }
+            func want(_ f: Field) -> Bool { hits.count < limit && (filter.fields?.contains(f) ?? true) }
             func add(_ field: Field, ref: String?, t: Double?, speaker: String?, text: String) {
                 guard let (snippet, range) = snippet(text, terms: q) else { return }
                 hits.append(Hit(meetingId: m.id, meetingTitle: m.title, startedAt: m.startedAt, profile: m.profile, field: field,
                                 refId: ref, t: t, speaker: speaker, snippet: snippet, match: range))
             }
+            // Direkt in Anzeigereihenfolge sammeln, je Meeting erst Titel, Momente und Notizen.
             if want(.title) { add(.title, ref: nil, t: nil, speaker: nil, text: m.title) }
-            if want(.note) { for n in m.notes { add(.note, ref: n.id, t: n.typedAtOffset, speaker: "Notiz", text: n.text) } }
             if want(.highlight) {
                 for (i, h) in m.markers.enumerated() where h.kind == .highlight && !h.detail.isEmpty {
-                    add(.highlight, ref: "h\(i)", t: h.t, speaker: "Wichtiger Moment", text: h.detail)
+                    guard hits.count < limit else { break }
+                    add(.highlight, ref: "h\(i)", t: h.t, speaker: "Marker", text: h.detail)
+                }
+            }
+            if want(.note) {
+                for n in m.notes {
+                    guard hits.count < limit else { break }
+                    add(.note, ref: n.id, t: n.typedAtOffset, speaker: "Notiz", text: n.text)
                 }
             }
             if want(.transcript) {
-                for s in TurnMerger.effective(TurnMerger.merge(m.segments)) {
+                let segments = TurnMerger.effective(TurnMerger.merge(m.segments))
+                let before = hits.count
+                for s in segments {
+                    guard hits.count < limit else { break }
                     add(.transcript, ref: s.id, t: s.t0, speaker: MeetingAgentJSON.speaker(s), text: s.text)
+                }
+                // Bei schnellen Sprecherwechseln können die Wörter auf verschiedene Turns fallen.
+                // Der Sprung bleibt beim ersten Wort und das Zitat bei genau diesem Sprecher.
+                if acrossTranscript, q.count > 1, hits.count == before {
+                    let texts = segments.map { fold($0.text) }
+                    guard q.allSatisfy({ term in texts.contains { $0.contains(term) } }),
+                          let index = texts.firstIndex(where: { $0.contains(q[0]) }) else { continue }
+                    let s = segments[index]
+                    if let (snippet, range) = snippet(s.text, terms: [q[0]]) {
+                        hits.append(Hit(meetingId: m.id, meetingTitle: m.title, startedAt: m.startedAt, profile: m.profile,
+                                        field: .transcript, refId: s.id, t: s.t0, speaker: MeetingAgentJSON.speaker(s), snippet: snippet, match: range))
+                    }
                 }
             }
         }
-        // Titel zuerst, dann Notizen (Lucas eigene Worte), dann Transkript; innerhalb neueste Meetings zuerst
-        let rank: [Field: Int] = [.title: 0, .highlight: 1, .note: 2, .transcript: 3]
-        let ordered = hits.enumerated().sorted { a, b in
-            if a.element.meetingId != b.element.meetingId { return a.offset < b.offset }
-            let ra = rank[a.element.field]!, rb = rank[b.element.field]!
-            return ra != rb ? ra < rb : a.offset < b.offset
-        }.map(\.element)
-        return Result(hits: Array(ordered.prefix(max(0, limit))), withheldMeetings: withheld)
+        return Result(hits: hits, withheldMeetings: withheld)
     }
 
     /// Ausschnitt um den ersten Begriff, wenn alle Begriffe im Text stehen. Wortgrenzen bleiben ganz.
     static func snippet(_ text: String, terms: [String], radius: Int = 60) -> (String, Range<Int>)? {
         let folded = fold(text)
+        guard terms.allSatisfy({ folded.contains($0) }), let first = folded.range(of: terms[0]) else { return nil }
         // fold() kann die Länge ändern (ß → ss); dann auf Zeichenebene des gefalteten Texts arbeiten
         let source = folded.count == text.count ? text : folded
-        guard terms.allSatisfy({ folded.contains($0) }), let first = folded.range(of: terms[0]) else { return nil }
         let chars = Array(source)
         let start = folded.distance(from: folded.startIndex, to: first.lowerBound)
         let end = start + folded.distance(from: first.lowerBound, to: first.upperBound)

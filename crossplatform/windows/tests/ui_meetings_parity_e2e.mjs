@@ -14,11 +14,14 @@
 //   3b. Ohne Call-Ton heißt der Mikrofon-Block „Raum“; wird Call-Ton hörbar, heißt derselbe Block sofort „Ich“
 //      (ohne neuen Block, der das Neuzeichnen sonst auslösen würde).
 //   4. Live: Segmente von „Ich“ und „Gegenüber“ erscheinen, Status „Gesichert bis HH:MM“, Uhr nicht in Signalrot.
-//   5. „Wichtiger Moment“ setzt einen Marker.
+//   5. „Marker“ setzt einen Marker.
+//   5b. „Pausieren“: Kopf „Pausiert“, Uhr steht, Pegel weg, kein neuer Text, Notiz bleibt möglich; auch die Liste zeigt es.
+//      „Fortsetzen“: dasselbe Meeting, neuer Absatz unter „Pausiert“ und „Fortgesetzt“, beides auch nach dem Stoppen.
 //   6. Mikrofon stumm (Fixture liefert keine Pakete): nach > 2 s ruhige Warnung, nach Erholung weg.
 //   7. Titel live umbenennen, stoppen: der neue Titel bleibt. Keine .wav im Datenordner.
+//   8. Einstellungen laden nicht, gespeichert ist „Nur auf diesem Gerät“: das nächste Meeting startet trotzdem lokal.
 //   Kein seitlicher Überlauf, 0 Seitenfehler. Fixture endet regulär (stdin zu), sein Datenordner ist danach weg.
-import { spawn } from "node:child_process";
+import { spawn, execFileSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, rmSync, existsSync, writeFileSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname, resolve } from "node:path";
@@ -56,9 +59,15 @@ function launch(cmd, args, pattern, ms, opts = {}) {
     p.once("exit", code => { clearTimeout(timer); fail(new Error(`${cmd} endet (${code}): ${out.slice(-800)}`)); });
   });
 }
+const testExe = (() => {
+  const build = process.env.TELL_E2E_BUILD ? readFileSync(process.env.TELL_E2E_BUILD, "utf8") : execFileSync("cargo", ["test", "--test", "meetings_consent_mbt", "--no-run", "--message-format=json-render-diagnostics"], { cwd: crate, encoding: "utf8", maxBuffer: 64 << 20, stdio: ["ignore", "pipe", "inherit"] });
+  return build.split("\n").filter(Boolean).map(l => { try { return JSON.parse(l); } catch { return null; } }).find(m => m && m.reason === "compiler-artifact" && m.target?.name === "meetings_consent_mbt" && m.executable)?.executable;
+})();
+if (!testExe) throw new Error("Testbinary meetings_consent_mbt nicht gefunden");
+
 async function fixture() {
-  const args = ["test", "--quiet", "--test", "meetings_consent_mbt", "--", "--ignored", "--exact", "browser_fixture", "--nocapture"];
-  const { p, m } = await launch("cargo", args, /(\{"(?:home|ui)":[^\n]*\})/, 900_000, { cwd: crate });
+  const args = ["--ignored", "--exact", "browser_fixture", "--nocapture"];
+  const { p, m } = await launch(testExe, args, /(\{"(?:home|ui)":[^\n]*\})/, 900_000, { cwd: crate });
   const send = line => p.stdin.write(line + "\n");
   // Schaltet das Mikrofon stumm und liefert den Zeitpunkt des letzten Pakets, ab dem der Server die Stille misst
   const mute = () => new Promise((ok, fail) => {
@@ -84,6 +93,7 @@ const pageErrors = [];
 ws.onmessage = e => {
   const m = JSON.parse(e.data);
   if (m.id && waiting.has(m.id)) { waiting.get(m.id)(m); waiting.delete(m.id); return; }
+  if (m.method === "Fetch.requestPaused") { cdp("Fetch.failRequest", { requestId: m.params.requestId, errorReason: "ConnectionRefused" }).catch(() => {}); return; }
   if (m.method === "Runtime.exceptionThrown") pageErrors.push(m.params.exceptionDetails?.exception?.description || m.params.exceptionDetails?.text);
   if (m.method === "Runtime.consoleAPICalled" && m.params.type === "error") pageErrors.push(m.params.args.map(a => a.value ?? a.description).join(" "));
 };
@@ -111,8 +121,17 @@ async function until(expr, what, ms = 10000) {
 const assert = (c, msg) => { if (!c) throw new Error(msg); };
 // Knopf nach sichtbarem Text finden und mit echter Maus klicken
 async function click(sel, text = "") {
-  const box = await js(`(() => { const n = [...document.querySelectorAll(${JSON.stringify(sel)})].find(n => n.textContent.includes(${JSON.stringify(text)}) && n.getClientRects().length); if (!n) return null; n.scrollIntoView({ block: "center" }); const r = n.getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; })()`);
-  if (!box) throw new Error(`nicht sichtbar: ${sel} „${text}“`);
+  // Erst klicken, wenn das Ziel zweimal an derselben Stelle steht (Scrollen und Dialog-Bewegung sind fertig) und dort oben liegt
+  const where = `(() => { const n = [...document.querySelectorAll(${JSON.stringify(sel)})].find(n => n.textContent.includes(${JSON.stringify(text)}) && n.getClientRects().length); if (!n || n.disabled) return null; n.scrollIntoView({ block: "center", behavior: "instant" }); const r = n.getBoundingClientRect(); if (!r.width || !r.height) return null; const x = r.left + r.width / 2, y = r.top + r.height / 2; const hit = document.elementFromPoint(x, y); return hit && n.contains(hit) ? [x, y] : null; })()`;
+  let box = null, last = null;
+  const end = Date.now() + 5000;
+  while (Date.now() < end) {
+    box = await js(where);
+    if (box && last && box[0] === last[0] && box[1] === last[1]) break;
+    last = box; box = null;
+    await sleep(80);
+  }
+  if (!box) throw new Error(`nicht klickbar: ${sel} „${text}“`);
   for (const type of ["mousePressed", "mouseReleased"]) await cdp("Input.dispatchMouseEvent", { type, x: box[0], y: box[1], button: "left", clickCount: 1 });
 }
 async function open(url) {
@@ -197,8 +216,34 @@ async function parity(f) {
   await shot("live");
 
   // 5. Marker
-  await click(".mt-bar button", "Wichtiger Moment");
+  await click(".mt-bar button", "Marker");
   await until(`GET("/api/meetings").then(r => r.active?.markers?.length === 1)`, "Marker gesetzt");
+
+  // 5b. Pause
+  const clockText = `document.querySelector(".mt-clock .c").textContent`;
+  await click(".mt-top .mt-pause", "Pausieren");
+  await until(`document.querySelector(".mt-pause").textContent === "Fortsetzen" && document.querySelector(".live-status").textContent.startsWith("Pausiert")`, "Kopf „Pausiert“");
+  await until(`/^Pausiert \\d\\d:\\d\\d$/.test([...document.querySelectorAll(".tx-pause")].at(-1)?.textContent)`, "Zeile „Pausiert“ im Transkript");
+  // Das vor der Pause Gesagte wird noch erkannt, danach kommt nichts mehr dazu.
+  for (let n = -1, stable = 0; stable < 10; await sleep(100)) { const now = (await active()).segments.length; stable = now === n ? stable + 1 : 0; n = now; }
+  const [frozen, said] = [await js(clockText), (await active()).segments.length];
+  await js(`(() => { const t = document.querySelector(".paper [contenteditable]"); if (!t) return false; t.focus(); return true; })()`) || assert(false, "Notizfeld in der Pause");
+  await cdp("Input.insertText", { text: "Notiz in der Pause" });
+  await sleep(2500);
+  assert(await js(clockText) === frozen, `Uhr läuft in der Pause: ${frozen} → ${await js(clockText)}`);
+  const held = await active();
+  assert(held.paused && held.segments.length === said && held.micLevel === 0 && held.sysLevel === 0, "Aufnahme läuft in der Pause weiter");
+  assert(await js(`getComputedStyle(document.querySelector(".mt-bar .meter-inline")).display === "none" || !document.querySelector(".mt-bar .meter-inline").getClientRects().length`), "Pegel in der Pause sichtbar");
+  assert(!(await js(`!!document.querySelector(".track-warning")`)), "Spurwarnung in der Pause");
+  await until(`GET("/api/status").then(s => s.meetingActive && s.meetingPaused)`, "Status meldet die Pause");
+  await until(`!document.body.innerText.includes("Tell schreibt mit") && (innerWidth < 700 || document.body.innerText.includes("Meeting pausiert"))`, "Seitenleiste „Meeting pausiert“");
+  await noOverflow("Pause");
+  await shot("paused");
+  await click(".mt-top .mt-pause", "Fortsetzen");
+  await until(`document.querySelector(".mt-pause").textContent === "Pausieren"`, "läuft wieder");
+  await until(`GET("/api/meetings").then(r => r.active.id === ${JSON.stringify(a.id)} && r.active.segments.length > ${said})`, "neuer Text im selben Meeting", 25000);
+  await until(`(() => { const rows = [...document.querySelectorAll(".mt-tx .tx-pause, .mt-tx .tx-b")]; const at = rows.findIndex(r => r.textContent.startsWith("Fortgesetzt")); return at > 0 && rows[at - 1].textContent.startsWith("Pausiert") && !!rows[at + 1]?.querySelector(".who"); })()`, "neuer Absatz nach „Fortgesetzt“");
+  await shot("resumed");
 
   // 6. Spurwarnung: Mikrofon stumm → Warnung nach > 2 s → Erholung → weg
   assert(!(await js(`!!document.querySelector(".track-warning")`)), "keine Warnung, solange alles läuft");
@@ -207,6 +252,7 @@ async function parity(f) {
   const quiet = Date.now() - lastPacket;
   assert(quiet > 2000, `Warnung erst nach über 2 s, kam nach ${quiet} ms`);
   assert(await js(`document.querySelector(".mt-bar [data-track=mic]").dataset.health === "noData"`), "Mikrofon-Spur zeigt noData");
+  assert(await js(`(() => { const p = document.createElement("span"); p.style.color = "var(--warn)"; document.body.append(p); const c = getComputedStyle(p).color; p.remove(); return getComputedStyle(document.querySelector(".track-warning")).color === c; })()`), "Mikrofon-Warnung ist orange getönt");
   await shot("warning");
   f.send("speak");
   await until(`!document.querySelector(".track-warning")`, "Warnung weg nach Erholung", 8000);
@@ -221,9 +267,50 @@ async function parity(f) {
   assert(await js(`document.querySelector(".title-in").value`) === "Angebot Müller, Runde 2", "Titel in der Ansicht nach Stopp");
   assert(await js(`!document.querySelector(".mt-clock").classList.contains("running") && getComputedStyle(document.querySelector(".mt-clock .tell-icon")).display === "none"`), "fertige Uhr ohne Live-Zeichen");
   assert((done.segments || []).length >= 2, "Transkript nach dem Stopp");
+  const [stopMark, goMark] = done.markers.filter(k => k.kind);
+  assert(stopMark?.text === "Pausiert" && goMark?.text === "Fortgesetzt" && goMark.ts - stopMark.ts > 2.5, `Pause gespeichert: ${JSON.stringify(done.markers)}`);
+  assert(done.segments.every(s => s.ts < stopMark.ts || s.ts >= goMark.ts - .001), "Text in der Pause");
+  assert(done.notes.some(n => n.text === "Notiz in der Pause" && (n.anchorSec ?? n.anchor_sec) >= Math.floor(stopMark.ts)), `Notiz in der Pause: ${JSON.stringify(done.notes)}`);
+  assert(await js(`[...document.querySelectorAll(".tx-pause")].map(n => n.textContent.split(" ")[0]).join()`) === "Pausiert,Fortgesetzt", "Pause im fertigen Transkript");
   const leaked = wavs(f.home);
   assert(!leaked.length, `Nur Text hat Audio geschrieben: ${leaked.join(", ")}`);
   await shot("done");
+}
+
+// 8. Die Oberfläche kennt den gespeicherten Standard nicht und darf ihn nicht durch „Standard“ ersetzen
+async function unknownDefaultStaysLocal(f) {
+  const ui = f.ui.split("#")[0];
+  const chosen = `document.querySelector(".seg[aria-label=Speicherort] [aria-pressed=true]")?.textContent ?? null`;
+  const startMeeting = async () => {
+    await click(".mt-top .btn.primary", "Starten");
+    await until(`document.querySelector("dialog.consent-dlg")?.open`, "Einverständnis-Dialog");
+    await click("dialog.consent-dlg .chk");
+    await click("dialog.consent-dlg .btn.primary", "Starten");
+    await until(`document.querySelector(".mt-top .btn.primary").textContent === "Stoppen"`, "läuft");
+    const { id, privacy } = await active();
+    await js(`POST("/api/meetings/stop", {}).then(() => true)`);
+    await until(`GET("/api/meetings").then(r => r.active == null)`, "gestoppt", 30000);
+    return [privacy, JSON.parse(readFileSync(join(f.home, "data/meetings", `${id}.json`), "utf8")).privacy];
+  };
+  await js(`POST("/api/config", { meetingPrivacy: "local" }).then(() => true)`);
+  for (const [whole, pick, want] of [[true, "", "local"], [false, "", "local"], [true, "Standard", "standard"]]) {
+    await cdp("Fetch.enable", { patterns: [{ urlPattern: "*/api/config", requestStage: "Request" }] });
+    try {
+      await cdp("Page.navigate", { url: "about:blank" });   // nur ein anderer Anker lüde die Seite nicht neu
+      await open(`${ui}#/verlauf`);
+      if (!whole) await cdp("Fetch.disable");
+      await js(`location.hash = "#/meetings/neu"`);
+      await until(`!!document.querySelector(".seg[aria-label=Speicherort]")`, "Entwurf");
+      if (whole) {
+        await sleep(300);
+        assert(await js(chosen) === null, `zeigt „${await js(chosen)}“, obwohl der Standard unbekannt ist`);
+        assert(await js(`!!document.querySelector(".meeting-locked")`), "ohne bekannten Standard gilt die Ansicht als lokal");
+      } else await until(`${chosen} === "Nur auf diesem Gerät"`, "nachgeladene Vorgabe");
+      if (pick) await click(".seg[aria-label=Speicherort] button", pick);
+      const got = await startMeeting();
+      assert(got.every(p => p === want), `Meeting startete als ${got}, erwartet ${want}`);
+    } finally { await cdp("Fetch.disable"); }
+  }
 }
 
 let failed = 0;
@@ -235,9 +322,11 @@ for (const [w, h, label] of [[1280, 860, "breit"], [420, 860, "schmal"]]) {
   const before = pageErrors.length;
   try {
     await parity(f);
+    if (label === "breit") await unknownDefaultStaysLocal(f);
     assert(pageErrors.length === before, `Seitenfehler: ${pageErrors.slice(before).join(" | ")}`);
-    console.log(`ok   Meetings-Parität: leer, Einverständnis, Hinweis, live, Marker, Warnung, Titel (${label})`);
+    console.log(`ok   Meetings-Parität: leer, Einverständnis, Hinweis, live, Marker, Pause, Warnung, Titel (${label})`);
   } catch (e) { failed++; console.log(`FAIL Meetings-Parität (${label})\n     ${String(e.message).split("\n").join("\n     ")}`); }
+  await js(`for (let i = 0; i < 4; i++) (async () => { try { for (;;) await GET("/api/status"); } catch {} })(); true`); // Seite fragt beim Beenden weiter
   const graceful = await f.stop();
   if (!graceful || existsSync(f.home)) { failed++; console.log(`FAIL Fixture-Ende (${label}): ${graceful ? "" : "nicht regulär beendet; "}${existsSync(f.home) ? "Datenordner bleibt liegen" : ""}`); }
 }

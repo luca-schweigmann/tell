@@ -52,7 +52,8 @@ public enum ConsentNotice {
         case .memoryOnlyTranscript:
             return "Kurzer Hinweis: Ich schreibe mit einem lokalen Tool mit. Es wird kein Audio gespeichert, nur Text. \(local) Ist das ok für dich?"
         case .consentAudio:
-            return "Kurzer Hinweis: Ich würde das Gespräch gern mit einem lokalen Tool aufnehmen und mitschreiben. \(local) Das Audio wird nach der Verarbeitung gelöscht. Ist das ok für dich?"
+            let hours = Int(profile.capabilities.audioRetention / 3600)
+            return "Kurzer Hinweis: Ich würde das Gespräch gern mit einem lokalen Tool aufnehmen und mitschreiben. \(local) Nach \(hours) Stunden wird das Audio beim nächsten App-Start gelöscht. Ist das ok für dich?"
         case .consentVideo:
             // Video verlässt den Rechner nie: der Satz gilt für jedes Profil gleich
             return "Kurzer Hinweis: Ich würde das Gespräch gern lokal mit Bild und Ton aufnehmen und mitschreiben. Bild und Ton bleiben auf meinem Rechner, nichts geht in eine Cloud, und die Aufnahme wird nach \(videoRetentionDays) Tagen automatisch gelöscht. Ist das ok für dich?"
@@ -117,6 +118,8 @@ public struct MeetingSessionState: Sendable, Equatable {
         /// Call erkannt, Pille zeigt „Notizen starten?“; es läuft nichts
         case suggested(MeetingSuggestion)
         case recording(mode: RecordingMode)
+        /// Mikrofon und Systemton sind aus, das Meeting bleibt offen. Modus und Einwilligung gelten nach der Pause weiter.
+        case paused(mode: RecordingMode)
         case finished
     }
 
@@ -139,14 +142,33 @@ public struct MeetingSessionState: Sendable, Equatable {
 
     /// Einziger Weg zur Aufnahme: Klick des Menschen. `consentAudio` braucht eine gültige Einwilligung.
     public mutating func userStarted(consent: ConsentRecord) throws {
-        if case .recording = phase { throw StartError.alreadyRunning }
+        guard !isActive else { throw StartError.alreadyRunning }
         guard consent.isValid else { throw StartError.consentMissing }
         phase = .recording(mode: consent.mode)
     }
 
+    /// false = Es läuft keine Aufnahme, die sich anhalten lässt.
+    @discardableResult
+    public mutating func userPaused() -> Bool {
+        guard case .recording(let mode) = phase else { return false }
+        phase = .paused(mode: mode)
+        return true
+    }
+
+    /// Setzt nur eine Aufnahme fort, die `userStarted` mit gültiger Einwilligung begonnen hat. false = nicht pausiert.
+    @discardableResult
+    public mutating func userResumed() -> Bool {
+        guard case .paused(let mode) = phase else { return false }
+        phase = .recording(mode: mode)
+        return true
+    }
+
     public mutating func userStopped() {
-        if case .recording = phase { phase = .finished }
+        if isActive { phase = .finished }
     }
 
     public var isRecording: Bool { if case .recording = phase { true } else { false } }
+    public var isPaused: Bool { if case .paused = phase { true } else { false } }
+    /// Aufnahme läuft oder ist pausiert, das Meeting ist noch nicht zu Ende.
+    public var isActive: Bool { isRecording || isPaused }
 }

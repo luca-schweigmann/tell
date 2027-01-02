@@ -208,7 +208,7 @@ final class MacWordFixAndPolisherPBTTests: XCTestCase {
         let mode: ModelMode
         var name: String { "Feindliche Attrappe" }
         var isAvailable: Bool { true }
-        func respond(task: PolishTask, instructions: String, prompt: String) async throws -> String {
+        func respond(instructions: String, prompt: String) async throws -> String {
             let raw = prompt.replacingOccurrences(of: "<transcript>\n", with: "").replacingOccurrences(of: "\n</transcript>", with: "")
             let words = raw.split(separator: " ").map(String.init)
             switch mode {
@@ -294,7 +294,7 @@ final class MacWordFixAndPolisherPBTTests: XCTestCase {
                 XCTAssertEqual(r.tier, .appleIntelligence, "saubere Antwort verworfen: \(ctx) grund=\(r.guardFallbackReason ?? "-")")
             case .truncate, .truncateKeepingGuards:
                 // Kürzen bis 35 % der Inhaltswörter ist erlaubt (Zögerlaute, Dopplungen); darüber muss es verworfen werden.
-                let answer = (try? await AdversarialModel(mode: mode).respond(task: .clean, instructions: "",
+                let answer = (try? await AdversarialModel(mode: mode).respond(instructions: "",
                                                                                  prompt: "<transcript>\n\(raw)\n</transcript>")) ?? ""
                 if Self.contentLoss(raw: raw, polished: answer) > 0.35 {
                     if ContentGuard.guardViolation(raw: raw, polished: answer) == nil { lengthOnly += 1 }

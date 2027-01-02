@@ -391,10 +391,6 @@ public enum TermSnapper {
                    SequenceMatcher(sp.1, pp.1).ratio(using: &scratch)) >= 0.8
     }
 
-    static func phonSim(_ a: (Scalars, Scalars), _ b: (Scalars, Scalars)) -> Double {
-        max(SequenceMatcher(a.0, b.0).ratio(), SequenceMatcher(a.1, b.1).ratio())
-    }
-
     /// Teil einer URL, Mailadresse, eines Pfads, Flags oder Bezeichners: wird nie umgeschrieben
     static func inPath(_ s: Scalars, _ start: Int, _ end: Int) -> Bool {
         let before: Unicode.Scalar? = start > 0 ? s[start - 1] : nil

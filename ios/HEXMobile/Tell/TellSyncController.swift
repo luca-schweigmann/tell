@@ -24,6 +24,8 @@ final class TellSyncController {
 
     private static let locksUnreadable = "Abgleich pausiert: Tell kann die gespeicherten Meetings gerade nicht vollständig lesen. Es wird nichts gelöscht."
 
+    private static let wordsUnreadable = "Abgleich pausiert: Tell kann die gespeicherten Wörter oder Snippets gerade nicht lesen. Es wird nichts gelöscht."
+
     private(set) var profiles: [DictationProfile] = []
     private(set) var syncProfiles = false
     func reloadProfiles() {
@@ -33,14 +35,14 @@ final class TellSyncController {
             syncProfiles = source.enabled
             let mobile = MobileProfiles(store.dir == Self.defaultDirectory ? TellAppGroup.sharedGroupDefaults : defaults)
             try mobile.publish(profiles)
-        } catch { errorMessage = String(localized: "Couldn’t load dictation profiles.") }
+        } catch { operationError = String(localized: "Couldn’t load dictation profiles.") }
     }
 
     func setProfileSync(_ enabled: Bool) {
         do {
             try ProfileStore(directory: store.dir).enable(enabled)
             reloadProfiles()
-        } catch { errorMessage = String(localized: "Couldn’t change profile sync.") }
+        } catch { operationError = String(localized: "Couldn’t change profile sync.") }
     }
 
     let store: TellSyncStore
@@ -52,7 +54,15 @@ final class TellSyncController {
     private(set) var vaultIDPrefix: String?
     private(set) var lastSyncAt: Date?
     private(set) var statusMessage: String?
-    private(set) var errorMessage: String?
+    private var operationError: String?
+    private var backupWarning: String?
+
+    var errorMessage: String? {
+        guard let backupWarning else { return operationError }
+        guard let operationError else { return backupWarning }
+        return "\(operationError)\n\(backupWarning)"
+    }
+
     /// What kept the last round from a transport (Relay unreachable, no Mac in Wi-Fi), in plain German.
     private(set) var transportErrors: [String] = []
     /// A pairing from a link, a QR code or typed words, waiting for the person's explicit confirmation.
@@ -213,12 +223,10 @@ final class TellSyncController {
     func setupNewVault() {
         clearMessages()
         do {
-            let key = SyncKey.random()
-            try store.enable(key: key)
-            refreshKeyState()
+            try enableVault(.random())
             statusMessage = "Neuer Tresor mit 12 Wörtern eingerichtet."
         } catch {
-            errorMessage = "Sync-Tresor konnte nicht angelegt werden."
+            operationError = "Sync-Tresor konnte nicht angelegt werden."
         }
     }
 
@@ -231,7 +239,7 @@ final class TellSyncController {
         pendingPairing = nil
         let trimmed = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
-            errorMessage = "Bitte die 12 Sync-Wörter eingeben oder den QR-Code vom Mac scannen."
+            operationError = "Bitte die 12 Sync-Wörter eingeben oder den QR-Code vom Mac scannen."
             return false
         }
 
@@ -259,16 +267,16 @@ final class TellSyncController {
             )
             return true
         } catch SyncKey.Failure.wrongWordCount(let count) {
-            errorMessage = "Es werden genau 12 Sync-Wörter benötigt (gefunden: \(count))."
+            operationError = "Es werden genau 12 Sync-Wörter benötigt (gefunden: \(count))."
             return false
         } catch SyncKey.Failure.unknownWord(let word) {
-            errorMessage = "Unbekanntes Sync-Wort: „\(word)“."
+            operationError = "Unbekanntes Sync-Wort: „\(word)“."
             return false
         } catch SyncKey.Failure.checksum {
-            errorMessage = "Die 12 Wörter passen nicht zusammen. Bitte die Schreibweise prüfen."
+            operationError = "Die 12 Wörter passen nicht zusammen. Bitte die Schreibweise prüfen."
             return false
         } catch {
-            errorMessage = "Dieser Kopplungs-Link oder diese Sync-Wörter sind ungültig."
+            operationError = "Dieser Kopplungs-Link oder diese Sync-Wörter sind ungültig."
             return false
         }
     }
@@ -282,19 +290,19 @@ final class TellSyncController {
         // Checked right before anything is written: same request, same key, same relay as shown.
         guard pending.id == expected.id, pending.key.rootData == expected.key.rootData, pending.relay == expected.relay else {
             pendingPairing = nil
-            errorMessage = "Die Kopplungsanfrage hat sich geändert. Bitte Link oder QR-Code noch einmal öffnen."
+            operationError = "Die Kopplungsanfrage hat sich geändert. Bitte Link oder QR-Code noch einmal öffnen."
             return false
         }
         guard !isSyncing else {
-            errorMessage = "Gerade läuft ein Abgleich. Bitte gleich noch einmal versuchen."
+            operationError = "Gerade läuft ein Abgleich. Bitte gleich noch einmal versuchen."
             return false
         }
         clearMessages()
         do {
-            try store.enable(key: pending.key)
+            try enableVault(pending.key)
         } catch {
             pendingPairing = nil
-            errorMessage = "Die Kopplung ließ sich nicht sichern. Bitte freien Speicher prüfen."
+            operationError = "Die Kopplung ließ sich nicht sichern. Bitte freien Speicher prüfen."
             return false
         }
         if let relay = pending.relay {
@@ -306,7 +314,6 @@ final class TellSyncController {
             lastSyncAt = nil
         }
         pendingPairing = nil
-        refreshKeyState()
         statusMessage = "Gerät gekoppelt. Bereit für den verschlüsselten Abgleich."
         return true
     }
@@ -339,7 +346,7 @@ final class TellSyncController {
         defer { isSyncing = false }
 
         guard let current = currentSyncKey() else {
-            errorMessage = Self.keyRotationFailedMessage
+            operationError = Self.keyRotationFailedMessage
             return
         }
         let relayURL: URL? = relayEnabled ? validRelayURL : nil
@@ -352,7 +359,7 @@ final class TellSyncController {
             do {
                 try updateVaultWipes { $0.append(wipe) }
             } catch {
-                errorMessage = Self.keyRotationFailedMessage
+                operationError = Self.keyRotationFailedMessage
                 return
             }
             job = wipe
@@ -365,7 +372,7 @@ final class TellSyncController {
             let results = await bonjour.syncWithPeers(discoverSeconds: discoverSeconds)
             if results.contains(where: { if case .failure = $0 { true } else { false } }) {
                 if let job { try? updateVaultWipes { $0.removeAll { $0.id == job.id } } }
-                errorMessage = Self.keyRotationPullFailedMessage
+                operationError = Self.keyRotationPullFailedMessage
                 return
             }
         }
@@ -376,7 +383,7 @@ final class TellSyncController {
                 try bindRelayState(to: url)
             } catch {
                 if let job { try? updateVaultWipes { $0.removeAll { $0.id == job.id } } }
-                errorMessage = Self.keyRotationPullFailedMessage
+                operationError = Self.keyRotationPullFailedMessage
                 return
             }
             remotes.append(("relay", TellRelayTransport(baseURL: url, key: current, client: httpClient)))
@@ -385,13 +392,16 @@ final class TellSyncController {
         do {
             try await store.rotateKey(to: .random(), remotes: remotes)
         } catch {
-            let keyStillOld = (store.key()?.vaultID ?? current.vaultID) == current.vaultID
-            if let job, keyStillOld {
+            // Rotation can fail installing the replica after committing the new key.
+            if let committed = store.key(), committed.vaultID != current.vaultID {
+                refreshKeyState()
+                operationError = "Die neuen Sync-Wörter gelten bereits. Öffne Tell erneut, um den Tresorwechsel abzuschließen."
+                return
+            }
+            if let job {
                 try? updateVaultWipes { $0.removeAll { $0.id == job.id } }
             }
-            errorMessage = keyStillOld && !remotes.isEmpty
-                ? Self.keyRotationPullFailedMessage
-                : Self.keyRotationFailedMessage
+            operationError = remotes.isEmpty ? Self.keyRotationFailedMessage : Self.keyRotationPullFailedMessage
             return
         }
         refreshKeyState()
@@ -419,7 +429,7 @@ final class TellSyncController {
         do {
             jobs = try reloadVaultWipes()
         } catch {
-            errorMessage = Self.wipeJobsUnreadable
+            operationError = Self.wipeJobsUnreadable
             return
         }
         var failed = false
@@ -435,7 +445,7 @@ final class TellSyncController {
             do {
                 active = try store.activeKey()
             } catch {
-                errorMessage = Self.wipeJobsUnreadable
+                operationError = Self.wipeJobsUnreadable
                 return
             }
             if active?.vaultID == key.vaultID {
@@ -455,7 +465,7 @@ final class TellSyncController {
             }
         }
         if failed {
-            errorMessage = "Neue Sync-Wörter sind aktiv. Der alte Tresor auf dem Tell Relay ließ sich aber nicht leeren. Bitte später noch einmal versuchen, der Auftrag bleibt auch nach einem Neustart erhalten."
+            operationError = "Neue Sync-Wörter sind aktiv. Der alte Tresor auf dem Tell Relay ließ sich aber nicht leeren. Bitte später noch einmal versuchen, der Auftrag bleibt auch nach einem Neustart erhalten."
         } else if keptActiveVault {
             statusMessage = "Der Schlüsselwechsel wurde nicht abgeschlossen. Deine bisherigen Sync-Wörter gelten weiter, auf dem Tell Relay wurde nichts gelöscht."
         } else {
@@ -499,11 +509,11 @@ final class TellSyncController {
         guard !isSyncing else { return false }
         clearMessages()
         guard let key = store.key() else {
-            errorMessage = "Geräte-Sync ist nicht eingerichtet."
+            operationError = "Geräte-Sync ist nicht eingerichtet."
             return false
         }
         guard let url = validRelayURL else {
-            errorMessage = "Keine gültige Relay-URL eingetragen."
+            operationError = "Keine gültige Relay-URL eingetragen."
             return false
         }
         isSyncing = true
@@ -525,7 +535,7 @@ final class TellSyncController {
                 : "\(deleted) verschlüsselte Blöcke vom Tell Relay gelöscht. Lokale Daten bleiben erhalten; Relay auf diesem iPhone ist aus. Andere gekoppelte Geräte können erneut hochladen, solange Relay dort aktiv ist."
             return true
         } catch {
-            errorMessage = "Das Löschen vom Tell Relay ist nicht bestätigt. Relay ist auf diesem iPhone schon aus, du kannst das Löschen noch einmal versuchen."
+            operationError = "Das Löschen vom Tell Relay ist nicht bestätigt. Relay ist auf diesem iPhone schon aus, du kannst das Löschen noch einmal versuchen."
             return false
         }
     }
@@ -607,13 +617,17 @@ final class TellSyncController {
     ) async {
         guard !isSyncing, store.transferAllowed else { return }
         guard let key = store.key() else {
-            errorMessage = "Geräte-Sync ist nicht eingerichtet."
+            operationError = "Geräte-Sync ist nicht eingerichtet."
             return
         }
         clearMessages()
         transportErrors = []
         guard let syncableMeetings = companion.meetingsForSync() else {
-            errorMessage = Self.locksUnreadable
+            operationError = Self.locksUnreadable
+            return
+        }
+        guard companion.wordsReadyForSync() else {
+            operationError = Self.wordsUnreadable
             return
         }
         isSyncing = true
@@ -736,7 +750,7 @@ final class TellSyncController {
             if !anyTransportRan {
                 statusMessage = "Auf diesem iPhone gesichert. Tell Relay und WLAN-Abgleich sind aus."
             } else if !anyTransportSucceeded {
-                errorMessage = "Kein Abgleich möglich: \(errors.joined(separator: ", ")). Alles bleibt auf diesem iPhone gesichert und geht beim nächsten Abgleich mit."
+                operationError = "Kein Abgleich möglich: \(errors.joined(separator: ", ")). Alles bleibt auf diesem iPhone gesichert und geht beim nächsten Abgleich mit."
             } else {
                 let now = Date()
                 lastSyncAt = now
@@ -746,7 +760,7 @@ final class TellSyncController {
                     : "Abgeglichen: \(pushedTotal) gesendet, \(pulledTotal) empfangen."
             }
         } catch {
-            errorMessage = "Der Abgleich hat nicht geklappt. Deine Daten auf diesem iPhone bleiben unverändert."
+            operationError = "Der Abgleich hat nicht geklappt. Deine Daten auf diesem iPhone bleiben unverändert."
         }
     }
 
@@ -817,14 +831,45 @@ final class TellSyncController {
         lastSyncAt = syncedAt
         // The status card already says „Ende-zu-Ende verschlüsselt“; a feedback row would repeat it.
         statusMessage = nil
-        errorMessage = nil
+        operationError = nil
     }
 
     private func currentSyncKey() -> SyncKey? {
         fixtureKey ?? store.key()
     }
 
+    private func enableVault(_ key: SyncKey) throws {
+        // Even a late failure can leave a newly committed key on disk.
+        defer { refreshKeyState() }
+        try store.enable(key: key)
+    }
+
+    private func setBackupExclusion(_ excluded: Bool, for url: URL) throws {
+        // Fresh resource values after atomic key replacement.
+        var file = URL(fileURLWithPath: url.path)
+        do {
+            // The backup flag alone can return false even for a missing key after disconnect.
+            let values = try file.resourceValues(forKeys: [.fileResourceTypeKey, .isExcludedFromBackupKey])
+            let wasExcluded = values.isExcludedFromBackup ?? false
+            guard wasExcluded != excluded else { return }
+        } catch CocoaError.fileReadNoSuchFile {
+            return
+        }
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = excluded
+        try file.setResourceValues(values)
+    }
+
     private func refreshKeyState() {
+        do {
+            try setBackupExclusion(true, for: store.dir.appendingPathComponent("sync.key"))
+            // Repair a folder exclusion only after protecting the key. The sibling
+            // sharing.json carries the device-only and incognito locks across restores.
+            try setBackupExclusion(false, for: store.dir)
+            backupWarning = nil
+        } catch {
+            backupWarning = "Tell konnte die Backup-Einstellungen für den Sync-Schlüssel und die Datenschutzsperren nicht speichern."
+        }
         if let key = currentSyncKey() {
             isConnected = true
             words = key.words
@@ -838,7 +883,7 @@ final class TellSyncController {
 
     private func clearMessages() {
         statusMessage = nil
-        errorMessage = nil
+        operationError = nil
     }
 }
 

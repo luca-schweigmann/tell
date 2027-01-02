@@ -82,10 +82,15 @@ enum SpeculationContracts {
     /// Treibt `SpeculativeASR` wie die App: Audio wächst, `tick()` alle 100 ms (simuliert, ohne Schlaf)
     static func drive(_ pcm: [Int16], fake: FakeSTT, terms: [String] = [], until end: Int? = nil,
                       settle: Bool = true) async -> (SpeculativeASR, Int) {
+        await drive(pcm, terms: terms, until: end, settle: settle, transcribe: { try await fake.run($0, $1) })
+    }
+
+    static func drive(_ pcm: [Int16], terms: [String] = [], until end: Int? = nil, settle: Bool = true,
+                      transcribe: @escaping SpeculativeASR.Transcribe) async -> (SpeculativeASR, Int) {
         let box = Box()
         var t = 0.0
         let spec = SpeculativeASR(read: { off in off < box.have ? Array(pcm[off..<box.have]) : [] }, ready: { true },
-                                  transcribe: { try await fake.run($0, $1) }, clock: { t })
+                                  transcribe: transcribe, clock: { t })
         spec.boostTerms = terms
         let stop = end ?? pcm.count
         while box.have < stop {
@@ -149,6 +154,19 @@ enum SpeculationContracts {
         let hitF = await sf.take(final: f, terms: [])
         report("Vor-Erkennung: leise Silbe nach dem Lauf → strenge Prüfung, Fehlschuss statt Textverlust", hitF == nil && ff.calls.count == 1, "")
 
+        // „nicht verstanden“ ist ein Ergebnis: Treffer nur auf demselben Schnitt, nach dem Weitersprechen nicht
+        let refused: SpeculativeASR.Transcribe = { _, _ in
+            var out = LocalSTT.Output(text: "Спасибо", ms: 1)
+            out.reject(.notUnderstood, "fremde Schrift (cyrillic)")
+            return out
+        }
+        let (sh, _) = await drive(a, transcribe: refused)
+        let hitH = await sh.take(final: a, terms: [])
+        let (si, _) = await drive(b, transcribe: refused)
+        let hitI = await si.take(final: b, terms: [])
+        report("Vor-Erkennung: „nicht verstanden“ ist ein Treffer, nach dem Weitersprechen nicht",
+               hitH?.output.status == .notUnderstood && hitH?.samples == sh.finalCut && hitI == nil, "")
+
         // g) Abbruch (Esc): kein Ergebnis mehr
         let fg = FakeSTT()
         let (sg, _) = await drive(a, fake: fg)
@@ -165,7 +183,7 @@ enum SpeculationContracts {
         var p = r.pipeline(local: { pcm, terms in try await calls.run(pcm, terms) })
         let clock = PhaseClock()
         // `.default`: das Kontext-Chamäleon (Chat ohne Schlusspunkt) ist eigener Test, hier zählt nur die Vor-Erkennung
-        var req = DictationRequest(mode: .default, app: nil, ctx: DictationContext(), terms: [], rawMode: true, rewrite: false,
+        var req = DictationRequest(mode: .default, app: nil, ctx: DictationContext(), terms: [], rawMode: true,
                                    boostTerms: [], sendEnter: false, recording: r.recording)
         req.clock = clock
         var spec = LocalSTT.Output(text: "Schon fertig.", ms: 70)
@@ -177,6 +195,21 @@ enum SpeculationContracts {
                "\(r.pasted) Phasen \(order)")
         let empty = await p.run(samples: [Int16](repeating: 0, count: 16_000), req, speculated: LocalSTT.Output(text: " ", ms: 0))
         report("Pipeline: leere Vor-Erkennung → normaler Einzeldurchgang", calls.calls.count == 1 && empty.kind == .pasted(.pasted), "")
+
+        // Fremde Schrift aus der Vor-Erkennung: kein zweiter Lauf auf denselben Samples
+        let before = calls.calls.count
+        var foreign = LocalSTT.Output(text: "Спасибо за внимание", ms: 5)
+        foreign.reject(.notUnderstood, "fremde Schrift (cyrillic)")
+        p.languages = LanguageSelection("de,en")
+        let blocked = await p.run(samples: [Int16](repeating: 0, count: 16_000), req, speculated: foreign)
+        report("Pipeline: Vor-Erkennung „nicht verstanden“ gilt, keine zweite Erkennung, Aufnahme bleibt",
+               calls.calls.count == before && blocked.kind == .nothingRecognized && blocked.notUnderstood && blocked.recordingKept
+               && r.pasted.count == 2, "Läufe \(calls.calls.count - before)")
+        // Passt die Schrift zur Wahl beim Loslassen (Profil, geänderte Einstellung), entscheidet der reguläre Durchgang
+        p.languages = LanguageSelection("ru")
+        let allowed = await p.run(samples: [Int16](repeating: 0, count: 16_000), req, speculated: foreign)
+        report("Pipeline: „nicht verstanden“ mit anderer Sprachwahl → normaler Einzeldurchgang",
+               calls.calls.count == before + 1 && !allowed.notUnderstood, "Läufe \(calls.calls.count - before)")
 
         // privat + WAV wird noch abgeschlossen: Löschen wartet auf das Abschließen (sonst bliebe die fertige Datei liegen)
         let r2 = PipelineContracts.Rig()

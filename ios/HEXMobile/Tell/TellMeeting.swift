@@ -44,15 +44,33 @@ nonisolated struct TellMeetingMarker: Codable, Identifiable, Equatable, Sendable
         timestamp.split(separator: ":").reduce(0) { $0 * 60 + (Double($1) ?? 0) }
     }
 
+    static let pauseLabel = "Pausiert"
+
+    /// The user's pause. Like on the Mac without a `Kind` of its own: an older Tell could not read the
+    /// recording's manifest or the saved meetings any more.
+    static func pause(at offsetSeconds: TimeInterval) -> Self {
+        Self(offsetSeconds: offsetSeconds, label: pauseLabel, kind: .interrupted)
+    }
+
+    /// Recording again, after a pause or an interruption.
+    static func resume(at offsetSeconds: TimeInterval) -> Self {
+        Self(offsetSeconds: offsetSeconds, label: "Fortgesetzt", kind: .resumed)
+    }
+
     /// Converts into `TellMeetings.TimelineMarker` so iOS shares the exact `TellMeetings` domain model.
     var timelineMarker: TimelineMarker {
         let mappedKind: TimelineMarker.Kind = switch kind {
         case .highlight: .highlight
-        case .interrupted: .gap
+        case .interrupted: label == Self.pauseLabel ? .trackStopped : .gap
         case .resumed: .trackStarted
         }
         return TimelineMarker(kind: mappedKind, t: offsetSeconds, detail: label)
     }
+}
+
+extension [TellMeetingMarker] {
+    /// Moments the user marked. Pauses and interruptions are on the timeline too, but nobody set them as markers.
+    nonisolated var highlightCount: Int { count { $0.kind == .highlight } }
 }
 
 /// A verifiable quote anchoring a meeting note back to a transcript moment.
@@ -125,7 +143,7 @@ nonisolated struct TellMeeting: Codable, Identifiable, Equatable, Sendable {
     var title: String
     var generatedTitle: String?
     var start: Date
-    /// Seconds; `nil` for an upcoming meeting.
+    /// Seconds on the timeline, pauses included; `nil` for an upcoming meeting. Shown is `recordedDuration`.
     var duration: TimeInterval?
     var attendees: [Attendee]?
     var calendarEventTitle: String?
@@ -273,6 +291,24 @@ nonisolated struct TellMeeting: Codable, Identifiable, Equatable, Sendable {
         markers.map(\.timelineMarker)
     }
 
+    /// Recorded seconds without the pauses, as on the Mac.
+    var recordedDuration: TimeInterval? {
+        duration.map { MeetingPauses(markers: timelineMarkers).recorded(until: $0) }
+    }
+
+    /// „12:03–14:10“ for the last pause before a turn, by the ID of the first turn after it.
+    var pausesBeforeTurns: [String: String] {
+        var ranges: [String: String] = [:]
+        for pause in MeetingPauses(markers: timelineMarkers).intervals {
+            guard let end = pause.end, let turn = transcript.first(where: {
+                TellMeetingMarker.seconds(fromTimestamp: $0.timestamp) >= end.rounded(.down)
+            }) else { continue }
+            let times = [pause.start, end].map { TellMeetingMarker(offsetSeconds: $0, label: "").formattedTimestamp }
+            ranges[turn.id] = times.joined(separator: "–")
+        }
+        return ranges
+    }
+
     func isUpcoming(now: Date) -> Bool {
         start > now && duration == nil
     }
@@ -320,7 +356,7 @@ nonisolated struct TellMeeting: Codable, Identifiable, Equatable, Sendable {
     }
 
     var durationText: String? {
-        guard let duration else { return nil }
+        guard let duration = recordedDuration else { return nil }
         return "\(max(1, Int((duration / 60).rounded()))) min"
     }
 }
@@ -584,14 +620,6 @@ nonisolated struct TellMeetingStore: Sendable {
     private func loadRawRemovedIDs() throws -> Set<String> {
         guard let data = try Self.readIfPresent(removedIDsURL) else { return [] }
         return Set(try JSONDecoder.tell.decode([String].self, from: data))
-    }
-
-    /// Adds `ids` to the removed meetings for good, before the meetings themselves go.
-    func recordRemovedIDs(_ ids: Set<String>) throws {
-        guard !ids.isEmpty else { return }
-        let stored = try loadRemovedIDs()
-        guard !ids.isSubset(of: stored) else { return }
-        try saveRaw(stored.union(ids).sorted(), to: removedIDsURL, protection: .completeUntilFirstUserAuthentication)
     }
 
     /// Commits locks and Mac-removed IDs together in one atomic write-ahead file, then reconciles both primary

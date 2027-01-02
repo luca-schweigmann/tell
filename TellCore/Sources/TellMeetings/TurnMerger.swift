@@ -29,6 +29,8 @@ public enum TurnMerger {
                 return ov / dur >= config.minTimeOverlap
                     && mic.t0 >= sys.t0 - config.maxLead
                     && TextTools.jaccard(mic.text, sys.text) >= config.minSimilarity
+                    && NumberGuard.hasNegation(mic.text) == NumberGuard.hasNegation(sys.text)
+                    && NumberGuard.quantities(mic.text).map(\.raw) == NumberGuard.quantities(sys.text).map(\.raw)
             }
             if let match { out[i].flags.append(.suspectedEcho(of: match.id)) }
         }

@@ -90,10 +90,10 @@ fn linux_status_advertises_platform_capabilities() {
     let c = &st["capabilities"];
     assert_eq!(c["platform"], "linux");
     assert_eq!(c["meetings"], true);
-    for key in ["clips", "mics", "autostart", "updates", "feedback", "pill"] {
+    for key in ["mics", "autostart", "updates", "feedback", "pill"] {
         assert_eq!(c[key], false, "Linux kann {key} in `tell ui` nicht");
     }
-    assert_eq!(c["sync"], true);
+    assert_eq!((&c["sync"], &c["clips"]), (&json!(true), &json!(true)));
 }
 
 /// Track C und D: ohne Erweiterung sagt jeder schreibende Weg nein, und Lesen zeigt „aus“ statt leerer Versprechen
@@ -371,7 +371,7 @@ fn shared_ui_matches_design_copy_reduced_motion_hidden_qr_and_word_correction() 
     assert_eq!(INDEX_HTML.matches("showQr(").count(), 2, "nur Definition und Klick");
     assert!(INDEX_HTML.contains("showQr(await POST(\"/api/sync/pairing\"))"));
     assert!(!INDEX_HTML.contains("sy.qrSvg") && !INDEX_HTML.contains("sy.pairingUri"));
-    assert!(INDEX_HTML.contains("body.replaceChildren(status, el(\"div\", { style: \"height:12px\" }), addCard, advCard);"));
+    assert!(INDEX_HTML.contains("body.replaceChildren(status, addCard, advCard);"));
 }
 
 #[test]
@@ -451,6 +451,35 @@ fn recover_and_insert_only_succeed_when_the_service_accepts() {
     let st = f.get("/api/status");
     assert_eq!((&st["daemon"], &st["state"], &st["engineReady"]), (&json!(true), &json!("idle"), &json!(true)));
     s.stop();
+}
+
+/// Nicht Verstandenes lässt sich löschen, aber nie, während der Dienst nachholt oder nicht sagt, ob er es tut
+#[test]
+fn a_dictation_that_was_not_understood_is_deletable_unless_the_service_is_recovering() {
+    let f = Fix::new();
+    let wav = recordings(&f.home()).join("rec-1.wav");
+    f.write("rec-1.raw.txt", "Спасибо за внимание");
+    fs::write(&wav, tell_core::wav::header(0, 16_000, 1)).unwrap();
+    assert_eq!(f.get("/api/history")["items"][0]["notUnderstood"], true);
+
+    fs::create_dir_all(f.socket().parent().unwrap()).unwrap();
+    let listener = std::os::unix::net::UnixListener::bind(f.socket()).unwrap();
+    let answers = [json!({"ok": true, "state": "idle", "recovering": 1}), json!({"ok": false, "error": {"code": "busy", "message": "Zu viele Verbindungen zu Tell"}})];
+    let service = std::thread::spawn(move || {
+        for answer in answers {
+            let (stream, _) = listener.accept().unwrap();
+            let _ = BufReader::new(&stream).read_line(&mut String::new());
+            writeln!(&stream, "{answer}").unwrap();
+        }
+    });
+    for code in [409, 503] {
+        assert_eq!(f.try_call("DELETE", "/api/history/rec-1", Value::Null).unwrap_err().0, code);
+        assert!(wav.exists());
+    }
+    service.join().unwrap();
+    // Dienst beendet: niemand wandelt um
+    f.call("DELETE", "/api/history/rec-1", Value::Null);
+    assert!(!wav.exists() && f.get("/api/history")["items"] == json!([]));
 }
 
 fn on_disk(dir: &Path, needle: &str) -> bool {

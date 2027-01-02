@@ -64,11 +64,17 @@ nonisolated struct GermanCapitals: Sendable {
     /// after an article or determiner. Nil when the list doesn't know the word and false when
     /// it knows it but no determiner stands before it, so autocorrect asks the dictionary for
     /// both as before.
-    func capitalises(_ word: String, after previous: String?) -> Bool? {
+    func capitalises(_ word: String, after previous: String?, model: TypingDecoderModel? = nil) -> Bool? {
         guard word.count >= 2, word == word.lowercased(),
               let share = percent(of: word), share >= Self.sometimesShare else { return nil }
         if share >= Self.alwaysShare { return true }
-        return previous.map { Self.determiners.contains($0) } ?? false
+        guard let previous, Self.determiners.contains(previous) else { return false }
+        guard let model, model.language == "de", let noun = model.index(of: word) else { return true }
+        guard let left = model.index(of: previous), let pair = model.bigramCost(left, noun) else { return false }
+        // The model folds case. Combine the capital share with the lift of the
+        // actual determiner pair over the word alone, never infer a noun from frequency alone.
+        let odds = Double(share) / Double(100 - share)
+        return model.unigramCost(noun) - pair + log(odds) >= 1.5
     }
 
     /// Articles, determiners, their contractions and possessives, after which German writes

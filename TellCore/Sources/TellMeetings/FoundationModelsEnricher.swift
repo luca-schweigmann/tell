@@ -33,6 +33,8 @@ public struct FoundationModelsEnricher: NoteEnricher {
     /// deutscher Text sind rund 2000 Token.
     public var chunkCharacters = 6_000
     let generate: Generate?
+    var deadline: ContinuousClock.Instant?
+    private static let slot = ChunkedPolish.ModelSlot()
     let fallback = ExtractiveEnricher()
 
     /// Apples Systemmodell, falls verfügbar, sonst `ExtractiveEnricher`
@@ -43,13 +45,41 @@ public struct FoundationModelsEnricher: NoteEnricher {
     public var name: String { generate == nil ? fallback.name : "foundation-models-v1" }
 
     public func enrich(note: MeetingNote, evidence: [TranscriptSegment], meeting: Meeting) async throws -> [EvidencedClaim] {
+        var provisional = false
+        return try await enrich(note: note, evidence: evidence, meeting: meeting, provisional: &provisional)
+    }
+
+    func enrich(note: MeetingNote, evidence: [TranscriptSegment], meeting: Meeting,
+                provisional: inout Bool) async throws -> [EvidencedClaim] {
         guard let generate, !evidence.isEmpty else { return try await fallback.enrich(note: note, evidence: evidence, meeting: meeting) }
         let drafts: [Draft]
         do {
-            drafts = try await mapReduce(note: note.text, evidence: evidence, generate: generate)
+            if let deadline {
+                let left = ContinuousClock.now.duration(to: deadline)
+                guard left > .zero, await Self.slot.take(graceMs: 0) else {
+                    provisional = true
+                    return try await fallback.enrich(note: note, evidence: evidence, meeting: meeting)
+                }
+                let ms = Double(left.components.seconds) * 1000 + Double(left.components.attoseconds) / 1e15
+                // Auch wenn das Modell Abbruch ignoriert, wartet die Ansicht nicht und startet kein zweites.
+                let result = await ChunkedPolish.withDeadline(ms: ms) {
+                    defer { Self.slot.release() }
+                    return try? await mapReduce(note: note.text, evidence: evidence, generate: generate)
+                }
+                guard let result, let generated = result else {
+                    provisional = true
+                    return try await fallback.enrich(note: note, evidence: evidence, meeting: meeting)
+                }
+                drafts = generated
+            } else {
+                drafts = try await mapReduce(note: note.text, evidence: evidence, generate: generate)
+            }
         } catch {
+            try Task.checkCancellation()
             return try await fallback.enrich(note: note, evidence: evidence, meeting: meeting)
         }
+        try Task.checkCancellation()
+        if deadline != nil, drafts.isEmpty { return try await fallback.enrich(note: note, evidence: evidence, meeting: meeting) }
         return drafts.prefix(maxPerNote).map { claim($0, evidence: evidence) }
     }
 
@@ -60,7 +90,14 @@ public struct FoundationModelsEnricher: NoteEnricher {
         var good: [Draft] = [], unbound: [Draft] = []
         for d in drafts {
             switch Self.ground(d, note: note, evidence: evidence, topical: topical) {
-            case .bound(let b): good.append(b)
+            case .bound(let b):
+                if deadline != nil {
+                    // Beim interaktiven Kürzen darf auch kein neues Verb den Sachverhalt ändern.
+                    let support = Set(TextTools.words(b.quote))
+                    let words = TextTools.contentWords(Self.stripLabel(b.text))
+                    guard words.allSatisfy(support.contains) else { continue }
+                }
+                if !good.contains(b) { good.append(b) }
             // falsches Zitat: weiter bis `NumberGuard`, das es unter „unsicher“ einträgt; hinter den guten, damit es keinen Platz nimmt
             case .unbound: unbound.append(d)
             case .dropped: break
@@ -101,8 +138,6 @@ public struct FoundationModelsEnricher: NoteEnricher {
     // MARK: Bindung an den echten Text
 
     static let labels = ["beschluss:", "offen:", "todo:", "to-do:"]
-    /// Verneinungen, die der Zahlenwächter nicht kennt, die aber den Sinn drehen („kaum noch gepflegt“)
-    static let softNegations: Set<String> = ["kaum"]
     static let nounStop: Set<String> = ["beim", "eine", "einen", "einem", "einer", "alle", "alles", "auch", "noch", "nach", "dies", "diese",
                                         "dieser", "dieses", "dann", "wird", "sind", "gibt", "bleibt", "heute", "aktuell", "damit", "dabei"]
 
@@ -110,10 +145,6 @@ public struct FoundationModelsEnricher: NoteEnricher {
         var t = text.trimmingCharacters(in: .whitespaces)
         while let l = labels.first(where: { t.lowercased().hasPrefix($0) }) { t = String(t.dropFirst(l.count)).trimmingCharacters(in: .whitespaces) }
         return t
-    }
-
-    static func hasNegation(_ s: String) -> Bool {
-        NumberGuard.hasNegation(s) || TextTools.words(s).contains(where: softNegations.contains)
     }
 
     /// Wortstamm-Gleichheit für Nomen: gleicher Anfang (mindestens 5 Zeichen, bei kurzen Wörtern das ganze Wort) oder Kompositum
@@ -156,37 +187,38 @@ public struct FoundationModelsEnricher: NoteEnricher {
 
     enum Grounding { case bound(Draft), unbound, dropped }
 
-    /// `.unbound`: das Zitat steht nirgends im Belegfenster. `.dropped`: Zitat ist eine Frage, die Aussage erfindet oder
-    /// verliert eine Verneinung oder nennt Nomen ohne Beleg in Zitat, Notiz oder Sprechername oder (nur bei langen Fenstern) kein Wort mit der Notiz gemein hat. Die Art bleibt nur mit
-    /// Anzeichen im Zitat („Beschluss“ braucht einen Beschlusshinweis, sonst ist es ein Fakt).
+    /// Ohne Beleg bleibt der Vorschlag unsicher. Bei Verneinungen und Kontrasten zählt der ganze Satz als Fakt.
     static func ground(_ draft: Draft, note: String, evidence: [TranscriptSegment], topical: Bool = false) -> Grounding {
         guard let hit = locate(draft, in: evidence) else { return .unbound }
         var d = draft
         d.segmentId = hit.segment.id
         d.quote = hit.quote
-        let spoken = TextTools.normalizedSpaces(hit.segment.text)
-        let question = d.quote.hasSuffix("?") || spoken.range(of: d.quote, options: .caseInsensitive).map { spoken[$0.upperBound...].first == "?" } == true
-        guard !question else { return .dropped }
-        if d.kind == .decision, !HybridSynthesizer.isDecision(d.quote) { d.kind = .fact }
-        if d.kind == .todo, !HybridSynthesizer.isCommitment(d.quote) { d.kind = .fact }
-        // das Modell setzt „Beschluss:“ auch vor Fakten; das Etikett gehört nur an echte Beschlüsse
-        let bare = stripLabel(d.text)
-        let text = d.kind == .decision ? "\(NoteStyle.decisionPrefix) \(bare)" : bare
-        // eine Aussage ohne Zahl und unter drei Wörtern („Ziel erreicht.“) sagt nichts, was die Notiz nicht schon sagt
-        guard NoteStyle.wordCount(bare) >= 3 || !NumberGuard.quantities(bare).isEmpty else { return .dropped }
-        // Über ein langes Fenster (Map-Reduce) greift das Modell sonst irgendeinen Satz auf: die Aussage muss zur Notiz passen.
-        // Im verankerten Fenster (höchstens 3 Segmente mit Wortüberlapp) hat das schon der Anker geleistet („Budget“ ~ „50 Euro“).
-        let noteWords = topical ? TextTools.contentWords(note) : []
+        // Das Modell kann Fragezeichen, Bedingungen oder die Verneinung aus dem Zitat abschneiden.
+        guard let sentence = TextTools.sentences(hit.segment.text).first(where: {
+            TextTools.normalizedSpaces($0).range(of: d.quote, options: .caseInsensitive) != nil
+        }), let statement = TranscriptStatement(sentence) else { return .dropped }
+        let verbatim = TranscriptStatement.needsOriginal(sentence)
+        let bare = verbatim ? sentence : stripLabel(d.text)
+        // Bei mehreren Belegen muss der übernommene Satz selbst zur Notiz passen.
+        let noteWords = topical || (verbatim && evidence.count > 1) ? TextTools.contentWords(note) : []
         let claimWords = TextTools.contentWords(bare + " " + d.quote)
         if !noteWords.isEmpty, !noteWords.contains(where: { n in claimWords.contains { $0 == n || (min($0.count, n.count) >= 4 && TextTools.commonPrefix($0, n) >= 4) } }) {
             return .dropped
         }
-        let claimNeg = hasNegation(bare), quoteNeg = hasNegation(d.quote)
-        if claimNeg && !quoteNeg { return .dropped }
-        if quoteNeg && !claimNeg && NumberGuard.quantities(bare).isEmpty { return .dropped }
+        if verbatim {
+            return .bound(Draft(text: sentence, kind: .fact, segmentId: hit.segment.id, quote: sentence))
+        }
+        if d.kind == .decision, !HybridSynthesizer.isDecision(d.quote) { d.kind = .fact }
+        if d.kind == .todo, !HybridSynthesizer.isCommitment(d.quote) { d.kind = .fact }
+        guard NoteStyle.wordCount(bare) >= 3 || !NumberGuard.quantities(bare).isEmpty else { return .dropped }
+        let spokenWords = TextTools.words(sentence)
+        let intent: Set<String> = ["wollen", "will", "möchten", "möchte", "soll", "sollen", "sollte", "geplant", "planen"]
+        if !intent.isDisjoint(with: spokenWords), intent.isDisjoint(with: TextTools.words(bare)),
+           statement.kind != .decision { return .dropped }
+        guard !NumberGuard.hasNegation(bare) else { return .dropped }
         let support = Set(TextTools.words([d.quote, note, hit.segment.attribution.label].joined(separator: " ")))
         for n in nouns(bare) where !support.contains(where: { sameNoun($0, n.lowercased()) }) { return .dropped }
-        d.text = text
+        d.text = d.kind == .decision ? "\(NoteStyle.decisionPrefix) \(bare)" : bare
         return .bound(d)
     }
 

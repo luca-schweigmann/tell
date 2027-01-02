@@ -15,12 +15,19 @@ enum WordsSegment: String, CaseIterable, Identifiable {
 /// Ein Wort im Wörterbuch: Schreibweise plus alles, was Tell dafür gehört hat (Korrekturen).
 /// Ein Begriff, der Ziel einer Korrektur ist, erscheint genau einmal (keine Dopplung, keine Chips).
 struct WordEntry: Identifiable, Equatable {
-    var term: String
+    let term: String
     /// Korrekturen auf diesen Begriff (gehört → Schreibweise, Schreibweise wie im Glossar)
     var heard: [LocalGlossaryData.Alias]
     /// steht als Begriff im Glossar (sonst nur als Korrektur-Ziel)
-    var isTerm: Bool
-    var id: String { WordList.key(term) }
+    let isTerm: Bool
+    let id: String
+
+    init(term: String, heard: [LocalGlossaryData.Alias], isTerm: Bool) {
+        self.term = term
+        self.heard = heard
+        self.isTerm = isTerm
+        id = WordList.key(term)
+    }
 
     /// Unterzeile, z. B. `gehört als: graph ql` (nil ohne Korrektur)
     var heardLine: String? { heard.isEmpty ? nil : "gehört als: " + heard.map(\.heard).joined(separator: ", ") }
@@ -34,18 +41,16 @@ enum WordList {
     static func entries(_ g: LocalGlossaryData) -> [WordEntry] {
         var byKey: [String: WordEntry] = [:]
         var order: [String] = []
-        func entry(_ term: String) -> String {
-            let k = key(term)
-            if byKey[k] == nil { byKey[k] = WordEntry(term: term, heard: [], isTerm: false); order.append(k) }
-            return k
+        for term in g.terms {
+            let entry = WordEntry(term: term, heard: [], isTerm: true)
+            guard !entry.id.isEmpty else { continue }
+            if byKey.updateValue(entry, forKey: entry.id) == nil { order.append(entry.id) }
         }
-        for t in g.terms where !key(t).isEmpty {
-            let k = entry(t)
-            byKey[k]?.isTerm = true
-            byKey[k]?.term = t   // Schreibweise des Glossars gewinnt
-        }
-        for a in g.aliasList where !key(a.fixed).isEmpty {
-            byKey[entry(a.fixed)]?.heard.append(a)
+        for alias in g.aliasList {
+            let entry = WordEntry(term: alias.fixed, heard: [], isTerm: false)
+            guard !entry.id.isEmpty else { continue }
+            if byKey[entry.id] == nil { order.append(entry.id) }
+            byKey[entry.id, default: entry].heard.append(alias)
         }
         return order.compactMap { byKey[$0] }
             .sorted { $0.term.localizedCaseInsensitiveCompare($1.term) == .orderedAscending }
@@ -67,7 +72,7 @@ struct WordsPane: View {
     @FocusState private var firstField: Bool
 
     private var glossary: LocalGlossaryData { state.localGlossary }
-    private var entries: [WordEntry] { WordList.entries(glossary) }
+    private var entries: [WordEntry] { state.wordEntries }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -295,7 +300,7 @@ struct WordsPane: View {
     }
 
     /// Eine Zeile Vorschau (Zeilenumbrüche als Leerzeichen)
-    static func preview(_ text: String) -> String {
+    nonisolated static func preview(_ text: String) -> String {
         text.replacingOccurrences(of: #"\s*\n\s*"#, with: " ", options: .regularExpression)
     }
 

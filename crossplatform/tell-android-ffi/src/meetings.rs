@@ -160,6 +160,12 @@ pub(super) struct Meeting {
     pub markers: Vec<Marker>,
     pub consent: Option<Consent>,
     pub decoded_samples: u64,
+    /// Where the recording was paused, in samples. No segment runs across one.
+    #[serde(default)]
+    pub cuts: Vec<u64>,
+    /// Non-quiet sections that yielded no text yet, in `[start, end)` samples.
+    #[serde(default)]
+    pub gaps: Vec<(u64, u64)>,
     pub partial_text: Option<String>,
     pub imported_meta: Option<String>,
 }
@@ -570,6 +576,8 @@ impl Store {
             markers: vec![],
             consent: Some(consent),
             decoded_samples: 0,
+            cuts: vec![],
+            gaps: vec![],
             partial_text: None,
             imported_meta: None,
         };
@@ -598,6 +606,11 @@ impl Store {
         let samples = samples(&file)?;
         if meeting.decoded_samples > samples
             || samples < (meeting.duration_sec * RATE as f64).round() as u64
+            || meeting
+                .gaps
+                .iter()
+                .any(|&(s, e)| s >= e || e > meeting.decoded_samples)
+            || meeting.gaps.windows(2).any(|w| w[0].1 > w[1].0)
         {
             return Err("storage");
         }
@@ -619,6 +632,8 @@ impl Store {
         m.title.clear();
         m.segments.clear();
         m.markers.clear();
+        m.cuts.clear();
+        m.gaps.clear();
         m.partial_text = None;
         m.imported_meta = None;
         self.save(&m)?;
@@ -668,6 +683,37 @@ fn quiet(samples: &[f32]) -> bool {
         let power = frame.iter().map(|s| s * s).sum::<f32>() / frame.len() as f32;
         power.sqrt() < 0.004
     })
+}
+
+fn format_clock(samples: u64) -> String {
+    let total = samples / RATE;
+    format!("{:02}:{:02}", total / 60, total % 60)
+}
+
+fn gap_summary(gaps: &[(u64, u64)]) -> String {
+    let spans: Vec<_> = gaps
+        .iter()
+        .map(|&(s, e)| format!("{}–{}", format_clock(s), format_clock(e)))
+        .collect();
+    if spans.len() == 1 {
+        format!("Abschnitt ohne Text: {}", spans[0])
+    } else {
+        format!("Abschnitte ohne Text: {}", spans.join(", "))
+    }
+}
+
+fn insert_segment(segments: &mut Vec<Segment>, start: u64, end: u64, text: String) {
+    segments.push(Segment {
+        index: segments.len(),
+        start: seconds(start),
+        end: seconds(end),
+        speaker: Some("room".into()),
+        text,
+    });
+    segments.sort_by(|a, b| a.start.total_cmp(&b.start));
+    for (index, segment) in segments.iter_mut().enumerate() {
+        segment.index = index;
+    }
 }
 
 /// Releases `flock` explicitly on drop so a concurrently forked child process
@@ -750,63 +796,109 @@ impl Session {
         Ok(())
     }
 
+    fn read_pcm(&mut self, start: u64, count: u64) -> Result<Vec<i16>> {
+        let mut bytes = vec![0; count as usize * 2];
+        self.file
+            .seek(SeekFrom::Start(start * 2))
+            .map_err(|_| "storage")?;
+        self.file.read_exact(&mut bytes).map_err(|_| "storage")?;
+        Ok(bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(i16::from_le_bytes)
+            .collect())
+    }
+
     pub fn transcribe(&mut self, engine: &dyn AsrEngine) -> Result<Value> {
-        let m = &mut self.meeting;
-        while m.decoded_samples < self.samples {
-            let start = m.decoded_samples;
-            let left = self.samples - start;
-            // Keep the last part long enough for Parakeet, even at a chunk boundary.
-            let count = if left > CHUNK {
-                CHUNK.min(left - MIN_DECODE_SAMPLES as u64)
+        let mut i = 0;
+        while i < self.meeting.gaps.len() {
+            let (start, end) = self.meeting.gaps[i];
+            let pcm = self.read_pcm(start, end - start)?;
+            if pcm.iter().any(|&s| s != 0) {
+                let samples = wav::to_f32(&pcm);
+                match transcribe_long(engine, &samples, RATE as u32) {
+                    Ok(text) if !text.trim().is_empty() => {
+                        insert_segment(&mut self.meeting.segments, start, end, text);
+                        self.meeting.gaps.remove(i);
+                    }
+                    Ok(_) if quiet(&samples) => {
+                        self.meeting.gaps.remove(i);
+                    }
+                    Ok(_) => i += 1,
+                    Err(error) => {
+                        if let Some(text) = error.partial_text().filter(|s| !s.trim().is_empty()) {
+                            self.meeting.partial_text = Some(text.into());
+                            self.store.save(&self.meeting)?;
+                        }
+                        return Err("asr");
+                    }
+                }
             } else {
-                left
-            };
-            let mut bytes = vec![0; count as usize * 2];
-            self.file
-                .seek(SeekFrom::Start(start * 2))
-                .map_err(|_| "storage")?;
-            self.file.read_exact(&mut bytes).map_err(|_| "storage")?;
-            let mut pcm: Vec<_> = bytes
-                .as_chunks::<2>()
-                .0
+                self.meeting.gaps.remove(i);
+            }
+            self.meeting.partial_text =
+                (!self.meeting.gaps.is_empty()).then(|| gap_summary(&self.meeting.gaps));
+            self.store.save(&self.meeting)?;
+        }
+
+        let min = MIN_DECODE_SAMPLES as u64;
+        while self.meeting.decoded_samples < self.samples {
+            let start = self.meeting.decoded_samples;
+            let next_pause = self
+                .meeting
+                .cuts
                 .iter()
                 .copied()
-                .map(i16::from_le_bytes)
-                .collect();
-            if left > CHUNK {
+                .find(|&at| at >= start + min && at + min <= self.samples);
+            let target_end = next_pause.unwrap_or(self.samples);
+            let section_left = target_end - start;
+            // Keep the last part before a pause or end long enough for Parakeet.
+            let (count, on_pause) = if section_left > CHUNK {
+                (CHUNK.min(section_left - min), false)
+            } else {
+                (section_left, next_pause.is_some())
+            };
+            let mut pcm = self.read_pcm(start, count)?;
+            if section_left > CHUNK && !on_pause {
                 pcm.truncate(cut(&pcm));
             }
             let count = pcm.len() as u64;
             if pcm.iter().any(|&s| s != 0) {
                 let samples = wav::to_f32(&pcm);
                 match transcribe_long(engine, &samples, RATE as u32) {
-                    Ok(text) if !text.trim().is_empty() => m.segments.push(Segment {
-                        index: m.segments.len(),
-                        start: seconds(start),
-                        end: seconds(start + count),
-                        speaker: Some("room".into()),
-                        text,
-                    }),
+                    Ok(text) if !text.trim().is_empty() => {
+                        insert_segment(&mut self.meeting.segments, start, start + count, text);
+                    }
                     Ok(_) if quiet(&samples) => {}
-                    Ok(_) => return Err("empty"),
+                    Ok(_) => self.meeting.gaps.push((start, start + count)),
                     Err(error) => {
                         if let Some(text) = error.partial_text().filter(|s| !s.trim().is_empty()) {
-                            m.partial_text = Some(text.into());
-                            self.store.save(m)?;
+                            self.meeting.partial_text = Some(text.into());
+                            self.store.save(&self.meeting)?;
                         }
                         return Err("asr");
                     }
                 };
             }
-            m.decoded_samples += count;
-            m.partial_text = None;
-            self.store.save(m)?;
+            self.meeting.decoded_samples += count;
+            self.meeting.partial_text = None;
+            self.store.save(&self.meeting)?;
         }
-        if m.segments.is_empty() {
-            m.decoded_samples = 0;
-            self.store.save(m)?;
+        if self.meeting.segments.is_empty() {
+            self.meeting.decoded_samples = 0;
+            self.meeting.gaps.clear();
+            self.meeting.partial_text = None;
+            self.store.save(&self.meeting)?;
             return Err("empty");
         }
+        if !self.meeting.gaps.is_empty() {
+            self.meeting.partial_text = Some(gap_summary(&self.meeting.gaps));
+            self.set_status(Status::Stopped)?;
+            return Ok(self.meeting.detail());
+        }
+        self.meeting.partial_text = None;
         self.set_status(Status::Complete)?;
         Ok(self.meeting.detail())
     }
@@ -878,7 +970,19 @@ impl Tell {
                 };
                 match &mut self.active {
                     Some(Capture::Meeting(session)) if session.id() == id => {
-                        session.set_status(status)?;
+                        let end = session.samples;
+                        let pushed = status == Status::Paused
+                            && end > 0
+                            && session.meeting.cuts.last() != Some(&end);
+                        if pushed {
+                            session.meeting.cuts.push(end);
+                        }
+                        if let Err(e) = session.set_status(status) {
+                            if pushed {
+                                session.meeting.cuts.pop();
+                            }
+                            return Err(e);
+                        }
                         let response = session.meeting.detail();
                         self.active = None;
                         Ok(response)

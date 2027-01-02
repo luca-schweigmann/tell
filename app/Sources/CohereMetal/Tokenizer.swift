@@ -1,4 +1,5 @@
 import Foundation
+import TellCore
 
 /// Token ids to text, as the model's tokenizer decodes them: special tokens dropped, "▁" to a space, byte-fallback
 /// pieces (<0xNN>) joined into UTF-8, the leading space stripped, then trimmed (as the processor does).
@@ -28,6 +29,16 @@ final class Detokenizer {
         }
         pieces = bytes
         isByte = flags
+    }
+
+    /// One byte per token id below `count`, 1 for a token the decoder must not write: its text holds a script outside
+    /// `allowed` (names as in `LanguageSelection.scripts`, whose rule this is; Latin is always allowed). Special tokens
+    /// and byte-fallback pieces stay open, so decoding can always end and any character can still be spelled.
+    func blockedTokens(allowed: [String], count: Int) -> [UInt8] {
+        (0..<count).map { id in
+            guard id < pieces.count, !special.contains(id), !isByte[id] else { return 0 }
+            return LanguageSelection.foreignScript(in: String(decoding: pieces[id], as: UTF8.self), allowed: allowed) == nil ? 0 : 1
+        }
     }
 
     func decode(_ ids: [Int]) -> String {

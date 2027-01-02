@@ -1,5 +1,6 @@
 //! Explicit projection of the desktop meeting journal for both Rust transports.
-use crate::meeting::{self, Lifecycle, Phase};
+use crate::history::{Areas, Level};
+use crate::meeting::{self, Lifecycle, PauseMark, Pauses, Phase};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -17,10 +18,20 @@ impl RpcError {
     }
 }
 
+/// Freigaben aus `mcp-access.json`, gelesen wie im Fenster (`McpAccess` in tell-desktop): Ein fehlendes Feld gibt nichts frei,
+/// ein kaputtes schließt alles.
 #[derive(Deserialize)]
 struct Grants {
-    #[serde(rename = "sharedMeetings", alias = "shared_meetings")]
+    #[serde(default, rename = "sharedMeetings", alias = "shared_meetings")]
     meetings: Vec<String>,
+    /// Nur geprüft: Clips gibt dieser Weg nie heraus
+    #[serde(default, rename = "sharedClips", alias = "shared_clips")]
+    _clips: Vec<String>,
+    /// Dürfen Agenten mit `write:meetings` Meetings importieren?
+    #[serde(default, rename = "meetingImport", alias = "meeting_import")]
+    import: bool,
+    #[serde(default)]
+    areas: Areas,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -41,6 +52,9 @@ pub struct AgentNote {
     #[serde(default)]
     pub segment_refs: Vec<String>,
     pub updated_at: String,
+    /// Token, dem die Notiz gehört. Steht nur im Journal, nie in einer Antwort an Agenten.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_token: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -68,6 +82,7 @@ struct Record {
     started: f64,
     #[serde(default)]
     duration_sec: f64,
+    stopped_sec: Option<f64>,
     #[serde(default)]
     finished: bool,
     lifecycle: Option<Lifecycle>,
@@ -77,6 +92,37 @@ struct Record {
     markers: Vec<Marker>,
     #[serde(default)]
     notes: Vec<Note>,
+    #[serde(default)]
+    synthesis: Value,
+}
+
+impl Record {
+    /// Nennt irgendein Text, den Agents hier lesen könnten, ein geschütztes Wort? Das Transkript zählt am Stück, weil ein
+    /// Label über zwei Absätze laufen kann.
+    fn mentions(&self, label: impl Fn(&str) -> bool) -> bool {
+        let m = &self.metadata;
+        let transcript = self.segments.iter().map(|s| s.text.as_str()).collect::<Vec<_>>().join(" ");
+        std::iter::once(self.title.as_str())
+            .chain([transcript.as_str()])
+            .chain(self.notes.iter().map(|n| n.text.as_str()))
+            .chain(self.markers.iter().map(|k| k.text.as_str()))
+            .chain(self.segments.iter().filter_map(|s| s.wire_speaker.as_deref()))
+            .chain(m.calendar_event_title.as_deref())
+            .chain(m.folders.iter().chain(&m.tags).map(String::as_str))
+            .chain(m.attendees.iter().flat_map(|a| [Some(a.name.as_str()), a.email.as_deref(), a.company.as_deref(), a.role.as_deref()]).flatten())
+            .chain(m.agent_notes.iter().flat_map(|n| [n.title.as_str(), n.markdown.as_str()]))
+            .any(&label)
+            || any_text(&self.synthesis, &label)
+    }
+}
+
+fn any_text(value: &Value, test: &impl Fn(&str) -> bool) -> bool {
+    match value {
+        Value::String(s) => test(s),
+        Value::Array(items) => items.iter().any(|v| any_text(v, test)),
+        Value::Object(fields) => fields.values().any(|v| any_text(v, test)),
+        _ => false,
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -86,11 +132,17 @@ struct Segment {
     end_sec: Option<f64>,
     speaker: String,
     text: String,
+    /// Name aus der Quelle eines Imports; das Journal selbst kennt nur `Du` und `Gegenüber`
+    #[serde(default, skip_serializing)]
+    wire_speaker: Option<String>,
 }
 #[derive(Deserialize, Serialize)]
 struct Marker {
     ts_sec: f64,
     text: String,
+    /// Pause oder Fortsetzung, gesetzt nur von der Aufnahme selbst
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    kind: Option<PauseMark>,
 }
 #[derive(Deserialize, Serialize)]
 struct Note {
@@ -98,6 +150,9 @@ struct Note {
     text: String,
     anchor_sec: f64,
 }
+
+/// Sprecher eines importierten Segments ohne Namen
+pub const UNKNOWN_SPEAKER: &str = "Unbekannt";
 
 fn header(m: &Record) -> Value {
     json!({"id":m.id,"title":m.title,"source":m.metadata.source,"privacy":m.privacy,"folders":m.metadata.folders,"tags":m.metadata.tags,"started":m.started,"duration_sec":m.duration_sec,
@@ -118,28 +173,88 @@ impl<'a> Connections<'a> {
         self.shared().into_iter().map(|m| m.id).collect()
     }
 
-    fn shared(&self) -> Vec<Record> {
-        let grants = fs::read(self.home.join("mcp-access.json"))
+    fn grants(&self) -> Option<Grants> {
+        crate::history::Access::read(self.home)?;
+        fs::read(self.home.join("mcp-access.json"))
             .ok()
             .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
             .filter(Value::is_object)
-            .and_then(|v| serde_json::from_value::<Grants>(v).ok());
-        let Some(grants) = grants else { return vec![] };
+            .and_then(|v| serde_json::from_value::<Grants>(v).ok())
+    }
+
+    /// Steht die ID in den Freigaben, auch wenn das Meeting fehlt?
+    fn granted(&self, id: &str) -> bool {
+        self.grants().is_some_and(|g| g.meetings.iter().any(|m| m == id))
+    }
+
+    /// IDs, die der Mensch freigegeben hat: einzeln, oder alle, wenn der Bereich „Meetings“ an ist.
+    fn candidates(&self, grants: &Grants) -> Vec<String> {
+        match grants.areas.meetings {
+            Level::Off => vec![],
+            Level::Selected => grants.meetings.clone(),
+            Level::On => fs::read_dir(self.home.join("data/meetings"))
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(|e| e.file_name().to_str()?.strip_suffix(".json").map(str::to_owned))
+                .filter(|id| !grants.areas.excluded_meetings.contains(id))
+                .collect(),
+        }
+    }
+
+    /// Nennt dieses Meeting ein geschütztes Wort und bleibt deshalb trotz Freigabe unsichtbar? Unlesbar zählt als ja.
+    pub fn is_protected(&self, id: &str) -> bool {
+        let Some(access) = crate::history::Access::read(self.home) else { return true };
+        self.record(id).is_none_or(|m| m.mentions(access.label_filter()))
+    }
+
+    fn record(&self, id: &str) -> Option<Record> {
+        self.journal(id).map(|(m, _)| m)
+    }
+
+    /// Ein Meeting und die Bytes, aus denen es gelesen ist
+    fn journal(&self, id: &str) -> Option<(Record, Vec<u8>)> {
+        if !meeting::valid_id(id) {
+            return None;
+        }
+        let bytes = fs::read(self.meeting_path(id)).ok()?;
+        if bytes.iter().find(|c| !c.is_ascii_whitespace()) != Some(&b'{') {
+            return None;
+        }
+        let m = serde_json::from_slice::<Record>(&bytes).ok().filter(|m| m.id == id)?;
+        Some((m, bytes))
+    }
+
+    /// Ist genau dieses Meeting lesbar? Liest nur seine Datei.
+    pub fn is_shared(&self, id: &str) -> bool {
+        !self.shared_only(Some(id), |_, _| Some(())).is_empty()
+    }
+
+    fn shared(&self) -> Vec<Record> {
+        self.shared_only(None, |m, _| Some(m))
+    }
+
+    /// Lesbare Meetings in der Form des Aufrufers, aus genau den Bytes, die geprüft sind. Wer stattdessen über die ID noch einmal
+    /// von der Platte liest, gibt womöglich einen ungeprüften Stand heraus.
+    pub fn shared_as<T: serde::de::DeserializeOwned>(&self) -> Vec<T> {
+        self.shared_only(None, |_, bytes| serde_json::from_slice(bytes).ok())
+    }
+
+    /// Die eine Prüfstelle für jeden Leseweg (`/v1`, `/mcp`, stdio, Webhooks): Freigabe, Datenschutzprofil, geschützte Wörter.
+    fn shared_only<T>(&self, only: Option<&str>, project: impl Fn(Record, &[u8]) -> Option<T>) -> Vec<T> {
+        let (Some(grants), Some(access)) = (self.grants(), crate::history::Access::read(self.home)) else { return vec![] };
+        let label = access.label_filter();
         let mut seen = HashSet::new();
-        let mut records: Vec<Record> = grants
-            .meetings
+        let all = grants.areas.meetings == Level::On;
+        let mut records: Vec<(f64, T)> = self
+            .candidates(&grants)
             .iter()
-            .filter(|id| seen.insert(id.as_str()))
+            .filter(|id| only.is_none_or(|o| o == id.as_str()) && seen.insert(id.as_str()))
             .filter_map(|id| {
-                if !meeting::valid_id(id) {
+                let (mut m, bytes) = self.journal(id)?;
+                if !meeting::exportable(&m.privacy, m.sync_profile.as_deref()) || m.mentions(&label) {
                     return None;
                 }
-                let bytes =
-                    fs::read(self.home.join("data/meetings").join(format!("{id}.json"))).ok()?;
-                if bytes.iter().find(|c| !c.is_ascii_whitespace()) != Some(&b'{') {
-                    return None;
-                }
-                let mut m: Record = serde_json::from_slice(&bytes).ok()?;
                 if m.metadata.source.is_none() {
                     let source = if m.metadata.external_source_id.is_some() {
                         "import"
@@ -148,17 +263,22 @@ impl<'a> Connections<'a> {
                     };
                     m.metadata.source = Some(source.into());
                 }
-                for (index, segment) in m.segments.iter_mut().enumerate() {
-                    segment
-                        .segment_id
-                        .get_or_insert_with(|| format!("s{:03}", index + 1));
+                let imported = m.metadata.external_source_id.is_some();
+                // Ein Import wird auch bei offenem Bereich erst durch seine eigene Freigabe lesbar
+                if all && imported && !grants.meetings.contains(id) {
+                    return None;
                 }
-                (m.id == *id && meeting::exportable(&m.privacy, m.sync_profile.as_deref()))
-                    .then_some(m)
+                default_segment_ids(&mut m.segments);
+                if imported {
+                    for segment in &mut m.segments {
+                        segment.speaker = segment.wire_speaker.take().unwrap_or_else(|| UNKNOWN_SPEAKER.into());
+                    }
+                }
+                Some((m.started, project(m, &bytes)?))
             })
             .collect();
-        records.sort_by(|a, b| b.started.total_cmp(&a.started));
-        records
+        records.sort_by(|a, b| b.0.total_cmp(&a.0));
+        records.into_iter().map(|(_, m)| m).collect()
     }
 
     fn add_marker(&self, id: &str, marker: Marker) -> RpcResult {
@@ -179,7 +299,10 @@ impl<'a> Connections<'a> {
         if !m.finished {
             return Err(RpcError(409, "Meeting läuft noch.".into()));
         }
-        if marker.ts_sec > m.duration_sec {
+        // Die Dauer zählt ohne Pausen, der Marker steht auf der Zeitachse mit ihnen.
+        let pauses = Pauses::new(m.markers.iter().filter_map(|k| Some((k.ts_sec, k.kind?))));
+        let anchors = m.notes.iter().map(|n| n.anchor_sec).chain(m.markers.iter().map(|k| k.ts_sec));
+        if marker.ts_sec > pauses.end(m.duration_sec, m.stopped_sec, anchors) {
             return Err(RpcError::bad("Zeit liegt nach dem Meetingende."));
         }
         let path = dir.join(format!("{id}.json"));
@@ -684,6 +807,8 @@ pub fn required_scope(method: &str, target: &str) -> Option<Scope> {
         ("GET", "/v1/vocabulary" | "/v1/snippets") => Scope::ReadVocabulary,
         ("POST", "/v1/vocabulary") => Scope::WriteVocabulary,
         ("GET", p) if p == "/v1/clips" || p.starts_with("/v1/clips/") => Scope::ReadClips,
+        ("POST", "/v1/meetings/import") => Scope::WriteMeetings,
+        ("PATCH", p) if p.starts_with("/v1/meetings/") => Scope::WriteMeetings,
         ("POST", p) if p.starts_with("/v1/meetings/") && p.ends_with("/markers") => Scope::WriteMarkers,
         ("POST", p) if p.starts_with("/v1/meetings/") && p.ends_with("/notes") => Scope::WriteMeetings,
         _ => Scope::ReadMeetings,
@@ -751,10 +876,22 @@ fn missing() -> RpcError {
 }
 
 impl Connections<'_> {
-    /// REST mit angemeldetem Token: Agent-Notizen schreiben (`POST /v1/meetings/{id}/notes`, Scope `write:meetings`, den
-    /// der Aufrufer vorher prüft), alles andere wie [`Connections::api`].
+    /// REST mit angemeldetem Token: Meeting ändern (`PATCH /v1/meetings/{id}`), importieren (`POST /v1/meetings/import`) und
+    /// Agent-Notizen schreiben (`POST /v1/meetings/{id}/notes`), alle mit `write:meetings`; alles andere wie
+    /// [`Connections::api`].
     pub fn api_with(&self, who: &Identity, method: &str, target: &str, body: &Value) -> RpcResult {
         let path = target.split_once('?').map_or(target, |(p, _)| p);
+        if (method, path) == ("POST", "/v1/meetings/import") {
+            return self.write_meeting(MeetingWrite::Import, who, body);
+        }
+        if let Some(id) = path.strip_prefix("/v1/meetings/").filter(|id| method == "PATCH" && !id.contains('/')) {
+            // Die ID kommt nur aus dem Pfad
+            let mut args = body.as_object().cloned().ok_or_else(|| RpcError::bad("Objekt erwartet."))?;
+            if args.insert("id".into(), json!(id)).is_some() {
+                return Err(RpcError::bad("Unerwartete ID"));
+            }
+            return self.write_meeting(MeetingWrite::Update, who, &Value::Object(args));
+        }
         if method == "POST" {
             if let Some(id) = path.strip_prefix("/v1/meetings/").and_then(|t| t.strip_suffix("/notes")) {
                 return self.add_agent_note(id, who, body);
@@ -766,6 +903,9 @@ impl Connections<'_> {
     /// Agent-Notiz in einem freigegebenen, fertigen Meeting anlegen oder ersetzen. Nur das Token, das sie angelegt hat,
     /// darf sie ersetzen (403); ein an eine Agent-Kennung gebundenes Token schreibt nur unter dieser Kennung.
     pub fn add_agent_note(&self, id: &str, who: &Identity, body: &Value) -> RpcResult {
+        if !who.allows(Scope::WriteMeetings) {
+            return Err(RpcError(403, "Diesem Token fehlt write:meetings.".into()));
+        }
         let obj = body.as_object().ok_or_else(|| RpcError::bad("Objekt erwartet."))?;
         if let Some(k) = obj.keys().find(|k| !["agent_id", "template_id", "title", "markdown"].contains(&k.as_str())) {
             return Err(RpcError::bad(&format!("Unbekanntes Feld: {k}")));
@@ -778,44 +918,30 @@ impl Connections<'_> {
             }
         };
         let markdown = text("markdown", 16 * 1024)?.ok_or_else(|| RpcError::bad("markdown fehlt"))?;
-        let title = text("title", 200)?.unwrap_or_else(|| "Agent-Notiz".into());
+        let title = text("title", 200)?;
         let template = text("template_id", 128)?;
-        let agent = match (who.agent_id.as_deref(), text("agent_id", 128)?) {
-            (Some(bound), Some(asked)) if bound != asked => return Err(RpcError(403, "Token ist an eine andere Agent-Kennung gebunden.".into())),
-            (Some(bound), _) => bound.to_string(),
-            (None, Some(asked)) => asked,
-            (None, None) => "agent".into(),
-        };
-        let note_id = format!("{agent}:{}", template.as_deref().unwrap_or("note"));
-        let dir = self.home.join("data/meetings");
-        let conflict = |_| RpcError(409, "Notiz konnte nicht gespeichert werden.".into());
-        let lock = fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join(".write.lock")).map_err(conflict)?;
-        lock.lock().map_err(conflict)?;
-        let m = self.shared().into_iter().find(|m| m.id == id).ok_or_else(missing)?;
-        if !m.finished {
-            return Err(RpcError(409, "Meeting läuft noch.".into()));
-        }
-        let path = dir.join(format!("{id}.json"));
-        let mut record: Value = serde_json::from_slice(&fs::read(&path).map_err(conflict)?).map_err(|_| missing())?;
-        let notes = record
-            .as_object_mut()
-            .ok_or_else(missing)?
-            .entry("agent_notes")
-            .or_insert_with(|| json!([]))
-            .as_array_mut()
-            .ok_or_else(missing)?;
-        let entry = json!({"id":note_id,"agent_id":agent,"template_id":template,"title":title,"markdown":markdown,
-            "segment_refs":[],"updated_at":chrono_now(),"owner_token":who.token_id});
-        let full = notes.len() >= 32;
-        match notes.iter_mut().find(|n| n["id"] == note_id) {
-            Some(old) if old["owner_token"].as_str() != Some(who.token_id.as_str()) => {
-                return Err(RpcError(403, "Diese Notiz gehört einem anderen Token.".into()))
+        let agent = text("agent_id", 128)?.or_else(|| who.agent_id.clone()).unwrap_or_else(|| "agent".into());
+        // Dieselbe Eingabeprüfung wie `update_meeting`, auch für die ungenannte Kennung eines gebundenen Tokens
+        let mut note = json!({"agent_id":agent,"markdown":markdown});
+        for (key, value) in [("title", &title), ("template_id", &template)] {
+            if let Some(value) = value {
+                note[key] = json!(value);
             }
-            Some(old) => *old = entry,
-            None if full => return Err(RpcError::bad("Höchstens 32 Agent-Notizen je Meeting.")),
-            None => notes.push(entry),
         }
-        crate::fsutil::write_atomic(&path, &serde_json::to_vec_pretty(&record).map_err(|_| missing())?).map_err(conflict)?;
+        let access = crate::history::Access::read(self.home).ok_or_else(missing)?;
+        check(&note, &MeetingWrite::Update.tool()["inputSchema"]["properties"]["agent_notes"]["items"], "agent_notes", &access)?;
+        self.authorize_notes(who, std::iter::once(agent.as_str()))?;
+        let conflict = |_| RpcError(409, "Notiz konnte nicht gespeichert werden.".into());
+        let _lock = self.write_lock().map_err(conflict)?;
+        let m = self.editable(id)?;
+        let path = self.meeting_path(id);
+        let mut record: Value = serde_json::from_slice(&fs::read(&path).map_err(conflict)?).map_err(|_| missing())?;
+        let title = title.or_else(|| Some("Agent-Notiz".into()));
+        let input = NoteInput { id: None, agent_id: agent, template_id: template, title, markdown, segment_refs: vec![] };
+        let (note_id, changed) = write_notes(&mut record, &m, vec![input], who, simple_note_id)?.pop().ok_or_else(missing)?;
+        if changed {
+            self.commit(&path, &record)?;
+        }
         Ok(json!({"ok":true,"id":note_id}))
     }
 
@@ -946,6 +1072,10 @@ impl Connections<'_> {
                         {
                             target.extend(fields);
                         }
+                        // Wem eine Notiz gehört, ist Sache von Tell
+                        for note in v["agent_notes"].as_array_mut().into_iter().flatten() {
+                            note.as_object_mut().map(|n| n.remove("owner_token"));
+                        }
                         v["segments"] = json!(m.segments);
                         v["notes"] = json!(m.notes);
                         v["markers"] = json!(m.markers);
@@ -974,6 +1104,7 @@ impl Connections<'_> {
                             Marker {
                                 ts_sec,
                                 text: text.into(),
+                                kind: None,
                             },
                         )
                     }
@@ -1013,6 +1144,444 @@ impl Connections<'_> {
         Ok(
             json!({"contents":[{"uri":uri,"mimeType":"application/json","text":result.to_string()}]}),
         )
+    }
+}
+
+// MARK: Schreiben durch Agenten (`update_meeting`, `import_meeting`)
+
+/// Schreiboperation nach `contract/open-interfaces-v1.md` (Mac: `LocalAPI+Write.swift`)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MeetingWrite {
+    Update,
+    Import,
+}
+
+const MAX_TIME: f64 = 253_402_300_799.;
+const MAX_AGENT_NOTES: usize = 32;
+const MAX_NOTE_BYTES: usize = 16 * 1024;
+const MAX_NOTES_BYTES: usize = 128 * 1024;
+
+impl MeetingWrite {
+    pub const ALL: [MeetingWrite; 2] = [MeetingWrite::Update, MeetingWrite::Import];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            MeetingWrite::Update => "update_meeting",
+            MeetingWrite::Import => "import_meeting",
+        }
+    }
+
+    /// Beschreibung für `tools/list`. Das Eingabeschema ist zugleich die Prüfung (`check`).
+    pub fn tool(self) -> Value {
+        let string = json!({"type":"string","minLength":1});
+        let number = json!({"type":"number","minimum":0,"maximum":MAX_TIME});
+        let list = |max: usize| json!({"type":"array","items":string,"maxItems":max});
+        let objects = |properties: Value, required: &[&str]| {
+            json!({"type":"array","items":{"type":"object","properties":properties,"required":required,"additionalProperties":false}})
+        };
+        let mut attendees = objects(json!({"name":string,"email":string,"company":string,"role":string}), &["name"]);
+        attendees["maxItems"] = json!(100);
+        let mut notes = objects(
+            json!({"id":string,"agent_id":string,"template_id":string,"title":string,"markdown":string,
+                "segment_refs":{"type":"array","items":string}}),
+            &["agent_id", "markdown"],
+        );
+        notes["maxItems"] = json!(MAX_AGENT_NOTES);
+        let mut fields = json!({"title":string,"folders":list(32),"tags":list(32),"attendees":attendees,"agent_notes":notes});
+        let (title, description, required): (_, _, &[&str]) = match self {
+            MeetingWrite::Update => {
+                fields["id"] = string.clone();
+                (
+                    "Meeting ergänzen",
+                    "Ändert in einem freigegebenen, fertigen Meeting Titel, Ordner, Tags, Teilnehmer oder eigene Agent-Notizen mit Belegen (segment_refs aus get_meeting). Eigene Notizen des Menschen und das Transkript bleiben unberührt.",
+                    &["id"],
+                )
+            }
+            MeetingWrite::Import => {
+                for key in ["external_source_id", "calendar_event_title", "calendar_event_id", "recurring_series_id"] {
+                    fields[key] = string.clone();
+                }
+                fields["started"] = number.clone();
+                fields["duration_sec"] = number.clone();
+                fields["segments"] = objects(
+                    json!({"segment_id":string,"ts_sec":number,"end_sec":number,"text":string,"speaker":string}),
+                    &["text", "ts_sec", "end_sec"],
+                );
+                (
+                    "Meeting importieren",
+                    "Legt ein Meeting aus einer anderen Quelle an, einmal je external_source_id (mit Quellpräfix, z. B. granola-42). Nur wenn der Mensch den Import in Tell eingeschaltet hat. Lesbar wird es erst nach seiner Freigabe.",
+                    &["external_source_id", "title"],
+                )
+            }
+        };
+        json!({"name":self.name(),"title":title,"description":description,
+            "inputSchema":{"type":"object","properties":fields,"required":required,"additionalProperties":false},
+            "annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}})
+    }
+}
+
+#[derive(Deserialize)]
+struct NoteInput {
+    id: Option<String>,
+    agent_id: String,
+    template_id: Option<String>,
+    title: Option<String>,
+    markdown: String,
+    #[serde(default)]
+    segment_refs: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct SegmentInput {
+    segment_id: Option<String>,
+    ts_sec: f64,
+    end_sec: f64,
+    text: String,
+    speaker: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct MeetingInput {
+    title: Option<String>,
+    folders: Option<Vec<String>>,
+    tags: Option<Vec<String>>,
+    attendees: Option<Vec<Attendee>>,
+    #[serde(default)]
+    agent_notes: Vec<NoteInput>,
+    external_source_id: Option<String>,
+    started: Option<f64>,
+    duration_sec: Option<f64>,
+    calendar_event_title: Option<String>,
+    calendar_event_id: Option<String>,
+    recurring_series_id: Option<String>,
+    #[serde(default)]
+    segments: Vec<SegmentInput>,
+}
+
+/// Eingabe gegen das Schema des Tools: nur bekannte Felder, nie leerer Text, kein NUL, keine geschützten Wörter. Die Meldung
+/// nennt höchstens den Feldnamen aus dem Schema, nie einen Wert.
+fn check(value: &Value, schema: &Value, field: &str, access: &crate::history::Access) -> Result<(), RpcError> {
+    let invalid = || Err(RpcError::bad(&format!("{field} ungültig")));
+    match schema["type"].as_str() {
+        Some("object") => {
+            let Some(object) = value.as_object() else { return invalid() };
+            if let Some(key) = schema["required"].as_array().into_iter().flatten().filter_map(Value::as_str).find(|k| !object.contains_key(*k)) {
+                return Err(RpcError::bad(&format!("{key} fehlt")));
+            }
+            for (key, value) in object {
+                let (name, spec) = schema["properties"].as_object().and_then(|p| p.get_key_value(key)).ok_or_else(|| RpcError::bad("Unbekanntes Feld."))?;
+                check(value, spec, name, access)?;
+            }
+            Ok(())
+        }
+        Some("array") => {
+            let Some(items) = value.as_array() else { return invalid() };
+            if schema["maxItems"].as_u64().is_some_and(|max| items.len() as u64 > max) {
+                return invalid();
+            }
+            items.iter().try_for_each(|item| check(item, &schema["items"], field, access))
+        }
+        Some("string") => match value.as_str() {
+            Some(s) if !s.trim().is_empty() && !s.contains('\0') && !access.mentions_label(s) => Ok(()),
+            _ => invalid(),
+        },
+        _ => match value.as_f64() {
+            Some(n) if (0. ..=MAX_TIME).contains(&n) => Ok(()),
+            _ => invalid(),
+        },
+    }
+}
+
+fn digest(parts: &[&str]) -> String {
+    use sha2::Digest;
+    hex(&sha2::Sha256::digest(parts.join("\0").as_bytes()))
+}
+
+/// Bildet aus Agent-Kennung und Vorlage die ID einer Notiz ohne eigene
+type NoteId = fn(&str, Option<&str>) -> String;
+
+/// Notiz-ID aus Agent und Vorlage, gleich wie auf dem Mac
+fn stable_note_id(agent: &str, template: Option<&str>) -> String {
+    digest(&[agent, template.unwrap_or("")])
+}
+
+/// Notiz-ID des kurzen Wegs `POST /v1/meetings/{id}/notes` (`ben:brief`)
+fn simple_note_id(agent: &str, template: Option<&str>) -> String {
+    format!("{agent}:{}", template.unwrap_or("note"))
+}
+
+/// Leerzeichen bereinigen, bei Wiederholungen (ohne Groß-/Kleinschreibung) bleibt die erste Schreibweise
+fn clean_labels(labels: Vec<String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    labels
+        .iter()
+        .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|l| seen.insert(l.to_lowercase()))
+        .collect()
+}
+
+/// Agent-Notizen gegen den Bestand prüfen: jede gehört genau dem Token, das sie angelegt hat, und ein `agent_id` je Meeting
+/// genau einem Token. Rückgabe je Eintrag: seine ID und die zu speichernde Notiz (`None`: unverändert). Ein Fehler verwirft alles.
+fn merge_notes(m: &Record, incoming: Vec<NoteInput>, who: &Identity, default_id: NoteId) -> Result<Vec<(String, Option<AgentNote>)>, RpcError> {
+    let known: HashSet<&str> = m.segments.iter().filter_map(|s| s.segment_id.as_deref()).collect();
+    let mut notes = m.metadata.agent_notes.clone();
+    let mut out: Vec<(String, Option<AgentNote>)> = vec![];
+    for input in incoming {
+        let mine = |n: &AgentNote| n.owner_token.as_deref() == Some(who.token_id.as_str());
+        if notes.iter().any(|n| n.agent_id == input.agent_id && !mine(n)) {
+            return Err(RpcError(403, "Diese Notiz gehört einem anderen Token.".into()));
+        }
+        // Beide Wege treffen dieselbe Notiz, egal über welchen sie entstanden ist
+        let template = input.template_id.as_deref();
+        let either = [stable_note_id(&input.agent_id, template), simple_note_id(&input.agent_id, template)];
+        let id = input.id.clone().unwrap_or_else(|| {
+            let old = notes.iter().find(|n| n.agent_id == input.agent_id && n.template_id == input.template_id && either.contains(&n.id));
+            // `a` + `b:c` und `a:b` + `c` ergeben dieselbe kurze ID. Belegt sie ein anderer Eintrag, gilt die andere Form.
+            let free = |id: &&String| !notes.iter().any(|n| n.id == **id);
+            let first = default_id(&input.agent_id, template);
+            let fallback = || either.iter().find(free).cloned().unwrap_or_else(|| first.clone());
+            old.map_or_else(|| Some(&first).filter(free).cloned().unwrap_or_else(fallback), |n| n.id.clone())
+        });
+        let mut refs = HashSet::new();
+        if out.iter().any(|(seen, _)| *seen == id) || !input.segment_refs.iter().all(|r| known.contains(r.as_str()) && refs.insert(r)) {
+            return Err(RpcError::bad("agent_notes: doppelte Notiz oder unbekannter Beleg"));
+        }
+        let note = AgentNote {
+            id: id.clone(),
+            title: input.title.unwrap_or_else(|| input.agent_id.clone()),
+            agent_id: input.agent_id,
+            template_id: input.template_id,
+            markdown: input.markdown,
+            segment_refs: input.segment_refs,
+            updated_at: chrono_now(),
+            owner_token: Some(who.token_id.clone()),
+        };
+        match notes.iter_mut().find(|n| n.id == id) {
+            Some(old) if !mine(old) => return Err(RpcError(403, "Diese Notiz gehört einem anderen Token.".into())),
+            Some(old) if old.agent_id != note.agent_id => return Err(RpcError::bad("agent_notes: ID gehört zu einem anderen agent_id")),
+            Some(old) if *old == (AgentNote { updated_at: old.updated_at.clone(), ..note.clone() }) => out.push((id, None)),
+            Some(old) => {
+                *old = note.clone();
+                out.push((id, Some(note)));
+            }
+            None => {
+                notes.push(note.clone());
+                out.push((id, Some(note)));
+            }
+        }
+    }
+    if notes.len() > MAX_AGENT_NOTES {
+        return Err(RpcError::bad("Höchstens 32 Agent-Notizen je Meeting."));
+    }
+    Ok(out)
+}
+
+/// Der eine Weg für Agent-Notizen ins Journal, gleich für `POST …/notes`, `update_meeting` und `import_meeting`: Besitz, Belege
+/// und Größen prüfen, dann ersetzen oder anhängen. Alle anderen Einträge behalten dieselben Werte. Rückgabe je Eintrag: ID und
+/// ob er sich ändert. Bei einem Fehler darf der Aufrufer `record` nicht speichern.
+fn write_notes(record: &mut Value, m: &Record, incoming: Vec<NoteInput>, who: &Identity, default_id: NoteId) -> Result<Vec<(String, bool)>, RpcError> {
+    let merged = merge_notes(m, incoming, who, default_id)?;
+    let list = record.as_object_mut().ok_or_else(missing)?.entry("agent_notes").or_insert_with(|| json!([]));
+    let before = list.to_string().len();
+    let entries = list.as_array_mut().ok_or_else(missing)?;
+    let mut fits = true;
+    for note in merged.iter().filter_map(|(_, note)| note.as_ref()) {
+        let entry = json!(note);
+        fits &= entry.to_string().len() <= MAX_NOTE_BYTES;
+        match entries.iter_mut().find(|n| n["id"] == note.id.as_str()) {
+            Some(old) => *old = entry,
+            None => entries.push(entry),
+        }
+    }
+    // Ältere Fassungen ließen mehr als die Summe zu. Kürzen bleibt dort möglich, sonst wäre das Meeting für immer zu.
+    let after = list.to_string().len();
+    if !fits || (after > MAX_NOTES_BYTES && after > before) {
+        return Err(RpcError::bad("Höchstens 16 KiB je Agent-Notiz und 128 KiB je Meeting."));
+    }
+    Ok(merged.into_iter().map(|(id, note)| (id, note.is_some())).collect())
+}
+
+impl MeetingInput {
+    /// Neues Standard-Meeting im Journalformat der App (`tell-desktop/src/meetings.rs`). `sync_meta` nennt die Herkunft
+    /// ehrlich („Import“, Sprecher unbestätigt) statt einer Aufnahme auf diesem Gerät.
+    fn imported(&self, id: &str) -> Result<Value, RpcError> {
+        let started = self.started.unwrap_or_else(|| now_secs() as f64);
+        let mut ids = HashSet::new();
+        let (mut segments, mut details) = (vec![], vec![]);
+        for (index, s) in self.segments.iter().enumerate() {
+            let key = s.segment_id.clone().unwrap_or_else(|| format!("s{:03}", index + 1));
+            if s.end_sec < s.ts_sec || !ids.insert(key.clone()) {
+                return Err(RpcError::bad("segments ungültig"));
+            }
+            let side = if matches!(s.speaker.as_deref(), Some("Du" | "owner" | "Ich")) { "Du" } else { "Gegenüber" };
+            segments.push(json!({"segment_id":key,"ts_sec":s.ts_sec,"end_sec":s.end_sec,"speaker":side,"text":s.text,
+                "wire_index":index,"wire_speaker":s.speaker}));
+            details.push(json!({"id":key,"source":{"room":{}},"confidence":1.0,"flags":[],"attribution":{
+                "speakerId":s.speaker.as_deref().unwrap_or("unknown"),"label":s.speaker.as_deref().unwrap_or(UNKNOWN_SPEAKER),
+                "status":"unknown","evidence":"Import"}}));
+        }
+        let end = self.segments.iter().map(|s| s.end_sec).fold(0., f64::max);
+        let duration = self.duration_sec.unwrap_or(end);
+        if duration < end || started + duration > MAX_TIME {
+            return Err(RpcError::bad("duration_sec ungültig"));
+        }
+        let meta = json!({"schemaVersion":1,"endedAt":started+duration,"consent":{"mode":"memoryOnlyTranscript","by":"none"},
+            "owner":{"name":"Ich"},"attendees":[{"name":"Ich"}],"markers":[],"segments":details,"notes":[]});
+        let ready = (!segments.is_empty()).then(|| Lifecycle::new(Phase::Ready, now_secs() as i64 * 1000));
+        Ok(json!({"id":id,"title":self.title,"privacy":"standard","sync_profile":"privat","sync_meta":meta.to_string(),
+            "started":started,"duration_sec":duration,"finished":true,"recording_mode":"text","lifecycle":ready,
+            "source":"import","external_source_id":self.external_source_id,"calendar_event_title":self.calendar_event_title,
+            "calendar_event_id":self.calendar_event_id,"recurring_series_id":self.recurring_series_id,
+            "folders":[],"tags":[],"attendees":[],"agent_notes":[],"segments":segments,"markers":[]}))
+    }
+
+    /// Metadaten und Agent-Notizen in das Journal übernehmen. `false`: nichts hat sich geändert.
+    fn apply(self, record: &mut Value, who: &Identity) -> Result<bool, RpcError> {
+        let mut m: Record = serde_json::from_value(record.clone()).map_err(|_| missing())?;
+        default_segment_ids(&mut m.segments);
+        let before = record.clone();
+        if let Some(title) = self.title.filter(|t| *t != m.title) {
+            record["title"] = json!(title);
+        }
+        if let Some(folders) = self.folders.map(clean_labels).filter(|f| *f != m.metadata.folders) {
+            record["folders"] = json!(folders);
+        }
+        if let Some(tags) = self.tags.map(clean_labels).filter(|t| *t != m.metadata.tags) {
+            record["tags"] = json!(tags);
+        }
+        if let Some(attendees) = self.attendees.filter(|a| *a != m.metadata.attendees) {
+            record["attendees"] = json!(attendees);
+        }
+        if !self.agent_notes.is_empty() {
+            write_notes(record, &m, self.agent_notes, who, stable_note_id)?;
+        }
+        Ok(*record != before)
+    }
+}
+
+fn default_segment_ids(segments: &mut [Segment]) {
+    for (index, segment) in segments.iter_mut().enumerate() {
+        segment.segment_id.get_or_insert_with(|| format!("s{:03}", index + 1));
+    }
+}
+
+impl Connections<'_> {
+    fn meeting_path(&self, id: &str) -> PathBuf {
+        self.home.join("data/meetings").join(format!("{id}.json"))
+    }
+
+    /// Dieselbe Dateisperre wie `MeetingStore` der App
+    fn write_lock(&self) -> io::Result<fs::File> {
+        let dir = self.home.join("data/meetings");
+        crate::fsutil::ensure_private_dir(&dir)?;
+        let file = fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join(".write.lock"))?;
+        file.lock()?;
+        Ok(file)
+    }
+
+    /// Letzte Tür vor der Platte: kam die Datenschutz-Sperre inzwischen, wird nichts geschrieben
+    fn commit(&self, path: &Path, record: &Value) -> Result<(), RpcError> {
+        if privacy_locked(self.home) {
+            return Err(RpcError(503, "Agent-Zugriff ist in Tell gesperrt.".into()));
+        }
+        let bytes = serde_json::to_vec_pretty(record).map_err(|_| missing())?;
+        crate::fsutil::write_atomic(path, &bytes).map_err(|_| RpcError(409, "Meeting konnte nicht gespeichert werden.".into()))
+    }
+
+    /// Freigegebenes, fertiges Meeting. Fehlend, gesperrt oder nicht freigegeben: überall dasselbe 404.
+    fn editable(&self, id: &str) -> Result<Record, RpcError> {
+        let m = self.shared().into_iter().find(|m| m.id == id).ok_or_else(missing)?;
+        let busy = m.lifecycle.as_ref().is_some_and(|s| matches!(s.phase, Phase::Recording | Phase::FinalizingAudio | Phase::Transcribing));
+        if !m.finished || busy {
+            return Err(RpcError(409, "Meeting läuft noch.".into()));
+        }
+        Ok(m)
+    }
+
+    /// Darf dieses Token unter diesen Kennungen schreiben? Gebunden: nur unter der eigenen. Ungebunden: nie unter einer Kennung,
+    /// die irgendein Token fest trägt. Unlesbarer Token-Speicher: nein.
+    fn authorize_notes<'n>(&self, who: &Identity, mut agents: impl Iterator<Item = &'n str>) -> Result<(), RpcError> {
+        let foreign = || RpcError(403, "Diese Agent-Kennung gehört einem anderen Token.".into());
+        if let Some(bound) = who.agent_id.as_deref() {
+            return if agents.all(|a| a == bound) { Ok(()) } else { Err(foreign()) };
+        }
+        let mut agents = agents.peekable();
+        if agents.peek().is_none() {
+            return Ok(());
+        }
+        let tokens = TokenStore::new(self.home).list().map_err(|_| foreign())?;
+        let reserved: HashSet<&str> = tokens.iter().filter_map(|t| t.agent_id.as_deref()).collect();
+        if agents.any(|a| reserved.contains(a)) { Err(foreign()) } else { Ok(()) }
+    }
+
+    /// Hat der Mensch den Import in Tell eingeschaltet (`meetingImport`)? Jede andere Lage zählt als aus.
+    fn import_open(&self) -> bool {
+        self.grants().is_some_and(|g| g.import)
+    }
+
+    /// `update_meeting` und `import_meeting` (Regeln: `contract/open-interfaces-v1.md`, „Agent-Writeback“). Reihenfolge:
+    /// Recht (403) → Sichtbarkeit (404) → Eingabe (400) → Agent-Kennung (403) → Zustand (409). Löst kein Webhook-Ereignis aus.
+    pub fn write_meeting(&self, op: MeetingWrite, who: &Identity, args: &Value) -> RpcResult {
+        if !who.allows(Scope::WriteMeetings) {
+            return Err(RpcError(403, "Diesem Token fehlt write:meetings.".into()));
+        }
+        let (id, visible) = match op {
+            MeetingWrite::Update => {
+                let id = args["id"].as_str().ok_or_else(missing)?.to_string();
+                let visible = self.shared().iter().any(|m| m.id == id);
+                (id, visible)
+            }
+            MeetingWrite::Import => {
+                let open = self.import_open();
+                match args["external_source_id"].as_str() {
+                    Some(key) => (format!("import-{}", digest(&[key])), open),
+                    None if open => return Err(RpcError::bad("external_source_id fehlt")),
+                    None => return Err(missing()),
+                }
+            }
+        };
+        if !visible {
+            return Err(missing());
+        }
+        let access = crate::history::Access::read(self.home).ok_or_else(missing)?;
+        check(args, &op.tool()["inputSchema"], "arguments", &access)?;
+        if args.as_object().is_none_or(|a| a.len() < 2) {
+            return Err(RpcError::bad("Keine Änderung angegeben."));
+        }
+        let input: MeetingInput = serde_json::from_value(args.clone()).map_err(|_| RpcError::bad("Ungültige Parameter."))?;
+        self.authorize_notes(who, input.agent_notes.iter().map(|n| n.agent_id.as_str()))?;
+
+        let conflict = |_| RpcError(409, "Meeting konnte nicht gespeichert werden.".into());
+        let _lock = self.write_lock().map_err(conflict)?;
+        let path = self.meeting_path(&id);
+        let done = json!({"ok":true,"id":id});
+        // Unter der Sperre noch einmal: Freigabe und Import können gerade entzogen worden sein
+        let (mut record, new) = match op {
+            MeetingWrite::Update => {
+                self.editable(&id)?;
+                (serde_json::from_slice(&fs::read(&path).map_err(conflict)?).map_err(|_| missing())?, false)
+            }
+            MeetingWrite::Import => {
+                if !self.import_open() {
+                    return Err(missing());
+                }
+                match fs::read(&path) {
+                    Ok(bytes) => {
+                        let old: Record = serde_json::from_slice(&bytes).map_err(|_| missing())?;
+                        let same = old.id == id && old.metadata.external_source_id == input.external_source_id;
+                        let open = meeting::exportable(&old.privacy, old.sync_profile.as_deref());
+                        return if same && open { Ok(done) } else { Err(missing()) };
+                    }
+                    // Eine Freigabe ohne Meeting gehört zu etwas Entferntem und macht einen neuen Import nie sofort lesbar
+                    Err(e) if e.kind() == io::ErrorKind::NotFound && !self.granted(&id) => (input.imported(&id)?, true),
+                    Err(_) => return Err(missing()),
+                }
+            }
+        };
+        if input.apply(&mut record, who)? || new {
+            self.commit(&path, &record)?;
+        }
+        Ok(done)
     }
 }
 
@@ -1164,6 +1733,81 @@ mod tests {
         let notes = api.api("GET", "/v1/meetings/m1", &Value::Null).unwrap()["agent_notes"].clone();
         assert_eq!(notes.as_array().unwrap().len(), 1);
         assert_eq!(notes[0]["markdown"], "Neu");
+    }
+
+    /// Die Dauer zählt ohne Pausen, Marker stehen auf der Zeitachse mit ihnen: 30 s aufgenommen, 60 s pausiert, Ende bei 90 s.
+    #[test]
+    fn markers_reach_the_end_of_a_meeting_with_a_pause_and_keep_its_pause_marks() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("data/meetings/m1.json");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(temp.path().join("mcp-access.json"), r#"{"sharedMeetings":["m1"]}"#).unwrap();
+        fs::write(&path, r#"{"id":"m1","privacy":"standard","started":1,"finished":true,"title":"T","duration_sec":30,"segments":[],
+            "markers":[{"ts_sec":10,"text":"Pausiert","kind":"trackStopped"},{"ts_sec":70,"text":"Fortgesetzt","kind":"trackStarted"}]}"#).unwrap();
+        let api = Connections::new(temp.path());
+        let mark = |ts_sec: f64| api.add_marker("m1", Marker { ts_sec, text: "Pausiert".into(), kind: None }).map_err(|e| e.0);
+        assert!(mark(89.).is_ok());
+        assert_eq!(mark(91.).unwrap_err(), 400);
+        let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["markers"][0]["kind"], "trackStopped");
+        assert_eq!(saved["markers"][2], json!({"ts_sec": 89., "text": "Pausiert"}), "ein eigener Marker wird nie zur Pause");
+
+        // Bei 10 s pausiert und bei 90 s in der Pause gestoppt
+        fs::write(&path, r#"{"id":"m1","privacy":"standard","started":1,"finished":true,"title":"T","duration_sec":10,"stopped_sec":90,"segments":[],
+            "markers":[{"ts_sec":10,"text":"Pausiert","kind":"trackStopped"}]}"#).unwrap();
+        assert!(mark(60.).is_ok(), "in der Pause");
+        assert_eq!(mark(91.).unwrap_err(), 400);
+    }
+
+    #[test]
+    fn meeting_writes_check_scope_agent_limits_and_keep_unknown_journal_fields() {
+        assert_eq!(required_scope("PATCH", "/v1/meetings/m1"), Some(Scope::WriteMeetings));
+        assert_eq!(required_scope("POST", "/v1/meetings/import"), Some(Scope::WriteMeetings));
+        assert_eq!(required_scope("GET", "/v1/meetings/import"), Some(Scope::ReadMeetings));
+        // Dieselbe ID wie auf dem Mac: sha256("ben\0brief")
+        assert_eq!(stable_note_id("ben", Some("brief")), digest(&["ben", "brief"]));
+        assert_eq!(digest(&["abc"]), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let path = home.join("data/meetings/m1.json");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(home.join("mcp-access.json"), r#"{"sharedMeetings":["m1"]}"#).unwrap();
+        fs::write(&path, r#"{"id":"m1","privacy":"standard","started":1,"finished":true,"title":"T","future":{"x":1},"segments":[{"speaker":"Du","ts_sec":0,"text":"Hallo"}],
+            "agent_notes":[{"id":"alt","agent_id":"alt","title":"Alt","markdown":"ohne Besitzer","updated_at":"2026-12-20T12:00:00Z","extra":7}]}"#).unwrap();
+        let who = |scopes: &[Scope]| Identity { token_id: "t1".into(), agent_id: None, scopes: scopes.iter().copied().collect() };
+        let writer = who(&[Scope::WriteMeetings]);
+        let api = Connections::new(home);
+        let patch = |who: &Identity, body: Value| api.api_with(who, "PATCH", "/v1/meetings/m1", &body).map_err(|e| e.0);
+        // Die Schreibfunktion prüft das Recht selbst, auch wenn ein Aufrufer die Route falsch zuordnet
+        assert_eq!(patch(&who(&[Scope::ReadMeetings, Scope::WriteMarkers, Scope::Mcp]), json!({"title":"x"})), Err(403));
+        assert_eq!(patch(&writer, json!({"id":"m2","title":"x"})), Err(400));
+        assert_eq!(patch(&writer, json!({"agent_notes":[{"agent_id":"alt","markdown":"x"}]})), Err(403));
+        // Eine Kennung, die ein anderes Token fest trägt, bleibt tabu, auch wo sie noch nie geschrieben hat
+        TokenStore::new(home).create("Ben", &[Scope::WriteMeetings], Some("ben"), [1; 8], [2; 32]).unwrap();
+        assert_eq!(patch(&writer, json!({"agent_notes":[{"agent_id":"ben","markdown":"x"}]})), Err(403));
+        assert_eq!(api.add_agent_note("m1", &writer, &json!({"agent_id":"ben","markdown":"x"})).unwrap_err().0, 403);
+        // Beide Wege treffen dieselbe Notiz
+        api.add_agent_note("m1", &writer, &json!({"agent_id":"anna","template_id":"brief","markdown":"Eins"})).unwrap();
+        patch(&writer, json!({"agent_notes":[{"agent_id":"anna","template_id":"brief","markdown":"Zwei","segment_refs":["s001"]}]})).unwrap();
+        let journal = || serde_json::from_slice::<Value>(&fs::read(&path).unwrap()).unwrap();
+        let saved = journal();
+        assert_eq!((saved["agent_notes"].as_array().unwrap().len(), &saved["agent_notes"][1]["id"], &saved["agent_notes"][1]["markdown"]), (2, &json!("anna:brief"), &json!("Zwei")));
+        assert_eq!((&saved["future"], &saved["agent_notes"][0]["extra"]), (&json!({"x":1}), &json!(7)));
+        // 32 Notizen und 128 KiB gelten auch über mehrere Änderungen; ein Fehler verwirft alles
+        let many = |from: usize, n: usize, len: usize| json!({"title":"Neu","agent_notes":(from..from + n).map(|i| json!({"id":format!("n{i}"),"agent_id":"anna","markdown":"x".repeat(len)})).collect::<Vec<_>>()});
+        patch(&writer, many(0, 6, 15_000)).unwrap();
+        let before = journal();
+        assert_eq!(patch(&writer, many(6, 3, 15_000)), Err(400));
+        assert_eq!(patch(&writer, many(6, 25, 1)), Err(400));
+        assert_eq!(journal(), before);
+        // Sperre und kaputter Token-Speicher schließen
+        set_privacy_lock(home, true).unwrap();
+        assert_eq!(patch(&writer, json!({"title":"gesperrt"})), Err(503));
+        set_privacy_lock(home, false).unwrap();
+        fs::write(TokenStore::new(home).path(), "{kaputt").unwrap();
+        assert_eq!(patch(&writer, json!({"agent_notes":[{"agent_id":"anna","markdown":"x"}]})), Err(403));
+        assert_eq!(journal(), before);
     }
 
     #[test]

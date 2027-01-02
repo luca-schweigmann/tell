@@ -163,7 +163,6 @@ final class FeedbackModel: ObservableObject {
     @Published var details = ""
     @Published var contact = ""
     @Published var includeDiagnostics = true
-    @Published var showDiagnostics = false
     @Published var phase: Phase = .editing
     let diagnostics: TellFeedbackDiagnostics
     private let transport: any FeedbackTransport

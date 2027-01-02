@@ -1,4 +1,5 @@
 import SwiftUI
+import TellShared
 import UIKit
 
 /// A page inside the `Einstellungen` sheet.
@@ -33,7 +34,8 @@ private extension DictationStyle {
     }
 }
 
-/// Settings sheet opened from the quiet gear icon: six rows, Erweitert under them, and last the
+/// Settings sheet opened from the quiet gear icon: six rows (live preview under the full
+/// keyboard, the duration under instant start), Erweitert under them, and last the
 /// voluntary tip jar. What most people never change, Tell decides by itself (`ChangedSetting`).
 struct TellSettingsSheet: View {
     @Environment(\.dismiss) private var dismiss
@@ -45,13 +47,13 @@ struct TellSettingsSheet: View {
     var setupMonitor: KeyboardSetupMonitor
     @Binding var path: [TellSettingsDestination]
     let onRepeatOnboarding: () -> Void
-    /// Settings › Help › „Tell kennenlernen“ einblenden: the start card returns in History.
-    var onShowIntro: () -> Void = {}
 
     @State private var showAcknowledgements = false
     @State private var showFeedback = false
     @State private var fullKeyboard = FullKeyboardSettings().isEnabled
+    @State private var livePreview = LiveDictationSettings().showsPreview
     @State private var keyboardLanguages = LanguageSettings().keyboardLanguages
+    @State private var spokenLanguages = Self.offlineLanguages()
     @State private var showTipJar = false
     private let tipJarCopy = TellTipJarCopy()
 
@@ -97,6 +99,21 @@ struct TellSettingsSheet: View {
                         fullKeyboard = choice == .full
                         FullKeyboardSettings().isEnabled = fullKeyboard
                     }
+                    .accessibilityIdentifier("settings-keyboard")
+
+                    if Self.offersLivePreview(fullKeyboard: fullKeyboard) {
+                        SettingsDivider(leading: 52)
+                        SettingsIconRow(icon: "text.bubble") {
+                            Toggle(isOn: livePreviewChoice) {
+                                SettingsRowLabel(
+                                    title: String(localized: "Live preview"),
+                                    detail: String(localized: "See your words in place of the keys. Tap Done to insert the text.")
+                                )
+                            }
+                            .tint(nil)
+                        }
+                        .accessibilityIdentifier("settings-live-preview")
+                    }
 
                     SettingsDivider(leading: 52)
 
@@ -104,7 +121,7 @@ struct TellSettingsSheet: View {
                         Toggle(isOn: instantStart) {
                             InstantStartSettingsLabel(dictation: dictation)
                         }
-                        .tint(HexTheme.success)
+                        .tint(nil)
                     }
                     .accessibilityIdentifier("settings-instant-start")
 
@@ -112,7 +129,7 @@ struct TellSettingsSheet: View {
                         SettingsDivider(leading: 52)
                         SettingsMenuRow(
                             icon: "timer",
-                            title: String(localized: "Keep ready for"),
+                            title: String(localized: "Instant start duration"),
                             items: WarmSessionDuration.allCases.filter(\.keepsWarm),
                             selected: dictation.warmDuration,
                             label: \.title
@@ -200,9 +217,27 @@ struct TellSettingsSheet: View {
         }
     }
 
+    /// Only the full keyboard shows it, and only where it can record by itself (iOS 26 and later).
+    static func offersLivePreview(fullKeyboard: Bool) -> Bool {
+        guard #available(iOS 26.0, *) else { return false }
+        return fullKeyboard
+    }
+
     private func reload() {
         fullKeyboard = FullKeyboardSettings().isEnabled
+        livePreview = LiveDictationSettings().showsPreview
         keyboardLanguages = LanguageSettings().keyboardLanguages
+        spokenLanguages = Self.offlineLanguages()
+    }
+
+    private var livePreviewChoice: Binding<Bool> {
+        Binding(
+            get: { livePreview },
+            set: {
+                livePreview = $0
+                LiveDictationSettings().showsPreview = $0
+            }
+        )
     }
 
     private var instantStart: Binding<Bool> {
@@ -212,26 +247,41 @@ struct TellSettingsSheet: View {
         )
     }
 
-    /// The dictation language, and the keyboard's where they were picked.
+    /// The languages chosen for the offline model while it dictates; none is Automatic.
+    private static func offlineLanguages() -> LanguageSelection {
+        let cohere = CohereNanoSettings()
+        return cohere.isEnabled ? cohere.languages : LanguageSelection()
+    }
+
+    /// The dictation languages, and the keyboard's where they were picked.
     /// Every name in the app's language ("Englisch", not "English" or "Englisch (Vereinigte Staaten)").
     private var languageSummary: String {
         Self.languageSummary(
             dictationLanguage: dictation.dictationLanguage,
             automaticLanguage: LanguageSettings().automaticDictationLanguage,
-            keyboardLanguages: fullKeyboard ? keyboardLanguages.map(\.rawValue) : []
+            keyboardLanguages: fullKeyboard ? keyboardLanguages.map(\.rawValue) : [],
+            spokenLanguages: spokenLanguages
         )
     }
 
     /// Automatic always names what it picks: „Automatisch · Deutsch“, or „Folgt der Tastatur · …“ while
     /// Tell has not heard a language yet but the full keyboard has its own.
-    static func languageSummary(dictationLanguage: String?, automaticLanguage: String?, keyboardLanguages: [String]) -> String {
+    /// Languages chosen for the offline model come first: it dictates in those („Deutsch, Englisch“).
+    static func languageSummary(
+        dictationLanguage: String?,
+        automaticLanguage: String?,
+        keyboardLanguages: [String],
+        spokenLanguages: LanguageSelection = LanguageSelection()
+    ) -> String {
         func name(_ id: String) -> String {
             SpeechLanguagePicker.shortNames(for: [id])[id] ?? SpeechLanguagePicker.displayName(for: id)
         }
         let keyboardNames = SpeechLanguagePicker.shortNames(for: keyboardLanguages)
         let keyboardList = keyboardLanguages.map { keyboardNames[$0] ?? $0 }.joined(separator: ", ")
         let spoken: String
-        if let dictationLanguage {
+        if !spokenLanguages.codes.isEmpty {
+            spoken = spokenLanguages.settingsName
+        } else if let dictationLanguage {
             spoken = name(dictationLanguage)
         } else if let automaticLanguage {
             spoken = String(format: String(localized: "Automatic · %@"), name(automaticLanguage))
@@ -285,19 +335,6 @@ struct TellSettingsSheet: View {
                     SettingsLinkLabel(title: String(localized: "Repeat setup"), icon: "arrow.counterclockwise")
                 }
                 .buttonStyle(.plain)
-
-                SettingsDivider(leading: 52)
-
-                Button {
-                    onShowIntro()
-                } label: {
-                    SettingsLinkLabel(
-                        title: String(localized: String.LocalizationValue(TellIntroCopy.showAgainKey)),
-                        icon: "sparkles"
-                    )
-                }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("settings-show-intro")
 
                 SettingsDivider(leading: 52)
 
@@ -378,10 +415,10 @@ private struct InstantStartSettingsLabel: View {
 
     var body: some View {
         SettingsRowLabel(
-            title: String(localized: "Keep ready automatically"),
+            title: String(localized: "Instant start"),
             detail: dictation.keyboardSessionEnabled
                 ? InstantStartStatus.line(dictation)
-                : String(localized: "Starts immediately, with an orange dot and a little more battery use.")
+                : String(localized: "Keeps the microphone open and uses more battery.")
         )
     }
 }

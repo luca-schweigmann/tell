@@ -8,7 +8,10 @@ extension LocalSTT {
     private static func appleSpeech(_ pcm: [Int16], profile: DictationProfile, terms: [String]) async throws -> Output {
         guard !pcm.isEmpty else { return Output(text: "", ms: 0, engine: "appleSpeech") }
         let start = Date()
-        let requested = profile.language == "auto" ? Locale.current : Locale(identifier: profile.language)
+        // Apple erkennt immer in genau einer Sprache: bei mehreren gewählten in der ersten
+        let languages = LanguageSelection(profile.language)
+        let requested = languages.codes.isEmpty ? Locale.current
+            : Locale(identifier: languages.codes.count > 1 ? languages.codes[0] : profile.language)
         guard let locale = await SpeechTranscriber.supportedLocale(equivalentTo: requested),
               await SpeechTranscriber.installedLocales.contains(locale),
               let format = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16_000, channels: 1, interleaved: false),
@@ -43,10 +46,11 @@ extension LocalSTT {
             case .parakeet: choice.engine = .parakeet
             case .appleSpeech:
                 guard #available(macOS 26, *) else { throw STTError.notReady }
-                return try await Self.appleSpeech(pcm, profile: profile, terms: terms)
+                let out = try await Self.appleSpeech(pcm, profile: profile, terms: terms)
+                return fileChunk ? out : out.checked(LanguageSelection(profile.language))
             case .standard: break
             }
-            choice.language = CohereLanguage(rawValue: profile.language) ?? .auto
+            choice.languages = LanguageSelection(profile.language)
             choice.mode = profile.fillersOff ? .clean : .verbatim
         }
         if choice.engine == .parakeet { try await loadOrDownload(allowDownload: false) }
@@ -65,7 +69,9 @@ enum FileTranscription {
     }
 
     enum Failure: LocalizedError {
-        case tooLarge, tooLong, unsupported, unreadable, empty, history, privateMode
+        case tooLarge, tooLong, unsupported, unreadable, empty, notUnderstood, privateMode
+        /// Erkannt, aber nicht gespeichert. Der Text reist mit, damit ihn der Aufrufer anbieten kann.
+        case history(text: String)
         var errorDescription: String? {
             switch self {
             case .unsupported: "Wähle eine lokale Audio- oder Videodatei."
@@ -73,6 +79,7 @@ enum FileTranscription {
             case .tooLong: "Die Tonspur darf höchstens zwei Stunden lang sein."
             case .unreadable: "Die Tonspur konnte nicht vollständig gelesen werden."
             case .empty: "Keine Sprache erkannt."
+            case .notUnderstood: "Nicht verstanden: Der Text passt zu keiner gewählten Sprache."
             case .history: "Das Ergebnis konnte nicht gespeichert werden."
             case .privateMode: "Dateien können im Inkognitomodus nicht im Verlauf gespeichert werden."
             }
@@ -117,13 +124,17 @@ enum FileTranscription {
         return samples
     }
 
-    static func run(_ url: URL, profile: DictationProfile?, original: HistoryItem? = nil,
+    typealias Recognize = @Sendable ([Int16], DictationProfile?, [String]) async throws -> LocalSTT.Output
+    static let local: Recognize = {
+        try await LocalSTT.shared.recognizeProfile($0, profile: $1, terms: $2, fileChunk: true)
+    }
+
+    /// `languages` ohne Standardwert: Nur der Aufrufer kennt seine Einstellungen (App oder `TELL_DEFAULTS_SUITE` der CLI).
+    static func run(_ url: URL, profile: DictationProfile?, original: HistoryItem? = nil, languages: LanguageSelection,
                     incognito: @MainActor @Sendable () -> Bool = { false },
-                    makeSpool: @Sendable (URL) throws -> RecordingSpool = { try RecordingSpool(directory: $0) },
+                    makeSpool: @Sendable (URL) throws -> RecordingSpool = DeviceHistory.spool,
                     historyOverride: DictationHistory? = nil,
-                    recognize: @Sendable ([Int16], DictationProfile?, [String]) async throws -> LocalSTT.Output = {
-                        try await LocalSTT.shared.recognizeProfile($0, profile: $1, terms: $2, fileChunk: true)
-                    }) async throws -> Result {
+                    recognize: Recognize = FileTranscription.local) async throws -> Result {
         let privacy = AgentPrivacyStore()
         let locked = privacy.load().deviceOnly || (original?.id ?? 0) < 0
         let pcm = try await decode(url)
@@ -145,6 +156,7 @@ enum FileTranscription {
             if !result.text.isEmpty { pieces.append(result.text) }
         }
         let raw = pieces.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard (profile.map { LanguageSelection($0.language) } ?? languages).foreignScript(in: raw) == nil else { throw Failure.notUnderstood }
         let text = profile?.process(raw, terms: glossary.terms, aliases: glossary.aliases)
             ?? LocalPostprocess.process(raw, terms: glossary.terms, aliases: glossary.aliases)
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw Failure.empty }
@@ -157,7 +169,9 @@ enum FileTranscription {
         if reuseOriginal {
             audio = url
         } else {
-            let spool = try makeSpool(deviceOnly ? DeviceHistory.directory : RecordingStore.dir)
+            guard let spool = try? makeSpool(deviceOnly ? DeviceHistory.directory : RecordingStore.dir) else {
+                throw Failure.history(text: text)
+            }
             for index in stride(from: 0, to: pcm.count, by: 32_000) {
                 spool.append(Array(pcm[index..<min(index + 32_000, pcm.count)]))
                 spool.flushNow()
@@ -165,7 +179,7 @@ enum FileTranscription {
             let finalized = spool.finish()
             guard let file = finalized.url, finalized.complete else {
                 spool.discard()
-                throw Failure.history
+                throw Failure.history(text: text)
             }
             audio = RecordingStore.markDone(file)
         }
@@ -178,7 +192,7 @@ enum FileTranscription {
         let source = original?.sourceFile ?? (original == nil ? url.lastPathComponent : "Diktat")
         guard let id = history.record(app: original?.app, mode: original == nil ? "file" : "reprocess",
                                       raw: raw, text: text, sttMs: ms, polishMs: nil,
-                                      recording: audio.lastPathComponent, sourceFile: source) else { throw Failure.history }
+                                      recording: audio.lastPathComponent, sourceFile: source) else { throw Failure.history(text: text) }
         saved = true
         return Result(id: deviceOnly ? -id : id, text: text, audio: audio, source: source)
     }

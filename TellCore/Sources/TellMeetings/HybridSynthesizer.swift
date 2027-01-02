@@ -12,23 +12,28 @@ public protocol NoteEnricher: Sendable {
 }
 
 /// Lokal und deterministisch: liefert die wörtlichen Sätze aus den Belegsegmenten, die zur Notiz passen, als Kandidaten.
-/// Der Synthesizer verdichtet sie danach (`NoteCondenser`) und prüft jede Zeile mit `NoteStyle` und `NumberGuard`.
+/// Der Synthesizer prüft jede Zeile mit `NumberGuard` und verdichtete Zeilen zusätzlich mit `NoteStyle`.
 public struct ExtractiveEnricher: NoteEnricher {
     public let name = "extractive-v1"
     public let endpoint: URL? = nil
+    /// Grenze für Vorschläge zur Verdichtung. Wörtliche Korrekturen bleiben auch danach erhalten.
     public var maxPerNote = 3
     public init() {}
 
     public func enrich(note: MeetingNote, evidence: [TranscriptSegment], meeting: Meeting) async throws -> [EvidencedClaim] {
         let noteWords = TextTools.contentWords(note.text)
+        if noteWords.isEmpty {
+            return HybridSynthesizer.sources(for: note.text, in: evidence, segments: meeting.segments).compactMap {
+                guard TranscriptStatement($0.quote) != nil else { return nil }
+                return EvidencedClaim(text: $0.quote, kind: .fact, evidence: [$0])
+            }
+        }
         var out: [EvidencedClaim] = []
         for seg in evidence {
             for s in TextTools.sentences(seg.text) where TextTools.overlap(noteWords, TextTools.contentWords(s)) > 0 {
-                let commitment = HybridSynthesizer.isCommitment(s)
-                out.append(EvidencedClaim(text: s, kind: commitment ? .todo : (HybridSynthesizer.isDecision(s) ? .decision : .fact),
-                                          evidence: [Evidence(segment: seg, quote: s)],
-                                          speakerId: commitment ? seg.attribution.speakerId : nil))
-                if out.count >= maxPerNote { return out }
+                guard out.count < maxPerNote || TranscriptStatement.needsOriginal(s),
+                      let statement = TranscriptStatement(s) else { continue }
+                out.append(statement.claim(in: seg))
             }
         }
         return out
@@ -67,6 +72,10 @@ public struct MeetingSummary: Codable, Sendable {
     public var todos: [EvidencedClaim]
     public var unsure: [RejectedClaim]
     public var enricher: String
+    /// Weitere Entscheidungen und bei leerem Notizblatt der Überblick, jeweils mit Originalstelle.
+    public var overview: [EvidencedClaim] = []
+    /// Nach einer Zeitüberschreitung ist die Extraktion sofort lesbar. Beim nächsten Öffnen erneut versuchen.
+    public internal(set) var provisional: Bool?
     public var guardVersion = "numberguard-claim-binding-v1"
 }
 
@@ -84,17 +93,20 @@ public struct HybridSynthesizer: Sendable {
         self.enricher = enricher; self.permit = permit
     }
 
-    static let decisionCues = ["beschlossen", "entschieden", "vereinbart", "festgelegt", "machen wir", "einigen uns",
-                               "geeinigt", "abgemacht", "wir nehmen", "agreed", "decided"]
-    static let commitmentCues = ["ich schicke", "ich schick", "schicke ich", "ich mache", "mache ich", "ich kümmere",
-                                 "kümmere mich", "ich melde mich", "melde mich", "ich schreibe", "ich bereite", "bereite ich",
-                                 "ich organisiere", "ich buche", "ich frage", "frage ich", "ich kläre", "kläre ich", "ich prüfe",
-                                 "prüfe ich", "ich übernehme", "übernehme ich", "ich besorge", "ich erstelle", "ich sende",
-                                 "i will send", "i'll send"]
+    /// Ein Budget für alle Stichpunkte und Abschnitte einer interaktiven Zusammenfassung.
+    public init(interactive enricher: any NoteEnricher, budget: Duration = .seconds(8)) {
+        if var model = enricher as? FoundationModelsEnricher {
+            model.deadline = .now + budget
+            self.init(enricher: model)
+        } else {
+            self.init(enricher: enricher)
+        }
+    }
+
     static let noteTodoPrefixes = ["todo", "to-do", "to do", "[ ]", "→", "->", "aufgabe:"]
 
-    static func isDecision(_ s: String) -> Bool { let l = s.lowercased(); return decisionCues.contains { l.contains($0) } }
-    static func isCommitment(_ s: String) -> Bool { let l = s.lowercased(); return commitmentCues.contains { l.contains($0) } }
+    static func isDecision(_ s: String) -> Bool { TranscriptStatement(s)?.kind == .decision }
+    static func isCommitment(_ s: String) -> Bool { TranscriptStatement(s)?.kind == .todo }
 
     public func synthesize(_ meeting: Meeting) async throws -> MeetingSummary {
         if let url = enricher.endpoint {
@@ -111,12 +123,20 @@ public struct HybridSynthesizer: Sendable {
         var unsure: [RejectedClaim] = []
         var usedSegments = Set<String>()
         var claimedSegments = Set<String>()
+        var provisional = false
 
         for (note, anchor) in zip(meeting.notes, anchors) {
+            try Task.checkCancellation()
             let evidence = anchor.segmentIds.compactMap { id in effective.first { $0.id == id } }
-            let raw = evidence.isEmpty ? [] : try await enricher.enrich(note: note, evidence: evidence, meeting: meeting)
+            let raw: [EvidencedClaim]
+            if evidence.isEmpty { raw = [] }
+            else if let model = enricher as? FoundationModelsEnricher {
+                raw = try await model.enrich(note: note, evidence: evidence, meeting: meeting, provisional: &provisional)
+            } else {
+                raw = try await enricher.enrich(note: note, evidence: evidence, meeting: meeting)
+            }
             var kept: [EvidencedClaim] = []
-            for c in raw {
+            func consider(_ c: EvidencedClaim) {
                 switch refine(c, note: note.text, segments: segments, notes: meeting.notes) {
                 case .keep(let k):
                     if !kept.contains(where: { $0.text == k.text }) { kept.append(k) }
@@ -127,9 +147,19 @@ public struct HybridSynthesizer: Sendable {
                     unsure.append(r)
                 }
             }
+            raw.forEach(consider)
+            // Ein verworfener Modellvorschlag darf die Originalstelle nicht verdecken.
+            if let model = enricher as? FoundationModelsEnricher, model.generate != nil,
+               evidence.contains(where: { TranscriptStatement.needsOriginal($0.text) }) {
+                let covered = Set(kept.flatMap(\.evidence))
+                let originals = try await model.fallback.enrich(note: note, evidence: evidence, meeting: meeting)
+                for c in originals where TranscriptStatement.needsOriginal(c.text) && covered.isDisjoint(with: c.evidence) {
+                    consider(c)
+                }
+            }
             anchor.windowSegmentIds.forEach { usedSegments.insert($0) }
             anchor.segmentIds.forEach { usedSegments.insert($0) }
-            let sources = Self.sources(for: note.text, in: evidence)
+            let sources = Self.sources(for: note.text, in: evidence, segments: segments)
             bullets.append(EnrichedBullet(noteId: note.id, original: note.text, typedAtOffset: note.typedAtOffset,
                                           scope: anchor.scope, claims: kept, sources: sources.isEmpty ? nil : sources))
         }
@@ -143,8 +173,9 @@ public struct HybridSynthesizer: Sendable {
             }
         }
         for seg in effective {
-            for s in TextTools.sentences(seg.text) where Self.isCommitment(s) {
-                let c = EvidencedClaim(text: s, kind: .todo, evidence: [Evidence(segment: seg, quote: s)], speakerId: seg.attribution.speakerId)
+            for sentence in TextTools.sentences(seg.text) {
+                guard let statement = TranscriptStatement(sentence), statement.kind == .todo else { continue }
+                let c = statement.claim(in: seg)
                 switch refine(c, note: "", segments: segments, notes: meeting.notes) {
                 case .keep(let k): todos.append(k)
                 case .redundant: break
@@ -157,22 +188,59 @@ public struct HybridSynthesizer: Sendable {
         // dieselbe Aussage kann als Notiz-Ergänzung und als Zusage durchfallen: einmal zählen
         var seen = Set<String>()
         unsure = unsure.filter { seen.insert($0.claim.text + "|" + ($0.claim.evidence.first?.segmentId ?? "")).inserted }
-        return MeetingSummary(bullets: bullets, gaps: gaps, todos: todos, unsure: unsure, enricher: enricher.name)
+        let overview = try Self.overview(effective, bullets: bullets, todos: todos)
+        return MeetingSummary(bullets: bullets, gaps: gaps, todos: todos, unsure: unsure, enricher: enricher.name,
+                              overview: overview, provisional: provisional ? true : nil)
+    }
+
+    /// Entscheidungen aus dem ganzen Gespräch, auch außerhalb der Notizfenster. Ohne Stichpunkte
+    /// zusätzlich je 90 Sekunden ein belegter Satz. Keine weitere Modellrunde.
+    private static func overview(_ segments: [TranscriptSegment], bullets: [EnrichedBullet],
+                                 todos: [EvidencedClaim]) throws -> [EvidencedClaim] {
+        let shown = (bullets.flatMap(\.claims) + todos).flatMap(\.evidence)
+        var sections = Set<Double>()
+        var lines: [EvidencedClaim] = []
+        for seg in segments {
+            try Task.checkCancellation()
+            let section = (seg.t0 / 90).rounded(.down)
+            for sentence in TextTools.sentences(seg.text) {
+                guard let statement = TranscriptStatement(sentence), statement.kind != .todo else { continue }
+                let decision = statement.kind == .decision
+                let sample = bullets.isEmpty && sections.count < 12 && !sections.contains(section)
+                    && TextTools.contentWords(sentence).count >= 3
+                let repeated = decision ? nil : lines.firstIndex {
+                    $0.text == sentence && $0.evidence.first?.speakerId == seg.attribution.speakerId
+                }
+                guard decision || sample || repeated != nil,
+                      !shown.contains(where: { $0.segmentId == seg.id && sentence.contains($0.quote) }) else { continue }
+                let c = statement.claim(in: seg)
+                guard NumberGuard.verify(c, segments: segments).isEmpty else { continue }
+                if let index = repeated {
+                    if lines[index].evidence.last != c.evidence.first { lines[index].evidence += c.evidence }
+                    continue
+                }
+                lines.append(c)
+                if !decision { sections.insert(section) }
+            }
+        }
+        return lines
     }
 
     enum Refined { case keep(EvidencedClaim), redundant, reject(RejectedClaim) }
 
-    /// Eine Aussage des Enrichers zur Notizzeile machen: schon gut (kurz, sachlich, kein Zitat) oder verdichten.
-    /// Danach muss sie NumberGuard und `NoteStyle` bestehen, sonst wird sie weggelassen und gezählt.
+    /// Verdichtete Zeilen müssen NoteStyle bestehen. Bei Korrekturen bleibt der Wortlaut am Beleg.
     func refine(_ c: EvidencedClaim, note: String, segments: [TranscriptSegment], notes: [MeetingNote]) -> Refined {
-        if case .userNote = c.origin {
-            let v = NumberGuard.verify(c, segments: segments, notes: notes)
-            return v.isEmpty ? .keep(c) : .reject(RejectedClaim(claim: c, reasons: v.map(\.description)))
+        func checked(_ claim: EvidencedClaim) -> Refined {
+            let violations = NumberGuard.verify(claim, segments: segments, notes: notes)
+            return violations.isEmpty ? .keep(claim) : .reject(RejectedClaim(claim: claim, reasons: violations.map(\.description)))
+        }
+        if case .userNote = c.origin { return checked(c) }
+        if let quote = c.evidence.first?.quote, TranscriptStatement.needsOriginal(quote) {
+            return checked(c)
         }
         if NoteStyle.issues(c.text, kind: c.kind, segments: segments).isEmpty {
             if !note.isEmpty, NoteCondenser.isCovered(c.text, by: note) { return .redundant }
-            let v = NumberGuard.verify(c, segments: segments, notes: notes)
-            return v.isEmpty ? .keep(c) : .reject(RejectedClaim(claim: c, reasons: v.map(\.description)))
+            return checked(c)
         }
         guard let candidates = NoteCondenser.candidates(c.text, kind: c.kind, note: note) else { return .redundant }
         var reasons = ["nicht sicher verdichtet"]
@@ -189,13 +257,14 @@ public struct HybridSynthesizer: Sendable {
 
     /// Belege für Zahlen in Lucas Zeile: Satz aus dem verankerten Transkript mit gleichem Wert (und gleicher Einheit,
     /// wenn beide eine haben). Lucas Zahl bleibt Nutzerquelle; der Beleg zeigt nur, wer sie wann gesagt hat.
-    static func sources(for note: String, in evidence: [TranscriptSegment]) -> [Evidence] {
+    static func sources(for note: String, in evidence: [TranscriptSegment], segments: [TranscriptSegment]) -> [Evidence] {
         var out: [Evidence] = []
         for q in NumberGuard.quantities(note) {
             search: for seg in evidence {
                 for s in TextTools.sentences(seg.text) {
                     if NumberGuard.quantities(s).contains(where: { $0.value == q.value && (q.unit == nil || $0.unit == nil || $0.unit == q.unit) }) {
                         let e = Evidence(segment: seg, quote: s)
+                        guard NumberGuard.verify(EvidencedClaim(text: s, kind: .fact, evidence: [e]), segments: segments).isEmpty else { continue }
                         if !out.contains(e) { out.append(e) }
                         break search
                     }
@@ -222,6 +291,7 @@ public struct HybridSynthesizer: Sendable {
             var line: String?, excerpt = Evidence(segment: first, quote: sentence)
             search: for seg in g {
                 for s in TextTools.sentences(seg.text) {
+                    guard TranscriptStatement(s) != nil, !TranscriptStatement.needsOriginal(s) else { continue }
                     for t in NoteCondenser.candidates(s, kind: .fact, note: "") ?? [] {
                         let claim = EvidencedClaim(text: t, kind: .fact, evidence: [Evidence(segment: seg, quote: s)])
                         if NumberGuard.verify(claim, segments: all.isEmpty ? segs : all).isEmpty,
@@ -431,7 +501,7 @@ enum NoteCondenser {
         return s[s.index(after: i)...].trimmingCharacters(in: .whitespaces)
     }
 
-    static let clauseSplit = try! NSRegularExpression(pattern: #"\s*[,;:]\s+(?:(?:aber|sondern|jedoch|und dann)\s+)?|\s+(?:aber|sondern|jedoch|und dann)\s+"#, options: [.caseInsensitive])
+    static let clauseSplit = try! NSRegularExpression(pattern: #"\s*[,;:]\s+(?:(?:aber|jedoch|und dann)\s+)?|\s+(?:aber|jedoch|und dann)\s+"#, options: [.caseInsensitive])
 
     static func clauses(_ s: String) -> [String] {
         let ns = s as NSString
@@ -655,39 +725,50 @@ enum NoteCondenser {
         }
     }
 
+    /// Die Frist einer eindeutigen Zusage.
+    static func deadline(_ words: [String]) -> Range<Int>? {
+        if let b = words.firstIndex(where: { $0.lowercased() == "bis" }), b + 1 < words.endIndex {
+            var end = b + 1
+            while end + 1 < words.endIndex, isLower(words[end]) || isNumberToken(words[end]) && words[end].hasSuffix("."),
+                  !weekdays.contains(words[end].lowercased()), !["heute", "morgen", "übermorgen"].contains(words[end]) { end += 1 }
+            return b..<(end + 1)
+        }
+        for i in words.indices {
+            let word = words[i].lowercased()
+            if ["heute", "morgen", "übermorgen"].contains(word) { return i..<(i + 1) }
+            if i + 1 < words.endIndex, word == "nächste" || (word == "am" && weekdays.contains(words[i + 1].lowercased())) {
+                return i..<(i + 2)
+            }
+        }
+        return nil
+    }
+
     /// „Ich schicke dir bis Freitag den Entwurf für den Flyer“ → „Entwurf für Flyer schicken, bis Freitag“
     static func commitment(_ s: String) -> String? {
         for clause in clauses(s) {
-            var toks = tokens(clause)
+            let toks = tokens(clause)
             let lower = toks.map { $0.lowercased() }
-            guard let i = lower.firstIndex(of: "ich") else { continue }
-            guard let j = [i + 1, i - 1].first(where: { $0 >= 0 && $0 < toks.count && commitVerbs[lower[$0]] != nil }),
-                  let inf = commitVerbs[lower[j]] else { return nil }
-            var drop = Set([i, j])
-            // Frist
+            guard let subject = lower.firstIndex(of: "ich"),
+                  let action = [subject + 1, subject - 1].first(where: { lower.indices.contains($0) && commitVerbs[lower[$0]] != nil }),
+                  let inf = commitVerbs[lower[action]] else { continue }
+            var drop = Set([subject, action])
             var due: String?
-            if let b = lower.firstIndex(of: "bis"), b + 1 < toks.count {
-                var end = b + 1
-                while end < toks.count - 1, isLower(toks[end]) || isNumberToken(toks[end]) && toks[end].hasSuffix("."),
-                      !weekdays.contains(lower[end]), lower[end] != "morgen" { end += 1 }
-                due = toks[b...end].joined(separator: " ")
-                for k in b...end { drop.insert(k) }
-            } else if let m = lower.firstIndex(where: { $0 == "morgen" || $0 == "übermorgen" }) {
-                due = toks[m]; drop.insert(m)
-            } else if let w = lower.firstIndex(of: "nächste"), w + 1 < toks.count {
-                due = "nächste \(toks[w + 1])"; drop.insert(w); drop.insert(w + 1)
+            if let range = deadline(toks) {
+                due = ([lower[range.lowerBound]] + toks[range.dropFirst()]).joined(separator: " ")
+                drop.formUnion(range)
+                if range.lowerBound > 0, lower[range.lowerBound - 1] == "erst" { drop.insert(range.lowerBound - 1) }
             }
             for (k, w) in lower.enumerated() where articles.contains(w) || possessives.contains(w) || fillers.contains(w)
                 || ["dir", "dich", "euch", "ihnen", "mich", "uns", "ihm"].contains(w) { drop.insert(k) }
             var verb = inf
-            if let last = lower.last, separableParticles.contains(last), toks.count - 1 > j, !drop.contains(toks.count - 1) {
+            if let last = lower.last, separableParticles.contains(last), toks.count - 1 > action, !drop.contains(toks.count - 1) {
                 drop.insert(toks.count - 1)
                 if !inf.hasPrefix(last) { verb = last + inf }
             }
-            toks = toks.enumerated().filter { !drop.contains($0.offset) }.map(\.element)
-            guard !toks.isEmpty || due != nil else { return nil }
-            if toks.contains(where: { NoteStyle.personal.contains($0.lowercased()) }) { return nil }
-            let task = TextTools.capitalizedFirst((toks + [verb]).joined(separator: " "))
+            let object = toks.enumerated().filter { !drop.contains($0.offset) }.map(\.element)
+            guard !object.isEmpty || due != nil || verb == "anrufen" else { return nil }
+            if object.contains(where: { NoteStyle.personal.contains($0.lowercased()) }) { return nil }
+            let task = TextTools.capitalizedFirst((object + [verb]).joined(separator: " "))
             return due.map { "\(task), \($0)" } ?? task
         }
         return nil
@@ -768,7 +849,7 @@ public struct OpenItem: Sendable, Equatable {
     public static func make(_ s: MeetingSummary) -> [OpenItem] {
         var items: [OpenItem] = []
         var used = Set<String>()
-        let commitments = s.bullets.flatMap { $0.claims.filter { $0.kind == .todo } } + s.todos.filter { $0.origin == .transcript }
+        let commitments = s.todos.filter { $0.origin == .transcript } + s.bullets.flatMap { $0.claims.filter { $0.kind == .todo } }
         for b in s.bullets where HybridSynthesizer.isTodoNote(b.original) {
             let text = HybridSynthesizer.cleanTodo(b.original)
             let words = TextTools.contentWords(text)

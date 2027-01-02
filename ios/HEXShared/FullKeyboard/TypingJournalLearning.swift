@@ -115,37 +115,92 @@ extension TypingJournalSnapshot {
         DictationLearningRule.learned(from: dictationFixes)
     }
 
-    /// Every language's learned fixes, one per id: with Learn each language separately on, a
-    /// fix made only in one language is listed too, and one made in two is listed once. A
-    /// journal with no tagged fixes is the shared list.
-    func learnedDictationFixesByLanguage() -> [DictationLearnedFix] {
-        let languages = Set(dictationFixes.compactMap(\.language))
-        guard !languages.isEmpty else { return learnedDictationFixes }
-        var fixes: [DictationLearnedFix] = []
-        var seen: Set<String> = []
-        for language in languages.sorted() {
-            for fix in DictationLearningRule.learned(
-                from: dictationFixes.filter { $0.language == nil || $0.language == language }
-            ) where seen.insert(fix.id).inserted {
-                fixes.append(fix)
-            }
-        }
-        return fixes
-    }
-
-    /// `language` keeps a dictation's fixes to those made in it and the ones never tagged
-    /// (`Learn each language separately`); nil keeps every language's.
-    func dictationCorrections(disabled: Set<String>, language: String? = nil) -> [DictationCorrection] {
-        let fixes = if let language {
-            DictationLearningRule.learned(from: dictationFixes.filter { $0.language == nil || $0.language == language })
-        } else {
-            learnedDictationFixes
-        }
-        return fixes.filter { !disabled.contains($0.id) }.map(\.correction)
+    /// The fixes dictation applies, minus the ones you switched off.
+    func dictationCorrections(disabled: Set<String>) -> [DictationCorrection] {
+        learnedDictationFixes.filter { !disabled.contains($0.id) }.map(\.correction)
     }
 
     func count(of outcome: DictationOutcome) -> Int {
         dictationOutcomes.reduce(0) { $0 + ($1.outcome == outcome ? 1 : 0) }
+    }
+}
+
+/// A typing fix as Typing insights lists it: every time you fixed `typed` to `final`.
+nonisolated struct TypingLearnedFix: Equatable, Sendable, Identifiable {
+    /// Both as `TypingLearning.key`.
+    struct ID: Hashable, Sendable {
+        let typed: String
+        let final: String
+    }
+
+    let id: ID
+    var final: String
+    var count: Int
+
+    var typed: String { id.typed }
+
+    /// What you entered as the word for `typed`, or nil when the keys could never apply it.
+    func target(from input: String) -> String? {
+        let word = TypingLearning.straight(input.trimmingCharacters(in: .whitespacesAndNewlines))
+        return TypingLearning.isWord(word) && TypingLearning.key(word) != typed ? word : nil
+    }
+}
+
+/// What became of changing or deleting one typing fix.
+nonisolated enum TypingFixChange: Equatable, Sendable {
+    case saved
+    /// Deleted or changed meanwhile.
+    case missing
+    /// Couldn't be read or written; nothing changed.
+    case failed
+}
+
+nonisolated extension TypingJournalSnapshot {
+    /// The fixes the keys can learn from, most often made first.
+    var learnedTypingFixes: [TypingLearnedFix] {
+        var fixes: [TypingLearnedFix.ID: TypingLearnedFix] = [:]
+        var chosen: Set<TypingLearnedFix.ID> = []
+        for correction in corrections {
+            guard let id = correction.fixID else { continue }
+            var fix = fixes[id] ?? TypingLearnedFix(id: id, final: correction.final, count: 0)
+            fix.count += 1
+            // As you entered it, else without a sentence-start capital.
+            if correction.chosenAt != nil {
+                chosen.insert(id)
+                fix.final = correction.final
+            } else if !chosen.contains(id), TypingLearning.straight(correction.final) == id.final {
+                fix.final = correction.final
+            }
+            fixes[id] = fix
+        }
+        return fixes.values.sorted {
+            ($1.count, $0.id.typed, $0.id.final) < ($0.count, $1.id.typed, $1.id.final)
+        }
+    }
+
+    /// Makes `target` the one word for the typo of fix `id`, taking back every time you kept the
+    /// typo or fixed it the other way round; nil deletes the fix. False when there is no such fix.
+    mutating func change(_ id: TypingLearnedFix.ID, to target: String?, at now: TimeInterval) -> Bool {
+        guard corrections.contains(where: { $0.fixID == id }) else { return false }
+        guard let target else {
+            corrections.removeAll { $0.fixID == id }
+            return true
+        }
+        // Later than an earlier choice, whatever the clock says.
+        let at = max(now, (corrections.compactMap(\.chosenAt).max() ?? 0).nextUp)
+        corrections = corrections.compactMap { correction in
+            var correction = correction
+            if correction.fixID?.typed == id.typed {
+                correction.final = target
+                correction.chosenAt = at
+                return correction
+            }
+            guard TypingLearning.key(correction.final) == id.typed else { return correction }
+            let takenBack = correction.kind == .undone || correction.kind == .keptTyped
+                || TypingLearning.key(correction.typed) == TypingLearning.key(target)
+            return takenBack ? nil : correction
+        }
+        return true
     }
 }
 
@@ -154,13 +209,46 @@ extension TypingJournalSnapshot {
 nonisolated struct TypingLearning: Equatable, Sendable {
     static let minimumCount = 2
 
-    /// Lowercased typo → the word you fixed it to, at least twice and only that way.
+    /// Lowercased typo → the word you fixed it to, at least twice and only that way, or the one
+    /// you entered for it in Typing insights.
     var typos: [String: String] = [:]
+    /// The typos whose word you entered, and when.
+    var chosen: [String: TimeInterval] = [:]
     /// Lowercased words you kept as typed at least twice (undoing autocorrect with
     /// backspace, or tapping what you typed); autocorrect never rewrites them again.
     var rejected: Set<String> = []
+    /// A repeated undo also removes that particular suggestion from the strip.
+    var declined: [String: Set<String>] = [:]
     /// Single-word spellings proven across dictations, carried over to typing.
     var dictationWords: [String] = []
+    /// How far your own fixes lean a word the same letters spell with and without an
+    /// apostrophe (`apostropheWords`) toward the apostrophe, in nats: ln((times you ended
+    /// with the apostrophe + 1) / (times you ended without + 1)), keyed by its plain letters
+    /// ("its"). Read through `apostropheLean(from:to:)`.
+    var apostropheLeans: [String: Double] = [:]
+
+    /// The plain letters of `AutocorrectEngine.contextGroups`' apostrophe pairs ("its" for
+    /// its and it's). Their fixes and undos lean the choice (`apostropheLeans`) instead of
+    /// blocking the word: you mean "its" in some sentences and "it's" in others.
+    static let apostropheWords: Set<String> = ["id", "ill", "hell", "shell", "wed", "lets", "well", "were", "its"]
+    static let maximumApostropheLean = 4.0
+
+    /// `word` lowercased without its apostrophes when it is one of `apostropheWords`.
+    static func apostropheKey(_ word: String) -> String? {
+        let key = word.lowercased().filter { $0 != "'" && $0 != "’" }
+        return apostropheWords.contains(key) ? key : nil
+    }
+
+    /// Your lean from `from`, the plain spelling of one of `apostropheWords` ("its"), toward
+    /// `to`, its apostrophe spelling ("it's"): positive when you usually end with the
+    /// apostrophe, negative when you usually keep it plain, 0 without history. Only that way
+    /// round: an "it's" autocorrect made from your "its" was already leaned once, so the next
+    /// word alone may take it back ("it's tail" to "its tail").
+    func apostropheLean(from: String, to: String) -> Double {
+        guard let key = Self.apostropheKey(to), Self.apostropheKey(from) == key,
+              !from.contains("'"), !from.contains("’"), to.contains("'") || to.contains("’") else { return 0 }
+        return apostropheLeans[key] ?? 0
+    }
 
     static func singleWords(from fixes: [DictationCorrection]) -> [String] {
         var seen = Set<String>()
@@ -175,35 +263,55 @@ nonisolated struct TypingLearning: Equatable, Sendable {
     }
 
     static func derive(from corrections: [TypingJournalCorrection]) -> TypingLearning {
+        // A fix, an undo or a keep between "its" and "it's" counts toward the one you ended with.
+        var endings: [String: (apostrophe: Int, plain: Int)] = [:]
+        for correction in corrections where correction.kind != .autocorrected && correction.teaches {
+            let typed = Self.key(correction.typed), final = Self.key(correction.final)
+            guard typed != final, let key = apostropheKey(final), apostropheKey(typed) == key else { continue }
+            if final.contains("'") { endings[key, default: (0, 0)].apostrophe += 1 } else { endings[key, default: (0, 0)].plain += 1 }
+        }
+        let leans = endings.mapValues { counts in
+            min(maximumApostropheLean, max(-maximumApostropheLean, log(Double(counts.apostrophe + 1) / Double(counts.plain + 1))))
+        }
+
         var rejections: [String: Int] = [:]
+        var pairs: [String: [String: Int]] = [:]
         for correction in corrections where correction.kind == .undone || correction.kind == .keptTyped {
-            rejections[correction.final.lowercased(), default: 0] += 1
+            let final = key(correction.final)
+            if let key = apostropheKey(final), apostropheKey(correction.typed) == key { continue }
+            rejections[final, default: 0] += 1
+            pairs[final, default: [:]][key(correction.typed), default: 0] += 1
         }
         let rejected = Set(rejections.filter { $0.value >= minimumCount }.keys)
 
         // typo → lowercased word → (spelling, count)
         var fixes: [String: [String: (spelling: String, count: Int)]] = [:]
-        for correction in corrections where (correction.kind == .retyped || correction.kind == .picked) && correction.teaches {
-            let typo = correction.typed.lowercased()
-            let word = correction.final.lowercased()
-            guard typo.count >= 2, isWord(typo), isWord(word), typo != word,
-                  !word.hasPrefix(typo) // a completion, not a fix
-            else { continue }
-            var entry = fixes[typo, default: [:]][word] ?? (spelling: correction.final, count: 0)
+        var typos: [String: String] = [:], chosen: [String: TimeInterval] = [:]
+        for correction in corrections {
+            guard let (typo, word) = correction.fixID.map({ ($0.typed, $0.final) }) else { continue }
+            let spelling = straight(correction.final)
+            if let at = correction.chosenAt, !rejected.contains(typo), at >= chosen[typo] ?? at {
+                (typos[typo], chosen[typo]) = (spelling, at)
+            }
+            guard correction.kind != .autocorrected || correction.chosenAt != nil else { continue }
+            var entry = fixes[typo, default: [:]][word] ?? (spelling: spelling, count: 0)
             entry.count += 1
             // Prefer the spelling without a sentence-start capital.
-            if correction.final == word { entry.spelling = word }
+            if spelling == word { entry.spelling = word }
             fixes[typo, default: [:]][word] = entry
         }
 
-        var typos: [String: String] = [:]
-        for (typo, words) in fixes where words.count == 1 && !rejected.contains(typo) {
+        for (typo, words) in fixes where chosen[typo] == nil && words.count == 1 && !rejected.contains(typo) {
             guard let only = words.first, only.value.count >= minimumCount,
                   fixes[only.key]?[typo] == nil // you never fixed it the other way round
             else { continue }
             typos[typo] = only.value.spelling
         }
-        return TypingLearning(typos: typos, rejected: rejected)
+        let declined = pairs.compactMapValues { counts -> Set<String>? in
+            let words = Set(counts.filter { $0.value >= minimumCount }.keys)
+            return words.isEmpty ? nil : words
+        }
+        return TypingLearning(typos: typos, chosen: chosen, rejected: rejected, declined: declined, apostropheLeans: leans)
     }
 
     /// Whether a word you erased (`typed`) is plausibly a slip of the one you typed in its place
@@ -258,16 +366,33 @@ nonisolated struct TypingLearning: Equatable, Sendable {
         uniqueKeysWithValues: KeyboardLanguage.allCases.map { ($0, $0.keyCoordinates()) }
     )
 
-    private static func isWord(_ text: String) -> Bool {
-        !text.isEmpty && text.allSatisfy { $0.isLetter || $0 == "'" || $0 == "’" }
+    /// `word` with the straight apostrophe the keys look words up with (`SmartPunctuation.plain`).
+    static func straight(_ word: String) -> String { word.replacingOccurrences(of: "’", with: "'") }
+
+    /// How a word is told apart here: ignoring case and which apostrophe it has.
+    static func key(_ word: String) -> String { straight(word).lowercased() }
+
+    static func isWord(_ text: String) -> Bool {
+        text.contains(where: \.isLetter) && text.allSatisfy { $0.isLetter || $0 == "'" || $0 == "’" }
     }
 }
 
-extension TypingJournalCorrection {
+nonisolated extension TypingJournalCorrection {
+    /// The typing fix this teaches, if any: one word for another, no completion ("hel" →
+    /// "hello") unless you entered it, and nothing you turned down.
+    var fixID: TypingLearnedFix.ID? {
+        guard kind != .undone, kind != .keptTyped, teaches else { return nil }
+        let typo = TypingLearning.key(typed), word = TypingLearning.key(final)
+        guard typo.count >= 2, TypingLearning.isWord(typo), TypingLearning.isWord(word), typo != word,
+              chosenAt != nil || !word.hasPrefix(typo) else { return nil }
+        return .init(typed: typo, final: word)
+    }
+
     /// Whether this correction may be counted, listed and learned from: a word you erased and
     /// retyped only when it was a slip of the new one (`TypingLearning.isSlip`), so a change of
     /// mind ("Sunda" → "Saturday") teaches nothing, in a journal written before this check too.
+    /// A word you entered yourself always counts.
     var teaches: Bool {
-        kind != .retyped || TypingLearning.isSlip(typed: typed, final: final, language: language)
+        kind != .retyped || chosenAt != nil || TypingLearning.isSlip(typed: typed, final: final, language: language)
     }
 }

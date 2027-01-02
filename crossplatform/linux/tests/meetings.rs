@@ -10,6 +10,9 @@
 //!   I4  „Ich“ enthält nur das Mikrofon, „Gegenüber“ nur den Call-Ton, vollständig.
 //!   I5  Über 2 s ohne Ton oder Daten warnt das Mikrofon, vorher nie; ein fehlender Call-Ton wird genannt und verdeckt es nie.
 //!   I6  Der Speicherort steht ab dem Start fest. Lokale Meetings sehen weder Agents noch Webhooks.
+//!   I7  In der Pause läuft kein Aufnahmeprogramm und keine Uhr, es warnt keine Spur, und kein Text liegt in ihr.
+//!   I8  Fortsetzen verlässt die Pause nur mit mindestens einer offenen Spur, sonst nennt es den Grund.
+//!   I9  Wer in der Pause stoppt, beendet das Meeting zur Uhrzeit des Stopps. Die Dauer zählt die Pause nicht.
 
 mod support;
 
@@ -22,7 +25,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
-        atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst},
         Arc, Mutex,
     },
     thread::{self, ThreadId},
@@ -35,7 +38,7 @@ use tell_core::{
 };
 use tell_desktop::{
     extensions::{ActiveMeetingHandle, MeetingLauncher, MeetingsExtension},
-    meetings::{MeetingSession, MeetingStore},
+    meetings::{Meeting, MeetingSession, MeetingStore},
     server::{App, Extension, Extensions, Platform, Port, Server},
 };
 use tell_linux::{
@@ -59,6 +62,16 @@ fn origin(sample: i16) -> Option<usize> {
 
 // MARK: Rechner mit Ton
 
+/// Ein Zombie ist beendet. Enkel holt PID 1 ab, in der Codex-Cloud nie und in der Claude-Cloud spät: Am 24.12.2026 zählten
+/// sie hier noch als laufend.
+fn alive(pid: &u32) -> bool {
+    match fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(s) => !s.rsplit_once(") ").unwrap().1.starts_with(['Z', 'X']),
+        // ESRCH: zwischen Öffnen und Lesen verschwunden
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound && e.raw_os_error() != Some(3),
+    }
+}
+
 struct Desk {
     default_source: String,
     /// (Name, Bluetooth)
@@ -76,6 +89,8 @@ struct Studio {
     commands: Arc<Mutex<Vec<CaptureCommand>>>,
     /// Threads, die je ein Aufnahmeprogramm gestartet haben: Jedes Meeting hat genau einen eigenen
     recorders: Arc<Mutex<HashSet<ThreadId>>>,
+    /// Je Quelle: Das Aufnahmeprogramm startet, kommt aber nicht ans Gerät und endet sofort mit Fehler
+    refused: Arc<[AtomicBool; 2]>,
 }
 
 impl Studio {
@@ -87,12 +102,16 @@ impl Studio {
             File::options().read(true).write(true).open(path).unwrap()
         });
         let desk = Desk { default_source: "mikrofon".into(), sources: vec![("mikrofon", false)], sink: "boxen".into(), monitors: vec!["boxen"] };
-        Self { dir, desk: Arc::new(Mutex::new(desk)), pipes, commands: Arc::default(), recorders: Arc::default() }
+        Self { dir, desk: Arc::new(Mutex::new(desk)), pipes, commands: Arc::default(), recorders: Arc::default(), refused: Arc::default() }
     }
 
     fn set_output(&self, sink: &str, monitors: &[&'static str]) {
         let mut desk = self.desk.lock().unwrap();
         (desk.sink, desk.monitors) = (sink.into(), monitors.to_vec());
+    }
+
+    fn refuse(&self, sources: [bool; 2]) {
+        self.refused.iter().zip(sources).for_each(|(r, refused)| r.store(refused, SeqCst));
     }
 
     fn audio(&self, tools: &[&str]) -> Audio {
@@ -117,12 +136,17 @@ impl Studio {
             }))
         });
         let (dir, desk, commands, recorders) = (self.dir.path().to_path_buf(), self.desk.clone(), self.commands.clone(), self.recorders.clone());
+        let refused = self.refused.clone();
         let launch = move |c: &CaptureCommand| {
             commands.lock().unwrap().push(c.clone());
             recorders.lock().unwrap().insert(thread::current().id());
             let source = Self::connected(&desk.lock().unwrap(), c);
             // Startskript mit eigenem Kind, wie ein Wrapper um `pw-record`: Wer nur das Skript beendet, lässt das Mikrofon offen
             let mut sh = Command::new("sh");
+            if refused[source].load(SeqCst) {
+                sh.args(["-c", "exit 1"]);
+                return sh;
+            }
             sh.args(["-c", r#"cat "$1" & echo "$0 $PPID $$ $!" >> "$2"; wait"#, ["mic", "call"][source]]);
             sh.arg(dir.join(["mic", "call"][source])).arg(dir.join("pids"));
             sh
@@ -157,21 +181,19 @@ impl Studio {
     fn started(&self) -> Vec<(usize, u32)> {
         self.groups().into_iter().flat_map(|(s, _, w, c)| [(s, w), (s, c)]).collect()
     }
-    /// Auch ein Zombie hat noch einen Eintrag: „weg“ heißt beendet und abgeholt
     fn running(&self, source: usize) -> Vec<u32> {
-        self.started().into_iter().filter(|(s, pid)| *s == source && Path::new(&format!("/proc/{pid}")).exists()).map(|(_, pid)| pid).collect()
+        self.started().into_iter().filter(|(s, pid)| *s == source && alive(pid)).map(|(_, pid)| pid).collect()
     }
     /// Direkte Kinder (Wächter) muss Tell sofort abgeholt haben (kein Zombie); Enkel holt PID 1 asynchron ab, keiner darf leben.
     fn assert_all_ended(&self, when: &str) {
         for (source, guard, wrapper, cat) in self.groups() {
             assert!(!Path::new(&format!("/proc/{guard}")).exists(), "I3: {when}: Zombie {guard}");
             for pid in [wrapper, cat] {
-                let state = || fs::read_to_string(format!("/proc/{pid}/stat")).ok().and_then(|s| s.rsplit_once(") ").map(|(_, r)| r.chars().next().unwrap()));
                 let until = Instant::now() + Duration::from_secs(2);
-                while !matches!(state(), None | Some('Z' | 'X')) && Instant::now() < until {
+                while alive(&pid) && Instant::now() < until {
                     thread::sleep(Duration::from_millis(5));
                 }
-                assert!(matches!(state(), None | Some('Z' | 'X')), "I3: {when}: Aufnahmeprogramm {pid} ({source}) läuft weiter ({:?})", state());
+                assert!(!alive(&pid), "I3: {when}: Aufnahmeprogramm {pid} ({source}) läuft weiter");
             }
         }
     }
@@ -337,6 +359,8 @@ struct Lane {
     open: bool,
     /// laut aufgenommene Proben
     loud: usize,
+    /// Stille am Stück seit dem letzten Ton
+    quiet_ms: u64,
 }
 impl Lane {
     fn health(self, now: u64) -> &'static str {
@@ -354,6 +378,25 @@ struct Active {
     sink: bool,
     lanes: [Lane; 2],
     call_heard: bool,
+    /// Pausiert: Stand der Uhr im Meeting, der bis zum Fortsetzen stehen bleibt
+    paused: Option<f64>,
+    paused_ms: u64,
+}
+
+/// I7: Nichts Gesagtes liegt in einer Pause, und jede Pause steht als Paar im Meeting (nur die letzte darf offen sein).
+fn assert_pauses(home: &Path, id: &str) -> Meeting {
+    let m = MeetingStore::new(home).get_optional(id).unwrap().unwrap();
+    let marks: Vec<_> = m.markers.iter().filter(|k| k.kind.is_some()).collect();
+    for (i, k) in marks.iter().enumerate() {
+        assert_eq!(k.text, ["Pausiert", "Fortgesetzt"][i % 2], "I7: {marks:?}");
+    }
+    for pair in marks.chunks(2) {
+        let (from, to) = (pair[0].ts_sec, pair.get(1).map_or(f64::MAX, |k| k.ts_sec));
+        for s in &m.segments {
+            assert!(s.end_sec.unwrap() <= from + 1e-3 || s.ts_sec >= to - 1e-3, "I7: {s:?} in der Pause {from}–{to}");
+        }
+    }
+    m
 }
 
 fn start_request(rng: &mut Rng) -> (Value, bool) {
@@ -406,19 +449,23 @@ impl Run {
                 self.advance(ms);
                 let now = self.now();
                 let a = self.active.as_mut().unwrap();
-                if !a.lanes[source].open {
+                if !a.lanes[source].open || a.paused.is_some() {
                     return;
                 }
                 a.lanes[source].data = now;
                 if loud {
                     a.lanes[source].sound = now;
                     a.lanes[source].loud += (ms * RATE / 1000) as usize;
+                    a.lanes[source].quiet_ms = 0;
                     a.call_heard |= source == CALL;
+                } else {
+                    a.lanes[source].quiet_ms += ms;
                 }
                 let pcm = if loud { sound(source, ms) } else { vec![0; (ms * RATE / 1000) as usize] };
                 self.w.play(source, &pcm);
             }
-            60..=79 => {
+            60..=67 => self.pause_or_resume(rng),
+            68..=79 => {
                 let ms = [300, 900, 1_500, 2_100, 3_000][rng.below(5)];
                 self.trace.push(format!("Pause {ms} ms"));
                 self.advance(ms);
@@ -428,7 +475,8 @@ impl Run {
                 self.trace.push(format!("Gerät {source} weg"));
                 self.visit("Gerät weg");
                 self.w.studio.unplug(source);
-                self.active.as_mut().unwrap().lanes[source].open = false;
+                let a = self.active.as_mut().unwrap();
+                a.lanes[source].open &= a.paused.is_some(); // in der Pause ist ohnehin keins offen
             }
             85..=91 => {
                 let id = self.active.as_ref().unwrap().id.clone();
@@ -442,6 +490,56 @@ impl Run {
             }
             _ => self.stop(),
         }
+    }
+
+    /// Pausieren schließt beide Programme, Fortsetzen öffnet sie im selben Meeting. Doppelt ändert nichts.
+    fn pause_or_resume(&mut self, rng: &mut Rng) {
+        let pause = self.active.as_ref().unwrap().paused.is_none() == (rng.below(4) > 0);
+        if !pause && self.active.as_ref().unwrap().paused.is_some() && rng.below(3) == 0 {
+            return self.resume_without_devices();
+        }
+        let path = if pause { "/api/meetings/pause" } else { "/api/meetings/resume" };
+        self.trace.push(path.into());
+        let r = self.w.call("POST", path, json!({})).unwrap()["active"].clone();
+        assert_eq!(r["paused"], pause, "{r}");
+        let now = self.now();
+        let a = self.active.as_mut().unwrap();
+        assert_eq!(r["id"], json!(a.id), "I7: neues Meeting statt desselben");
+        match (pause, a.paused) {
+            (true, None) => {
+                (a.paused, a.paused_ms) = (r["elapsedSec"].as_f64(), now);
+                self.w.studio.assert_all_ended("in der Pause");
+                self.visit("pausiert");
+            }
+            (false, Some(_)) => {
+                a.paused = None;
+                for (lane, open) in a.lanes.iter_mut().zip([true, a.sink]) {
+                    *lane = Lane { data: now, sound: now, open, loud: lane.loud, quiet_ms: 0 };
+                }
+                a.call_heard = false;
+                let sink = a.sink;
+                eventually("Aufnahmeprogramme laufen wieder", || self.w.studio.running(MIC).len() == 2 && self.w.studio.running(CALL).len() == if sink { 2 } else { 0 });
+                self.visit("fortgesetzt");
+            }
+            _ => self.visit("doppelt"),
+        }
+    }
+
+    /// Erst sind keine Geräte da, dann lässt sich keins öffnen: `check` prüft danach, dass die Pause unverändert gilt
+    fn resume_without_devices(&mut self) {
+        let resume = |run: &mut Self, what: &'static str, reason: &str| {
+            run.trace.push(what.into());
+            let (code, message) = run.w.call("POST", "/api/meetings/resume", json!({})).unwrap_err();
+            assert!(code == 500 && message.contains("bleibt pausiert") && message.contains(reason), "I8: {code} {message}");
+            run.visit(what);
+        };
+        let gone = Desk { default_source: String::new(), sources: vec![], sink: String::new(), monitors: vec![] };
+        let desk = std::mem::replace(&mut *self.w.studio.desk.lock().unwrap(), gone);
+        resume(self, "ohne Gerät fortgesetzt", "Mikrofon fehlt");
+        *self.w.studio.desk.lock().unwrap() = desk;
+        self.w.studio.refuse([true; 2]);
+        resume(self, "Gerät verweigert", "Mikrofon geht nicht auf");
+        self.w.studio.refuse([false; 2]);
     }
 
     fn start(&mut self, rng: &mut Rng) {
@@ -467,8 +565,8 @@ impl Run {
             }
             self.privacy.insert(id.clone(), body["privacy"].as_str().unwrap().into());
             let now = self.now();
-            let lane = |open| Lane { data: now, sound: now, open, loud: 0 };
-            self.active = Some(Active { id, audio, sink, lanes: [lane(true), lane(sink)], call_heard: false });
+            let lane = |open| Lane { data: now, sound: now, open, loud: 0, quiet_ms: 0 };
+            self.active = Some(Active { id, audio, sink, lanes: [lane(true), lane(sink)], call_heard: false, paused: None, paused_ms: 0 });
             self.visit(if sink { "beide Spuren" } else { "nur Mikrofon" });
             // Das Skript meldet seine Nummern kurz nach dem Start
             eventually("Aufnahmeprogramme laufen", || self.w.studio.running(MIC).len() == 2 && self.w.studio.running(CALL).len() == if sink { 2 } else { 0 });
@@ -484,7 +582,16 @@ impl Run {
     fn stop(&mut self) {
         self.trace.push("Stopp".into());
         let a = self.active.take().unwrap();
-        self.w.stop();
+        let warning = self.w.stop()["warning"].as_str().unwrap_or("").to_string();
+        if let Some(at) = a.paused {
+            self.visit("in der Pause beendet");
+            assert_eq!(a.lanes[MIC].open, !warning.starts_with("Mikrofon"), "I5: Stopp in der Pause meldet {warning:?}");
+            let m = assert_pauses(self.w.home.path(), &a.id);
+            assert!((m.duration_sec - at).abs() < 1e-3, "I7: Dauer {} statt {at}", m.duration_sec);
+            let pause = m.markers.iter().rfind(|k| k.kind.is_some()).unwrap().ts_sec;
+            let end = pause + (self.now() - a.paused_ms) as f64 / 1000.;
+            assert!((m.end_sec() - end).abs() < 1e-3, "I9: Ende {} statt {end}", m.end_sec());
+        }
         self.w.studio.assert_all_ended("nach dem Stopp");
         let saved = self.w.call("GET", &format!("/api/meetings/{}", a.id), json!({})).unwrap()["meeting"].clone();
         if a.audio {
@@ -495,6 +602,7 @@ impl Run {
         } else {
             self.visit("Nur Text beendet");
         }
+        assert_pauses(self.w.home.path(), &a.id);
         for segment in saved["segments"].as_array().unwrap() {
             let (who, text) = (segment["speaker"].as_str().unwrap(), segment["text"].as_str().unwrap());
             assert_eq!(who == "them", text.starts_with("Anruf:"), "I4: falscher Sprecher: {segment}");
@@ -517,6 +625,15 @@ impl Run {
             assert!(list["active"].is_null());
             return;
         };
+        if let Some(at) = a.paused {
+            // I7: In der Pause läuft kein Aufnahmeprogramm, steht die Uhr und warnt keine Spur
+            self.w.studio.assert_all_ended("in der Pause");
+            let v = self.w.active();
+            assert_eq!((&v["paused"], &v["elapsedSec"], &v["status"]), (&json!(true), &json!(at), &json!("Pausiert")), "I7: {v}");
+            assert!(v["warning"].is_null() && v["micLevel"] == 0. && v["sysLevel"] == 0., "I7: {v}");
+            assert_pauses(home, &a.id);
+            return;
+        }
         let now = self.now();
         let health = a.lanes.map(|l| l.health(now));
         let mut expected = vec![];
@@ -526,6 +643,7 @@ impl Run {
         match health[MIC] {
             "noData" => expected.push("Mikrofon liefert seit"),
             "silent" => expected.push("Mikrofon ist seit"),
+            _ if a.lanes[MIC].open && a.lanes[MIC].quiet_ms >= 1_200 => expected.push("Mikrofon ist stumm."),
             _ => {}
         }
         if !a.sink {
@@ -590,7 +708,7 @@ fn mbt_consent_text_only_two_tracks_warnings_and_privacy_hold_for_random_runs() 
         }
     });
     let visits = visits.into_inner().unwrap();
-    for state in ["beide Spuren", "nur Mikrofon", "abgelehnt", "Gerät weg", "mit Audio beendet", "Nur Text beendet", "Mikrofon warnt"] {
+    for state in ["beide Spuren", "nur Mikrofon", "abgelehnt", "Gerät weg", "mit Audio beendet", "Nur Text beendet", "Mikrofon warnt", "pausiert", "fortgesetzt", "doppelt", "ohne Gerät fortgesetzt", "Gerät verweigert", "in der Pause beendet"] {
         assert!(visits.get(state).is_some_and(|n| *n >= 10), "zu selten besucht: {state} in {visits:?}");
     }
 }
@@ -651,7 +769,7 @@ fn without_an_output_device_the_mic_records_alone_and_the_call_joins_when_it_app
 }
 
 #[test]
-fn a_muted_microphone_warns_after_two_seconds_and_recovers() {
+fn a_muted_microphone_warns_after_1200_ms_and_recovers() {
     let w = World::new();
     w.start("text", "standard");
     // Vor dem letzten Ton gemessen: Er kommt frühestens jetzt an
@@ -664,10 +782,33 @@ fn a_muted_microphone_warns_after_two_seconds_and_recovers() {
         std::thread::sleep(Duration::from_millis(20));
     }
     let after = muted.elapsed();
-    assert!(after > Duration::from_secs(2) && after < Duration::from_secs(3), "I5: Warnung nach {after:?}");
-    assert!(w.warning().starts_with("Mikrofon ist seit 2 s stumm"), "{}", w.warning());
+    assert!(after > Duration::from_millis(1_200) && after < Duration::from_secs(2), "I5: Warnung nach {after:?}");
+    assert!(w.warning().starts_with("Mikrofon ist stumm."), "{}", w.warning());
+    // Danach nennt die Spurwarnung die Dauer, einmal und nicht doppelt
+    while !w.warning().starts_with("Mikrofon ist seit") {
+        assert!(muted.elapsed() < Duration::from_secs(4), "I5: {}", w.warning());
+        w.studio.play(MIC, &[0; 320]);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(w.warning().matches("stumm.").count(), 1, "{}", w.warning());
     w.play(MIC, &sound(MIC, 100));
     eventually("Warnung weg", || w.warning().is_empty());
+}
+
+/// Ein stiller Raum (−46 dBFS Rauschen) ist kein stummes Mikrofon, auch mit einzelnen Nullblöcken dazwischen
+#[test]
+fn room_noise_never_counts_as_a_muted_microphone() {
+    let w = World::new();
+    w.start("text", "standard");
+    let noise: Vec<i16> = (0..320).map(|i| if i % 2 == 0 { 164 } else { -164 }).collect();
+    let started = Instant::now();
+    let mut block = 0;
+    while started.elapsed() < Duration::from_secs(3) {
+        block += 1;
+        w.studio.play(MIC, if block % 5 == 0 { &noise } else { &[0; 320] });
+        assert!(!w.warning().contains("stumm"), "{}", w.warning());
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 #[test]
@@ -721,6 +862,103 @@ fn both_recorders_name_the_monitor_so_that_the_mic_never_lands_in_the_call_track
     w.start("text", "local");
     assert_eq!(w.status().recording, [true, false]);
     assert!(w.warning().contains("pulseaudio-utils"), "{}", w.warning());
+}
+
+/// Mit echter Uhr: Ein Gerätewechsel in der Pause öffnet kein Mikrofon, das Fortsetzen nimmt dann gleich das richtige Gerät,
+/// und in der Datei liegt nur, was außerhalb der Pause gesagt wurde.
+#[test]
+fn a_pause_keeps_the_microphone_closed_and_resumes_into_the_same_recording() {
+    let w = World::new();
+    w.studio.set_output("", &[]);
+    let id = w.start("audio", "local");
+    w.play(MIC, &sound(MIC, 400));
+    w.call("POST", "/api/meetings/pause", json!({})).unwrap();
+    w.studio.assert_all_ended("in der Pause");
+    w.studio.set_output("boxen", &["boxen"]); // die Geräteprüfung sieht das nach spätestens 2 s
+    std::thread::sleep(Duration::from_millis(4_500));
+    w.studio.assert_all_ended("nach der Geräteprüfung in der Pause");
+    w.call("POST", "/api/meetings/resume", json!({})).unwrap();
+    w.play(MIC, &sound(MIC, 300));
+    w.play(CALL, &sound(CALL, 300));
+    w.stop();
+    assert_track(w.home.path(), &id, MIC, 700 * 16);
+    assert_track(w.home.path(), &id, CALL, 300 * 16);
+    let m = MeetingStore::new(w.home.path()).get_optional(&id).unwrap().unwrap();
+    assert!(m.duration_sec < 3., "Dauer mit Pause: {}", m.duration_sec);
+    assert!(track(w.home.path(), &id, "mic").len() < 3 * 16_000, "Pause in der Aufnahme");
+    let pause = m.markers[1].ts_sec - m.markers[0].ts_sec;
+    // Die Attrappe liefert beim Fortsetzen nichts von selbst: Tell wartet die volle Sekunde, bevor die Spur als offen gilt.
+    assert!((4.4..7.).contains(&pause), "Pause auf der Zeitachse: {pause}");
+    // Eine Notiz nach dem Ende hängt am Ende der Zeitachse, nicht mitten in der Pause.
+    let detail = w.call("GET", &format!("/api/meetings/{id}"), json!({})).unwrap();
+    assert!((detail["meeting"]["endSec"].as_f64().unwrap() - m.duration_sec - pause).abs() < 1e-6, "{detail}");
+}
+
+/// Ohne ein einziges Gerät bleibt das Meeting pausiert, auch wenn danach wieder eins da ist: Erst der nächste Klick nimmt auf.
+#[test]
+fn a_resume_without_any_device_fails_stays_paused_and_works_later() {
+    let w = World::new();
+    let id = w.start("audio", "local");
+    w.play(MIC, &sound(MIC, 300));
+    let paused = w.call("POST", "/api/meetings/pause", json!({})).unwrap()["active"].clone();
+    w.studio.set_output("", &[]);
+    w.studio.desk.lock().unwrap().sources = vec![];
+    let (_, message) = w.call("POST", "/api/meetings/resume", json!({})).unwrap_err();
+    assert!(message.contains("bleibt pausiert") && message.contains("Mikrofon fehlt"), "{message}");
+    w.studio.set_output("boxen", &["boxen"]);
+    w.studio.desk.lock().unwrap().sources = vec![("mikrofon", false)];
+    std::thread::sleep(Duration::from_millis(4_500)); // zwei Geräteprüfungen
+    w.studio.assert_all_ended("nach gescheitertem Fortsetzen");
+    let active = w.active();
+    assert_eq!((&active["paused"], &active["elapsedSec"], &active["status"]), (&json!(true), &paused["elapsedSec"], &json!("Pausiert")), "{active}");
+    assert_eq!(w.call("POST", "/api/meetings/resume", json!({})).unwrap()["active"]["paused"], false);
+    w.play(MIC, &sound(MIC, 300));
+    w.stop();
+    assert_track(w.home.path(), &id, MIC, 600 * 16);
+}
+
+/// Beide Aufnahmeprogramme starten, kommen aber nicht ans Gerät und enden sofort. Das ist keine offene Spur.
+#[test]
+fn a_resume_whose_recorders_die_at_the_device_stays_paused_and_works_later() {
+    let w = World::new();
+    let id = w.start("audio", "local");
+    w.play(MIC, &sound(MIC, 300));
+    let paused = w.call("POST", "/api/meetings/pause", json!({})).unwrap()["active"].clone();
+    w.studio.refuse([true, true]);
+    let (_, message) = w.call("POST", "/api/meetings/resume", json!({})).unwrap_err();
+    assert!(message.contains("bleibt pausiert") && message.contains("Mikrofon geht nicht auf") && message.contains("Call-Ton geht nicht auf"), "{message}");
+    w.studio.refuse([false, false]);
+    let tried = w.studio.commands.lock().unwrap().len();
+    std::thread::sleep(Duration::from_millis(4_500)); // zwei Geräteprüfungen
+    assert_eq!(w.studio.commands.lock().unwrap().len(), tried, "Geräteprüfung öffnet in der Pause eine Spur");
+    let active = w.active();
+    assert_eq!((&active["paused"], &active["elapsedSec"], &active["status"]), (&json!(true), &paused["elapsedSec"], &json!("Pausiert")), "{active}");
+
+    // Der Call-Ton allein genügt: Das Meeting läuft weiter und nennt das Mikrofon
+    w.studio.refuse([true, false]);
+    assert_eq!(w.call("POST", "/api/meetings/resume", json!({})).unwrap()["active"]["paused"], false);
+    eventually("Hinweis auf das Mikrofon", || w.warning().starts_with("Mikrofon geht nicht auf"));
+    w.play(CALL, &sound(CALL, 300));
+    w.studio.refuse([false, false]);
+    eventually("Mikrofon kommt dazu", || w.status().recording == [true, true]);
+    w.play(MIC, &sound(MIC, 300));
+    w.stop();
+    assert_track(w.home.path(), &id, MIC, 600 * 16);
+    assert_track(w.home.path(), &id, CALL, 300 * 16);
+}
+
+/// Das Ende ist der Klick auf „Stoppen“, auch wenn das Modell danach noch lädt.
+#[test]
+fn stopping_in_a_pause_ends_at_the_click_and_keeps_late_notes_inside() {
+    let w = World::with(false, TOOLS, Model { missing: None, slow: Duration::from_secs(6) });
+    let id = w.start("text", "local");
+    w.play(MIC, &sound(MIC, 500));
+    w.call("POST", "/api/meetings/pause", json!({})).unwrap();
+    std::thread::sleep(Duration::from_millis(1_500));
+    w.call("PUT", &format!("/api/meetings/{id}/notes"), json!({"noteId": "n1", "text": "Angebot bis Freitag", "anchorSec": 1.4})).unwrap();
+    let meeting = w.stop()["meeting"].clone();
+    let (duration, end) = (meeting["durationSec"].as_f64().unwrap(), meeting["endSec"].as_f64().unwrap());
+    assert!(end >= duration + 1.5 && end < 5., "Dauer {duration}, Ende {end}");
 }
 
 #[test]
@@ -781,6 +1019,8 @@ fn local_and_customer_meetings_stay_invisible_for_agents_and_webhooks() {
         assert_eq!(window("POST", "/api/meetings/stop", json!({})).code, 200);
         id
     };
+    // Ein laufendes Meeting meldet sich nur bei offenem Bereich, das lokale trotzdem nie
+    fs::write(home.join("mcp-access.json"), json!({"areas": {"meetings": "on"}}).to_string()).unwrap();
     let (local, open) = (record("local"), record("standard"));
     // POINT und Kunde kommen als Profil im Journal, etwa vom Mac
     let journal = |id: &str| home.join("data/meetings").join(format!("{id}.json"));
@@ -885,7 +1125,6 @@ fn the_binary_demands_consent_records_once_per_home_and_leaves_no_recorder_after
 
     one.kill().unwrap(); // SIGKILL: kein Aufräumen in Tell selbst
     one.wait().unwrap();
-    let alive = |pid: &u32| fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| !s.contains(") Z "));
     eventually("Wrapper und stille Enkel enden mit Tell", || !recorders().iter().any(alive));
     // Der nächste Start vermerkt das Meeting als unterbrochen und darf wieder aufnehmen und löschen
     two.kill().unwrap();
@@ -966,7 +1205,6 @@ fn early_exiting_wrapper_cannot_orphan_a_background_grandchild_and_unreadable_lo
     let id = started.json()["active"]["id"].as_str().unwrap().to_string();
     let pids = || fs::read_to_string(at("pids")).unwrap_or_default().split_whitespace().map(|p| p.parse::<u32>().unwrap()).collect::<Vec<_>>();
     eventually("Enkel wurde gestartet", || !pids().is_empty());
-    let alive = |pid: &u32| fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| !s.contains(") Z "));
     eventually("Wächter tötet verwaisten Hintergrund-Enkel sofort", || !pids().iter().any(alive));
     assert_eq!(req("POST", "/api/meetings/stop", json!({})).code, 200);
 

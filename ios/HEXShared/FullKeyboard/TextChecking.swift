@@ -20,6 +20,12 @@ final class SystemTextChecker: TextChecking {
     private var checker: UITextChecker?
     private var language: String
     private var validityCache: [String: Bool] = [:]
+    // Different correction policies can ask UIKit about the same token in a single edit.
+    private var lastGuesses: (word: String, values: [String])?
+    private var lastCompletions: (prefix: String, values: [String])?
+    #if DEBUG
+    private(set) var candidateQueries = 0
+    #endif
 
     init(language: String = "en_US") {
         self.language = language
@@ -29,15 +35,19 @@ final class SystemTextChecker: TextChecking {
     /// while set, they alone say what is a word, and `UITextChecker`'s guesses and completions
     /// count only while it is in that language (iOS may have no dictionary for it).
     var ownWords: HexOwnWords? {
-        didSet {
-            validityCache.removeAll(keepingCapacity: true)
-        }
+        didSet { invalidateDictionary() }
+    }
+
+    private func invalidateDictionary() {
+        validityCache.removeAll(keepingCapacity: true)
+        lastGuesses = nil
+        lastCompletions = nil
     }
 
     func useLanguage(_ code: String) {
         if language != code {
             language = code
-            validityCache.removeAll(keepingCapacity: true)
+            invalidateDictionary()
         }
     }
 
@@ -115,17 +125,29 @@ final class SystemTextChecker: TextChecking {
 
     func guesses(for word: String) -> [String] {
         guard speaksOwnLanguage else { return [] }
+        if let lastGuesses, lastGuesses.word == word { return lastGuesses.values }
         let ns = word as NSString
         let range = NSRange(location: 0, length: ns.length)
         guard range.length > 0 else { return [] }
-        return activeChecker.guesses(forWordRange: range, in: word, language: language) ?? []
+        #if DEBUG
+        candidateQueries += 1
+        #endif
+        let values = activeChecker.guesses(forWordRange: range, in: word, language: language) ?? []
+        lastGuesses = word.utf8.count <= 64 && values.count <= 32 ? (word, values) : nil
+        return values
     }
 
     func completions(for prefix: String) -> [String] {
         guard speaksOwnLanguage else { return [] }
+        if let lastCompletions, lastCompletions.prefix == prefix { return lastCompletions.values }
         let ns = prefix as NSString
         let range = NSRange(location: 0, length: ns.length)
         guard range.length > 0 else { return [] }
-        return activeChecker.completions(forPartialWordRange: range, in: prefix, language: language) ?? []
+        #if DEBUG
+        candidateQueries += 1
+        #endif
+        let values = activeChecker.completions(forPartialWordRange: range, in: prefix, language: language) ?? []
+        lastCompletions = prefix.utf8.count <= 64 && values.count <= 32 ? (prefix, values) : nil
+        return values
     }
 }

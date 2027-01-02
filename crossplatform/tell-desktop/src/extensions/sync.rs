@@ -7,7 +7,7 @@
 
 use crate::server::{Extension, RpcError, RpcResult};
 use crate::sync::{
-    forget_vault, notify_stop, sleep_unless_stopped, wait_for_wake, wait_for_wake_or_stop, SyncKey, SyncPairing, SyncReport, BACKGROUND_INTERVAL,
+    forget_vault, has_quarantine, notify_stop, sleep_unless_stopped, wait_for_wake, wait_for_wake_or_stop, SyncKey, SyncPairing, SyncReport, BACKGROUND_INTERVAL,
     DEFAULT_RELAY, WAKE_DELAY,
 };
 use serde::{Deserialize, Serialize};
@@ -294,7 +294,11 @@ impl Shared {
         self.update_stored(|stored| match &result {
             Ok(report) => {
                 stored.last_sync = Some(epoch_sec());
-                stored.last_summary = Some(format!("{} hochgeladen, {} empfangen", report.uploaded, report.downloaded));
+                let mut summary = format!("{} hochgeladen, {} empfangen", report.uploaded, report.downloaded);
+                if report.quarantined > 0 {
+                    summary.push_str(&format!(", {} noch nicht lesbar. Tell versucht es beim nächsten Abgleich erneut.", report.quarantined));
+                }
+                stored.last_summary = Some(summary);
                 stored.last_error = None;
             }
             Err(e) => stored.last_error = Some(e.clone()),
@@ -438,6 +442,7 @@ impl Extension for SyncExtension {
                     "ok": true,
                     "uploaded": report.uploaded,
                     "downloaded": report.downloaded,
+                    "quarantined": report.quarantined,
                 }))
             }
             ("POST", "/api/sync/background") => {
@@ -453,6 +458,9 @@ impl Extension for SyncExtension {
                 }
                 let next = s.exclusive(|| {
                     let (before, old) = s.stored_pairing()?;
+                    if has_quarantine(&s.home, &old.key).map_err(|e| RpcError::failed(e.to_string()))? {
+                        return Err(RpcError(409, "Schlüssel unverändert. Pakete sind noch unlesbar. Bei Geräteverlust „Sync-Tresor leeren“ und dann „Neuen Sync starten“. Nur auf dem Relay gespeicherte Daten gehen dabei verloren.".into()));
+                    }
                     let key = SyncKey::random().map_err(|e| RpcError::failed(e.to_string()))?;
                     let next = SyncPairing::new(key, Some(&relay_of(&old))).map_err(|e| RpcError::bad(e.to_string()))?;
                     s.runner.clear_vault(&old).map_err(|e| RpcError(503, format!("Alter Tresor konnte nicht geleert werden: {e}")))?;
@@ -461,7 +469,7 @@ impl Extension for SyncExtension {
                         let io = s.lock_io();
                         // Während der Netzarbeit getrennt oder unlesbar geworden? Dann nichts anlegen oder überschreiben.
                         if !matches!(s.load_locked(&io), Ok(Some(now)) if now.uri == before.uri) {
-                            return Err(RpcError(409, "Schlüssel nicht gewechselt: Der Geräte-Sync auf diesem PC hat sich währenddessen geändert. Der alte Tresor ist schon geleert.".into()));
+                            return Err(RpcError(409, "Schlüssel nicht gewechselt: Der Geräte-Sync auf diesem Gerät hat sich währenddessen geändert. Der alte Tresor ist schon geleert.".into()));
                         }
                         s.save_stored(&StoredSync::new(&next, "Schlüssel erneuert"))?;
                     }
@@ -596,6 +604,30 @@ mod tests {
     }
 
     const PAIRING: &str = "data/sync/pairing.json";
+
+    #[test]
+    fn key_rotation_keeps_the_vault_while_a_packet_is_quarantined() {
+        test_sealer();
+        let dir = tempfile::tempdir().unwrap();
+        let ext = SyncExtension::new(dir.path(), Arc::new(Offline));
+        let key = SyncKey::from_root([7; 16]);
+        let uri = SyncPairing::new(key.clone(), None).unwrap().uri();
+        ext.handle("POST", "/api/sync/pair", &json!({"input": uri})).unwrap();
+        let file = dir.path().join("data/sync").join(key.vault_id()).join("replica.json");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let mut replica = json!({
+            "device":"test", "counter":0, "cursor":"1", "records":[], "baseline":[], "pending":[],
+            "quarantine":["00000000000000000000000000000000.tsb"]
+        });
+        fs::write(&file, replica.to_string()).unwrap();
+        let rotate = || ext.handle("POST", "/api/sync/rotate-key", &json!({"confirm":true}));
+        assert_eq!(rotate().unwrap_err().0, 409);
+        assert_eq!(ext.shared.stored_pairing().unwrap().1.uri(), uri);
+        replica.as_object_mut().unwrap().remove("quarantine");
+        fs::write(file, replica.to_string()).unwrap();
+        rotate().unwrap();
+        assert_ne!(ext.shared.stored_pairing().unwrap().1.uri(), uri);
+    }
 
     #[test]
     fn only_the_explicit_request_returns_the_pairing_link() {

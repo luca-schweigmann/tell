@@ -1,3 +1,4 @@
+import AVFAudio
 import Foundation
 import TellShared
 
@@ -14,6 +15,46 @@ nonisolated enum SpeechCheck {
     /// trying the same again doesn't.
     struct TooQuiet: HexDescribedError {
         var errorDescription: String? { String(localized: "Too quiet. Speak closer to the microphone.") }
+    }
+
+    /// An engine wrote in a script none of the chosen languages uses: it understood nothing, and
+    /// a second guess in another language only invents words. Nothing is inserted, no other
+    /// engine is asked, and the recording is kept. Logs get `description`, never what was written.
+    struct ForeignScript: HexDescribedError, CustomStringConvertible {
+        /// For meetings, which keep what they heard.
+        let text: String
+        let description: String
+        var errorDescription: String? { String(localized: "Not understood. Your recording is kept.") }
+    }
+
+    /// `text` as it is, or `ForeignScript`: the rule every platform shares (`TranscriptionResult`).
+    static func understood(_ text: String, languages: LanguageSelection = CohereNanoSettings().expectedLanguages) throws -> String {
+        guard !text.isEmpty else { return text }
+        let result = TranscriptionResult.judge(text, languages: languages, speech: { true })
+        if result.status == .notUnderstood { throw ForeignScript(text: text, description: result.reason ?? "") }
+        return text
+    }
+
+    /// Parakeet's `first` text of `url`, or what a second pass split at the pauses finds when too
+    /// little came back for its length (`PauseRerun`: a sentence is often lost where the language
+    /// changes). Whatever goes wrong in it, or if it takes longer than its budget and `limit`
+    /// (seconds), `first` stays; `timedOut` says the manager may still be busy with it.
+    static func completed(
+        _ first: String,
+        by manager: AsrManager,
+        from url: URL,
+        limit: Double = .infinity,
+        languages: LanguageSelection = CohereNanoSettings().expectedLanguages
+    ) async throws -> PauseRerun.Rerun {
+        guard let file = try? AVAudioFile(forReading: url), file.fileFormat.sampleRate > 0,
+              PauseRerun.isNeeded(text: first, seconds: Double(file.length) / file.fileFormat.sampleRate, languages: languages),
+              let samples = try? AudioConverter().resampleAudioFile(url) else { return PauseRerun.Rerun(text: first) }
+        let budget = min(PauseRerun.budget(audioSeconds: Double(samples.count) / 16_000), limit)
+        let layers = await manager.decoderLayerCount
+        return try await PauseRerun.complete(first, samples: samples, languages: languages, budget: budget) { piece in
+            var state = TdtDecoderState.make(decoderLayers: layers)
+            return try await manager.transcribe(piece, decoderState: &state).text
+        }
     }
 
     /// Punctuation alone (Apple wrote "." for a recording at -83 dB): no word, so no text.

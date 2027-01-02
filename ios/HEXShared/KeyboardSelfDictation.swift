@@ -11,6 +11,9 @@ nonisolated struct KeyboardSelfDictation {
         case speechModel
         /// Hex found Apple has no speech model for the language on this iPhone.
         case languageUnavailable
+        /// WebKit has no microphone or no audio here (`KeyboardCaptureAvailability`): Lockdown
+        /// Mode turns both off, so no model helps. Tell records without WebKit and still works.
+        case webCapture
         /// Hex saw the keyboard open it for a dictation, whatever the keyboard's reason.
         case openedHex
     }
@@ -29,7 +32,7 @@ nonisolated struct KeyboardSelfDictation {
 
     private let defaults: UserDefaults?
 
-    init(defaults: UserDefaults? = UserDefaults(suiteName: KeyboardBridge.appGroup)) {
+    init(defaults: UserDefaults? = TellAppGroup.sharedGroupDefaults) {
         self.defaults = defaults
     }
 
@@ -60,7 +63,7 @@ nonisolated struct KeyboardSelfDictation {
 
     /// Why the keyboard can't dictate in its own process, or nil when it dictates by itself.
     /// From iOS 26, with `includeRecentHandoff` false (the keyboard's own question), only
-    /// `speechModel`, `languageUnavailable` or `memory`.
+    /// `webCapture`, `speechModel`, `languageUnavailable` or `memory`.
     /// A missing Apple speech model (`keyboardNeedsHex`) doesn't send dictation to Hex while the
     /// keyboard has its own Parakeet model for the language (`KeyboardParakeetPlan.modelChoice`:
     /// Multilingual downloaded and within the keyboard's limit, or English's): before, German
@@ -79,6 +82,7 @@ nonisolated struct KeyboardSelfDictation {
            now.timeIntervalSince(handed.at) < Self.recentWindow {
             return handed.reason
         }
+        if KeyboardCaptureAvailability(defaults: defaults).isUnavailable { return .webCapture }
         let languages = LanguageSettings(defaults: defaults)
         if languages.keyboardNeedsHex(now: now) {
             let defaults = defaults
@@ -123,5 +127,47 @@ nonisolated struct KeyboardSelfDictation {
         #else
         false
         #endif
+    }
+}
+
+/// Whether the keyboard's WebKit page can record at all, kept in the App Group so the next tap
+/// and the next keyboard say so at once instead of failing through the capture. A verdict counts
+/// only on the iOS version it was taken on: an update may lift the restriction.
+nonisolated struct KeyboardCaptureAvailability {
+    static let availableKey = "keyboard.webCaptureAvailable"
+    static let checkedOnKey = "keyboard.webCaptureCheckedOn"
+
+    private let defaults: UserDefaults?
+    private let osVersion: String
+
+    init(
+        defaults: UserDefaults? = TellAppGroup.sharedGroupDefaults,
+        osVersion: String = KeyboardCaptureAvailability.currentOSVersion
+    ) {
+        self.defaults = defaults
+        self.osVersion = osVersion
+    }
+
+    var isUnavailable: Bool {
+        defaults?.object(forKey: Self.availableKey) as? Bool == false
+            && defaults?.string(forKey: Self.checkedOnKey) == osVersion
+    }
+
+    func record(available: Bool) {
+        // Nothing stored means available: only the exception is written.
+        guard !available else { return forget() }
+        defaults?.set(false, forKey: Self.availableKey)
+        defaults?.set(osVersion, forKey: Self.checkedOnKey)
+    }
+
+    func forget() {
+        guard defaults?.object(forKey: Self.availableKey) != nil else { return }
+        defaults?.removeObject(forKey: Self.availableKey)
+        defaults?.removeObject(forKey: Self.checkedOnKey)
+    }
+
+    static var currentOSVersion: String {
+        let version = ProcessInfo.processInfo.operatingSystemVersion
+        return "\(version.majorVersion).\(version.minorVersion).\(version.patchVersion)"
     }
 }

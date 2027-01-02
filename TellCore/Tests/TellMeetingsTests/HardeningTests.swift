@@ -248,6 +248,22 @@ struct MeetingSearchTests {
         #expect(!f.hits.isEmpty && f.hits.allSatisfy { $0.meetingId == "b" && $0.field == .note })
     }
 
+    @Test func limitKeepsFieldOrderAndCountsProtectedMeetingsBeyondLastHit() {
+        var meetings = Self.meetings()
+        meetings[1].title = "Budget"
+        var older = meetings[1]
+        older.id = "c"
+        older.startedAt = older.startedAt.addingTimeInterval(-172_800)
+        meetings.insert(older, at: 0)
+        let all = MeetingSearch.search("budget", in: meetings, includeProtected: false)
+        #expect(all.hits.map(\.field) == [.title, .highlight, .note, .transcript, .title, .highlight, .note, .transcript])
+        for limit in -1...9 {
+            let page = MeetingSearch.search("budget", in: meetings, includeProtected: false, limit: limit)
+            #expect(page.hits == Array(all.hits.prefix(max(0, limit))))
+            #expect(page.withheldMeetings == 1)
+        }
+    }
+
     @Test("Snippet kürzt an Wortgrenzen mit …")
     func snippet() throws {
         let text = String(repeating: "Wort ", count: 40) + "Hallenmiete bleibt gleich " + String(repeating: "Ende ", count: 40)

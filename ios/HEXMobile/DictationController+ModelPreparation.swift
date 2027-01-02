@@ -46,6 +46,7 @@ extension DictationController {
     func prepareModel(fallbacksLeft: Int = 2, candidate preset: (any LocalTranscribing)? = nil) {
         modelPrepGeneration &+= 1
         let prepGen = modelPrepGeneration
+        preparedEngineSettings = engineSettings()
         // The preparation this replaces may still be inside a Speech call: cancel it so its work
         // stops instead of piling up behind the new one.
         preparationTask?.cancel()
@@ -278,10 +279,40 @@ extension DictationController {
             prepareAtLaunch(hasCachedModel: ParakeetTranscriber.hasCachedModel, appState: .active)
             return
         }
+        followEngineSettings()
         guard preparationFailedInBackground else { return }
         preparationFailedInBackground = false
         if case .failed = phase, !isModelReady {
             prepareModel()
+        }
+    }
+
+    /// Back in Tell: follows a dictation language or a model switch changed while it was away. An
+    /// engine whose switch is off now is replaced; one switched on loads beside the engine that
+    /// dictates, as the switch in Settings does, so a ready model is never loaded twice. Only
+    /// the model: no audio session starts here, and music keeps playing.
+    func followEngineSettings() {
+        followDictationLanguageSetting()
+        let wanted = engineSettings()
+        guard let prepared = preparedEngineSettings, prepared != wanted else { return }
+        let engineTurnedOff = (engine == .cohereNano && !wanted.cohereNano)
+            || (engine == .parakeetUltra && !wanted.multilingual)
+        switch phase {
+        case .recording, .transcribing, .requestingPermission:
+            if engineTurnedOff { pendingLanguagePreparation = true }
+        case .modelRequired:
+            break
+        case .preparingModel:
+            // One switched on meanwhile gets ready at the end of this preparation.
+            if engineTurnedOff { prepareModel() }
+        case .ready, .failed:
+            if engineTurnedOff || !isModelReady {
+                prepareModel()
+            } else {
+                preparedEngineSettings = wanted
+                syncMultilingualParakeet()
+                syncCohereNano()
+            }
         }
     }
 

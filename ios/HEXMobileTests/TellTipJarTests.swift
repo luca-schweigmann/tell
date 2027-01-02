@@ -31,6 +31,10 @@ private final class ScriptedTipClient: TellTipJarClient {
     var leftovers: [TellTipVerification] = []
     private(set) var leftoverReads = 0
     private var held: CheckedContinuation<Void, Never>?
+    /// StoreKit that never answers, not even when cancelled, until `answerLate()`.
+    var productsHang = false
+    var leftoversHang = false
+    private var unanswered: [CheckedContinuation<Void, Never>] = []
     private var updates: AsyncStream<TellTipVerification>.Continuation?
 
     static let storeProducts = [
@@ -43,6 +47,7 @@ private final class ScriptedTipClient: TellTipJarClient {
     func products(for ids: [String]) async throws -> [TellTipProduct] {
         productCalls += 1
         XCTAssertEqual(ids, TellTipTier.productIDs, "the jar asks for exactly its three tips")
+        if productsHang { await withCheckedContinuation { unanswered.append($0) } }
         return try products.get()
     }
 
@@ -56,6 +61,7 @@ private final class ScriptedTipClient: TellTipJarClient {
 
     func unfinishedTransactions() async -> [TellTipVerification] {
         leftoverReads += 1
+        if leftoversHang { await withCheckedContinuation { unanswered.append($0) } }
         return leftovers
     }
 
@@ -69,6 +75,12 @@ private final class ScriptedTipClient: TellTipJarClient {
     func release() {
         held?.resume()
         held = nil
+    }
+
+    func answerLate() {
+        let waiting = unanswered
+        unanswered = []
+        for continuation in waiting { continuation.resume() }
     }
 
     func deliver(_ update: TellTipVerification) {
@@ -210,6 +222,49 @@ final class TellTipJarTests: XCTestCase {
         client.products = .success(ScriptedTipClient.storeProducts)
         await store.retry()
         guard case .ready = store.catalog else { return XCTFail("retry loads: \(store.catalog)") }
+    }
+
+    func testASilentAppStoreEndsTheSpinnerAndRetryLoads() async {
+        let client = ScriptedTipClient()
+        client.productsHang = true
+        let store = TellTipJarStore(client: client, loadTimeout: .seconds(1))
+        let opening = Task { await store.loadIfNeeded() }
+        await settle(5) { store.catalog == .unavailable }
+        XCTAssertEqual(store.catalog, .unavailable, "no endless spinner")
+
+        client.productsHang = false
+        await store.retry()
+        guard case .ready(let offers) = store.catalog else {
+            client.answerLate()
+            return XCTFail("retry loads: \(store.catalog)")
+        }
+        XCTAssertEqual(offers.map(\.tier), [.small, .medium, .large])
+
+        // The first request's late answer changes nothing.
+        client.products = .success([])
+        client.answerLate()
+        await opening.value
+        XCTAssertEqual(store.catalog, .ready(offers))
+    }
+
+    func testAHangingSweepEndsTheSpinnerAndStillComesBeforeAnyTip() async {
+        let client = ScriptedTipClient()
+        let mine = CountingTransaction(.small)
+        client.leftovers = [.verified(mine)]
+        client.leftoversHang = true
+        let store = TellTipJarStore(client: client, loadTimeout: .seconds(1))
+        let opening = Task { await store.loadIfNeeded() }
+        await settle(5) { store.catalog == .unavailable }
+        XCTAssertEqual(store.catalog, .unavailable, "no endless spinner")
+        XCTAssertEqual(client.productCalls, 0, "no tip shows before the sweep is done")
+
+        client.answerLate()
+        await opening.value
+        await store.retry()
+        guard case .ready = store.catalog else { return XCTFail("retry loads: \(store.catalog)") }
+        let finished = await mine.finished
+        XCTAssertEqual(finished, 1)
+        XCTAssertEqual(client.leftoverReads, 1, "one sweep")
     }
 
     func testNothingIsBoughtBeforeTheTipsLoaded() async {
@@ -415,6 +470,32 @@ final class TellTipJarTests: XCTestCase {
 
 // MARK: - Real StoreKit 2 (local configuration)
 
+/// Start local StoreKit when XCTest loads the bundle. Late setup can load Xcode prices
+/// but still send the first purchase to an interactive sandbox sign-in.
+final class TellTestBundle: NSObject {
+    private static let storeKit = Result {
+        let url = Bundle(for: TellTestBundle.self).url(forResource: "TellTipJar", withExtension: "storekit")
+            ?? URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("TellTipJar.storekit")
+        return try SKTestSession(contentsOf: url)
+    }
+
+    override init() {
+        super.init()
+        _ = Self.storeKit
+    }
+
+    static func resetStoreKit() throws -> SKTestSession {
+        let session = try storeKit.get()
+        session.resetToDefaultState()
+        session.disableDialogs = true
+        session.askToBuyEnabled = false
+        session.locale = Locale(identifier: "de_DE")
+        session.storefront = "DEU"
+        session.clearTransactions()
+        return session
+    }
+}
+
 /// The real StoreKit client against `TellTipJar.storekit` in a local `SKTestSession`: no App
 /// Store, no network, the same `Product`, `purchase()` and `VerificationResult` as shipping.
 @MainActor
@@ -423,21 +504,8 @@ final class TellTipJarStoreKitTests: XCTestCase {
     /// Someone taps StoreKit's own sheets and alerts on the simulator.
     static var interactive: Bool { ProcessInfo.processInfo.environment["TELL_STOREKIT_INTERACTIVE"] == "1" }
 
-    static func configuration() throws -> URL {
-        if let url = Bundle(for: TellTipJarStoreKitTests.self).url(forResource: "TellTipJar", withExtension: "storekit") {
-            return url
-        }
-        return URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("TellTipJar.storekit")
-    }
-
     override func setUp() async throws {
-        session = try SKTestSession(contentsOf: Self.configuration())
-        session.resetToDefaultState()
-        session.disableDialogs = true
-        session.askToBuyEnabled = false
-        session.locale = Locale(identifier: "de_DE")
-        session.storefront = "DEU"
-        session.clearTransactions()
+        session = try TellTestBundle.resetStoreKit()
     }
 
     override func tearDown() async throws {
@@ -568,12 +636,7 @@ final class TellTipJarStoreKitTests: XCTestCase {
 @MainActor
 final class TellTipJarProofRenderTests: XCTestCase {
     func testOpenJarRendersAllThreeTipsLightAndDark() async throws {
-        let session = try SKTestSession(contentsOf: TellTipJarStoreKitTests.configuration())
-        session.resetToDefaultState()
-        session.disableDialogs = true
-        session.locale = Locale(identifier: "de_DE")
-        session.storefront = "DEU"
-        session.clearTransactions()
+        let session = try TellTestBundle.resetStoreKit()
         defer { session.clearTransactions() }
 
         let store = TellTipJarStore(client: TellStoreKitTipClient())

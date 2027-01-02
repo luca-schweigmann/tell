@@ -193,6 +193,15 @@ final class KeyboardBridgeTests: XCTestCase {
         XCTAssertTrue(KeyboardJobWatchdog.isStalled(.recording, lastProgress: 100, now: 107), "no audio for 7 s")
         XCTAssertFalse(KeyboardJobWatchdog.isStalled(.transcribing, lastProgress: 100, now: 160), "a long dictation")
         XCTAssertTrue(KeyboardJobWatchdog.isStalled(.transcribing, lastProgress: 100, now: 230))
+
+        // A second pass gives up before the watchdog would drop the first text, however long
+        // the first pass took.
+        for elapsed: TimeInterval in [0, 5, 45, 89, 90, 119] {
+            let end = elapsed + KeyboardJobWatchdog.secondPassLimit(elapsed: elapsed)
+            XCTAssertFalse(KeyboardJobWatchdog.isStalled(.transcribing, lastProgress: 100, now: 100 + end), "after \(elapsed) s")
+        }
+        XCTAssertEqual(KeyboardJobWatchdog.secondPassLimit(elapsed: 90), 0, "no room left: none starts")
+        XCTAssertGreaterThan(KeyboardJobWatchdog.secondPassLimit(elapsed: 45), 30)
     }
 
     /// The screen locked mid-dictation: the keyboard stops and keeps what was said, and leaves

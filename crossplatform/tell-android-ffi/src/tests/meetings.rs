@@ -256,3 +256,165 @@ fn low_background_noise_does_not_hide_later_speech() {
     assert_eq!(m["segments"][0]["text"], "Ende.");
     assert_eq!(mock.calls(), [480000, 16000]);
 }
+
+#[test]
+fn loud_noise_without_words_does_not_block_later_speech_and_stays_retryable() {
+    let (_dir, mut tell) = fixture();
+    let id = start(&mut tell);
+    tell.append(&id, &vec![2700; 30 * 16000]).unwrap();
+    tell.append(&id, &[2500; 16000]).unwrap();
+    run(&mut tell, &id, "meetingStop").unwrap();
+    // The long decoder asks once more about a loud section without text.
+    let mock = MockAsr::scripted(vec![Ok("".into()), Ok("".into()), Ok("Ende.".into())]);
+    let m = transcribe(&mut tell, &id, &mock).unwrap();
+    assert_eq!(m["status"], "stopped");
+    assert_eq!(m["segment_count"], 1);
+    assert_eq!(m["segments"][0]["start"], 30.);
+    assert_eq!(m["segments"][0]["text"], "Ende.");
+    assert_eq!(m["partial_text"], "Abschnitt ohne Text: 00:00–00:30");
+    assert_eq!(mock.calls(), [480000, 480000, 16000]);
+
+    // Retrying re-decodes only the missed section and completes the meeting in order.
+    let retry = MockAsr::scripted(vec![Ok("Anfang.".into())]);
+    let complete = transcribe(&mut tell, &id, &retry).unwrap();
+    assert_eq!(retry.calls(), [480000]);
+    assert_eq!(complete["status"], "complete");
+    assert!(complete["partial_text"].is_null());
+    assert_eq!(complete["segment_count"], 2);
+    assert_eq!(complete["segments"][0]["start"], 0.);
+    assert_eq!(complete["segments"][0]["end"], 30.);
+    assert_eq!(complete["segments"][0]["text"], "Anfang.");
+    assert_eq!(complete["segments"][1]["start"], 30.);
+    assert_eq!(complete["segments"][1]["end"], 31.);
+    assert_eq!(complete["segments"][1]["text"], "Ende.");
+}
+
+#[test]
+fn gap_retry_preserves_remaining_gaps_across_reopen_after_first_gap() {
+    let (dir, mut tell) = fixture();
+    let id = start(&mut tell);
+    tell.append(&id, &vec![2700; 30 * 16000]).unwrap();
+    tell.append(&id, &vec![2700; 30 * 16000]).unwrap();
+    tell.append(&id, &[2500; 16000]).unwrap();
+    run(&mut tell, &id, "meetingStop").unwrap();
+
+    // First pass misses both 30s sections but still transcribes the final speech.
+    let first = MockAsr::scripted(vec![
+        Ok("".into()),
+        Ok("".into()),
+        Ok("".into()),
+        Ok("".into()),
+        Ok("Ende.".into()),
+    ]);
+    let partial = transcribe(&mut tell, &id, &first).unwrap();
+    assert_eq!(partial["status"], "stopped");
+    assert_eq!(partial["segment_count"], 1);
+    assert_eq!(
+        partial["partial_text"],
+        "Abschnitte ohne Text: 00:00–00:30, 00:30–01:00"
+    );
+
+    // Retry resolves gap A and saves, then aborts before gap B finishes.
+    let interrupted = MockAsr::scripted(vec![Ok("Eins.".into()), Err("aborted".into())]);
+    assert_eq!(transcribe(&mut tell, &id, &interrupted), Err("asr"));
+
+    // Reopening from disk must still know about gap B and never mark complete early.
+    let mut reopened = Tell::open(dir.path()).unwrap();
+    let after_reopen = run(&mut reopened, &id, "meetingDetail").unwrap();
+    assert_eq!(after_reopen["status"], "stopped");
+    assert_eq!(after_reopen["segment_count"], 2);
+    assert_eq!(after_reopen["segments"][0]["text"], "Eins.");
+    assert_eq!(after_reopen["segments"][1]["text"], "Ende.");
+    assert_eq!(
+        after_reopen["partial_text"],
+        "Abschnitt ohne Text: 00:30–01:00"
+    );
+
+    // Final retry decodes only gap B and completes in chronological order.
+    let finish = MockAsr::scripted(vec![Ok("Zwei.".into())]);
+    let complete = transcribe(&mut reopened, &id, &finish).unwrap();
+    assert_eq!(finish.calls(), [480000]);
+    assert_eq!(complete["status"], "complete");
+    assert!(complete["partial_text"].is_null());
+    assert_eq!(complete["segment_count"], 3);
+    assert_eq!(complete["segments"][0]["text"], "Eins.");
+    assert_eq!(complete["segments"][1]["text"], "Zwei.");
+    assert_eq!(complete["segments"][2]["text"], "Ende.");
+}
+
+#[test]
+fn pause_right_after_thirty_seconds_still_splits_cleanly() {
+    let (_dir, mut tell) = fixture();
+    let id = record_with_pauses(&mut tell, &[30 * 16000 + 800, 5 * 16000]);
+    let mock = MockAsr::scripted(vec![
+        Ok("Teil eins.".into()),
+        Ok("Ende eins.".into()),
+        Ok("Teil zwei.".into()),
+    ]);
+    let m = transcribe(&mut tell, &id, &mock).unwrap();
+    assert_eq!(mock.calls(), [30 * 16000 - 800, 1600, 5 * 16000]);
+    assert_eq!(m["status"], "complete");
+    assert_eq!(m["segment_count"], 3);
+    assert_eq!(m["segments"][1]["end"], 30.05);
+    assert_eq!(m["segments"][2]["start"], 30.05);
+    assert_eq!(m["segments"][2]["text"], "Teil zwei.");
+}
+
+/// Records each length in samples, with a pause and a resume between two of them.
+fn record_with_pauses(tell: &mut Tell, lengths: &[usize]) -> String {
+    let id = start(tell);
+    for (i, &length) in lengths.iter().enumerate() {
+        if i > 0 {
+            run(tell, &id, "meetingPause").unwrap();
+            run(tell, &id, "meetingResume").unwrap();
+        }
+        tell.append(&id, &vec![2500; length]).unwrap();
+    }
+    run(tell, &id, "meetingStop").unwrap();
+    id
+}
+
+#[test]
+fn pause_splits_transcript_segments_across_boundary() {
+    let (dir, mut tell) = fixture();
+    let id = record_with_pauses(&mut tell, &[5 * 16000, 5 * 16000]);
+    let mock = MockAsr::scripted(vec![Ok("Vorher.".into()), Ok("Nachher.".into())]);
+    let m = transcribe(&mut tell, &id, &mock).unwrap();
+    assert_eq!(mock.calls(), [80000, 80000]);
+    assert_eq!(m["segment_count"], 2);
+    assert_eq!(m["segments"][0]["end"], 5.);
+    assert_eq!(m["segments"][1]["start"], 5.);
+    assert_eq!(m["segments"][1]["end"], 10.);
+    assert_eq!(m["segments"][1]["text"], "Nachher.");
+    assert_eq!(m["markers"], json!([]));
+
+    // A meeting saved by an earlier version does not know its pauses.
+    let path = dir.path().join(format!("data/meetings/{id}.json"));
+    let mut saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(
+        saved.as_object_mut().unwrap().remove("cuts"),
+        Some(json!([80000]))
+    );
+    fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
+    assert_eq!(run(&mut tell, &id, "meetingDetail").unwrap(), m);
+}
+
+#[test]
+fn pause_boundary_never_leaves_a_part_too_short_to_decode() {
+    let long = 5 * 16000;
+    for (lengths, calls) in [
+        (vec![800, long], vec![long + 800]),
+        (vec![long, 800], vec![long + 800]),
+        (vec![long, 800, long], vec![long, long + 800]),
+        (vec![0, long], vec![long]),
+        (vec![1600, 1600], vec![1600, 1600]),
+        (vec![28 * 16000, long], vec![28 * 16000, long]),
+    ] {
+        let (_dir, mut tell) = fixture();
+        let id = record_with_pauses(&mut tell, &lengths);
+        let mock = MockAsr::text("Abschnitt.");
+        let m = transcribe(&mut tell, &id, &mock).unwrap();
+        assert_eq!(mock.calls(), calls, "{lengths:?}");
+        assert_eq!(m["status"], "complete");
+    }
+}

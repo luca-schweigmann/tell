@@ -17,10 +17,12 @@
 //   4. Tastenmodus: Automatisch → Umschalten → Gedrückt halten, je gespeichert und nach dem Neuladen angezeigt, die
 //      Unterzeile von „Taste zum Diktieren“ folgt dem Modus; während des Speicherns ist die Auswahl `aria-disabled`; ein
 //      abgelehntes Speichern (Server antwortet 400) setzt die Auswahl zurück und hängt nicht.
+//   5. Diktiersprachen: Automatisch → Deutsch → Deutsch und Englisch → zurück, je in `config.json` gespeichert und nach dem
+//      Neuladen angezeigt; ein abgelehntes Speichern lässt die alte Auswahl stehen.
 //   Je Lauf in breitem und schmalem Fenster (1280×860 und 420×860): kein seitlicher Überlauf, 0 Seitenfehler. Das Fixture
 //   endet regulär (stdin zu), sein Datenordner ist danach weg; Strg+C und SIGTERM räumen genauso auf.
-import { spawn } from "node:child_process";
-import { mkdtempSync, mkdirSync, rmSync, existsSync, writeFileSync } from "node:fs";
+import { spawn, execFileSync } from "node:child_process";
+import { mkdtempSync, mkdirSync, rmSync, existsSync, writeFileSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -68,9 +70,15 @@ function launch(cmd, args, pattern, ms, opts = {}) {
     p.once("exit", code => { clearTimeout(timer); fail(new Error(`${cmd} endet (${code}): ${out.slice(-800)}`)); });
   });
 }
+const exampleExe = (() => {
+  const build = process.env.TELL_E2E_BUILD ? readFileSync(process.env.TELL_E2E_BUILD, "utf8") : execFileSync("cargo", ["build", "--features", "test-model-feed", "--example", "model-ui-e2e", "--message-format=json-render-diagnostics"], { cwd: crate, encoding: "utf8", maxBuffer: 64 << 20, stdio: ["ignore", "pipe", "inherit"] });
+  return build.split("\n").filter(Boolean).map(l => { try { return JSON.parse(l); } catch { return null; } }).find(m => m && m.reason === "compiler-artifact" && m.target?.name === "model-ui-e2e" && m.executable)?.executable;
+})();
+if (!exampleExe) throw new Error("Beispielbinary model-ui-e2e nicht gefunden");
+
 async function fixture(installed) {
-  const args = ["run", "--quiet", "--features", "test-model-feed", "--example", "model-ui-e2e", "--", ...(installed ? ["--installed"] : [])];
-  const { p, m } = await launch("cargo", args, /(\{"(?:ctl|ui|home)":[^\n]*\})/, 900_000, { cwd: crate });
+  const args = installed ? ["--installed"] : [];
+  const { p, m } = await launch(exampleExe, args, /(\{"(?:ctl|ui|home)":[^\n]*\})/, 900_000, { cwd: crate });
   const info = JSON.parse(m[1]);
   return { ...info, stop: () => stopGracefully(p) };
 }
@@ -199,6 +207,41 @@ const tests = {
       handlers.delete("Fetch.requestPaused");
       await cdp("Fetch.disable");
     }
+  },
+  async "Diktiersprachen: mehrere wählen, gespeichert, nach dem Neuladen gezeigt, 400 ändert nichts"(f) {
+    const label = `document.querySelector("#dictationLanguages")?.textContent`;
+    const chosen = `[...document.querySelectorAll('.setup-panel .cap[aria-checked="true"]')].map(c => c.dataset.lang).join(",")`;
+    const stored = `GET("/api/config").then(c => c.languages)`;
+    const settings = async () => { await js(`location.hash = "#/einstellungen/diktieren"`); await until(`!!document.querySelector("#dictationLanguages")`, "Zeile Diktiersprachen"); };
+    const tap = async (lang, want, name) => {
+      await clickSelector(`.setup-panel [data-lang="${lang}"]`);
+      await until(`${chosen} === ${JSON.stringify(want)} && ${label} === ${JSON.stringify(name)} && !document.querySelector('.setup-panel .caps[aria-busy="true"]')`, `Auswahl ${want}`);
+      assert(await js(stored) === want, `gespeichert: ${want}`);
+    };
+    await open(f.ui);
+    await settings();
+    assert(await js(label) === "Automatisch", "ohne Einstellung automatisch");
+    await clickSelector("#dictationLanguages");
+    await until(`${chosen} === "auto"`, "Automatisch angekreuzt");
+    await tap("de", "de", "Deutsch");
+    await tap("en", "de,en", "Deutsch, Englisch");
+    await noOverflow("Diktiersprachen");
+    await shot("languages");
+
+    await js(`window.realFetch = window.fetch; window.fetch = (u, o) => o?.method === "POST" && String(u).includes("/api/config") ? Promise.resolve(new Response('{"ok":false,"error":"Nein"}', { status: 400, headers: { "Content-Type": "application/json" } })) : window.realFetch(u, o); true`);
+    await clickSelector(`.setup-panel [data-lang="ja"]`);
+    await until(`document.querySelector("#toast").textContent.includes("Nein") && !document.querySelector('.setup-panel .caps[aria-busy="true"]')`, "Hinweis bei 400");
+    assert(await js(chosen) === "de,en", "alte Auswahl bleibt");
+
+    await cdp("Page.reload");
+    await until(`document.readyState === "complete" && typeof S === "object" && !!S.status && !window.realFetch`, "neu geladen");
+    await settings();
+    await until(`${label} === "Deutsch, Englisch"`, "Auswahl nach dem Neuladen");
+    await clickSelector("#dictationLanguages");
+    await tap("de", "en", "Englisch");
+    await tap("en", "auto", "Automatisch");
+    await clickSelector(".setup-panel .dlg-f button");
+    await until(`!document.querySelector(".setup-panel")`, "Fertig schließt die Auswahl");
   },
   async "Tastenmodus: Automatisch → Umschalten → Gedrückt halten, gespeichert und nach dem Neuladen gezeigt"(f) {
     const settings = f.ui + "#/einstellungen/diktieren";
@@ -338,6 +381,8 @@ for (const [w, h, label] of [[1280, 860, "breit"], [420, 860, "schmal"]]) {
         console.log(`ok   ${name} (${label})`);
       } catch (e) { failed++; console.log(`FAIL ${name} (${label})\n     ${String(e.message).split("\n").join("\n     ")}`); }
     }
+    // Die Seite fragt beim Beenden weiter, dicht an dicht: Auch dann darf keine Anfrage den Datenordner neu anlegen
+    await js(`for (let i = 0; i < 4; i++) (async () => { try { for (;;) await GET("/api/status"); } catch {} })(); true`);
     const graceful = await f.stop();
     if (!graceful || existsSync(f.home)) { failed++; console.log(`FAIL Fixture-Ende (${label}): ${graceful ? "" : "nicht regulär beendet; "}${existsSync(f.home) ? "Datenordner bleibt liegen" : ""}`); }
   }

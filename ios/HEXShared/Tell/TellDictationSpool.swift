@@ -185,17 +185,21 @@ nonisolated enum KeyboardRecentDictations {
         return Array(sorted.prefix(max(0, limit)))
     }
 
-    /// App side: mirrors the newest three history entries into the App Group defaults.
-    static func publish(_ entries: [TellHistoryEntry], defaults: UserDefaults? = TellAppGroup.defaults) {
-        guard let defaults else { return }
-        let recent = Array(
-            entries
-                .filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-                .sorted { $0.createdAt > $1.createdAt }
-                .prefix(limit)
-        )
-        guard let data = try? JSONEncoder.tell.encode(recent) else { return }
+    /// App side: mirrors the newest three history entries into the App Group defaults. One pass in any order, and only
+    /// an entry new enough for the three has its text looked at. `false` when nothing was written.
+    @discardableResult
+    static func publish(_ entries: [TellHistoryEntry], defaults: UserDefaults?) -> Bool {
+        guard let defaults else { return false }
+        var recent: [TellHistoryEntry] = []
+        for entry in entries {
+            if recent.count == limit, entry.createdAt <= recent[limit - 1].createdAt { continue }
+            guard insertionText(for: entry) != nil else { continue }
+            recent.insert(entry, at: recent.firstIndex { $0.createdAt < entry.createdAt } ?? recent.endIndex)
+            if recent.count > limit { recent.removeLast() }
+        }
+        guard let data = try? JSONEncoder.tell.encode(recent) else { return false }
         defaults.set(data, forKey: defaultsKey)
+        return true
     }
 
     /// Keyboard side: the app-published entries plus the spool's pending entries, read without

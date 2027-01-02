@@ -83,7 +83,7 @@ final class KeyboardDictationRoutingTests: XCTestCase {
         }
 
         // Otherwise opensHex carries the reason (or nil when unsupported).
-        for reason: KeyboardSelfDictation.Reason? in [nil, .memory, .speechModel, .languageUnavailable, .openedHex] {
+        for reason: KeyboardSelfDictation.Reason? in [nil, .memory, .speechModel, .languageUnavailable, .webCapture, .openedHex] {
             let route = DictationRoute.resolve(
                 hasFullAccess: true,
                 isModelInstalled: true,
@@ -94,6 +94,50 @@ final class KeyboardDictationRoutingTests: XCTestCase {
             XCTAssertEqual(route, .opensHex(reason))
             XCTAssertFalse(route.dictatesInPlace)
         }
+    }
+
+    /// Lockdown Mode takes WebKit's microphone away: the verdict is kept for this iOS version, the
+    /// tap says to dictate in Tell instead of failing in the capture, and a warm Tell still dictates.
+    func testLockdownModeSendsTheNextTapToTellUntilItIsOffOrIOSChanges() throws {
+        let suite = "tell.tests.capture.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        func reason() -> KeyboardSelfDictation.Reason? {
+            KeyboardSelfDictation(defaults: defaults).handoffReason(osMajorVersion: 27, includeRecentHandoff: false)
+        }
+        let known = KeyboardCaptureAvailability(defaults: defaults)
+        XCTAssertNil(reason(), "nothing known yet: the keyboard tries")
+
+        known.record(available: false)
+        XCTAssertEqual(reason(), .webCapture)
+        XCTAssertEqual(
+            KeyboardSelfDictation(defaults: defaults)
+                .handoffReason(osMajorVersion: 27, hasMemoryToStart: false, includeRecentHandoff: false),
+            .webCapture, "memory coming back wouldn't help"
+        )
+        let route = DictationRoute.resolve(
+            hasFullAccess: true, isModelInstalled: true, isWarmAvailable: false, localAvailable: false,
+            opensHexReason: reason()
+        )
+        let block = try XCTUnwrap(KeyboardDictationBlock.resolve(route: route, language: "de-DE"))
+        XCTAssertEqual(block, .webCapture)
+        XCTAssertFalse(block.line.isEmpty)
+        XCTAssertNotEqual(block.line, KeyboardDictationBlock.memory.line)
+        XCTAssertEqual(
+            DictationRoute.resolve(
+                hasFullAccess: true, isModelInstalled: true, isWarmAvailable: true, localAvailable: false,
+                opensHexReason: reason()
+            ),
+            .warm, "Tell records without WebKit"
+        )
+
+        XCTAssertFalse(
+            KeyboardCaptureAvailability(defaults: defaults, osVersion: "99.0.0").isUnavailable,
+            "another iOS version asks again"
+        )
+        known.record(available: true)
+        XCTAssertNil(reason(), "Lockdown Mode is off: the keyboard dictates again")
+        XCTAssertFalse(KeyboardCaptureAvailability(defaults: nil).isUnavailable)
     }
 
     func testAHealthyWarmSnapshotIsDistinctFromALocalOrStaleCapture() {
@@ -335,7 +379,6 @@ final class KeyboardDictationRoutingTests: XCTestCase {
         func plan(
             enabled: Bool = true,
             fits: Bool = true,
-            twoLanguage: Bool = false,
             multilingual: String? = nil,
             wanted: String? = "en-US",
             limit: Int? = largeLimit,
@@ -345,7 +388,6 @@ final class KeyboardDictationRoutingTests: XCTestCase {
             KeyboardParakeetPlan.resolve(
                 isEnabled: enabled,
                 fitsDevice: fits,
-                twoLanguageEnabled: twoLanguage,
                 multilingualLanguage: multilingual,
                 wantedLanguage: wanted,
                 keyboardLimit: limit,
@@ -357,9 +399,6 @@ final class KeyboardDictationRoutingTests: XCTestCase {
         XCTAssertEqual(plan(enabled: false), .off)
         XCTAssertEqual(plan(fits: false), .off)
         XCTAssertNil(plan(enabled: false).modelChoice)
-
-        XCTAssertEqual(plan(twoLanguage: true), .twoLanguage)
-        XCTAssertEqual(KeyboardParakeetDownload.hold(plan: .twoLanguage, unmetered: true, freeBytes: 8_000_000_000), .otherEngine)
 
         // Multilingual downloaded + fits -> parakeetUltra choice; too small -> nil choice (no drift!).
         let ultraReady = plan(multilingual: "nl-NL", limit: largeLimit, ultraDownloaded: true)
@@ -430,7 +469,7 @@ final class KeyboardDictationRoutingTests: XCTestCase {
         XCTAssertEqual(ready.modelChoice?.language, "en-US")
         XCTAssertFalse(ready.awaitsV2Download)
 
-        // Settings' row: the keyboard's "ready" is about English. Dictating Hinglish after the
+        // Settings' row: the keyboard's "ready" is about English. Dictating Hindi after the
         // download, Apple Speech takes it, and the row says so rather than "Ready".
         let now = Date()
         func line(_ hold: KeyboardParakeetDownload.Hold?) -> String? {
@@ -530,8 +569,6 @@ final class KeyboardDictationRoutingTests: XCTestCase {
             lists: DictationListSettings(defaults: defaults),
             punctuation: DictationPunctuationSettings(defaults: defaults),
             numbers: DictationNumberSettings(defaults: defaults),
-            hinglish: HinglishSettings(defaults: defaults),
-            greeklish: GreeklishSettings(defaults: defaults),
             period: period
         )
 

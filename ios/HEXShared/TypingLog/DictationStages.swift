@@ -22,8 +22,6 @@ nonisolated struct DictationStages: Codable, Equatable, Sendable {
     var spelled: String?
     /// After Clean up what I say; nil while it is off.
     var tagged: String?
-    /// After Clean up with Apple Intelligence; nil while it is off (the app).
-    var cleaned: String?
     var translated: String?
     /// After the style's formatting and spelling again (the app).
     var formatted: String?

@@ -27,7 +27,7 @@ use crate::hud::chord_label;
 use crate::insert::{InsertOs, SafeInjector, Target, PASSWORD_FIELD_NOTICE};
 use crate::paths::{self, Layout, Mode};
 use crate::server::InsertVia;
-use crate::session::{self, latest_text, RecordingBinding, Released, Session};
+use crate::session::{self, latest_text, LiveIds, RecordingBinding, Released, Session};
 use std::io::Write;
 use std::path::Path;
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
@@ -194,8 +194,6 @@ static RESTART: AtomicBool = AtomicBool::new(false);
 /// Umgebungsvariable des neuen Prozesses: PID des alten, auf dessen Ende er wartet
 const RESTART_WAIT: &str = "TELL_RESTART_WAIT";
 
-type LiveIds = Arc<Mutex<std::collections::HashSet<String>>>;
-
 enum Job {
     Deliver {
         rec: Recording,
@@ -214,6 +212,8 @@ enum Job {
     /// Eine beim Start aus `recover()` gemerkte alte Aufnahme, still im Hintergrund zu erkennen (nie einfügen).
     Recover(String),
     Aborted(String),
+    /// Im Verlauf gelöscht: zählt nicht mehr als offenes Diktat
+    Forgotten(String),
     /// Der Erststart-Download hat das Modell installiert: Erkennung jetzt laden, ohne Neustart
     ModelInstalled,
 }
@@ -335,6 +335,11 @@ fn delivery_thread(
             ui::set_pending(known_pending.len());
             continue;
         }
+        if let Job::Forgotten(id) = job {
+            session::settle_pending(&mut known_pending, store.dir(), &id);
+            ui::set_pending(known_pending.len());
+            continue;
+        }
         if let Job::ModelInstalled = job {
             if engine.is_err() && !RESTART.load(Ordering::SeqCst) {
                 let t = std::time::Instant::now();
@@ -388,7 +393,7 @@ fn delivery_thread(
             Ok(e) => e.clone(),
             Err(e) => Arc::new(MissingEngine(e.clone())),
         };
-        let Some(hung) = guarded_delivery_job(job, &store, &layout, asr, &gate, &injector, &mut known_pending, &rescue) else {
+        let Some(hung) = guarded_delivery_job(job, &store, &layout, asr, &gate, &injector, &mut known_pending, &live_ids, &rescue) else {
             if let Some(id) = &live_job_id {
                 live_ids.lock().unwrap_or_else(|e| e.into_inner()).remove(id);
             }
@@ -418,6 +423,7 @@ fn delivery_thread(
 
 /// Kapselt einen Zustell-Job in `catch_unwind`, damit ein Panic nur diesen Job beendet und der Zähler (`BusyGuard`)
 /// sofort freigegeben wird; `None` bedeutet abgebrochen, das nächste Diktat läuft weiter.
+#[allow(clippy::too_many_arguments)]
 fn guarded_delivery_job(
     job: Job,
     store: &RecordingStore,
@@ -426,9 +432,10 @@ fn guarded_delivery_job(
     gate: &Arc<DecodeGate>,
     injector: &SafeInjector<os::WinOs>,
     known_pending: &mut std::collections::HashSet<String>,
+    live_ids: &LiveIds,
     rescue: &crate::rescue::RescueStore,
 ) -> Option<bool> {
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| process_delivery_job(job, store, layout, asr, gate, injector, known_pending, rescue))) {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| process_delivery_job(job, store, layout, asr, gate, injector, known_pending, live_ids, rescue))) {
         Ok(hung) => Some(hung),
         Err(payload) => {
             let reason = payload.downcast_ref::<&str>().copied().or_else(|| payload.downcast_ref::<String>().map(String::as_str)).unwrap_or("Panic");
@@ -447,6 +454,7 @@ fn process_delivery_job(
     gate: &Arc<DecodeGate>,
     injector: &SafeInjector<os::WinOs>,
     known_pending: &mut std::collections::HashSet<String>,
+    live_ids: &LiveIds,
     rescue: &crate::rescue::RescueStore,
 ) -> bool {
     match job {
@@ -475,9 +483,7 @@ fn process_delivery_job(
             }
             let (report, hung) =
                 session::deliver_guarded_with(store, &layout.home, &rec, asr, early, session::PATIENCE, gate, injector, target, &ctx);
-            if rec.done_path().exists() && !rec.wav.exists() {
-                known_pending.remove(&rec.id);
-            }
+            session::settle_pending(known_pending, store.dir(), &rec.id);
             let late_password = report.notice.as_deref() == Some(crate::insert::LATE_PASSWORD_FIELD_NOTICE);
             // Inkognito: Verlauf ist schon gelöscht, keine Metadaten neu anlegen
             if !late_password && !ctx.incognito {
@@ -532,11 +538,14 @@ fn process_delivery_job(
                 if dog.hung() {
                     break; // der Rest bleibt offen
                 }
-                let Ok(rec) = store.open(p) else { continue };
+                // Bis dieses Stück fertig ist, lehnt der Verlauf das Löschen ab
+                let Some(_claim) = session::Claim::take(live_ids, &p.id) else { continue };
+                let Ok(rec) = store.open(p) else {
+                    session::settle_pending(known_pending, store.dir(), &p.id); // inzwischen gelöscht
+                    continue;
+                };
                 let report = session::deliver(store, &layout.home, &rec, &guarded, injector, Target::StoreOnlyNoClipboard);
-                if rec.done_path().exists() && !rec.wav.exists() {
-                    known_pending.remove(&rec.id);
-                }
+                session::settle_pending(known_pending, store.dir(), &rec.id);
                 if let Some(text) = report.text.clone() {
                     done += 1;
                     newest_text = Some(text);
@@ -571,6 +580,7 @@ fn process_delivery_job(
             dog.hung()
         }
         Job::Aborted(_) => unreachable!("Abbrüche werden vor der Erkennung gezählt"),
+        Job::Forgotten(_) => unreachable!("Gelöschtes wird vor der Erkennung abgezogen"),
         Job::ModelInstalled => unreachable!("Modell-Neuladen läuft vor der Erkennung"),
         Job::Recover(id) => {
             let Some(p) = store.pending().into_iter().find(|p| p.id == id && p.auto_recover()) else {
@@ -1773,6 +1783,11 @@ impl crate::server::Platform for RpcPlatform {
             crate::server::RpcError::failed("Wiederherstellung ist gerade nicht verfügbar.")
         })
     }
+    fn delete_open(&self, id: &str, delete: &dyn Fn() -> Result<(), crate::server::RpcError>) -> Result<(), crate::server::RpcError> {
+        session::delete_unless_live(&self.live_ids, id, delete)?;
+        let _ = self.jobs.send(Job::Forgotten(id.to_string()));
+        Ok(())
+    }
     fn mics(&self) -> crate::server::RpcResult {
         audio::list_mics()
             .map(|v| {
@@ -1890,6 +1905,12 @@ impl crate::extensions::ActiveMeetingHandle for WinActiveMeeting {
     fn write_note(&mut self, note_id: &str, text: &str, anchor_sec: f64) -> Result<(), String> {
         let note_id = Some(note_id.to_string()).filter(|n| !n.is_empty());
         self.capture.write_note(note_id, text.to_string(), anchor_sec)
+    }
+    fn pause(&mut self) -> Result<(), String> {
+        self.capture.pause()
+    }
+    fn resume(&mut self) -> Result<(), String> {
+        self.capture.resume()
     }
     fn stop(self: Box<Self>) -> Result<(crate::meetings::Meeting, Option<String>), String> {
         let engine = slot_engine(&self.slot);

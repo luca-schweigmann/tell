@@ -149,6 +149,39 @@ final class AutocorrectPrecisionTests: XCTestCase {
         XCTAssertTrue(completions.contains("recommend"), "got \(completions)")
     }
 
+    /// A closing mark before the first space counts too: "(so etwa)␣␣" typed no period while
+    /// only a letter or digit did.
+    func testDoubleSpaceAfterAClosingMarkTypesAPeriod() {
+        for before in ["(so etwa) ", "[so etwa] ", "\u{201C}like this\u{201D} ", "\u{201E}so etwa\u{201C} ",
+                       "\"so etwa\" ", "'so etwa' "] {
+            XCTAssertTrue(DoubleSpacePeriod.shouldReplace(before: before, lastSpaceAt: 10, now: 10.2), before)
+        }
+        for before in ["(so etwa, ", "so etwa. ", "so etwa) . ", "( "] {
+            XCTAssertFalse(DoubleSpacePeriod.shouldReplace(before: before, lastSpaceAt: 10, now: 10.2), before)
+        }
+        XCTAssertFalse(DoubleSpacePeriod.shouldReplace(before: "(so etwa) ", lastSpaceAt: 10, now: 10.4), "too slow")
+    }
+
+    /// Two taps on shift within 0.35 s lock caps, from auto-capitalization's shift too; a slower
+    /// second tap is a press of its own.
+    func testShiftLocksOnADoubleTapWithinItsWindow() {
+        func afterTaps(at second: TimeInterval, automatic: Bool = false) -> ShiftStateMachine {
+            var shift = ShiftStateMachine()
+            shift.refreshAutoCapitalization(automatic)
+            shift.shiftDown(now: 0)
+            shift.shiftUp()
+            shift.shiftDown(now: second)
+            shift.shiftUp()
+            return shift
+        }
+        XCTAssertEqual(afterTaps(at: 0.34).state, .locked)
+        XCTAssertEqual(afterTaps(at: 0.36).state, .off)
+        XCTAssertEqual(afterTaps(at: 0.34, automatic: true).state, .locked)
+        let slow = afterTaps(at: 0.36, automatic: true)
+        XCTAssertEqual(slow.state, .on)
+        XCTAssertTrue(slow.isUserShift)
+    }
+
     func testDoubleSpacePeriodNeverFiresInURLOrEmailFields() {
         XCTAssertTrue(DoubleSpacePeriod.shouldReplace(before: "hello ", lastSpaceAt: 10, now: 10.2, field: .text))
         XCTAssertTrue(DoubleSpacePeriod.shouldReplace(before: "hello ", lastSpaceAt: 10, now: 10.2, field: .webSearch))
@@ -207,5 +240,108 @@ final class AutocorrectPrecisionTests: XCTestCase {
             let decision = decoder.decide(taps: taps, typed: word, previous: "the", literalIsValid: true, keys: keys)
             XCTAssertNil(decision?.replacement, "\(word) was wrongly rewritten to \(String(describing: decision?.replacement))")
         }
+    }
+
+    // MARK: - Long runs without a space
+
+    /// Counts what `UITextChecker` would be asked on the main thread.
+    private final class CountingChecker: TextChecking {
+        var valid: Set<String> = []
+        var guessTable: [String: [String]] = [:]
+        var completionTable: [String: [String]] = [:]
+        private(set) var validityCalls = 0
+        private(set) var searches = 0
+        func isWordValid(_ word: String) -> Bool {
+            validityCalls += 1
+            return valid.contains(word.lowercased())
+        }
+        func guesses(for word: String) -> [String] {
+            searches += 1
+            return guessTable[word.lowercased()] ?? []
+        }
+        func completions(for prefix: String) -> [String] {
+            searches += 1
+            return completionTable[prefix.lowercased()] ?? []
+        }
+    }
+
+    /// 200 letters as a long token has them: no dictionary's, made up here.
+    private var longRun: String {
+        let letters = Array("theworldisnotaplacefortokenslikethisone")
+        return String((0..<200).map { letters[($0 * 7 + $0 / 13) % letters.count] })
+    }
+
+    /// iPhone 13, iOS 27.2.1: typing on without a space held the main thread up to 1.3 s a key
+    /// from about the 178th letter. The checker is no longer asked about such a run at all, on
+    /// a letter or on space, alone or beside a second language.
+    func testALongRunWithoutASpaceNeverAsksTheSystemChecker() throws {
+        let model = try XCTUnwrap(TypingDecoderModel.bundled("en"))
+        let keys = try XCTUnwrap(TypingDecoder.Keys(layout: KeyboardLayout(width: 390, language: .english)))
+        let checker = CountingChecker(), partnerChecker = CountingChecker()
+        let autocorrect = AutocorrectEngine(checker: checker, learnedWords: LearnedWordsStore(defaults: defaults))
+        autocorrect.setLanguage(.english, available: ["en_US", "de_DE"])
+        autocorrect.decoderKeys = keys
+        let run = longRun
+        for hasDecoder in [true, false] {
+            autocorrect.decoder = hasDecoder ? TypingDecoder(model: model) : nil
+            for partner in [nil, KeyboardLanguage.german] {
+                autocorrect.setPartner(partner, available: ["en_US", "de_DE"], checker: partnerChecker)
+                _ = autocorrect.suggestions(beforeInput: "hello", field: .text, autocorrectionType: .default)
+                let before = [checker.validityCalls, checker.searches, partnerChecker.validityCalls, partnerChecker.searches]
+                for count in (AutocorrectEngine.longestCorrectedWord + 1)...run.count {
+                    let typed = String(run.prefix(count))
+                    autocorrect.decoderTaps = typed.map { keys.centres[$0]! }
+                    let strip = autocorrect.suggestions(beforeInput: typed, field: .text, autocorrectionType: .default, predictionModel: model)
+                    XCTAssertEqual(strip.map(\.replacement), [typed], "only what was typed")
+                }
+                XCTAssertNil(autocorrect.replacementOnSpace(beforeInput: run, field: .text, autocorrectionType: .default))
+                XCTAssertEqual([checker.validityCalls, checker.searches, partnerChecker.validityCalls, partnerChecker.searches], before)
+            }
+        }
+    }
+
+    /// The limit leaves words alone: a typo is still guessed at and a prefix completed up to it.
+    func testWordsUpToTheLimitAreStillCorrectedAndCompleted() {
+        let checker = CountingChecker()
+        let autocorrect = AutocorrectEngine(checker: checker, learnedWords: LearnedWordsStore(defaults: defaults))
+        let longest = String(repeating: "abcdefgh", count: 6)
+        XCTAssertEqual(longest.count, AutocorrectEngine.longestCorrectedWord)
+        let slip = String(longest.dropLast()) + "g"
+        checker.valid = ["hello", longest]
+        checker.guessTable = ["helli": ["hello"], slip: [longest]]
+        checker.completionTable = ["hell": ["hello"]]
+        func onSpace(_ typed: String) -> String? {
+            autocorrect.replacementOnSpace(beforeInput: typed, field: .text, autocorrectionType: .default)?.replacement
+        }
+        XCTAssertEqual(onSpace("helli"), "hello")
+        XCTAssertEqual(onSpace(slip), longest)
+        XCTAssertTrue(autocorrect.suggestions(beforeInput: "hell", field: .text, autocorrectionType: .default).contains { $0.replacement == "hello" })
+    }
+
+    /// The decoder alone: 200 taps are read in milliseconds, and a run past two of the model's
+    /// longest words has no reading. Words and missed spaces read as before.
+    func testTheDecoderReadsALongRunQuicklyAndStillSplitsWords() throws {
+        let decoder = TypingDecoder(model: try XCTUnwrap(TypingDecoderModel.bundled("en")))
+        let keys = try XCTUnwrap(TypingDecoder.Keys(layout: KeyboardLayout(width: 390, language: .english)))
+        func decide(_ typed: String) -> TypingDecoder.Decision? {
+            decoder.decide(taps: typed.map { keys.centres[$0]! }, typed: typed, previous: nil, literalIsValid: false, keys: keys)
+        }
+        XCTAssertEqual(decide("seehow")?.replacement, "see how")
+        XCTAssertEqual(decide("specialchsracter")?.replacement, "special character")
+        XCTAssertEqual(decide("seeyoutomorrow")?.replacement, "see you tomorrow")
+        XCTAssertEqual(decide("internationalorganizations")?.replacement, "international organizations")
+
+        let run = longRun
+        var decision: TypingDecoder.Decision?
+        let times = (0..<5).map { _ in
+            let start = CACurrentMediaTime()
+            decision = decide(run)
+            return CACurrentMediaTime() - start
+        }
+        XCTAssertNotNil(decision)
+        XCTAssertNil(decision?.replacement)
+        XCTAssertEqual(decision?.readings, [])
+        // An unoptimized build took 154 ms for this before and 4 ms since (Linux x86, best of five).
+        XCTAssertLessThan(times.min() ?? 1, 0.03)
     }
 }

@@ -215,7 +215,12 @@ fn setup_summary_does_not_mutate_or_read_stdin_and_invalid_args_are_rejected() {
     assert!(summary.stdout.contains("Schritt 3"));
     assert!(summary.stdout.contains("Bluetooth-Schutz"));
     assert!(summary.stdout.contains("Meetings & Clips"));
-    assert!(summary.stdout.contains("noch nicht im Linux/Rust-Kern"));
+    for current in ["Unter Linux in tell ui über PipeWire", "Clips gibt es dort noch nicht", "Ende-zu-Ende verschlüsselt", "18 Werkzeuge", "gilt ab dem nächsten Diktat"] {
+        assert!(summary.stdout.contains(current), "{current} fehlt: {}", summary.stdout);
+    }
+    for outdated in ["noch nicht im Linux/Rust-Kern", "ohne Laufzeitwirkung"] {
+        assert!(!summary.stdout.contains(outdated), "veraltet: {outdated}");
+    }
     let json_summary = ok_json(&ctx, &["setup", "--json"]);
     assert_eq!(json_summary["learned"], j!({"term": null, "aliases": []}));
     err_json(&ctx, &["setup", "--word", "Mauritz", "--alias", "", "--hotkey", "f9", "--json"], 2, "invalid_alias");
@@ -247,6 +252,7 @@ fn setup_interactive_wizard_and_json_bypass() {
     assert!(prompts.contains("Schritt 1"));
     assert!(prompts.contains("Wie heißt du"));
     assert!(prompts.contains("Gehört als"));
+    assert!(prompts.contains("gilt ab dem nächsten Diktat") && !prompts.contains("ohne Laufzeitwirkung"));
     assert!(wizard.stdout.contains("Gemerkt — weitere Wörter jederzeit"));
     assert!(wizard.stdout.contains("Schritt 3"));
     assert_eq!(ok_json(&ctx, &["config", "get", "style", "--json"])["value"], "light");
@@ -351,6 +357,34 @@ fn mcp_stdio_answers_only_the_lock_while_privacy_is_locked() {
     assert_eq!(ok_json(&ctx, &["dictionary", "list", "--json"])["terms"], j!([]), "gesperrt heißt auch: nichts geschrieben");
 }
 
+#[test]
+fn mcp_words_follow_their_area_but_the_terminal_stays_the_users_own() {
+    let home = tempfile::tempdir().unwrap();
+    let mut ctx = linux_ctx(home.path());
+    ok_json(&ctx, &["dictionary", "add", "Mauritz", "--json"]);
+    ok_json(&ctx, &["snippet", "add", "Signatur", "PRIVATE_SNIPPET_CONTENT", "--json"]);
+    let mut ask = |access: &str| {
+        std::fs::write(home.path().join("mcp-access.json"), access).unwrap();
+        let call = |id: u32, name: &str, args: Value| j!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": name, "arguments": args}}).to_string() + "\n";
+        let input = call(1, "dictionary_list", j!({})) + &call(2, "snippets_list", j!({})) + &call(3, "dictionary_add", j!({"term": "Nachtrag"}));
+        let output = Arc::new(Mutex::new(vec![]));
+        ctx.probe = Box::new(FakeProbe { input: Some(input), output: output.clone(), ..Default::default() });
+        assert_eq!(tell(&ctx, &["mcp"]).code, 0);
+        let text = String::from_utf8(output.lock().unwrap().clone()).unwrap();
+        let errors: Vec<bool> = text.lines().map(|l| serde_json::from_str::<Value>(l).unwrap()["result"]["isError"].as_bool().unwrap()).collect();
+        (errors, text, ok_json(&ctx, &["dictionary", "list", "--json"])["terms"].clone())
+    };
+    for closed in [r#"{"areas":{"words":"off"}}"#, r#"{"areas":{"words":"selected"}}"#, "{kaputt"] {
+        let (errors, text, terms) = ask(closed);
+        assert_eq!(errors, [true; 3], "{closed}: {text}");
+        assert!(!text.contains("Mauritz") && !text.contains("Signatur"), "{closed}: {text}");
+        assert_eq!(terms, j!(["Mauritz"]), "{closed}: nichts geschrieben, im Terminal weiter lesbar");
+    }
+    let (errors, _, terms) = ask("{}");
+    assert_eq!((errors, terms), (vec![false; 3], j!(["Mauritz", "Nachtrag"])), "ohne Bereichseintrag wie bisher");
+}
+
+#[cfg(unix)]
 #[test]
 fn core_alone_has_no_window_and_says_so() {
     let home = tempfile::tempdir().unwrap();

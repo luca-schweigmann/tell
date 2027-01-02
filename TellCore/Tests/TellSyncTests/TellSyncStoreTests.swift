@@ -126,6 +126,62 @@ struct TellSyncStoreTests {
         #expect(mode(a.keyURL) == 0o600 && mode(a.replicaURL) == 0o600)
     }
 
+    @Test("Backup: der Tresorschlüssel bleibt nach jedem Schreibweg auf diesem Gerät, der Ordner selbst nicht")
+    func keyStaysOutOfBackup() throws {
+        let root = tempDir(); defer { try? FileManager.default.removeItem(at: root) }
+        func excluded(_ url: URL) throws -> Bool? {
+            try URL(fileURLWithPath: url.path).resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup
+        }
+        let store = TellSyncStore(dir: root, device: "mac")
+        let key = SyncKey.random()
+        try store.enable(key: key)
+        #expect(try excluded(store.keyURL) == true, "erstes Koppeln")
+        try store.enable(key: key)
+        #expect(try excluded(store.keyURL) == true, "gleicher Schlüssel erneut")
+        try store.enable(key: .random())
+        #expect(try excluded(store.keyURL) == true, "anderer Tresor")
+        try store.rotateKey()
+        #expect(try excluded(store.keyURL) == true, "Schlüssel erneuert")
+        // `sharing.json` daneben trägt die Datenschutz-Sperren und muss eine Wiederherstellung überstehen.
+        #expect(try excluded(root) == false)
+        #expect(mode(store.keyURL) == 0o600)
+    }
+
+    @Test("Backup: die Kennung sitzt auf der leeren Datei, bevor ein Schlüsselbyte geschrieben wird")
+    func keyBytesFollowTheBackupFlag() throws {
+        let root = tempDir(); defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("sync.key")
+        var sizes: [Int?] = []
+        try TellSyncStore.atomicWrite(Data("schlüssel".utf8), to: url, excludedFromBackup: true) {
+            sizes.append(try $0.resourceValues(forKeys: [.fileSizeKey]).fileSize)
+            try BackupExclusion.require(on: $0)
+        }
+        #expect(sizes == [0])
+        #expect(try Data(contentsOf: url) == Data("schlüssel".utf8))
+    }
+
+    #if os(macOS)
+    @Test("Backup: lässt sich die Kennung nicht setzen, bleibt der alte Schlüssel und kein Byte des neuen liegt herum")
+    func keyIsNotWrittenWhenTheBackupFlagFails() throws {
+        let root = tempDir(); defer { try? FileManager.default.removeItem(at: root) }
+        let store = TellSyncStore(dir: root, device: "mac")
+        let old = SyncKey.random(), new = SyncKey.random()
+        try store.enable(key: old)
+        // Echte Ablehnung: Neue Dateien im Ordner erben das Verbot, erweiterte Attribute zu schreiben.
+        let acl = try Process.run(URL(fileURLWithPath: "/bin/chmod"), arguments: ["+a", "everyone deny writeextattr,file_inherit", root.path])
+        acl.waitUntilExit()
+        #expect(acl.terminationStatus == 0)
+
+        #expect(throws: (any Error).self) { try store.enable(key: new) }
+        #expect(throws: (any Error).self) { try store.enable(key: old) }
+
+        #expect(store.key()?.rootData == old.rootData)
+        let files = try #require(FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil)).compactMap { $0 as? URL }
+        #expect(!files.contains { $0.pathExtension == "tmp" }, "\(files.map(\.lastPathComponent))")
+        #expect(!files.contains { (try? Data(contentsOf: $0)) == new.rootData })
+    }
+    #endif
+
     @Test("Tamper und fremde Dateien im BYO-Ordner: falscher Name, Pfad, zu groß, manipuliert, fremder Tresor")
     func folderHostileFiles() async throws {
         let root = tempDir(); defer { try? FileManager.default.removeItem(at: root) }

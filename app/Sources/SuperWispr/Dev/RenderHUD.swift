@@ -54,7 +54,6 @@ enum HUDRenderer {
         let id = UUID()
         var caption: String
         var phase: HUDPhase
-        var badge: ContextBadge = .none
         var elapsed: TimeInterval = 2
         var hovering = false
         var hint: String? = nil
@@ -66,10 +65,8 @@ enum HUDRenderer {
         Row(caption: "Aufnahme (< 5 s, kein Timer)", phase: .recording(mode: .chat, locked: false)),
         Row(caption: "Aufnahme ab 5 s mit Timer", phase: .recording(mode: .email, locked: false), elapsed: 12),
         Row(caption: "Daueraufnahme (Schloss)", phase: .recording(mode: .default, locked: true), elapsed: 74),
-        Row(caption: "Text markiert: Umschreiben", phase: .recording(mode: .default, locked: false), badge: .selection, elapsed: 6),
         Row(caption: "Hover: × bricht ab", phase: .recording(mode: .default, locked: false), elapsed: 8, hovering: true),
         Row(caption: "Verarbeitung", phase: .processing(mode: .chat)),
-        Row(caption: "Verarbeitung Umschreiben", phase: .processing(mode: .default), badge: .selection),
         Row(caption: "Lange Aufnahme", phase: .processing(mode: .default, duration: "2:14")),
         Row(caption: "Fertig", phase: .done(ms: 74)),
         Row(caption: "Gesendet", phase: .sent(ms: 142)),
@@ -82,7 +79,7 @@ enum HUDRenderer {
 
     private static func pill(_ r: Row) -> some View {
         HUDPill(phase: r.phase, levels: r.phase == .preview ? HUDModel.previewLevels(1.3) : sampleLevels(),
-                badge: r.badge, elapsed: r.elapsed, hovering: r.hovering, vibrancy: false, t3Hint: r.hint, audio: r.audio)
+                elapsed: r.elapsed, hovering: r.hovering, vibrancy: false, t3Hint: r.hint, audio: r.audio)
             .environment(\.pillClock, r.clock)
     }
 

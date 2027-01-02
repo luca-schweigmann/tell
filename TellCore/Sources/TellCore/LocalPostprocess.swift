@@ -410,6 +410,7 @@ public enum LocalPostprocess {
 ///    Ziffern-Präfix das kaputte Token exakt.
 /// 2. Ohne Preview (App-Diktat, Mac) werden nur eindeutige Muster repariert; mehrdeutige Hybride
 ///    wie „15.8undzwanzig“ (15.028 oder 15.828?) bleiben unangetastet.
+/// Adressen, URLs und Pfade („info@2hundert.de“) bleiben in beiden Schichten unberührt.
 public enum GermanHybridNumberRepair {
     private static let tensWords: [String: Int] = [
         "zwanzig": 20, "dreißig": 30, "dreissig": 30, "vierzig": 40,
@@ -444,6 +445,10 @@ public enum GermanHybridNumberRepair {
     private static let onesAndTensRegex = try! NSRegularExpression(
         pattern: #"(?<![\p{L}\p{N}.,])([1-9])und(zwanzig|dreißig|dreissig|vierzig|fünfzig|fuenfzig|sechzig|siebzig|achtzig|neunzig)(?![\p{L}\p{N}])"#,
         options: [.caseInsensitive])
+
+    /// Punkt in einer Domäne oder einem Dateinamen; ein Punkt zwischen Ziffern („15.800“) zählt nicht.
+    private static let addressDotRegex = try! NSRegularExpression(
+        pattern: #"(?<=\p{L})\.(?=[\p{L}\p{N}])|(?<=\p{N})\.(?=\p{L})"#)
 
     private struct HybridToken {
         let range: NSRange
@@ -560,7 +565,9 @@ public enum GermanHybridNumberRepair {
 
     private static func hybridTokens(in text: String) -> [HybridToken] {
         let ns = text as NSString
-        return hybridRegex.matches(in: text, range: NSRange(location: 0, length: ns.length)).map { match in
+        return hybridRegex.matches(in: text, range: NSRange(location: 0, length: ns.length)).filter {
+            !insideAddress(ns, $0.range)
+        }.map { match in
             HybridToken(
                 range: match.range,
                 token: ns.substring(with: match.range),
@@ -614,6 +621,26 @@ public enum GermanHybridNumberRepair {
 
     // MARK: Helfer
 
+    /// Steckt die Zahl in einer E-Mail-Adresse, URL, einem Pfad, einer Domäne oder einem Dateinamen? Anders als bei
+    /// `LocalPostprocess.insideAddress` zählt nur, was außerhalb des Treffers steht („15.800 achtundzwanzig€“ ist keine Adresse).
+    /// Gleich wie `number_inside_address` in tell-core-rs.
+    private static func insideAddress(_ ns: NSString, _ range: NSRange) -> Bool {
+        func isSpace(_ i: Int) -> Bool {
+            UnicodeScalar(ns.character(at: i)).map(CharacterSet.whitespacesAndNewlines.contains) ?? false
+        }
+        let matchEnd = range.location + range.length
+        var start = range.location, end = matchEnd
+        while start > 0, !isSpace(start - 1) { start -= 1 }
+        while end < ns.length, !isSpace(end) { end += 1 }
+        let outside = ns.substring(with: NSRange(location: start, length: range.location - start))
+            + ns.substring(with: NSRange(location: matchEnd, length: end - matchEnd))
+        if outside.contains(where: { $0 == "@" || $0 == "/" || $0 == "\\" }) { return true }
+        let token = ns.substring(with: NSRange(location: start, length: end - start))
+        return addressDotRegex.matches(in: token, range: NSRange(location: 0, length: end - start)).contains {
+            !NSLocationInRange(start + $0.range.location, range)
+        }
+    }
+
     private static func replacing(
         regex: NSRegularExpression,
         in text: String,
@@ -627,7 +654,7 @@ public enum GermanHybridNumberRepair {
         for match in matches {
             guard match.range.location >= cursor else { continue }
             out += ns.substring(with: NSRange(location: cursor, length: match.range.location - cursor))
-            if let value = replacement(ns, match) {
+            if !insideAddress(ns, match.range), let value = replacement(ns, match) {
                 out += value
             } else {
                 out += ns.substring(with: match.range)

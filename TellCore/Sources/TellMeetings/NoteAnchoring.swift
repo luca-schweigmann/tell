@@ -22,7 +22,7 @@ public enum NoteAnchoring {
     }
 
     public static func anchor(notes: [MeetingNote], segments: [TranscriptSegment], window: Window = Window(),
-                              maxEvidence: Int = 3) -> [Anchor] {
+                              maxEvidence: Int = 6) -> [Anchor] {
         let segs = TurnMerger.effective(segments)
         // 1. Fenster-Zugehörigkeit: Segment → Notiz mit kleinstem Abstand, bevorzugt danach getippt
         var owner: [String: String] = [:]
@@ -37,7 +37,16 @@ public enum NoteAnchoring {
         return notes.map { note in
             let noteWords = TextTools.contentWords(note.text)
             let mine = segs.filter { owner[$0.id] == note.id }
-            let ranked = rank(mine, noteWords)
+            // Eine reine Preisnotiz („50 €“) hat kein Inhaltswort. Nur im eigenen Zeitfenster
+            // und mit passender Einheit verknüpfen, nie über irgendeine gleiche Zahl im Gespräch.
+            let ranked: [String]
+            if noteWords.isEmpty, let q = NumberGuard.quantities(note.text).first, let unit = q.unit {
+                ranked = mine.reversed().compactMap { seg in
+                    NumberGuard.quantities(seg.text).contains { $0.value == q.value && $0.unit == unit } ? seg.id : nil
+                }
+            } else {
+                ranked = rank(mine, noteWords)
+            }
             if !ranked.isEmpty {
                 return Anchor(noteId: note.id, scope: .window, segmentIds: Array(ranked.prefix(maxEvidence)), windowSegmentIds: mine.map(\.id))
             }

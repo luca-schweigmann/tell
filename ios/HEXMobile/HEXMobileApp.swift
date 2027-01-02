@@ -15,15 +15,8 @@ struct HEXMobileApp: App {
     @State private var homeRequests = 0
 
     init() {
-        FullKeyboardSettings().applyLaunchArguments()
         TypingLogSettings().turnOffOnce()
-        TypingLogSettings().applyLaunchArguments()
-        HinglishSettings().applyLaunchArguments()
-        GreeklishSettings().applyLaunchArguments()
-        TwoLanguageDictationSettings().applyLaunchArguments()
         KeyboardParakeetSettings.normalizeRouteBIfNeeded()
-        MultilingualParakeetSettings().applyLaunchArguments()
-        KeyboardParakeetSettings().applyLaunchArguments()
         KeyboardParakeetSettings().forgetUnavailableWithoutReason()
         SettingsSnapshotFixture.applyDefaults()
         TellBuild13Fixture.applyIfPresent(to: TellCompanionStore.shared)
@@ -75,18 +68,7 @@ struct HEXMobileApp: App {
     }
 
     private static var snapshotColorScheme: ColorScheme? {
-        if let fixtureScheme = TellBuild13Fixture.current?.preferredColorScheme {
-            return fixtureScheme
-        }
-        let args = ProcessInfo.processInfo.arguments
-        guard let idx = args.firstIndex(of: "--snap-color-scheme"), idx + 1 < args.count else {
-            return nil
-        }
-        switch args[idx + 1].lowercased() {
-        case "light": return .light
-        case "dark": return .dark
-        default: return nil
-        }
+        TellBuild13Fixture.current?.preferredColorScheme
     }
 
     var body: some Scene {

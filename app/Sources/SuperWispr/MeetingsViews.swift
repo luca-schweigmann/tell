@@ -110,7 +110,7 @@ struct MeetingListView: View {
                             .help("Termine aus deinem Kalender eine Minute vorher vorschlagen. Liest nur auf diesem Mac, startet nie von selbst.")
                             .accessibilityLabel("Termine vorschlagen")
                     }
-                    PagePrimaryAction(title: meetings.isRecording ? "Zum Meeting" : "Neues Meeting") {
+                    PagePrimaryAction(title: meetings.isActive ? "Zum Meeting" : "Neues Meeting") {
                         meetings.newMeetingOrDraft()
                     }
                     .fixedSize()
@@ -201,7 +201,7 @@ struct MeetingListSection<Content: View>: View {
 struct MeetingSearchResults: View {
     @ObservedObject var meetings: MeetingsController
     static let emptyTitle = "Keine Treffer"
-    static let emptyHint = "Prüfe die Schreibweise oder versuche ein anderes Wort. Tell sucht in Titeln, Notizen, wichtigen Momenten und Transkripten."
+    static let emptyHint = "Prüfe die Schreibweise oder versuche ein anderes Wort. Tell sucht in Titeln, Notizen, Markern und Transkripten."
 
     var body: some View {
         let r = meetings.searchResult
@@ -357,7 +357,7 @@ struct MeetingRow: View {
                     .lineLimit(1)
                 }
                 Spacer(minLength: DS.Clip.gap)
-                Text(MeetingFormat.duration((meeting.endedAt ?? meeting.startedAt).timeIntervalSince(meeting.startedAt)))
+                Text(MeetingFormat.duration(meeting.recordedDuration))
                     .font(DS.Typo.rowSubtitle)
                     .monospacedDigit()
                     .foregroundStyle(DS.detail)

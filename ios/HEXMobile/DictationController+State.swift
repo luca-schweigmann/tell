@@ -1,6 +1,20 @@
 import Foundation
 
 extension DictationController {
+    /// The model switches that decide which engine dictates. They live in the App Group, where
+    /// the keyboard, a sync or a profile can change them while Tell is closed.
+    nonisolated struct EngineSettings: Equatable, Sendable {
+        var multilingual: Bool
+        var cohereNano: Bool
+
+        static func current(defaults: UserDefaults? = TellAppGroup.sharedGroupDefaults) -> EngineSettings {
+            EngineSettings(
+                multilingual: MultilingualParakeetSettings(defaults: defaults).isEnabled,
+                cohereNano: CohereNanoSettings(defaults: defaults).isEnabled
+            )
+        }
+    }
+
     /// A user-facing message paired with the wall-clock time it was recorded, so
     /// `KeyboardSnapshot.message` and `messageAt` can never drift apart.
     nonisolated struct TimedMessage: Equatable, Sendable {
@@ -115,9 +129,6 @@ extension DictationController {
         let startedAt: TimeInterval
         let keyboardJobID: String?
         let preferences: DictationPipeline.Preferences
-        let usesCleanup: Bool
-        /// Whether container-app Cleanup Tagger v2 is enabled for this capture.
-        let usesCleanupV2: Bool
         /// Whether the keyboard gets the raw transcript to learn from.
         let sharesHeard: Bool
         let copyToPasteboard: Bool

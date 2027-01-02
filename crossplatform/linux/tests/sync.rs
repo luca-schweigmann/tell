@@ -33,7 +33,7 @@ use std::{
 use support::{
     eventually, http,
     keyring::{FakeKeyring, Mode},
-    Rng,
+    Relay, Rng,
 };
 use tell_core::connections::Sealer;
 use tell_desktop::{
@@ -432,45 +432,6 @@ fn no_session_bus_counts_as_no_keyring_but_never_downgrades() {
 }
 
 // MARK: Relay mit TLS
-
-struct Relay {
-    dir: tempfile::TempDir,
-    child: Child,
-}
-
-impl Relay {
-    fn start() -> Self {
-        let dir = tempfile::tempdir().unwrap();
-        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/relay.py");
-        let child = Command::new("python3").arg("-I").arg(script).arg(dir.path()).spawn().expect("python3");
-        let relay = Self { dir, child };
-        eventually("Relay bereit", || relay.path("port").exists());
-        relay
-    }
-    fn path(&self, name: &str) -> PathBuf {
-        self.dir.path().join(name)
-    }
-    fn mode(&self, mode: &str) {
-        fs::write(self.path("mode"), mode).unwrap();
-    }
-    fn log(&self) -> Vec<Value> {
-        fs::read_to_string(self.path("log")).unwrap_or_default().lines().map(|l| serde_json::from_str(l).unwrap()).collect()
-    }
-    fn argv(&self) -> String {
-        fs::read_to_string(self.path("argv")).unwrap_or_default()
-    }
-    /// Der Zugang aus dem Produkt, nur mit dem `curl`, das hierher führt
-    fn client(&self, home: &Path) -> CurlHttp {
-        CurlHttp { program: self.path("bin/curl"), ..CurlHttp::new(home) }
-    }
-}
-
-impl Drop for Relay {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
 
 /// Prozesse, deren Argumente oder Umgebung `needle` enthalten
 fn processes_with(needle: &str) -> usize {

@@ -63,6 +63,7 @@ final class RecoveryRenderTests: XCTestCase {
 
     func testPillsFitPanel() async throws {
         let cases: [HUDPhase] = [.rescued(.secureField, privateUntil: "23:59:58"), .rescued(.appSwitched), .rescued(.clipboardChanged),
+                                 .rescued(.fieldUnreadable), .rescued(.saveFailed),
                                  .rescued(.notDelivered), .rescued(.sendUnconfirmed),
                                  .rescued(.privateCopyRequired, privateUntil: "23:59:58"),
                                  .rescued(.sendUnconfirmed, privateUntil: "23:59:58")]

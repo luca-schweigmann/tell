@@ -57,6 +57,9 @@ extension AutocorrectEngine {
         "in", "on", "at", "of", "with", "by", "from", "into", "within", "without",
         "during", "despite", "the", "a", "an", "my", "your", "his", "her", "our",
         "their", "its", "these", "those",
+        // A modal or infinitival marker takes a bare verb, never a second finite
+        // subject+verb contraction ("will wed her", "can well imagine", "to wed").
+        "can", "could", "will", "would", "shall", "should", "may", "might", "must", "to",
     ]
 
     /// Whether `token`, at the end of `before`, starts a sentence.
@@ -99,6 +102,7 @@ extension AutocorrectEngine {
         previous: String?,
         next: String,
         startsSentence: Bool,
+        trustsYou: Bool = false,
         model: TypingDecoderModel
     ) -> Double? {
         let cl = candidate.lowercased()
@@ -128,7 +132,7 @@ extension AutocorrectEngine {
                 let rightOK = model.hasPair(u2, next)
                     || (!Self.contextRichFollowers.contains(u2)
                         && Self.calibratedPairCost(of: next, after: u2, model: model) < Self.calibratedPairCost(of: next, after: literalLower, model: model))
-                guard leftOK, rightOK else { continue }
+                guard (leftOK && rightOK) || trustsYou else { continue }
                 if literalLower == "well" || literalLower == "hell" {
                     let rightGain = Self.calibratedPairCost(of: next, after: literalLower, model: model)
                         - Self.calibratedPairCost(of: next, after: u2, model: model)
@@ -154,30 +158,70 @@ extension AutocorrectEngine {
         return matchedAny ? best : nil
     }
 
+    /// Your own fixes' lean (Learn how I type) at or above which the words around an apostrophe
+    /// word need no attested pair: the words' costs and your lean decide alone.
+    private static let trustedApostropheLean = 1.0
+
+    private static let germanAlternatives: [String: String] = {
+        let pairs = [("das", "dass"), ("seid", "seit"), ("den", "denn"), ("wen", "wenn"), ("wieder", "wider")]
+        return Dictionary(uniqueKeysWithValues: pairs + pairs.map { ($1, $0) })
+    }()
+
+    /// Delay changing a valid German word until the next word is known. Missing
+    /// boundaries contribute no evidence. Never reverse two attested literal pairs.
+    private func germanChoice(_ lower: String, previous: String?, next: String?, model: TypingDecoderModel) -> String? {
+        guard let next, let other = Self.germanAlternatives[lower],
+              let typed = model.index(of: lower), let candidate = model.index(of: other) else { return nil }
+        let left = previous.flatMap { model.index(of: $0) }
+        let right = model.index(of: next)
+        // "seit ihr …" can introduce a subordinate clause. Only change "seit"
+        // with evidence to its left, never on the following pronoun alone.
+        if lower == "seit", left.flatMap({ model.bigramCost($0, candidate) }) == nil { return nil }
+        func evidence(_ index: Int) -> (gain: Double, matches: Int) {
+            let before = left.flatMap { model.bigramCost($0, index) }
+            let after = right.flatMap { model.bigramCost(index, $0) }
+            let first = before.map { max(0, model.unigramCost(index) + 0.92 - $0) } ?? 0
+            let second = after.flatMap { cost in right.map { max(0, model.unigramCost($0) + 0.92 - cost) } } ?? 0
+            return (first + second, (before == nil ? 0 : 1) + (after == nil ? 0 : 1))
+        }
+        let own = evidence(typed), alternative = evidence(candidate)
+        guard own.matches < 2, alternative.matches > own.matches,
+              alternative.gain - own.gain >= (alternative.matches == 2 ? 3 : 5) else { return nil }
+        return other
+    }
+
     /// The word of `word`'s group (`contextGroups`) that the words around it make clearly
-    /// likelier, cased as `word` is, or nil to keep it. English only, with the layout's
-    /// model, and never a word you kept or Hex learned not to change.
+    /// likelier, cased as `word` is, or nil to keep it. Uses the layout's
+    /// model, and never a word you kept or Hex learned not to change. Your own fixes between
+    /// a word and its apostrophe spelling ("its" and "it's") lean the choice their way
+    /// (`TypingLearning.apostropheLean`); one keep there no longer blocks the word for good.
     func contextChoice(for word: String, previous: String?, next: String?, startsSentence: Bool = false) -> String? {
-        guard isEnabled, language.usesEnglishFixes, let model = contextModel ?? decoder?.model,
-              model.language == language.rawValue,
-              let group = Self.contextGroupOf[word.lowercased()] else { return nil }
+        guard isEnabled, let model = contextModel ?? decoder?.model, model.language == language.rawValue else { return nil }
+        let group = language.usesEnglishFixes ? Self.contextGroupOf[word.lowercased()] : nil
+        guard group != nil || (language == .german && Self.germanAlternatives[word.lowercased()] != nil) else { return nil }
         let lower = word.lowercased()
-        guard !suppressedInSession.contains(lower), !learning.rejected.contains(lower), !learnedWords.contains(lower),
+        guard !suppressedInSession.contains(lower), !learning.rejected.contains(lower),
+              TypingLearning.apostropheKey(lower) != nil || !learnedWords.contains(lower),
               !lexiconTerms.contains(where: { $0.lowercased() == lower }), vocabularyTerm(for: word) == nil else { return nil }
 
+        guard let group else {
+            return germanChoice(lower, previous: previous, next: next, model: model).map { Self.matchCase(of: word, onto: $0) }
+        }
         if let next {
             var bestChoice: (word: String, gain: Double)?
             for other in group where other.lowercased() != lower {
                 let sameLetters = other.replacingOccurrences(of: "'", with: "").lowercased()
                     == lower.replacingOccurrences(of: "'", with: "")
+                let lean = learning.apostropheLean(from: lower, to: other.lowercased())
                 guard let own = retroactiveContextCost(
                     candidate: word, literalLower: lower, isLiteral: true, sameLetters: sameLetters,
                     previous: previous, next: next, startsSentence: startsSentence, model: model
                 ), let cand = retroactiveContextCost(
                     candidate: other, literalLower: lower, isLiteral: false, sameLetters: sameLetters,
-                    previous: previous, next: next, startsSentence: startsSentence, model: model
+                    previous: previous, next: next, startsSentence: startsSentence,
+                    trustsYou: lean >= Self.trustedApostropheLean, model: model
                 ) else { continue }
-                let gain = own - cand
+                let gain = own - cand + lean
                 let undoingContraction = sameLetters && Self.contractionWords[lower] != nil && Self.contractionWords[other.lowercased()] == nil
                 let margin = undoingContraction ? 1.5 : (sameLetters ? Self.contextMargin.retroactive : Self.contextLetterMargin.retroactive)
                 if gain >= margin, gain > (bestChoice?.gain ?? -.infinity) {
@@ -199,10 +243,11 @@ extension AutocorrectEngine {
         let own = forwardContextCost(word, previous: previous, startsSentence: startsSentence, model: model)
         var best: (word: String, cost: Double)?
         for other in group where other.lowercased() != lower {
-            if let expanded = Self.contractionWords[other.lowercased()], let previous {
+            let lean = learning.apostropheLean(from: lower, to: other.lowercased())
+            if let expanded = Self.contractionWords[other.lowercased()], let previous, lean < Self.trustedApostropheLean {
                 guard expanded.contains(where: { model.hasPair(previous, $0[0]) }) else { continue }
             }
-            let cost = forwardContextCost(other, previous: previous, startsSentence: startsSentence, model: model)
+            let cost = forwardContextCost(other, previous: previous, startsSentence: startsSentence, model: model) - lean
             if cost < best?.cost ?? .infinity { best = (other, cost) }
         }
         guard let best else { return nil }

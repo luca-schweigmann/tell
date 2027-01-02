@@ -62,13 +62,12 @@ nonisolated struct SwipeDecoder: Sendable {
         var contractionMissingPair = 3.0
         /// Nats subtracted when a repeated letter in the word matches a double-letter loop or
         /// deliberate hold on that key ("too" vs "to", "off" vs "of", "poll" vs "pool").
-        var repeatBonus = 6.0
-        var unmatchedLoopCost = 0.0
+        var repeatBonus = 6.5
 
         // Loop and dwell repeat thresholds (SwipeDecoder+Gesture.swift).
         var loopMaxExtent = 0.85
-        var endHoldRadius = 0.20
-        var minHoldSeconds = 0.080
+        var endHoldRadius = 0.12
+        var minHoldSeconds = 0.105
         var minHoldDtMultiple = 2.5
         var minHoldPitches = 1.50
 
@@ -499,7 +498,7 @@ nonisolated struct SwipeDecoder: Sendable {
                                                                                 let repeatCredit = hasRepeats
                                                                                     ? Self.repeatScore(
                                                                                         vPtr, count: m, mask: repPtr[c], repeats: gesture.repeats,
-                                                                                        bonus: p.repeatBonus, unmatchedLoopCost: aligned ? p.unmatchedLoopCost : 0
+                                                                                        bonus: p.repeatBonus
                                                                                     )
                                                                                     : 0
                                                                                 let returnCredit = (closedReturnKey >= 0 && firstKey == closedReturnKey && lastKey == closedReturnKey)

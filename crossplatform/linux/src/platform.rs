@@ -6,7 +6,7 @@ use std::{
     io::{self, BufRead, BufReader, Write},
     os::unix::net::UnixStream,
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tell_core::{
     cli::{self, Ctx},
@@ -99,9 +99,8 @@ impl Platform for LinuxPlatform {
         PlatformInfo {
             name: "linux",
             version: cli::VERSION,
-            // Mikrofonwahl, Autostart, Updates und Pille haben unter Linux eigene Wege (`tell mic`, systemd, `tell update`);
-            // Clips gibt es hier noch nicht
-            capabilities: Capabilities { meetings: true, clips: false, sync: true, mics: false, autostart: false, updates: false, feedback: false, pill: false },
+            // Mikrofonwahl, Autostart, Updates und Pille haben unter Linux eigene Wege (`tell mic`, systemd, `tell update`)
+            capabilities: Capabilities { meetings: true, clips: true, sync: true, mics: false, autostart: false, updates: false, feedback: false, pill: false },
             onboarding: false,
             mirror_style: false,
         }
@@ -169,7 +168,7 @@ impl Platform for LinuxPlatform {
         match self.ask(json!({"cmd": "rescue"}), QUICK) {
             Ok(v) if v["ok"] == true => match card(&v["rescue"]) {
                 Some(new) => {
-                    if store.view(new.at_ms).map(|shown| shown.rescue).as_ref() != Some(&new) {
+                    if store.view(Instant::now()).map(|shown| shown.rescue).as_ref() != Some(&new) {
                         store.offer(new);
                     }
                 }
@@ -205,6 +204,16 @@ impl Platform for LinuxPlatform {
         let v = self.command(json!({"cmd": "recover", "queued": true}), QUICK)?;
         // Erst bestätigen, wenn der Dienst den Auftrag wirklich angenommen hat
         if v["queued"] == true { Ok(()) } else { Err(RpcError(409, "Wiederherstellung wurde nicht angenommen.".into())) }
+    }
+
+    fn delete_open(&self, _: &str, delete: &dyn Fn() -> Result<(), RpcError>) -> Result<(), RpcError> {
+        match self.ask(json!({"cmd": "status"}), QUICK) {
+            Ok(v) if v["ok"] == true && v["recovering"].as_u64().unwrap_or(0) == 0 => delete(),
+            Ok(v) if v["ok"] == true => Err(RpcError::still_converting()),
+            // Ohne Dienst wandelt niemand um
+            Err(e) if gone(&e) => delete(),
+            _ => Err(RpcError(503, "Der Tell-Dienst antwortet nicht. Die Aufnahme bleibt erhalten.".into())),
+        }
     }
 
     fn set_autostart(&self, on: bool) -> Result<(), RpcError> {

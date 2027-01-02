@@ -83,8 +83,8 @@ final class Settings: ObservableObject {
     }
     /// Nur Cohere: bereinigt (Standard) oder wörtlich
     @Published var cohereMode: CohereTranscriptMode { didSet { if !isReloading { d.set(cohereMode.rawValue, forKey: CohereTranscriptMode.defaultsKey) } } }
-    /// Nur Cohere: automatisch (Standard) oder feste Sprache
-    @Published var cohereLanguage: CohereLanguage { didSet { if !isReloading { d.set(cohereLanguage.rawValue, forKey: CohereLanguage.defaultsKey) } } }
+    /// Diktiersprachen: automatisch (Standard), eine feste oder mehrere
+    @Published var languages: LanguageSelection { didSet { if !isReloading { d.set(languages.stored, forKey: CohereLanguage.defaultsKey) } } }
     /// Gewähltes Mikrofon als stabile CoreAudio-UID ("" = Systemstandard) + Name für „nicht angeschlossen“
     @Published var inputDeviceUID: String { didSet { if !isReloading { d.set(inputDeviceUID, forKey: AudioDevices.defaultsKey) } } }
     @Published var inputDeviceName: String { didSet { if !isReloading { d.set(inputDeviceName, forKey: "inputDeviceName") } } }
@@ -195,6 +195,13 @@ final class Settings: ObservableObject {
         get { d.bool(forKey: "onboardingShown") }
         set { d.set(newValue, forKey: "onboardingShown") }
     }
+    /// Schritt des offenen Onboardings. Schließen löscht ihn, nach „Tell neu starten“ oder einem Neustart geht es dort weiter.
+    var onboardingOpenStep: OnboardingStep? {
+        get { (d.object(forKey: "onboardingOpenStep") as? Int).flatMap(OnboardingStep.init(rawValue:)) }
+        set {
+            if let newValue { d.set(newValue.rawValue, forKey: "onboardingOpenStep") } else { d.removeObject(forKey: "onboardingOpenStep") }
+        }
+    }
 
     /// `defaults`: eigene Suite im Selftest (alte Einstellungen ohne die neuen Schlüssel); sonst `Settings.shared`.
     init(defaults: UserDefaults = .standard) {
@@ -210,7 +217,7 @@ final class Settings: ObservableObject {
         let cohere = CohereConfig.current(d)
         asrEngine = cohere.engine
         cohereMode = cohere.mode
-        cohereLanguage = cohere.language
+        languages = cohere.languages
         inputDeviceUID = d.string(forKey: AudioDevices.defaultsKey) ?? ""
         inputDeviceName = d.string(forKey: "inputDeviceName") ?? ""
         avoidBluetoothMic = d.object(forKey: AudioDevices.avoidBluetoothKey) as? Bool ?? true
@@ -269,7 +276,7 @@ final class Settings: ObservableObject {
         take("vocabularyBoost", \.vocabularyBoost)
         take("asrEngine", \.asrEngine)
         take("cohereMode", \.cohereMode)
-        take("cohereLanguage", \.cohereLanguage)
+        take("cohereLanguage", \.languages)
         take("inputDeviceUID", \.inputDeviceUID)
         take("inputDeviceName", \.inputDeviceName)
         take("avoidBluetoothMic", \.avoidBluetoothMic)

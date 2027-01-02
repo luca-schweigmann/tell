@@ -174,14 +174,16 @@ fn search_groups_highlights_and_stays_fast_on_1000_dictations() {
     let index = SearchIndex::load(home);
     let mut best_query = f64::MAX;
     let mut best_full = f64::MAX;
-    for q in ["angebot", "äpfel brot", "nicht vorhanden xyz"] {
+    for (q, hits) in [("angebot", 5), ("äpfel brot", 5), ("nicht vorhanden xyz", 0)] {
         let t = Instant::now();
         let r = index.search(q);
         best_query = best_query.min(t.elapsed().as_secs_f64() * 1000.);
-        assert!(r.took_ms >= 0.);
+        assert_eq!(r.history.len(), hits, "{q}");
+        assert!(r.took_ms >= 0. && r.took_ms <= t.elapsed().as_secs_f64() * 1000.);
         let t = Instant::now();
-        search_all(home, q);
+        let cached = search_all(home, q);
         best_full = best_full.min(t.elapsed().as_secs_f64() * 1000.);
+        assert_eq!(cached.history, r.history, "{q}");
     }
     println!("Strg+K: Suche {best_query:.2} ms, Laden+Suche {best_full:.2} ms (1.000 Diktate)");
     assert!(best_query < 50., "Suche {best_query} ms");

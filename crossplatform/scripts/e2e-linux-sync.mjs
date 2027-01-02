@@ -169,20 +169,20 @@ async function journey(view) {
     const advanced = async () => { if (await chrome.eval('document.querySelector("button.disclose").getAttribute("aria-expanded") !== "true"')) await chrome.click("button.disclose", "Erweitert"); };
     const disconnect = async () => {
       await advanced();
-      await chrome.click(".adv button", "Sync auf diesem PC trennen");
+      await chrome.click(".adv button", "Sync auf diesem Gerät trennen");
       await chrome.click("dialog button", "Trennen");
       await chrome.sees("Geräte-Sync ist aus");
     };
 
     // Ohne Schlüsselbund: Warnung vor und nach dem Einrichten
     await chrome.sees("Geräte-Sync ist aus");
-    say("ohne Schlüsselbund warnt die Seite schon vor dem Einrichten", (await banner()).includes("käme als Datei auf diesen PC"), await banner());
+    say("ohne Schlüsselbund warnt die Seite schon vor dem Einrichten", (await banner()).includes("käme als Datei auf dieses Gerät"), await banner());
     await fits("Warnung vor dem Einrichten");
     await shot("ohne-schluesselbund");
     await chrome.click("button", "Neuen Sync starten");
     const own = await dialogWords();
     await chrome.sees("Auf diesem Gerät eingerichtet");
-    say("Datei-Modus: 0600, sichtbare Warnung, Abgleich gelungen", (statSync(pc.pairing).mode & 0o777) === 0o600 && (await banner()).includes("liegt als Datei auf diesem PC") && !(await pc.api("sync")).lastError, await banner());
+    say("Datei-Modus: 0600, sichtbare Warnung, Abgleich gelungen", (statSync(pc.pairing).mode & 0o777) === 0o600 && (await banner()).includes("liegt als Datei auf diesem Gerät") && !(await pc.api("sync")).lastError, await banner());
     await fits("Eingerichtet ohne Schlüsselbund");
     await shot("eingerichtet-datei-warnung");
     await disconnect();

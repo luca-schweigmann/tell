@@ -253,9 +253,44 @@ pub const OPEN_TASK_CUES: &[&str] = &["muss noch", "müssen noch", "bis freitag"
 
 const NOTE_TODO_PREFIXES: &[&str] = &["todo", "to-do", "to do", "[ ]", "→", "->", "aufgabe:", "action item"];
 
+/// Was ein Satz hergibt (Mac `TranscriptStatement`). Fragen, Vermutungen und ein bloßes „Nein“ sind keine Aussage. Verneinungen
+/// und Korrekturen („nicht 400, sondern 350 Euro“) gelten nur im Wortlaut, nie als Beschluss oder Aufgabe. Eine verneinte
+/// Vermutung steht wie am Mac im Wortlaut bei der Notiz, zu der sie gehört, aber nie von sich aus unter „Nicht notiert“.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Statement {
+    Clear,
+    Verbatim,
+    Doubt,
+    None,
+}
+
+const NEGATIONS: &[&str] = &[
+    "nicht", "nie", "niemals", "ohne", "nichts", "weder", "nirgends", "nix", "kaum", "sondern", "vertagt", "never", "not", "no",
+    "don", "nothing",
+];
+const TENTATIVE: &[&str] = &[
+    "glaube", "glauben", "vielleicht", "eventuell", "möglicherweise", "vermutlich", "wahrscheinlich", "falls", "wenn", "würde",
+    "würden", "könnte", "könnten", "maybe", "might", "probably", "perhaps", "if",
+];
+
+fn statement(s: &str) -> Statement {
+    let words = words(s);
+    let any = |list: &[&str]| words.iter().any(|w| list.contains(&w.as_str()));
+    if s.contains('?') || words.iter().all(|w| ["nein", "noch", "nicht", "nichts"].contains(&w.as_str())) {
+        return Statement::None;
+    }
+    let negated = any(NEGATIONS) || words.iter().any(|w| w.starts_with("kein") || w.starts_with("niemand"));
+    match (any(TENTATIVE), negated) {
+        (true, true) => Statement::Doubt,
+        (true, false) => Statement::None,
+        (false, true) => Statement::Verbatim,
+        (false, false) => Statement::Clear,
+    }
+}
+
 pub fn is_decision(s: &str) -> bool {
     let l = s.to_lowercase();
-    DECISION_CUES.iter().any(|c| contains_phrase(&l, c))
+    DECISION_CUES.iter().any(|c| contains_phrase(&l, c)) && statement(s) == Statement::Clear
 }
 
 fn is_first_person_commitment(s: &str) -> bool {
@@ -265,7 +300,7 @@ fn is_first_person_commitment(s: &str) -> bool {
 
 pub fn is_commitment(s: &str) -> bool {
     let l = s.to_lowercase();
-    is_first_person_commitment(s) || OPEN_TASK_CUES.iter().any(|c| contains_phrase(&l, c))
+    (is_first_person_commitment(s) || OPEN_TASK_CUES.iter().any(|c| contains_phrase(&l, c))) && statement(s) == Statement::Clear
 }
 
 fn is_note_todo(text: &str) -> bool {
@@ -324,22 +359,37 @@ fn normalize_number(raw: &str) -> String {
 
 /// Zahlen eines Texts, auf ihren Wert normalisiert („1.500“ = „1500“, „3,5“ = „3.5“), für den Zahlen-Abgleich
 fn numbers(s: &str) -> Vec<String> {
+    quantities(s).into_iter().map(|(value, _)| value).collect()
+}
+
+/// Zahlen mit Einheit, soweit eine dabeisteht: € und % in jeder Schreibweise, sonst das Wort hinter der Zahl („20 km“, „18 Uhr“)
+fn quantities(s: &str) -> Vec<(String, Option<String>)> {
+    let lower = s.to_lowercase();
+    let digit = |i: usize| lower.as_bytes().get(i).is_some_and(u8::is_ascii_digit);
+    let mut from = 0;
     let mut out = vec![];
-    let mut cur = String::new();
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c.is_ascii_digit() {
-            cur.push(c);
-        } else if (c == '.' || c == ',') && !cur.is_empty() && chars.peek().is_some_and(|n| n.is_ascii_digit()) {
-            cur.push(c);
-        } else if !cur.is_empty() {
-            out.push(normalize_number(&std::mem::take(&mut cur)));
-        }
-    }
-    if !cur.is_empty() {
-        out.push(normalize_number(&cur));
+    while let Some(start) = (from..lower.len()).find(|&i| digit(i)) {
+        // Punkt und Komma gehören nur zwischen Ziffern zur Zahl.
+        let inside = |i: usize| digit(i) || (matches!(lower.as_bytes().get(i), Some(b'.' | b',')) && digit(i + 1));
+        let end = (start..).find(|&i| !inside(i)).unwrap_or(lower.len());
+        let after = lower[end..].trim_start_matches(['.', ',', '-']).trim_start();
+        let sign = |c: Option<char>| c.filter(|c| "€$£%".contains(*c)).map(String::from);
+        let word: String = after.chars().take_while(|c| c.is_alphabetic()).collect();
+        let unit = sign(after.chars().next()).or_else(|| sign(lower[..start].trim_end().chars().next_back())).or(match word.as_str() {
+            "euro" | "eur" => Some("€".into()),
+            "prozent" => Some("%".into()),
+            "uhr" => Some(word),
+            other => (!other.is_empty() && !STOPWORDS.contains(&other)).then_some(word),
+        });
+        out.push((normalize_number(&lower[start..end]), unit));
+        from = end;
     }
     out
+}
+
+/// Gleicher Wert und, wenn die Notiz eine Einheit nennt, genau diese: „1.500 €“ belegt weder „1.500 Leute“ noch „die 1.500“.
+fn shares_quantity(note: &[(String, Option<String>)], sentence: &str) -> bool {
+    quantities(sentence).iter().any(|(value, unit)| note.iter().any(|(v, u)| v == value && (u.is_none() || u == unit)))
 }
 
 fn normalized_spaces(s: &str) -> String {
@@ -579,8 +629,13 @@ pub fn synthesize(meeting: &Meeting) -> MeetingSynthesis {
     for (ni, note) in meeting.notes.iter().enumerate() {
         let note_words = content_words(&note.text);
         let mine: Vec<&Seg> = segs.iter().filter(|s| owner.get(&s.index) == Some(&ni)).collect();
+        // Eine Notiz nur aus Zahlen („1.500 €“) findet ihren Beleg über den gleichen Wert.
+        let values = if note_words.is_empty() { quantities(&note.text) } else { vec![] };
         let mut ranked = rank(&mine, &note_words);
-        if ranked.is_empty() {
+        if !values.is_empty() {
+            ranked = mine.iter().copied().filter(|s| shares_quantity(&values, &s.seg.text)).collect();
+            ranked.sort_by(|a, b| anchor_score(a.mid, note.anchor_sec).total_cmp(&anchor_score(b.mid, note.anchor_sec)));
+        } else if ranked.is_empty() {
             // 2. ganzes Meeting (Beschluss, der drei Minuten später notiert wird)
             ranked = rank(&all, &note_words);
         }
@@ -593,29 +648,43 @@ pub fn synthesize(meeting: &Meeting) -> MeetingSynthesis {
         });
 
         let mut additions: Vec<EvidenceItem> = vec![];
-        'outer: for s in &ranked {
+        for s in &ranked {
             for sentence in sentences(&s.seg.text) {
                 // Satz mit Notizwort, oder ein Beschluss im selben (über die Notiz gefundenen) Segment
-                let related = overlap(&note_words, &content_words(&sentence)) > 0 || is_decision(&sentence);
-                if !related || is_commitment(&sentence) {
+                let related = if values.is_empty() {
+                    overlap(&note_words, &content_words(&sentence)) > 0 || is_decision(&sentence)
+                } else {
+                    shares_quantity(&values, &sentence)
+                };
+                if !related {
                     continue;
                 }
-                if covered_by(&sentence, &note_words) {
+                let statement = statement(&sentence);
+                if statement == Statement::None || (is_commitment(&sentence) && values.is_empty()) {
+                    continue;
+                }
+                // „Budget nicht genehmigt“ sagt etwas anderes als die Notiz „Budget genehmigt“ und bleibt deshalb stehen.
+                let covered = statement == Statement::Clear && covered_by(&sentence, &note_words);
+                let same = additions.iter().position(|a| a.text == sentence);
+                if !covered && same.is_none() && additions.len() >= MAX_ADDITIONS && statement == Statement::Clear {
+                    continue;
+                }
+                // Eine Zusage belegt hier nur den notierten Wert. Als Aufgabe zählt sie trotzdem (Schritt 3).
+                if !is_commitment(&sentence) {
                     claimed_quotes.insert((s.index, sentence.clone()));
+                }
+                if covered {
                     continue;
                 }
-                if additions.iter().any(|a| a.text == sentence) {
+                if let Some(same) = same {
+                    additions[same].evidence.push(evidence(s, &sentence));
                     continue;
                 }
-                claimed_quotes.insert((s.index, sentence.clone()));
                 additions.push(EvidenceItem {
                     kind: if is_decision(&sentence) { EvidenceKind::Decision } else { EvidenceKind::Detail },
                     text: sentence.clone(),
                     evidence: vec![evidence(s, &sentence)],
                 });
-                if additions.len() >= MAX_ADDITIONS {
-                    break 'outer;
-                }
             }
         }
 
@@ -685,11 +754,11 @@ pub fn synthesize(meeting: &Meeting) -> MeetingSynthesis {
     for g in groups {
         let texts: Vec<&str> = g.iter().map(|s| s.seg.text.as_str()).collect();
         let kw = keywords(&texts, 3);
-        // Ein Beschluss in der Gruppe geht vor, sonst der erste noch freie Satz
+        // Ein Beschluss in der Gruppe geht vor, sonst die erste noch freie Aussage. Fragen und Vermutungen sind keine.
         let pick = g
             .iter()
             .flat_map(|s| sentences(&s.seg.text).into_iter().map(move |x| (*s, x)))
-            .filter(|(s, x)| !claimed_quotes.contains(&(s.index, x.clone())))
+            .filter(|(s, x)| matches!(statement(x), Statement::Clear | Statement::Verbatim) && !claimed_quotes.contains(&(s.index, x.clone())))
             .fold(None::<(&Seg, String)>, |best, cur| match best {
                 Some(b) if is_decision(&b.1) || !is_decision(&cur.1) => Some(b),
                 _ => Some(cur),
@@ -913,6 +982,111 @@ mod tests {
         assert!(!is_commitment("Wir reden über Musik"));
         assert_eq!(numbers("1.500 Euro, 12. Mai, 3,5 %"), vec!["1500", "12", "3.5"]);
         assert_eq!(sentences("Am 12. Januar. Dann 1.500 Euro! Ok"), vec!["Am 12. Januar.", "Dann 1.500 Euro!", "Ok"]);
+    }
+
+    /// Sätze aus den Mac-Tests zu #291
+    #[test]
+    fn questions_guesses_and_negations_never_become_decisions_or_todos() {
+        let note = |text: &str, sentence: &str| {
+            let mut m = Meeting::new(MeetingPrivacy::Local, 0.);
+            m.segments = vec![seg(5., Speaker::Du, sentence)];
+            m.notes = vec![NoteLine { id: "n".into(), text: text.into(), anchor_sec: 10. }];
+            synthesize(&m)
+        };
+        for sentence in [
+            "Ich schicke das Angebot nicht.",
+            "Ich schicke keine Rechnung zum Angebot.",
+            "Wir haben entschieden, das Angebot nicht zu verlängern.",
+            "Wir haben das Angebot beschlossen, die Freigabe aber vertagt.",
+            "Ich schicke dir das Angebot nicht bis Freitag, sondern bis Montag.",
+            "Niemand hat das Angebot beschlossen.",
+            "Vielleicht schicke ich das Angebot nicht.",
+        ] {
+            for s in [note("Angebot", sentence), note("Angebot beschlossen verlängern", sentence), note("todo Angebot schicken", sentence)] {
+                let added: Vec<_> = s.enriched_notes[0].additions.iter().map(|a| (a.kind, a.text.as_str(), a.evidence[0].quote.as_str())).collect();
+                assert_eq!(added, [(EvidenceKind::Detail, sentence, sentence)], "nur im Wortlaut");
+                assert!(s.todos.iter().all(|t| t.evidence.is_none() && t.owner.is_none()), "{s:?}");
+            }
+        }
+        for sentence in ["Schicke ich das Angebot bis Freitag?", "Ist das Angebot nicht beschlossen?", "Vielleicht übernehme ich das Angebot.", "Vermutlich schicke ich das Angebot bis Freitag.", "Falls das Angebot passt, machen wir das.", "Ich glaube, wir haben das Angebot beschlossen."] {
+            let s = note("Angebot", sentence);
+            assert!(s.enriched_notes[0].additions.is_empty() && s.todos.is_empty(), "{sentence}: {s:?}");
+        }
+        assert!(is_commitment("Ich schicke das Angebot bis Freitag.") && is_decision("Wir haben den Start beschlossen."));
+    }
+
+    #[test]
+    fn a_note_of_only_numbers_points_to_who_said_the_value() {
+        let mut m = Meeting::new(MeetingPrivacy::Local, 0.);
+        m.segments = vec![
+            seg(5., Speaker::Gegenüber, "Wir sind 1.500 Leute. Die Miete liegt bei 1500 Euro."),
+            seg(20., Speaker::Du, "Im Juni sind es 15 Prozent."),
+        ];
+        m.notes = vec![NoteLine { id: "n".into(), text: "1.500 €".into(), anchor_sec: 15. }, NoteLine { id: "o".into(), text: "99 €".into(), anchor_sec: 30. }];
+        let s = synthesize(&m);
+        let added: Vec<_> = s.enriched_notes[0].additions.iter().map(|a| (a.text.as_str(), a.evidence[0].ts_sec, a.evidence[0].speaker.as_str())).collect();
+        assert_eq!(added, [("Die Miete liegt bei 1500 Euro.", 5., "Gegenüber")], "„Wir sind 1.500 Leute.“ ist kein Beleg");
+        assert!(s.enriched_notes[1].additions.is_empty(), "kein Beleg für einen Wert, den niemand nannte");
+        let unit = |u: &str| Some(u.to_string());
+        assert_eq!(quantities("€ 20 netto, 3,5 % und 18 Uhr"), [("20".into(), unit("€")), ("3.5".into(), unit("%")), ("18".into(), unit("uhr"))]);
+        // Mit Einheit in der Notiz passt nur dieselbe, ohne passt jede.
+        for (note, sentence, fits) in [
+            ("1.500 €", "Wir sind 1.500 Leute.", false),
+            ("1.500 €", "Es waren 1.500.", false),
+            ("1.500 €", "Das sind 1.500 Europäer.", false),
+            ("1.500 €", "Das kostet 1.500 $ im Jahr.", false),
+            ("1.500 €", "Die 1.500-Euro-Rechnung ist da.", true),
+            ("20 km", "Wir sind 20 Leute.", false),
+            ("20 km", "Das sind 20 km.", true),
+            ("15 %", "Um 15 Uhr.", false),
+            ("1.500", "Wir sind 1.500 Leute.", true),
+            ("15 und 20", "Wir sind 20 Leute.", true),
+        ] {
+            assert_eq!(shares_quantity(&quantities(note), sentence), fits, "{note} / {sentence}");
+        }
+    }
+
+    #[test]
+    fn a_promise_that_backs_an_amount_stays_a_task() {
+        let mut m = Meeting::new(MeetingPrivacy::Local, 0.);
+        let promise = "Ich schicke dir die Rechnung über 500 Euro bis Freitag.";
+        m.segments = vec![seg(5., Speaker::Du, promise), seg(9., Speaker::Gegenüber, "Danke, das hilft uns weiter.")];
+        m.notes = vec![NoteLine { id: "n".into(), text: "500 €".into(), anchor_sec: 10. }];
+        let s = synthesize(&m);
+        let added: Vec<_> = s.enriched_notes[0].additions.iter().map(|a| (a.text.as_str(), a.evidence[0].ts_sec)).collect();
+        assert_eq!(added, [(promise, 5.)], "Beleg zum Betrag");
+        let todos: Vec<_> = s.todos.iter().map(|t| (t.text.as_str(), t.evidence.as_ref().unwrap().quote.as_str())).collect();
+        assert_eq!(todos, [(promise, promise)], "die Zusage bleibt eine Aufgabe, genau einmal");
+        assert!(s.missed_points.is_empty(), "{:?}", s.missed_points);
+    }
+
+    #[test]
+    fn a_question_or_guess_is_never_listed_as_a_missed_point() {
+        let mut m = Meeting::new(MeetingPrivacy::Local, 0.);
+        let missed = |m: &Meeting| synthesize(m).missed_points.into_iter().map(|p| p.excerpt).collect::<Vec<_>>();
+        let question = "Kommt die Lieferung der neuen Hantelbänke pünktlich im Januar ins Studio?";
+        let guess = "Vermutlich kommt die Lieferung der neuen Hantelbänke pünktlich im Januar.";
+        m.segments = vec![seg(5., Speaker::Du, question), seg(20., Speaker::Gegenüber, guess)];
+        assert!(missed(&m).is_empty(), "{:?}", missed(&m));
+        for negated in ["Ich glaube nicht, dass wir die Lieferung der neuen Hantelbänke bis Januar pünktlich ins Studio schaffen.", "Vermutlich nicht am Montag, die Lieferung der Hantelbänke dauert länger."] {
+            let mut m = m.clone();
+            m.segments = vec![seg(5., Speaker::Du, negated)];
+            assert!(missed(&m).is_empty(), "{:?}", missed(&m));
+        }
+        let answer = "Die Hantelbänke kommen laut Spedition Anfang Februar direkt ins Studio.";
+        m.segments.push(seg(30., Speaker::Gegenüber, answer));
+        assert_eq!(missed(&m), [answer]);
+    }
+
+    #[test]
+    fn a_repeated_sentence_collects_all_its_evidence() {
+        let mut m = Meeting::new(MeetingPrivacy::Local, 0.);
+        m.segments = vec![seg(5., Speaker::Du, "Der Vertrag läuft bis Mai."), seg(20., Speaker::Gegenüber, "Der Vertrag läuft bis Mai.")];
+        m.notes = vec![NoteLine { id: "n".into(), text: "Vertrag".into(), anchor_sec: 25. }];
+        let s = synthesize(&m);
+        assert_eq!(s.enriched_notes[0].additions.len(), 1);
+        assert_eq!(s.enriched_notes[0].additions[0].evidence.len(), 2);
+        assert!(s.missed_points.is_empty());
     }
 
     #[test]

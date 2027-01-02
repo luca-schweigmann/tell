@@ -398,7 +398,7 @@ public final class TellSyncStore: @unchecked Sendable {
             let fm = FileManager.default
             let old = self.key()
             guard old?.vaultID != key.vaultID else {
-                try Self.atomicWrite(key.rootData, to: keyURL)
+                try Self.atomicWrite(key.rootData, to: keyURL, excludedFromBackup: true)
                 return
             }
             let retired = dir.appendingPathComponent("\(Self.retiredPrefix)\(UUID().uuidString)", isDirectory: true)
@@ -415,7 +415,7 @@ public final class TellSyncStore: @unchecked Sendable {
                     moved.append((u, target))
                 }
                 try willWriteNewVaultKey?()
-                try Self.atomicWrite(key.rootData, to: keyURL)
+                try Self.atomicWrite(key.rootData, to: keyURL, excludedFromBackup: true)
                 pendingCursors = [:]
             } catch {
                 if Self.moveBack(moved) { try? fm.removeItem(at: retired) }
@@ -651,7 +651,7 @@ public final class TellSyncStore: @unchecked Sendable {
             try willWriteNewVaultKey?()
             // Ab hier ist der neue Schlüssel atomar gesetzt. Der alte Stand wird erst jetzt bewegt; stürzt der
             // Prozess dazwischen ab, hängt `settleInterruptedVaultChangeLocked` den verifizierten Stand ein.
-            try Self.atomicWrite(new.rootData, to: keyURL)
+            try Self.atomicWrite(new.rootData, to: keyURL, excludedFromBackup: true)
             pendingCursors = [:]
             try willInstallRotation?()
             do {
@@ -1019,13 +1019,28 @@ public final class TellSyncStore: @unchecked Sendable {
 
     // MARK: Datei
 
-    static func atomicWrite(_ data: Data, to url: URL) throws {
+    /// `excludedFromBackup`: Die Kennung sitzt geprüft auf der noch leeren Datei, bevor das erste Byte darin steht.
+    /// Lässt sie sich nicht setzen, bleibt die bisherige Datei unverändert und der Fehler geht an den Aufrufer.
+    static func atomicWrite(_ data: Data, to url: URL, excludedFromBackup: Bool = false,
+                            exclude: (URL) throws -> Void = BackupExclusion.require) throws {
         let fm = FileManager.default
         let dir = url.deletingLastPathComponent()
         try fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let tmp = dir.appendingPathComponent(".\(url.lastPathComponent).\(UUID().uuidString).tmp")
-        guard fm.createFile(atPath: tmp.path, contents: data, attributes: [.posixPermissions: 0o600]) else { throw Failure.writeFailed }
-        guard rename(tmp.path, url.path) == 0 else { try? fm.removeItem(at: tmp); throw Failure.writeFailed }
+        let fd = open(tmp.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, mode_t(0o600))
+        guard fd >= 0 else { throw Failure.writeFailed }
+        let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        do {
+            if excludedFromBackup { try exclude(tmp) }
+            try file.write(contentsOf: data)
+            if excludedFromBackup { try file.synchronize() }
+            try file.close()
+            guard rename(tmp.path, url.path) == 0 else { throw Failure.writeFailed }
+        } catch {
+            try? file.close()
+            try? fm.removeItem(at: tmp)
+            throw error
+        }
         chmod(url.path, 0o600)
     }
 }

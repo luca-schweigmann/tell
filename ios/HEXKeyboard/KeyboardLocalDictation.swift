@@ -1339,58 +1339,6 @@ final class KeyboardLocalDictation {
         endQuietly(reason, waitForWebAudioClose: closing)
     }
 
-    /// Type as I speak's words were sent: the dictation so far is over and the same capture goes
-    /// on as a new dictation with its own job ID, file, live words, final text and length
-    /// (`KeyboardParakeetBudget.longestAudio`). The sent segment's recording stays queued as
-    /// delivered until a later try stores its text in Verlauf; it is never deleted unsaved. Every
-    /// chunk the page sends lands in exactly one segment's file, so none is lost or transcribed twice.
-    private func startAfresh(job: Job, sink: inout AudioSink, startedAt: TimeInterval) -> TimeInterval? {
-        let old = sink.pcmFile
-        let oldID = sink.jobID
-        // The segment split is a delivery boundary, not an audio discontinuity: the new sink
-        // continues the resampler's filter state and phase from the held raw chunks on.
-        let carriedResampler = sink.resampler
-        let frames = old.close()
-        sink.stopLive()
-        let restartedAt = Date().timeIntervalSince1970
-        KeyboardInterruptedRecording.finishSentSegment(
-            jobID: oldID,
-            fileName: old.url.lastPathComponent,
-            document: job.document,
-            seconds: restartedAt - startedAt,
-            framesWritten: frames
-        )
-        Self.capturingJobs.remove(oldID)
-        if let text = liveText, text.transcript != nil {
-            text.begin(showsPreview: text.showsPreview, typesIntoField: text.typesIntoField)
-        }
-        let next = KeyboardInterruptedRecording.beginSegment(document: job.document)
-        do {
-            let file = try KeyboardPCMFile(
-                url: KeyboardInterruptedRecording.recordingURL(for: next.jobID),
-                sampleRate: carriedResampler.targetRate
-            )
-            sink = AudioSink(
-                jobID: next.jobID,
-                pcmFile: file,
-                live: KeyboardLiveDictation.start(
-                    sampleRate: carriedResampler.targetRate, text: liveText, hints: job.speechHints
-                ),
-                resampler: carriedResampler
-            )
-        } catch {
-            KeyboardInterruptedRecording.clear(jobID: next.jobID)
-            capture?.stop()
-            // The sent segment stays queued: only the new one couldn't start.
-            fail(UserFacingError.Context.microphone.fallback, detail: "Could not create audio file: \(Self.describe(error))", keepingAudio: true)
-            return nil
-        }
-        job.recordingID = next.jobID
-        Self.capturingJobs.insert(next.jobID)
-        KeyboardProbeLog.shared.write("sent after \(String(format: "%.1f", restartedAt - startedAt)) s, frames=\(frames): segment kept for Verlauf, a new dictation from the next chunk \(KeyboardProbeLog.memory())")
-        return restartedAt
-    }
-
     /// Build 37 D1: how long an already-running transcription may keep finishing after the
     /// keyboard hid (shared with the app so tests can pin it). `leaveRecording` already queued
     /// the recording as the fallback.
@@ -1705,8 +1653,6 @@ final class KeyboardLocalDictation {
     /// The jobs this keyboard process is transcribing, which no keyboard view may start again
     /// from the recording they left (`recoverLeftRecording`).
     private static var transcribingJobs: Set<String> = []
-    /// How often an idle keyboard looks for a recording left without its text (weak hardware: not every poll).
-    static let leftRecordingCheckInterval: TimeInterval = KeyboardLeftRecordingCheck.interval
     private var leftRecordingCheck = KeyboardLeftRecordingCheck()
     /// The left recording being tried.
     private static var recovery: (jobID: String, startedAt: TimeInterval, task: Task<Void, Never>)?
@@ -1839,8 +1785,8 @@ final class KeyboardLocalDictation {
         let recordingID = job.recordingID
         Self.transcribingJobs.insert(recordingID)
         // Single-pass live finalization only when Apple's live analyzer ran the recording and
-        // nothing else (capture error, interruption, memory warning, keyboard model,
-        // two-language mode) took precedence. Every doubt falls back to the file pass.
+        // nothing else (capture error, interruption, memory warning, keyboard model)
+        // took precedence. Every doubt falls back to the file pass.
         let liveFailure: LiveSinglePass.Failure?
         if endedByError {
             liveFailure = .captureError
@@ -1880,7 +1826,8 @@ final class KeyboardLocalDictation {
                         value: result, source: .fileFallback(liveFailure ?? .unavailable)
                     )
                 }
-                let heard = outcome.value.text
+                // The live pass comes straight from Apple Speech: the script rule holds for it too.
+                let heard = try SpeechCheck.understood(outcome.value.text)
                 let language = outcome.value.language
                 let engine = outcome.value.engine
                 let locale = language.identifier

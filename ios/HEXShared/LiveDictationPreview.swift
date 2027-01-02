@@ -3,7 +3,7 @@ import os
 import UIKit
 
 /// The words so far in place of the full keyboard's keys while it records (Settings ›
-/// Dictation › Show what I say): the keys go and the words have their space, the settled
+/// Live preview): the keys go and the words have their space, the settled
 /// words in the keys' ink and the tentative tail muted, the newest line always in view with
 /// whole lines above it. It takes every touch where the keys were, so nothing types while it
 /// shows, and a tap on it finishes the dictation as Done does; the recording bar above and the
@@ -65,6 +65,7 @@ final class LiveDictationPreviewView: UIView {
         addSubview(globe)
         // One element for VoiceOver, read when it's focused, never announced as words change.
         isAccessibilityElement = true
+        accessibilityIdentifier = "tell.recording.livePreview"
         accessibilityTraits = .button
         accessibilityCustomActions = [
             UIAccessibilityCustomAction(name: String(localized: "Finish dictation")) { [weak self] _ in

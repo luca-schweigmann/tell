@@ -19,7 +19,7 @@ def smoke(bundle):
         if not info.get(key):
             raise SystemExit(f"Missing usage description: {key}")
     kernels = contents / "Resources/SuperWispr_CohereMetal.bundle"
-    for name in ("Kernels", "Alignment", "Compact"):
+    for name in ("Kernels", "Alignment"):
         if not any(f.stat().st_size for f in kernels.rglob(name + ".metal")):
             raise SystemExit(f"Missing Metal kernel: {name}")
     binary = contents / "MacOS/Tell"

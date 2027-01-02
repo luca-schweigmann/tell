@@ -3,32 +3,35 @@
    ====================================================================== */
 const CLIP_PRIV = [["standard", "Standard"], ["local", "Nur auf diesem Gerät"], ["confidential", "Vertraulich"]];
 const clipPrivLabel = p => (CLIP_PRIV.find(x => x[0] === p) || CLIP_PRIV[2])[1];
-const REC = { kind: "video", mode: "screen", look: "obsidian", mic: true, camera: false, privacy: "standard" };
+const REC = { kind: "video", mode: "screen", look: "obsidian", mic: true, camera: false, privacy: null };
+// Solange hier nichts gewählt ist, gilt die Vorgabe aus Einstellungen › Aufnehmen
+const recPrivacy = () => REC.privacy ?? S.config?.videoPrivacy;
 
 function pageClips(root) {
   if (S.sub) return clipDetail(root, S.sub);
-  let items = null, recoverable = [], sig = "";
+  let items = null, recoverable = [], sig = "", profileSeg = null;
   const recCard = el("div", { class: "card rec" });
   const recoverWrap = el("div");
-  const grid = el("div", { "data-gallery": "videos" }, el("div", { class: "skel", style: "height:180px" }));
+  const grid = el("div", { "data-gallery": "videos" }, el("div", { class: "skel tall" }));
   const shotSect = el("div", { class: "sect", hidden: true }, "App-Shots");
   const shotGrid = el("div", { "data-gallery": "shots" });
-  root.append(el("div", { class: "head" }, el("div", { class: "grow" }, el("h1", null, "Videos"))), recoverWrap, recCard, el("div", { class: "sect", style: "margin-top:24px" }, "Letzte Videos"), grid, shotSect, shotGrid);
+  root.append(el("div", { class: "head" }, el("div", { class: "grow" }, el("h1", null, "Videos"))), recoverWrap, recCard, el("div", { class: "sect" }, "Letzte Videos"), grid, shotSect, shotGrid);
 
   /* Rekorder */
   function idle() {
     const kindSeg = seg([["video", "Video"], ["shot", "Foto"]], REC.kind, v => { REC.kind = v; idle(); }, "Art des Videos");
     const go_ = el("button", { class: "btn primary", type: "button" }, REC.kind === "video" ? "Aufnahme starten" : "Foto aufnehmen");
+    const win = platformCaps().platform === "windows";   // Look und Kamera rendert nur Windows
     const opt = (label, ctl) => el("span", { class: "opt" }, label, ctl);
     const opts = el("div", { class: "rec-opts" },
       opt("Ziel", seg([["screen", "Bildschirm"], ["window", "Fenster"], ["region", "Bereich"]], REC.mode, v => REC.mode = v, "Ziel", "sm")));
     let note = null;
     if (REC.kind === "video") {
       opts.append(
-        opt("Look", seg([["obsidian", "Obsidian"], ["original", "Original"]], REC.look, v => REC.look = v, "Studio-Look", "sm")),
-        opt("Profil", seg(CLIP_PRIV, REC.privacy, v => REC.privacy = v, "Profil", "sm")),
+        win ? opt("Look", seg([["obsidian", "Obsidian"], ["original", "Original"]], REC.look, v => REC.look = v, "Studio-Look", "sm")) : "",
+        opt("Profil", profileSeg = seg(CLIP_PRIV, recPrivacy(), v => REC.privacy = v, "Profil", "sm")),
         el("div", { class: "rec-devices" }, el("span", { class: "opt" }, switchEl(REC.mic, v => REC.mic = v, "Mikrofon"), "Mikrofon"),
-        el("span", { class: "opt" }, switchEl(REC.camera, v => REC.camera = v, "Kamera"), "Kamera")));
+        win ? el("span", { class: "opt" }, switchEl(REC.camera, v => REC.camera = v, "Kamera"), "Kamera") : ""));
     } else {
       note = el("input", { class: "field rec-note", placeholder: "Notiz zum Foto (optional)", "aria-label": "Notiz zum Foto", maxlength: "500" });
       note.addEventListener("keydown", e => { if (e.key === "Enter") go_.click(); });
@@ -46,7 +49,7 @@ function pageClips(root) {
     const num = el("div", { class: "n num", "aria-live": "assertive" }, String(n));
     const cancel = el("button", { class: "btn ghost", type: "button", onclick: () => { clearInterval(t); idle(); } }, "Abbrechen");
     recCard.replaceChildren(el("div", { class: "rec-live" }, el("div", { class: "count-down" }, num,
-      el("div", { class: "lab" }, el("div", { class: "t" }, "Gleich geht es los"), el("div", { class: "s" }, REC.mode === "window" ? "Wechsle jetzt zum Fenster, das du zeigen willst." : "Der ganze Bildschirm wird aufgenommen."))), el("span", { class: "sp", style: "flex:1" }), cancel));
+      el("div", { class: "lab" }, el("div", { class: "t" }, "Gleich geht es los"), el("div", { class: "s" }, REC.mode === "window" ? "Wechsle jetzt zum Fenster, das du zeigen willst." : "Der ganze Bildschirm wird aufgenommen."))), el("span", { class: "sp" }), cancel));
     cancel.focus();
     t = setInterval(() => {
       n -= 1;
@@ -62,7 +65,7 @@ function pageClips(root) {
   }
   async function startVideo() {
     try {
-      const r = await POST("/api/clips/record/start", { mode: REC.mode, studioStyle: REC.look, mic: REC.mic, camera: REC.camera, privacy: REC.privacy });
+      const r = await POST("/api/clips/record/start", { mode: REC.mode, studioStyle: REC.look, mic: REC.mic, camera: REC.camera, privacy: privacyToSend(REC.privacy, recPrivacy()) });
       liveBar(r.recording);
     } catch (e) { fail(e); idle(); }
   }
@@ -73,10 +76,13 @@ function pageClips(root) {
     const warn = el("div", { class: "s" }, rec?.mic === false ? "Ohne Mikrofon" : "Mikrofon an");
     const stopB = el("button", { class: "btn primary", type: "button" }, "Stoppen");
     const cancel = el("button", { class: "btn ghost", type: "button" }, "Abbrechen");
-    recCard.replaceChildren(el("div", { class: "rec-live" }, el("span", { class: "tell-icon", role: "img", "aria-label": "Aufnahme läuft" }),
-      el("div", { class: "lab" }, el("div", { class: "t" }, "Aufnahme läuft"), warn), lvl, clock, cancel, stopB));
+    const icon = el("span", { class: "tell-icon", role: "img" }), title = el("div", { class: "t", role: "status" });
+    const head = (t, live) => { if (title.textContent === t) return; title.textContent = t; icon.setAttribute("aria-label", t); icon.style.animationPlayState = live ? "" : "paused"; };
+    head("Aufnahme läuft", true);
+    recCard.replaceChildren(el("div", { class: "rec-live" }, icon, el("div", { class: "lab" }, title, warn), lvl, clock, cancel, stopB));
     const bars = $$("i", lvl);
     const paint = st => {
+      head("Aufnahme läuft", true);
       clock.textContent = fmtShort(st.elapsedSec);
       const k = Math.round(Math.max(0, Math.min(1, st.micLevel || 0)) * bars.length);
       bars.forEach((b, i) => b.className = i < k ? (i >= bars.length * .8 ? "hot" : "on") : "");
@@ -84,7 +90,24 @@ function pageClips(root) {
       warn.textContent = st.warning || (st.mic === false ? "Ohne Mikrofon" : st.camera ? "Mikrofon und Kamera an" : "Mikrofon an");
     };
     livePoll?.stop();
-    livePoll = poll(async () => { const r = await GET("/api/clips/record/status"); if (!r.recording) { livePoll.stop(); idle(); load(true); return; } paint(r.recording); }, 250);
+    /* Ohne Antwort ist offen, ob die Aufnahme noch läuft: keine stehende Uhr zeigen. Stoppen und Abbrechen bleiben bedienbar. */
+    const lost = () => {
+      if (stopB.disabled) return;
+      head("Aufnahmestand unbekannt", false);
+      warn.textContent = "Tell meldet den Stand gerade nicht. Versucht es weiter.";
+      clock.textContent = "–";
+      for (const b of bars) b.className = "";
+      lvl.setAttribute("aria-valuenow", "0");
+    };
+    let fails = 0;
+    livePoll = poll(async () => {
+      let r;
+      try { r = await api("GET", "/api/clips/record/status", undefined, { timeoutMs: 3000 }); }
+      catch (e) { if (e.status === 0 || ++fails >= 2) lost(); return; }     // wie die Statusanzeige: keine Antwort oder zweimal Fehler
+      fails = 0;
+      if (!r.recording) { livePoll.stop(); idle(); load(true); return; }
+      paint(r.recording);
+    }, 250);
     stopB.onclick = async () => {
       stopB.disabled = cancel.disabled = true; stopB.textContent = "Sichert …"; livePoll?.stop();
       try { const r = await POST("/api/clips/record/stop"); if (r.warning) toast(r.warning, "err"); else toast("Video gesichert"); go(`#/clips/${encodeURIComponent(r.item.id)}`); }
@@ -103,7 +126,8 @@ function pageClips(root) {
     if (recoverable.length) {
       const b = el("div", { class: "banner", role: "status" }); b.innerHTML = ic("tray");
       b.append(el("div", { class: "lab" }, el("div", { class: "t" }, recoverable.length === 1 ? "1 Aufnahme wurde unterbrochen" : `${recoverable.length} Aufnahmen wurden unterbrochen`),
-        el("div", { class: "s num" }, `Der Ton ist gesichert (${recoverable.map(r => fmtShort(pick(r, "audioSec", "audio_sec"))).join(", ")}). Tell stellt sie beim nächsten Start wieder her.`)));
+        el("div", { class: "s num" }, `Der Ton ist gesichert (${recoverable.map(r => fmtShort(pick(r, "audioSec", "audio_sec"))).join(", ")}). Tell versucht beim nächsten Start, daraus ein Video zu machen.`)),
+        el("button", { class: "btn", type: "button", onclick: discard }, "Verwerfen"));
       recoverWrap.replaceChildren(b);
     } else recoverWrap.replaceChildren();
     // Videos und App-Shots getrennt: App-Shot-Fotos tauchen nie in der Videos-Galerie auf
@@ -112,6 +136,19 @@ function pageClips(root) {
       : el("div", { class: "card" }, emptyState("clip", "Noch keine Videos", "Bildschirm, Fenster oder Bereich mit Ton aufnehmen, zuschneiden und teilen.")));
     shotSect.hidden = !shots.length;
     shotGrid.replaceChildren(...(shots.length ? [el("div", { class: "clips" }, ...shots.map(clipCard))] : []));
+  }
+  async function discard() {
+    const ids = recoverable.map(r => r.id), many = ids.length > 1;
+    if (!await confirmDialog({ title: many ? `${ids.length} Aufnahmen verwerfen?` : "Aufnahme verwerfen?", body: "Der gesicherte Ton wird gelöscht.", confirm: "Verwerfen", danger: true })) return;
+    let note = "Verworfen";
+    try {
+      for (const id of ids) {
+        // 409: während der Rückfrage gerettet oder schon weg. Kein Fehler, die Galerie zeigt gleich den neuen Stand.
+        try { await DEL(`/api/clips/${encodeURIComponent(id)}/partial`); } catch (e) { if (e.status !== 409) throw e; note = e.message; }
+      }
+      toast(note);
+    } catch (e) { fail(e); }
+    load(true);
   }
   function clipCard(c) {
     const video = c.kind === "video";
@@ -146,6 +183,7 @@ function pageClips(root) {
     } catch (e) { if (!items) grid.replaceChildren(emptyState("warn", "Videos laden nicht", e.message)); }
   }
   idle(); load();
+  if (!recPrivacy()) loadConfig().then(() => profileSeg?.set(recPrivacy())).catch(() => {});
   GET("/api/clips/record/status").then(r => { if (r.recording) liveBar(r.recording); }).catch(() => {});
   poll(() => load(), 5000);
 }
@@ -160,7 +198,7 @@ function askDelete(c) {
   });
 }
 
-/* Export: ganzes Video oder nur der Zuschnitt, landet in „Videos › Tell“ */
+/* Export: ganzes Video oder nur der Zuschnitt, landet unter Windows in „Videos › Tell“, sonst im Ordner `exports` der Tell-Daten */
 function exportDialog(c) {
   return new Promise(res => {
     const d = el("dialog", { "aria-labelledby": "exT", class: "export-dlg" });
@@ -170,7 +208,7 @@ function exportDialog(c) {
     if (!c.trimmed) for (const b of $$("button", choice)) if (b.dataset.v === "trim") b.disabled = true;
     const ok = el("button", { class: "btn primary", type: "button" }, "Exportieren");
     d.append(
-      el("div", { class: "dlg-h" }, el("div", null, el("h2", { id: "exT" }, "Video exportieren"), el("p", null, "Als MP4-Datei in deinen Ordner Videos › Tell."))),
+      el("div", { class: "dlg-h" }, el("div", null, el("h2", { id: "exT" }, "Video exportieren"), el("p", null, platformCaps().platform === "windows" ? "Als MP4-Datei in deinen Ordner Videos › Tell." : "Als MP4-Datei in den Ordner exports in deinen Tell-Daten."))),
       el("div", { class: "dlg-b" }, choice),
       el("div", { class: "dlg-f" }, el("button", { class: "btn ghost", type: "button", onclick: () => d.close("no") }, "Abbrechen"), ok));
     ok.onclick = () => d.close("yes");
@@ -180,7 +218,7 @@ function exportDialog(c) {
 }
 
 async function clipDetail(root, id) {
-  root.append(el("div", { class: "skel", style: "height:36px;width:40%" }), el("div", { class: "skel", style: "height:280px" }));
+  root.append(el("div", { class: "skel" }), el("div", { class: "skel tall" }));
   let c;
   try { c = (await GET(`/api/clips/${encodeURIComponent(id)}`)).item; }
   catch (e) { root.replaceChildren(backHead("Video", "#/clips", "Zurück zu Videos"), emptyState("warn", "Video nicht gefunden", e.message)); return; }
@@ -324,7 +362,7 @@ async function clipDetail(root, id) {
       } catch (e) { err.textContent = e.message; save.disabled = false; }
     };
     drawer.replaceChildren(el("div", null, el("div", { class: "drawer" },
-      el("div", { class: "hint" }, "Einmal einrichten: dein eigener Video-Server. Der Zugangsschlüssel bleibt auf diesem PC."), url, tok, el("div", null, save), err)));
+      el("div", { class: "hint" }, "Einmal einrichten: dein eigener Video-Server. Der Zugangsschlüssel bleibt auf diesem Gerät."), url, tok, el("div", null, save), err)));
     requestAnimationFrame(() => { drawer.classList.add("open"); setTimeout(() => url.focus(), 120); });
   }
 

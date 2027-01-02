@@ -31,7 +31,7 @@ struct MeetingVideoRow: View {
     var body: some View {
         if meetings.isRecording {
             if meetings.videoOptIn || meetings.videoState != .off { running }
-        } else if !meetings.isFinished {
+        } else if !meetings.isActive, !meetings.isFinished {
             optIn
         }
     }

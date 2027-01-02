@@ -232,8 +232,16 @@ actor OnDeviceSpeechTranscriber: LocalTranscribing {
         } onCancel: {
             once.cancel()
         }
+        return try await Self.validateTranscript(text, for: audioURL)
+    }
+
+    /// Only confirmed silence throws `TranscriberError.emptyTranscript` (which permits WAV cleanup);
+    /// non-silent audio that yielded no words becomes `SpeechCheck.notUnderstood` so it stays rescued.
+    nonisolated static func validateTranscript(_ text: String, for audioURL: URL) async throws -> String {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { throw TranscriberError.emptyTranscript }
+        guard !trimmed.isEmpty else {
+            throw await SpeechCheck.emptyError(TranscriberError.emptyTranscript, for: audioURL)
+        }
         return trimmed
     }
 

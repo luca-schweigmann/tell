@@ -75,7 +75,7 @@ struct SettingsSearchIndex {
             "Datei Dateien MP3 M4A WAV MOV MP4 Aufnahme Import importieren Sprachmemo Podcast neu verarbeiten"),
         Hit(.dictationKey, "Taste zum Diktieren", "Mit Esc die Aufnahme abbrechen", "Hotkey Tastenkürzel Shortcut Escape"),
         Hit(.microphone, "Mikrofon", "Eingang wählen oder testen", "Audio Pegel Mic Bluetooth"),
-        Hit(.language, "Sprache", "Diktatsprache für Cohere wählen", "Language Deutsch Englisch"),
+        Hit(.language, "Sprache", "Eine oder mehrere Diktiersprachen wählen", "Language Deutsch Englisch"),
         Hit(.fillers, "Füllwörter weglassen", "Mit Cohere bereinigt oder wörtlich diktieren", "Schreibweise Fuellwoerter"),
         Hit(.learn, "Aus meinen Korrekturen lernen", "Eigene Wörter übernehmen", "Automatisch lernen"),
         Hit(.keepInClipboard, "Diktat in Zwischenablage behalten", "Diktierten Text mit ⌘V noch einmal einfügen", "Clipboard Kopieren Kopie Diktate auch kopieren Raycast"),

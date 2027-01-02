@@ -280,6 +280,8 @@ impl WireMeeting {
             markers,
             consent: None,
             decoded_samples: 0,
+            cuts: vec![],
+            gaps: vec![],
             partial_text: None,
             imported_meta: self.meta,
         })
@@ -456,4 +458,49 @@ fn dictation_contract() {
     };
     let blob = key.seal(&sorted_json(&bundle).unwrap()).unwrap();
     assert!(Bundle::open(&key, &blob).is_err());
+}
+
+/// The Android side of `vaults.dictations.cases`, which Swift reads in `VaultContractTests`: this device writes exactly
+/// the accepted "android" bundle, `validate` admits only sources the contract accepts, and no case enters the main vault.
+#[test]
+fn shared_dictation_contract() {
+    let v: serde_json::Value =
+        serde_json::from_str(include_str!("../../../../contract/tsb1-vectors.json")).unwrap();
+    let cases = v["vaults"]["dictations"]["cases"].as_array().unwrap();
+    let key = tsb1::Pairing::create(None).unwrap().key;
+    let mut written = false;
+    for case in cases {
+        let (name, text) = (&case["name"], case["bundle"].as_str().unwrap());
+        let blob = key.seal(text.as_bytes()).unwrap();
+        assert!(Bundle::open(&key, &blob).is_err(), "{name}");
+        let bundle: serde_json::Value = serde_json::from_str(text).unwrap();
+        let raw = &bundle["records"][0];
+        // A record cannot see its bundle; only the receiver (Swift) can compare the two devices.
+        if bundle["device"] == raw["version"]["device"] {
+            let valid = serde_json::from_value::<Record>(raw.clone())
+                .is_ok_and(|mut r| r.validate().is_ok());
+            assert_eq!(valid, case["expect"] == "accept", "{name}");
+        }
+        if name == "android" {
+            let payload: serde_json::Value = decode(raw["payload"].as_str().unwrap()).unwrap();
+            let ours = dictation(
+                payload["id"].as_str().unwrap(),
+                payload["text"].as_str().unwrap(),
+                payload["createdAt"].as_f64().unwrap(),
+            )
+            .unwrap();
+            let mut ours: serde_json::Value = serde_json::from_slice(&ours).unwrap();
+            let ours_payload: serde_json::Value =
+                decode(ours["records"][0]["payload"].as_str().unwrap()).unwrap();
+            assert_eq!(ours_payload["createdAt"].as_f64(), payload["createdAt"].as_f64());
+            for field in ["id", "text", "sourceDevice"] {
+                assert_eq!(ours_payload[field], payload[field], "{field}");
+            }
+            assert_eq!(ours_payload.as_object().unwrap().len(), 4);
+            ours["records"][0]["payload"] = raw["payload"].clone();
+            assert_eq!(ours, bundle);
+            written = true;
+        }
+    }
+    assert!(written);
 }

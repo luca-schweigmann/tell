@@ -1,7 +1,7 @@
 //! Welche Erkennung läuft: Parakeet (Standard) oder Cohere Transcribe 2.0 Nano (`asr-engine`). Fehlt für Cohere etwas
 //! (Feature, Modelldateien, ONNX Runtime) oder lädt es nicht, übernimmt Parakeet, damit kein Diktat liegen bleibt.
 
-use super::{AsrError, SharedEngine};
+use super::{AsrEngine, AsrError, LanguageSelection, SharedEngine};
 use std::path::{Path, PathBuf};
 
 pub const ENGINE_PARAKEET: &str = "parakeet";
@@ -69,11 +69,19 @@ pub struct EngineSpec {
     /// ONNX-Runtime-Bibliothek im Datenordner (`<home>/runtime/…`), nur für Cohere
     pub runtime: PathBuf,
     pub threads: i32,
+    /// Wert von `cohere-language`: `auto`, eine Sprache oder mehrere (`de,en`)
     pub language: String,
+    /// `config.json`, aus der eine geänderte Sprachwahl ohne Neuladen gilt; `None` = bei `language` bleiben
+    pub config: Option<PathBuf>,
     pub mode: CohereMode,
 }
 
 impl EngineSpec {
+    /// Diktiersprachen: Cohere bekommt genau eine davon fest, die Schrift-Sperre gilt für beide Engines
+    pub fn languages(&self) -> LanguageSelection {
+        LanguageSelection::parse(&self.language)
+    }
+
     pub fn wants_cohere(&self) -> bool {
         self.engine == ENGINE_COHERE
     }
@@ -125,7 +133,7 @@ fn load_cohere(spec: &EngineSpec) -> Result<SharedEngine, String> {
     let c = super::CohereOnnxConfig {
         model_dir: spec.cohere_dir.clone(),
         threads: spec.threads,
-        language: spec.language.clone(),
+        language: spec.languages().engine_language().to_string(),
         mode: spec.mode,
         runtime: Some(spec.runtime.clone()),
     };
@@ -150,7 +158,53 @@ pub fn load_service_engine(spec: &EngineSpec) -> Result<Loaded, AsrError> {
     })
 }
 
+/// Engine mit den gewählten Diktiersprachen. Liest sie bei jeder Erkennung neu, damit eine Änderung sofort gilt.
+struct Spoken {
+    inner: SharedEngine,
+    languages: LanguageSelection,
+    config: Option<PathBuf>,
+}
+
+impl AsrEngine for Spoken {
+    fn name(&self) -> String {
+        self.inner.name()
+    }
+    fn languages(&self) -> LanguageSelection {
+        match &self.config {
+            Some(path) => LanguageSelection::parse(&crate::config::Config::load(path).string("cohere-language")),
+            None => self.languages.clone(),
+        }
+    }
+    fn prepare(&self) {
+        self.inner.prepare()
+    }
+    fn model_loaded(&self) -> bool {
+        self.inner.model_loaded()
+    }
+    fn transcribe(&self, samples: &[f32], rate: u32) -> Result<String, AsrError> {
+        self.inner.use_language(self.languages().engine_language());
+        self.inner.transcribe(samples, rate)
+    }
+    fn max_segment_seconds(&self) -> Option<f32> {
+        self.inner.max_segment_seconds()
+    }
+    fn stream_segment_seconds(&self) -> Option<f32> {
+        self.inner.stream_segment_seconds()
+    }
+    fn transcribe_in_memory(&self, expected_samples: u64, rate: u32) -> Option<Result<String, AsrError>> {
+        self.inner.transcribe_in_memory(expected_samples, rate)
+    }
+    fn in_memory_is_ready(&self, expected_samples: u64, rate: u32) -> bool {
+        self.inner.in_memory_is_ready(expected_samples, rate)
+    }
+}
+
 fn select(spec: &EngineSpec, parakeet: impl FnOnce() -> Result<SharedEngine, AsrError>) -> Result<Loaded, AsrError> {
+    let Loaded { engine, fallback } = pick(spec, parakeet)?;
+    Ok(Loaded { engine: std::sync::Arc::new(Spoken { inner: engine, languages: spec.languages(), config: spec.config.clone() }), fallback })
+}
+
+fn pick(spec: &EngineSpec, parakeet: impl FnOnce() -> Result<SharedEngine, AsrError>) -> Result<Loaded, AsrError> {
     if !spec.wants_cohere() {
         return Ok(Loaded { engine: parakeet()?, fallback: None });
     }
@@ -180,6 +234,7 @@ mod tests {
             runtime: dir.join("runtime"),
             threads: 1,
             language: "auto".into(),
+            config: None,
             mode: CohereMode::Clean,
         }
     }
@@ -194,6 +249,50 @@ mod tests {
         assert!(e.contains("Cohere nicht nutzbar") && e.contains("Parakeet ebenfalls nicht"), "{e}");
         let e = load_engine(&spec(d.path(), ENGINE_PARAKEET)).err().unwrap().to_string();
         assert!(!e.contains("Cohere"), "{e}");
+    }
+
+    #[test]
+    fn the_loaded_engine_knows_the_chosen_languages() {
+        let d = tempfile::tempdir().unwrap();
+        for (value, script) in [("auto", None), ("de", Some("han")), ("de,en", Some("han")), ("de,ja", None)] {
+            let mut s = spec(d.path(), ENGINE_PARAKEET);
+            s.language = value.into();
+            let loaded = select(&s, || Ok(std::sync::Arc::new(crate::asr::MockAsr::text("先生").with_max_segment(30.0)))).unwrap();
+            let guarded = crate::asr::Watchdog::new(loaded.engine, std::time::Duration::from_secs(5));
+            assert_eq!(guarded.languages().foreign_script("先生"), script, "{value}");
+            assert_eq!(guarded.max_segment_seconds(), Some(30.0));
+        }
+    }
+
+    #[test]
+    fn a_changed_setting_applies_to_the_next_dictation_without_reloading() {
+        use std::sync::{Arc, Mutex};
+        struct Heard(Mutex<Vec<String>>);
+        impl AsrEngine for Heard {
+            fn name(&self) -> String {
+                "heard".into()
+            }
+            fn use_language(&self, language: &str) {
+                self.0.lock().unwrap().push(language.into());
+            }
+            fn transcribe(&self, _: &[f32], _: u32) -> Result<String, AsrError> {
+                Ok("Hallo".into())
+            }
+        }
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("config.json");
+        let heard = Arc::new(Heard(Mutex::default()));
+        let mut s = spec(d.path(), ENGINE_PARAKEET);
+        s.config = Some(path.clone());
+        let engine = select(&s, || Ok(heard.clone())).unwrap().engine;
+        engine.transcribe(&[0.1; 1600], 16_000).unwrap();
+        assert_eq!(engine.languages(), LanguageSelection::default());
+        for value in ["de", "de,en"] {
+            crate::config::Config::load(&path).set("cohere-language", value).unwrap();
+            engine.transcribe(&[0.1; 1600], 16_000).unwrap();
+            assert_eq!(engine.languages(), LanguageSelection::parse(value));
+        }
+        assert_eq!(*heard.0.lock().unwrap(), ["auto", "de", "auto"]);
     }
 
     #[test]

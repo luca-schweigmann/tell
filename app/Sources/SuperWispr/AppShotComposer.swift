@@ -404,14 +404,6 @@ enum AppShotComposer {
         NSGraphicsContext.restoreGraphicsState()
     }
 
-    /// PNG-Daten; mit `url` zusätzlich atomar als `0600` geschrieben (die Datei ist nie weiter lesbar).
-    /// nil, wenn Kodieren oder Schreiben scheitert.
-    static func encodePNG(_ image: CGImage, to url: URL?) -> Data? {
-        guard let data = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]) else { return nil }
-        guard let url else { return data }
-        return writePrivately(data, to: url) ? data : nil
-    }
-
     static func writePrivately(_ data: Data, to url: URL) -> Bool {
         let tmp = url.deletingLastPathComponent().appendingPathComponent(".\(url.lastPathComponent).\(UUID().uuidString).tmp").path
         let fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, S_IRUSR | S_IWUSR)

@@ -2,6 +2,7 @@ import AVFAudio
 import Foundation
 import Observation
 import os
+import TellMeetings
 import TellShared
 import UIKit
 
@@ -15,6 +16,8 @@ import UIKit
 ///   no `.duckOthers`) and spools 30-s WAV chunks directly from cold start.
 /// - **Interruption Resilience:** Call / Siri `.began` flushes the active chunk and logs an
 ///   automatic marker; `.ended(shouldResume: true)` reactivates and resumes spooling cleanly.
+/// - **Pause:** the user closes the microphone and continues in the same meeting. The timeline stays
+///   the wall clock; the recorded time leaves the pause out (`MeetingPauses`, shared with the Mac).
 /// - **Privacy (`D-019 E3`):** `Lokal` (`POINT` / `Kunde`) meetings stay strictly on this iPhone
 ///   (0 bytes ever synced).
 @MainActor
@@ -29,6 +32,7 @@ final class TellMeetingRecorder {
             transcribeChunk: { url in
                 await Self.transcribeWithSharedController(url)
             },
+            isModelReady: { DictationController.shared.isModelReady },
             transcriptionWorker: .shared
         )
     }
@@ -36,12 +40,56 @@ final class TellMeetingRecorder {
     nonisolated private static func transcribeWithSharedController(_ url: URL) async -> String? {
         // Never run CoreML / Parakeet transcription while app is in background (locked iPhone) —
         // avoids GPU/ANE background kill & Jetsam; audio chunks remain safely persisted on disk.
-        let allowed = await MainActor.run {
-            UIApplication.shared.applicationState != .background && DictationController.shared.isModelReady
+        guard await MainActor.run(body: { UIApplication.shared.applicationState != .background }) else { return nil }
+        return await Self.transcribeMeetingAudio(url) { url in
+            let transcriber = await MainActor.run {
+                UIApplication.shared.applicationState != .background && DictationController.shared.isModelReady
+                    ? DictationController.shared.transcriber : nil
+            }
+            guard let transcriber else { throw CancellationError() }
+            return try await transcriber.transcribe(url)
         }
-        guard allowed else { return nil }
-        let transcriber = await MainActor.run { DictationController.shared.transcriber }
-        return try? await transcriber.transcribe(url)
+    }
+
+    /// The on-device engines read URLs. Only the temporary recognition copy is leveled.
+    nonisolated static func transcribeMeetingAudio(
+        _ url: URL,
+        using transcribe: @Sendable (URL) async throws -> String
+    ) async -> String? {
+        guard let original = try? WavReader.read16kMono(url.path) else { return nil }
+        // A low signal-to-noise ratio can rule out gain even when the engine can hear words.
+        guard let speech = MeetingAudioLeveler.prepare(original), speech != original else {
+            return await transcribeChunk(url, using: transcribe)
+        }
+        let copy = FileManager.default.temporaryDirectory.appendingPathComponent("meeting-\(UUID().uuidString).wav")
+        defer { try? FileManager.default.removeItem(at: copy) }
+        do {
+            try WavWriter.data(samples: speech).write(to: copy, options: [.atomic, .completeFileProtection])
+        } catch {
+            // Keep the job pending if the protected copy cannot be written.
+            return nil
+        }
+        return await transcribeChunk(copy, using: transcribe)
+    }
+
+    /// Maps transcriber outcomes for a meeting chunk: text or foreign-script text is kept,
+    /// confirmed silence (`NoSpeechError`) completes cleanly as `""`, and real errors return `nil`
+    /// so the chunk retries later without losing audio.
+    nonisolated static func transcribeChunk(
+        _ url: URL,
+        using transcribe: @Sendable (URL) async throws -> String
+    ) async -> String? {
+        do {
+            return try await transcribe(url)
+        } catch let foreign as SpeechCheck.ForeignScript {
+            // A meeting can have speakers of other languages: it keeps what was heard, and a
+            // chunk without text would never let it finish.
+            return foreign.text
+        } catch where EmptyCapture.meansNoSpeech(error) {
+            return ""
+        } catch {
+            return nil
+        }
     }
 
     nonisolated enum StartPath: String, Codable, Equatable, Sendable {
@@ -54,6 +102,8 @@ final class TellMeetingRecorder {
         case warmReady(expiresAt: Date)
         case recording(startedAt: Date, startPath: StartPath)
         case interrupted(startedAt: Date, interruptedAt: Date, startPath: StartPath)
+        /// Paused by the user: only the user continues it, never the end of a call or a new microphone.
+        case paused(startedAt: Date, pausedAt: Date, startPath: StartPath)
         /// This meeting is still being written to disk.
         case stopping(meetingID: String)
     }
@@ -82,6 +132,10 @@ final class TellMeetingRecorder {
         private let failedMeetingIDs = OSAllocatedUnfairLock(initialState: Set<String>())
         /// Audio deliveries while persisting: the capture watchdog's pulse.
         private let deliveries = OSAllocatedUnfairLock(initialState: 0)
+        private var meter = MeetingAudibility() // spoolQueue only
+        private let signal = OSAllocatedUnfairLock(initialState: MeetingAudibility.Status.audible)
+        var audibility: MeetingAudibility.Status { signal.withLock { $0 } }
+
         /// `spoolQueue` only: sequence number of the next sample the spool expects from the ring.
         /// Never moves past audio the ring overwrote until that gap is on the timeline (P1 #9).
         private var nextSequence: Int64?
@@ -138,10 +192,15 @@ final class TellMeetingRecorder {
         }
 
         /// Blocks until every queued hand-off has read the ring. Never call on `spoolQueue`.
-        private func awaitPendingHandOffs() {
+        func awaitPendingHandOffs() {
             if mode.withLock({ _ in pendingHandOffs > 0 }) {
                 spoolQueue.sync {}
             }
+        }
+
+        private func resetMeter() {
+            meter = MeetingAudibility()
+            signal.withLock { $0 = .audible }
         }
 
         func armWarmRingBuffer() {
@@ -161,6 +220,7 @@ final class TellMeetingRecorder {
                 let start = ringBuffer.writeSequence
                 mode = .persisting(spool)
                 spoolQueue.async {
+                    self.resetMeter()
                     self.nextSequence = start
                     do {
                         _ = try spool.start(preRoll: preRoll)
@@ -175,23 +235,28 @@ final class TellMeetingRecorder {
         }
 
         /// Resumes writing to `spool`; with `alignToWallClockSeconds` the timeline first jumps over
-        /// the time without audio (a call), so later chunks keep their real place (P1 #7).
+        /// the time without audio (a call, a pause), so later chunks keep their real place (P1 #7).
+        /// Blocks until the audio before and that jump are with the spool. Only then does the ring take
+        /// new audio, so no write ever holds both sides of a pause. Never call on `spoolQueue`.
         func resumePersisting(_ spool: TellAudioSpool, alignToWallClockSeconds seconds: TimeInterval? = nil) {
-            ringBuffer.reserve()
-            mode.withLock { mode in
-                let start = ringBuffer.writeSequence
-                mode = .persisting(spool)
-                spoolQueue.async {
-                    self.nextSequence = start
-                    if let seconds { self.align(spool, toWallClockSeconds: seconds, reason: .interruption) }
-                    self.updateState(.recording, of: spool)
+            spoolQueue.sync {
+                resetMeter()
+                if let seconds { align(spool, toWallClockSeconds: seconds, minimumGap: 0, reason: .interruption) }
+                ringBuffer.reserve()
+                mode.withLock { mode in
+                    nextSequence = ringBuffer.writeSequence
+                    mode = .persisting(spool)
                 }
+                updateState(.recording, of: spool)
             }
         }
 
         /// Moves the timeline over a stretch without audio (a restarted microphone).
         func alignTimeline(of spool: TellAudioSpool, toWallClockSeconds seconds: TimeInterval) {
-            spoolQueue.async { self.align(spool, toWallClockSeconds: seconds, reason: .stall) }
+            spoolQueue.async {
+                self.resetMeter()
+                self.align(spool, toWallClockSeconds: seconds, reason: .stall)
+            }
         }
 
         /// CoreAudio's tap thread: no allocation, no file access.
@@ -268,6 +333,8 @@ final class TellMeetingRecorder {
                     let result = try spool.accept(samples)
                     ringBuffer.commit(from: start, count: samples.count)
                     nextSequence = start + Int64(samples.count)
+                    meter.append(samples)
+                    signal.withLock { $0 = meter.status }
                     if !result.chunkURLs.isEmpty {
                         KeyboardProbeLog.shared.write(
                             "meeting chunk: count=\(spool.writtenChunkCount) dur=\(Int(spool.totalRecordedDuration))s \(KeyboardProbeLog.memory())"
@@ -304,10 +371,11 @@ final class TellMeetingRecorder {
         private func align(
             _ spool: TellAudioSpool,
             toWallClockSeconds seconds: TimeInterval,
+            minimumGap: TimeInterval = 1.0,
             reason: TellAudioSpool.Manifest.GapRecord.Reason
         ) {
             do {
-                let gap = try spool.alignTimeline(toWallClockSeconds: seconds, reason: reason)
+                let gap = try spool.alignTimeline(toWallClockSeconds: seconds, minimumGap: minimumGap, reason: reason)
                 if gap > 0 {
                     KeyboardProbeLog.shared.write("meeting timeline (id=\(spool.meetingID)): +\(Int(gap))s \(reason.rawValue)")
                 }
@@ -324,7 +392,7 @@ final class TellMeetingRecorder {
             }
         }
 
-        /// Writes the interrupted meeting's pending audio. Queued right away, so a resume that
+        /// Writes the interrupted or paused meeting's pending audio. Queued right away, so a resume that
         /// follows can never overtake it; the stream ends once the chunk is on disk.
         func flushInterrupted(_ spool: TellAudioSpool) -> AsyncStream<Void> {
             let (stream, continuation) = AsyncStream<Void>.makeStream()
@@ -395,6 +463,10 @@ final class TellMeetingRecorder {
     private let isWarmKeepaliveActive: () -> Bool
     private let isInBackground: () -> Bool
     private let isLowPowerMode: () -> Bool
+    private let isModelReady: () -> Bool
+    @ObservationIgnored private var waitingForModel = false
+    @ObservationIgnored private var audibility = MeetingAudibility.Status.audible
+    @ObservationIgnored private var nextSignalUpdate = Date.distantPast
     private let transcribeChunk: (@Sendable (URL) async -> String?)?
     private let wavWriter: (@Sendable ([Int16], Int, URL) throws -> Void)?
     private let bridge: AudioTapBridge
@@ -438,7 +510,7 @@ final class TellMeetingRecorder {
     @ObservationIgnored private var activeSpool: TellAudioSpool?
     @ObservationIgnored private var activeStartedAt: Date?
     @ObservationIgnored private var tickerTask: Task<Void, Never>?
-    /// The interrupted meeting's audio on its way to disk.
+    /// The interrupted or paused meeting's audio on its way to disk.
     @ObservationIgnored private(set) var interruptionFlush: Task<Void, Never>?
     /// Test hook handed to every new spool: thrown by each audio write, like a full disk.
     @ObservationIgnored var spoolWriteFaultForTesting: (@Sendable () throws -> Void)?
@@ -488,6 +560,8 @@ final class TellMeetingRecorder {
     static let audioNotFinalized = "Das Ende der Aufnahme ist noch nicht fertig gesichert. Tell rettet es beim nächsten Öffnen."
     static let audioHeldInMemory = "Kein Speicherplatz: Das Ende des Meetings ist noch nicht gesichert. Bitte Speicher freigeben und erneut sichern."
     static let startFailed = "Mikrofon konnte nicht gestartet werden."
+    static let pauseFailed = "Aufnahme konnte nicht pausiert werden."
+    static let resumeFailed = "Aufnahme konnte nicht fortgesetzt werden."
     static let microphoneSilent = "Das Mikrofon liefert keinen Ton. Die Aufnahme ist pausiert."
     static let savingStatus = "Wird gesichert"
     static let interruptedMarker = "Unterbrochen (Anruf/Siri)"
@@ -520,6 +594,7 @@ final class TellMeetingRecorder {
         isLowPowerMode: (() -> Bool)? = nil,
         transcribeChunk: (@Sendable (URL) async -> String?)? = nil,
         wavWriter: (@Sendable ([Int16], Int, URL) throws -> Void)? = nil,
+        isModelReady: @escaping () -> Bool = { true },
         transcriptionWorker: TellMeetingTranscriptionWorker? = nil
     ) {
         self.audio = audio
@@ -537,6 +612,7 @@ final class TellMeetingRecorder {
         }
         self.isLowPowerMode = isLowPowerMode ?? { ProcessInfo.processInfo.isLowPowerModeEnabled }
         self.transcribeChunk = transcribeChunk
+        self.isModelReady = isModelReady
         self.wavWriter = wavWriter
         self.transcriptionWorker = transcriptionWorker ?? TellMeetingTranscriptionWorker()
         self.ringBuffer = TellAudioRingBuffer(maxDurationSeconds: ringBufferSeconds)
@@ -577,13 +653,19 @@ final class TellMeetingRecorder {
         return false
     }
 
+    /// Paused by the user.
+    var isPaused: Bool {
+        if case .paused = phase { return true }
+        return false
+    }
+
     var isMeetingActive: Bool {
         Self.isActive(phase)
     }
 
     private static func isActive(_ phase: Phase) -> Bool {
         switch phase {
-        case .recording, .interrupted: true
+        case .recording, .interrupted, .paused: true
         default: false
         }
     }
@@ -639,7 +721,7 @@ final class TellMeetingRecorder {
         case .startMeeting:
             // The Home Screen widget: a running meeting is confirmed, never stopped (P0.2).
             if isMeetingActive {
-                if isInterrupted { _ = resumeAfterInterruption() }
+                _ = resumeMeeting()
                 return nil
             }
             if activity.hasOrphanedLiveActivity, !isWarmArmed, !isStopping {
@@ -649,10 +731,18 @@ final class TellMeetingRecorder {
                 return TellMeetingCommandFailure(message: lastError ?? Self.startFailed)
             }
         case .resumeMeeting:
-            guard isInterrupted else { return nil }
-            if !resumeAfterInterruption() {
+            guard isInterrupted || isPaused else { return nil }
+            if !resumeMeeting() {
                 return TellMeetingCommandFailure(message: lastError ?? Self.startFailed)
             }
+            await activity.flushPendingUpdates()
+        case .pauseMeeting:
+            guard pauseMeeting() || isPaused else {
+                return TellMeetingCommandFailure(message: Self.pauseFailed)
+            }
+            // The intent keeps Tell running until the audio is on disk and the Lock Screen shows the pause.
+            await interruptionFlush?.value
+            await activity.flushPendingUpdates()
         case .addMarker:
             _ = addMarker()
         case .stopMeeting:
@@ -682,6 +772,7 @@ final class TellMeetingRecorder {
         // booking can't be read, recovery waits (it runs again on the next foreground).
         companion.retryPendingFolderDeletions()
         guard let removedBySync = companion.foldersPendingDeletion() else { return 0 }
+        companion.expireTranscribedAudio(now: now(), excluding: Set(unsavedMeetings.map(\.spool.meetingID)))
         let existingByID = TellMeetingStore.byID(companion.meetings)
         let recoveredFolders = TellAudioSpool.cleanupOrphanedRecordings(
             in: recordingsRoot,
@@ -878,7 +969,7 @@ final class TellMeetingRecorder {
         bridge.suspendSpoolQueueForTesting()
     }
 
-    func resumeSpoolQueueForTesting() {
+    nonisolated func resumeSpoolQueueForTesting() {
         bridge.resumeSpoolQueueForTesting()
     }
 
@@ -913,7 +1004,7 @@ final class TellMeetingRecorder {
         let folderName = Self.makeFolderName(meetingID: meetingID, date: startedAt)
         let spoolDir = recordingsRoot.appendingPathComponent(folderName, isDirectory: true)
         let event = prefill.flatMap { $0.end > startedAt ? $0 : nil }
-        let initialManifest = TellAudioSpool.Manifest(
+        var initialManifest = TellAudioSpool.Manifest(
             meetingID: meetingID,
             startedAt: startedAt,
             isLocalOnly: isLocalOnly,
@@ -929,6 +1020,7 @@ final class TellMeetingRecorder {
             calendarEventID: event?.id,
             markers: []
         )
+        initialManifest.audioRetentionStart = startedAt
         let spool = TellAudioSpool(
             directory: spoolDir,
             chunkDurationSeconds: chunkDurationSeconds,
@@ -997,7 +1089,7 @@ final class TellMeetingRecorder {
             startedAt: startedAt,
             includedPreRollSeconds: preRollSec,
             isLocalOnly: isLocalOnly,
-            localLabel: isLocalOnly ? normalizedLocalLabel : nil
+            localLabel: nil
         )
         startTicker()
         return startPath
@@ -1054,10 +1146,10 @@ final class TellMeetingRecorder {
 
     /// Drops a timestamped marker into the active meeting (from app UI, Lock Screen, or Dynamic Island).
     /// Its offset is on the transcript's timeline (pre-roll included, P1 #7); it is in the manifest
-    /// right away (P0 #4).
+    /// right away (P0 #4). `nil` in a pause: there is nothing said to mark.
     @discardableResult
     func addMarker(label: String = "Marker") -> TellMeetingMarker? {
-        guard isMeetingActive, let startedAt = activeStartedAt else { return nil }
+        guard isMeetingActive, !isPaused, let startedAt = activeStartedAt else { return nil }
         let cleaned = label.trimmingCharacters(in: .whitespacesAndNewlines)
         let marker = TellMeetingMarker(
             offsetSeconds: timelineOffset(at: now(), startedAt: startedAt),
@@ -1095,10 +1187,12 @@ final class TellMeetingRecorder {
 
         // A `Lokal` lock that could not be written yet still makes this meeting `Lokal` (fail closed).
         let savedIsLocal = isLocalOnly || pendingLocalLock != nil || MobileSharing.read(companion.agents.file).locked
+        // Stopped in a pause, the meeting ends where the pause began.
+        let endTime = if case .paused(_, let pausedAt, _) = phase { pausedAt } else { now() }
         let stopped = StoppedMeeting(
             meetingID: meetingID,
             startedAt: startedAt,
-            endTime: now(),
+            endTime: endTime,
             spool: spool,
             isLocalOnly: savedIsLocal,
             localLabel: savedIsLocal ? (pendingLocalLock ?? normalizedLocalLabel) : nil,
@@ -1108,7 +1202,6 @@ final class TellMeetingRecorder {
             prefill: prefill.flatMap { $0.end > startedAt ? $0 : nil },
             failureReason: failureReason
         )
-        let stoppedInBackground = isInBackground()
         let staysWarm = isWarmKeepaliveActive()
         // With the microphone closed, iOS could suspend Tell before the last chunk is written.
         let backgroundTime = BackgroundTime("Meeting speichern")
@@ -1139,10 +1232,11 @@ final class TellMeetingRecorder {
         activity.updateMeeting(
             stage: .saving,
             startedAt: startedAt,
+            pausedAt: nil,
             includedPreRollSeconds: stopped.preRollSeconds,
-            markerCount: stopped.markers.count,
+            markerCount: stopped.markers.highlightCount,
             isLocalOnly: savedIsLocal,
-            localLabel: stopped.localLabel,
+            localLabel: nil,
             statusText: Self.savingStatus
         )
         if savedIsLocal {
@@ -1154,18 +1248,18 @@ final class TellMeetingRecorder {
             activity.finishMeeting(
                 startedAt: startedAt,
                 includedPreRollSeconds: stopped.preRollSeconds,
-                markerCount: outcome.meeting.markers.count,
+                markerCount: outcome.meeting.markers.highlightCount,
                 isLocalOnly: savedIsLocal,
-                localLabel: stopped.localLabel
+                localLabel: nil
             )
         } else {
             // Never "gesichert" while audio or the entry is missing on disk.
             activity.failMeeting(
                 startedAt: startedAt,
                 includedPreRollSeconds: stopped.preRollSeconds,
-                markerCount: outcome.meeting.markers.count,
+                markerCount: outcome.meeting.markers.highlightCount,
                 isLocalOnly: savedIsLocal,
-                localLabel: stopped.localLabel
+                localLabel: nil
             )
         }
 
@@ -1174,7 +1268,7 @@ final class TellMeetingRecorder {
         // Transcribe in the foreground on the shared serial worker; `needsTranscription` is cleared
         // ONLY after ALL chunks have a checkpoint.
         // Audio still in RAM: `retryUnsavedMeetings()` queues it once that is on disk (P1 #6).
-        if !stoppedInBackground, transcribeChunk != nil, outcome.meeting.audioChunkCount > 0,
+        if !isInBackground(), transcribeChunk != nil, outcome.meeting.audioChunkCount > 0,
            !hasUnsavedAudio(meetingID: meetingID) {
             enqueueTranscription(meetingID: meetingID, folder: spool.directory)
         }
@@ -1327,8 +1421,25 @@ final class TellMeetingRecorder {
         }
     }
 
+    /// The first foreground scan can precede model loading. Revisit pending entries once
+    /// readiness changes, even if the app stays in the foreground.
+    private func modelReadyForTranscription() -> Bool {
+        if isModelReady() { return true }
+        guard !waitingForModel else { return false }
+        waitingForModel = true
+        withObservationTracking {
+            _ = isModelReady()
+        } onChange: { [weak self] in
+            Task { @MainActor in
+                self?.waitingForModel = false
+                self?.resumePendingTranscriptionsIfPossible()
+            }
+        }
+        return false
+    }
+
     private func enqueueTranscription(meetingID: String, folder: URL) {
-        guard let transcribeChunk else { return }
+        guard let transcribeChunk, modelReadyForTranscription() else { return }
         transcriptionWorker.enqueue(meetingID: meetingID) { [weak self] in
             await self?.transcribeMeetingFolder(meetingID: meetingID, folder: folder, transcribeChunk: transcribeChunk)
         }
@@ -1367,13 +1478,15 @@ final class TellMeetingRecorder {
         var allChunksSucceeded = true
         for chunk in chunks where checkpoints.entry(for: chunk) == nil {
             // In the background the speech model never runs: stop now instead of walking every chunk.
-            guard !isInBackground() else {
+            guard !isInBackground(), modelReadyForTranscription() else {
                 allChunksSucceeded = false
                 break
             }
             // `nil` means failure/background/model-not-ready; `""` means clean recognized silence.
             guard let raw = await transcribeChunk(chunk.url) else {
                 allChunksSucceeded = false
+                // The model may have unloaded during the last call, with no next chunk to recheck it.
+                guard !isInBackground(), modelReadyForTranscription() else { break }
                 continue
             }
             var updated = checkpoints
@@ -1418,6 +1531,7 @@ final class TellMeetingRecorder {
         }
         if var manifest = TellAudioSpool.readManifest(in: folder) {
             manifest.needsTranscription = false
+            if manifest.audioRetentionStart != nil { manifest.audioRetentionStart = now() }
             try? TellAudioSpool.writeManifest(manifest, in: folder)
         }
         scheduleAutoSummary(meetingID: meetingID)
@@ -1448,7 +1562,7 @@ final class TellMeetingRecorder {
     /// never holds up the next meeting's chunks or shares memory with the speech model.
     private func scheduleAutoSummary(meetingID: String) {
         guard let meeting = companion.meetings.first(where: { $0.id == meetingID }),
-              Self.shouldAutoSummarize(duration: meeting.duration ?? 0, isLowPowerMode: isLowPowerMode()) else { return }
+              Self.shouldAutoSummarize(duration: meeting.recordedDuration ?? 0, isLowPowerMode: isLowPowerMode()) else { return }
         let companion = self.companion
         let worker = transcriptionWorker
         let checkLowPower = self.isLowPowerMode
@@ -1459,7 +1573,7 @@ final class TellMeetingRecorder {
         }
     }
 
-    // MARK: - Interruption, Route & Capture Watchdog
+    // MARK: - Pause, Interruption, Route & Capture Watchdog
 
     func handleAudioSystemEvent(_ event: AudioSystemEvent) {
         switch event {
@@ -1491,16 +1605,7 @@ final class TellMeetingRecorder {
             return
         }
         let interruptedAt = now()
-        bridge.setIdle()
-        audio.stopMeetingTap()
-        let backgroundTime = BackgroundTime("Meeting sichern")
-        let flushed = bridge.flushInterrupted(spool)
-        interruptionFlush = Task {
-            for await _ in flushed {}
-            if activeSpool === spool { writtenChunkCount = spool.writtenChunkCount }
-            backgroundTime.end()
-        }
-
+        stopCapture(flushing: spool)
         appendMarker(
             TellMeetingMarker(
                 offsetSeconds: timelineOffset(at: interruptedAt, startedAt: startedAt),
@@ -1512,44 +1617,77 @@ final class TellMeetingRecorder {
         syncMeetingLiveActivity()
     }
 
+    /// Closes the microphone for the meeting now and writes everything heard until now to disk.
+    private func stopCapture(flushing spool: TellAudioSpool) {
+        bridge.setIdle()
+        audio.stopMeetingTap()
+        let backgroundTime = BackgroundTime("Meeting sichern")
+        let flushed = bridge.flushInterrupted(spool)
+        interruptionFlush = Task {
+            for await _ in flushed {}
+            if activeSpool === spool { writtenChunkCount = spool.writtenChunkCount }
+            backgroundTime.end()
+        }
+    }
+
+    /// „Pause“: the microphone closes at once and the meeting stays open, with its privacy lock.
+    /// During a call the recording already stands still; the pause then begins with the call, and its
+    /// end no longer continues the meeting. Returns whether the meeting was recording or interrupted.
+    @discardableResult
+    func pauseMeeting() -> Bool {
+        guard let startedAt = activeStartedAt, let startPath = activeStartPath, let spool = activeSpool else { return false }
+        let staysWarm = isWarmKeepaliveActive()
+        let pausedAt: Date
+        switch phase {
+        case .recording:
+            pausedAt = now()
+            stopCapture(flushing: spool)
+        case .interrupted(_, let interruptedAt, _):
+            pausedAt = interruptedAt
+        case .idle, .warmReady, .paused, .stopping:
+            return false
+        }
+        if !staysWarm { audio.deactivateSession() }
+        appendMarker(.pause(at: pauseMarkOffset(at: pausedAt, startedAt: startedAt, spool: spool)))
+        phase = .paused(startedAt: startedAt, pausedAt: pausedAt, startPath: startPath)
+        elapsedSeconds = recordedSeconds(at: pausedAt, startedAt: startedAt)
+        syncMeetingLiveActivity()
+        return true
+    }
+
+    /// „Fortsetzen“ after a pause, „Weiter“ after an interruption: the same meeting records again.
+    /// When the microphone does not start, it stays paused with everything saved so far.
+    @discardableResult
+    func resumeMeeting() -> Bool {
+        guard isPaused || isInterrupted else { return false }
+        return restartCapture()
+    }
+
     /// Resumes spooling cleanly after a call/Siri interruption when `shouldResume` is true,
     /// reactivating `AVAudioSession` with `.mixWithOthers` (no `.duckOthers`) and logging `"Fortgesetzt"`.
     /// The next chunk starts at the real wall-clock time, after the interruption (P1 #7).
     @discardableResult
     func handleInterruptionEnded(shouldResume: Bool) -> Bool {
-        guard case .interrupted(let startedAt, _, let startPath) = phase,
-              let spool = activeSpool else {
-            return false
-        }
-        guard shouldResume else {
-            return false
-        }
+        guard shouldResume, isInterrupted else { return false }
+        return restartCapture()
+    }
 
+    private func restartCapture() -> Bool {
+        guard let startedAt = activeStartedAt, let startPath = activeStartPath, let spool = activeSpool else { return false }
         guard restartMeetingTap() else {
-            lastError = "Aufnahme konnte nach der Unterbrechung nicht fortgesetzt werden."
+            lastError = Self.resumeFailed
             return false
         }
 
         let resumedAt = now()
-        bridge.resumePersisting(spool, alignToWallClockSeconds: max(0, resumedAt.timeIntervalSince(startedAt)))
-        appendMarker(
-            TellMeetingMarker(
-                offsetSeconds: timelineOffset(at: resumedAt, startedAt: startedAt),
-                label: "Fortgesetzt",
-                kind: .resumed
-            )
-        )
-        if lastError == Self.microphoneSilent { lastError = nil }
+        let offset = pauseMarkOffset(at: resumedAt, startedAt: startedAt, spool: spool)
+        bridge.resumePersisting(spool, alignToWallClockSeconds: offset - activePreRollOffset)
+        appendMarker(.resume(at: offset))
+        if lastError == Self.microphoneSilent || lastError == Self.resumeFailed { lastError = nil }
         resetCaptureWatchdog(at: resumedAt)
         phase = .recording(startedAt: startedAt, startPath: startPath)
         syncMeetingLiveActivity()
         return true
-    }
-
-    /// Manual resume button when an interruption ended without iOS setting `.shouldResume`.
-    @discardableResult
-    func resumeAfterInterruption() -> Bool {
-        handleInterruptionEnded(shouldResume: true)
     }
 
     /// The meeting's input went away (a headset unplugged, AirPods out of range): a subtle marker,
@@ -1579,6 +1717,12 @@ final class TellMeetingRecorder {
     func checkCaptureWatchdog() -> Bool {
         guard case .recording(let startedAt, _) = phase, let spool = activeSpool else { return false }
         let at = now()
+        let current = bridge.audibility
+        if current != audibility, at >= nextSignalUpdate {
+            nextSignalUpdate = at.addingTimeInterval(12)
+            audibility = current
+            syncMeetingLiveActivity()
+        }
         let delivered = bridge.deliveredBufferCount
         guard let progressAt = watchdogProgressAt, delivered == watchdogDeliveries else {
             // Audio arrived since the last look: the tap is alive.
@@ -1590,8 +1734,8 @@ final class TellMeetingRecorder {
         guard at.timeIntervalSince(progressAt) >= Self.captureStallSeconds else { return false }
         KeyboardProbeLog.shared.write("meeting watchdog: no audio for \(Int(at.timeIntervalSince(progressAt)))s restarted=\(watchdogRestarted)")
         if !watchdogRestarted, restartMeetingTap() {
+            resetCaptureWatchdog(at: at)
             watchdogRestarted = true
-            watchdogProgressAt = at
             appendMarker(
                 TellMeetingMarker(offsetSeconds: timelineOffset(at: at, startedAt: startedAt), label: Self.stallMarker, kind: .interrupted)
             )
@@ -1605,6 +1749,8 @@ final class TellMeetingRecorder {
     }
 
     private func resetCaptureWatchdog(at date: Date) {
+        audibility = .audible
+        nextSignalUpdate = .distantPast
         watchdogDeliveries = bridge.deliveredBufferCount
         watchdogProgressAt = date
         watchdogRestarted = false
@@ -1628,6 +1774,29 @@ final class TellMeetingRecorder {
     /// Seconds on the meeting's timeline (0 = first pre-roll sample) for a wall-clock moment.
     private func timelineOffset(at date: Date, startedAt: Date) -> TimeInterval {
         activePreRollOffset + max(0, date.timeIntervalSince(startedAt))
+    }
+
+    /// Where a pause or its end goes on the timeline: never before recorded audio or the last pause
+    /// mark, so a clock set back cannot put later speech before earlier speech. Audio still on its way
+    /// to the spool counts too.
+    private func pauseMarkOffset(at date: Date, startedAt: Date, spool: TellAudioSpool) -> TimeInterval {
+        bridge.awaitPendingHandOffs()
+        let sample = 1 / TimeInterval(ringBuffer.sampleRate)
+        return max(
+            timelineOffset(at: date, startedAt: startedAt),
+            spool.timelineSeconds,
+            lastPauseMark.map { $0 + sample } ?? 0
+        )
+    }
+
+    private var lastPauseMark: TimeInterval? {
+        markers.last { $0.timelineMarker.isPause || $0.timelineMarker.isResume }?.offsetSeconds
+    }
+
+    /// Seconds recorded since the start, without pauses. It stands still while the meeting is paused.
+    private func recordedSeconds(at date: Date, startedAt: Date) -> TimeInterval {
+        let offset = max(timelineOffset(at: date, startedAt: startedAt), lastPauseMark ?? 0)
+        return max(0, MeetingPauses(markers: markers.map(\.timelineMarker)).recorded(until: offset) - activePreRollOffset)
     }
 
     private func appendMarker(_ marker: TellMeetingMarker) {
@@ -1668,19 +1837,13 @@ final class TellMeetingRecorder {
                         Int(self.ringBuffer.maxDurationSeconds),
                         Int(self.ringBuffer.bufferedSeconds.rounded(.down))
                     )
-                case .recording(let startedAt, _):
-                    self.elapsedSeconds = max(0, self.now().timeIntervalSince(startedAt))
+                case .recording(let startedAt, _), .interrupted(let startedAt, _, _), .paused(let startedAt, _, _):
+                    self.elapsedSeconds = self.recordedSeconds(at: self.now(), startedAt: startedAt)
                     if let spool = self.activeSpool {
                         self.writtenChunkCount = spool.writtenChunkCount
                     }
                     if self.pendingLocalLock != nil { self.confirmPendingLocalLock() }
-                    self.checkCaptureWatchdog()
-                case .interrupted(let startedAt, _, _):
-                    self.elapsedSeconds = max(0, self.now().timeIntervalSince(startedAt))
-                    if let spool = self.activeSpool {
-                        self.writtenChunkCount = spool.writtenChunkCount
-                    }
-                    if self.pendingLocalLock != nil { self.confirmPendingLocalLock() }
+                    self.checkCaptureWatchdog() // only while recording
                 case .idle, .stopping:
                     return
                 }
@@ -1690,31 +1853,33 @@ final class TellMeetingRecorder {
     }
 
     private func syncMeetingLiveActivity() {
-        guard let startedAt = activeStartedAt else { return }
+        let stage: TellMeetingActivityAttributes.Stage
+        let statusText: String
+        var pausedAt: Date?
         switch phase {
         case .recording:
-            activity.updateMeeting(
-                stage: .recording,
-                startedAt: startedAt,
-                includedPreRollSeconds: includedPreRollSeconds,
-                markerCount: markers.count,
-                isLocalOnly: isLocalOnly,
-                localLabel: isLocalOnly ? normalizedLocalLabel : nil,
-                statusText: "Aufnahme"
-            )
+            (stage, statusText) = (.recording, audibility.rawValue)
         case .interrupted:
-            activity.updateMeeting(
-                stage: .interrupted,
-                startedAt: startedAt,
-                includedPreRollSeconds: includedPreRollSeconds,
-                markerCount: markers.count,
-                isLocalOnly: isLocalOnly,
-                localLabel: isLocalOnly ? normalizedLocalLabel : nil,
-                statusText: Self.pausedMarker
-            )
-        default:
-            break
+            (stage, statusText) = (.interrupted, Self.pausedMarker)
+        case .paused(_, let at, _):
+            (stage, statusText) = (.paused, TellMeetingMarker.pauseLabel)
+            pausedAt = at
+        case .idle, .warmReady, .stopping:
+            return
         }
+        guard let startedAt = activeStartedAt else { return }
+        // The Lock Screen counts from this date on its own, so it moves forward by the pauses.
+        let reference = pausedAt ?? now()
+        activity.updateMeeting(
+            stage: stage,
+            startedAt: reference.addingTimeInterval(-recordedSeconds(at: reference, startedAt: startedAt)),
+            pausedAt: pausedAt,
+            includedPreRollSeconds: includedPreRollSeconds,
+            markerCount: markers.highlightCount,
+            isLocalOnly: isLocalOnly,
+            localLabel: nil,
+            statusText: statusText
+        )
     }
 
     private static func makeFolderName(meetingID: String, date: Date) -> String {

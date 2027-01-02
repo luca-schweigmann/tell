@@ -680,7 +680,6 @@ final class ClipFrameCache {
         strips.name = "tell.clips.strips"
     }
 
-    var posterCostLimit: Int { posters.totalCostLimit }
     var stripCostLimit: Int { strips.totalCostLimit }
 
     private func key(_ clip: ClipPackage) -> NSString { "\(clip.id.uuidString)-\(clip.manifest.duration)" as NSString }

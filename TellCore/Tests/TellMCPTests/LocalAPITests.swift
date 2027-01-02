@@ -80,7 +80,15 @@ struct APIFixture {
             let raw = String(decoding: try MeetingArchive.encoder.encode(m), as: UTF8.self)
                 .replacingOccurrences(of: "\"privat\"", with: "\"local\"")
             try journalBytes(Data(raw.utf8), id: id)
-        } else { try #require(archive.save(m)) }
+        } else if !archive.isAbsent(id), archive.meeting(id)?.profile.canChange(to: m.profile) != true {
+            // State-machine traces also replace a journal externally, including unreadable and
+            // protected predecessors. The local writer itself must refuse that transition.
+            try #require(!archive.save(m))
+            try journalBytes(MeetingArchive.encoder.encode(m), id: id)
+            try #require(archive.meeting(id)?.profile == m.profile)
+        } else {
+            try #require(archive.save(m))
+        }
     }
 
     func journalBytes(_ data: Data, id: String) throws {

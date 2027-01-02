@@ -6,8 +6,8 @@ import UniformTypeIdentifiers
 struct HexWordsRows: View {
     @State private var count = WordReplacementsSettings().entries.count
     @State private var canUndo = HexWordsImport().availableUndo != nil
-    @State private var showsReplacements = false
-    @State private var showsFile = false
+    @Binding var showsReplacements: Bool
+    @Binding var showsFile: Bool
 
     var body: some View {
         VStack(spacing: 0) {
@@ -20,12 +20,6 @@ struct HexWordsRows: View {
                 SettingsDivider()
                 HexWordsUndoRow()
             }
-        }
-        .navigationDestination(isPresented: $showsReplacements) {
-            SettingsPageScaffold(title: "Word replacements") { WordReplacementsPage() }
-        }
-        .navigationDestination(isPresented: $showsFile) {
-            SettingsPageScaffold(title: "Share or import words") { WordsFilePage() }
         }
         .onAppear(perform: reload)
         .onChange(of: showsReplacements) { _, _ in reload() }
@@ -305,7 +299,7 @@ struct WordsFilePage: View {
         guard settings.isEnabled else { return [] }
         let folder = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: KeyboardBridge.appGroup)
         let snapshot = TypingJournal.load(from: folder?.appendingPathComponent(TypingJournal.fileName))
-        let fixes = settings.learnsPerLanguage ? snapshot.learnedDictationFixesByLanguage() : snapshot.learnedDictationFixes
+        let fixes = snapshot.learnedDictationFixes
         let disabled = settings.disabledDictationFixes
         return fixes.map { HexWordsWriter.LearnedFix(heard: $0.heard, meant: $0.meant, active: !disabled.contains($0.id)) }
     }

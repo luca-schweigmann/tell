@@ -24,14 +24,25 @@ enum CohereLanguage: String, CaseIterable, Identifiable, Sendable {
     var title: String {
         self == .auto ? "Automatisch" : Locale(identifier: "de_DE").localizedString(forLanguageCode: rawValue) ?? rawValue
     }
+    /// Gespeichert wird die ganze Wahl (`LanguageSelection`): `auto`, `de` oder `de,en`
     static let defaultsKey = "cohereLanguage"
+}
+
+extension LanguageSelection {
+    /// Für Knöpfe und Menüs: „Automatisch“, „Deutsch, Englisch“, „4 Sprachen“
+    var title: String {
+        let names = codes.map { CohereLanguage(rawValue: $0)?.title ?? Locale(identifier: "de_DE").localizedString(forIdentifier: $0) ?? $0 }
+        return names.isEmpty ? CohereLanguage.auto.title : names.count > 2 ? "\(names.count) Sprachen" : names.joined(separator: ", ")
+    }
 }
 
 /// Alles, was eine Erkennung über die Wahl wissen muss (aus den UserDefaults, ohne Main Actor)
 struct CohereConfig: Equatable, Sendable {
     var engine: ASREngine
     var mode: CohereTranscriptMode = .clean
-    var language: CohereLanguage = .auto
+    var languages = LanguageSelection()
+    /// Was die Engine bekommt: genau eine gewählte Sprache fest, sonst `auto`
+    var language: CohereLanguage { CohereLanguage(rawValue: languages.engineLanguage) ?? .auto }
 
     /// Standard von `LocalSTT`: Benches und Selftest rechnen immer mit Parakeet, nur App und Probe folgen den Einstellungen
     static let parakeet = CohereConfig(engine: .parakeet)
@@ -58,7 +69,7 @@ struct CohereConfig: Equatable, Sendable {
                                     metal4Available: metal4Available,
                                     parakeetInstalled: parakeetInstalled),
                      mode: defaults.string(forKey: CohereTranscriptMode.defaultsKey).flatMap(CohereTranscriptMode.init(rawValue:)) ?? .clean,
-                     language: defaults.string(forKey: CohereLanguage.defaultsKey).flatMap(CohereLanguage.init(rawValue:)) ?? .auto)
+                     languages: LanguageSelection(defaults.string(forKey: CohereLanguage.defaultsKey)))
     }
 
     /// Die Einstellungen eines Headless-Laufs: `TELL_DEFAULTS_SUITE` (Tests, dieselbe Suite wie die `tell` CLI), sonst die der App
@@ -130,6 +141,14 @@ extension CohereRecognizing {
         return try await recognize(samples, config: config, loadTimeout: loadTimeout)
     }
 }
+
+/// Was der Metal-Weg vom Modell braucht; im Test durch eine Attrappe ersetzt
+protocol CohereMetalTranscribing: Sendable {
+    func transcribe(_ audio: [Float], mode: Engine.Mode, language: String, allowedScripts: [String]?,
+                    timestamps: Bool) async throws -> Engine.Transcript
+}
+
+extension CohereTranscriber: CohereMetalTranscribing {}
 
 /// Ein absichtlich entladenes Modell ist lokal verfügbar. Ein Ladefehler ist das nicht.
 protocol CohereResidency: CohereRecognizing {
@@ -401,14 +420,19 @@ actor CohereSTT: CohereResidency {
         requested && available && language != .ja && language != .zh
     }
 
+    /// Bei mehreren Sprachen läuft das Modell mit `auto`. Dann hält beim Dekodieren nur `allowedScripts` fremde Schriften
+    /// heraus. Für Meetings ist das die einzige Prüfung, ihr Text läuft nicht durch `foreignScript`.
+    static func run(_ metal: some CohereMetalTranscribing, _ samples: [Float], _ config: CohereConfig, timed: Bool) async throws -> CohereResult {
+        let r = try await metal.transcribe(samples, mode: config.mode == .clean ? .clean : .verbatim, language: config.language.rawValue,
+                                           allowedScripts: config.languages.scripts, timestamps: timed)
+        return CohereResult(text: r.text, ms: 0, backend: .metal,
+                            words: r.words.map { CohereWord(text: $0.text, start: $0.start, end: $0.end) })
+    }
+
     private static func run(_ model: Loaded, _ samples: [Float], _ config: CohereConfig, timestamps: Bool) async throws -> CohereResult {
         if let metal = model.metal {
-            let mode: Engine.Mode = config.mode == .clean ? .clean : .verbatim
-            let language = config.language.rawValue
-            let timed = usesWordTimestamps(requested: timestamps, available: model.wordTimes, language: config.language)
-            let r = try await metal.transcribe(samples, mode: mode, language: language, timestamps: timed)
-            return CohereResult(text: r.text, ms: 0, backend: .metal,
-                                words: r.words.map { CohereWord(text: $0.text, start: $0.start, end: $0.end) })
+            return try await run(metal, samples, config, timed: usesWordTimestamps(requested: timestamps, available: model.wordTimes,
+                                                                                   language: config.language))
         }
         guard let models = model.coreML, let pipeline = model.pipeline else { throw Failure.noModel }
         let r = try await pipeline.transcribeLong(
@@ -568,14 +592,20 @@ actor CohereSTT: CohereResidency {
         func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {}
     }
 
-    private static let streamDownloadFile: @Sendable (URL, URL, @escaping @Sendable (Int64) -> Void) async throws -> Void = { src, dst, onBytes in
+    /// Kein Datenfluss bricht nach 30 s ab, die ganze Datei darf 4 Stunden brauchen: `weights.bin` (485 MB) lädt bei
+    /// 1 Mbit/s gut eine Stunde.
+    static func downloadConfiguration() -> URLSessionConfiguration {
         let config = URLSessionConfiguration.ephemeral
         config.httpCookieStorage = nil
         config.urlCache = nil
         config.timeoutIntervalForRequest = 30
-        config.timeoutIntervalForResource = 600
+        config.timeoutIntervalForResource = 4 * 60 * 60
+        return config
+    }
+
+    private static let streamDownloadFile: @Sendable (URL, URL, @escaping @Sendable (Int64) -> Void) async throws -> Void = { src, dst, onBytes in
         let delegate = DownloadProgressDelegate(onBytes: onBytes)
-        let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+        let session = URLSession(configuration: downloadConfiguration(), delegate: delegate, delegateQueue: nil)
         defer { session.finishTasksAndInvalidate() }
         var req = URLRequest(url: src)
         req.httpShouldHandleCookies = false
@@ -592,22 +622,25 @@ actor CohereSTT: CohereResidency {
     }
 
     /// Bevorzugter Download für diesen Mac: ab macOS 26 zuerst Metal 4 (~463 MB, 10× schneller), bei Fehler oder
-    /// macOS 14–25 automatisch CoreML ANE (~530 MB von Hugging Face).
+    /// macOS 14–25 automatisch CoreML ANE (~530 MB von Hugging Face). Beim Wechsel beginnt `progress` von vorn.
     static func downloadPreferredModel(
         paths: CohereModelPaths = .standard,
         metal4: Bool = metal4Available,
-        onProgress: (@Sendable (Double) -> Void)? = nil
+        fetchFile: (@Sendable (URL, URL, @escaping @Sendable (Int64) -> Void) async throws -> Void)? = nil,
+        fetch: (@Sendable (URL, @escaping @Sendable (Double) -> Void) async throws -> Void)? = nil,
+        progress: ModelDownloadProgress
     ) async throws {
         if metal4 {
             do {
-                try await downloadMetalModel(paths: paths, onProgress: onProgress)
+                try await downloadMetalModel(paths: paths, fetchFile: fetchFile, onProgress: { progress.report($0) })
                 return
             } catch where !(error is CancellationError) {
                 try Task.checkCancellation()
                 NSLog("Tell: Cohere Metal-4-Download nicht verfügbar (%@), falle auf CoreML zurück", error.localizedDescription)
+                progress.nextModel()
             }
         }
-        try await downloadCoreMLModel(paths: paths, onProgress: onProgress)
+        try await downloadCoreMLModel(paths: paths, fetch: fetch, onProgress: { progress.report($0) })
     }
 
     /// `q8/cohere_encoder.mlmodelc`, `f16/cohere_decoder_cache_external_v3.mlmodelc` und `f16/vocab.json` von
@@ -655,5 +688,28 @@ actor CohereSTT: CohereResidency {
         try await ModelHub.download(.cohereTranscribe2NanoCoreml, subdirectory: "f16", to: dir,
                                     progressHandler: { progress(split + $0.fractionCompleted * (1 - split)) },
                                     shouldSkip: { !($0.hasPrefix(CohereModelPaths.coreMLDecoder) || $0 == CohereModelPaths.coreMLVocab) })
+    }
+}
+
+/// Fortschritt eines Downloads, der auf ein Ersatzmodell wechseln kann: je Modell nur vorwärts, das nächste beginnt bei 0.
+/// `onChange` meldet jeden neuen Stand, gelesen wird immer der aktuelle (`value`), auch wenn eine Meldung spät ankommt.
+final class ModelDownloadProgress: @unchecked Sendable {
+    private let lock = NSLock()
+    private var best: Double?
+    private let onChange: @Sendable (ModelDownloadProgress) -> Void
+
+    init(onChange: @escaping @Sendable (ModelDownloadProgress) -> Void = { _ in }) { self.onChange = onChange }
+
+    /// nil = das aktuelle Modell hat noch nichts gemeldet
+    var value: Double? { lock.withLock { best } }
+
+    func report(_ value: Double) {
+        lock.withLock { best = max(best ?? 0, value) }
+        onChange(self)
+    }
+
+    func nextModel() {
+        lock.withLock { best = nil }
+        onChange(self)
     }
 }

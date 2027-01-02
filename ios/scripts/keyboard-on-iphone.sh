@@ -34,7 +34,7 @@ zmodload zsh/system && touch "$RUN_LOCK" && zsystem flock -t 0 -f run_fd "$RUN_L
   echo "STOP: cannot reserve the keyboard test runner"; exit 3
 }
 OUT=$(mktemp -d); export IOS_LAB_OWNER=tell-keyboard-on-iphone
-SETTINGS=(experiments.fullKeyboard settings.dictationBarAutoStart settings.liveDictationTyping settings.warmDuration)
+SETTINGS=(experiments.fullKeyboard settings.dictationBarAutoStart settings.liveDictationTyping settings.liveDictationPreview settings.warmDuration)
 cd "${0:A:h}/.."
 FORCE_SKIP_PREFLIGHT=0
 FULL_PREFLIGHT=0
@@ -52,7 +52,7 @@ if (( FORCE_SKIP_PREFLIGHT && FULL_PREFLIGHT )); then
 fi
 GROUPS_OF_TESTS=(
   "test43_FullKeyboardOrDictationBar test40_QuietSpeechKeepsEveryWord test41_TooQuietSaysSo test42_SilenceSaysNothing"
-  "test47_WarmDictationUnderLoadKeepsItsLength test44_AutoStartStartsTheDictationBar test45_LiveTypingWritesWhileYouSpeak"
+  "test47_WarmDictationUnderLoadKeepsItsLength test44_AutoStartStartsTheDictationBar test45_LiveWordsReplaceTheKeysAndGoInOnceAfterDone"
   "test46_ColdStartOverMusicAlwaysComesBack test52_WarmDictationKeepsMusicPlaying"
   "test49_InstantStartShowsAndExpiresWithoutAnotherTap test51_SecondDictationReusesMicrophoneAndHoldsAgain"
 )
@@ -189,15 +189,10 @@ else
 fi
 unlock
 
-failed=0
-for group in "${GROUPS_OF_TESTS[@]}"; do
-  run_tests "$group" || failed=1
-  for test in ${=group}; do
-    [[ -n "$result" ]] && xcrun xcresulttool get test-results activities --path "$result" --test-id "TellKeyboardDeviceTests/$test()" 2>/dev/null | grep -oE '(PEGEL|LÄNGE|FOLGEDIKTAT|MUSIK)[^"]*'
-  done
-done
-
-lock
+# An interrupted preview test could leave both switches set.
+restore_settings() (
+trap '' INT TERM HUP
+[[ -n "$TOKEN" ]] || lock
 back=(); while IFS= read -r line; do back+=(--qa-set "$line"); done < <(python3 - "$OUT/before.plist" $SETTINGS <<'P'
 import plistlib, sys
 values = plistlib.load(open(sys.argv[1], "rb"))
@@ -219,6 +214,21 @@ sys.exit(bool(left))
 P
 done
 unlock
-(( restored )) || { echo "STOP: could not verify restored settings"; exit 4; }
+(( restored )) || { echo "STOP: could not verify restored settings"; return 4; }
+)
+trap 'restore_settings >&3 2>&3; bluetooth_back >&3 2>&3' EXIT
+
+failed=0
+for group in "${GROUPS_OF_TESTS[@]}"; do
+  run_tests "$group" || failed=1
+  for test in ${=group}; do
+    [[ -n "$result" ]] && xcrun xcresulttool get test-results activities --path "$result" --test-id "TellKeyboardDeviceTests/$test()" 2>/dev/null | grep -oE '(PEGEL|LÄNGE|FOLGEDIKTAT|MUSIK)[^"]*'
+  done
+done
+
+restore_settings
+restore_code=$?
+trap 'bluetooth_back >&3 2>&3' EXIT
+(( restore_code == 0 )) || exit 4
 (( failed )) && { echo "FAIL"; exit 1; }
 echo "PASS"

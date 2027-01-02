@@ -55,11 +55,6 @@ enum AudioDevices {
                              avoidBluetooth: avoidBluetooth)
     }
 
-    /// Ersatz für einen Bluetooth-Systemstandard über den gemeinsamen Entscheider (`CaptureRoute`).
-    static func avoidingBluetooth(_ systemDefault: Device?, devices: [Device]) -> Device? {
-        CaptureRoute.automaticDevice(devices: devices, systemDefault: systemDefault)
-    }
-
     static let defaultsKey = "inputDeviceUID"
     /// AirPods-Schutz an/aus (Standard an), geteilt von Einstellungen, Onboarding und `tell config`/`tell mic`
     static let avoidBluetoothKey = "avoidBluetoothMic"

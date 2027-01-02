@@ -35,9 +35,8 @@ final class TellSounds {
     /// Prüfungen hören hier mit: Dann entsteht keine Engine und nichts klingt.
     var listener: ((TellSound, TellTheme) -> Void)?
 
-    /// Welcher Ton nach einem erfolgreichen Einfügen kommt: Umschreiben, Modell-Politur oder das leise Häkchen.
-    nonisolated static func afterPaste(rewrite: Bool, polishTier: LocalPolisher.Tier?) -> TellSound {
-        if rewrite { return .rewriteDone }
+    /// Welcher Ton nach einem erfolgreichen Einfügen kommt: Modell-Politur oder das leise Häkchen.
+    nonisolated static func afterPaste(polishTier: LocalPolisher.Tier?) -> TellSound {
         if polishTier == .appleIntelligence { return .polishDone }
         return .pasteTick
     }

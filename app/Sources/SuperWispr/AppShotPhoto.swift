@@ -11,7 +11,17 @@ struct AppShotPhoto: @unchecked Sendable {
     var isWindow: Bool
 
     enum Failure: Error, Equatable, Sendable {
-        case denied, excluded, secure, failed(String)
+        case denied, excluded, secure, unreadable, failed(String)
+
+        var reason: String {
+            switch self {
+            case .secure: "Passwortfeld"
+            case .unreadable: "Feld nicht lesbar"
+            case .excluded: "ausgeschlossene App"
+            case .denied: "Freigabe fehlt"
+            case .failed: "Foto fehlgeschlagen"
+            }
+        }
     }
 
     struct Target: Sendable {
@@ -134,5 +144,15 @@ struct AppShotPhoto: @unchecked Sendable {
         c.interpolationQuality = .medium
         c.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
         return c.makeImage()
+    }
+}
+
+extension FieldSafety {
+    var photoBlock: AppShotPhoto.Failure? {
+        switch self {
+        case .safe: nil
+        case .sensitive: .secure
+        case .unreadable: .unreadable
+        }
     }
 }

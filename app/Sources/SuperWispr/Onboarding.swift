@@ -14,11 +14,17 @@ enum OnboardingStep: Int, CaseIterable, Comparable, Sendable {
     var next: OnboardingStep? { OnboardingStep(rawValue: rawValue + 1) }
     var previous: OnboardingStep? { OnboardingStep(rawValue: rawValue - 1) }
 
-    /// Wo das Onboarding beim Öffnen beginnt: beim ersten fehlenden Pflicht-Recht, sonst vorn.
-    static func start(mic: Bool, accessibility: Bool) -> OnboardingStep {
+    /// Wo das Onboarding beim Öffnen beginnt: beim ersten fehlenden Pflicht-Recht, sonst beim offenen Schritt des letzten
+    /// Laufs (`resume`), sonst vorn. Schritt 2 ist mit erteilter Freigabe erledigt.
+    static func start(mic: Bool, accessibility: Bool, resume: OnboardingStep? = nil) -> OnboardingStep {
         if !mic { return .welcome }
         if !accessibility { return .permissions }
-        return .welcome
+        return resume == .permissions ? .key : resume ?? .welcome
+    }
+
+    /// Öffnet der App-Start das Onboarding? Ein offener Schritt heißt: Tell endete, bevor das Fenster geschlossen wurde.
+    static func opensAtLaunch(shown: Bool, allGranted: Bool, hotkeyActive: Bool, openStep: OnboardingStep?) -> Bool {
+        !shown || !allGranted || !hotkeyActive || openStep != nil
     }
 }
 
@@ -109,6 +115,71 @@ enum OnboardingWarmup: Equatable, Sendable {
     }
 }
 
+/// Nach einem Ladefehler genau ein geplanter neuer Versuch: der erste nach 60 s, danach alle 5 Minuten. Ist ein Modell
+/// bereit, entfällt er sofort. `sleep` ist die Uhr (Tests setzen eine eigene ein).
+@MainActor
+final class ModelRetry {
+    static let firstDelay: Duration = .seconds(60)
+    static let laterDelay: Duration = .seconds(300)
+
+    private let sleep: @Sendable (Duration) async throws -> Void
+    private let onPlanned: (Bool) -> Void
+    private var failures = 0
+    private var planned: Task<Void, Never>? { didSet { onPlanned(planned != nil) } }
+
+    init(sleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
+         onPlanned: @escaping (Bool) -> Void = { _ in }) {
+        self.sleep = sleep
+        self.onPlanned = onPlanned
+    }
+
+    /// Ersetzt einen schon geplanten Versuch, es wartet also nie mehr als einer.
+    func failed(retry: @escaping @MainActor () async -> Void) {
+        planned?.cancel()
+        let delay = failures == 0 ? Self.firstDelay : Self.laterDelay
+        failures += 1
+        planned = Task { [weak self, sleep] in
+            do { try await sleep(delay) } catch { return }
+            guard !Task.isCancelled, let self else { return }
+            self.planned = nil   // läuft jetzt: ein neuer Fehlschlag plant den nächsten, ohne diesen abzubrechen
+            await retry()
+        }
+    }
+
+    func ready() {
+        failures = 0
+        guard let planned else { return }
+        planned.cancel()
+        self.planned = nil
+    }
+}
+
+/// Knöpfe im Fuß von Schritt 1
+struct WelcomeActions: Equatable, Sendable {
+    enum Action: Equatable, Sendable { case allowMic, start, stop, discard, skip, next, finish }
+
+    var primary: Action
+    var secondary: Action?
+    /// Darf Schritt 1 gerade eine neue Probe anbieten?
+    var offersTrial = false
+}
+
+/// Solange das Modell lädt, geht es mit „Weiter“ voran und keine Probe beginnt. Wartet eine Probe auf das Modell oder ist
+/// sie gescheitert, bleibt neben „Verwerfen“ auch „Überspringen“.
+func welcomeActions(phase: FirstSentence.Phase, ready: Bool, mic: Bool) -> WelcomeActions {
+    switch phase {
+    case .listening: return WelcomeActions(primary: .stop, secondary: .discard)
+    case .waiting, .failed: return WelcomeActions(primary: .discard, secondary: .skip)
+    case .recognizing: return WelcomeActions(primary: .discard)
+    case .idle, .silent, .unavailable, .result: break
+    }
+    if phase.hasResult { return WelcomeActions(primary: mic ? .finish : .allowMic, secondary: .discard, offersTrial: mic && ready) }
+    guard mic else { return WelcomeActions(primary: .allowMic) }
+    guard ready else { return WelcomeActions(primary: .next) }
+    return phase == .idle ? WelcomeActions(primary: .start, secondary: .skip, offersTrial: true)
+        : WelcomeActions(primary: .next, offersTrial: true)
+}
+
 /// AirPods-Schutz im Onboarding: zeigt nur an, was der gemeinsame Schutz (`Settings.avoidBluetoothMic`, Standard an,
 /// `AudioDevices.resolve`) ohnehin tut. Dieselbe Logik wie Audio-Einstellungen und `tell mic`, nichts wird fest gewählt.
 enum AirPodsGuard {
@@ -134,32 +205,34 @@ enum OnboardingKey: String, CaseIterable, Identifiable, Sendable {
     case rightOption, caret, mouse
     var id: String { rawValue }
 
-    /// Taste links neben der 1 (ISO: „^“, ANSI: „`“)
-    static let caretKeyCode = 10
+    /// Taste links neben der 1. ISO meldet 10 („^“), ANSI 50 („`“). Auf ISO ist 50 die Taste „<“ neben Shift, auf ANSI gibt
+    /// es 10 nicht: Deshalb entscheidet die Bauform der Tastatur, nie beide Codes zugleich.
+    static func caretKeyCode(ansi: Bool = Trigger.keyboardIsANSI) -> Int { ansi ? 50 : 10 }
     static let defaultMouseButton = 4
 
-    static func of(_ t: Trigger) -> OnboardingKey? {
+    static func of(_ t: Trigger, ansi: Bool = Trigger.keyboardIsANSI) -> OnboardingKey? {
+        let caret = caretKeyCode(ansi: ansi)
         switch t {
         case .modifierOnly(61): return .rightOption
-        case .key(caretKeyCode, 0): return .caret
+        case .key(caret, 0): return .caret
         case .mouse(_, 0): return .mouse
         default: return nil
         }
     }
 
-    func trigger(mouseButton: Int = OnboardingKey.defaultMouseButton) -> Trigger {
+    func trigger(mouseButton: Int = OnboardingKey.defaultMouseButton, ansi: Bool = Trigger.keyboardIsANSI) -> Trigger {
         switch self {
         case .rightOption: return .rightOption
-        case .caret: return .key(keyCode: Self.caretKeyCode, modifiers: 0)
+        case .caret: return .key(keyCode: Self.caretKeyCode(ansi: ansi), modifiers: 0)
         case .mouse: return .mouse(button: mouseButton, modifiers: 0)
         }
     }
 
     /// Großes Zeichen auf der Taste
-    func glyph(caretChar: String? = nil) -> String {
+    func glyph(caretChar: String? = nil, ansi: Bool = Trigger.keyboardIsANSI) -> String {
         switch self {
         case .rightOption: return "⌥"
-        case .caret: return caretChar ?? "^"
+        case .caret: return caretChar ?? (ansi ? "`" : "^")
         case .mouse: return ""
         }
     }
@@ -349,6 +422,7 @@ enum OnboardingCopy {
     static let grantMissing = "Gehe zurück und prüfe die Freigaben."
     static let retryLoad = "Modell neu laden"
     static let modelMissing = "Lade das Sprachmodell erneut, um zu diktieren."
+    static let modelRetrying = "Keine Verbindung? Tell versucht es gleich erneut."
     static let close = "Schließen"
     static let doneTitle = "Alles bereit"
     static let doneSubtitle = "Tell wartet leise oben in der Menüleiste auf deine Taste."
@@ -395,7 +469,7 @@ enum OnboardingCopy {
         [welcomeTitle, welcomeSubtitle, micTitle, micBefore, micHint, micAllow, micChange, permissionsTitle, permissionsSubtitle,
          accessibilityTitle, accessibilityAllow, accessibilityGranted, notListed, notListedDetail, dragBadge, diskImageWarning, recheck, revealInFinder, openSettings, granted,
          sampleSpoken, sampleLabel, trialSkip, trialContinue, trialStart, trialStop, trialAgain, trialListening, trialLocal, trialQueued, trialWorking,
-         trialOffline, notReadyTitle, grantMissing, retryLoad, modelMissing, close,
+         trialOffline, notReadyTitle, grantMissing, retryLoad, modelMissing, modelRetrying, close,
          trialResult, trialDiscard, trialRetry, trialSilent, trialNoMic, trialFailed, trialDone,
          keyTitle, keySubtitle, keyMouseWaiting, keyPressNow, cursorHint, systemDefault, tryPrompt, tryPlaceholder, restartTitle, restartDetail, doneTitle, doneSubtitle,
          finish, next, back, later, relaunch, keyHoldHint,
@@ -415,12 +489,6 @@ enum OnboardingCopy {
         let words = s.split(whereSeparator: \.isWhitespace).count
         let sentences = s.split(whereSeparator: { ".!?".contains($0) }).filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }.count
         return words > 16 || sentences > 2
-    }
-
-    /// Begriff als ganzes Wort (Groß/Klein egal, nur Buchstaben und Ziffern zählen zum Wort, „KI-Agent“ trifft also „Agent“)
-    static func containsWord(_ s: String, _ term: String) -> Bool {
-        let pattern = "(?<![\\p{L}\\p{N}])" + NSRegularExpression.escapedPattern(for: term) + "(?![\\p{L}\\p{N}])"
-        return s.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil
     }
 
     static func hasDash(_ s: String) -> Bool { s.contains("—") || s.contains("–") || s.contains(" - ") || s.contains("--") }

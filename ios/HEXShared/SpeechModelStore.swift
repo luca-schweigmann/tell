@@ -41,10 +41,6 @@ nonisolated enum SpeechModelStore {
         try? Data().write(to: directory.appendingPathComponent(completeMarker), options: [.atomic])
     }
 
-    static func clearComplete(_ directory: URL) {
-        try? FileManager.default.removeItem(at: directory.appendingPathComponent(completeMarker))
-    }
-
     /// Marks `url` as excluded from iCloud/iTunes backup so large local models stay cleanly out of backups.
     static func excludeFromBackup(_ url: URL) {
         var mutable = url

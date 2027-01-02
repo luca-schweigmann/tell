@@ -19,8 +19,8 @@ Nur ein Standard-Meeting mit passender ID und zulässigem Profil ist sichtbar. E
 | GET /v1/meetings/{id}/transcript | get_transcript | `{id,segments:[{segment_id,ts_sec,end_sec,speaker,text}]}` |
 | GET /v1/meetings/search?q=… | search_meetings | `{count,hits:[{meeting_id,field,ts_sec,quote}]}` |
 | POST /v1/meetings/{id}/markers | add_meeting_marker | `{ok:true}` |
-| PATCH /v1/meetings/{id} | update_meeting | `{ok:true,id}` auf macOS |
-| POST /v1/meetings/import | import_meeting | `{ok:true,id}` auf macOS |
+| PATCH /v1/meetings/{id} | update_meeting | `{ok:true,id}`, nur über HTTP mit Token |
+| POST /v1/meetings/import | import_meeting | `{ok:true,id}`, nur über HTTP mit Token |
 
 Der Kopf enthält `id`, `title`, `source` (`capture` oder `import`), `privacy` (`standard`), `started` (Unix-Sekunden), `duration_sec`, `finished`, `phase` und `ready_at_ms`. Alte Journale ohne Phase melden `null`. Nur `ready` hat einen Fertigzeitpunkt. Positionen zählen ab Aufnahmestart. Vorhandene `segment_id` bleiben unverändert. Fehlt eine ID, verwenden Swift beim Import und Rust beim Lesen die Position ab eins mit mindestens drei Stellen (`s001`, `s002`, …). Die Suche benötigt mindestens ein Wort und liefert höchstens 50 Treffer. Alle Wörter müssen im selben Feld vorkommen.
 
@@ -33,7 +33,7 @@ HTTP nutzt 400 für fehlerhafte Eingaben, 401 für ungültige oder fehlende Toke
 Jeder Aufruf erfordert ein gültiges Bearer-Token. `GET /v1/health` ergänzt `ok` um die Serverversion `version` und die sortierte Liste `scopes`. Das Token kann die lokale Auswahl nur einschränken. Der Hauptschalter und der jeweilige Bereich müssen offen sein. Bei Einzelauswahl gilt zusätzlich die Freigabe des Eintrags. Explizite Ausschlüsse, Geräteschutz, Inkognito und unlesbare Freigabedateien sperren den Zugriff. Die Meeting-Profile `privat` und `genai` sind zulässig. Die App zeigt `point` und `kunde` als lokal an. Offene Schutz- oder Löschaufträge sperren die betroffenen IDs.
 
 - `read:meetings` erlaubt Status, Meeting-Leseoperationen und die drei Ressourcenformen oben. `write:markers` erlaubt das Einfügen eines wichtigen Moments im verschlüsselten Journal. Nur Highlights erscheinen als Marker. Die laufende Mac-App meldet die Verarbeitung über eine Dateisperre. Die Phase während der Verarbeitung ist `transcribing`.
-- `write:meetings` erlaubt Änderungen an Meeting-Metadaten, Agent-Notizen und den Import auf macOS. Es erteilt keine Leserechte.
+- `write:meetings` erlaubt Änderungen an Meeting-Metadaten, Agent-Notizen und den Import. Es erteilt keine Leserechte.
 - `read:dictations` erlaubt `GET /v1/dictations?q=…&limit=…` mit der Antwort von `tell_search_dictations`. Beide Parameter sind optional. Das Limit ist 1 bis 50, standardmäßig 10. App-Shots bleiben ausgenommen.
 - `read:vocabulary` erlaubt `GET /v1/vocabulary` mit `terms` und `aliases` sowie `GET /v1/snippets` mit `count`, `withheld` und `snippets`.
 - `read:clips` erlaubt `GET /v1/clips` und `GET /v1/clips/{id}` mit den strukturierten Ergebnissen von `tell_list_clips` und `tell_get_clip`. Das Profilsiegel bleibt Pflicht.
@@ -43,7 +43,7 @@ Der zustandslose [Streamable-HTTP-Transport](https://modelcontextprotocol.io/spe
 
 Der Listener erwartet HTTP/1.1 mit genau seiner numerischen Adresse samt Port als Host. Ein Origin muss dem eigenen Origin entsprechen. Keine CORS-Freigabe. Maximal 8 KiB Header und 64 KiB Body, eine Anfrage je Verbindung, höchstens 16 gleichzeitige Verbindungen mit jeweils zehn Sekunden Zeit. Doppelte Header und Transfer-Encoding sind unzulässig. Der Server lehnt Anfragen mit `Expect` ab (HTTP 400). Fehler bei der Autorisierung haben keinen Body.
 
-## Agent-Writeback auf macOS
+## Agent-Writeback
 
 Die optionalen Filter `folder` und `tag` gelten gemeinsam für `list_meetings` und die REST-Liste. Der Vergleich ignoriert Groß- und Kleinschreibung. Der Kopf enthält `folders` und `tags`. Tell bereinigt Leerzeichen und behält bei Wiederholungen die erste Schreibweise. Das Detail enthält bei Kalenderbezug `calendar_event_title`, `calendar_event_id` und bei Serien `recurring_series_id`. Ein Teilnehmer hat `name` sowie optional `email`, `company` und `role`.
 
@@ -56,7 +56,19 @@ Jeder Eintrag in `agent_notes` enthält `agent_id` und `markdown`. Optional sind
 
 Ein Meeting erlaubt bis zu 32 Ordner, 32 Tags, 100 Teilnehmer und 32 Agent-Notizen. Für die gespeicherten JSON-Objekte der Notizen gelten 16 KiB pro Eintrag und 128 KiB insgesamt, einschließlich Metadaten. Tell prüft die Grenzen auch nach mehreren Änderungen. Bei Überschreitung lehnt Tell die ganze Änderung ab (REST 400). Das HTTP-Limit von 64 KiB je Anfrage gilt zusätzlich.
 
-Die Rust-Adapter lesen die zusätzlichen Felder und Filter. Die neuen Schreiboperationen gelten für macOS über HTTP.
+### Windows und Linux
+
+Die Rust-Adapter bieten beide Schreiboperationen über HTTP (`/v1` und `/mcp`) mit denselben Feldern, Grenzen und Besitzregeln. Über stdio gibt es kein Token und deshalb keine dieser Operationen. Abweichungen:
+
+* Statt des ganzen Meeting-Bereichs gilt für den Import der eigene Schalter „Meetings von Agents importieren lassen“ (`meetingImport` in `mcp-access.json`, standardmäßig aus). Ausgeschaltet antwortet Tell mit 404. Nur der Mensch schaltet ihn ein. Fenster und Server lesen die Datei gleich: Ein fehlendes Feld wie `sharedMeetings` gibt nichts frei und lässt den Import unberührt. Hat ein bekanntes Feld den falschen Typ, ist nichts freigegeben und der Import aus.
+* Ein Import ist zunächst nicht freigegeben. Lesen und `update_meeting` gelingen erst nach „Für KI-Agents freigeben“ an diesem Meeting. Notizen und Metadaten lassen sich schon beim Import mitgeben.
+* `POST /v1/meetings/{id}/notes` und `tell_add_note` legen eine einzelne Notiz ohne Belege an. Geschützte Wörter, Größen und Besitz prüfen sie wie `update_meeting`.
+* Überschreiten vorhandene Agent-Notizen eines Meetings schon 128 KiB, weil eine ältere Fassung sie zuließ, nimmt Tell Kürzungen und Wiederholungen an, aber kein Wachstum.
+* Weder Import noch Änderung erzeugen ein Webhook-Ereignis, auch kein `meeting.created`.
+* Eine REST-Ablehnung enthält eine kurze Meldung als JSON. Sie ist für fehlende, gesperrte und nicht freigegebene Meetings dieselbe. Je Anfrage gelten 128 KiB statt 64 KiB.
+* Bei gesetzter Agent-Sperre gilt 503 vor jeder anderen Prüfung.
+* Agent-Notizen, Ordner, Tags und Teilnehmer bleiben auf dem Gerät. Titel und Transkript eines Imports gehen wie bei jedem Standard-Meeting in den Geräte-Sync.
+* Löscht der Mensch einen Import, legt ein erneuter Aufruf mit derselben `external_source_id` ihn wieder an.
 
 ## Verarbeitung und lokale Hinweise
 

@@ -1,5 +1,5 @@
 //! Tell Relay v1 and TSB1 (contract/tsb1.md). The relay sees only sealed bundles.
-use crate::meetings::{Meeting, MeetingPrivacy, MeetingSegment, MeetingStore, Speaker};
+use crate::meetings::{pauses, Meeting, MeetingMarker, MeetingPrivacy, MeetingSegment, MeetingStore, Speaker};
 use aes_gcm::{
     aead::{Aead, Payload},
     Aes256Gcm, KeyInit, Nonce,
@@ -17,6 +17,7 @@ use std::{
 use tell_core::{
     fsutil::{uuid_v4, write_atomic},
     glossary::heard_key,
+    meeting::PauseMark,
     snippets::{Snippet, SnippetFile},
 };
 use tell_core::sync::diff3;
@@ -389,6 +390,29 @@ impl SyncRecord {
                 if !crate::meetings::valid_id(&m.id)
                     || m.id != self.key.id
                     || Some(m.profile.as_str()) != self.profile.as_deref()
+                    || m.segments.iter().any(|s| s.index == usize::MAX || s.start < 0. || s.end < s.start)
+                {
+                    return Err(SyncError::Record);
+                }
+                // Validate before the apply journal commits the whole batch.
+                if let Some(meta) = &m.meta {
+                    let meta: serde_json::Map<String, Value> = serde_json::from_str(meta)?;
+                    if meta.get("endedAt").and_then(Value::as_f64).is_some_and(|end| !(end - m.started).is_finite()) {
+                        return Err(SyncError::Record);
+                    }
+                    if let Some(markers) = meta.get("markers") {
+                        let markers = markers.as_array().ok_or(SyncError::Record)?;
+                        if markers.iter().any(|marker| marker["t"].as_f64().is_none_or(|t| t < 0.)) {
+                            return Err(SyncError::Record);
+                        }
+                    }
+                }
+            }
+            Kind::MeetingNote if supported(&self.key) => {
+                let note: WireNote = serde_json::from_slice(bytes)?;
+                if note.id != self.key.id
+                    || note_meeting(&self.key) != Some(note.meeting_id.as_str())
+                    || self.profile.as_deref() != Some(note.profile.as_str())
                 {
                     return Err(SyncError::Record);
                 }
@@ -492,7 +516,7 @@ impl WireMeeting {
                 for marker in &m.markers {
                     if !markers.iter().any(|v| v["t"].as_f64() == Some(marker.ts_sec)
                         && v["detail"].as_str() == Some(marker.text.as_str())) {
-                        markers.push(json!({"kind":"highlight","t":marker.ts_sec,"detail":marker.text}));
+                        markers.push(wire_marker(marker));
                     }
                 }
                 return if markers.len() == original { Ok(m.sync_meta.clone()) } else { Ok(Some(meta.to_string())) };
@@ -506,7 +530,7 @@ impl WireMeeting {
         let markers: Vec<_> = m
             .markers
             .iter()
-            .map(|k| json!({"kind":"highlight","t":k.ts_sec,"detail":k.text}))
+            .map(wire_marker)
             .collect();
         let details: Vec<_> = m.segments.iter().enumerate().map(|(i,s)| {
             let mic = s.speaker == Speaker::Du;
@@ -516,7 +540,8 @@ impl WireMeeting {
                 "confidence":1.0,"flags":[]})
         }).collect();
         Ok(Some(serde_json::to_string(
-            &json!({"schemaVersion":1,"endedAt":m.started+m.duration_sec,"consent":consent,
+            // Auf dem Draht steht das Ende als Uhrzeit, also mit den Pausen.
+            &json!({"schemaVersion":1,"endedAt":m.started+m.end_sec(),"consent":consent,
             "owner":{"name":"Du"},"attendees":[{"name":"Du"}],"markers":markers,"segments":details,"notes":[]}),
         )?))
     }
@@ -566,25 +591,36 @@ impl WireMeeting {
             .as_ref()
             .and_then(|s| serde_json::from_str::<Value>(s).ok())
         {
+            let incoming: Vec<_> = meta
+                .get("markers")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|v| {
+                    let (ts_sec, text) = (v.get("t")?.as_f64()?, v.get("detail")?.as_str()?);
+                    let kind = v.get("kind").and_then(Value::as_str).and_then(|k| PauseMark::from_wire(k, text));
+                    Some(MeetingMarker { kind, ..MeetingMarker::new(ts_sec, text) })
+                })
+                .collect();
             if let Some(end) = meta.get("endedAt").and_then(Value::as_f64) {
                 m.duration_sec = m.duration_sec.max(end - m.started);
             }
-            if let Some(markers) = meta.get("markers").and_then(Value::as_array) {
-                let incoming = markers
-                    .iter()
-                    .filter_map(|v| {
-                        Some(crate::meetings::MeetingMarker {
-                            ts_sec: v.get("t")?.as_f64()?,
-                            text: v.get("detail")?.as_str()?.into(),
-                        })
-                    });
-                for marker in incoming {
-                    if !m.markers.contains(&marker) { m.markers.push(marker); }
-                }
+            // Die Uhrzeit am Ende enthält die Pausen, die Dauer nicht.
+            let last_mark = incoming.iter().filter(|k| k.kind.is_some()).map(|k| k.ts_sec).fold(0., f64::max);
+            let (end, pauses) = (m.duration_sec.max(last_mark), pauses(&incoming));
+            m.duration_sec = pauses.recorded(end);
+            // In einer Pause gestoppt: Das folgt aus der Dauer nicht, also mitnehmen.
+            m.stopped_sec = Some(end).filter(|end| *end > pauses.on_axis(m.duration_sec) + 1e-3);
+            for marker in incoming {
+                if !m.markers.iter().any(|k| k.ts_sec == marker.ts_sec && k.text == marker.text) { m.markers.push(marker); }
             }
         }
         Ok(m)
     }
+}
+
+fn wire_marker(m: &MeetingMarker) -> Value {
+    json!({"kind": m.kind.map_or(json!("highlight"), |k| json!(k)), "t": m.ts_sec, "detail": m.text})
 }
 
 /// Notizen eines Meetings als ein Textdokument (`SyncMeetingNote` auf dem Mac). Jede Notizzeile ist ein Absatz, damit
@@ -993,6 +1029,8 @@ struct Replica {
     device: String,
     counter: u64,
     cursor: String,
+    #[serde(default)]
+    quarantine: BTreeSet<String>,
     records: Vec<SyncRecord>,
     baseline: Vec<Entry>,
     pending: Vec<Pending>,
@@ -1212,6 +1250,15 @@ fn finish_apply(home: &Path, replica: &mut Replica, state: &Path) -> Result<()> 
 pub struct SyncReport {
     pub uploaded: usize,
     pub downloaded: usize,
+    pub quarantined: usize,
+}
+
+fn replica_path(home: &Path, key: &SyncKey) -> std::path::PathBuf {
+    home.join("data/sync").join(key.vault_id()).join("replica.json")
+}
+
+pub(crate) fn has_quarantine(home: &Path, key: &SyncKey) -> Result<bool> {
+    Ok(!read_json::<Replica>(&replica_path(home, key))?.quarantine.is_empty())
 }
 
 /// One blocking sync round. Call from a worker with serialized access to the local stores.
@@ -1220,10 +1267,7 @@ pub struct SyncReport {
 pub fn sync_once<H: RelayHttp>(home: &Path, relay: &RelayClient<H>) -> Result<SyncReport> {
     static SYNC_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _lock = SYNC_LOCK.lock().map_err(|_| SyncError::LocalChange)?;
-    let state = home
-        .join("data/sync")
-        .join(relay.key.vault_id())
-        .join("replica.json");
+    let state = replica_path(home, &relay.key);
     let mut replica: Replica = read_json(&state)?;
     if replica.device.is_empty() {
         replica.device = uuid_v4();
@@ -1340,24 +1384,50 @@ pub fn sync_once<H: RelayHttp>(home: &Path, relay: &RelayClient<H>) -> Result<Sy
         replica.save(&state)?;
         report.uploaded += 1;
     }
-    loop {
-        let page = relay.list(&replica.cursor)?;
-        for item in page.items {
-            let bundle = relay.download(&item.name)?;
-            for r in bundle.records {
-                replica.counter = replica.counter.max(r.version.counter);
-                // Keep unsupported kinds on Mac/iOS; do not interpret, delete or re-upload them.
-                if supported(&r.key) && !blocked_key(&r.key, &blocked) {
-                    replica.merge(r)?;
-                }
+    // Commit only retry names, together with the cursor and apply journal. A
+    // newly rejected blob is not fetched again until the next round.
+    let mut next = replica.cursor.clone();
+    let mut retry = std::mem::take(&mut replica.quarantine);
+    let mut pull = |name: String, retrying: bool| -> Result<()> {
+        let bundle = match relay.download(&name) {
+            Ok(bundle) => bundle,
+            Err(SyncError::Http(404 | 410)) => return Ok(()),
+            Err(SyncError::Envelope | SyncError::Record | SyncError::Json(_) | SyncError::TooLarge | SyncError::Http(413)) => {
+                replica.quarantine.insert(name);
+                return Ok(());
             }
-            report.downloaded += 1;
+            Err(SyncError::Http(408 | 429 | 500..=599) | SyncError::Io(_)) if retrying => {
+                replica.quarantine.insert(name);
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        for r in bundle.records {
+            replica.counter = replica.counter.max(r.version.counter);
+            // Keep unsupported kinds on Mac/iOS; do not interpret, delete or re-upload them.
+            if supported(&r.key) && !blocked_key(&r.key, &blocked) {
+                replica.merge(r)?;
+            }
         }
-        replica.cursor = page.next;
+        report.downloaded += 1;
+        Ok(())
+    };
+    loop {
+        let page = relay.list(&next)?;
+        for item in page.items {
+            retry.remove(&item.name);
+            pull(item.name, false)?;
+        }
+        next = page.next;
         if !page.more {
             break;
         }
     }
+    for name in retry {
+        pull(name, true)?;
+    }
+    report.quarantined = replica.quarantine.len();
+    replica.cursor = next;
     replica.applying = Some(local.into_values().collect());
     replica.save(&state)?;
     finish_apply(home, &mut replica, &state)?;
@@ -1507,6 +1577,68 @@ mod tests {
             bad[33] ^= 1;
             assert!(SyncEnvelope::open_payload(&bad, &key).is_err());
         }
+    }
+    /// `contract/sync-merge-vectors.json`, dieselbe Datei wie in Swift (`SyncMergeContractTests`) und Android. Jeder Eintrag
+    /// kommt wie im Betrieb durch `SyncEnvelope::open`. Dokumente führt der Desktop nicht (`supported`).
+    #[test]
+    fn shared_merge_contract() {
+        fn wire(record: &Value) -> Value {
+            let mut r = record.clone();
+            match r["payload"].take() {
+                Value::Null => drop(r.as_object_mut().unwrap().remove("payload")),
+                Value::String(s) => r["payload"] = STANDARD.encode(s).into(),
+                object => r["payload"] = STANDARD.encode(object.to_string()).into(),
+            }
+            r
+        }
+        // Nutzlast als Wert vergleichen, nicht als Bytes; eine leere Vorgängerliste ist dasselbe wie keine
+        fn readable(r: &SyncRecord) -> Value {
+            let mut v = serde_json::to_value(r).unwrap();
+            if let Some(bytes) = &r.payload {
+                v["payload"] = serde_json::from_slice(bytes)
+                    .unwrap_or_else(|_| String::from_utf8(bytes.clone()).unwrap().into());
+            }
+            if v["ancestry"].as_array().is_some_and(Vec::is_empty) {
+                v.as_object_mut().unwrap().remove("ancestry");
+            }
+            // 40 und 40.0 sind derselbe Zeitpunkt
+            if let Some(at) = v["at"].as_f64() {
+                v["at"] = at.into();
+            }
+            v
+        }
+        let v: Value =
+            serde_json::from_str(include_str!("../../../contract/sync-merge-vectors.json")).unwrap();
+        assert_eq!(v["format"], "tell-sync-merge-vectors");
+        assert_eq!(v["version"], 1);
+        let key = SyncKey::from_root([7; 16]);
+        let open = |record: &Value| {
+            let bundle = json!({"id": "b", "device": "peer", "records": [wire(record)]});
+            let blob = SyncEnvelope::seal_payload(bundle.to_string().as_bytes(), &key).unwrap();
+            SyncEnvelope::open(&blob, &key).map(|mut b| b.records.remove(0))
+        };
+        let mut checked = 0;
+        for case in v["cases"].as_array().unwrap() {
+            if case["records"][0]["key"]["kind"] == "document" {
+                continue;
+            }
+            let expected = match &case["expected"] {
+                Value::Null => vec![],
+                r => vec![readable(&open(r).unwrap())],
+            };
+            for order in case["orders"].as_array().unwrap() {
+                let mut replica = Replica::default();
+                for i in order.as_array().unwrap() {
+                    if let Ok(r) = open(&case["records"][i.as_u64().unwrap() as usize]) {
+                        replica.merge(r).unwrap();
+                    }
+                }
+                let got: Vec<_> = replica.records.iter().map(readable).collect();
+                assert_eq!(got, expected, "{} {order}", case["name"]);
+                checked += 1;
+            }
+        }
+        assert!(checked > 0);
     }
     /// Windows reads neither vault. Keys and envelope must match, and nothing from them may pass as main-vault data.
     #[test]
@@ -1893,16 +2025,55 @@ mod tests {
         assert_eq!(sync_once(a.path(), &relay).unwrap(), SyncReport::default());
     }
 
+    /// Mac und Windows legen dieselben Marken auf die Uhrzeit-Achse: Die Dauer ohne Pause überlebt den Weg in beide Richtungen.
+    #[test]
+    fn pauses_survive_sync_and_stay_out_of_the_duration() {
+        let mut m = Meeting::new(MeetingPrivacy::Standard, 100.);
+        m.finished = true;
+        m.duration_sec = 30.;
+        m.segments.push(MeetingSegment::new(75., 90., Speaker::Du, "danach".into()));
+        for (ts, mark) in [(10., PauseMark::Paused), (70., PauseMark::Resumed)] {
+            m.markers.push(MeetingMarker { kind: Some(mark), ..MeetingMarker::new(ts, mark.label()) });
+        }
+        let wire = WireMeeting::from_local(&m).unwrap();
+        let meta: Value = serde_json::from_str(wire.meta.as_deref().unwrap()).unwrap();
+        assert_eq!(meta["endedAt"], 190., "Uhrzeit am Ende, mit der Pause");
+        assert_eq!(meta["markers"][0], json!({"kind": "trackStopped", "t": 10., "detail": "Pausiert"}));
+        assert_eq!(meta["markers"][1], json!({"kind": "trackStarted", "t": 70., "detail": "Fortgesetzt"}));
+        for existing in [None, Some(m.clone())] {
+            let back = wire.clone().into_local_merging(existing).unwrap();
+            assert_eq!((back.duration_sec, &back.markers), (30., &m.markers));
+        }
+    }
+
+    /// Nach 10 s pausiert, bei 60 s notiert, bei 90 s gestoppt. Ein fremdes Gerät sieht dasselbe Ende und gibt es so zurück.
+    #[test]
+    fn a_stop_in_a_pause_keeps_its_end_on_every_device() {
+        let mut m = Meeting::new(MeetingPrivacy::Standard, 100.);
+        (m.finished, m.duration_sec, m.stopped_sec) = (true, 10., Some(90.));
+        m.markers.push(MeetingMarker { kind: Some(PauseMark::Paused), ..MeetingMarker::new(10., "Pausiert") });
+        m.notes.push(crate::meetings::NoteLine { id: "n".into(), text: "Angebot bis Freitag".into(), anchor_sec: 60. });
+        for existing in [None, Some(m.clone())] {
+            let wire = WireMeeting::from_local(&m).unwrap();
+            let meta: Value = serde_json::from_str(wire.meta.as_deref().unwrap()).unwrap();
+            assert_eq!(meta["endedAt"], 190.);
+            let mut back = wire.into_local_merging(existing).unwrap();
+            assert_eq!((back.duration_sec, back.end_sec(), &back.markers), (10., 90., &m.markers));
+            back.markers.push(MeetingMarker::new(70., "nachgetragen"));
+            let again = WireMeeting::from_local(&back).unwrap().into_local().unwrap();
+            assert_eq!((again.duration_sec, again.end_sec()), (10., 90.), "zweiter Weg");
+        }
+    }
+
     #[test]
     fn sync_unions_concurrent_markers_without_duplicates() {
-        use crate::meetings::MeetingMarker;
         let mut m = Meeting::new(MeetingPrivacy::Standard, 2.);
         m.finished = true;
         m.duration_sec = 10.;
-        m.markers.push(MeetingMarker { ts_sec: 1., text: "shared".into() });
+        m.markers.push(MeetingMarker::new(1., "shared"));
         let mut remote = m.clone();
-        m.markers.push(MeetingMarker { ts_sec: 3., text: "local".into() });
-        remote.markers.push(MeetingMarker { ts_sec: 2., text: "remote".into() });
+        m.markers.push(MeetingMarker::new(3., "local"));
+        remote.markers.push(MeetingMarker::new(2., "remote"));
         for _ in 0..2 {
             m = WireMeeting::from_local(&remote).unwrap().into_local_merging(Some(m)).unwrap();
             assert_eq!(m.markers.iter().map(|s| s.text.as_str()).collect::<Vec<_>>(), ["shared", "local", "remote"]);
@@ -1924,10 +2095,7 @@ mod tests {
         standard.title = "Share me".into();
         standard.finished = true;
         standard.duration_sec = 5.;
-        standard.markers.push(crate::meetings::MeetingMarker {
-            ts_sec: 1.,
-            text: "Entscheidung".into(),
-        });
+        standard.markers.push(MeetingMarker::new(1., "Entscheidung"));
         standard
             .segments
             .push(MeetingSegment::new(0., 2., Speaker::Du, "Hallo".into()));

@@ -68,13 +68,6 @@ async function main() {
     assert.equal(state.apiEnabled, true);
     assert.equal(state.webhooksEnabled, false);
     assert.deepEqual(state.sharedMeetings, ["shared"]);
-    const settings = page.getByRole("button", { name: /Für Entwickler/ });
-    await settings.click();
-    await page.getByText("Mit tell mcp verbinden.", { exact: true }).waitFor();
-    const config = JSON.parse(await page.locator(".agent-card pre").first().textContent());
-    assert.deepEqual(config.mcpServers.tell, { command: fs.realpathSync(tell), args: ["mcp"] });
-    assert(!(await page.locator(".agent-card").innerText()).includes("locked"));
-
     const toggle = page.getByRole("switch", { name: "Diktate für Agents freigeben" });
     for (const enabled of [true, false]) {
       const updated = page.waitForResponse(r => r.url().endsWith("/api/mcp/access")
@@ -83,9 +76,18 @@ async function main() {
       await updated;
       assert.equal(JSON.parse(fs.readFileSync(access)).dictations, enabled);
       await page.reload();
-      await settings.click();
+      await page.locator('.grant [role=switch]:enabled').first().waitFor();
       assert.equal(await toggle.getAttribute("aria-checked"), String(enabled));
     }
+    const settings = page.getByRole("button", { name: /Für Entwickler/ });
+    await page.getByRole("tab", { name: "Erweitert" }).click();
+    await settings.click();
+    await page.getByText("Mit tell mcp verbinden.", { exact: true }).waitFor();
+    await page.waitForFunction(() => JSON.parse(document.querySelector(".agent-card pre").textContent).mcpServers.tell.command !== "tell");
+    const config = JSON.parse(await page.locator(".agent-card pre").first().textContent());
+    assert.deepEqual(config.mcpServers.tell, { command: fs.realpathSync(tell), args: ["mcp"] });
+    assert(!(await page.locator(".agent-card").innerText()).includes("locked"));
+
     console.log("PASS HTTP, MCP, locked meeting and desktop permission changes");
   } finally {
     server.kill();

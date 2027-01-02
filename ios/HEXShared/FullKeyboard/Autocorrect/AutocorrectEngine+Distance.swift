@@ -42,7 +42,8 @@ extension AutocorrectEngine {
         _ decoder: TypingDecoder, taps: [CGPoint], typed token: String, previous: String?, valid: Bool, keys: TypingDecoder.Keys
     ) -> TypingDecoder.Decision? {
         let lower = token.lowercased()
-        var decision = decoder.decide(taps: taps, typed: lower, previous: previous, literalIsValid: valid, keys: keys)
+        var decision = decoder.decide(taps: taps, typed: lower, previous: previous, literalIsValid: valid,
+                                      keys: keys, personalBoost: frequencyBoost)
         guard let replacement = decision?.replacement, isOwnCapitals(replacement, typed: token),
               let readings = decision?.readings else { return decision }
         decision?.replacement = readings.lazy.map(\.text).first {
@@ -115,6 +116,12 @@ extension AutocorrectEngine {
         if source == target { return 0 }
         let s = Array(source)
         let t = Array(target)
+        // German: ä, ö and ü typed as ae, oe and ue ("koennen" -> "können"), as cheap as a
+        // missing accent, a little more for each further one, so a guess one letter off
+        // ("kennen") never outranks it.
+        if language == .german, let spelled = Self.umlautsAsDigraphs(target), spelled == source {
+            return 0.15 + 0.05 * Double(target.filter { "äöü".contains($0) }.count - 1)
+        }
         let ds = s.count - t.count
         guard abs(ds) <= 1 else { return nil }
 

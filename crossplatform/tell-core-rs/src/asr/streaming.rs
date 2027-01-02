@@ -7,7 +7,7 @@
 //! Threads wie Kerne): Zustellen und Nachholen warten darauf, die Vorab-Erkennung greift nur zu, wenn niemand wartet.
 //! `Watchdog` bricht ein hängendes Stück ab, damit es kein späteres Diktat blockiert; die Aufnahme bleibt dabei gesichert.
 
-use super::{has_speech, transcribe_long, AsrEngine, AsrError};
+use super::{has_speech, transcribe_long, with_pause_rerun, AsrEngine, AsrError, LanguageSelection};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender, TryRecvError};
@@ -62,6 +62,9 @@ impl<'a> Gated<'a> {
 impl AsrEngine for Gated<'_> {
     fn name(&self) -> String {
         self.inner.name()
+    }
+    fn languages(&self) -> LanguageSelection {
+        self.inner.languages()
     }
     fn transcribe(&self, samples: &[f32], rate: u32) -> Result<String, AsrError> {
         let _turn = self.gate.hold();
@@ -520,7 +523,6 @@ impl Early {
         let mut open: Vec<f32> = Vec::new();
         let mut activity = SpeechActivity::new(rate);
         let mut pause = PauseTracker::new(rate);
-        let mut stopped = false;
         let mut speculation: Option<Speculation> = None;
         let mut last_spec_at: Option<usize> = None;
         let mut received = 0usize;
@@ -534,7 +536,7 @@ impl Early {
         let mut immediate = false;
         let mut bulk_drain = false;
         let is_finishing = || finishing.is_some_and(|f| f.load(Ordering::SeqCst));
-        loop {
+        while !done.incomplete_tail {
             if !disconnected && !immediate && pending_blocks.is_empty() {
                 match blocks.recv() {
                     Ok(block) => pending_blocks.push_back(block),
@@ -553,15 +555,6 @@ impl Early {
                     }
                 }
             }
-            if stopped || done.incomplete_tail {
-                pending_blocks.clear();
-                if disconnected {
-                    break;
-                }
-                immediate = false;
-                continue;
-            }
-            // (pending_blocks wird erst nach der Integration geleert; ein Disconnected darf noch gepufferte Blöcke nicht abschneiden.)
             let engine_now = engine();
             if received == 0 && !pending_blocks.is_empty() {
                 if let Some(engine) = &engine_now {
@@ -570,9 +563,14 @@ impl Early {
             }
             let max_now = engine_now.as_ref().and_then(|e| e.stream_segment_seconds());
             while let Some(block) = pending_blocks.pop_front() {
+                // Bei Rückstau vor dem Vergrößern abbrechen. Die vollständige WAV bleibt auf Platte.
+                if block.len() > cap_samples - open.len() {
+                    done.incomplete_tail = true;
+                    break;
+                }
                 received += block.len();
                 let old_len = open.len();
-                open.extend(crate::wav::to_f32(&block));
+                open.extend(block.into_iter().map(crate::wav::normalized));
                 activity.push(&open[old_len..]);
                 pause.push(&open[old_len..]);
                 if let Some(th) = silent_rest {
@@ -603,9 +601,6 @@ impl Early {
                         }
                     }
                 }
-                if open.len() > cap_samples {
-                    break;
-                }
                 // Vor einer Inferenz nicht unnötig weiter Blöcke einsammeln; nach der Inferenz wird der Rest in einem
                 // Zug übernommen (bulk_drain), damit kein veralteter Pausenstau blockweise abgearbeitet wird.
                 if !bulk_drain && engine_now.is_some() {
@@ -621,21 +616,8 @@ impl Early {
                 }
             }
             bulk_drain = false;
-            // RAM-Grenze unabhängig von der Engine: bei Rückstau optionale Vorab-Erkennung aufgeben, WAV bleibt auf Platte.
-            if open.len() > cap_samples {
-                open.clear();
-                activity.clear();
-                pause.clear();
-                pause_hits.clear();
-                speculation = None;
-                silent_rest = None;
-                done.incomplete_tail = true;
-                stopped = true;
-                if disconnected {
-                    break;
-                }
-                immediate = false;
-                continue;
+            if done.incomplete_tail {
+                break;
             }
             let Some(engine) = engine_now else {
                 immediate = false;
@@ -649,13 +631,7 @@ impl Early {
             if let Some(max) = max_segment {
                 let max = ((max * rate as f32) as usize).max(rate as usize);
                 if open.len() > max {
-                    let turn = match gate {
-                        Some(g) => match g.try_hold() {
-                            Some(t) => Some(t),
-                            None => None,
-                        },
-                        None => None,
-                    };
+                    let turn = gate.and_then(DecodeGate::try_hold);
                     if gate.is_none() || turn.is_some() {
                         let first = FirstPiece { engine: &*engine, got: Mutex::new(None) };
                         let result = transcribe_long(&first, &open[..=max], rate);
@@ -665,7 +641,7 @@ impl Early {
                             (Ok(text), Some((len, got_text))) => {
                                 let text = if !got_text.trim().is_empty() { got_text } else { text };
                                 if text.trim().is_empty() && has_speech(&open[..len], rate) {
-                                    (stopped, done.incomplete_tail) = (true, true);
+                                    done.incomplete_tail = true;
                                 } else {
                                     done.samples += len;
                                     done.texts.push(text);
@@ -680,19 +656,16 @@ impl Early {
                                     silent_rest = None;
                                 }
                             }
-                            (Err(AsrError::Hung(_)), _) => (done.hung, stopped, done.incomplete_tail) = (true, true, true),
-                            _ => (stopped, done.incomplete_tail) = (true, true),
+                            (Err(AsrError::Hung(_)), _) => (done.hung, done.incomplete_tail) = (true, true),
+                            _ => done.incomplete_tail = true,
                         }
                     }
                 }
             }
-            if !worked && !stopped && max_segment.is_some() {
+            if !worked && max_segment.is_some() {
                 let cut_opt = pause_hits.front().copied().or_else(|| pause.cut(open.len()));
                 if let Some(cut) = cut_opt.filter(|&c| c < open.len()) {
-                    let turn = match gate {
-                        Some(g) => g.try_hold(),
-                        None => None,
-                    };
+                    let turn = gate.and_then(DecodeGate::try_hold);
                     if gate.is_none() || turn.is_some() {
                         let result = engine.transcribe(&open[..cut], rate);
                         drop(turn);
@@ -701,7 +674,7 @@ impl Early {
                             Ok(text) => {
                                 if text.trim().is_empty() && has_speech(&open[..cut], rate) {
                                     // Nicht still wegwerfen: Vollerkennung nach dem Loslassen erkennt mit Kontext nach.
-                                    (stopped, done.incomplete_tail) = (true, true);
+                                    done.incomplete_tail = true;
                                 } else {
                                     pause_hits.pop_front();
                                     let th = activity.threshold();
@@ -718,8 +691,8 @@ impl Early {
                                     silent_rest = if !open.is_empty() && silence_below(&open, rate, th) { Some(th) } else { None };
                                 }
                             }
-                            Err(AsrError::Hung(_)) => (done.hung, stopped, done.incomplete_tail) = (true, true, true),
-                            Err(_) => (stopped, done.incomplete_tail) = (true, true),
+                            Err(AsrError::Hung(_)) => (done.hung, done.incomplete_tail) = (true, true),
+                            Err(_) => done.incomplete_tail = true,
                         }
                     }
                 }
@@ -727,17 +700,13 @@ impl Early {
             // Spekulative Pause: nur bei freiem Tor, nur ein gültiger Treffer, damit in Denkpausen nicht immer wieder
             // derselbe Satz gerechnet wird.
             if !worked
-                && !stopped
                 && !is_finishing()
                 && speculation.is_none()
                 && open.len() <= spec_max
                 && last_spec_at.map_or(true, |at| received.saturating_sub(at) >= spec_interval)
                 && activity.speculate()
             {
-                let turn = match gate {
-                    Some(g) => g.try_hold(),
-                    None => None,
-                };
+                let turn = gate.and_then(DecodeGate::try_hold);
                 if gate.is_none() || turn.is_some() {
                     let threshold = activity.threshold();
                     let result = engine.transcribe(&open, rate);
@@ -755,7 +724,7 @@ impl Early {
                                 });
                             }
                         }
-                        Err(AsrError::Hung(_)) => (done.hung, stopped, done.incomplete_tail) = (true, true, true),
+                        Err(AsrError::Hung(_)) => (done.hung, done.incomplete_tail) = (true, true),
                         // Vorab-Erkennung ist optional: ein Fehler verwirft nur den Treffer, nach dem Loslassen wird normal erkannt
                         Err(_) => {}
                     }
@@ -775,7 +744,12 @@ impl Early {
                 break;
             }
         }
-        if !stopped && !done.incomplete_tail {
+        if done.incomplete_tail {
+            // Puffer sofort freigeben, den Tap bis zum Aufnahmestopp weiter annehmen.
+            drop(open);
+            drop(pending_blocks);
+            blocks.into_iter().for_each(drop);
+        } else {
             if let Some(spec) = speculation {
                 let threshold = spec.threshold.min(activity.threshold());
                 if spec.decoded_until <= open.len()
@@ -835,6 +809,9 @@ impl AsrEngine for FirstPiece<'_> {
     fn name(&self) -> String {
         self.engine.name()
     }
+    fn languages(&self) -> LanguageSelection {
+        self.engine.languages()
+    }
     fn transcribe(&self, samples: &[f32], rate: u32) -> Result<String, AsrError> {
         let mut got = self.got.lock().unwrap();
         let text = self.engine.transcribe(samples, rate)?;
@@ -888,6 +865,9 @@ impl Continued {
 impl AsrEngine for Continued {
     fn name(&self) -> String {
         self.engine.name()
+    }
+    fn languages(&self) -> LanguageSelection {
+        self.engine.languages()
     }
     fn transcribe(&self, samples: &[f32], rate: u32) -> Result<String, AsrError> {
         let mut early = self.early.lock().unwrap().take().unwrap_or_default();
@@ -986,33 +966,21 @@ pub struct Watchdog {
     inner: SharedEngine,
     patience: Duration,
     hung: AtomicBool,
+    second_pass: bool,
 }
 
 impl Watchdog {
     pub fn new(inner: SharedEngine, patience: Duration) -> Self {
-        Self { inner, patience, hung: AtomicBool::new(false) }
+        Self { inner, patience, hung: AtomicBool::new(false), second_pass: true }
     }
 
-    /// Hat ein Stück die Zeitgrenze überschritten? Dann gehört die Engine neu geladen.
-    pub fn hung(&self) -> bool {
-        self.hung.load(Ordering::SeqCst)
-    }
-}
-
-impl AsrEngine for Watchdog {
-    fn name(&self) -> String {
-        self.inner.name()
+    /// Nur die Zeitgrenze, kein zweiter Lauf: für Android, wo `Careful` ihn mit den gewählten Sprachen selbst macht
+    pub fn without_second_pass(mut self) -> Self {
+        self.second_pass = false;
+        self
     }
 
-    fn prepare(&self) {
-        self.inner.prepare();
-    }
-
-    fn model_loaded(&self) -> bool {
-        self.inner.model_loaded()
-    }
-
-    fn transcribe(&self, samples: &[f32], rate: u32) -> Result<String, AsrError> {
+    fn guarded(&self, samples: &[f32], rate: u32) -> Result<String, AsrError> {
         if self.hung() {
             return Err(AsrError::Hung("die Erkennung hängt noch am vorigen Stück".into()));
         }
@@ -1052,6 +1020,37 @@ impl AsrEngine for Watchdog {
             }
             Err(RecvTimeoutError::Disconnected) => Err(AsrError::Decode("die Erkennung ist abgestürzt".into())),
         }
+    }
+
+    /// Hat ein Stück die Zeitgrenze überschritten? Dann gehört die Engine neu geladen.
+    pub fn hung(&self) -> bool {
+        self.hung.load(Ordering::SeqCst)
+    }
+}
+
+impl AsrEngine for Watchdog {
+    fn name(&self) -> String {
+        self.inner.name()
+    }
+    fn languages(&self) -> LanguageSelection {
+        self.inner.languages()
+    }
+
+    fn prepare(&self) {
+        self.inner.prepare();
+    }
+
+    fn model_loaded(&self) -> bool {
+        self.inner.model_loaded()
+    }
+
+    /// Ein Durchgang, bei zu wenig Text ein zweiter an den Sprechpausen geteilt. Jeder Lauf hat seine eigene Zeitgrenze: Hängt
+    /// erst der zweite, gilt der erste Text, und `hung` meldet die Engine trotzdem als verbraucht.
+    fn transcribe(&self, samples: &[f32], rate: u32) -> Result<String, AsrError> {
+        if !self.second_pass {
+            return self.guarded(samples, rate);
+        }
+        with_pause_rerun(samples, rate, &self.languages(), &|piece| self.guarded(piece, rate))
     }
 
     fn max_segment_seconds(&self) -> Option<f32> {
@@ -1114,6 +1113,30 @@ mod tests {
         assert_eq!(c.transcribe(&vec![0.0; 25 * 16_000], 16_000).unwrap(), whole);
     }
 
+    #[test]
+    fn backlog_keeps_the_exact_limit_and_falls_back_to_disk_above_it() {
+        let rate = 1_000;
+        let limit = MAX_UNDECODED_SECONDS * rate as usize;
+        for overflow in [false, true] {
+            let (tx, handle) = Early::spawn(|| None, rate, None);
+            tx.send(vec![i16::MIN; limit]).unwrap();
+            if overflow {
+                tx.send(vec![42]).unwrap();
+                tx.send(vec![0; 100]).unwrap();
+            }
+            drop(tx);
+            let early = handle.join().unwrap();
+            assert!(!early.hung());
+            if !overflow {
+                assert_eq!(early.total_samples(), Some(limit));
+                assert!(early.tail().unwrap().iter().all(|&v| v == -1.0));
+            } else {
+                assert_eq!(early.total_samples(), None);
+                assert_eq!(early.tail(), None);
+            }
+        }
+    }
+
     struct Hang;
     impl AsrEngine for Hang {
         fn name(&self) -> String {
@@ -1141,6 +1164,19 @@ mod tests {
         assert_eq!(ok.transcribe(&vec![0.0; 32_000], 16_000).unwrap(), "w2");
         assert!(!ok.hung());
         assert_eq!(decode_limit(Duration::from_secs(120), 20 * 60 * 16_000, 16_000), Duration::from_secs(120 + 2400));
+    }
+
+    #[test]
+    fn watchdog_leaves_the_second_pass_to_the_caller_when_told() {
+        let tone = |level: f32, samples: usize| (0..samples).map(move |i| if i % 2 == 0 { level } else { -level });
+        let clip: Vec<f32> = tone(0.1, 48_000).chain(tone(0.0, 9_600)).chain(tone(0.1, 48_000)).collect();
+        for (own, passes) in [(true, 2), (false, 1)] {
+            let engine = Arc::new(Count(Mutex::new(0)));
+            let dog = Watchdog::new(engine.clone(), Duration::from_secs(5));
+            let dog = if own { dog } else { dog.without_second_pass() };
+            dog.transcribe(&clip, 16_000).unwrap();
+            assert_eq!(*engine.0.lock().unwrap(), passes * clip.len(), "eigener zweiter Lauf: {own}");
+        }
     }
 
     #[test]

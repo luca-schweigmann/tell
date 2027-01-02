@@ -161,7 +161,7 @@ final class WarmAudioPipeTests: XCTestCase {
         XCTAssertEqual(Double(try AVAudioFile(forReading: url).length) / 16_000, 2, accuracy: 0.01)
     }
 
-    /// Turbo reads a long dictation while it's recorded.
+    /// What was said is on disk while it's still recorded, so a crash loses at most the tail.
     func testTheRecordingIsReadableWhileItGrows() async throws {
         let hub = AudioTapHub()
         hub.prepare(sampleRate: 48_000)
@@ -169,13 +169,13 @@ final class WarmAudioPipeTests: XCTestCase {
         hub.start(file)
         let buffer = try buffer()
         for _ in 0..<50 { hub.receive(buffer, AVAudioTime(hostTime: 0)) }
-        var reader = TellGrowingWAV()
-        var read = 0
+        // 16-bit mono at 16 kHz: two bytes a sample.
+        var written = 0
         try await waitUntil(seconds: 2) {
-            read += reader.readNew(from: url).count
-            return read > 64_000
+            written = (try? Data(contentsOf: url).count / 2) ?? 0
+            return written > 64_000
         }
-        XCTAssertGreaterThan(read, 64_000, "most of 5 s at 16 kHz")
+        XCTAssertGreaterThan(written, 64_000, "most of 5 s at 16 kHz")
         file.closeNow()
         await file.finished()
     }
@@ -477,7 +477,7 @@ private final class PipeFakeActivity: TellMeetingActivityManaging {
     func showWarmReady(expiresAt: Date, isLocalOnly: Bool, localLabel: String?) {}
     func endWarmReady() {}
     func startMeeting(meetingID: String, startedAt: Date, includedPreRollSeconds: Int, isLocalOnly: Bool, localLabel: String?) {}
-    func updateMeeting(stage: TellMeetingActivityAttributes.Stage, startedAt: Date, includedPreRollSeconds: Int, markerCount: Int, isLocalOnly: Bool, localLabel: String?, statusText: String) {}
+    func updateMeeting(stage: TellMeetingActivityAttributes.Stage, startedAt: Date, pausedAt: Date?, includedPreRollSeconds: Int, markerCount: Int, isLocalOnly: Bool, localLabel: String?, statusText: String) {}
     func finishMeeting(startedAt: Date, includedPreRollSeconds: Int, markerCount: Int, isLocalOnly: Bool, localLabel: String?) {}
     func endImmediately() {}
 }

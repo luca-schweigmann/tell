@@ -67,7 +67,6 @@ struct DictationRequest: Sendable {
     var ctx: DictationContext
     var terms: [String]
     var rawMode: Bool
-    var rewrite: Bool
     var boostTerms: [String]
     var sendEnter: Bool
     /// gesicherte WAV dieser Aufnahme (bleibt bei jedem Fehler liegen)
@@ -84,10 +83,6 @@ struct DictationRequest: Sendable {
     /// „Erneut umwandeln“ auf einer geretteten Aufnahme: die Datei bleibt in jedem Ausgang liegen, auch wenn gerade
     /// Inkognito, ein Passwortfeld oder eine ausgeschlossene App aktiv ist (sie ist vielleicht die einzige Kopie).
     var keepRecording: Bool = false
-    /// Voice-Edit: beim Lesen gebundenes Ziel (App/PID, Feld, Auswahlbereich, Ausgangstext).
-    var voiceEditTarget: VoiceEditTarget? = nil
-    /// Auch ohne erfolgreich gebundenes Ziel muss der Voice-Edit fail-closed prüfen (keine Auswahl überschreiben).
-    var requiresVoiceEditTarget: Bool = false
 }
 
 /// Warum ein Diktat keine Spur hinterlässt (kein Verlauf, keine WAV, kein Lernen)
@@ -103,8 +98,6 @@ struct DictationOutcome: Sendable {
         /// Passwort-/Secure-Feld: nie eingefügt, Text liegt im Speicher
         case secureKept
         case nothingRecognized
-        /// Umschreiben der Auswahl ging nicht (kein Apple Intelligence, Schutzregel, Frist): Auswahl bleibt unverändert
-        case rewriteUnavailable
         /// keine Erkennung erreichbar: Aufnahme bleibt gesichert
         case sttFailed(String)
         /// Im Rettungs-Puffer. Bei unklarer Übergabe nur Kopieren anbieten.
@@ -130,9 +123,23 @@ struct DictationOutcome: Sendable {
     var privacy: PrivacyReason?
     /// Eine gesicherte WAV liegt nach dem Diktat noch auf der Platte (nur dann darf das HUD „gesichert“ sagen)
     var recordingKept = true
+    /// Nur das bestätigte JSONL-Backup erlaubt die spätere Bereinigung der WAV.
+    var textSaved = false
+    var canMarkRecordingDone: Bool { privacy == nil && textSaved }
+
+    func finishRecording(_ recording: URL?) {
+        guard let recording, canMarkRecordingDone else { return }
+        switch kind {
+        case .pasted, .routed, .rescued: RecordingStore.markDone(recording)
+        default: break
+        }
+    }
+
+    /// Gesprochen, aber in einer Schrift, die zu keiner gewählten Sprache passt (nur mit `nothingRecognized`)
+    var notUnderstood = false
     /// lokale Politur: welche Stufe lief (nil = ohne `LocalPolisher`, nur `LocalPostprocess`)
     var polishTier: LocalPolisher.Tier?
-    /// Stufe 1 verworfen (Schutzregel, Frist, Fehler) oder lokales Umschreiben abgelehnt
+    /// Stufe 1 verworfen (Schutzregel, Frist, Fehler)
     var guardFallbackReason: String?
     /// Kontext-Chamäleon: gewählte Form und – wenn sie etwas geändert hat – derselbe Text ohne Form (für `Original`)
     var form: StyleProfile = .standard
@@ -152,12 +159,10 @@ extension DictationOutcome {
         switch kind {
         case .routed(let action): return action == .localCommand ? "Programm gestartet" : "An Webhook übergeben"
         case .nothingRecognized:
-            return privacy == nil && recordingKept ? "Nichts erkannt, Aufnahme im Menü gesichert" : "Nichts erkannt"
-        case .rewriteUnavailable:
-            return guardFallbackReason == nil ? "Umschreiben braucht Apple Intelligence, Auswahl unverändert"
-                : "Umschreiben nicht sicher, Auswahl unverändert"
+            let what = notUnderstood ? "Nicht verstanden" : "Nichts gehört"
+            return privacy == nil && recordingKept ? "\(what). Aufnahme gesichert." : what
         case .sttFailed:
-            if recordingKept { return "Aufnahme gesichert, im Menü erneut umwandeln" }
+            if recordingKept { return "Nicht verstanden. Aufnahme gesichert." }
             return privacy == nil ? "Nicht erkannt, Aufnahme ließ sich nicht sichern" : "Nicht erkannt, privat, keine Aufnahme gespeichert"
         case .secureKept: return "Passwortfeld: in Zwischenablage kopiert"
         case .rescued, .snippetSaved, .pasted(.clipboardChanged), .pasted(.notDelivered), .pasted(.privateCopyRequired), .pasted(.sentUnconfirmed): return nil
@@ -170,7 +175,7 @@ extension DictationOutcome {
 }
 
 /// Der eine Weg vom Audio zum eingefügten Text, komplett in diesem Prozess (Swift 6, kein Daemon, kein IPC):
-/// Erkennung (Neural Engine) → Rewrite der Auswahl (Apple Intelligence) oder Nachbearbeitung (`LocalPolisher` /
+/// Erkennung (Neural Engine) → Nachbearbeitung (`LocalPolisher` /
 /// `LocalPostprocess`: Aliase, Zögerlaute, Schleifen, Kontext-Disambiguierung, Begriffe) → Satzanpassung an den Cursor
 /// → Einfügen → optional Enter.
 @MainActor
@@ -179,7 +184,7 @@ struct DictationPipeline {
 
     /// Glossar für die Nachbearbeitung ohne `polisher`
     var glossary: (terms: [String], aliases: [String: String]) = ([], [:])
-    /// Native Politur (Stufe 0/1) und Umschreiben mit Apple Intelligence. nil = nur `LocalPostprocess` mit `glossary`.
+    /// Native Politur (Stufe 0/1). nil = nur `LocalPostprocess` mit `glossary`.
     var polisher: LocalPolisher?
     /// Verlauf (`history.db`): jedes nicht private Diktat bekommt eine ID (Auto-Lernen, „Korrektur melden“). nil = kein Verlauf
     var history: DictationHistory?
@@ -192,6 +197,8 @@ struct DictationPipeline {
     /// nil = Neural-Engine-Erkennung nicht geladen
     var local: LocalTranscribe?
     var dictationProfile: DictationProfile?
+    /// Gewählte Diktiersprachen: Text in einer fremden Schrift wird nie eingefügt (auch gestreamter, der ohne Prüfung kommt)
+    var languages = LanguageSelection()
     var deviceOnly = false
     var profileDelivery: (@MainActor (String, Int?) -> Bool)?
     /// Wartet (höchstens `timeout` s) darauf, dass die Neural Engine lädt; nil = kam nicht
@@ -210,7 +217,7 @@ struct DictationPipeline {
     /// Serielle Übergabe: nur Cursor-Anpassung + Ziel-Paste warten auf den Vorgänger; alles davor/danach läuft parallel.
     var waitForPasteTurn: @MainActor () async -> Void = {}
     var finishPasteTurn: @MainActor () -> Void = {}
-    /// Zwischenstand für das HUD („Erkennung lädt … Aufnahme ist gesichert“)
+    /// Zwischenstand für das HUD („Modell lädt noch …“)
     var onStatus: @MainActor (String) -> Void = { _ in }
     /// Textspeicher, wird vor dem Einfügen geschrieben
     var store: DictationStore? = nil
@@ -220,7 +227,7 @@ struct DictationPipeline {
     var localBudget: @Sendable (Double) -> TimeInterval = { DictationPipeline.localDeadline(audioSeconds: $0) }
     /// Direkt vor dem Einfügen: welche App ist vorne (nil = unbekannt), Passwortfeld/Secure Input aktiv?
     var frontApp: @MainActor () -> String? = { nil }
-    var secureNow: @MainActor () -> Bool = { false }
+    var fieldSafetyNow: @MainActor () -> FieldSafety = { .safe }
     /// Nur in die Zwischenablage (wenn das Ziel nicht mehr stimmt)
     var copyOnly: @MainActor (String) -> Void = { _ in }
     /// Die WAV wird parallel zur Erkennung abgeschlossen (Hebel 5). Erst nach dem Einfügen (bzw. im Fehlerpfad vor
@@ -241,11 +248,10 @@ struct DictationPipeline {
 
     nonisolated static func localDeadline(audioSeconds s: Double) -> TimeInterval { 20 + 0.25 * s }
 
-    /// InsertionProof (AX-Feld lesen) nur, wenn danach wirklich Rücknahme/Wörtlich/Original oder die Markierung
-    /// nach dem Voice-Edit angeboten wird; normale Diktate sparen den extra AX-Rundgang.
-    nonisolated static func needsInsertionProof(rewrite: Bool, form: StyleProfile, formOriginal: String?,
+    /// Nur „Wörtlich“ und „Original“ brauchen einen Einfügebeleg aus dem AX-Feld.
+    nonisolated static func needsInsertionProof(form: StyleProfile, formOriginal: String?,
                                                 snippetHits: Int, hasLiteral: Bool) -> Bool {
-        rewrite || (snippetHits > 0 && hasLiteral) || (formOriginal != nil && form != .standard && form != .code)
+        (snippetHits > 0 && hasLiteral) || (formOriginal != nil && form != .standard && form != .code)
     }
 
     /// `recordingIntact` für ein frisches Diktat: gesichert nur, wenn der Spool vollständig auf die Platte kam und die
@@ -264,7 +270,7 @@ struct DictationPipeline {
         }
     }
 
-    /// Sprach-Gate: Aufnahme ohne Sprache (Stille, Rauschen, Klick) -> „Nichts erkannt“, kein Modell
+    /// Sprach-Gate: Aufnahme ohne Sprache (Stille, Rauschen, Klick) -> „Nichts gehört“, kein Modell
     var speechGate = SpeechGate.enabled
 
     /// Volle Erkennung der Neural Engine mit Wortzeiten. Lädt das Modell noch, wird bis `localWait` gewartet; hängt es
@@ -290,7 +296,7 @@ struct DictationPipeline {
         if speechGate, SpeechGate.pre(samples) != nil { return ("", 0, .neuralEngine, nil) }
         var local = self.local
         if local == nil {
-            onStatus("Erkennung lädt … Aufnahme ist gesichert")
+            onStatus("Modell lädt noch …")
             local = await waitForLocal(localWait)
         }
         guard let local else { throw LocalSTT.STTError.notReady }
@@ -356,7 +362,10 @@ struct DictationPipeline {
         defer { endTurn() }
         var stt: Recognition
         if prepared?.clock !== req.clock { req.clock?.mark(.sttStart) }
-        if let o = speculated, !o.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        // „Nicht verstanden“ gilt wie ein Text: Der Treffer lief auf genau dem Schnitt des regulären Durchgangs, ein zweiter
+        // brächte dasselbe. Nur wenn die Schrift auch zur jetzigen Sprachwahl nicht passt (Profil, geänderte Einstellung).
+        if let o = speculated, !o.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || (o.status == .notUnderstood && languages.foreignScript(in: o.gatedText ?? "") != nil) {
             // SpeculativeASR hat den Pegel bereits über SpeechActivity geprüft (Schnitt nur nach Sprache);
             // ein zweiter SpeechGate-Vollscan über den ganzen Clip kostet nur Zeit.
             stt = (o.text, o.ms, .neuralEngine, o)
@@ -376,7 +385,8 @@ struct DictationPipeline {
         // seltene TDT-Schleife am Äußerungsende („Bitte. Bitte. Bitte.“) auch im Einzeldurchgang abfangen
         stt.text = StreamCut.collapseRepetitionLoops(stt.text)
         var out = DictationOutcome(kind: .nothingRecognized, sttMs: stt.ms, route: stt.route)
-        guard !stt.text.isEmpty else { return out }
+        out.notUnderstood = stt.output?.status == .notUnderstood || languages.foreignScript(in: stt.text) != nil
+        guard !stt.text.isEmpty, !out.notUnderstood else { return out }
         out.recognitionEngine = stt.output?.engine
         if let o = stt.output { await onRecognized?(o) }
 
@@ -386,14 +396,13 @@ struct DictationPipeline {
             guard privacy == nil else { return }
             let start = DictationTimings.now
             defer { req.timings?.finish(.persist_ms, since: start) }
-            store?.append(e)
+            out.textSaved = store?.append(e) == true
             if let history, let id = history.record(app: e.app, mode: e.mode, raw: e.raw, text: e.text, sttMs: stt.ms, polishMs: polishMs, recording: e.recording) {
                 out.id = id
             }
         }
 
-        var final = stt.text
-        // „Speicher das als Snippet Kalender-Link“ bei markiertem Text: anlegen statt umschreiben, Auswahl bleibt
+        // „Speicher das als Snippet Kalender-Link“ bei markiertem Text: anlegen statt einfügen, Auswahl bleibt
         if let sel = req.ctx.selectedText, !sel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !req.ctx.secure,
            privacy == nil || privacy == .incognito, let saveSnippet, let name = SnippetEngine.saveCommand(stt.text) {
             switch saveSnippet(name, sel) {
@@ -403,33 +412,18 @@ struct DictationPipeline {
             out.privacy = privacy
             return out
         }
-        if req.rewrite, let sel = req.ctx.selectedText {
-            // Umschreiben nur mit Apple Intelligence auf diesem Mac; geht das nicht, bleibt die Auswahl unverändert
-            var rewritten: String?
-            if let polisher, polisher.canRewrite {
-                let r = await polisher.rewrite(selectedText: sel, instruction: stt.text)
-                if let t = r.text { rewritten = t; out.polishTier = .appleIntelligence } else { out.guardFallbackReason = r.reason }
-                out.polishMs = r.ms
-            }
-            guard let rewritten else {
-                // Auswahl nie ersetzen; die Anweisung bleibt im Speicher (außer privat)
-                save(entry(req, raw: stt.text, text: stt.text, route: stt.route, status: "rewrite_failed"))
-                out.kind = .rewriteUnavailable; out.text = stt.text; out.privacy = privacy
-                return out
-            }
-            final = rewritten
+
+        var final: String
+        let started = Date()
+        if let dictationProfile {
+            final = dictationProfile.process(stt.text, terms: glossary.terms, aliases: glossary.aliases, screen: req.terms)
+        } else if let polisher {
+            let r = await polisher.polish(stt.text, mode: req.mode, rawMode: req.rawMode, contextTerms: req.terms)
+            final = r.text; out.polishTier = r.tier; out.guardFallbackReason = r.guardFallbackReason
         } else {
-            let started = Date()
-            if let dictationProfile {
-                final = dictationProfile.process(stt.text, terms: glossary.terms, aliases: glossary.aliases, screen: req.terms)
-            } else if let polisher {
-                let r = await polisher.polish(stt.text, mode: req.mode, rawMode: req.rawMode, contextTerms: req.terms)
-                final = r.text; out.polishTier = r.tier; out.guardFallbackReason = r.guardFallbackReason
-            } else {
-                final = LocalPostprocess.process(stt.text, terms: glossary.terms, aliases: glossary.aliases, screenTerms: req.terms)
-            }
-            out.polishMs = Date().timeIntervalSince(started) * 1000
+            final = LocalPostprocess.process(stt.text, terms: glossary.terms, aliases: glossary.aliases, screenTerms: req.terms)
         }
+        out.polishMs = Date().timeIntervalSince(started) * 1000
         req.clock?.mark(.polishDone)
         let currentApp = frontApp()
         let appSwitched = req.app != nil && currentApp != nil && currentApp != req.app
@@ -440,10 +434,10 @@ struct DictationPipeline {
         await waitForPasteTurn()
 
         // Bei B konnte der Cursor noch vor A stehen. Nur die Umgebung der Einfügemarke
-        // auffrischen, weder Glossar noch Umschreibauftrag aus einem späteren Feld ableiten.
+        // auffrischen, das Glossar bleibt an den Start gebunden.
         var cursor = req.ctx
         var newSelection = false
-        if followsPending, privacy == nil, !appSwitched, !req.rewrite, !req.ctx.hasSelection,
+        if followsPending, privacy == nil, !appSwitched, !req.ctx.hasSelection,
            req.mode != .code, req.appAtKeyUp == nil || req.appAtKeyUp == currentApp,
            let target = returnTarget, target.focused() {
             let state = target.state()
@@ -457,7 +451,7 @@ struct DictationPipeline {
             }
         }
         final = final.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !req.rewrite, dictationProfile?.formatting != false {
+        if dictationProfile?.formatting != false {
             // Kontext-Chamäleon + Voice-Snippets: Form je Ziel, Auslöser → Text; danach die Satzanpassung an den Cursor.
             // Bei App-Wechsel während des Sprechens zählen Modus und Feldform der App, die jetzt vorne ist.
             let mode = appSwitched ? ModeTable.mode(for: currentApp) : req.mode
@@ -492,9 +486,9 @@ struct DictationPipeline {
         // Modus der App, in die jetzt eingefügt wird (T3 Code = Agent-Chat, nicht Editor)
         let voiceMode = ExpressiveVoice.mode(appSwitched ? ModeTable.mode(for: currentApp) : req.mode,
                                              bundleID: appSwitched ? currentApp : (currentApp ?? req.app ?? req.ctx.bundleID))
-        if !req.rewrite, req.expressiveVoice, voiceMode != .code, out.snippetHits.isEmpty, let o = stt.output {
+        if req.expressiveVoice, voiceMode != .code, out.snippetHits.isEmpty, let o = stt.output {
             let next = appSwitched ? nil : cursor.after?.trimmingCharacters(in: .whitespaces).first
-            final = ExpressiveVoice.apply(text: final, tokens: o.tokens, pieces: o.pieces, samples: samples, mode: voiceMode,
+            final = ExpressiveVoice.apply(text: final, tokens: o.tokens.map { (start: $0.start, end: $0.end) }, pieces: o.pieces, samples: samples, mode: voiceMode,
                                           allowExclamation: !(next.map { $0.isLowercase || $0.isNumber } ?? false))
         }
         out.text = final
@@ -502,7 +496,8 @@ struct DictationPipeline {
 
         // Einfüge-Sperre 1: echtes Passwortfeld oder Secure Input. Nie einfügen, nie auf die Platte und nie ungefragt
         // in die System-Zwischenablage: der Text liegt im flüchtigen Rettungs-Puffer, „Einfügen“ holt ihn bewusst.
-        if (!appSwitched && req.ctx.secure) || secureNow() {
+        let safety = fieldSafetyNow()
+        if (!appSwitched && req.ctx.secure) || safety == .sensitive {
             if privacy == nil { privacy = .secure }
             out.privacy = privacy
             rescue(final, true, .secureField)
@@ -510,6 +505,7 @@ struct DictationPipeline {
             return out
         }
         out.privacy = privacy
+        let unreadable = safety == .unreadable
         // Einfüge-Sperre 2: nach dem Loslassen in eine andere App gewechselt → nie am falschen Ziel einfügen, kein Return
         if let atKeyUp = req.appAtKeyUp, let currentApp, currentApp != atKeyUp {
             save(entry(req, raw: stt.text, text: final, route: stt.route, status: "rescued", app: atKeyUp), polishMs: out.polishMs)
@@ -517,19 +513,43 @@ struct DictationPipeline {
             out.kind = .rescued(.appSwitched)
             return out
         }
-        // Der Text liegt vor dem Einfügen sicher in der Textdatei. Der Verlauf (SQLite, wartet bei fremdem Zugriff bis zu 2 s)
-        // schreibt daneben und hält das Einfügen nie auf.
+        // Nur wenn das JSONL-Backup fehlt, muss SQLite die Sicherung vor dem Einfügen bestätigen.
         var historyID: Task<Int?, Never>?
         if privacy == nil {
-            let e = entry(req, raw: stt.text, text: final, route: stt.route, status: "pending", app: currentApp ?? req.app)
+            let e = entry(req, raw: stt.text, text: final, route: stt.route,
+                          status: unreadable ? "rescued" : "pending", app: currentApp ?? req.app)
             let start = DictationTimings.now
-            store?.append(e)
+            out.textSaved = store?.append(e) == true
             req.timings?.finish(.persist_ms, since: start)
             if let history {
                 historyID = Task.detached(priority: .userInitiated) { [sttMs = stt.ms, polishMs = out.polishMs] in
                     history.record(app: e.app, mode: e.mode, raw: e.raw, text: e.text, sttMs: sttMs, polishMs: polishMs, ts: e.ts, recording: e.recording)
                 }
-                if store == nil { _ = await historyID?.value }   // ohne Textdatei ist der Verlauf die einzige Sicherung
+            }
+        }
+        if unreadable {
+            rescue(final, privacy != nil, .fieldUnreadable)
+            out.kind = .rescued(.fieldUnreadable)
+            endTurn()
+            out.id = await historyID?.value
+            return out
+        }
+        if privacy == nil, !out.textSaved {
+            out.id = await historyID?.value
+            if store != nil {
+                guard out.id != nil else {
+                    rescue(final, false, .saveFailed)
+                    out.kind = .rescued(.saveFailed)
+                    return out
+                }
+                // SQLite kann bis zu 2 s warten. Inzwischen kann ein anderes Feld vorne sein.
+                let currentSafety = fieldSafetyNow()
+                if currentSafety != .safe || frontApp() != currentApp {
+                    let reason: RescueReason = currentSafety == .unreadable ? .fieldUnreadable : .focusChanged
+                    rescue(final, currentSafety == .sensitive, reason)
+                    out.kind = .rescued(reason)
+                    return out
+                }
             }
         }
         if let action = dictationProfile?.delivery, action != .pasteAndCopy {
@@ -551,16 +571,6 @@ struct DictationPipeline {
             endTurn()
             out.id = await historyID?.value
             return out
-        }
-        // Voice-Edit: Ziel (App/PID, Feld, Auswahlbereich, Ausgangstext) unmittelbar vor dem Ersetzen erneut prüfen.
-        if req.rewrite, req.requiresVoiceEditTarget || req.voiceEditTarget != nil {
-            guard let target = req.voiceEditTarget, target.verify() else {
-                rescue(final, privacy != nil, .focusChanged)
-                out.kind = .rescued(.focusChanged)
-                endTurn()
-                out.id = await historyID?.value
-                return out
-            }
         }
         let confirmed = req.sendEnter && stillCurrent() ? returnTarget?.confirmation(for: final) : nil
         let pasteStart = DictationTimings.now
@@ -584,7 +594,7 @@ struct DictationPipeline {
             return out
         }
         out.kind = .pasted(result)
-        if result == .pasted, Self.needsInsertionProof(rewrite: req.rewrite, form: out.form, formOriginal: out.formOriginal,
+        if result == .pasted, Self.needsInsertionProof(form: out.form, formOriginal: out.formOriginal,
                                                        snippetHits: out.snippetHits.count, hasLiteral: out.literal != nil) {
             out.insertionProof = InsertionProof.capture(inserted: final, app: currentApp ?? req.app)
         }
@@ -608,7 +618,7 @@ struct DictationPipeline {
 
     private func entry(_ req: DictationRequest, raw: String, text: String, route: STTRoute, status: String, app: String? = nil) -> DictationStore.Entry {
         DictationStore.Entry(ts: Date().timeIntervalSince1970, raw: raw, text: text, app: app ?? req.app,
-                             mode: req.rewrite ? "rewrite" : req.mode.rawValue, stt: route.rawValue,
+                             mode: req.mode.rawValue, stt: route.rawValue,
                              recording: req.recording?.lastPathComponent, status: status)
     }
 }

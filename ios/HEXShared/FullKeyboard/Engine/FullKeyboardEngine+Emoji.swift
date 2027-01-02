@@ -8,7 +8,7 @@ extension FullKeyboardEngine {
     /// word ("pizza " → "pizza 🍕 "). A word it took the place of comes back as an
     /// autocorrection's does: delete takes the space, and the strip's left slot offers the word
     /// (`offeringRevert`). Learn how I type learns nothing from it, neither a typing fix nor
-    /// the taps (`TypingJournal`, `AdaptiveTouch`).
+    /// the taps (`TypingJournal`).
     func acceptEmoji(_ suggestion: KeyboardSuggestion) {
         let token = AutocorrectEngine.currentToken(in: textBefore)
         typingLog?.edit("suggestion", [
@@ -19,7 +19,6 @@ extension FullKeyboardEngine {
             TypingLogField("candidates", TypingLogger.candidates(suggestions)),
         ])
         journal?.didFinish(word: nil)
-        adaptiveTouch?.forget()
         if let token {
             for _ in 0..<token.count {
                 target.deleteBackward()

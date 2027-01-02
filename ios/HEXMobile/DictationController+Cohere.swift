@@ -113,29 +113,38 @@ extension DictationController {
 
     /// Loads Cohere while the engine Tell has keeps dictating, and switches to it once it's
     /// loaded. A failure keeps that engine and says why. Only while no other preparation runs.
-    func loadCohereNanoBeside(language: String) {
-        guard phase != .preparingModel, !loadingCohereNanoBeside else { return }
-        loadingCohereNanoBeside = true
+    /// A load that a switch away replaced can't be stopped inside Core ML: a switch back waits
+    /// for it to end, so two never share the memory, and then loads its own.
+    func loadCohereNanoBeside(language: String, candidate preset: (any LocalTranscribing)? = nil) {
+        guard phase != .preparingModel, cohereNanoBesideLoad?.generation != modelPrepGeneration else { return }
+        let replaced = cohereNanoBesideLoad?.task
         modelPrepGeneration &+= 1
         let prepGen = modelPrepGeneration
         cohereDownload.loading()
         let backgroundTime = BackgroundTime("Prepare Cohere")
-        Task {
+        let task = Task {
             defer {
                 backgroundTime.end()
-                self.loadingCohereNanoBeside = false
+                if self.cohereNanoBesideLoad?.generation == prepGen { self.cohereNanoBesideLoad = nil }
             }
-            let candidate = Self.cohereNanoTranscriber(language: language)
+            await replaced?.value
+            guard self.modelPrepGeneration == prepGen else {
+                self.dropCohereNanoLoad(prepGen)
+                return
+            }
+            let candidate: any LocalTranscribing = preset ?? Self.cohereNanoTranscriber(language: language)
             do {
                 try await candidate.prepare { _ in }
+                let languageName = await candidate.languageName
+                let languageID = await candidate.languageIdentifier
                 guard self.modelPrepGeneration == prepGen else {
-                    self.cohereDownload.dropLoad()
+                    self.dropCohereNanoLoad(prepGen)
                     return
                 }
                 self.transcriber = candidate
                 self.engine = candidate.engine
-                self.transcriptionLanguage = await candidate.languageName
-                self.transcriptionLanguageID = candidate.languageIdentifier
+                self.transcriptionLanguage = languageName
+                self.transcriptionLanguageID = languageID
                 self.languageOffer = nil
                 self.isModelReady = true
                 self.keyboardBridge.setModelInstalled(true)
@@ -144,12 +153,19 @@ extension DictationController {
                 self.publishKeyboardSnapshot()
             } catch {
                 guard self.modelPrepGeneration == prepGen else {
-                    self.cohereDownload.dropLoad()
+                    self.dropCohereNanoLoad(prepGen)
                     return
                 }
                 self.cohereNanoFailedToLoad(error)
             }
         }
+        cohereNanoBesideLoad = (prepGen, task)
+    }
+
+    /// The status belongs to the newest load: a replaced one that ends late leaves it alone.
+    private func dropCohereNanoLoad(_ generation: UInt64) {
+        guard cohereNanoBesideLoad?.generation == generation else { return }
+        cohereDownload.dropLoad()
     }
 
     /// Cohere didn't load. Missing files download again; anything else sets it aside until Try

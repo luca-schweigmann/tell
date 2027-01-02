@@ -471,13 +471,6 @@ nonisolated struct KeyboardLayout: Equatable, Sendable {
     /// The letters' arrangement (Settings › Keyboard › Languages › Layout): `language`'s own
     /// unless it offers the one asked for.
     let letters: KeyboardLetterLayout
-    /// Settings › Labs › Comma and period keys: a comma just left of the space bar and a
-    /// period just right of it on an iPhone's letters page in a text field. False where the
-    /// experiment never draws them (other pages and fields, web search's with its own `.` among
-    /// them, and an iPad). True
-    /// even where the space bar has no room and they are skipped, so a bar too narrow is key for
-    /// key the same either way.
-    let commaPeriodKeys: Bool
     /// Where the Hex key sits: Settings › Keyboard › Hex key picks the strip's trailing
     /// (Right) or leading (Left) end.
     let hexPlacement: HexKeyPlacement
@@ -500,7 +493,6 @@ nonisolated struct KeyboardLayout: Equatable, Sendable {
         phoneSize: KeyboardPhoneSize = .regular,
         pad: KeyboardPadPlacement? = nil,
         numberRow: Bool = false,
-        commaPeriodKeys: Bool = false,
         availableHeight: CGFloat? = nil
     ) {
         self.width = width
@@ -518,8 +510,6 @@ nonisolated struct KeyboardLayout: Equatable, Sendable {
         self.showsEmoji = showsEmoji
         self.horizontalInset = max(0, horizontalInset)
         self.language = language
-        // An iPhone's letters page in a text field only (not web search, whose `.` is Apple's).
-        self.commaPeriodKeys = commaPeriodKeys && pad == nil && layer == .letters && field == .text
         let innerWidth = width - 2 * self.horizontalInset
         var metrics = KeyboardMetrics.for(orientation, innerWidth: innerWidth, phoneSize: phoneSize, pad: pad, numberRow: numberRow)
         if let availableHeight { metrics = metrics.fitted(toHeight: availableHeight) }
@@ -553,8 +543,7 @@ nonisolated struct KeyboardLayout: Equatable, Sendable {
             inset: self.horizontalInset,
             language: language,
             letters: letters,
-            hexPlacement: hexPlacement,
-            commaPeriodKeys: self.commaPeriodKeys
+            hexPlacement: hexPlacement
         )
     }
 
@@ -744,8 +733,6 @@ nonisolated struct KeyboardLayout: Equatable, Sendable {
         }
     }
 
-    /// `commaPeriodKeys` is the Comma and period keys experiment's, already narrowed to the
-    /// letters page in a text field on an iPhone.
     private static func buildKeys(
         width: CGFloat,
         metrics m: KeyboardMetrics,
@@ -756,8 +743,7 @@ nonisolated struct KeyboardLayout: Equatable, Sendable {
         inset: CGFloat,
         language: KeyboardLanguage,
         letters: KeyboardLetterLayout,
-        hexPlacement placement: HexKeyPlacement,
-        commaPeriodKeys: Bool
+        hexPlacement placement: HexKeyPlacement
     ) -> [KeyboardKey] {
         let innerWidth = width - 2 * inset
         let rows = characterRows(for: layer, language: language, letters: letters)
@@ -932,11 +918,6 @@ nonisolated struct KeyboardLayout: Equatable, Sendable {
                 x += w + m.gap
             }
         }
-
-        // Settings › Labs › Comma and period keys: a comma just left of the space bar and
-        // a period just right of it, taking their width from it, where the bar still holds a
-        // letter-wide key and a space besides both.
-        if commaPeriodKeys { Self.addCommaPeriodKeys(to: &drawn, keyWidth: referenceW, gap: m.gap) }
 
         // Touch targets: split every gap down the middle; outer keys reach the edges, and row 1
         // the gap under the strip (or the strip's bottom band).

@@ -7,6 +7,7 @@ mod cohere;
 #[cfg(any(target_os = "linux", windows))]
 mod idle;
 mod mock;
+mod outcome;
 mod select;
 #[cfg(feature = "sherpa")]
 mod sherpa;
@@ -16,6 +17,7 @@ mod threads;
 #[cfg(feature = "cohere-onnx")]
 pub use cohere::{probe_runtime, runtime_candidates, runtime_file_name, CohereOnnxConfig, CohereOnnxEngine};
 pub use mock::MockAsr;
+pub use outcome::{pause_cuts, wants_rerun, with_pause_rerun, AsrOutcome, AsrStatus, LanguageSelection, LANGUAGE_AUTO, RERUN_MIN_CHARS_PER_SECOND, RERUN_MIN_SECONDS};
 #[cfg(any(target_os = "linux", windows))]
 pub use select::load_service_engine;
 #[cfg(not(any(target_os = "linux", windows)))]
@@ -73,6 +75,14 @@ pub trait AsrEngine: Send + Sync {
     fn model_loaded(&self) -> bool {
         true
     }
+
+    /// Gewählte Diktiersprachen: welche Schrift im Ergebnis erlaubt ist (`AsrOutcome::judge`). Standard: keine Sperre.
+    fn languages(&self) -> LanguageSelection {
+        LanguageSelection::default()
+    }
+
+    /// Sprache ab der nächsten Erkennung (`auto` oder ein Code). Engines ohne Sprachwahl ignorieren das.
+    fn use_language(&self, _language: &str) {}
 
     /// Mono-Samples in [-1, 1] erkennen. Gibt den rohen Text (ohne Nachbearbeitung) zurück.
     fn transcribe(&self, samples: &[f32], sample_rate: u32) -> Result<String, AsrError>;

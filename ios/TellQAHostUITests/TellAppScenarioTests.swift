@@ -20,6 +20,62 @@ final class TellAppScenarioTests: XCTestCase {
     }
 
     #if targetEnvironment(simulator)
+    func testWordAndSnippetSurviveRelaunch() {
+        let tell = XCUIApplication(bundleIdentifier: QALab.tellBundleID)
+        app = tell
+        tell.launchArguments = ["-onboarding.completed", "YES", "-tell.sync.relayEnabled", "NO", "-tell.sync.bonjourEnabled", "NO"]
+        @MainActor func openWords() {
+            tell.launch()
+            tell.buttons["Wörter"].firstMatch.qaWait(15, "Words tab").tap()
+        }
+        openWords()
+        let suffix = String(UUID().uuidString.prefix(6)).lowercased()
+        let word = "Zwirbel" + suffix
+        let trigger = "brief" + suffix
+        let savedWord = tell.buttons[word].firstMatch
+        let savedSnippet = tell.descendants(matching: .any).matching(NSPredicate(
+            format: "identifier == 'snippet-row' AND label BEGINSWITH %@ AND label CONTAINS 'Viele Grüße'", trigger
+        )).firstMatch
+        addTeardownBlock { @MainActor in
+            let incomplete = self.testRun?.failureCount != 0
+            self.continueAfterFailure = true
+            @MainActor func remove(_ row: XCUIElement, named name: String) {
+                guard row.waitForExistence(timeout: 5) else {
+                    if !incomplete { XCTFail("Missing test entry before cleanup: \(name)") }
+                    return
+                }
+                row.swipeLeft()
+                tell.buttons[name + " entfernen"].firstMatch.qaWait(4, "Remove the test entry").tap()
+                XCTAssertTrue(row.waitForNonExistence(timeout: 5))
+            }
+            // Relaunch to dismiss an unfinished editor if the test stopped mid-entry.
+            openWords()
+            remove(savedWord, named: word)
+            tell.buttons["Snippets"].firstMatch.tap()
+            remove(savedSnippet, named: trigger)
+        }
+        let field = tell.textFields.matching(NSPredicate(format: "placeholderValue BEGINSWITH 'Neues Wort'")).firstMatch
+        field.qaWait(6, "Add a word").tap()
+        field.typeText(word)
+        tell.buttons["Wort hinzufügen"].firstMatch.tap()
+        savedWord.qaWait(5, "Word on the list")
+        tell.buttons["Snippets"].firstMatch.tap()
+        let shortcut = tell.textFields.matching(NSPredicate(format: "placeholderValue BEGINSWITH 'Neues Kürzel'")).firstMatch
+        shortcut.qaWait(5, "Shortcut").tap()
+        shortcut.typeText(trigger + "\n")
+        let text = tell.descendants(matching: .any).matching(NSPredicate(format: "placeholderValue == 'Wird zu…'")).firstMatch
+        text.qaWait(5, "Replacement").tap()
+        text.typeText("Viele Grüße")
+        tell.buttons["Snippet sichern"].firstMatch.tap()
+        savedSnippet.qaWait(5, "Snippet on the list")
+        tell.terminate()
+
+        openWords()
+        savedWord.qaWait(6, "Word loaded from disk")
+        tell.buttons["Snippets"].firstMatch.tap()
+        savedSnippet.qaWait(6, "Snippet loaded from disk")
+    }
+
     func testHistoryControlsAboveTabBar() {
         for recording in [false, true] {
             let tell = XCUIApplication(bundleIdentifier: QALab.tellBundleID)
@@ -32,16 +88,21 @@ final class TellAppScenarioTests: XCTestCase {
             XCTAssertTrue(action.isHittable)
             XCTAssertGreaterThanOrEqual(action.frame.height, 44)
             XCTAssertGreaterThanOrEqual(tab.frame.minY - action.frame.maxY, 12)
-            for name in ["Kopieren", "Teilen"] {
-                let button = tell.buttons[name].firstMatch.qaWait(4, name)
-                XCTAssertTrue(button.isHittable)
-                XCTAssertGreaterThanOrEqual(button.frame.width, 44)
-                XCTAssertGreaterThanOrEqual(button.frame.height, 44)
-            }
+            let copy = tell.buttons["Kopieren"].firstMatch.qaWait(4, "Copy")
+            let share = tell.buttons["Teilen"].firstMatch
+            XCTAssertFalse(share.exists)
             let image = XCTAttachment(screenshot: tell.screenshot())
             image.name = recording ? "verlauf-aufnahme-dunkel" : "verlauf-bereit-hell"
             image.lifetime = .keepAlways
             add(image)
+            XCTAssertTrue(copy.isHittable)
+            XCTAssertGreaterThanOrEqual(copy.frame.width, 44)
+            XCTAssertGreaterThanOrEqual(copy.frame.height, 44)
+            copy.swipeLeft()
+            let button = share.qaWait(4, "Share after swiping")
+            XCTAssertTrue(button.isHittable)
+            XCTAssertGreaterThanOrEqual(button.frame.width, 44)
+            XCTAssertGreaterThanOrEqual(button.frame.height, 44)
             tell.terminate()
         }
     }
@@ -110,7 +171,7 @@ final class TellAppScenarioTests: XCTestCase {
         XCTAssertTrue(app.searchFields.firstMatch.waitForNonExistence(timeout: 4))
         XCTAssertTrue(app.buttons["Verlauf"].firstMatch.isSelected, "Back on Verlauf after search")
         _ = openSettings(app)
-        for row in ["Stil", "Sprachen", "Tastatur", "Automatisch bereithalten", "Geräte", "Hilfe", "Erweitert"] {
+        for row in ["Stil", "Sprachen", "Tastatur", "Sofortstart", "Geräte", "Hilfe", "Erweitert"] {
             let found = app.descendants(matching: .any)
                 .matching(NSPredicate(format: "label BEGINSWITH %@", row)).firstMatch
             found.qaWait(4, "Settings row \(row)")
@@ -184,7 +245,7 @@ final class TellAppScenarioTests: XCTestCase {
         notice.tap()
         XCTAssertTrue(notice.wait(for: \.label, toEqual: "Kopiert", timeout: 3), "Notice button must confirm, got \(notice.label)")
         if QALab.isSimulator {
-            // Yesterday's rows sit below the capture card (it grows by the local name field): scroll as a person would.
+            // Yesterday's rows sit below the capture card: scroll as a person would.
             let row = app.buttons["meeting-row-demo-kunde"].firstMatch
             for _ in 0..<4 where !(row.exists && row.isHittable) { app.swipeUp(velocity: .slow) }
             let locked = row.qaWait(4, "The fixture's local meeting")

@@ -23,8 +23,6 @@ final class DeleteWordSwipe {
         step = max(1, engine.layout.letterWidth)
     }
 
-    var deletedWordCount: Int { deleted.count }
-
     /// The finger moved: delete or restore words until their count matches how far left it
     /// is. True once the slide is active.
     @discardableResult

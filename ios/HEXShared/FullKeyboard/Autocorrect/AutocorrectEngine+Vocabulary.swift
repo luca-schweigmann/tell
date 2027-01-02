@@ -19,7 +19,7 @@ extension AutocorrectEngine {
     /// The vocabulary or learned-dictation word `token` spells, whatever its capitals; nil when it isn't one.
     func vocabularyTerm(for token: String) -> String? {
         if !vocabulary.isEmpty,
-           let term = Self.vocabularyWords(vocabulary).first(where: { $0.caseInsensitiveCompare(token) == .orderedSame }) {
+           let term = expandedVocabulary.first(where: { $0.caseInsensitiveCompare(token) == .orderedSame }) {
             return term
         }
         return learning.dictationWords.first { mayOffer($0) && $0.caseInsensitiveCompare(token) == .orderedSame }
@@ -28,7 +28,7 @@ extension AutocorrectEngine {
     /// Whether `word` is in your vocabulary (or learned dictation fixes) spelled exactly so,
     /// capitals and all: it keeps them anywhere in a sentence, as you added it.
     func isVocabularySpelling(_ word: String) -> Bool {
-        if !vocabulary.isEmpty, Self.vocabularyWords(vocabulary).contains(word) { return true }
+        if !vocabulary.isEmpty, expandedVocabulary.contains(word) { return true }
         return learning.dictationWords.contains(word) && mayOffer(word)
     }
 
@@ -42,13 +42,14 @@ extension AutocorrectEngine {
     /// Your vocabulary's first term that starts with `token` (two letters or more) and is
     /// longer, cased as `token` starts.
     func vocabularyCompletion(for token: String) -> String? {
-        guard token.count >= 2 else { return nil }
+        let length = token.count
+        guard length >= 2 else { return nil }
         let lower = token.lowercased()
-        if let term = vocabulary.first(where: { $0.count > token.count && $0.lowercased().hasPrefix(lower) }) {
+        if let term = vocabulary.first(where: { $0.count > length && $0.lowercased().hasPrefix(lower) }) {
             return Self.matchCase(of: token, onto: term)
         }
         guard let term = learning.dictationWords.first(where: {
-            $0.count > token.count && $0.lowercased().hasPrefix(lower) && mayOffer($0)
+            $0.count > length && $0.lowercased().hasPrefix(lower) && mayOffer($0)
         }) else { return nil }
         return Self.matchCase(of: token, onto: term)
     }

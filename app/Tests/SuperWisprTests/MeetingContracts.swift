@@ -202,6 +202,20 @@ enum MeetingsContracts {
                && !(m.meeting?.title ?? "").isEmpty && exportBlocked && noRepeat,
                "noRepeat=\(noRepeat) title=\(m.meeting?.title ?? "") bullets=\(bullets.count) blocked=\(exportBlocked)")
 
+        let quiet = make()
+        quiet.newMeeting()
+        quiet.transcribe = { SpeechGate.pre($0) == nil ? "Leise Stimme" : "" }
+        let quietStarted = quiet.start()
+        let syllable = speech(0.2).map { $0 / 96 } + zeros(0.15)
+        let remote = Array(repeating: syllable, count: 10).flatMap { $0 } + zeros(0.5)
+        captures.last?.mic.append(remote, t: 0)
+        captures.last?.system.append(remote, t: 0)
+        await quiet.drain(force: false)
+        let heard = Set(quiet.visibleSegments.map(\.role))
+        await quiet.stop()
+        report("Leise Stimmen erreichen live auf beiden Spuren das Sprach-Gate",
+               quietStarted && SpeechGate.pre(remote) != nil && heard == [.me, .them], "Spuren: \(heard)")
+
         // 11) Nur Text schreibt nie Audio; Mit Audio nur mit Einwilligung in den Profil-Ordner (0600)
         let home = root.appendingPathComponent("home")
         let wavs = { ((try? FileManager.default.subpathsOfDirectory(atPath: home.path)) ?? []).filter { $0.hasSuffix(".wav") || $0.hasSuffix(".wav.part") } }
@@ -236,7 +250,7 @@ enum MeetingsContracts {
         return x
     }
 
-    /// Phase 3: Hot-Swap (P0 #2), verschlüsseltes Journal, Speicher-Wächter (P0 #8), Wichtiger Moment, Suche.
+    /// Phase 3: Hot-Swap (P0 #2), verschlüsseltes Journal, Speicher-Wächter (P0 #8), Marker, Suche.
     static func phase3(report: (String, Bool, String) -> Void, make: () -> MeetingsController, archive: URL,
                        keys: InMemoryJournalKey, root: URL, clock: Clock, captures: () -> [FakeMeetingCapture]) async {
         // 15) Hot-Swap: Mikrofon fällt bei 5,0 s weg, Systemton läuft weiter, neues Gerät ab 7,25 s
@@ -284,14 +298,14 @@ enum MeetingsContracts {
                && h.timelineMarkers.contains { $0.kind == .gap },
                "Hinweis „\(noticeDuringGap ?? "-")“, Lücke \(gap?.t ?? -1)…\(route?.t ?? -1) „\(gap?.detail ?? "-")“ / „\(route?.detail ?? "-")“, Gegenüber in Lücke \(themInGap), Du danach \(meAfter), System \(systemHealthy), danach „\(h.trackNotice?.text ?? "nichts")“, Journal \(onDisk != nil)")
 
-        // 16) Wichtiger Moment: 1 Klick, sofort im Journal, Doppelklick zählt einmal, Agent-JSON mit Kontext
+        // 16) Marker: 1 Klick, sofort im Journal, Doppelklick zählt einmal, Agent-JSON mit Kontext
         clock.advance(1)
         let moment = h.markMoment()
         let double = h.markMoment()
         let journaled = MeetingArchive(dir: archive, keys: keys).meeting(h.meeting?.id ?? "")?.markers.filter { $0.kind == .highlight }.count
         let agent = h.meeting.map { MeetingAgentJSON.full($0, summary: nil, includeProtected: false) }
         let agentMoments = (agent?["highlights"] as? [[String: Any]])?.first
-        report("Wichtiger Moment: ein Klick ohne Tastenkürzel setzt den Marker auf die Meeting-Zeit, sofort gesichert, Doppelklick zählt einmal, Agents bekommen ihn mit Transkript-Kontext",
+        report("Marker: ein Klick ohne Tastenkürzel setzt den Marker auf die Meeting-Zeit, sofort gesichert, Doppelklick zählt einmal, Agents bekommen ihn mit Transkript-Kontext",
                moment != nil && double == nil && journaled == 1 && h.lastMoment == moment?.t
                && (agentMoments?["context"] as? [[String: Any]])?.isEmpty == false && h.timelineMarkers.contains { $0.kind == .highlight },
                "t=\(moment?.t ?? -1) journal=\(journaled ?? -1)")

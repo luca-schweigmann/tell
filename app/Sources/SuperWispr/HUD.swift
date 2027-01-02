@@ -3,8 +3,6 @@ import Combine
 import SwiftUI
 import TellCore
 
-enum ContextBadge: Equatable { case none, context, selection, raw }
-
 enum RescueChoice { case recover, alreadyThere }
 
 enum HUDPhase: Equatable {
@@ -116,14 +114,14 @@ final class HUDModel: ObservableObject {
     @Published var phase: HUDPhase = .hidden {
         didSet {
             if !phase.isRecording { cancelHintUntil = nil }
-            if phase != .hidden { lastVisible = phase }
+            if phase != .hidden { lastVisible = phase; orderedOut = false }
         }
     }
     /// Zuletzt sichtbarer Zustand: wird beim Ausblenden weiter gezeichnet (kein leeres Schrumpfen)
     @Published private(set) var lastVisible: HUDPhase = .preview
     /// Panel nach dem Ausblenden abgeräumt (`orderOut`): Die Pille zeigt dann die ruhende Vorschau statt des letzten
-    /// Zustands, damit im unsichtbaren Fenster keine TimelineView (Treffer, Glanzkante) weiterläuft. `present()` setzt
-    /// es vor dem nächsten Zustand zurück, das Auftauchen federt wie bisher.
+    /// Zustands, damit im unsichtbaren Fenster keine TimelineView (Treffer, Glanzkante) weiterläuft. Fällt erst mit dem
+    /// nächsten Zustand: `orderFront` zeichnet schon vorher, und die Vorschau liefe sonst sichtbar los.
     @Published var orderedOut = false
 
     /// Rein, testbar: welcher Zustand gezeichnet wird. Ausgeblendet und abgeräumt: ruhende Vorschau (keine Animation).
@@ -132,8 +130,6 @@ final class HUDModel: ObservableObject {
         return orderedOut ? .preview : lastVisible
     }
     @Published var levels: [Float] = Array(repeating: 0, count: HUDModel.barCount)
-    /// Markierung aktiv = Umschreiben (Indigo-Label); andere Badges zeigt die Pille bewusst nicht
-    @Published var badge: ContextBadge = .none
     @Published var hovering = false
     @Published var anchor: HUDAnchor = .default
     @Published var recordingStart = Date() {
@@ -273,11 +269,13 @@ enum PillStyle: String, CaseIterable, Sendable {
 
 struct HUDView: View {
     @ObservedObject var model: HUDModel
+    /// nil = Systemeinstellung, bei jedem Zeichnen neu gelesen; Tests setzen sie fest
+    var reduced: Bool? = nil
 
     var body: some View {
         let hidden = model.phase == .hidden
         let shown = HUDModel.displayedPhase(phase: model.phase, lastVisible: model.lastVisible, orderedOut: model.orderedOut)
-        let rm = DS.reducedMotion
+        let rm = reduced ?? DS.reducedMotion
         let a = model.anchor
         // Aus der Ankerkante auftauchen: oben angedockt kommt sie von oben, unten von unten
         let edge = UnitPoint(x: a.isLeft ? 0 : (a.isRight ? 1 : 0.5), y: a.isTop ? 0 : 1)
@@ -287,7 +285,6 @@ struct HUDView: View {
                     levels: shown == .preview
                         ? HUDModel.previewLevels(rm ? 1 : ctx.date.timeIntervalSinceReferenceDate)
                         : model.levels,
-                    badge: model.badge,
                     elapsed: ctx.date.timeIntervalSince(model.recordingStart),
                     recordingKey: model.recordingStart,
                     hovering: model.hovering,
@@ -303,21 +300,26 @@ struct HUDView: View {
                     onCloseRescue: { model.onCloseRescue?($0) },
                     onT3Cycle: { model.onT3Cycle?() },
                     onT3Camera: { model.onT3Camera?() })
+                .transaction(value: hidden) { if !hidden { $0.disablesAnimations = true } }   // auch die eigenen Animationen im Inhalt
                 .background(GeometryReader { g in
                     Color.clear
                         .onAppear { model.pillSize = g.size }
                         .onChange(of: g.size) { _, s in model.pillSize = s }
                 })
-                .scaleEffect(x: tucked ? DS.Motion.pillHiddenScale.width : 1,
-                             y: tucked ? DS.Motion.pillHiddenScale.height : 1, anchor: edge)
-                .offset(y: tucked ? (a.isTop ? -DS.Motion.pillHiddenOffset : DS.Motion.pillHiddenOffset) : 0)
-                .blur(radius: tucked ? DS.Motion.pillHiddenBlur : 0)
-                .opacity(hidden ? 0 : 1)
+                .animation(rm ? DS.Motion.fade : (hidden ? DS.Motion.pillOut : DS.Motion.pillIn)) {
+                    $0.scaleEffect(x: tucked ? DS.Motion.pillHiddenScale.width : 1,
+                                   y: tucked ? DS.Motion.pillHiddenScale.height : 1, anchor: edge)
+                        .offset(y: tucked ? (a.isTop ? -DS.Motion.pillHiddenOffset : DS.Motion.pillHiddenOffset) : 0)
+                        .blur(radius: tucked ? DS.Motion.pillHiddenBlur : 0)
+                        .opacity(hidden ? 0 : 1)
+                }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: a.alignment)
         .padding(HUDController.inset)
-        .animation(rm ? DS.Motion.fade : (hidden ? DS.Motion.pillOut : DS.Motion.pillIn), value: hidden)
-        .animation(rm ? DS.Motion.fade : DS.Motion.pillMorph, value: shown)
+        // Beim Auftauchen stehen Inhalt und Lage sofort, es bewegt sich nur die Hülle oben. Sonst schiene der letzte Zustand
+        // durch oder die Vorschau, die nach dem Abräumen in der unsichtbaren Pille steht.
+        .animation(hidden && !rm ? DS.Motion.pillOut : nil, value: hidden)
+        .animation(rm ? nil : DS.Motion.pillMorph, value: shown)
     }
 }
 
@@ -325,7 +327,6 @@ struct HUDView: View {
 struct HUDPill: View {
     var phase: HUDPhase
     var levels: [Float]
-    var badge: ContextBadge = .none
     var elapsed: TimeInterval = 0
     var recordingKey: Date? = nil
     var hovering = false
@@ -369,7 +370,7 @@ struct HUDPill: View {
     }
 
     var body: some View {
-        let speech = PillSpeech.of(phase, badge: badge, elapsed: elapsed, t3Hint: t3Hint, audio: audio)
+        let speech = PillSpeech.of(phase, elapsed: elapsed, t3Hint: t3Hint, audio: audio)
         surface
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(cancelHint ? "\(speech.label). \(Self.cancelPrompt)" : speech.label)
@@ -404,7 +405,7 @@ struct HUDPill: View {
 
     /// Keep rich recovery controls, explicit modes and App-Shot actions intact.
     var usesStandardDictation: Bool {
-        guard style == .compact, badge != .selection else { return false }
+        guard style == .compact else { return false }
         switch phase {
         case .recording: return !audio.isFault
         case .processing, .done: return true
@@ -431,7 +432,7 @@ struct HUDPill: View {
     }
 
     private var controls: some View {
-        PillContent(phase: phase, levels: levels, badge: badge, elapsed: elapsed, recordingKey: recordingKey, hovering: hovering, style: style,
+        PillContent(phase: phase, levels: levels, elapsed: elapsed, recordingKey: recordingKey, hovering: hovering, style: style,
                     t3Hint: t3Hint, audio: audio, onUndo: onUndo, onCancel: onCancel, onAction: onAction, onRescue: onRescue,
                     onCloseRescue: onCloseRescue, onT3Cycle: onT3Cycle, onT3Camera: onT3Camera)
     }
@@ -569,7 +570,6 @@ struct PillContent: View {
     @Environment(\.glassPill) private var glass
     var phase: HUDPhase
     var levels: [Float]
-    var badge: ContextBadge = .none
     var elapsed: TimeInterval = 0
     var recordingKey: Date? = nil
     var hovering = false
@@ -715,9 +715,6 @@ struct PillContent: View {
             } else {
                 recordingMeter
             }
-            if badge == .selection {
-                Text("Umschreiben").font(DS.Typo.sectionLabel).foregroundStyle(DS.rewriteIndigoText)
-            }
         case .recordingT3(let target, let shot, let permMissing):
             let warning = Self.shotWarning(t3Hint, permissionMissing: permMissing)
             recordSlot(locked: false, warning: warning)
@@ -749,8 +746,8 @@ struct PillContent: View {
         case .processing(_, let duration):
             // Die 250-ms-Schwelle liegt vor der ganzen Zeile, nie ein leeres Textfeld zeigen.
             mark(.processing)
-            Text(badge == .selection ? "Umschreiben …" : "Wandle um …")
-                .font(label).foregroundStyle(badge == .selection ? DS.rewriteIndigoText : .primary)
+            Text("Wandle um …")
+                .font(label).foregroundStyle(.primary)
                 .lineLimit(1).fixedSize()
             if let duration {
                 Text(duration).font(label.monospacedDigit()).foregroundStyle(.primary)
@@ -889,31 +886,6 @@ struct PillKeyCap: View {
             .padding(.horizontal, 5).frame(height: 16)
             .background(RoundedRectangle(cornerRadius: 4, style: .continuous).fill(Color.primary.opacity(0.12)))
             .fixedSize()
-    }
-}
-
-/// Kamera der T3-Pille: aus (weiß 40 %), an (camera.fill, Vermilion), Freigabe fehlt (orange). Klick = S.
-struct T3CameraButton: View {
-    var armed: Bool
-    var permissionMissing: Bool
-    var action: () -> Void
-    var body: some View {
-        Button(action: action) {
-            Image(systemName: armed ? "camera.fill" : "camera")
-                .font(DS.Typo.pillMicro)
-                .foregroundStyle(permissionMissing ? DS.warning : (armed ? DS.vermilionBright : Color.primary.opacity(0.65)))
-                .overlay(alignment: .bottomTrailing) {
-                    if permissionMissing {
-                        Image(systemName: "exclamationmark.circle.fill").font(DS.Typo.pillBadge)
-                            .foregroundStyle(DS.warning).background(Circle().inset(by: 1).fill(Color.black))
-                            .offset(x: 3, y: 2)
-                    }
-                }
-                .frame(width: 18, height: 18)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .help(permissionMissing ? "Bildschirmaufnahme nicht erlaubt, Text geht ohne Bild" : "S oder Klick: Bildschirmfoto an/aus")
     }
 }
 
@@ -1327,7 +1299,6 @@ final class HUDController {
     }
 
     private func present() {
-        if model.orderedOut { model.orderedOut = false }
         let screen = Self.targetScreen()
         // Im Modus „Aktiver Bildschirm (Maus)“ folgt die Pille auch dann sofort dem Maus-Monitor, wenn sie
         // gerade noch auf einem anderen Monitor ausblendete.
