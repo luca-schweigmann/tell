@@ -7,9 +7,9 @@ let package = Package(
     platforms: [.macOS(.v14)],
     dependencies: [
         // Parakeet TDT v3 auf der Neural Engine (CoreML), ~55 MB RAM statt 1,6 GB in MLX
-        .package(url: "https://github.com/FluidInference/FluidAudio.git", exact: "0.18.6"),
+        .package(url: "https://github.com/FluidInference/FluidAudio.git", exact: "0.18.8"),
         // Auto-Update; startet nur im öffentlichen Build mit Feed und EdDSA-Schlüssel (Updater.swift)
-        .package(url: "https://github.com/sparkle-project/Sparkle.git", exact: "2.10.1"),
+        .package(url: "https://github.com/sparkle-project/Sparkle.git", exact: "2.11.0"),
         // AppKit-freier Kern (auch für Tell iOS und Tell Meetings)
         .package(path: "../TellCore"),
     ],
