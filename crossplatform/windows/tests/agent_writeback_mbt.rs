@@ -519,40 +519,43 @@ fn an_import_becomes_a_cited_agent_note_next_to_untouched_own_notes() {
 /// Bereich offen oder das Meeting einzeln freigegeben ist.
 #[test]
 fn protected_labels_hide_a_standard_meeting_on_every_route() {
-    let dir = tempfile::tempdir().unwrap();
-    let home = dir.path();
-    webhook(home);
-    let tell = boot(home);
-    let (token, _) = tell.token("Leser", &["read:meetings", "write:meetings", "write:markers", "mcp"], None);
-    let store = MeetingStore::new(home);
-    let mut hidden = vec![];
-    for (i, words) in ["Kunde Müller", "Termin bei POINT", "Projekt Eule"].into_iter().enumerate() {
-        for field in ["titel", "notiz", "transkript", "getrennt"] {
-            let id = format!("{field}-{i}");
-            meeting(home, &id, MeetingPrivacy::Standard, true);
-            let mut m = store.get_optional(&id).unwrap().unwrap();
-            match field {
-                "titel" => m.title = words.into(),
-                "transkript" => m.segments[1].text = format!("Es geht um {words}."),
-                // Ein Label kann über zwei Absätze laufen
-                "getrennt" => {
-                    let (first, second) = words.split_once(' ').unwrap();
-                    m.segments[0].text = format!("Heute {first}");
-                    m.segments[1].text = format!("{second} zuerst.");
+    for shared_only in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        webhook(home);
+        let tell = boot(home);
+        let (token, _) = tell.token("Leser", &["read:meetings", "write:meetings", "write:markers", "mcp"], None);
+        let store = MeetingStore::new(home);
+        let mut hidden = vec![];
+        for (i, words) in ["Kunde Müller", "Termin bei POINT", "Projekt Eule"].into_iter().enumerate() {
+            for field in ["titel", "notiz", "transkript", "getrennt"] {
+                let id = format!("{field}-{i}");
+                meeting(home, &id, MeetingPrivacy::Standard, true);
+                let mut m = store.get_optional(&id).unwrap().unwrap();
+                match field {
+                    "titel" => m.title = words.into(),
+                    "transkript" => m.segments[1].text = format!("Es geht um {words}."),
+                    // Ein Label kann über zwei Absätze laufen
+                    "getrennt" => {
+                        let (first, second) = words.split_once(' ').unwrap();
+                        m.segments[0].text = format!("Heute {first}");
+                        m.segments[1].text = format!("{second} zuerst.");
+                    }
+                    _ => {}
                 }
-                _ => {}
+                store.save(&m).unwrap();
+                if field == "notiz" {
+                    store.write_note(&id, Some("n2"), words, 4.).unwrap();
+                }
+                hidden.push(id);
             }
-            store.save(&m).unwrap();
-            if field == "notiz" {
-                store.write_note(&id, Some("n2"), words, 4.).unwrap();
-            }
-            hidden.push(id);
         }
-    }
-    meeting(home, "offen", MeetingPrivacy::Standard, true);
-    let everything: Vec<&String> = hidden.iter().collect();
-    for access in [json!({"areas": {"meetings": "on"}}), json!({"sharedMeetings": everything.iter().map(|s| s.as_str()).chain(["offen"]).collect::<Vec<_>>()})] {
-        let mut access = access;
+        meeting(home, "offen", MeetingPrivacy::Standard, true);
+        let mut access = if shared_only {
+            json!({"sharedMeetings": hidden.iter().map(|s| s.as_str()).chain(["offen"]).collect::<Vec<_>>()})
+        } else {
+            json!({"areas": {"meetings": "on"}})
+        };
         access["protectedLabels"] = json!(["Projekt Eule"]);
         std::fs::write(home.join("mcp-access.json"), access.to_string()).unwrap();
         let _ = std::fs::remove_file(home.join("data/webhooks-outbox.json"));
