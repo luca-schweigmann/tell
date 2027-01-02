@@ -37,7 +37,7 @@ tokenizers = { version = "0.23", default-features = false, features = ["fancy-re
 
 [target.'cfg(unix)'.dependencies]
 base64 = "0.22"
-ed25519-dalek = "2"
+ed25519-dalek = "3"
 flate2 = "1"
 libc = "0.2"
 signal-hook = "0.3"
